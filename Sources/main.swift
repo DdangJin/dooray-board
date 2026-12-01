@@ -400,6 +400,24 @@ enum NotificationClassifier {
         return false
     }
 
+    static func isBotLike(title: String, parsedSender: String?) -> Bool {
+        if pureBotTitles.contains(title) {
+            return true
+        }
+        if let sender = parsedSender {
+            let lowerSender = sender.lowercased()
+            if botSenderKeywords.contains(where: { lowerSender == $0 || lowerSender.contains($0) }) {
+                return true
+            }
+            if lowerSender.contains("bot") || lowerSender.contains("alarm") || lowerSender.contains("alert") || lowerSender.contains("notify") || lowerSender.contains("hook") {
+                return true
+            }
+            return false
+        }
+        let lowerTitle = title.lowercased()
+        return lowerTitle.contains("alert") || lowerTitle.contains("alarm") || lowerTitle.contains("watchdog") || lowerTitle.contains("monitoring") || lowerTitle.hasSuffix(" bot")
+    }
+
     static func classify(title: String, rawBody: String, parsedSender: String?) -> NotificationPriority {
         // 1. Direct mention check (highest priority, even inside Dooray! News)
         if containsMentionKeyword(in: rawBody) {
@@ -407,26 +425,12 @@ enum NotificationClassifier {
         }
 
         // 2. Pure bot feeds or bot senders
-        if pureBotTitles.contains(title) {
+        if isBotLike(title: title, parsedSender: parsedSender) {
             return .bot
-        }
-        if let sender = parsedSender {
-            let lowerSender = sender.lowercased()
-            if botSenderKeywords.contains(where: { lowerSender == $0 || lowerSender.contains($0) }) {
-                return .bot
-            }
-            if lowerSender.contains("bot") || lowerSender.contains("alarm") || lowerSender.contains("alert") || lowerSender.contains("notify") || lowerSender.contains("hook") {
-                return .bot
-            }
-            return .group
         }
 
-        // 3. No sender prefix -> 1:1 DM (unless title clearly looks like a bot feed)
-        let lowerTitle = title.lowercased()
-        if lowerTitle.contains("alert") || lowerTitle.contains("alarm") || lowerTitle.contains("watchdog") || lowerTitle.contains("monitoring") || lowerTitle.hasSuffix(" bot") {
-            return .bot
-        }
-        return .dm
+        // 3. Human messages: sender prefix -> group room, no prefix -> 1:1 DM
+        return parsedSender != nil ? .group : .dm
     }
 }
 
@@ -743,7 +747,6 @@ final class UserNotedWatcher {
         if !force, let lastSignature, sig == lastSignature {
             return
         }
-        lastSignature = sig
 
         // Pre-check POSIX readability to distinguish TCC denial cleanly
         if access(dbPath, R_OK) != 0 {
@@ -763,6 +766,9 @@ final class UserNotedWatcher {
             if db != nil { sqlite3_close(db) }
             if rc == SQLITE_CANTOPEN || rc == SQLITE_PERM || rc == SQLITE_AUTH {
                 status = .permissionDenied(rc: rc)
+            } else if rc == SQLITE_BUSY || rc == SQLITE_LOCKED {
+                lastSignature = nil
+                logMessage("[watcher] SQLite open busy/locked (rc=\(rc)), will retry")
             } else {
                 status = .error("SQLite open rc=\(rc)")
             }
@@ -781,6 +787,7 @@ final class UserNotedWatcher {
                 appId = found
                 resolvedAppId = found
             case .success(nil):
+                lastSignature = sig
                 status = .appNotFound
                 return
             case .failure(let err):
@@ -800,6 +807,7 @@ final class UserNotedWatcher {
                     }
                 }
                 initialized = true
+                lastSignature = sig
                 if self.dirSource == nil {
                     self.setupDirectoryWatcher()
                 }
@@ -817,10 +825,12 @@ final class UserNotedWatcher {
             if maxId < lastSeenRecId {
                 logMessage("[watcher] DB rec_id decreased (\(maxId) < \(lastSeenRecId)), resetting cursor")
                 lastSeenRecId = maxId
+                lastSignature = sig
                 status = .watching(appId: resolvedAppId, lastRecId: lastSeenRecId)
                 return
             }
             if maxId == lastSeenRecId {
+                lastSignature = sig
                 status = .watching(appId: resolvedAppId, lastRecId: lastSeenRecId)
                 return
             }
@@ -834,6 +844,7 @@ final class UserNotedWatcher {
             if let last = items.last {
                 lastSeenRecId = max(lastSeenRecId, last.recId)
             }
+            lastSignature = sig
             status = .watching(appId: resolvedAppId, lastRecId: lastSeenRecId)
             guard !items.isEmpty else { return }
 
@@ -860,6 +871,7 @@ final class UserNotedWatcher {
             if rc == SQLITE_CANTOPEN || rc == SQLITE_PERM || rc == SQLITE_AUTH {
                 status = .permissionDenied(rc: rc)
             } else if rc == SQLITE_BUSY || rc == SQLITE_LOCKED {
+                lastSignature = nil
                 logMessage("[watcher] SQLite busy/locked (rc=\(rc)), will retry")
             } else {
                 status = .error("SQLite rc=\(rc): \(msg)")
@@ -1058,7 +1070,7 @@ final class DoorayLogWatcher {
 
     private var currentInode: UInt64 = 0
     private var currentOffset: UInt64 = 0
-    private var partialLineBuffer: String = ""
+    private var partialDataBuffer = Data()
     private var pendingBlock: PendingBlock?
 
     private let mapLock = NSLock()
@@ -1188,7 +1200,7 @@ final class DoorayLogWatcher {
         if stat(logFilePath, &st) == 0 {
             currentInode = st.st_ino
             currentOffset = 0
-            partialLineBuffer = ""
+            partialDataBuffer.removeAll(keepingCapacity: false)
             pendingBlock = nil
             readNewBytes(emitEvents: false)
         } else {
@@ -1264,7 +1276,7 @@ final class DoorayLogWatcher {
         if currentInode != 0 && (st.st_ino != currentInode || fileSize < currentOffset) {
             currentInode = st.st_ino
             currentOffset = 0
-            partialLineBuffer = ""
+            partialDataBuffer.removeAll(keepingCapacity: false)
             pendingBlock = nil
             if emitEvents {
                 logMessage("[dooray-log] rotation detected, resetting offset to 0")
@@ -1284,19 +1296,20 @@ final class DoorayLogWatcher {
             guard !data.isEmpty else { return }
             currentOffset += UInt64(data.count)
 
-            let chunk = String(decoding: data, as: UTF8.self)
-            partialLineBuffer.append(chunk)
-
-            var start = partialLineBuffer.startIndex
-            while let nlIdx = partialLineBuffer[start...].firstIndex(of: "\n") {
-                let line = String(partialLineBuffer[start..<nlIdx])
+            partialDataBuffer.append(data)
+            let newlineByte: UInt8 = 0x0A
+            var lineStart = partialDataBuffer.startIndex
+            while let nlIdx = partialDataBuffer[lineStart...].firstIndex(of: newlineByte) {
+                let lineData = partialDataBuffer[lineStart..<nlIdx]
+                let line = String(decoding: lineData, as: UTF8.self)
                 processLine(line, emitEvents: emitEvents)
-                start = partialLineBuffer.index(after: nlIdx)
+                lineStart = partialDataBuffer.index(after: nlIdx)
             }
-            if start < partialLineBuffer.endIndex {
-                partialLineBuffer = String(partialLineBuffer[start...])
+            if lineStart < partialDataBuffer.endIndex {
+                let remaining = Data(partialDataBuffer[lineStart...])
+                partialDataBuffer = remaining.count > 1_048_576 ? Data() : remaining
             } else {
-                partialLineBuffer = ""
+                partialDataBuffer.removeAll(keepingCapacity: true)
             }
         } catch {
             if emitEvents {
@@ -1414,7 +1427,7 @@ final class DoorayAttachmentEnricher {
               DoorayDeepLinkResolver.isStrictAsciiDigits(notification.channelId) else {
             return false
         }
-        return notification.title == "Dooray! News" || notification.priority == .bot
+        return notification.priority == .bot || NotificationClassifier.isBotLike(title: notification.title, parsedSender: notification.sender)
     }
 
     func enrich(_ notification: DoorayNotification, attempt: Int = 1, completion: @escaping (NotificationAttachment?) -> Void) {
@@ -1549,30 +1562,44 @@ final class DoorayAttachmentEnricher {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         let semaphore = DispatchSemaphore(value: 0)
+        let stateLock = NSLock()
         var resultData: Data?
         var statusCode = 0
         var requestError: Error?
 
         let task = session.dataTask(with: request) { data, response, error in
+            stateLock.lock()
             resultData = data
             if let http = response as? HTTPURLResponse {
                 statusCode = http.statusCode
             }
             requestError = error
+            stateLock.unlock()
             semaphore.signal()
         }
         task.resume()
-        _ = semaphore.wait(timeout: .now() + 6.5)
 
-        if let requestError {
-            logMessage("[enrich] WAPI request error for channel \(channelId): \(requestError.localizedDescription)")
-            return (nil, statusCode, false)
+        if semaphore.wait(timeout: .now() + 6.5) == .timedOut {
+            task.cancel()
+            logMessage("[enrich] WAPI request timed out for channel \(channelId)")
+            return (nil, 0, false)
         }
-        guard statusCode == 200, let data = resultData else {
-            if statusCode != 401 && statusCode != 403 {
-                logMessage("[enrich] WAPI HTTP \(statusCode) for channel \(channelId)")
+
+        stateLock.lock()
+        let capturedData = resultData
+        let capturedStatus = statusCode
+        let capturedError = requestError
+        stateLock.unlock()
+
+        if let capturedError {
+            logMessage("[enrich] WAPI request error for channel \(channelId): \(capturedError.localizedDescription)")
+            return (nil, capturedStatus, false)
+        }
+        guard capturedStatus == 200, let data = capturedData else {
+            if capturedStatus != 401 && capturedStatus != 403 {
+                logMessage("[enrich] WAPI HTTP \(capturedStatus) for channel \(channelId)")
             }
-            return (nil, statusCode, false)
+            return (nil, capturedStatus, false)
         }
 
         do {
@@ -1580,12 +1607,12 @@ final class DoorayAttachmentEnricher {
                   let result = json["result"] as? [String: Any],
                   let content = result["content"] as? [String: Any],
                   let logs = content["logs"] as? [[String: Any]] else {
-                return (nil, statusCode, false)
+                return (nil, capturedStatus, false)
             }
-            return (logs, statusCode, true)
+            return (logs, capturedStatus, true)
         } catch {
             logMessage("[enrich] WAPI JSON parse failed for channel \(channelId): \(error)")
-            return (nil, statusCode, false)
+            return (nil, capturedStatus, false)
         }
     }
 
@@ -2112,6 +2139,11 @@ final class ToastPanel: NSPanel {
     func markClosing() {
         isClosing = true
         cancelTimer()
+    }
+
+    override func close() {
+        cancelTimer()
+        super.close()
     }
 }
 
@@ -2704,7 +2736,7 @@ private final class BoardCardView: NSView {
             baseAlpha: 0.16,
             hoverAlpha: 0.28,
             borderAlpha: 0.28,
-            toolTip: "이 방을 보드에서 숨기기",
+            toolTip: "이 대화방 알림 숨기기",
             onTap: { [weak self] in
                 self?.onMute()
             }
@@ -2729,7 +2761,7 @@ private final class BoardCardView: NSView {
 
         var actionViews: [NSView] = []
         if scale == .hero || scale == .large {
-            let openHint = NSTextField(labelWithString: "클릭: 방 열기")
+            let openHint = NSTextField(labelWithString: "클릭하여 대화방 열기")
             openHint.font = NSFont.systemFont(ofSize: 11, weight: .regular)
             openHint.textColor = NSColor.white.withAlphaComponent(0.42)
             actionViews.append(openHint)
@@ -2847,9 +2879,16 @@ private final class BoardCardView: NSView {
         }
 
         if let text = attachment.text, !text.isEmpty {
-            let textLbl = NSTextField(wrappingLabelWithString: text)
-            textLbl.font = NSFont.systemFont(ofSize: textSize, weight: .regular)
-            textLbl.textColor = NSColor.white.withAlphaComponent(isPrimary ? 0.88 : 0.68)
+            let textLbl = NSTextField(wrappingLabelWithString: "")
+            let attAttr = NSMutableAttributedString(
+                string: text,
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: textSize, weight: .regular),
+                    .foregroundColor: NSColor.white.withAlphaComponent(isPrimary ? 0.88 : 0.68),
+                ]
+            )
+            applyMentionHighlights(to: attAttr, in: text, offsetUTF16: 0, fontSize: textSize)
+            textLbl.attributedStringValue = attAttr
             textLbl.usesSingleLineMode = false
             textLbl.lineBreakMode = .byTruncatingTail
             textLbl.maximumNumberOfLines = textMaxLines
@@ -2944,36 +2983,44 @@ private final class BoardCardView: NSView {
         ]
         let bodyStartUTF16 = result.length
         result.append(NSAttributedString(string: message.cleanBody, attributes: bodyAttr))
+        applyMentionHighlights(to: result, in: message.cleanBody, offsetUTF16: bodyStartUTF16, fontSize: fontSize)
+        return result
+    }
 
+    private func applyMentionHighlights(
+        to attr: NSMutableAttributedString,
+        in text: String,
+        offsetUTF16: Int,
+        fontSize: CGFloat
+    ) {
         var keywords = Preferences.shared.mentionKeywords
         if Preferences.shared.includeChannelMention {
             keywords.append(contentsOf: ["@channel", "@all"])
         }
-        if !keywords.isEmpty && !message.cleanBody.isEmpty {
-            let nsBody = message.cleanBody as NSString
-            let mentionColor = NSColor.systemOrange.blended(withFraction: 0.25, of: .white) ?? NSColor.systemOrange
-            let mentionBg = NSColor.systemOrange.withAlphaComponent(0.24)
-            let mentionFont = NSFont.systemFont(ofSize: fontSize, weight: .bold)
+        guard !keywords.isEmpty, !text.isEmpty else { return }
 
-            for kw in keywords where !kw.isEmpty {
-                var searchRange = NSRange(location: 0, length: nsBody.length)
-                while searchRange.location < nsBody.length {
-                    let found = nsBody.range(of: kw, options: [.caseInsensitive], range: searchRange)
-                    if found.location == NSNotFound || found.length == 0 {
-                        break
-                    }
-                    let targetRange = NSRange(location: bodyStartUTF16 + found.location, length: found.length)
-                    result.addAttributes([
-                        .font: mentionFont,
-                        .foregroundColor: mentionColor,
-                        .backgroundColor: mentionBg,
-                    ], range: targetRange)
-                    let nextLoc = found.location + found.length
-                    searchRange = NSRange(location: nextLoc, length: nsBody.length - nextLoc)
+        let nsText = text as NSString
+        let mentionColor = NSColor.systemOrange.blended(withFraction: 0.25, of: .white) ?? NSColor.systemOrange
+        let mentionBg = NSColor.systemOrange.withAlphaComponent(0.24)
+        let mentionFont = NSFont.systemFont(ofSize: fontSize, weight: .bold)
+
+        for kw in keywords where !kw.isEmpty {
+            var searchRange = NSRange(location: 0, length: nsText.length)
+            while searchRange.location < nsText.length {
+                let found = nsText.range(of: kw, options: [.caseInsensitive], range: searchRange)
+                if found.location == NSNotFound || found.length == 0 {
+                    break
                 }
+                let targetRange = NSRange(location: offsetUTF16 + found.location, length: found.length)
+                attr.addAttributes([
+                    .font: mentionFont,
+                    .foregroundColor: mentionColor,
+                    .backgroundColor: mentionBg,
+                ], range: targetRange)
+                let nextLoc = found.location + found.length
+                searchRange = NSRange(location: nextLoc, length: nsText.length - nextLoc)
             }
         }
-        return result
     }
 
     override func updateTrackingAreas() {
@@ -3061,7 +3108,8 @@ private final class BotTickerBarView: NSView {
         badgeContainer.wantsLayer = true
         badgeContainer.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
         badgeContainer.layer?.cornerRadius = 6
-        let badgeLabel = NSTextField(labelWithString: "BOT \(botGroups.count)방")
+        let botTotalMsgs = botGroups.reduce(0) { $0 + $1.messages.count }
+        let badgeLabel = NSTextField(labelWithString: "BOT \(botTotalMsgs)건")
         badgeLabel.translatesAutoresizingMaskIntoConstraints = false
         badgeLabel.font = NSFont.systemFont(ofSize: 10, weight: .bold)
         badgeLabel.textColor = NSColor.white.withAlphaComponent(0.90)
@@ -3352,6 +3400,12 @@ final class DedicatedBoardPanel: NSPanel {
         clockTimer?.invalidate()
     }
 
+    override func close() {
+        clockTimer?.invalidate()
+        clockTimer = nil
+        super.close()
+    }
+
     func update(
         groups: [ChannelCardGroup],
         watcherStatus: WatcherStatus,
@@ -3394,9 +3448,11 @@ final class DedicatedBoardPanel: NSPanel {
 
     private func startClockTimer() {
         clockTimer?.invalidate()
-        clockTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 15.0, repeats: true) { [weak self] _ in
             self?.updateClocks()
         }
+        RunLoop.main.add(timer, forMode: .common)
+        clockTimer = timer
         updateClocks()
     }
 
@@ -3497,7 +3553,7 @@ final class DedicatedBoardPanel: NSPanel {
             baseAlpha: 0.14,
             hoverAlpha: 0.26,
             borderAlpha: 0.24,
-            toolTip: "필터·숨긴 방·표시 방식 설정",
+            toolTip: "필터 · 숨긴 대화방 · 표시 방식 설정",
             onTap: { [weak self] in
                 guard let self else { return }
                 self.onOpenSettingsMenu?(self.settingsButton)
@@ -3636,7 +3692,7 @@ final class DedicatedBoardPanel: NSPanel {
             statusPill.toolTip = nil
             statusPill.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
             statusPillLabel.textColor = .white
-            statusPillLabel.stringValue = totalMsgs > groups.count ? "\(groups.count)방 · \(totalMsgs)건" : "\(groups.count)방"
+            statusPillLabel.stringValue = totalMsgs > groups.count ? "대화방 \(groups.count)개 · \(totalMsgs)건" : "대화방 \(groups.count)개"
             clearAllButton.isHidden = false
         } else if watcherStatus.isPermissionDenied {
             statusPill.isHidden = false
@@ -3686,13 +3742,15 @@ final class DedicatedBoardPanel: NSPanel {
             pausedPill.toolTip = nil
         }
 
-        let highCount = groups.filter { $0.highestPriority.isHighPriority }.count
-        if highCount > 0 {
+        let highMsgCount = groups.reduce(0) { acc, grp in
+            acc + grp.messages.filter { $0.priority.isHighPriority }.count
+        }
+        if highMsgCount > 0 {
             let hasMention = groups.contains { $0.highestPriority == .mention }
             priorityPill.isHidden = false
             priorityPill.layer?.backgroundColor = (hasMention ? NSColor.systemOrange : NSColor.systemBlue).cgColor
             priorityPillLabel.textColor = .white
-            priorityPillLabel.stringValue = "중요 \(highCount)건"
+            priorityPillLabel.stringValue = "중요 \(highMsgCount)건"
         } else {
             priorityPill.isHidden = true
         }
@@ -4391,7 +4449,7 @@ final class ToastManager {
         var result: [DoorayNotification] = []
         for grp in boardGroups where grp.channelId == channelId {
             for msg in grp.messages where !msg.isTest && msg.attachment == nil {
-                if msg.title == "Dooray! News" || msg.priority == .bot {
+                if msg.priority == .bot || NotificationClassifier.isBotLike(title: msg.title, parsedSender: msg.sender) {
                     result.append(msg)
                 }
             }
@@ -4996,7 +5054,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let muteMenu = NSMenu()
         let mutedList = Array(Preferences.shared.mutedTitles).sorted()
         if mutedList.isEmpty {
-            let emptyItem = NSMenuItem(title: "숨긴 방 없음", action: nil, keyEquivalent: "")
+            let emptyItem = NSMenuItem(title: "숨긴 대화방 없음", action: nil, keyEquivalent: "")
             emptyItem.isEnabled = false
             muteMenu.addItem(emptyItem)
         } else {
@@ -5018,11 +5076,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 item.representedObject = title
                 recentMuteSub.addItem(item)
             }
-            let recentMuteRoot = NSMenuItem(title: "최근 방 숨기기", action: nil, keyEquivalent: "")
+            let recentMuteRoot = NSMenuItem(title: "최근 대화방 숨기기", action: nil, keyEquivalent: "")
             recentMuteRoot.submenu = recentMuteSub
             muteMenu.addItem(recentMuteRoot)
         }
-        let muteRootTitle = mutedList.isEmpty ? "숨긴 방 관리" : "숨긴 방 관리 (\(mutedList.count))"
+        let muteRootTitle = mutedList.isEmpty ? "숨긴 대화방 관리" : "숨긴 대화방 관리 (\(mutedList.count))"
         let muteRoot = NSMenuItem(title: muteRootTitle, action: nil, keyEquivalent: "")
         muteRoot.submenu = muteMenu
         menu.addItem(muteRoot)
@@ -5167,14 +5225,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "멘션 키워드 설정"
-        alert.informativeText = "본인 멘션으로 강조(P1)할 키워드를 쉼표(,)로 구분해 입력하세요.\n비워두면 직접 멘션 감지를 비활성화합니다.\n예: @홍길동, @닉네임"
+        alert.informativeText = "본인 멘션으로 강조(P1)할 키워드를 쉼표(,)로 구분해 입력하세요.\n비워두면 직접 멘션 감지를 비활성화합니다.\n예: @홍길동, @닉네임, 긴급"
         alert.alertStyle = .informational
         alert.addButton(withTitle: "저장")
         alert.addButton(withTitle: "취소")
 
         let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
         input.stringValue = Preferences.shared.mentionKeywords.joined(separator: ", ")
-        input.placeholderString = "예: @홍길동, @닉네임"
+        input.placeholderString = "예: @홍길동, @닉네임, 긴급"
         alert.accessoryView = input
         alert.window.initialFirstResponder = input
 
