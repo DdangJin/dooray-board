@@ -3050,6 +3050,30 @@ private final class BotTickerBarView: NSView {
     }
 }
 
+private final class ClickablePillView: NSView {
+    var onTap: (() -> Void)? {
+        didSet {
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if onTap != nil {
+            addCursorRect(bounds, cursor: .pointingHand)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt), let onTap {
+            onTap()
+            return
+        }
+        super.mouseUp(with: event)
+    }
+}
+
 final class DedicatedBoardPanel: NSPanel {
     private static let headerHeight: CGFloat = 48
     private static let outerPadding: CGFloat = 16
@@ -3079,7 +3103,7 @@ final class DedicatedBoardPanel: NSPanel {
 
     private let backdropTintView = NSView()
     private let headerView = NSView()
-    private let statusPill = NSView()
+    private let statusPill = ClickablePillView()
     private let statusPillLabel = NSTextField(labelWithString: "")
     private let pausedPill = NSView()
     private let pausedPillLabel = NSTextField(labelWithString: "")
@@ -3106,6 +3130,7 @@ final class DedicatedBoardPanel: NSPanel {
     var onSelectDisplay: ((String) -> Void)?
     var onPromptCustomDisplay: (() -> Void)?
     var onOpenSettingsMenu: ((NSView) -> Void)?
+    var onOpenFullDiskAccess: (() -> Void)?
     var onClearAll: (() -> Void)?
 
     override var canBecomeKey: Bool { false }
@@ -3419,27 +3444,39 @@ final class DedicatedBoardPanel: NSPanel {
         if !groups.isEmpty {
             let totalMsgs = groups.reduce(0) { $0 + $1.messages.count }
             statusPill.isHidden = false
+            statusPill.onTap = nil
+            statusPill.toolTip = nil
             statusPill.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
             statusPillLabel.textColor = .white
             statusPillLabel.stringValue = totalMsgs > groups.count ? "\(groups.count)방 · \(totalMsgs)건" : "\(groups.count)방"
             clearAllButton.isHidden = false
         } else if watcherStatus.isPermissionDenied {
             statusPill.isHidden = false
+            statusPill.onTap = { [weak self] in
+                self?.onOpenFullDiskAccess?()
+            }
+            statusPill.toolTip = "클릭하여 전체 디스크 접근 권한 설정 열기"
             statusPill.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.28).cgColor
             statusPillLabel.textColor = NSColor.systemYellow
             statusPillLabel.stringValue = "⚠️ 권한 필요"
             clearAllButton.isHidden = true
         } else if case .error = watcherStatus {
             statusPill.isHidden = false
+            statusPill.onTap = nil
+            statusPill.toolTip = nil
             statusPill.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.28).cgColor
             statusPillLabel.textColor = NSColor.systemRed
             statusPillLabel.stringValue = "⚠️ 감시 오류"
             clearAllButton.isHidden = true
         } else if Preferences.shared.isPaused {
             statusPill.isHidden = true
+            statusPill.onTap = nil
+            statusPill.toolTip = nil
             clearAllButton.isHidden = true
         } else {
             statusPill.isHidden = false
+            statusPill.onTap = nil
+            statusPill.toolTip = nil
             statusPill.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.22).cgColor
             statusPillLabel.textColor = NSColor.systemGreen
             statusPillLabel.stringValue = "● 대기 중"
@@ -3589,7 +3626,7 @@ final class DedicatedBoardPanel: NSPanel {
         let statusMsg: String
         let statusColor: NSColor
         if watcherStatus.isPermissionDenied {
-            statusMsg = "전체 디스크 접근 권한을 허용해 주세요 (메뉴 막대 ⚠️ 클릭)"
+            statusMsg = "전체 디스크 접근 권한을 허용해 주세요"
             statusColor = NSColor.systemYellow
         } else if case .error(let msg) = watcherStatus {
             statusMsg = "알림 감시 오류: \(msg)"
@@ -3609,13 +3646,37 @@ final class DedicatedBoardPanel: NSPanel {
         subtitleLbl.font = NSFont.systemFont(ofSize: 15, weight: .medium)
         subtitleLbl.textColor = statusColor
 
-        let stack = NSStackView(views: [iconView, bigClock, dateLbl, subtitleLbl])
+        var stackViews: [NSView] = [iconView, bigClock, dateLbl, subtitleLbl]
+        if watcherStatus.isPermissionDenied {
+            let fdaButton = PillActionButton(
+                title: "전체 디스크 접근 권한 설정 열기",
+                leadingSymbol: "lock.shield.fill",
+                fontSize: 13,
+                iconSize: 13,
+                height: 34,
+                horizontalPadding: 14,
+                cornerRadius: 10,
+                baseAlpha: 0.22,
+                hoverAlpha: 0.34,
+                borderAlpha: 0.42,
+                toolTip: "시스템 설정 → 개인정보 보호 및 보안 → 전체 디스크 접근 권한 열기",
+                onTap: { [weak self] in
+                    self?.onOpenFullDiskAccess?()
+                }
+            )
+            stackViews.append(fdaButton)
+        }
+
+        let stack = NSStackView(views: stackViews)
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .vertical
         stack.alignment = .centerX
         stack.spacing = 8
         stack.setCustomSpacing(12, after: iconView)
         stack.setCustomSpacing(16, after: dateLbl)
+        if watcherStatus.isPermissionDenied {
+            stack.setCustomSpacing(14, after: subtitleLbl)
+        }
 
         container.addSubview(stack)
         NSLayoutConstraint.activate([
@@ -3780,6 +3841,7 @@ final class ToastManager {
     var onSelectDisplayRequested: ((String) -> Void)?
     var onPromptCustomDisplayRequested: (() -> Void)?
     var onOpenSettingsMenuRequested: ((NSView) -> Void)?
+    var onOpenFullDiskAccessRequested: (() -> Void)?
 
     var activeCount: Int { activePanels.count + boardGroups.count }
 
@@ -3834,6 +3896,9 @@ final class ToastManager {
         }
         panel.onOpenSettingsMenu = { [weak self] anchor in
             self?.onOpenSettingsMenuRequested?(anchor)
+        }
+        panel.onOpenFullDiskAccess = { [weak self] in
+            self?.onOpenFullDiskAccessRequested?()
         }
         panel.onClearAll = { [weak self] in
             self?.clearBoard()
@@ -4375,6 +4440,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         toastManager.onOpenSettingsMenuRequested = { [weak self] anchor in
             self?.openBoardSettingsMenu(from: anchor)
+        }
+        toastManager.onOpenFullDiskAccessRequested = { [weak self] in
+            self?.openFullDiskAccessSettings()
         }
         toastManager.ensureBoardVisibleIfNeeded()
 

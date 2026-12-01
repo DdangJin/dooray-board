@@ -3,7 +3,14 @@ set -euo pipefail
 
 CERT_NAME="${SIGN_IDENTITY:-DoorayBoard Local Signer}"
 KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
-OPENSSL_BIN="$(command -v openssl || echo /opt/homebrew/bin/openssl)"
+
+# Prefer macOS built-in LibreSSL (/usr/bin/openssl) because OpenSSL 3+/4+
+# defaults to PBES2/AES-256 PKCS#12 archives that macOS `security import` rejects.
+if [[ -x /usr/bin/openssl ]]; then
+    OPENSSL_BIN="/usr/bin/openssl"
+else
+    OPENSSL_BIN="$(command -v openssl || echo /opt/homebrew/bin/openssl)"
+fi
 
 if [[ ! -x "$OPENSSL_BIN" ]]; then
     echo "Error: openssl not found." >&2
@@ -44,12 +51,18 @@ EOF
     -days 3650 \
     -config "$TMP_DIR/openssl.cnf"
 
+PKCS12_EXTRA_ARGS=()
+if "$OPENSSL_BIN" version | grep -qiE "^OpenSSL [3-9]\."; then
+    PKCS12_EXTRA_ARGS=(-legacy)
+fi
+
 "$OPENSSL_BIN" pkcs12 -export \
     -out "$TMP_DIR/cert.p12" \
     -inkey "$TMP_DIR/key.pem" \
     -in "$TMP_DIR/cert.pem" \
     -name "$CERT_NAME" \
-    -passout "pass:$P12_PASS"
+    -passout "pass:$P12_PASS" \
+    ${PKCS12_EXTRA_ARGS[@]+"${PKCS12_EXTRA_ARGS[@]}"}
 
 echo "Importing code signing identity '$CERT_NAME' into $KEYCHAIN..."
 security import "$TMP_DIR/cert.p12" \
@@ -63,3 +76,8 @@ security add-trusted-cert -p codeSign -k "$KEYCHAIN" "$TMP_DIR/cert.pem"
 
 echo "Done. Available code signing identities:"
 security find-identity -v -p codesigning "$KEYCHAIN"
+
+if ! security find-identity -v -p codesigning "$KEYCHAIN" | grep -Fq "\"$CERT_NAME\""; then
+    echo "Error: '$CERT_NAME' was not registered as a valid codesigning identity." >&2
+    exit 1
+fi
