@@ -31,6 +31,21 @@ fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+# Reuse existing untrusted certificate in keychain instead of importing a duplicate CN
+EXISTING_CERT_PEM="$(security find-certificate -c "$CERT_NAME" -p "$KEYCHAIN" 2>/dev/null || true)"
+if [[ -n "$EXISTING_CERT_PEM" ]]; then
+    echo "Found existing untrusted certificate '$CERT_NAME' in $KEYCHAIN; requesting trust..."
+    printf '%s\n' "$EXISTING_CERT_PEM" > "$TMP_DIR/existing.pem"
+    security add-trusted-cert -p codeSign -k "$KEYCHAIN" "$TMP_DIR/existing.pem"
+    FINAL_IDS="$(security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null || true)"
+    printf '%s\n' "$FINAL_IDS"
+    if ! grep -Fq "\"$CERT_NAME\"" <<<"$FINAL_IDS"; then
+        echo "Error: '$CERT_NAME' was not trusted as a valid codesigning identity." >&2
+        exit 1
+    fi
+    exit 0
+fi
+
 P12_PASS="$("$OPENSSL_BIN" rand -hex 16)"
 
 cat > "$TMP_DIR/openssl.cnf" <<EOF

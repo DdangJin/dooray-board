@@ -1,23 +1,31 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    echo "Error: Do not run build.sh with sudo; run as your normal macOS user." >&2
+    exit 1
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR="/Applications/DoorayBoard.app"
 MACOS_DIR="$APP_DIR/Contents/MacOS"
 RES_DIR="$APP_DIR/Contents/Resources"
 BIN_PATH="$MACOS_DIR/DoorayBoard"
+TMP_BIN_PATH="$MACOS_DIR/DoorayBoard.tmp"
 DOORAY_ICON="/Applications/Dooray Messenger.app/Contents/Resources/electron.icns"
 SIGN_IDENTITY="${SIGN_IDENTITY:-DoorayBoard Local Signer}"
 
 mkdir -p "$MACOS_DIR" "$RES_DIR"
+rm -f "$TMP_BIN_PATH"
 
 echo "Compiling DoorayBoard..."
 swiftc -O \
     "$SCRIPT_DIR/Sources/main.swift" \
-    -o "$BIN_PATH" \
+    -o "$TMP_BIN_PATH" \
     -framework AppKit \
     -framework Foundation \
     -lsqlite3
+mv -f "$TMP_BIN_PATH" "$BIN_PATH"
 
 cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -39,9 +47,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.3.0</string>
+    <string>1.4.0</string>
     <key>CFBundleVersion</key>
-    <string>1.3.0</string>
+    <string>1.4.0</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -57,9 +65,14 @@ if [[ -f "$DOORAY_ICON" ]]; then
 fi
 
 CODESIGN_IDS="$(security find-identity -v -p codesigning 2>/dev/null || true)"
-if grep -Fq "\"$SIGN_IDENTITY\"" <<<"$CODESIGN_IDS"; then
-    codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"
-    echo "Signed with certificate: $SIGN_IDENTITY"
+SIGN_HASH="$(
+    printf '%s\n' "$CODESIGN_IDS" | awk -v id="$SIGN_IDENTITY" '
+        index($0, "\"" id "\"") > 0 || $2 == id { print $2; exit }
+    '
+)"
+if [[ -n "$SIGN_HASH" ]]; then
+    codesign --force --deep --sign "$SIGN_HASH" "$APP_DIR"
+    echo "Signed with certificate: $SIGN_IDENTITY ($SIGN_HASH)"
 else
     codesign --force --deep --sign - "$APP_DIR"
     echo "Signed with ad-hoc identity (run ./setup-signing-cert.sh to preserve TCC across rebuilds)"

@@ -50,7 +50,10 @@ EOF
 
 launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
 pkill -x DoorayBoard 2>/dev/null || true
-sleep 0.5
+for _ in {1..10}; do
+    pgrep -x DoorayBoard >/dev/null || break
+    sleep 0.2
+done
 
 BOOTSTRAPPED=0
 for attempt in 1 2 3; do
@@ -62,8 +65,7 @@ for attempt in 1 2 3; do
 done
 if [[ "$BOOTSTRAPPED" -ne 1 ]]; then
     launchctl bootstrap "gui/${UID_NUM}" "$PLIST_PATH"
+    launchctl kickstart -k "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
 fi
-
-launchctl kickstart -k "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
 
 echo "Installed and started LaunchAgent: $PLIST_PATH"

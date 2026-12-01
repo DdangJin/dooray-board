@@ -16,7 +16,7 @@ echo "Stopping DoorayBoard LaunchAgent..."
 launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
 pkill -x DoorayBoard 2>/dev/null || true
 
-rm -f "$PLIST_PATH" "$LOCK_PATH"
+rm -f "$PLIST_PATH" /tmp/dooray-board*.lock
 rm -rf "$APP_DIR"
 
 echo "Removed LaunchAgent plist, lock file, and $APP_DIR."
