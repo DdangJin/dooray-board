@@ -67,4 +67,10 @@ fi
 
 codesign --verify --deep --strict "$APP_DIR"
 
+touch "$APP_DIR"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [[ -x "$LSREGISTER" ]]; then
+    "$LSREGISTER" -f "$APP_DIR" >/dev/null 2>&1 || true
+fi
+
 echo "Built and signed: $APP_DIR"
