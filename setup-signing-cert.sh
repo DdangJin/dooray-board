@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    echo "Error: Do not run setup-signing-cert.sh with sudo; run as your normal macOS user." >&2
+    exit 1
+fi
+
 CERT_NAME="${SIGN_IDENTITY:-DoorayBoard Local Signer}"
 KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
 
@@ -17,7 +22,8 @@ if [[ ! -x "$OPENSSL_BIN" ]]; then
     exit 1
 fi
 
-if security find-identity -v -p codesigning "$KEYCHAIN" | grep -Fq "\"$CERT_NAME\""; then
+EXISTING_IDS="$(security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null || true)"
+if grep -Fq "\"$CERT_NAME\"" <<<"$EXISTING_IDS"; then
     echo "Code signing identity '$CERT_NAME' already exists in $KEYCHAIN."
     exit 0
 fi
@@ -25,7 +31,7 @@ fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-P12_PASS="$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24)"
+P12_PASS="$("$OPENSSL_BIN" rand -hex 16)"
 
 cat > "$TMP_DIR/openssl.cnf" <<EOF
 [ req ]
@@ -52,7 +58,8 @@ EOF
     -config "$TMP_DIR/openssl.cnf"
 
 PKCS12_EXTRA_ARGS=()
-if "$OPENSSL_BIN" version | grep -qiE "^OpenSSL [3-9]\."; then
+OPENSSL_VER="$("$OPENSSL_BIN" version)"
+if [[ "$OPENSSL_VER" =~ ^OpenSSL\ [3-9]\. ]]; then
     PKCS12_EXTRA_ARGS=(-legacy)
 fi
 
@@ -75,9 +82,10 @@ echo "Trusting '$CERT_NAME' for code signing (macOS may prompt for your password
 security add-trusted-cert -p codeSign -k "$KEYCHAIN" "$TMP_DIR/cert.pem"
 
 echo "Done. Available code signing identities:"
-security find-identity -v -p codesigning "$KEYCHAIN"
+FINAL_IDS="$(security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null || true)"
+printf '%s\n' "$FINAL_IDS"
 
-if ! security find-identity -v -p codesigning "$KEYCHAIN" | grep -Fq "\"$CERT_NAME\""; then
+if ! grep -Fq "\"$CERT_NAME\"" <<<"$FINAL_IDS"; then
     echo "Error: '$CERT_NAME' was not registered as a valid codesigning identity." >&2
     exit 1
 fi

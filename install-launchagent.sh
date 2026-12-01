@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    echo "Error: Do not run install-launchagent.sh with sudo; LaunchAgents must run in your GUI user session." >&2
+    exit 1
+fi
+
 LABEL="io.github.ddangjin.dooray-board"
 PLIST_PATH="$HOME/Library/LaunchAgents/${LABEL}.plist"
 APP_BIN="/Applications/DoorayBoard.app/Contents/MacOS/DoorayBoard"
@@ -46,7 +51,19 @@ EOF
 launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
 pkill -x DoorayBoard 2>/dev/null || true
 sleep 0.5
-launchctl bootstrap "gui/${UID_NUM}" "$PLIST_PATH"
+
+BOOTSTRAPPED=0
+for attempt in 1 2 3; do
+    if launchctl bootstrap "gui/${UID_NUM}" "$PLIST_PATH" 2>/dev/null; then
+        BOOTSTRAPPED=1
+        break
+    fi
+    sleep 0.5
+done
+if [[ "$BOOTSTRAPPED" -ne 1 ]]; then
+    launchctl bootstrap "gui/${UID_NUM}" "$PLIST_PATH"
+fi
+
 launchctl kickstart -k "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
 
 echo "Installed and started LaunchAgent: $PLIST_PATH"

@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    echo "Error: Do not run uninstall.sh with sudo; run as your normal macOS user." >&2
+    exit 1
+fi
+
 LABEL="io.github.ddangjin.dooray-board"
 PLIST_PATH="$HOME/Library/LaunchAgents/${LABEL}.plist"
 APP_DIR="/Applications/DoorayBoard.app"

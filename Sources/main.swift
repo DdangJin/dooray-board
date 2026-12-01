@@ -1721,12 +1721,18 @@ private final class ToastCardView: NSView {
         onHoverChanged?(false)
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {}
+
     override func mouseUp(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         if bounds.contains(pt) {
             onActivate?()
         }
     }
+
+    override func rightMouseDown(with event: NSEvent) {}
 
     override func rightMouseUp(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
@@ -1790,6 +1796,13 @@ final class ToastPanel: NSPanel {
         buildUI()
     }
 
+    private static func displayBodyText(for notification: DoorayNotification) -> String {
+        if let sender = notification.sender, !sender.isEmpty {
+            return notification.cleanBody.isEmpty ? sender : "\(sender): \(notification.cleanBody)"
+        }
+        return notification.cleanBody
+    }
+
     private static func measureHeight(for notification: DoorayNotification) -> CGFloat {
         let textWidth = cardWidth - 14 - 38 - 12 - 14
         var contentHeight: CGFloat = 14 + 20 // top padding + title row
@@ -1798,9 +1811,10 @@ final class ToastPanel: NSPanel {
             contentHeight += 2 + 16
         }
 
-        if !notification.body.isEmpty {
+        let bodyText = displayBodyText(for: notification)
+        if !bodyText.isEmpty {
             let bodyFont = NSFont.systemFont(ofSize: 13, weight: .regular)
-            let rect = (notification.body as NSString).boundingRect(
+            let rect = (bodyText as NSString).boundingRect(
                 with: NSSize(width: textWidth, height: 60),
                 options: [.usesLineFragmentOrigin, .usesFontLeading],
                 attributes: [.font: bodyFont]
@@ -1930,7 +1944,31 @@ final class ToastPanel: NSPanel {
             closeButton.heightAnchor.constraint(equalToConstant: 18),
         ])
 
-        let headerRow = NSStackView(views: [titleLabel, timeLabel, closeButton])
+        var headerViews: [NSView] = []
+        if notification.priority.isHighPriority, let badgeText = notification.priority.badgeText {
+            let badgeBox = NSView()
+            badgeBox.translatesAutoresizingMaskIntoConstraints = false
+            badgeBox.wantsLayer = true
+            badgeBox.layer?.cornerRadius = 5
+            badgeBox.layer?.backgroundColor = (notification.priority == .mention ? NSColor.systemOrange : NSColor.systemBlue).cgColor
+            let badgeLbl = NSTextField(labelWithString: badgeText)
+            badgeLbl.translatesAutoresizingMaskIntoConstraints = false
+            badgeLbl.font = NSFont.systemFont(ofSize: 9.5, weight: .bold)
+            badgeLbl.textColor = .white
+            badgeBox.addSubview(badgeLbl)
+            NSLayoutConstraint.activate([
+                badgeLbl.leadingAnchor.constraint(equalTo: badgeBox.leadingAnchor, constant: 5),
+                badgeLbl.trailingAnchor.constraint(equalTo: badgeBox.trailingAnchor, constant: -5),
+                badgeLbl.topAnchor.constraint(equalTo: badgeBox.topAnchor, constant: 1.5),
+                badgeLbl.bottomAnchor.constraint(equalTo: badgeBox.bottomAnchor, constant: -1.5),
+            ])
+            badgeBox.setContentHuggingPriority(.required, for: .horizontal)
+            badgeBox.setContentCompressionResistancePriority(.required, for: .horizontal)
+            headerViews.append(badgeBox)
+        }
+        headerViews.append(contentsOf: [titleLabel, timeLabel, closeButton])
+
+        let headerRow = NSStackView(views: headerViews)
         headerRow.orientation = .horizontal
         headerRow.alignment = .centerY
         headerRow.spacing = 6
@@ -1946,8 +1984,9 @@ final class ToastPanel: NSPanel {
             stackViews.append(subtitleLabel)
         }
 
-        if !notification.body.isEmpty {
-            let bodyLabel = NSTextField(wrappingLabelWithString: notification.body)
+        let bodyText = ToastPanel.displayBodyText(for: notification)
+        if !bodyText.isEmpty {
+            let bodyLabel = NSTextField(wrappingLabelWithString: bodyText)
             bodyLabel.font = NSFont.systemFont(ofSize: 13, weight: .regular)
             bodyLabel.textColor = .labelColor.withAlphaComponent(0.92)
             bodyLabel.usesSingleLineMode = false
@@ -2314,11 +2353,109 @@ private final class PillActionButton: NSView {
         isHovered = false
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func mouseDown(with event: NSEvent) {}
+
     override func mouseUp(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         if bounds.contains(pt) {
             onTap?()
         }
+    }
+}
+
+private final class ClickableAttachmentBox: NSView {
+    private let isPrimary: Bool
+    private var trackingArea: NSTrackingArea?
+    private var isHovered = false {
+        didSet { updateAppearance() }
+    }
+
+    var onTap: (() -> Void)? {
+        didSet {
+            window?.invalidateCursorRects(for: self)
+            updateAppearance()
+        }
+    }
+
+    init(isPrimary: Bool) {
+        self.isPrimary = isPrimary
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.masksToBounds = true
+        updateAppearance()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func updateAppearance() {
+        let canOpen = (onTap != nil)
+        layer?.backgroundColor = NSColor.white.withAlphaComponent(
+            (canOpen && isHovered) ? 0.14 : (isPrimary ? 0.08 : 0.05)
+        ).cgColor
+        layer?.borderWidth = 1.0
+        layer?.borderColor = (canOpen && isHovered)
+            ? NSColor.systemBlue.withAlphaComponent(0.65).cgColor
+            : NSColor.white.withAlphaComponent(0.10).cgColor
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { onTap != nil }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if onTap != nil {
+            addCursorRect(bounds, cursor: .pointingHand)
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        if onTap != nil { isHovered = true }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        isHovered = false
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if onTap == nil {
+            super.mouseDown(with: event)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt), let onTap {
+            onTap()
+            return
+        }
+        super.mouseUp(with: event)
     }
 }
 
@@ -2334,7 +2471,6 @@ private final class BoardCardView: NSView {
     private var trackingArea: NSTrackingArea?
     private var closeButton: PillActionButton!
     private var muteButton: PillActionButton!
-    private var attachmentLinkTargets: [(view: NSView, url: URL)] = []
     let timeLabel = NSTextField(labelWithString: "")
 
     private var isHovered = false {
@@ -2636,14 +2772,7 @@ private final class BoardCardView: NSView {
         isPrimary: Bool,
         messageCount: Int
     ) -> NSView {
-        let container = NSView()
-        container.translatesAutoresizingMaskIntoConstraints = false
-        container.wantsLayer = true
-        container.layer?.cornerRadius = 8
-        container.layer?.masksToBounds = true
-        container.layer?.backgroundColor = NSColor.white.withAlphaComponent(isPrimary ? 0.08 : 0.05).cgColor
-        container.layer?.borderWidth = 1.0
-        container.layer?.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        let container = ClickableAttachmentBox(isPrimary: isPrimary)
 
         let accentBar = NSView()
         accentBar.translatesAutoresizingMaskIntoConstraints = false
@@ -2754,7 +2883,9 @@ private final class BoardCardView: NSView {
 
         if let linkURL {
             container.toolTip = "클릭하여 브라우저에서 열기: \(linkURL.absoluteString)"
-            attachmentLinkTargets.append((view: container, url: linkURL))
+            container.onTap = { [weak self] in
+                self?.onOpenAttachmentLink(linkURL)
+            }
         }
 
         return container
@@ -2870,6 +3001,10 @@ private final class BoardCardView: NSView {
         isHovered = false
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {}
+
     override func mouseUp(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         let closeRect = convert(closeButton.bounds, from: closeButton)
@@ -2877,17 +3012,12 @@ private final class BoardCardView: NSView {
         if closeRect.contains(pt) || muteRect.contains(pt) {
             return
         }
-        for target in attachmentLinkTargets {
-            let targetRect = convert(target.view.bounds, from: target.view)
-            if targetRect.contains(pt) {
-                onOpenAttachmentLink(target.url)
-                return
-            }
-        }
         if bounds.contains(pt) {
             onActivate()
         }
     }
+
+    override func rightMouseDown(with event: NSEvent) {}
 
     override func rightMouseUp(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
@@ -3031,6 +3161,10 @@ private final class BotTickerBarView: NSView {
         isHovered = false
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {}
+
     override func mouseUp(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         let closeRect = convert(closeButton.bounds, from: closeButton)
@@ -3042,6 +3176,8 @@ private final class BotTickerBarView: NSView {
         }
     }
 
+    override func rightMouseDown(with event: NSEvent) {}
+
     override func rightMouseUp(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         if bounds.contains(pt) {
@@ -3051,16 +3187,66 @@ private final class BotTickerBarView: NSView {
 }
 
 private final class ClickablePillView: NSView {
+    private var trackingArea: NSTrackingArea?
+    private var isHovered = false {
+        didSet { updateHoverBorder() }
+    }
+
     var onTap: (() -> Void)? {
         didSet {
             window?.invalidateCursorRects(for: self)
+            updateHoverBorder()
         }
     }
+
+    private func updateHoverBorder() {
+        wantsLayer = true
+        if onTap != nil && isHovered {
+            layer?.borderWidth = 1.0
+            layer?.borderColor = NSColor.white.withAlphaComponent(0.45).cgColor
+        } else {
+            layer?.borderWidth = 0
+            layer?.borderColor = nil
+        }
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { onTap != nil }
 
     override func resetCursorRects() {
         super.resetCursorRects()
         if onTap != nil {
             addCursorRect(bounds, cursor: .pointingHand)
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        if onTap != nil { isHovered = true }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        isHovered = false
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if onTap == nil {
+            super.mouseDown(with: event)
         }
     }
 
@@ -3105,11 +3291,11 @@ final class DedicatedBoardPanel: NSPanel {
     private let headerView = NSView()
     private let statusPill = ClickablePillView()
     private let statusPillLabel = NSTextField(labelWithString: "")
-    private let pausedPill = NSView()
+    private let pausedPill = ClickablePillView()
     private let pausedPillLabel = NSTextField(labelWithString: "")
     private let priorityPill = NSView()
     private let priorityPillLabel = NSTextField(labelWithString: "")
-    private let filterPill = NSView()
+    private let filterPill = ClickablePillView()
     private let filterPillLabel = NSTextField(labelWithString: "")
     private let headerClockLabel = NSTextField(labelWithString: "")
     private var displayButton: PillActionButton!
@@ -3131,6 +3317,8 @@ final class DedicatedBoardPanel: NSPanel {
     var onPromptCustomDisplay: (() -> Void)?
     var onOpenSettingsMenu: ((NSView) -> Void)?
     var onOpenFullDiskAccess: (() -> Void)?
+    var onTogglePause: (() -> Void)?
+    var onResetFilterToAll: (() -> Void)?
     var onClearAll: (() -> Void)?
 
     override var canBecomeKey: Bool { false }
@@ -3485,11 +3673,17 @@ final class DedicatedBoardPanel: NSPanel {
 
         if Preferences.shared.isPaused {
             pausedPill.isHidden = false
+            pausedPill.onTap = { [weak self] in
+                self?.onTogglePause?()
+            }
+            pausedPill.toolTip = "클릭하여 알림 재개"
             pausedPill.layer?.backgroundColor = NSColor.systemYellow.withAlphaComponent(0.26).cgColor
             pausedPillLabel.textColor = NSColor.systemYellow
             pausedPillLabel.stringValue = "⏸ 일시정지됨"
         } else {
             pausedPill.isHidden = true
+            pausedPill.onTap = nil
+            pausedPill.toolTip = nil
         }
 
         let highCount = groups.filter { $0.highestPriority.isHighPriority }.count
@@ -3505,11 +3699,17 @@ final class DedicatedBoardPanel: NSPanel {
 
         if Preferences.shared.filterMode == .dmAndMentionOnly {
             filterPill.isHidden = false
+            filterPill.onTap = { [weak self] in
+                self?.onResetFilterToAll?()
+            }
+            filterPill.toolTip = "클릭하여 전체 알림 보기로 전환"
             filterPill.layer?.backgroundColor = NSColor.systemPurple.withAlphaComponent(0.45).cgColor
             filterPillLabel.textColor = .white
             filterPillLabel.stringValue = "DM·멘션 집중"
         } else {
             filterPill.isHidden = true
+            filterPill.onTap = nil
+            filterPill.toolTip = nil
         }
     }
 
@@ -3632,7 +3832,7 @@ final class DedicatedBoardPanel: NSPanel {
             statusMsg = "알림 감시 오류: \(msg)"
             statusColor = NSColor.systemRed
         } else if Preferences.shared.isPaused {
-            statusMsg = "알림이 일시정지되었습니다 (⚙ 설정에서 재개)"
+            statusMsg = "알림이 일시정지되었습니다"
             statusColor = NSColor.systemYellow
         } else if Preferences.shared.filterMode == .dmAndMentionOnly {
             statusMsg = "1:1 DM · @멘션 알림 대기 중"
@@ -3665,6 +3865,24 @@ final class DedicatedBoardPanel: NSPanel {
                 }
             )
             stackViews.append(fdaButton)
+        } else if Preferences.shared.isPaused {
+            let resumeButton = PillActionButton(
+                title: "알림 재개",
+                leadingSymbol: "play.fill",
+                fontSize: 13,
+                iconSize: 12,
+                height: 32,
+                horizontalPadding: 14,
+                cornerRadius: 10,
+                baseAlpha: 0.20,
+                hoverAlpha: 0.32,
+                borderAlpha: 0.38,
+                toolTip: "일시정지 해제 및 알림 감시 재개",
+                onTap: { [weak self] in
+                    self?.onTogglePause?()
+                }
+            )
+            stackViews.append(resumeButton)
         }
 
         let stack = NSStackView(views: stackViews)
@@ -3674,7 +3892,7 @@ final class DedicatedBoardPanel: NSPanel {
         stack.spacing = 8
         stack.setCustomSpacing(12, after: iconView)
         stack.setCustomSpacing(16, after: dateLbl)
-        if watcherStatus.isPermissionDenied {
+        if watcherStatus.isPermissionDenied || Preferences.shared.isPaused {
             stack.setCustomSpacing(14, after: subtitleLbl)
         }
 
@@ -3842,6 +4060,8 @@ final class ToastManager {
     var onPromptCustomDisplayRequested: (() -> Void)?
     var onOpenSettingsMenuRequested: ((NSView) -> Void)?
     var onOpenFullDiskAccessRequested: (() -> Void)?
+    var onTogglePauseRequested: (() -> Void)?
+    var onResetFilterToAllRequested: (() -> Void)?
 
     var activeCount: Int { activePanels.count + boardGroups.count }
 
@@ -3899,6 +4119,12 @@ final class ToastManager {
         }
         panel.onOpenFullDiskAccess = { [weak self] in
             self?.onOpenFullDiskAccessRequested?()
+        }
+        panel.onTogglePause = { [weak self] in
+            self?.onTogglePauseRequested?()
+        }
+        panel.onResetFilterToAll = { [weak self] in
+            self?.onResetFilterToAllRequested?()
         }
         panel.onClearAll = { [weak self] in
             self?.clearBoard()
@@ -4444,6 +4670,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toastManager.onOpenFullDiskAccessRequested = { [weak self] in
             self?.openFullDiskAccessSettings()
         }
+        toastManager.onTogglePauseRequested = { [weak self] in
+            self?.togglePause()
+        }
+        toastManager.onResetFilterToAllRequested = { [weak self] in
+            self?.resetFilterToAll()
+        }
         toastManager.ensureBoardVisibleIfNeeded()
 
         watcher.onStatusChange = { [weak self] status in
@@ -4917,6 +5149,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Preferences.shared.filterMode = mode
         toastManager.applyFilterChanges()
         logMessage("[app] filterMode = \(mode.rawValue)")
+    }
+
+    private func resetFilterToAll() {
+        Preferences.shared.filterMode = .priorityAll
+        toastManager.applyFilterChanges()
+        logMessage("[app] filterMode = priorityAll (via board pill)")
     }
 
     @objc private func toggleChannelMention() {

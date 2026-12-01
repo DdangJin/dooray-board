@@ -56,7 +56,8 @@ if [[ -f "$DOORAY_ICON" ]]; then
     cp -f "$DOORAY_ICON" "$RES_DIR/AppIcon.icns"
 fi
 
-if security find-identity -v -p codesigning | grep -Fq "\"$SIGN_IDENTITY\""; then
+CODESIGN_IDS="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+if grep -Fq "\"$SIGN_IDENTITY\"" <<<"$CODESIGN_IDS"; then
     codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"
     echo "Signed with certificate: $SIGN_IDENTITY"
 else
