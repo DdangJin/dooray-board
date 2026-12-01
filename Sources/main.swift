@@ -1,0 +1,5190 @@
+import AppKit
+import Foundation
+import SQLite3
+
+// MARK: - Logging
+
+private let logDateFormatter: DateFormatter = {
+    let df = DateFormatter()
+    df.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+    df.locale = Locale(identifier: "en_US_POSIX")
+    return df
+}()
+
+private let toastTimeFormatter: DateFormatter = {
+    let df = DateFormatter()
+    df.dateFormat = "HH:mm"
+    df.locale = Locale(identifier: "ko_KR")
+    return df
+}()
+
+func logMessage(_ message: String) {
+    let ts = logDateFormatter.string(from: Date())
+    print("[\(ts)] \(message)")
+    fflush(stdout)
+}
+
+private func rotateAppLogIfNeeded() {
+    let path = Constants.appLogFilePath
+    let maxBytes: UInt64 = 5 * 1024 * 1024
+    let keepBytes: Int = 256 * 1024
+    var st = stat()
+    guard stat(path, &st) == 0 else { return }
+    let size = UInt64(max(0, st.st_size))
+    guard size > maxBytes else { return }
+
+    guard let fh = FileHandle(forUpdatingAtPath: path) else { return }
+    defer { try? fh.close() }
+    do {
+        let offset = size - UInt64(keepBytes)
+        try fh.seek(toOffset: offset)
+        let tailData = try fh.readToEnd() ?? Data()
+        try fh.truncate(atOffset: 0)
+        try fh.seek(toOffset: 0)
+        try fh.write(contentsOf: tailData)
+        logMessage("[app] trimmed app log from \(size) bytes to \(tailData.count) bytes")
+    } catch {
+        logMessage("[app] failed to rotate app log: \(error)")
+    }
+}
+
+// MARK: - Constants & Preferences
+
+private enum Constants {
+    static let bundleID = "io.github.ddangjin.dooray-board"
+    static let appVersion = "1.1.0"
+    static let testNotificationName = Notification.Name("io.github.ddangjin.dooray-board.test")
+    static let clearNotificationName = Notification.Name("io.github.ddangjin.dooray-board.clear")
+    static let simulateReadNotificationName = Notification.Name("io.github.ddangjin.dooray-board.simulate-read")
+    static let doorayBundleID = "com.dooray.messenger"
+    static let doorayAppPath = "/Applications/Dooray Messenger.app"
+    static let doorayConfigPath = NSHomeDirectory() + "/Library/Application Support/Dooray Messenger/config.json"
+    static let doorayCookieDBPath = NSHomeDirectory() + "/Library/Application Support/Dooray Messenger/Cookies"
+    static let doorayLogDirPath = NSHomeDirectory() + "/Library/Logs/Dooray Messenger"
+    static let doorayLogFilePath = NSHomeDirectory() + "/Library/Logs/Dooray Messenger/log.log"
+    static let appLogFilePath = NSHomeDirectory() + "/Library/Logs/dooray-board.log"
+    static let lockFilePath = "/tmp/dooray-board.lock"
+}
+
+enum DisplayStyle: String, CaseIterable {
+    case dedicatedBoard
+    case banner
+
+    var displayTitle: String {
+        switch self {
+        case .dedicatedBoard: return "전용 보드 (항상 표시)"
+        case .banner: return "배너 (자동 닫힘)"
+        }
+    }
+}
+
+enum FilterMode: String, CaseIterable {
+    case priorityAll
+    case dmAndMentionOnly
+
+    var displayTitle: String {
+        switch self {
+        case .priorityAll: return "우선순위 정렬 (전체)"
+        case .dmAndMentionOnly: return "DM · 멘션만 표시"
+        }
+    }
+}
+
+enum ToastPosition: String, CaseIterable {
+    case topRight
+    case topLeft
+    case bottomRight
+    case topCenter
+
+    var displayTitle: String {
+        switch self {
+        case .topRight: return "우상단"
+        case .topLeft: return "좌상단"
+        case .bottomRight: return "우하단"
+        case .topCenter: return "중앙 상단"
+        }
+    }
+}
+
+final class Preferences {
+    static let shared = Preferences()
+
+    private let defaults = UserDefaults.standard
+
+    private enum Keys {
+        static let displayStyle = "displayStyle"
+        static let filterMode = "filterMode"
+        static let includeChannelMention = "includeChannelMention"
+        static let mentionKeywords = "mentionKeywords"
+        static let mutedTitles = "mutedTitles"
+        static let cachedTitleToChannelId = "cachedTitleToChannelId"
+        static let doorayMemberId = "doorayMemberId"
+        static let targetDisplayName = "targetDisplayName"
+        static let toastDuration = "toastDuration"
+        static let toastPosition = "toastPosition"
+        static let isPaused = "isPaused"
+    }
+
+    var cliDisplayOverride: String?
+
+    private init() {}
+
+    var displayStyle: DisplayStyle {
+        get {
+            guard let raw = defaults.string(forKey: Keys.displayStyle) else {
+                return .dedicatedBoard
+            }
+            if raw == "fullScreen" {
+                return .dedicatedBoard
+            }
+            return DisplayStyle(rawValue: raw) ?? .dedicatedBoard
+        }
+        set {
+            defaults.set(newValue.rawValue, forKey: Keys.displayStyle)
+        }
+    }
+
+    var filterMode: FilterMode {
+        get {
+            guard let raw = defaults.string(forKey: Keys.filterMode),
+                  let mode = FilterMode(rawValue: raw) else {
+                return .priorityAll
+            }
+            return mode
+        }
+        set {
+            defaults.set(newValue.rawValue, forKey: Keys.filterMode)
+        }
+    }
+
+    var includeChannelMention: Bool {
+        get { defaults.bool(forKey: Keys.includeChannelMention) }
+        set { defaults.set(newValue, forKey: Keys.includeChannelMention) }
+    }
+
+    var mentionKeywords: [String] {
+        get {
+            if let arr = defaults.stringArray(forKey: Keys.mentionKeywords) {
+                return arr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            }
+            return []
+        }
+        set {
+            let cleaned = newValue.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            defaults.set(cleaned, forKey: Keys.mentionKeywords)
+        }
+    }
+
+    var mutedTitles: Set<String> {
+        get {
+            Set(defaults.stringArray(forKey: Keys.mutedTitles) ?? [])
+        }
+        set {
+            defaults.set(Array(newValue).sorted(), forKey: Keys.mutedTitles)
+        }
+    }
+
+    func muteTitle(_ title: String) {
+        var set = mutedTitles
+        set.insert(title)
+        mutedTitles = set
+    }
+
+    func unmuteTitle(_ title: String) {
+        var set = mutedTitles
+        set.remove(title)
+        mutedTitles = set
+    }
+
+    func isMuted(_ title: String) -> Bool {
+        mutedTitles.contains(title)
+    }
+
+    var cachedTitleToChannelId: [String: String] {
+        get {
+            (defaults.dictionary(forKey: Keys.cachedTitleToChannelId) as? [String: String]) ?? [:]
+        }
+        set {
+            defaults.set(newValue, forKey: Keys.cachedTitleToChannelId)
+        }
+    }
+
+    var doorayMemberId: String? {
+        get { defaults.string(forKey: Keys.doorayMemberId) }
+        set { defaults.set(newValue, forKey: Keys.doorayMemberId) }
+    }
+
+    var targetDisplayName: String {
+        get {
+            if let cliDisplayOverride, !cliDisplayOverride.isEmpty {
+                return cliDisplayOverride
+            }
+            if let saved = defaults.string(forKey: Keys.targetDisplayName), !saved.isEmpty {
+                return saved
+            }
+            return ScreenResolver.defaultDisplayName()
+        }
+        set {
+            cliDisplayOverride = nil
+            defaults.set(newValue, forKey: Keys.targetDisplayName)
+        }
+    }
+
+    var toastDuration: Double {
+        get {
+            if defaults.object(forKey: Keys.toastDuration) == nil {
+                return 6.0
+            }
+            return defaults.double(forKey: Keys.toastDuration)
+        }
+        set {
+            defaults.set(newValue, forKey: Keys.toastDuration)
+        }
+    }
+
+    var toastPosition: ToastPosition {
+        get {
+            guard let raw = defaults.string(forKey: Keys.toastPosition),
+                  let pos = ToastPosition(rawValue: raw) else {
+                return .topRight
+            }
+            return pos
+        }
+        set {
+            defaults.set(newValue.rawValue, forKey: Keys.toastPosition)
+        }
+    }
+
+    var isPaused: Bool {
+        get { defaults.bool(forKey: Keys.isPaused) }
+        set { defaults.set(newValue, forKey: Keys.isPaused) }
+    }
+}
+
+// MARK: - Models, Parsing & Classification
+
+enum NotificationPriority: Int, Comparable {
+    case mention = 0
+    case dm = 1
+    case group = 2
+    case bot = 3
+
+    static func < (lhs: NotificationPriority, rhs: NotificationPriority) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+
+    var isHighPriority: Bool {
+        self == .mention || self == .dm
+    }
+
+    var badgeText: String? {
+        switch self {
+        case .mention: return "@멘션"
+        case .dm: return "DM"
+        case .group: return nil
+        case .bot: return "BOT"
+        }
+    }
+
+    var logLabel: String {
+        switch self {
+        case .mention: return "mention"
+        case .dm: return "dm"
+        case .group: return "group"
+        case .bot: return "bot"
+        }
+    }
+}
+
+enum DoorayTextNormalizer {
+    private static let mentionLinkRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\[(@[^\]]+)\]\(dooray://[^)]+\)"#,
+        options: []
+    )
+
+    static func normalizeMentions(_ raw: String) -> String {
+        guard let regex = mentionLinkRegex else { return raw }
+        let range = NSRange(raw.startIndex..<raw.endIndex, in: raw)
+        return regex.stringByReplacingMatches(in: raw, options: [], range: range, withTemplate: "$1")
+    }
+}
+
+enum MessageParser {
+    static func parse(body: String) -> (sender: String?, cleanBody: String) {
+        let normalizedBody = DoorayTextNormalizer.normalizeMentions(body)
+        let rawLines = normalizedBody
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+
+        var sender: String?
+        var bodyLines: [String] = []
+
+        for (index, rawLine) in rawLines.enumerated() {
+            var line = rawLine
+            if index == 0, let extracted = extractSenderPrefix(from: line) {
+                sender = extracted.sender
+                line = extracted.remainder
+            }
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            // Strip markdown code fence lines such as ``` or ```json
+            if trimmed.hasPrefix("```") {
+                continue
+            }
+            if trimmed.isEmpty {
+                if let last = bodyLines.last, !last.isEmpty {
+                    bodyLines.append("")
+                }
+            } else {
+                bodyLines.append(line.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+        }
+
+        while bodyLines.first?.isEmpty == true { bodyLines.removeFirst() }
+        while bodyLines.last?.isEmpty == true { bodyLines.removeLast() }
+
+        let cleaned = bodyLines.joined(separator: "\n")
+        return (sender, cleaned.isEmpty ? normalizedBody.trimmingCharacters(in: .whitespacesAndNewlines) : cleaned)
+    }
+
+    private static func extractSenderPrefix(from firstLine: String) -> (sender: String, remainder: String)? {
+        guard let colonRange = firstLine.range(of: ": ") else { return nil }
+        let candidate = String(firstLine[..<colonRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+        guard !candidate.isEmpty, candidate.count <= 30 else { return nil }
+        let lower = candidate.lowercased()
+        if lower.contains("http") || candidate.contains("//") || candidate.contains("[") {
+            return nil
+        }
+        // Avoid clock timestamps like "14:00: ..."
+        let digitsAndColons = CharacterSet(charactersIn: "0123456789:")
+        if candidate.unicodeScalars.allSatisfy({ digitsAndColons.contains($0) }) {
+            return nil
+        }
+        let remainder = String(firstLine[colonRange.upperBound...])
+        return (candidate, remainder)
+    }
+}
+
+enum NotificationClassifier {
+    private static let pureBotTitles: Set<String> = [
+        "Dooray! News",
+    ]
+
+    private static let botSenderKeywords: [String] = [
+        "dooray!",
+        "watchdog",
+        "webhook",
+        "github",
+        "gitlab",
+        "jenkins",
+        "grafana",
+        "sentry",
+        "datadog",
+        "pagerduty",
+        "prometheus",
+        "alertmanager",
+    ]
+
+    static func containsMentionKeyword(in text: String) -> Bool {
+        let lower = text.lowercased()
+        for kw in Preferences.shared.mentionKeywords {
+            let trimmed = kw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && lower.contains(trimmed.lowercased()) {
+                return true
+            }
+        }
+        if Preferences.shared.includeChannelMention {
+            if lower.contains("@channel") || lower.contains("@all") {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func classify(title: String, rawBody: String, parsedSender: String?) -> NotificationPriority {
+        // 1. Direct mention check (highest priority, even inside Dooray! News)
+        if containsMentionKeyword(in: rawBody) {
+            return .mention
+        }
+
+        // 2. Pure bot feeds or bot senders
+        if pureBotTitles.contains(title) {
+            return .bot
+        }
+        if let sender = parsedSender {
+            let lowerSender = sender.lowercased()
+            if botSenderKeywords.contains(where: { lowerSender == $0 || lowerSender.contains($0) }) {
+                return .bot
+            }
+            if lowerSender.contains("bot") || lowerSender.contains("alarm") || lowerSender.contains("alert") || lowerSender.contains("notify") || lowerSender.contains("hook") {
+                return .bot
+            }
+            return .group
+        }
+
+        // 3. No sender prefix -> 1:1 DM (unless title clearly looks like a bot feed)
+        let lowerTitle = title.lowercased()
+        if lowerTitle.contains("alert") || lowerTitle.contains("alarm") || lowerTitle.contains("watchdog") || lowerTitle.contains("monitoring") || lowerTitle.hasSuffix(" bot") {
+            return .bot
+        }
+        return .dm
+    }
+}
+
+struct NotificationAttachment: Equatable {
+    let title: String?
+    let text: String?
+    let titleLink: String?
+    let colorHex: String?
+
+    var hasContent: Bool {
+        !(title ?? "").isEmpty || !(text ?? "").isEmpty
+    }
+}
+
+extension NSColor {
+    static func fromDoorayColor(_ raw: String?) -> NSColor {
+        let fallback = NSColor(calibratedRed: 0.416, green: 0.490, blue: 0.816, alpha: 1.0) // #6a7dd0
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return fallback
+        }
+        switch trimmed.lowercased() {
+        case "red", "danger": return .systemRed
+        case "orange", "warning": return .systemOrange
+        case "yellow": return .systemYellow
+        case "green", "good": return .systemGreen
+        case "blue", "info": return .systemBlue
+        case "purple": return .systemPurple
+        case "gray", "grey": return .systemGray
+        default: break
+        }
+        let hex = trimmed.hasPrefix("#") ? String(trimmed.dropFirst()) : trimmed
+        guard hex.count == 6, let value = UInt64(hex, radix: 16) else {
+            return fallback
+        }
+        let r = CGFloat((value >> 16) & 0xFF) / 255.0
+        let g = CGFloat((value >> 8) & 0xFF) / 255.0
+        let b = CGFloat(value & 0xFF) / 255.0
+        return NSColor(calibratedRed: r, green: g, blue: b, alpha: 1.0)
+    }
+}
+
+struct DoorayNotification {
+    let id: UUID
+    let recId: Int64
+    let title: String
+    let subtitle: String?
+    let body: String
+    let sender: String?
+    let cleanBody: String
+    var priority: NotificationPriority
+    let deliveredDate: Date
+    let isTest: Bool
+    var channelId: String?
+    var attachment: NotificationAttachment?
+
+    init(
+        id: UUID = UUID(),
+        recId: Int64,
+        title: String,
+        subtitle: String?,
+        body: String,
+        deliveredDate: Date,
+        isTest: Bool,
+        channelId: String? = nil,
+        attachment: NotificationAttachment? = nil
+    ) {
+        self.id = id
+        self.recId = recId
+        self.title = title
+        self.subtitle = subtitle
+        self.body = body
+        let parsed = MessageParser.parse(body: body)
+        self.sender = parsed.sender
+        self.cleanBody = parsed.cleanBody
+        var resolvedPriority = NotificationClassifier.classify(title: title, rawBody: body, parsedSender: parsed.sender)
+        if let attachment, resolvedPriority != .mention {
+            let combined = [attachment.title ?? "", attachment.text ?? ""].joined(separator: "\n")
+            if NotificationClassifier.containsMentionKeyword(in: combined) {
+                resolvedPriority = .mention
+            }
+        }
+        self.priority = resolvedPriority
+        self.deliveredDate = deliveredDate
+        self.isTest = isTest
+        self.channelId = channelId
+        self.attachment = attachment
+    }
+}
+
+struct ChannelCardGroup {
+    let id: UUID
+    var channelId: String?
+    var title: String
+    var messages: [DoorayNotification]
+
+    var latestDate: Date { messages.first?.deliveredDate ?? Date() }
+    var highestPriority: NotificationPriority {
+        messages.map(\.priority).min() ?? .group
+    }
+    var containsOnlyTest: Bool {
+        messages.allSatisfy(\.isTest)
+    }
+
+    init(id: UUID = UUID(), channelId: String?, title: String, messages: [DoorayNotification]) {
+        self.id = id
+        self.channelId = channelId
+        self.title = title
+        self.messages = messages
+    }
+}
+
+enum WatcherStatus: Equatable {
+    case initializing
+    case watching(appId: Int64, lastRecId: Int64)
+    case appNotFound
+    case permissionDenied(rc: Int32)
+    case error(String)
+
+    var isPermissionDenied: Bool {
+        if case .permissionDenied = self { return true }
+        return false
+    }
+
+    var isHealthy: Bool {
+        if case .watching = self { return true }
+        return false
+    }
+
+    var menuDescription: String {
+        switch self {
+        case .initializing:
+            return "두레이 알림 감시 초기화 중..."
+        case .watching:
+            return "두레이 알림 감시 중"
+        case .appNotFound:
+            return "두레이 앱 알림 기록 대기 중"
+        case .permissionDenied(let rc):
+            return "⚠️ 전체 디스크 접근 권한 필요 (rc=\(rc))"
+        case .error(let msg):
+            return "⚠️ 감시 오류: \(msg)"
+        }
+    }
+}
+
+// MARK: - Screen Resolver
+
+final class ScreenResolver {
+    static func defaultDisplayName() -> String {
+        NSScreen.screens.dropFirst().first?.localizedName
+            ?? NSScreen.screens.first?.localizedName
+            ?? "Built-in Retina Display"
+    }
+
+    static func resolveTargetScreen(named targetName: String) -> NSScreen? {
+        let screens = NSScreen.screens
+        if let exact = screens.first(where: { $0.localizedName == targetName }) {
+            return exact
+        }
+        if let partial = screens.first(where: { $0.localizedName.localizedCaseInsensitiveContains(targetName) }) {
+            return partial
+        }
+        return nil
+    }
+}
+
+// MARK: - UserNoted Watcher
+
+private struct StatSnapshot: Equatable {
+    let exists: Bool
+    let mtimeSec: Int
+    let mtimeNsec: Int
+    let size: Int64
+    let inode: UInt64
+
+    static func capture(path: String) -> StatSnapshot {
+        var st = stat()
+        if stat(path, &st) != 0 {
+            return StatSnapshot(exists: false, mtimeSec: 0, mtimeNsec: 0, size: 0, inode: 0)
+        }
+        return StatSnapshot(
+            exists: true,
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec,
+            size: st.st_size,
+            inode: st.st_ino
+        )
+    }
+}
+
+private struct FileSignature: Equatable {
+    let db: StatSnapshot
+    let wal: StatSnapshot
+
+    static func capture(dbPath: String, walPath: String) -> FileSignature {
+        FileSignature(
+            db: StatSnapshot.capture(path: dbPath),
+            wal: StatSnapshot.capture(path: walPath)
+        )
+    }
+}
+
+final class UserNotedWatcher {
+    private let dbDirPath: String
+    private let dbPath: String
+    private let walPath: String
+
+    private let watchQueue = DispatchQueue(label: "io.github.ddangjin.dooray-board.watcher", qos: .utility)
+    private var dirSource: DispatchSourceFileSystemObject?
+    private var dirFD: Int32 = -1
+    private var pollTimer: DispatchSourceTimer?
+
+    private var lastSignature: FileSignature?
+    private var lastRetryDate: Date = .distantPast
+    private var initialized = false
+    private var appId: Int64?
+    private var lastSeenRecId: Int64 = 0
+
+    private(set) var status: WatcherStatus = .initializing {
+        didSet {
+            if status != oldValue {
+                logMessage("[watcher] status -> \(status)")
+                let currentStatus = status
+                DispatchQueue.main.async { [weak self] in
+                    self?.onStatusChange?(currentStatus)
+                }
+            }
+        }
+    }
+
+    private(set) var latestNotification: DoorayNotification?
+
+    var onNewNotifications: (([DoorayNotification]) -> Void)?
+    var onStatusChange: ((WatcherStatus) -> Void)?
+
+    init() {
+        let home = NSHomeDirectory()
+        self.dbDirPath = home + "/Library/Group Containers/group.com.apple.usernoted/db2"
+        self.dbPath = self.dbDirPath + "/db"
+        self.walPath = self.dbPath + "-wal"
+    }
+
+    func start() {
+        watchQueue.async { [weak self] in
+            guard let self else { return }
+            self.checkNow(force: true)
+            self.setupDirectoryWatcher()
+            self.setupPollTimer()
+        }
+    }
+
+    func stop() {
+        watchQueue.sync {
+            pollTimer?.cancel()
+            pollTimer = nil
+            dirSource?.cancel()
+            dirSource = nil
+            if dirFD >= 0 {
+                close(dirFD)
+                dirFD = -1
+            }
+        }
+    }
+
+    private func setupDirectoryWatcher() {
+        let fd = open(dbDirPath, O_EVTONLY)
+        guard fd >= 0 else {
+            logMessage("[watcher] unable to open db2 dir for kqueue watch (errno=\(errno)); relying on timer polling")
+            return
+        }
+        dirFD = fd
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .extend, .rename, .attrib],
+            queue: watchQueue
+        )
+        source.setEventHandler { [weak self] in
+            self?.checkNow(force: false)
+        }
+        source.setCancelHandler { [weak self] in
+            guard let self else { return }
+            if self.dirFD >= 0 {
+                close(self.dirFD)
+                self.dirFD = -1
+            }
+        }
+        dirSource = source
+        source.resume()
+    }
+
+    private func setupPollTimer() {
+        let timer = DispatchSource.makeTimerSource(queue: watchQueue)
+        timer.schedule(deadline: .now() + 0.5, repeating: 0.5, leeway: .milliseconds(100))
+        timer.setEventHandler { [weak self] in
+            self?.timerTick()
+        }
+        pollTimer = timer
+        timer.resume()
+    }
+
+    private func timerTick() {
+        if !status.isHealthy {
+            let now = Date()
+            if now.timeIntervalSince(lastRetryDate) >= 3.0 {
+                lastRetryDate = now
+                checkNow(force: true)
+                return
+            }
+        }
+        checkNow(force: false)
+    }
+
+    private func checkNow(force: Bool) {
+        let sig = FileSignature.capture(dbPath: dbPath, walPath: walPath)
+        if !force, let lastSignature, sig == lastSignature {
+            return
+        }
+        lastSignature = sig
+
+        // Pre-check POSIX readability to distinguish TCC denial cleanly
+        if access(dbPath, R_OK) != 0 {
+            let err = errno
+            if err == EPERM || err == EACCES {
+                status = .permissionDenied(rc: SQLITE_CANTOPEN)
+            } else {
+                status = .error("DB 파일 접근 실패 (errno=\(err))")
+            }
+            return
+        }
+
+        var db: OpaquePointer?
+        let openRC = sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY, nil)
+        guard openRC == SQLITE_OK, let db else {
+            let rc = openRC
+            if db != nil { sqlite3_close(db) }
+            if rc == SQLITE_CANTOPEN || rc == SQLITE_PERM || rc == SQLITE_AUTH {
+                status = .permissionDenied(rc: rc)
+            } else {
+                status = .error("SQLite open rc=\(rc)")
+            }
+            return
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 500)
+
+        // Resolve app_id if needed
+        let resolvedAppId: Int64
+        if let existing = appId {
+            resolvedAppId = existing
+        } else {
+            switch queryAppId(db: db) {
+            case .success(let found?):
+                appId = found
+                resolvedAppId = found
+            case .success(nil):
+                status = .appNotFound
+                return
+            case .failure(let err):
+                handleSQLiteError(err)
+                return
+            }
+        }
+
+        // First initialization: capture MAX(rec_id) without emitting old alerts
+        if !initialized {
+            switch queryMaxRecId(db: db, appId: resolvedAppId) {
+            case .success(let maxId):
+                lastSeenRecId = maxId
+                if let latest = queryLatestNotification(db: db, appId: resolvedAppId) {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.latestNotification = latest
+                    }
+                }
+                initialized = true
+                if self.dirSource == nil {
+                    self.setupDirectoryWatcher()
+                }
+                status = .watching(appId: resolvedAppId, lastRecId: lastSeenRecId)
+                logMessage("[watcher] DB access OK: app_id=\(resolvedAppId), initial lastSeenRecId=\(lastSeenRecId)")
+            case .failure(let err):
+                handleSQLiteError(err)
+            }
+            return
+        }
+
+        // Subsequent checks: guard against DB reset/compaction
+        switch queryMaxRecId(db: db, appId: resolvedAppId) {
+        case .success(let maxId):
+            if maxId < lastSeenRecId {
+                logMessage("[watcher] DB rec_id decreased (\(maxId) < \(lastSeenRecId)), resetting cursor")
+                lastSeenRecId = maxId
+                status = .watching(appId: resolvedAppId, lastRecId: lastSeenRecId)
+                return
+            }
+            if maxId == lastSeenRecId {
+                status = .watching(appId: resolvedAppId, lastRecId: lastSeenRecId)
+                return
+            }
+        case .failure(let err):
+            handleSQLiteError(err)
+            return
+        }
+
+        switch queryNewNotifications(db: db, appId: resolvedAppId, afterRecId: lastSeenRecId) {
+        case .success(let items):
+            if let last = items.last {
+                lastSeenRecId = max(lastSeenRecId, last.recId)
+            }
+            status = .watching(appId: resolvedAppId, lastRecId: lastSeenRecId)
+            guard !items.isEmpty else { return }
+
+            let capped = items.count > 20 ? Array(items.suffix(20)) : items
+            logMessage("[watcher] detected \(items.count) new Dooray notification(s), emitting \(capped.count)")
+            DispatchQueue.main.async { [weak self] in
+                if let last = capped.last {
+                    self?.latestNotification = last
+                }
+                self?.onNewNotifications?(capped)
+            }
+        case .failure(let err):
+            handleSQLiteError(err)
+        }
+    }
+
+    private enum SQLiteQueryError: Error {
+        case code(Int32, String)
+    }
+
+    private func handleSQLiteError(_ error: SQLiteQueryError) {
+        switch error {
+        case .code(let rc, let msg):
+            if rc == SQLITE_CANTOPEN || rc == SQLITE_PERM || rc == SQLITE_AUTH {
+                status = .permissionDenied(rc: rc)
+            } else if rc == SQLITE_BUSY || rc == SQLITE_LOCKED {
+                logMessage("[watcher] SQLite busy/locked (rc=\(rc)), will retry")
+            } else {
+                status = .error("SQLite rc=\(rc): \(msg)")
+            }
+        }
+    }
+
+    private func queryAppId(db: OpaquePointer) -> Result<Int64?, SQLiteQueryError> {
+        let sql = "SELECT app_id FROM app WHERE identifier = ? LIMIT 1"
+        var stmt: OpaquePointer?
+        let prepRC = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        guard prepRC == SQLITE_OK, let stmt else {
+            return .failure(.code(prepRC, String(cString: sqlite3_errmsg(db))))
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        Constants.doorayBundleID.withCString { cStr in
+            _ = sqlite3_bind_text(stmt, 1, cStr, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        }
+        let stepRC = sqlite3_step(stmt)
+        if stepRC == SQLITE_ROW {
+            return .success(sqlite3_column_int64(stmt, 0))
+        } else if stepRC == SQLITE_DONE {
+            return .success(nil)
+        } else {
+            return .failure(.code(stepRC, String(cString: sqlite3_errmsg(db))))
+        }
+    }
+
+    private func queryMaxRecId(db: OpaquePointer, appId: Int64) -> Result<Int64, SQLiteQueryError> {
+        let sql = "SELECT COALESCE(MAX(rec_id), 0) FROM record WHERE app_id = ?"
+        var stmt: OpaquePointer?
+        let prepRC = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        guard prepRC == SQLITE_OK, let stmt else {
+            return .failure(.code(prepRC, String(cString: sqlite3_errmsg(db))))
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_int64(stmt, 1, appId)
+        let stepRC = sqlite3_step(stmt)
+        if stepRC == SQLITE_ROW {
+            return .success(sqlite3_column_int64(stmt, 0))
+        } else {
+            return .failure(.code(stepRC, String(cString: sqlite3_errmsg(db))))
+        }
+    }
+
+    private func queryLatestNotification(db: OpaquePointer, appId: Int64) -> DoorayNotification? {
+        let sql = "SELECT rec_id, delivered_date, data FROM record WHERE app_id = ? ORDER BY rec_id DESC LIMIT 1"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return nil
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, appId)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return parseNotificationRow(stmt: stmt)
+    }
+
+    private func queryNewNotifications(db: OpaquePointer, appId: Int64, afterRecId: Int64) -> Result<[DoorayNotification], SQLiteQueryError> {
+        let sql = "SELECT rec_id, delivered_date, data FROM record WHERE app_id = ? AND rec_id > ? ORDER BY rec_id ASC"
+        var stmt: OpaquePointer?
+        let prepRC = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
+        guard prepRC == SQLITE_OK, let stmt else {
+            return .failure(.code(prepRC, String(cString: sqlite3_errmsg(db))))
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_int64(stmt, 1, appId)
+        sqlite3_bind_int64(stmt, 2, afterRecId)
+
+        var results: [DoorayNotification] = []
+        while true {
+            let stepRC = sqlite3_step(stmt)
+            if stepRC == SQLITE_ROW {
+                if let item = parseNotificationRow(stmt: stmt) {
+                    results.append(item)
+                }
+            } else if stepRC == SQLITE_DONE {
+                break
+            } else {
+                return .failure(.code(stepRC, String(cString: sqlite3_errmsg(db))))
+            }
+        }
+        return .success(results)
+    }
+
+    private func parseNotificationRow(stmt: OpaquePointer) -> DoorayNotification? {
+        let recId = sqlite3_column_int64(stmt, 0)
+        let deliveredSec = sqlite3_column_double(stmt, 1)
+        let deliveredDate = deliveredSec > 0 ? Date(timeIntervalSinceReferenceDate: deliveredSec) : Date()
+
+        guard let blobPtr = sqlite3_column_blob(stmt, 2) else {
+            return nil
+        }
+        let blobLen = Int(sqlite3_column_bytes(stmt, 2))
+        guard blobLen > 0 else { return nil }
+        let data = Data(bytes: blobPtr, count: blobLen)
+
+        do {
+            guard let plist = try PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+                  let req = plist["req"] as? [String: Any] else {
+                return nil
+            }
+            let rawTitle = (req["titl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = (rawTitle?.isEmpty == false) ? rawTitle! : "Dooray Messenger"
+            let rawSubtitle = (req["subt"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let subtitle = (rawSubtitle?.isEmpty == false) ? rawSubtitle : nil
+            let body = (req["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+            return DoorayNotification(
+                recId: recId,
+                title: title,
+                subtitle: subtitle,
+                body: body,
+                deliveredDate: deliveredDate,
+                isTest: false
+            )
+        } catch {
+            logMessage("[watcher] plist parse failed for rec_id=\(recId): \(error)")
+            return nil
+        }
+    }
+}
+
+// MARK: - Dooray Deep Link Resolver
+
+enum DoorayDeepLinkResolver {
+    private static let domainLock = NSLock()
+    private static var cachedDomain: String?
+
+    static func resolveDomain() -> String? {
+        domainLock.lock()
+        if let cached = cachedDomain, !cached.isEmpty {
+            domainLock.unlock()
+            return cached
+        }
+        domainLock.unlock()
+
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: Constants.doorayConfigPath)),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let domains = obj["tenantDomains"] as? [[String: Any]] else {
+            return nil
+        }
+
+        let resolved: String?
+        if let def = domains.first(where: { ($0["default"] as? Bool) == true }),
+           let domain = def["domain"] as? String, !domain.isEmpty {
+            resolved = domain
+        } else if let first = domains.first, let domain = first["domain"] as? String, !domain.isEmpty {
+            resolved = domain
+        } else {
+            resolved = nil
+        }
+
+        if let resolved, !resolved.isEmpty {
+            domainLock.lock()
+            cachedDomain = resolved
+            domainLock.unlock()
+        }
+        return resolved
+    }
+
+    static var apiHost: String? { resolveDomain() }
+
+    static func isStrictAsciiDigits(_ value: String?) -> Bool {
+        guard let value, !value.isEmpty else { return false }
+        return value.unicodeScalars.allSatisfy { $0.value >= 48 && $0.value <= 57 }
+    }
+
+    static func buildChannelURL(channelId: String?, memberId: String?) -> URL? {
+        guard let domain = resolveDomain(), !domain.isEmpty,
+              isStrictAsciiDigits(channelId), let chId = channelId,
+              isStrictAsciiDigits(memberId), let memId = memberId else {
+            return nil
+        }
+        return URL(string: "dooray-messenger-pubo://\(domain)/messenger/channel/\(chId)?memberId=\(memId)")
+    }
+}
+
+// MARK: - Dooray Messenger Log Watcher (Read-Sync)
+
+final class DoorayLogWatcher {
+    private enum PendingBlock {
+        case tenantData
+        case countStore
+    }
+
+    private let logDirPath = Constants.doorayLogDirPath
+    private let logFilePath = Constants.doorayLogFilePath
+    private let watchQueue = DispatchQueue(label: "io.github.ddangjin.dooray-board.dooraylog", qos: .utility)
+
+    private var dirSource: DispatchSourceFileSystemObject?
+    private var dirFD: Int32 = -1
+    private var pollTimer: DispatchSourceTimer?
+
+    private var currentInode: UInt64 = 0
+    private var currentOffset: UInt64 = 0
+    private var partialLineBuffer: String = ""
+    private var pendingBlock: PendingBlock?
+
+    private let mapLock = NSLock()
+    private var titleToChannelId: [String: String] = [:]
+    private var channelIdToTitles: [String: Set<String>] = [:]
+    private var lastReadAtByChannel: [String: Date] = [:]
+    private var lastAllReadAt: Date?
+    private var currentActiveChannelId: String?
+    private var currentUnreadCount: Int?
+
+    var onChannelMappingDiscovered: ((_ title: String, _ channelId: String) -> Void)?
+    var onChannelRead: ((_ channelId: String, _ titles: Set<String>) -> Void)?
+    var onAllRead: (() -> Void)?
+
+    func start() {
+        watchQueue.async { [weak self] in
+            guard let self else { return }
+            self.seedFromExistingLog()
+            self.setupDirectoryWatcher()
+            self.setupPollTimer()
+        }
+    }
+
+    func stop() {
+        watchQueue.sync {
+            pollTimer?.cancel()
+            pollTimer = nil
+            dirSource?.cancel()
+            dirSource = nil
+            if dirFD >= 0 {
+                close(dirFD)
+                dirFD = -1
+            }
+        }
+    }
+
+    func lookupChannelId(forTitle title: String) -> String? {
+        mapLock.lock()
+        defer { mapLock.unlock() }
+        return titleToChannelId[title]
+    }
+
+    func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date) -> Bool {
+        mapLock.lock()
+        let allRead = lastAllReadAt
+        let resolvedChId = (channelId?.isEmpty == false) ? channelId : titleToChannelId[title]
+        let channelRead = resolvedChId.flatMap { lastReadAtByChannel[$0] }
+        mapLock.unlock()
+
+        if let allRead, deliveredDate <= allRead.addingTimeInterval(1.5) {
+            return true
+        }
+        if let channelRead, deliveredDate <= channelRead.addingTimeInterval(1.5) {
+            return true
+        }
+        return false
+    }
+
+    func recordSimulatedRead(channelId: String?) {
+        let now = Date()
+        mapLock.lock()
+        if let chId = channelId, !chId.isEmpty {
+            lastReadAtByChannel[chId] = now
+        } else {
+            lastAllReadAt = now
+        }
+        mapLock.unlock()
+    }
+
+    private func titlesForChannel(_ channelId: String) -> Set<String> {
+        mapLock.lock()
+        defer { mapLock.unlock() }
+        return channelIdToTitles[channelId] ?? []
+    }
+
+    private func recordMapping(title: String, channelId: String, persist: Bool) {
+        mapLock.lock()
+        let changed = titleToChannelId[title] != channelId
+        titleToChannelId[title] = channelId
+        channelIdToTitles[channelId, default: []].insert(title)
+        let snapshot = (persist && changed) ? titleToChannelId : nil
+        mapLock.unlock()
+
+        if let snapshot {
+            Preferences.shared.cachedTitleToChannelId = snapshot
+        }
+    }
+
+    private func recordChannelReadTime(_ channelId: String, at date: Date = Date()) {
+        mapLock.lock()
+        lastReadAtByChannel[channelId] = date
+        mapLock.unlock()
+    }
+
+    private func recordAllReadTime(at date: Date = Date()) {
+        mapLock.lock()
+        lastAllReadAt = date
+        mapLock.unlock()
+    }
+
+    private func seedFromExistingLog() {
+        // 1. Seed from persisted UserDefaults cache
+        let cached = Preferences.shared.cachedTitleToChannelId
+        if !cached.isEmpty {
+            mapLock.lock()
+            for (t, ch) in cached {
+                titleToChannelId[t] = ch
+                channelIdToTitles[ch, default: []].insert(t)
+            }
+            mapLock.unlock()
+        }
+
+        // 2. Seed from the newest rotated daily log file (YYYY-MM-DD.log) if present
+        if let entries = try? FileManager.default.contentsOfDirectory(atPath: logDirPath) {
+            let dailyLogs = entries.filter { name in
+                name.count == 14 && name.hasSuffix(".log") &&
+                name.range(of: #"^\d{4}-\d{2}-\d{2}\.log$"#, options: .regularExpression) != nil
+            }.sorted(by: >)
+            if let latestRotated = dailyLogs.first {
+                let rotatedPath = logDirPath + "/" + latestRotated
+                seedStaticFile(atPath: rotatedPath)
+            }
+        }
+
+        // 3. Seed from current log.log and position cursor at EOF
+        var st = stat()
+        if stat(logFilePath, &st) == 0 {
+            currentInode = st.st_ino
+            currentOffset = 0
+            partialLineBuffer = ""
+            pendingBlock = nil
+            readNewBytes(emitEvents: false)
+        } else {
+            logMessage("[dooray-log] log.log not present yet; waiting")
+        }
+
+        mapLock.lock()
+        let snapshot = titleToChannelId
+        let titleCount = snapshot.count
+        mapLock.unlock()
+        Preferences.shared.cachedTitleToChannelId = snapshot
+
+        let activeStr = currentActiveChannelId ?? "nil"
+        let unreadStr = currentUnreadCount.map(String.init) ?? "nil"
+        logMessage("[dooray-log] seeded: titles=\(titleCount) (incl. cache+rotated), activeChannel=\(activeStr), unread=\(unreadStr), offset=\(currentOffset)")
+    }
+
+    private func seedStaticFile(atPath path: String) {
+        guard let fh = FileHandle(forReadingAtPath: path),
+              let data = try? fh.readToEnd(), !data.isEmpty else {
+            return
+        }
+        try? fh.close()
+        let text = String(decoding: data, as: UTF8.self)
+        pendingBlock = nil
+        for rawLine in text.components(separatedBy: "\n") {
+            processLine(rawLine, emitEvents: false)
+        }
+        pendingBlock = nil
+    }
+
+    private func setupDirectoryWatcher() {
+        let fd = open(logDirPath, O_EVTONLY)
+        guard fd >= 0 else {
+            logMessage("[dooray-log] unable to open Dooray log dir (errno=\(errno)); relying on timer polling")
+            return
+        }
+        dirFD = fd
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .extend, .rename, .attrib],
+            queue: watchQueue
+        )
+        source.setEventHandler { [weak self] in
+            self?.readNewBytes(emitEvents: true)
+        }
+        source.setCancelHandler { [weak self] in
+            guard let self else { return }
+            if self.dirFD >= 0 {
+                close(self.dirFD)
+                self.dirFD = -1
+            }
+        }
+        dirSource = source
+        source.resume()
+    }
+
+    private func setupPollTimer() {
+        let timer = DispatchSource.makeTimerSource(queue: watchQueue)
+        timer.schedule(deadline: .now() + 0.5, repeating: 0.5, leeway: .milliseconds(100))
+        timer.setEventHandler { [weak self] in
+            self?.readNewBytes(emitEvents: true)
+        }
+        pollTimer = timer
+        timer.resume()
+    }
+
+    private func readNewBytes(emitEvents: Bool) {
+        var st = stat()
+        guard stat(logFilePath, &st) == 0 else { return }
+        let fileSize = UInt64(max(0, st.st_size))
+
+        if currentInode != 0 && (st.st_ino != currentInode || fileSize < currentOffset) {
+            currentInode = st.st_ino
+            currentOffset = 0
+            partialLineBuffer = ""
+            pendingBlock = nil
+            if emitEvents {
+                logMessage("[dooray-log] rotation detected, resetting offset to 0")
+            }
+        } else if currentInode == 0 {
+            currentInode = st.st_ino
+        }
+
+        guard fileSize > currentOffset else { return }
+
+        guard let fh = FileHandle(forReadingAtPath: logFilePath) else { return }
+        defer { try? fh.close() }
+
+        do {
+            try fh.seek(toOffset: currentOffset)
+            let data = try fh.readToEnd() ?? Data()
+            guard !data.isEmpty else { return }
+            currentOffset += UInt64(data.count)
+
+            let chunk = String(decoding: data, as: UTF8.self)
+            partialLineBuffer.append(chunk)
+
+            var start = partialLineBuffer.startIndex
+            while let nlIdx = partialLineBuffer[start...].firstIndex(of: "\n") {
+                let line = String(partialLineBuffer[start..<nlIdx])
+                processLine(line, emitEvents: emitEvents)
+                start = partialLineBuffer.index(after: nlIdx)
+            }
+            if start < partialLineBuffer.endIndex {
+                partialLineBuffer = String(partialLineBuffer[start...])
+            } else {
+                partialLineBuffer = ""
+            }
+        } catch {
+            if emitEvents {
+                logMessage("[dooray-log] read error: \(error)")
+            }
+        }
+    }
+
+    private func processLine(_ rawLine: String, emitEvents: Bool) {
+        let line = rawLine.trimmingCharacters(in: CharacterSet(charactersIn: "\r\n"))
+
+        if let block = pendingBlock {
+            pendingBlock = nil
+            switch block {
+            case .tenantData:
+                if let range = line.range(of: " -> ") {
+                    let rhsRaw = String(line[range.upperBound...])
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let unquoted = rhsRaw.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                    if !unquoted.isEmpty && unquoted != "null" && unquoted != "undefined" {
+                        currentActiveChannelId = unquoted
+                        if emitEvents {
+                            recordChannelReadTime(unquoted)
+                            let titles = titlesForChannel(unquoted)
+                            logMessage("[dooray-log] channel opened -> \(unquoted)")
+                            DispatchQueue.main.async { [weak self] in
+                                self?.onChannelRead?(unquoted, titles)
+                            }
+                        }
+                    }
+                }
+                return
+
+            case .countStore:
+                if let range = line.range(of: " -> ") {
+                    let lhsStr = String(line[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rhsStr = String(line[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let oldCount = Int(lhsStr), let newCount = Int(rhsStr) {
+                        currentUnreadCount = newCount
+                        if emitEvents {
+                            if newCount == 0 && oldCount > 0 {
+                                recordAllReadTime()
+                                logMessage("[dooray-log] unread count 0 -> allRead")
+                                DispatchQueue.main.async { [weak self] in
+                                    self?.onAllRead?()
+                                }
+                            } else if newCount < oldCount, let active = currentActiveChannelId {
+                                recordChannelReadTime(active)
+                                let titles = titlesForChannel(active)
+                                logMessage("[dooray-log] unread decreased (\(oldCount)->\(newCount)) on active channel \(active)")
+                                DispatchQueue.main.async { [weak self] in
+                                    self?.onChannelRead?(active, titles)
+                                }
+                            }
+                        }
+                    }
+                }
+                return
+            }
+        }
+
+        if line.contains("TenantDataStore.data :: Set") {
+            pendingBlock = .tenantData
+            return
+        }
+
+        if line.contains("CountStore.data :: Set") {
+            pendingBlock = .countStore
+            return
+        }
+
+        if let markerRange = line.range(of: "노티 :: {") {
+            let jsonStart = line.index(before: markerRange.upperBound)
+            let jsonSlice = String(line[jsonStart...])
+            guard let jsonData = jsonSlice.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
+                  let channelId = obj["channelId"] as? String, !channelId.isEmpty,
+                  let rawTitle = obj["title"] as? String else {
+                return
+            }
+            let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else { return }
+
+            recordMapping(title: title, channelId: channelId, persist: emitEvents)
+            if emitEvents {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onChannelMappingDiscovered?(title, channelId)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Dooray Attachment Enricher
+
+final class DoorayAttachmentEnricher {
+    private let enrichQueue = DispatchQueue(label: "io.github.ddangjin.dooray-board.enrich", qos: .utility)
+    private let session: URLSession
+    private var cachedCookie: (value: String, fetchedAt: Date)?
+    private let cookieCacheTTL: TimeInterval = 60.0
+
+    init() {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 4.0
+        cfg.timeoutIntervalForResource = 6.0
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.urlCache = nil
+        self.session = URLSession(configuration: cfg)
+    }
+
+    func shouldEnrich(_ notification: DoorayNotification) -> Bool {
+        guard !notification.isTest,
+              notification.attachment == nil,
+              DoorayDeepLinkResolver.isStrictAsciiDigits(notification.channelId) else {
+            return false
+        }
+        return notification.title == "Dooray! News" || notification.priority == .bot
+    }
+
+    func enrich(_ notification: DoorayNotification, attempt: Int = 1, completion: @escaping (NotificationAttachment?) -> Void) {
+        enrichQueue.async { [weak self] in
+            guard let self else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            guard let chId = notification.channelId, DoorayDeepLinkResolver.isStrictAsciiDigits(chId) else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+
+            let (logs, didSucceed) = self.fetchChannelLogs(channelId: chId, limit: 10)
+            if let logs, let matched = self.matchAttachment(in: logs, for: notification) {
+                DispatchQueue.main.async {
+                    completion(matched)
+                }
+                return
+            }
+
+            if attempt == 1 && didSucceed {
+                self.enrichQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                    self?.enrich(notification, attempt: 2, completion: completion)
+                }
+                return
+            }
+
+            DispatchQueue.main.async {
+                completion(nil)
+            }
+        }
+    }
+
+    func probeLatestAttachment(channelId: String) -> (summary: String, attachment: NotificationAttachment)? {
+        guard DoorayDeepLinkResolver.isStrictAsciiDigits(channelId) else { return nil }
+        return enrichQueue.sync {
+            let (logs, _) = fetchChannelLogs(channelId: channelId, limit: 5)
+            guard let logs else { return nil }
+            for log in logs.reversed() {
+                if let att = extractAttachment(from: log) {
+                    let rawText = log["text"] as? String
+                    let summary = cleanAttachmentText(rawText) ?? ""
+                    return (summary, att)
+                }
+            }
+            return nil
+        }
+    }
+
+    // Security invariant: never log, print, or persist the SESSION cookie value.
+    private func readSessionCookie() -> String? {
+        if let cached = cachedCookie, Date().timeIntervalSince(cached.fetchedAt) < cookieCacheTTL {
+            return cached.value
+        }
+
+        let dbPath = Constants.doorayCookieDBPath
+        guard FileManager.default.fileExists(atPath: dbPath) else {
+            return nil
+        }
+
+        var srcDb: OpaquePointer?
+        guard sqlite3_open_v2(dbPath, &srcDb, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let srcDb else {
+            if let srcDb { sqlite3_close(srcDb) }
+            return nil
+        }
+        defer { sqlite3_close(srcDb) }
+        sqlite3_busy_timeout(srcDb, 500)
+
+        var memDb: OpaquePointer?
+        guard sqlite3_open(":memory:", &memDb) == SQLITE_OK, let memDb else {
+            if let memDb { sqlite3_close(memDb) }
+            return nil
+        }
+        defer { sqlite3_close(memDb) }
+
+        guard let backup = sqlite3_backup_init(memDb, "main", srcDb, "main") else {
+            return nil
+        }
+        _ = sqlite3_backup_step(backup, -1)
+        sqlite3_backup_finish(backup)
+
+        let sql = "SELECT value FROM cookies WHERE host_key = '.dooray.com' AND name = 'SESSION' AND value != '' LIMIT 1"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(memDb, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return nil
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        guard sqlite3_step(stmt) == SQLITE_ROW, let cStr = sqlite3_column_text(stmt, 0) else {
+            return nil
+        }
+        let value = String(cString: cStr)
+        guard !value.isEmpty else { return nil }
+        cachedCookie = (value: value, fetchedAt: Date())
+        return value
+    }
+
+    private func fetchChannelLogs(channelId: String, limit: Int) -> (logs: [[String: Any]]?, didSucceed: Bool) {
+        guard let initialCookie = readSessionCookie() else {
+            return (nil, false)
+        }
+
+        let firstAttempt = performLogsRequest(channelId: channelId, limit: limit, cookie: initialCookie)
+        if firstAttempt.statusCode == 401 || firstAttempt.statusCode == 403 {
+            cachedCookie = nil
+            if let freshCookie = readSessionCookie(), freshCookie != initialCookie {
+                let retryAttempt = performLogsRequest(channelId: channelId, limit: limit, cookie: freshCookie)
+                return (retryAttempt.logs, retryAttempt.didSucceed)
+            }
+            return (nil, false)
+        }
+        return (firstAttempt.logs, firstAttempt.didSucceed)
+    }
+
+    private func performLogsRequest(
+        channelId: String,
+        limit: Int,
+        cookie: String
+    ) -> (logs: [[String: Any]]?, statusCode: Int, didSucceed: Bool) {
+        guard let host = DoorayDeepLinkResolver.apiHost, !host.isEmpty,
+              let url = URL(string: "https://\(host)/messenger/v1/api/channel/\(channelId)/logs?limit=\(limit)") else {
+            return (nil, 0, false)
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("SESSION=\(cookie)", forHTTPHeaderField: "Cookie")
+        request.setValue("1.1", forHTTPHeaderField: "Dooray-Api-Version")
+        request.setValue("WEB", forHTTPHeaderField: "Dooray-Caller")
+        request.setValue("https://\(host)", forHTTPHeaderField: "Origin")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        let semaphore = DispatchSemaphore(value: 0)
+        var resultData: Data?
+        var statusCode = 0
+        var requestError: Error?
+
+        let task = session.dataTask(with: request) { data, response, error in
+            resultData = data
+            if let http = response as? HTTPURLResponse {
+                statusCode = http.statusCode
+            }
+            requestError = error
+            semaphore.signal()
+        }
+        task.resume()
+        _ = semaphore.wait(timeout: .now() + 6.5)
+
+        if let requestError {
+            logMessage("[enrich] WAPI request error for channel \(channelId): \(requestError.localizedDescription)")
+            return (nil, statusCode, false)
+        }
+        guard statusCode == 200, let data = resultData else {
+            if statusCode != 401 && statusCode != 403 {
+                logMessage("[enrich] WAPI HTTP \(statusCode) for channel \(channelId)")
+            }
+            return (nil, statusCode, false)
+        }
+
+        do {
+            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let result = json["result"] as? [String: Any],
+                  let content = result["content"] as? [String: Any],
+                  let logs = content["logs"] as? [[String: Any]] else {
+                return (nil, statusCode, false)
+            }
+            return (logs, statusCode, true)
+        } catch {
+            logMessage("[enrich] WAPI JSON parse failed for channel \(channelId): \(error)")
+            return (nil, statusCode, false)
+        }
+    }
+
+    private func cleanAttachmentText(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let normalized = DoorayTextNormalizer.normalizeMentions(raw)
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\t", with: " ")
+        var lines = normalized
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        while lines.first?.isEmpty == true { lines.removeFirst() }
+        while lines.last?.isEmpty == true { lines.removeLast() }
+
+        var collapsed: [String] = []
+        for line in lines {
+            if line.isEmpty {
+                if collapsed.last?.isEmpty == false {
+                    collapsed.append("")
+                }
+            } else {
+                collapsed.append(line)
+            }
+        }
+        let joined = collapsed.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return joined.isEmpty ? nil : joined
+    }
+
+    private func extractAttachment(from log: [String: Any]) -> NotificationAttachment? {
+        guard let attachments = log["attachments"] as? [[String: Any]] else { return nil }
+        for item in attachments {
+            let title = cleanAttachmentText(item["title"] as? String)
+            let text = cleanAttachmentText(item["text"] as? String)
+            let titleLink = (item["titleLink"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let colorHex = (item["color"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let candidate = NotificationAttachment(
+                title: title,
+                text: text,
+                titleLink: titleLink?.isEmpty == false ? titleLink : nil,
+                colorHex: colorHex?.isEmpty == false ? colorHex : nil
+            )
+            if candidate.hasContent {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    private func matchAttachment(in logs: [[String: Any]], for notification: DoorayNotification) -> NotificationAttachment? {
+        struct Candidate {
+            let attachment: NotificationAttachment
+            let normalizedText: String
+            let timeDelta: TimeInterval
+        }
+
+        let targetClean = notification.cleanBody
+        let targetRaw = notification.body
+        var candidates: [Candidate] = []
+
+        for log in logs {
+            guard let att = extractAttachment(from: log) else { continue }
+            let sentMs: Double
+            if let d = log["sentAt"] as? Double {
+                sentMs = d
+            } else if let n = log["sentAt"] as? Int64 {
+                sentMs = Double(n)
+            } else if let n = log["sentAt"] as? Int {
+                sentMs = Double(n)
+            } else {
+                continue
+            }
+            let sentDate = Date(timeIntervalSince1970: sentMs / 1000.0)
+            let delta = abs(sentDate.timeIntervalSince(notification.deliveredDate))
+            guard delta <= 120.0 else { continue }
+            let normText = cleanAttachmentText(log["text"] as? String) ?? ""
+            candidates.append(Candidate(attachment: att, normalizedText: normText, timeDelta: delta))
+        }
+
+        let textMatches = candidates.filter { cand in
+            let logText = cand.normalizedText
+            if !logText.isEmpty && !targetClean.isEmpty && logText == targetClean {
+                return true
+            }
+            if logText.count >= 3 && targetRaw.contains(logText) {
+                return true
+            }
+            if targetClean.count >= 3 && logText.contains(targetClean) {
+                return true
+            }
+            return false
+        }
+
+        if let bestText = textMatches.min(by: { $0.timeDelta < $1.timeDelta }) {
+            return bestText.attachment
+        }
+
+        let closeTimeCandidates = candidates.filter { $0.timeDelta <= 15.0 }
+        return closeTimeCandidates.min(by: { $0.timeDelta < $1.timeDelta })?.attachment
+    }
+}
+
+// MARK: - Toast Card & Panel UI
+
+private final class ToastCardView: NSView {
+    var onActivate: (() -> Void)?
+    var onDismiss: (() -> Void)?
+    var onHoverChanged: ((Bool) -> Void)?
+
+    private var trackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        onHoverChanged?(false)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onActivate?()
+        }
+    }
+
+    override func rightMouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onDismiss?()
+        }
+    }
+}
+
+final class ToastPanel: NSPanel {
+    var notification: DoorayNotification
+    var cardSize: NSSize
+    private var dismissTimer: Timer?
+    private var isHovered = false
+    private var isClosing = false
+
+    var onDismissRequested: ((ToastPanel) -> Void)?
+    var onActivateRequested: ((ToastPanel) -> Void)?
+
+    private static let cardWidth: CGFloat = 360
+    private static let minCardHeight: CGFloat = 78
+    private static let maxCardHeight: CGFloat = 224
+
+    private static let doorayIcon: NSImage = {
+        let icon: NSImage
+        if FileManager.default.fileExists(atPath: Constants.doorayAppPath) {
+            icon = NSWorkspace.shared.icon(forFile: Constants.doorayAppPath)
+        } else {
+            icon = NSImage(systemSymbolName: "bubble.left.and.bubble.right.fill", accessibilityDescription: "Dooray") ?? NSImage()
+        }
+        icon.size = NSSize(width: 38, height: 38)
+        return icon
+    }()
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    init(notification: DoorayNotification) {
+        self.notification = notification
+        let calculatedHeight = ToastPanel.measureHeight(for: notification)
+        self.cardSize = NSSize(width: ToastPanel.cardWidth, height: calculatedHeight)
+
+        super.init(
+            contentRect: NSRect(origin: .zero, size: self.cardSize),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+
+        self.isFloatingPanel = true
+        self.level = .statusBar
+        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+        self.hidesOnDeactivate = false
+        self.isOpaque = false
+        self.backgroundColor = .clear
+        self.hasShadow = true
+        self.isMovable = false
+        self.acceptsMouseMovedEvents = true
+        self.ignoresMouseEvents = false
+
+        buildUI()
+    }
+
+    private static func measureHeight(for notification: DoorayNotification) -> CGFloat {
+        let textWidth = cardWidth - 14 - 38 - 12 - 14
+        var contentHeight: CGFloat = 14 + 20 // top padding + title row
+
+        if let subtitle = notification.subtitle, !subtitle.isEmpty {
+            contentHeight += 2 + 16
+        }
+
+        if !notification.body.isEmpty {
+            let bodyFont = NSFont.systemFont(ofSize: 13, weight: .regular)
+            let rect = (notification.body as NSString).boundingRect(
+                with: NSSize(width: textWidth, height: 60),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: [.font: bodyFont]
+            )
+            let lineHeight: CGFloat = 17
+            let clampedBodyHeight = min(ceil(rect.height), lineHeight * 3)
+            contentHeight += 4 + max(lineHeight, clampedBodyHeight)
+        }
+
+        if let att = notification.attachment, att.hasContent {
+            var attHeight: CGFloat = 12
+            if let attTitle = att.title, !attTitle.isEmpty {
+                let titleFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
+                let rect = (attTitle as NSString).boundingRect(
+                    with: NSSize(width: textWidth - 18, height: 22),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading],
+                    attributes: [.font: titleFont]
+                )
+                attHeight += min(ceil(rect.height), 18)
+            }
+            if let attText = att.text, !attText.isEmpty {
+                let textFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+                let rect = (attText as NSString).boundingRect(
+                    with: NSSize(width: textWidth - 18, height: 40),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading],
+                    attributes: [.font: textFont]
+                )
+                attHeight += 4 + min(ceil(rect.height), 32)
+            }
+            contentHeight += 6 + attHeight
+        }
+
+        contentHeight += 14 // bottom padding
+        return min(max(contentHeight, minCardHeight), maxCardHeight)
+    }
+
+    func update(with notification: DoorayNotification) {
+        self.notification = notification
+        let newHeight = ToastPanel.measureHeight(for: notification)
+        let oldFrame = self.frame
+        self.cardSize = NSSize(width: ToastPanel.cardWidth, height: newHeight)
+        buildUI()
+        let deltaH = newHeight - oldFrame.height
+        let updatedFrame = NSRect(
+            x: oldFrame.origin.x,
+            y: oldFrame.origin.y - deltaH,
+            width: ToastPanel.cardWidth,
+            height: newHeight
+        )
+        setFrame(updatedFrame, display: true)
+    }
+
+    private func buildUI() {
+        let rootRect = NSRect(origin: .zero, size: cardSize)
+
+        let cardView = ToastCardView(frame: rootRect)
+        cardView.wantsLayer = true
+        cardView.onActivate = { [weak self] in
+            guard let self else { return }
+            self.onActivateRequested?(self)
+        }
+        cardView.onDismiss = { [weak self] in
+            guard let self else { return }
+            self.onDismissRequested?(self)
+        }
+        cardView.onHoverChanged = { [weak self] hovered in
+            self?.handleHoverChanged(hovered)
+        }
+
+        let effectView = NSVisualEffectView(frame: rootRect)
+        effectView.autoresizingMask = [.width, .height]
+        effectView.material = .hudWindow
+        effectView.blendingMode = .behindWindow
+        effectView.state = .active
+        effectView.wantsLayer = true
+        effectView.layer?.cornerRadius = 16
+        effectView.layer?.masksToBounds = true
+        switch notification.priority {
+        case .mention:
+            effectView.layer?.borderWidth = 1.6
+            effectView.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.85).cgColor
+        case .dm:
+            effectView.layer?.borderWidth = 1.4
+            effectView.layer?.borderColor = NSColor.systemBlue.withAlphaComponent(0.82).cgColor
+        case .group, .bot:
+            effectView.layer?.borderWidth = 1.0
+            effectView.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.18).cgColor
+        }
+        cardView.addSubview(effectView)
+
+        let iconView = NSImageView()
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.image = ToastPanel.doorayIcon
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.wantsLayer = true
+        iconView.layer?.cornerRadius = 9
+        iconView.layer?.masksToBounds = true
+        effectView.addSubview(iconView)
+
+        let titleLabel = NSTextField(labelWithString: notification.title)
+        titleLabel.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
+        titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.maximumNumberOfLines = 1
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let timeText = notification.isTest
+            ? "테스트"
+            : toastTimeFormatter.string(from: notification.deliveredDate)
+        let timeLabel = NSTextField(labelWithString: timeText)
+        timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        timeLabel.textColor = .secondaryLabelColor
+        timeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        timeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let closeButton = NSButton(frame: NSRect(x: 0, y: 0, width: 18, height: 18))
+        closeButton.isBordered = false
+        closeButton.bezelStyle = .regularSquare
+        closeButton.title = "✕"
+        closeButton.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        closeButton.contentTintColor = .secondaryLabelColor
+        closeButton.target = self
+        closeButton.action = #selector(closeTapped)
+        closeButton.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            closeButton.widthAnchor.constraint(equalToConstant: 18),
+            closeButton.heightAnchor.constraint(equalToConstant: 18),
+        ])
+
+        let headerRow = NSStackView(views: [titleLabel, timeLabel, closeButton])
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = 6
+
+        var stackViews: [NSView] = [headerRow]
+
+        if let subtitle = notification.subtitle, !subtitle.isEmpty {
+            let subtitleLabel = NSTextField(labelWithString: subtitle)
+            subtitleLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+            subtitleLabel.textColor = .secondaryLabelColor
+            subtitleLabel.lineBreakMode = .byTruncatingTail
+            subtitleLabel.maximumNumberOfLines = 1
+            stackViews.append(subtitleLabel)
+        }
+
+        if !notification.body.isEmpty {
+            let bodyLabel = NSTextField(wrappingLabelWithString: notification.body)
+            bodyLabel.font = NSFont.systemFont(ofSize: 13, weight: .regular)
+            bodyLabel.textColor = .labelColor.withAlphaComponent(0.92)
+            bodyLabel.usesSingleLineMode = false
+            bodyLabel.lineBreakMode = .byTruncatingTail
+            bodyLabel.maximumNumberOfLines = 3
+            bodyLabel.isSelectable = false
+            stackViews.append(bodyLabel)
+        }
+
+        if let att = notification.attachment, att.hasContent {
+            let attBox = NSView()
+            attBox.translatesAutoresizingMaskIntoConstraints = false
+            attBox.wantsLayer = true
+            attBox.layer?.cornerRadius = 6
+            attBox.layer?.masksToBounds = true
+            attBox.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.06).cgColor
+
+            let bar = NSView()
+            bar.translatesAutoresizingMaskIntoConstraints = false
+            bar.wantsLayer = true
+            bar.layer?.backgroundColor = NSColor.fromDoorayColor(att.colorHex).cgColor
+            attBox.addSubview(bar)
+
+            var attViews: [NSView] = []
+            if let attTitle = att.title, !attTitle.isEmpty {
+                let lbl = NSTextField(labelWithString: attTitle)
+                lbl.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+                lbl.textColor = NSColor.systemBlue
+                lbl.lineBreakMode = .byTruncatingTail
+                lbl.maximumNumberOfLines = 1
+                attViews.append(lbl)
+            }
+            if let attText = att.text, !attText.isEmpty {
+                let lbl = NSTextField(wrappingLabelWithString: attText)
+                lbl.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+                lbl.textColor = .labelColor.withAlphaComponent(0.84)
+                lbl.usesSingleLineMode = false
+                lbl.lineBreakMode = .byTruncatingTail
+                lbl.maximumNumberOfLines = 2
+                lbl.isSelectable = false
+                attViews.append(lbl)
+            }
+
+            let attStack = NSStackView(views: attViews)
+            attStack.translatesAutoresizingMaskIntoConstraints = false
+            attStack.orientation = .vertical
+            attStack.alignment = .leading
+            attStack.spacing = 2
+            attBox.addSubview(attStack)
+
+            NSLayoutConstraint.activate([
+                bar.leadingAnchor.constraint(equalTo: attBox.leadingAnchor),
+                bar.topAnchor.constraint(equalTo: attBox.topAnchor),
+                bar.bottomAnchor.constraint(equalTo: attBox.bottomAnchor),
+                bar.widthAnchor.constraint(equalToConstant: 3),
+
+                attStack.leadingAnchor.constraint(equalTo: bar.trailingAnchor, constant: 8),
+                attStack.trailingAnchor.constraint(equalTo: attBox.trailingAnchor, constant: -8),
+                attStack.topAnchor.constraint(equalTo: attBox.topAnchor, constant: 5),
+                attStack.bottomAnchor.constraint(equalTo: attBox.bottomAnchor, constant: -5),
+            ])
+            stackViews.append(attBox)
+        }
+
+        let textStack = NSStackView(views: stackViews)
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 3
+        effectView.addSubview(textStack)
+
+        NSLayoutConstraint.activate([
+            iconView.leadingAnchor.constraint(equalTo: effectView.leadingAnchor, constant: 14),
+            iconView.topAnchor.constraint(equalTo: effectView.topAnchor, constant: 14),
+            iconView.widthAnchor.constraint(equalToConstant: 38),
+            iconView.heightAnchor.constraint(equalToConstant: 38),
+
+            textStack.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 12),
+            textStack.trailingAnchor.constraint(equalTo: effectView.trailingAnchor, constant: -14),
+            textStack.topAnchor.constraint(equalTo: effectView.topAnchor, constant: 12),
+            textStack.bottomAnchor.constraint(lessThanOrEqualTo: effectView.bottomAnchor, constant: -12),
+            headerRow.widthAnchor.constraint(equalTo: textStack.widthAnchor),
+        ])
+
+        for sub in stackViews where sub !== headerRow && sub !== stackViews.first {
+            sub.widthAnchor.constraint(equalTo: textStack.widthAnchor).isActive = true
+        }
+
+        self.contentView = cardView
+    }
+
+    @objc private func closeTapped() {
+        onDismissRequested?(self)
+    }
+
+    func scheduleDismiss(after duration: Double) {
+        dismissTimer?.invalidate()
+        dismissTimer = nil
+        guard duration > 0, !isHovered, !isClosing else { return }
+        dismissTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.onDismissRequested?(self)
+        }
+    }
+
+    func cancelTimer() {
+        dismissTimer?.invalidate()
+        dismissTimer = nil
+    }
+
+    private func handleHoverChanged(_ hovered: Bool) {
+        isHovered = hovered
+        if hovered {
+            cancelTimer()
+        } else {
+            let dur = Preferences.shared.toastDuration
+            if dur > 0 {
+                scheduleDismiss(after: min(dur, 2.5))
+            }
+        }
+    }
+
+    func markClosing() {
+        isClosing = true
+        cancelTimer()
+    }
+}
+
+// MARK: - Dedicated Always-On Board Panel
+
+private enum CardScale {
+    case hero
+    case large
+    case medium
+    case compact
+    case dense
+
+    var titleFontSize: CGFloat {
+        switch self {
+        case .hero: return 30
+        case .large: return 21
+        case .medium: return 19
+        case .compact: return 16
+        case .dense: return 15
+        }
+    }
+
+    var titleMaxLines: Int {
+        return 1
+    }
+
+    var subtitleFontSize: CGFloat {
+        switch self {
+        case .hero: return 18
+        case .large: return 15
+        case .medium: return 13
+        case .compact: return 12
+        case .dense: return 11
+        }
+    }
+
+    var bodyFontSize: CGFloat {
+        switch self {
+        case .hero: return 22
+        case .large: return 17
+        case .medium: return 15
+        case .compact: return 14
+        case .dense: return 13
+        }
+    }
+
+    var bodyMaxLines: Int {
+        switch self {
+        case .hero: return 6
+        case .large: return 7
+        case .medium: return 4
+        case .compact: return 4
+        case .dense: return 3
+        }
+    }
+
+    var timeFontSize: CGFloat {
+        switch self {
+        case .hero: return 16
+        case .large: return 13
+        case .medium, .compact: return 12
+        case .dense: return 11
+        }
+    }
+
+    var padding: CGFloat {
+        switch self {
+        case .hero: return 28
+        case .large: return 20
+        case .medium: return 16
+        case .compact, .dense: return 14
+        }
+    }
+
+    var stackSpacing: CGFloat {
+        switch self {
+        case .hero: return 12
+        case .large: return 9
+        case .medium: return 6
+        case .compact, .dense: return 5
+        }
+    }
+}
+
+private final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+private func formatRelativeTime(from date: Date, now: Date = Date()) -> String {
+    let diff = max(0, Int(now.timeIntervalSince(date)))
+    if diff < 60 { return "방금 전" }
+    if diff < 3600 { return "\(diff / 60)분 전" }
+    if diff < 86400 { return "\(diff / 3600)시간 전" }
+    return toastTimeFormatter.string(from: date)
+}
+
+private func formatCardTimeText(date: Date, priority: NotificationPriority, scale: CardScale, isTest: Bool, now: Date = Date()) -> (text: String, isOverdue: Bool) {
+    let rel = formatRelativeTime(from: date, now: now)
+    let abs = toastTimeFormatter.string(from: date)
+    let elapsed = now.timeIntervalSince(date)
+    let overdue = priority.isHighPriority && elapsed >= 600
+    let text: String
+    if isTest {
+        text = (scale == .hero || scale == .large) ? "테스트 · \(rel)" : rel
+    } else if scale == .hero || scale == .large {
+        text = "\(abs) · \(rel)"
+    } else {
+        text = rel
+    }
+    return (text, overdue)
+}
+
+private final class PillActionButton: NSView {
+    private let stack = NSStackView()
+    private let leadingImageView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let trailingImageView = NSImageView()
+
+    private let baseAlpha: CGFloat
+    private let hoverAlpha: CGFloat
+    private let borderAlpha: CGFloat
+    private var trackingArea: NSTrackingArea?
+    private var isHovered = false {
+        didSet { updateColors() }
+    }
+
+    var onTap: (() -> Void)?
+
+    init(
+        title: String? = nil,
+        leadingSymbol: String? = nil,
+        trailingSymbol: String? = nil,
+        fontSize: CGFloat = 11.5,
+        iconSize: CGFloat = 12,
+        height: CGFloat = 26,
+        horizontalPadding: CGFloat = 10,
+        cornerRadius: CGFloat = 8,
+        baseAlpha: CGFloat = 0.16,
+        hoverAlpha: CGFloat = 0.28,
+        borderAlpha: CGFloat = 0.28,
+        toolTip: String? = nil,
+        onTap: (() -> Void)? = nil
+    ) {
+        self.baseAlpha = baseAlpha
+        self.hoverAlpha = hoverAlpha
+        self.borderAlpha = borderAlpha
+        self.onTap = onTap
+        super.init(frame: .zero)
+
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = cornerRadius
+        layer?.borderWidth = 1.0
+        layer?.masksToBounds = true
+        self.toolTip = toolTip
+
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 5
+        addSubview(stack)
+
+        if let leadingSymbol, let img = NSImage(systemSymbolName: leadingSymbol, accessibilityDescription: title) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: iconSize, weight: .semibold)
+            leadingImageView.image = img.withSymbolConfiguration(cfg) ?? img
+            leadingImageView.contentTintColor = NSColor.white.withAlphaComponent(0.95)
+            leadingImageView.translatesAutoresizingMaskIntoConstraints = false
+            leadingImageView.setContentHuggingPriority(.required, for: .horizontal)
+            leadingImageView.setContentCompressionResistancePriority(.required, for: .horizontal)
+            stack.addArrangedSubview(leadingImageView)
+        }
+
+        if let title, !title.isEmpty {
+            titleLabel.stringValue = title
+            titleLabel.font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+            titleLabel.textColor = NSColor.white.withAlphaComponent(0.95)
+            titleLabel.setContentHuggingPriority(.required, for: .horizontal)
+            titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+            stack.addArrangedSubview(titleLabel)
+        }
+
+        if let trailingSymbol, let img = NSImage(systemSymbolName: trailingSymbol, accessibilityDescription: nil) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: max(9, iconSize - 2), weight: .bold)
+            trailingImageView.image = img.withSymbolConfiguration(cfg) ?? img
+            trailingImageView.contentTintColor = NSColor.white.withAlphaComponent(0.85)
+            trailingImageView.translatesAutoresizingMaskIntoConstraints = false
+            trailingImageView.setContentHuggingPriority(.required, for: .horizontal)
+            trailingImageView.setContentCompressionResistancePriority(.required, for: .horizontal)
+            stack.addArrangedSubview(trailingImageView)
+        }
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: height),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: horizontalPadding),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -horizontalPadding),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        updateColors()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func setTitle(_ text: String) {
+        titleLabel.stringValue = text
+    }
+
+    private func updateColors() {
+        layer?.backgroundColor = NSColor.white.withAlphaComponent(isHovered ? hoverAlpha : baseAlpha).cgColor
+        layer?.borderColor = NSColor.white.withAlphaComponent(isHovered ? min(1.0, borderAlpha + 0.16) : borderAlpha).cgColor
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        isHovered = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        isHovered = false
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onTap?()
+        }
+    }
+}
+
+private final class BoardCardView: NSView {
+    private let group: ChannelCardGroup
+    private let isHighlighted: Bool
+    private let scale: CardScale
+    private let onActivate: () -> Void
+    private let onDismiss: () -> Void
+    private let onMute: () -> Void
+    private let onOpenAttachmentLink: (URL) -> Void
+
+    private var trackingArea: NSTrackingArea?
+    private var closeButton: PillActionButton!
+    private var muteButton: PillActionButton!
+    private var attachmentLinkTargets: [(view: NSView, url: URL)] = []
+    let timeLabel = NSTextField(labelWithString: "")
+
+    private var isHovered = false {
+        didSet { updateAppearance() }
+    }
+
+    init(
+        frame: NSRect,
+        group: ChannelCardGroup,
+        isHighlighted: Bool,
+        scale: CardScale,
+        onActivate: @escaping () -> Void,
+        onDismiss: @escaping () -> Void,
+        onMute: @escaping () -> Void,
+        onOpenAttachmentLink: @escaping (URL) -> Void
+    ) {
+        self.group = group
+        self.isHighlighted = isHighlighted
+        self.scale = scale
+        self.onActivate = onActivate
+        self.onDismiss = onDismiss
+        self.onMute = onMute
+        self.onOpenAttachmentLink = onOpenAttachmentLink
+        super.init(frame: frame)
+
+        wantsLayer = true
+        layer?.cornerRadius = 14
+        layer?.masksToBounds = true
+        updateAppearance()
+        buildContent()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func updateRelativeTime(now: Date = Date()) {
+        let info = formatCardTimeText(
+            date: group.latestDate,
+            priority: group.highestPriority,
+            scale: scale,
+            isTest: group.containsOnlyTest,
+            now: now
+        )
+        timeLabel.stringValue = info.text
+        timeLabel.textColor = info.isOverdue
+            ? NSColor.systemYellow
+            : NSColor.white.withAlphaComponent(0.64)
+    }
+
+    func triggerBorderPulse() {
+        guard let layer else { return }
+        let baseWidth: CGFloat = baseBorderWidth()
+        let anim = CABasicAnimation(keyPath: "borderWidth")
+        anim.fromValue = baseWidth
+        anim.toValue = 4.2
+        anim.duration = 0.38
+        anim.autoreverses = true
+        anim.repeatCount = 3
+        anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        layer.add(anim, forKey: "priorityPulse")
+    }
+
+    private func baseBorderWidth() -> CGFloat {
+        switch group.highestPriority {
+        case .mention: return 1.8
+        case .dm: return 1.6
+        case .group: return isHighlighted ? 1.4 : 1.0
+        case .bot: return 1.0
+        }
+    }
+
+    private func updateAppearance() {
+        let prio = group.highestPriority
+        layer?.borderWidth = baseBorderWidth()
+        switch prio {
+        case .mention:
+            layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(isHovered ? 0.22 : 0.13).cgColor
+            layer?.borderColor = NSColor.systemOrange.withAlphaComponent(isHovered ? 0.95 : 0.85).cgColor
+        case .dm:
+            layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(isHovered ? 0.20 : 0.12).cgColor
+            layer?.borderColor = NSColor.systemBlue.withAlphaComponent(isHovered ? 0.95 : 0.82).cgColor
+        case .group:
+            if isHighlighted {
+                layer?.backgroundColor = NSColor.white.withAlphaComponent(isHovered ? 0.15 : 0.10).cgColor
+                layer?.borderColor = NSColor.white.withAlphaComponent(isHovered ? 0.42 : 0.30).cgColor
+            } else {
+                layer?.backgroundColor = NSColor.white.withAlphaComponent(isHovered ? 0.12 : 0.08).cgColor
+                layer?.borderColor = NSColor.white.withAlphaComponent(isHovered ? 0.26 : 0.15).cgColor
+            }
+        case .bot:
+            layer?.backgroundColor = NSColor.white.withAlphaComponent(isHovered ? 0.09 : 0.045).cgColor
+            layer?.borderColor = NSColor.white.withAlphaComponent(isHovered ? 0.18 : 0.09).cgColor
+        }
+    }
+
+    private func buildContent() {
+        let pad = scale.padding
+        let prio = group.highestPriority
+
+        var topRowViews: [NSView] = []
+
+        if let badgeText = prio.badgeText {
+            let badgeColor: NSColor
+            switch prio {
+            case .mention: badgeColor = NSColor.systemOrange
+            case .dm: badgeColor = NSColor.systemBlue
+            case .bot: badgeColor = NSColor.white.withAlphaComponent(0.20)
+            case .group: badgeColor = NSColor.systemGray
+            }
+            topRowViews.append(makePill(text: badgeText, background: badgeColor, textColor: .white))
+        }
+
+        let titleLabel = NSTextField(wrappingLabelWithString: group.title)
+        titleLabel.font = NSFont.systemFont(ofSize: scale.titleFontSize, weight: .bold)
+        titleLabel.textColor = prio == .bot ? NSColor.white.withAlphaComponent(0.84) : .white
+        titleLabel.usesSingleLineMode = (scale.titleMaxLines == 1)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.maximumNumberOfLines = scale.titleMaxLines
+        titleLabel.isSelectable = false
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        topRowViews.append(titleLabel)
+
+        if group.messages.count > 1 {
+            topRowViews.append(
+                makePill(
+                    text: "\(group.messages.count)건",
+                    background: NSColor.white.withAlphaComponent(0.18),
+                    textColor: NSColor.white.withAlphaComponent(0.92)
+                )
+            )
+        }
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        topRowViews.append(spacer)
+
+        timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: scale.timeFontSize, weight: .medium)
+        timeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        timeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        updateRelativeTime()
+        topRowViews.append(timeLabel)
+
+        let topRow = NSStackView(views: topRowViews)
+        topRow.orientation = .horizontal
+        topRow.alignment = .centerY
+        topRow.spacing = 8
+
+        var verticalViews: [NSView] = [topRow]
+
+        let maxMessagesToShow: Int
+        switch scale {
+        case .hero, .large: maxMessagesToShow = 3
+        case .medium, .compact: maxMessagesToShow = 2
+        case .dense: maxMessagesToShow = 1
+        }
+
+        let visibleMessages = Array(group.messages.prefix(maxMessagesToShow).reversed())
+        for (msgIdx, msg) in visibleMessages.enumerated() {
+            if msgIdx > 0 {
+                let sep = NSView()
+                sep.translatesAutoresizingMaskIntoConstraints = false
+                sep.wantsLayer = true
+                sep.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
+                sep.heightAnchor.constraint(equalToConstant: 1).isActive = true
+                verticalViews.append(sep)
+            }
+
+            let isPrimaryMsg = (msgIdx == visibleMessages.count - 1)
+            let fontSize = isPrimaryMsg ? scale.bodyFontSize : max(12, scale.bodyFontSize - 3)
+            let maxLines: Int
+            if visibleMessages.count == 1 {
+                maxLines = scale.bodyMaxLines
+            } else if isPrimaryMsg {
+                maxLines = max(2, scale.bodyMaxLines - 2)
+            } else {
+                maxLines = 2
+            }
+
+            let hasBodyOrSender = !msg.cleanBody.isEmpty || !(msg.sender ?? "").isEmpty
+            if hasBodyOrSender || msg.attachment?.hasContent != true {
+                let msgLabel = NSTextField(wrappingLabelWithString: "")
+                msgLabel.attributedStringValue = formatMessageAttributedString(
+                    message: msg,
+                    fontSize: fontSize,
+                    isPrimary: isPrimaryMsg,
+                    isBotCard: prio == .bot
+                )
+                msgLabel.usesSingleLineMode = false
+                msgLabel.lineBreakMode = .byTruncatingTail
+                msgLabel.maximumNumberOfLines = (msg.attachment?.hasContent == true) ? min(maxLines, 2) : maxLines
+                msgLabel.isSelectable = false
+                verticalViews.append(msgLabel)
+            }
+
+            if let att = msg.attachment, att.hasContent {
+                verticalViews.append(
+                    makeAttachmentView(
+                        attachment: att,
+                        scale: scale,
+                        isPrimary: isPrimaryMsg,
+                        messageCount: visibleMessages.count
+                    )
+                )
+            }
+        }
+
+        let mainStack = NSStackView(views: verticalViews)
+        mainStack.translatesAutoresizingMaskIntoConstraints = false
+        mainStack.orientation = .vertical
+        mainStack.alignment = .leading
+        mainStack.spacing = scale.stackSpacing
+        addSubview(mainStack)
+
+        // Bottom action strip (high-visibility PillActionButtons)
+        let isCompactScale = (scale == .compact || scale == .dense)
+        let btnHeight: CGFloat = isCompactScale ? 22 : 26
+        let btnFontSize: CGFloat = isCompactScale ? 10.5 : 11.5
+        let btnPad: CGFloat = isCompactScale ? 8 : 10
+        let btnIconSize: CGFloat = isCompactScale ? 10.5 : 11.5
+
+        muteButton = PillActionButton(
+            title: isCompactScale ? "숨김" : "숨기기",
+            leadingSymbol: "bell.slash.fill",
+            fontSize: btnFontSize,
+            iconSize: btnIconSize,
+            height: btnHeight,
+            horizontalPadding: btnPad,
+            cornerRadius: 8,
+            baseAlpha: 0.16,
+            hoverAlpha: 0.28,
+            borderAlpha: 0.28,
+            toolTip: "이 방을 보드에서 숨기기",
+            onTap: { [weak self] in
+                self?.onMute()
+            }
+        )
+
+        closeButton = PillActionButton(
+            title: isCompactScale ? nil : "닫기",
+            leadingSymbol: "xmark",
+            fontSize: btnFontSize,
+            iconSize: btnIconSize,
+            height: btnHeight,
+            horizontalPadding: isCompactScale ? 7 : btnPad,
+            cornerRadius: 8,
+            baseAlpha: 0.16,
+            hoverAlpha: 0.28,
+            borderAlpha: 0.28,
+            toolTip: "두레이를 열지 않고 카드만 닫기",
+            onTap: { [weak self] in
+                self?.onDismiss()
+            }
+        )
+
+        var actionViews: [NSView] = []
+        if scale == .hero || scale == .large {
+            let openHint = NSTextField(labelWithString: "클릭: 방 열기")
+            openHint.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+            openHint.textColor = NSColor.white.withAlphaComponent(0.42)
+            actionViews.append(openHint)
+        }
+        let actionSpacer = NSView()
+        actionSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        actionSpacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        actionViews.append(actionSpacer)
+        actionViews.append(muteButton)
+        actionViews.append(closeButton)
+
+        let actionRow = NSStackView(views: actionViews)
+        actionRow.translatesAutoresizingMaskIntoConstraints = false
+        actionRow.orientation = .horizontal
+        actionRow.alignment = .centerY
+        actionRow.spacing = 6
+        addSubview(actionRow)
+
+        let bottomPad = max(10, pad - 6)
+        NSLayoutConstraint.activate([
+            mainStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
+            mainStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
+            mainStack.topAnchor.constraint(equalTo: topAnchor, constant: pad),
+            mainStack.bottomAnchor.constraint(lessThanOrEqualTo: actionRow.topAnchor, constant: -8),
+            topRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
+
+            actionRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
+            actionRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
+            actionRow.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -bottomPad),
+        ])
+
+        for subview in verticalViews where subview !== topRow {
+            subview.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
+        }
+    }
+
+    private func makeAttachmentView(
+        attachment: NotificationAttachment,
+        scale: CardScale,
+        isPrimary: Bool,
+        messageCount: Int
+    ) -> NSView {
+        let container = NSView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.wantsLayer = true
+        container.layer?.cornerRadius = 8
+        container.layer?.masksToBounds = true
+        container.layer?.backgroundColor = NSColor.white.withAlphaComponent(isPrimary ? 0.08 : 0.05).cgColor
+        container.layer?.borderWidth = 1.0
+        container.layer?.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
+
+        let accentBar = NSView()
+        accentBar.translatesAutoresizingMaskIntoConstraints = false
+        accentBar.wantsLayer = true
+        accentBar.layer?.backgroundColor = NSColor.fromDoorayColor(attachment.colorHex).cgColor
+        container.addSubview(accentBar)
+
+        let titleBaseSize: CGFloat
+        let textBaseSize: CGFloat
+        let textMaxLinesSingle: Int
+        let vPad: CGFloat
+        switch scale {
+        case .hero:
+            titleBaseSize = 16
+            textBaseSize = 15
+            textMaxLinesSingle = 6
+            vPad = 10
+        case .large:
+            titleBaseSize = 14
+            textBaseSize = 13.5
+            textMaxLinesSingle = 5
+            vPad = 8
+        case .medium:
+            titleBaseSize = 12.5
+            textBaseSize = 12
+            textMaxLinesSingle = 3
+            vPad = 7
+        case .compact:
+            titleBaseSize = 11.5
+            textBaseSize = 11
+            textMaxLinesSingle = 2
+            vPad = 6
+        case .dense:
+            titleBaseSize = 11.5
+            textBaseSize = 11
+            textMaxLinesSingle = 1
+            vPad = 5
+        }
+
+        let titleSize = isPrimary ? titleBaseSize : max(10.5, titleBaseSize - 2)
+        let textSize = isPrimary ? textBaseSize : max(10.0, textBaseSize - 1.5)
+        let textMaxLines = (messageCount == 1) ? textMaxLinesSingle : (isPrimary ? 2 : 1)
+
+        let linkURL: URL? = {
+            guard let raw = attachment.titleLink,
+                  let url = URL(string: raw),
+                  let scheme = url.scheme?.lowercased(),
+                  (scheme == "http" || scheme == "https"),
+                  let host = url.host, !host.isEmpty else {
+                return nil
+            }
+            return url
+        }()
+
+        var innerViews: [NSView] = []
+        if let title = attachment.title, !title.isEmpty {
+            let displayTitle = linkURL != nil ? "\(title) ↗" : title
+            let titleLbl = NSTextField(wrappingLabelWithString: displayTitle)
+            titleLbl.font = NSFont.systemFont(ofSize: titleSize, weight: .semibold)
+            titleLbl.textColor = NSColor(calibratedRed: 0.49, green: 0.74, blue: 1.0, alpha: isPrimary ? 0.98 : 0.78)
+            titleLbl.usesSingleLineMode = (scale != .hero && scale != .large)
+            titleLbl.lineBreakMode = .byTruncatingTail
+            titleLbl.maximumNumberOfLines = (scale == .hero || scale == .large) ? 2 : 1
+            titleLbl.isSelectable = false
+            innerViews.append(titleLbl)
+        } else if linkURL != nil {
+            let linkLbl = NSTextField(labelWithString: "링크 열기 ↗")
+            linkLbl.font = NSFont.systemFont(ofSize: titleSize, weight: .semibold)
+            linkLbl.textColor = NSColor(calibratedRed: 0.49, green: 0.74, blue: 1.0, alpha: isPrimary ? 0.98 : 0.78)
+            linkLbl.isSelectable = false
+            innerViews.append(linkLbl)
+        }
+
+        if let text = attachment.text, !text.isEmpty {
+            let textLbl = NSTextField(wrappingLabelWithString: text)
+            textLbl.font = NSFont.systemFont(ofSize: textSize, weight: .regular)
+            textLbl.textColor = NSColor.white.withAlphaComponent(isPrimary ? 0.88 : 0.68)
+            textLbl.usesSingleLineMode = false
+            textLbl.lineBreakMode = .byTruncatingTail
+            textLbl.maximumNumberOfLines = textMaxLines
+            textLbl.isSelectable = false
+            textLbl.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+            innerViews.append(textLbl)
+        }
+
+        let stack = NSStackView(views: innerViews)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 4
+        container.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            accentBar.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            accentBar.topAnchor.constraint(equalTo: container.topAnchor),
+            accentBar.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            accentBar.widthAnchor.constraint(equalToConstant: 3.5),
+
+            stack.leadingAnchor.constraint(equalTo: accentBar.trailingAnchor, constant: 10),
+            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
+            stack.topAnchor.constraint(equalTo: container.topAnchor, constant: vPad),
+            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -vPad),
+        ])
+
+        for sub in innerViews {
+            sub.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+
+        if let linkURL {
+            container.toolTip = "클릭하여 브라우저에서 열기: \(linkURL.absoluteString)"
+            attachmentLinkTargets.append((view: container, url: linkURL))
+        }
+
+        return container
+    }
+
+    private func makePill(text: String, background: NSColor, textColor: NSColor) -> NSView {
+        let container = NSView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.wantsLayer = true
+        container.layer?.backgroundColor = background.cgColor
+        container.layer?.cornerRadius = 6
+
+        let lbl = NSTextField(labelWithString: text)
+        lbl.translatesAutoresizingMaskIntoConstraints = false
+        lbl.font = NSFont.systemFont(ofSize: 10, weight: .bold)
+        lbl.textColor = textColor
+        container.addSubview(lbl)
+        NSLayoutConstraint.activate([
+            lbl.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 6),
+            lbl.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -6),
+            lbl.topAnchor.constraint(equalTo: container.topAnchor, constant: 2),
+            lbl.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -2),
+        ])
+        container.setContentHuggingPriority(.required, for: .horizontal)
+        container.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return container
+    }
+
+    private func formatMessageAttributedString(
+        message: DoorayNotification,
+        fontSize: CGFloat,
+        isPrimary: Bool,
+        isBotCard: Bool
+    ) -> NSAttributedString {
+        let result = NSMutableAttributedString()
+        let baseAlpha: CGFloat = isBotCard ? (isPrimary ? 0.78 : 0.62) : (isPrimary ? 0.94 : 0.72)
+        let bodyColor = NSColor.white.withAlphaComponent(baseAlpha)
+
+        if let sender = message.sender, !sender.isEmpty {
+            let senderColor: NSColor
+            if message.priority == .mention {
+                senderColor = NSColor.systemOrange.blended(withFraction: 0.35, of: .white) ?? .white
+            } else {
+                senderColor = NSColor(calibratedRed: 0.56, green: 0.80, blue: 1.0, alpha: isPrimary ? 0.96 : 0.78)
+            }
+            let senderAttr: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: fontSize, weight: .semibold),
+                .foregroundColor: senderColor,
+            ]
+            result.append(NSAttributedString(string: "\(sender)  ", attributes: senderAttr))
+        }
+
+        let bodyAttr: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: fontSize, weight: .regular),
+            .foregroundColor: bodyColor,
+        ]
+        let bodyStartUTF16 = result.length
+        result.append(NSAttributedString(string: message.cleanBody, attributes: bodyAttr))
+
+        var keywords = Preferences.shared.mentionKeywords
+        if Preferences.shared.includeChannelMention {
+            keywords.append(contentsOf: ["@channel", "@all"])
+        }
+        if !keywords.isEmpty && !message.cleanBody.isEmpty {
+            let nsBody = message.cleanBody as NSString
+            let mentionColor = NSColor.systemOrange.blended(withFraction: 0.25, of: .white) ?? NSColor.systemOrange
+            let mentionBg = NSColor.systemOrange.withAlphaComponent(0.24)
+            let mentionFont = NSFont.systemFont(ofSize: fontSize, weight: .bold)
+
+            for kw in keywords where !kw.isEmpty {
+                var searchRange = NSRange(location: 0, length: nsBody.length)
+                while searchRange.location < nsBody.length {
+                    let found = nsBody.range(of: kw, options: [.caseInsensitive], range: searchRange)
+                    if found.location == NSNotFound || found.length == 0 {
+                        break
+                    }
+                    let targetRange = NSRange(location: bodyStartUTF16 + found.location, length: found.length)
+                    result.addAttributes([
+                        .font: mentionFont,
+                        .foregroundColor: mentionColor,
+                        .backgroundColor: mentionBg,
+                    ], range: targetRange)
+                    let nextLoc = found.location + found.length
+                    searchRange = NSRange(location: nextLoc, length: nsBody.length - nextLoc)
+                }
+            }
+        }
+        return result
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        isHovered = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        isHovered = false
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let closeRect = convert(closeButton.bounds, from: closeButton)
+        let muteRect = convert(muteButton.bounds, from: muteButton)
+        if closeRect.contains(pt) || muteRect.contains(pt) {
+            return
+        }
+        for target in attachmentLinkTargets {
+            let targetRect = convert(target.view.bounds, from: target.view)
+            if targetRect.contains(pt) {
+                onOpenAttachmentLink(target.url)
+                return
+            }
+        }
+        if bounds.contains(pt) {
+            onActivate()
+        }
+    }
+
+    override func rightMouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onDismiss()
+        }
+    }
+}
+
+private final class BotTickerBarView: NSView {
+    private let closeButton = NSButton(frame: .zero)
+    private let onActivate: () -> Void
+    private let onDismissAll: () -> Void
+    private var trackingArea: NSTrackingArea?
+    private var isHovered = false {
+        didSet {
+            layer?.backgroundColor = NSColor.white.withAlphaComponent(isHovered ? 0.11 : 0.06).cgColor
+            layer?.borderColor = NSColor.white.withAlphaComponent(isHovered ? 0.24 : 0.13).cgColor
+        }
+    }
+
+    init(
+        frame: NSRect,
+        botGroups: [ChannelCardGroup],
+        onActivate: @escaping () -> Void,
+        onDismissAll: @escaping () -> Void
+    ) {
+        self.onActivate = onActivate
+        self.onDismissAll = onDismissAll
+        super.init(frame: frame)
+
+        wantsLayer = true
+        layer?.cornerRadius = 10
+        layer?.masksToBounds = true
+        layer?.borderWidth = 1.0
+        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
+        layer?.borderColor = NSColor.white.withAlphaComponent(0.13).cgColor
+
+        let badgeContainer = NSView()
+        badgeContainer.translatesAutoresizingMaskIntoConstraints = false
+        badgeContainer.wantsLayer = true
+        badgeContainer.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        badgeContainer.layer?.cornerRadius = 6
+        let badgeLabel = NSTextField(labelWithString: "BOT \(botGroups.count)방")
+        badgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        badgeLabel.font = NSFont.systemFont(ofSize: 10, weight: .bold)
+        badgeLabel.textColor = NSColor.white.withAlphaComponent(0.90)
+        badgeContainer.addSubview(badgeLabel)
+        NSLayoutConstraint.activate([
+            badgeLabel.leadingAnchor.constraint(equalTo: badgeContainer.leadingAnchor, constant: 6),
+            badgeLabel.trailingAnchor.constraint(equalTo: badgeContainer.trailingAnchor, constant: -6),
+            badgeLabel.topAnchor.constraint(equalTo: badgeContainer.topAnchor, constant: 2),
+            badgeLabel.bottomAnchor.constraint(equalTo: badgeContainer.bottomAnchor, constant: -2),
+        ])
+        badgeContainer.setContentHuggingPriority(.required, for: .horizontal)
+        badgeContainer.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let summaryParts = botGroups.prefix(4).map { grp -> String in
+            let latest = grp.messages.first
+            let snippet = (latest?.cleanBody ?? "").replacingOccurrences(of: "\n", with: " ")
+            let attTitle = (latest?.attachment?.title ?? "").replacingOccurrences(of: "\n", with: " ")
+            if !attTitle.isEmpty && !snippet.isEmpty {
+                return "[\(grp.title)] \(snippet) — \(attTitle)"
+            }
+            if !attTitle.isEmpty {
+                return "[\(grp.title)] \(attTitle)"
+            }
+            if snippet.isEmpty { return "[\(grp.title)]" }
+            return "[\(grp.title)] \(snippet)"
+        }
+        let summaryText = summaryParts.joined(separator: "   ·   ")
+
+        let summaryLabel = NSTextField(labelWithString: summaryText)
+        summaryLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+        summaryLabel.textColor = NSColor.white.withAlphaComponent(0.76)
+        summaryLabel.lineBreakMode = .byTruncatingTail
+        summaryLabel.maximumNumberOfLines = 1
+        summaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        closeButton.translatesAutoresizingMaskIntoConstraints = false
+        closeButton.isBordered = false
+        closeButton.bezelStyle = .regularSquare
+        closeButton.title = "✕"
+        closeButton.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        closeButton.contentTintColor = NSColor.white.withAlphaComponent(0.75)
+        closeButton.wantsLayer = true
+        closeButton.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        closeButton.layer?.cornerRadius = 10
+        closeButton.toolTip = "봇/뉴스 알림 모두 비우기"
+        closeButton.target = self
+        closeButton.action = #selector(closeTapped)
+        NSLayoutConstraint.activate([
+            closeButton.widthAnchor.constraint(equalToConstant: 20),
+            closeButton.heightAnchor.constraint(equalToConstant: 20),
+        ])
+
+        let row = NSStackView(views: [badgeContainer, summaryLabel, closeButton])
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 10
+        addSubview(row)
+
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            row.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func closeTapped() {
+        onDismissAll()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        isHovered = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        isHovered = false
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let closeRect = convert(closeButton.bounds, from: closeButton)
+        if closeRect.contains(pt) {
+            return
+        }
+        if bounds.contains(pt) {
+            onActivate()
+        }
+    }
+
+    override func rightMouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onDismissAll()
+        }
+    }
+}
+
+final class DedicatedBoardPanel: NSPanel {
+    private static let headerHeight: CGFloat = 48
+    private static let outerPadding: CGFloat = 16
+    private static let cardGap: CGFloat = 12
+
+    private static let koreanDateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "M월 d일 (E)"
+        df.locale = Locale(identifier: "ko_KR")
+        return df
+    }()
+
+    private static let doorayIcon: NSImage = {
+        let icon: NSImage
+        if FileManager.default.fileExists(atPath: Constants.doorayAppPath) {
+            icon = NSWorkspace.shared.icon(forFile: Constants.doorayAppPath)
+        } else {
+            icon = NSImage(systemSymbolName: "bubble.left.and.bubble.right.fill", accessibilityDescription: "Dooray") ?? NSImage()
+        }
+        return icon
+    }()
+
+    private var groups: [ChannelCardGroup] = []
+    private var watcherStatus: WatcherStatus = .initializing
+    private var clockTimer: Timer?
+    private var cardViews: [BoardCardView] = []
+
+    private let backdropTintView = NSView()
+    private let headerView = NSView()
+    private let statusPill = NSView()
+    private let statusPillLabel = NSTextField(labelWithString: "")
+    private let pausedPill = NSView()
+    private let pausedPillLabel = NSTextField(labelWithString: "")
+    private let priorityPill = NSView()
+    private let priorityPillLabel = NSTextField(labelWithString: "")
+    private let filterPill = NSView()
+    private let filterPillLabel = NSTextField(labelWithString: "")
+    private let headerClockLabel = NSTextField(labelWithString: "")
+    private var displayButton: PillActionButton!
+    private var settingsButton: PillActionButton!
+    private var clearAllButton: PillActionButton!
+    private let canvasContainer = NSView()
+
+    // Standby views (updated on clock tick when empty)
+    private weak var standbyClockLabel: NSTextField?
+    private weak var standbyDateLabel: NSTextField?
+
+    var onGroupActivate: ((UUID) -> Void)?
+    var onGroupDismiss: ((UUID) -> Void)?
+    var onGroupMute: ((String) -> Void)?
+    var onGroupOpenLink: ((UUID, URL) -> Void)?
+    var onActivateBotTicker: ((String?) -> Void)?
+    var onDismissBotGroups: (() -> Void)?
+    var onSelectDisplay: ((String) -> Void)?
+    var onPromptCustomDisplay: (() -> Void)?
+    var onOpenSettingsMenu: ((NSView) -> Void)?
+    var onClearAll: (() -> Void)?
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    init(frame: NSRect) {
+        super.init(
+            contentRect: frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+
+        self.isFloatingPanel = true
+        self.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1)
+        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+        self.hidesOnDeactivate = false
+        self.isOpaque = false
+        self.backgroundColor = .clear
+        self.hasShadow = false
+        self.isMovable = false
+        self.acceptsMouseMovedEvents = true
+        self.ignoresMouseEvents = false
+
+        buildShell(size: frame.size)
+        startClockTimer()
+        refreshAll(highlightedGroupId: nil, pulseHighPriority: false)
+    }
+
+    deinit {
+        clockTimer?.invalidate()
+    }
+
+    func update(
+        groups: [ChannelCardGroup],
+        watcherStatus: WatcherStatus,
+        highlightedGroupId: UUID?,
+        pulseHighPriority: Bool
+    ) {
+        self.groups = groups
+        self.watcherStatus = watcherStatus
+        refreshAll(highlightedGroupId: highlightedGroupId, pulseHighPriority: pulseHighPriority)
+    }
+
+    func updateWatcherStatus(_ status: WatcherStatus) {
+        self.watcherStatus = status
+        updateHeaderControls()
+        if groups.isEmpty {
+            rebuildCanvas(highlightedGroupId: nil, pulseHighPriority: false)
+        }
+    }
+
+    func refreshHeaderFilterPill() {
+        updateHeaderControls()
+    }
+
+    func refreshPauseState() {
+        updateHeaderControls()
+        if groups.isEmpty {
+            rebuildCanvas(highlightedGroupId: nil, pulseHighPriority: false)
+        }
+    }
+
+    func refreshClock() {
+        updateClocks()
+    }
+
+    func updateBoardFrame(_ frame: NSRect) {
+        guard self.frame != frame else { return }
+        setFrame(frame, display: true)
+        rebuildCanvas(highlightedGroupId: nil, pulseHighPriority: false)
+    }
+
+    private func startClockTimer() {
+        clockTimer?.invalidate()
+        clockTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
+            self?.updateClocks()
+        }
+        updateClocks()
+    }
+
+    private func updateClocks() {
+        let now = Date()
+        let timeStr = toastTimeFormatter.string(from: now)
+        headerClockLabel.stringValue = timeStr
+        standbyClockLabel?.stringValue = timeStr
+        standbyDateLabel?.stringValue = DedicatedBoardPanel.koreanDateFormatter.string(from: now)
+        for card in cardViews {
+            card.updateRelativeTime(now: now)
+        }
+    }
+
+    private func buildShell(size: NSSize) {
+        let rootRect = NSRect(origin: .zero, size: size)
+
+        let effectView = NSVisualEffectView(frame: rootRect)
+        effectView.autoresizingMask = [.width, .height]
+        effectView.material = .hudWindow
+        effectView.blendingMode = .behindWindow
+        effectView.state = .active
+
+        backdropTintView.frame = rootRect
+        backdropTintView.autoresizingMask = [.width, .height]
+        backdropTintView.wantsLayer = true
+        backdropTintView.layer?.backgroundColor = NSColor(calibratedWhite: 0.06, alpha: 0.86).cgColor
+        effectView.addSubview(backdropTintView)
+
+        // Top Header Bar
+        headerView.translatesAutoresizingMaskIntoConstraints = false
+        backdropTintView.addSubview(headerView)
+
+        let divider = NSView()
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        divider.wantsLayer = true
+        divider.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        headerView.addSubview(divider)
+
+        let iconView = NSImageView()
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        let iconImg = (DedicatedBoardPanel.doorayIcon.copy() as? NSImage) ?? DedicatedBoardPanel.doorayIcon
+        iconImg.size = NSSize(width: 24, height: 24)
+        iconView.image = iconImg
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.wantsLayer = true
+        iconView.layer?.cornerRadius = 6
+        iconView.layer?.masksToBounds = true
+
+        let titleLabel = NSTextField(labelWithString: "Dooray 알림")
+        titleLabel.font = NSFont.systemFont(ofSize: 15, weight: .bold)
+        titleLabel.textColor = .white
+
+        configureHeaderPill(statusPill, label: statusPillLabel)
+        configureHeaderPill(pausedPill, label: pausedPillLabel)
+        configureHeaderPill(priorityPill, label: priorityPillLabel)
+        configureHeaderPill(filterPill, label: filterPillLabel)
+
+        let headerLeft = NSStackView(views: [iconView, titleLabel, statusPill, pausedPill, priorityPill, filterPill])
+        headerLeft.translatesAutoresizingMaskIntoConstraints = false
+        headerLeft.orientation = .horizontal
+        headerLeft.alignment = .centerY
+        headerLeft.spacing = 8
+        headerLeft.detachesHiddenViews = true
+        headerLeft.setHuggingPriority(.required, for: .horizontal)
+
+        headerClockLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 15, weight: .medium)
+        headerClockLabel.textColor = NSColor.white.withAlphaComponent(0.78)
+        headerClockLabel.setContentHuggingPriority(.required, for: .horizontal)
+        headerClockLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        displayButton = PillActionButton(
+            title: Preferences.shared.targetDisplayName,
+            leadingSymbol: "display",
+            trailingSymbol: "chevron.down",
+            fontSize: 12,
+            iconSize: 12,
+            height: 24,
+            horizontalPadding: 10,
+            cornerRadius: 11,
+            baseAlpha: 0.14,
+            hoverAlpha: 0.26,
+            borderAlpha: 0.24,
+            toolTip: "알림 보드를 표시할 모니터 변경",
+            onTap: { [weak self] in
+                self?.displayButtonTapped()
+            }
+        )
+
+        settingsButton = PillActionButton(
+            title: "설정",
+            leadingSymbol: "gearshape.fill",
+            fontSize: 12,
+            iconSize: 12,
+            height: 24,
+            horizontalPadding: 10,
+            cornerRadius: 11,
+            baseAlpha: 0.14,
+            hoverAlpha: 0.26,
+            borderAlpha: 0.24,
+            toolTip: "필터·숨긴 방·표시 방식 설정",
+            onTap: { [weak self] in
+                guard let self else { return }
+                self.onOpenSettingsMenu?(self.settingsButton)
+            }
+        )
+
+        clearAllButton = PillActionButton(
+            title: "모두 지우기",
+            fontSize: 12,
+            height: 24,
+            horizontalPadding: 10,
+            cornerRadius: 11,
+            baseAlpha: 0.14,
+            hoverAlpha: 0.26,
+            borderAlpha: 0.24,
+            toolTip: "보드에 표시 중인 알림 모두 지우기",
+            onTap: { [weak self] in
+                self?.onClearAll?()
+            }
+        )
+
+        NSLayoutConstraint.activate([
+            iconView.widthAnchor.constraint(equalToConstant: 24),
+            iconView.heightAnchor.constraint(equalToConstant: 24),
+        ])
+
+        let headerRight = NSStackView(views: [displayButton, settingsButton, headerClockLabel, clearAllButton])
+        headerRight.translatesAutoresizingMaskIntoConstraints = false
+        headerRight.orientation = .horizontal
+        headerRight.alignment = .centerY
+        headerRight.spacing = 8
+        headerRight.detachesHiddenViews = true
+        headerRight.setHuggingPriority(.required, for: .horizontal)
+
+        headerView.addSubview(headerLeft)
+        headerView.addSubview(headerRight)
+
+        canvasContainer.translatesAutoresizingMaskIntoConstraints = false
+        backdropTintView.addSubview(canvasContainer)
+
+        NSLayoutConstraint.activate([
+            headerView.leadingAnchor.constraint(equalTo: backdropTintView.leadingAnchor),
+            headerView.trailingAnchor.constraint(equalTo: backdropTintView.trailingAnchor),
+            headerView.topAnchor.constraint(equalTo: backdropTintView.topAnchor),
+            headerView.heightAnchor.constraint(equalToConstant: DedicatedBoardPanel.headerHeight),
+
+            headerLeft.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 20),
+            headerLeft.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+
+            headerRight.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -20),
+            headerRight.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+
+            headerLeft.trailingAnchor.constraint(lessThanOrEqualTo: headerRight.leadingAnchor, constant: -12),
+
+            divider.leadingAnchor.constraint(equalTo: headerView.leadingAnchor),
+            divider.trailingAnchor.constraint(equalTo: headerView.trailingAnchor),
+            divider.bottomAnchor.constraint(equalTo: headerView.bottomAnchor),
+            divider.heightAnchor.constraint(equalToConstant: 1),
+
+            canvasContainer.leadingAnchor.constraint(equalTo: backdropTintView.leadingAnchor),
+            canvasContainer.trailingAnchor.constraint(equalTo: backdropTintView.trailingAnchor),
+            canvasContainer.topAnchor.constraint(equalTo: headerView.bottomAnchor),
+            canvasContainer.bottomAnchor.constraint(equalTo: backdropTintView.bottomAnchor),
+        ])
+
+        self.contentView = effectView
+    }
+
+    private func configureHeaderPill(_ container: NSView, label: NSTextField) {
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.wantsLayer = true
+        container.layer?.cornerRadius = 10
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        container.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 9),
+            label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -9),
+            label.topAnchor.constraint(equalTo: container.topAnchor, constant: 3),
+            label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -3),
+        ])
+    }
+
+    private func displayButtonTapped() {
+        let menu = NSMenu()
+        let activeName = Preferences.shared.targetDisplayName
+        for (idx, screen) in NSScreen.screens.enumerated() {
+            let w = Int(screen.frame.width)
+            let h = Int(screen.frame.height)
+            let mainTag = (idx == 0) ? " · 주 모니터" : ""
+            let item = NSMenuItem(
+                title: "\(screen.localizedName) (\(w)×\(h)\(mainTag))",
+                action: #selector(boardDisplaySelected(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = screen.localizedName
+            item.state = (screen.localizedName == activeName) ? .on : .off
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let customItem = NSMenuItem(
+            title: "모니터 이름 직접 입력...",
+            action: #selector(boardCustomDisplayTapped),
+            keyEquivalent: ""
+        )
+        customItem.target = self
+        menu.addItem(customItem)
+
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: displayButton)
+    }
+
+    @objc private func boardDisplaySelected(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String else { return }
+        onSelectDisplay?(name)
+    }
+
+    @objc private func boardCustomDisplayTapped() {
+        onPromptCustomDisplay?()
+    }
+
+    private func refreshAll(highlightedGroupId: UUID?, pulseHighPriority: Bool) {
+        updateHeaderControls()
+        rebuildCanvas(highlightedGroupId: highlightedGroupId, pulseHighPriority: pulseHighPriority)
+    }
+
+    private func updateHeaderControls() {
+        updateClocks()
+        displayButton.setTitle(Preferences.shared.targetDisplayName)
+        let mutedCount = Preferences.shared.mutedTitles.count
+        settingsButton.setTitle(mutedCount > 0 ? "설정 · 숨김 \(mutedCount)" : "설정")
+        if !groups.isEmpty {
+            let totalMsgs = groups.reduce(0) { $0 + $1.messages.count }
+            statusPill.isHidden = false
+            statusPill.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
+            statusPillLabel.textColor = .white
+            statusPillLabel.stringValue = totalMsgs > groups.count ? "\(groups.count)방 · \(totalMsgs)건" : "\(groups.count)방"
+            clearAllButton.isHidden = false
+        } else if watcherStatus.isPermissionDenied {
+            statusPill.isHidden = false
+            statusPill.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.28).cgColor
+            statusPillLabel.textColor = NSColor.systemYellow
+            statusPillLabel.stringValue = "⚠️ 권한 필요"
+            clearAllButton.isHidden = true
+        } else if case .error = watcherStatus {
+            statusPill.isHidden = false
+            statusPill.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.28).cgColor
+            statusPillLabel.textColor = NSColor.systemRed
+            statusPillLabel.stringValue = "⚠️ 감시 오류"
+            clearAllButton.isHidden = true
+        } else if Preferences.shared.isPaused {
+            statusPill.isHidden = true
+            clearAllButton.isHidden = true
+        } else {
+            statusPill.isHidden = false
+            statusPill.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.22).cgColor
+            statusPillLabel.textColor = NSColor.systemGreen
+            statusPillLabel.stringValue = "● 대기 중"
+            clearAllButton.isHidden = true
+        }
+
+        if Preferences.shared.isPaused {
+            pausedPill.isHidden = false
+            pausedPill.layer?.backgroundColor = NSColor.systemYellow.withAlphaComponent(0.26).cgColor
+            pausedPillLabel.textColor = NSColor.systemYellow
+            pausedPillLabel.stringValue = "⏸ 일시정지됨"
+        } else {
+            pausedPill.isHidden = true
+        }
+
+        let highCount = groups.filter { $0.highestPriority.isHighPriority }.count
+        if highCount > 0 {
+            let hasMention = groups.contains { $0.highestPriority == .mention }
+            priorityPill.isHidden = false
+            priorityPill.layer?.backgroundColor = (hasMention ? NSColor.systemOrange : NSColor.systemBlue).cgColor
+            priorityPillLabel.textColor = .white
+            priorityPillLabel.stringValue = "중요 \(highCount)건"
+        } else {
+            priorityPill.isHidden = true
+        }
+
+        if Preferences.shared.filterMode == .dmAndMentionOnly {
+            filterPill.isHidden = false
+            filterPill.layer?.backgroundColor = NSColor.systemPurple.withAlphaComponent(0.45).cgColor
+            filterPillLabel.textColor = .white
+            filterPillLabel.stringValue = "DM·멘션 집중"
+        } else {
+            filterPill.isHidden = true
+        }
+    }
+
+    private func rebuildCanvas(highlightedGroupId: UUID?, pulseHighPriority: Bool) {
+        for sub in canvasContainer.subviews {
+            sub.removeFromSuperview()
+        }
+        cardViews.removeAll()
+        standbyClockLabel = nil
+        standbyDateLabel = nil
+
+        let totalSize = frame.size
+        let pad = DedicatedBoardPanel.outerPadding
+        let gap = DedicatedBoardPanel.cardGap
+        let canvasW = max(200, totalSize.width - pad * 2)
+        let canvasH = max(160, totalSize.height - DedicatedBoardPanel.headerHeight - pad * 2)
+
+        if groups.isEmpty {
+            buildStandbyView(in: canvasContainer)
+            return
+        }
+
+        let mainGroups = groups.filter { $0.highestPriority != .bot }
+        let botGroups = groups.filter { $0.highestPriority == .bot }
+
+        let displayGroups: [ChannelCardGroup]
+        let upperCanvasY: CGFloat
+        let upperCanvasH: CGFloat
+
+        if !mainGroups.isEmpty && !botGroups.isEmpty {
+            let tickerH: CGFloat = 38
+            let tickerGap: CGFloat = 10
+            let tickerFrame = NSRect(x: pad, y: pad, width: canvasW, height: tickerH)
+            let newestBotChId = botGroups.first?.channelId
+            let ticker = BotTickerBarView(
+                frame: tickerFrame,
+                botGroups: botGroups,
+                onActivate: { [weak self] in
+                    self?.onActivateBotTicker?(newestBotChId)
+                },
+                onDismissAll: { [weak self] in
+                    self?.onDismissBotGroups?()
+                }
+            )
+            canvasContainer.addSubview(ticker)
+
+            displayGroups = mainGroups
+            upperCanvasY = pad + tickerH + tickerGap
+            upperCanvasH = max(140, canvasH - tickerH - tickerGap)
+        } else {
+            displayGroups = groups
+            upperCanvasY = pad
+            upperCanvasH = canvasH
+        }
+
+        let count = displayGroups.count
+        if count >= 7 {
+            buildScrollableGrid(
+                displayGroups: displayGroups,
+                canvasX: pad,
+                canvasY: upperCanvasY,
+                canvasW: canvasW,
+                canvasH: upperCanvasH,
+                gap: gap,
+                highlightedGroupId: highlightedGroupId,
+                pulseHighPriority: pulseHighPriority
+            )
+            return
+        }
+
+        let flippedCanvas = FlippedView(frame: NSRect(x: pad, y: upperCanvasY, width: canvasW, height: upperCanvasH))
+        canvasContainer.addSubview(flippedCanvas)
+
+        let specs = computeCardSpecs(count: count, width: canvasW, height: upperCanvasH, gap: gap)
+        for (idx, grp) in displayGroups.enumerated() where idx < specs.count {
+            let (rect, scale) = specs[idx]
+            let isTarget = (highlightedGroupId == grp.id)
+            let card = makeCardView(frame: rect, group: grp, isHighlighted: isTarget || idx == 0, scale: scale)
+            flippedCanvas.addSubview(card)
+            cardViews.append(card)
+            if isTarget {
+                animateCardEntrance(card)
+                if pulseHighPriority {
+                    card.triggerBorderPulse()
+                }
+            }
+        }
+    }
+
+    private func buildStandbyView(in container: NSView) {
+        let iconView = NSImageView()
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        let iconImg = (DedicatedBoardPanel.doorayIcon.copy() as? NSImage) ?? DedicatedBoardPanel.doorayIcon
+        iconImg.size = NSSize(width: 52, height: 52)
+        iconView.image = iconImg
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.wantsLayer = true
+        iconView.layer?.cornerRadius = 12
+        iconView.layer?.masksToBounds = true
+        NSLayoutConstraint.activate([
+            iconView.widthAnchor.constraint(equalToConstant: 52),
+            iconView.heightAnchor.constraint(equalToConstant: 52),
+        ])
+
+        let now = Date()
+        let bigClock = NSTextField(labelWithString: toastTimeFormatter.string(from: now))
+        bigClock.font = NSFont.monospacedDigitSystemFont(ofSize: 56, weight: .light)
+        bigClock.textColor = .white
+
+        let dateLbl = NSTextField(labelWithString: DedicatedBoardPanel.koreanDateFormatter.string(from: now))
+        dateLbl.font = NSFont.systemFont(ofSize: 18, weight: .regular)
+        dateLbl.textColor = NSColor.white.withAlphaComponent(0.65)
+
+        let statusMsg: String
+        let statusColor: NSColor
+        if watcherStatus.isPermissionDenied {
+            statusMsg = "전체 디스크 접근 권한을 허용해 주세요 (메뉴 막대 ⚠️ 클릭)"
+            statusColor = NSColor.systemYellow
+        } else if case .error(let msg) = watcherStatus {
+            statusMsg = "알림 감시 오류: \(msg)"
+            statusColor = NSColor.systemRed
+        } else if Preferences.shared.isPaused {
+            statusMsg = "알림이 일시정지되었습니다 (⚙ 설정에서 재개)"
+            statusColor = NSColor.systemYellow
+        } else if Preferences.shared.filterMode == .dmAndMentionOnly {
+            statusMsg = "1:1 DM · @멘션 알림 대기 중"
+            statusColor = NSColor.white.withAlphaComponent(0.55)
+        } else {
+            statusMsg = "새로운 두레이 알림 대기 중"
+            statusColor = NSColor.white.withAlphaComponent(0.50)
+        }
+
+        let subtitleLbl = NSTextField(labelWithString: statusMsg)
+        subtitleLbl.font = NSFont.systemFont(ofSize: 15, weight: .medium)
+        subtitleLbl.textColor = statusColor
+
+        let stack = NSStackView(views: [iconView, bigClock, dateLbl, subtitleLbl])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 8
+        stack.setCustomSpacing(12, after: iconView)
+        stack.setCustomSpacing(16, after: dateLbl)
+
+        container.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: container.centerYAnchor, constant: -6),
+        ])
+
+        self.standbyClockLabel = bigClock
+        self.standbyDateLabel = dateLbl
+    }
+
+    private func buildScrollableGrid(
+        displayGroups: [ChannelCardGroup],
+        canvasX: CGFloat,
+        canvasY: CGFloat,
+        canvasW: CGFloat,
+        canvasH: CGFloat,
+        gap: CGFloat,
+        highlightedGroupId: UUID?,
+        pulseHighPriority: Bool
+    ) {
+        let scrollView = NSScrollView(frame: NSRect(x: canvasX, y: canvasY, width: canvasW, height: canvasH))
+        scrollView.drawsBackground = false
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.borderType = .noBorder
+
+        let cols = 3
+        let cardW = floor((canvasW - gap * CGFloat(cols - 1)) / CGFloat(cols))
+        let cardH: CGFloat = 146
+        let rows = Int(ceil(Double(displayGroups.count) / Double(cols)))
+        let docH = max(canvasH, CGFloat(rows) * cardH + CGFloat(max(0, rows - 1)) * gap)
+
+        let docView = FlippedView(frame: NSRect(x: 0, y: 0, width: canvasW, height: docH))
+        for (idx, grp) in displayGroups.enumerated() {
+            let row = idx / cols
+            let col = idx % cols
+            let x = CGFloat(col) * (cardW + gap)
+            let y = CGFloat(row) * (cardH + gap)
+            let rect = NSRect(x: x, y: y, width: cardW, height: cardH)
+            let isTarget = (highlightedGroupId == grp.id)
+            let card = makeCardView(frame: rect, group: grp, isHighlighted: isTarget || idx == 0, scale: .dense)
+            docView.addSubview(card)
+            cardViews.append(card)
+            if isTarget {
+                animateCardEntrance(card)
+                if pulseHighPriority {
+                    card.triggerBorderPulse()
+                }
+            }
+        }
+
+        scrollView.documentView = docView
+        canvasContainer.addSubview(scrollView)
+        scrollView.contentView.scroll(to: .zero)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+
+    private func computeCardSpecs(count: Int, width: CGFloat, height: CGFloat, gap: CGFloat) -> [(NSRect, CardScale)] {
+        let halfW = floor((width - gap) / 2.0)
+        let rightHalfW = width - gap - halfW
+        let halfH = floor((height - gap) / 2.0)
+        let bottomHalfH = height - gap - halfH
+        let thirdW = floor((width - gap * 2.0) / 3.0)
+
+        switch count {
+        case 1:
+            return [(NSRect(x: 0, y: 0, width: width, height: height), .hero)]
+        case 2:
+            return [
+                (NSRect(x: 0, y: 0, width: halfW, height: height), .large),
+                (NSRect(x: halfW + gap, y: 0, width: rightHalfW, height: height), .large),
+            ]
+        case 3:
+            let leftW = floor((width - gap) * 0.524)
+            let rightW = width - gap - leftW
+            return [
+                (NSRect(x: 0, y: 0, width: leftW, height: height), .large),
+                (NSRect(x: leftW + gap, y: 0, width: rightW, height: halfH), .medium),
+                (NSRect(x: leftW + gap, y: halfH + gap, width: rightW, height: bottomHalfH), .medium),
+            ]
+        case 4:
+            return [
+                (NSRect(x: 0, y: 0, width: halfW, height: halfH), .medium),
+                (NSRect(x: halfW + gap, y: 0, width: rightHalfW, height: halfH), .medium),
+                (NSRect(x: 0, y: halfH + gap, width: halfW, height: bottomHalfH), .medium),
+                (NSRect(x: halfW + gap, y: halfH + gap, width: rightHalfW, height: bottomHalfH), .medium),
+            ]
+        case 5:
+            let thirdW3 = width - (thirdW * 2.0 + gap * 2.0)
+            return [
+                (NSRect(x: 0, y: 0, width: halfW, height: halfH), .medium),
+                (NSRect(x: halfW + gap, y: 0, width: rightHalfW, height: halfH), .medium),
+                (NSRect(x: 0, y: halfH + gap, width: thirdW, height: bottomHalfH), .compact),
+                (NSRect(x: thirdW + gap, y: halfH + gap, width: thirdW, height: bottomHalfH), .compact),
+                (NSRect(x: (thirdW + gap) * 2.0, y: halfH + gap, width: thirdW3, height: bottomHalfH), .compact),
+            ]
+        case 6:
+            let thirdW3 = width - (thirdW * 2.0 + gap * 2.0)
+            return [
+                (NSRect(x: 0, y: 0, width: thirdW, height: halfH), .compact),
+                (NSRect(x: thirdW + gap, y: 0, width: thirdW, height: halfH), .compact),
+                (NSRect(x: (thirdW + gap) * 2.0, y: 0, width: thirdW3, height: halfH), .compact),
+                (NSRect(x: 0, y: halfH + gap, width: thirdW, height: bottomHalfH), .compact),
+                (NSRect(x: thirdW + gap, y: halfH + gap, width: thirdW, height: bottomHalfH), .compact),
+                (NSRect(x: (thirdW + gap) * 2.0, y: halfH + gap, width: thirdW3, height: bottomHalfH), .compact),
+            ]
+        default:
+            return []
+        }
+    }
+
+    private func makeCardView(frame: NSRect, group: ChannelCardGroup, isHighlighted: Bool, scale: CardScale) -> BoardCardView {
+        let groupId = group.id
+        let roomTitle = group.title
+        return BoardCardView(
+            frame: frame,
+            group: group,
+            isHighlighted: isHighlighted,
+            scale: scale,
+            onActivate: { [weak self] in
+                self?.onGroupActivate?(groupId)
+            },
+            onDismiss: { [weak self] in
+                self?.onGroupDismiss?(groupId)
+            },
+            onMute: { [weak self] in
+                self?.onGroupMute?(roomTitle)
+            },
+            onOpenAttachmentLink: { [weak self] url in
+                self?.onGroupOpenLink?(groupId, url)
+            }
+        )
+    }
+
+    private func animateCardEntrance(_ card: NSView) {
+        card.alphaValue = 0.25
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.18
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            card.animator().alphaValue = 1.0
+        }
+    }
+}
+
+final class ToastManager {
+    private let maxVisibleToasts = 4
+    private let maxBoardGroups = 30
+    private let maxMessagesPerGroup = 8
+    private let margin: CGFloat = 16
+    private let gap: CGFloat = 10
+
+    private var activePanels: [ToastPanel] = []
+    private var boardPanel: DedicatedBoardPanel?
+    private var boardGroups: [ChannelCardGroup] = []
+    private var lastWatcherStatus: WatcherStatus = .initializing
+    private(set) var recentTitles: [String] = []
+
+    var onActiveCountChanged: ((Int) -> Void)?
+    var resolveMemberId: (() -> String?)?
+    var onSelectDisplayRequested: ((String) -> Void)?
+    var onPromptCustomDisplayRequested: (() -> Void)?
+    var onOpenSettingsMenuRequested: ((NSView) -> Void)?
+
+    var activeCount: Int { activePanels.count + boardGroups.count }
+
+    func ensureBoardVisibleIfNeeded() {
+        let targetName = Preferences.shared.targetDisplayName
+        guard Preferences.shared.displayStyle == .dedicatedBoard else {
+            closeBoardPanel()
+            return
+        }
+        guard let screen = ScreenResolver.resolveTargetScreen(named: targetName) else {
+            closeBoardPanel()
+            return
+        }
+
+        if let existing = boardPanel {
+            existing.updateBoardFrame(screen.frame)
+            existing.refreshHeaderFilterPill()
+            existing.orderFrontRegardless()
+            return
+        }
+
+        let panel = DedicatedBoardPanel(frame: screen.frame)
+        panel.onGroupActivate = { [weak self] id in
+            guard let self else { return }
+            let chId = self.boardGroups.first(where: { $0.id == id })?.channelId
+            self.openDoorayApp(channelId: chId)
+            self.removeBoardGroup(id: id)
+        }
+        panel.onGroupDismiss = { [weak self] id in
+            self?.removeBoardGroup(id: id)
+        }
+        panel.onGroupMute = { [weak self] title in
+            self?.muteRoom(title: title)
+        }
+        panel.onGroupOpenLink = { [weak self] id, url in
+            NSWorkspace.shared.open(url)
+            self?.removeBoardGroup(id: id)
+            logMessage("[board] opened attachment link: \(url.absoluteString)")
+        }
+        panel.onActivateBotTicker = { [weak self] chId in
+            self?.openDoorayApp(channelId: chId)
+            self?.dismissBotGroups()
+        }
+        panel.onDismissBotGroups = { [weak self] in
+            self?.dismissBotGroups()
+        }
+        panel.onSelectDisplay = { [weak self] name in
+            self?.onSelectDisplayRequested?(name)
+        }
+        panel.onPromptCustomDisplay = { [weak self] in
+            self?.onPromptCustomDisplayRequested?()
+        }
+        panel.onOpenSettingsMenu = { [weak self] anchor in
+            self?.onOpenSettingsMenuRequested?(anchor)
+        }
+        panel.onClearAll = { [weak self] in
+            self?.clearBoard()
+        }
+        panel.update(groups: boardGroups, watcherStatus: lastWatcherStatus, highlightedGroupId: nil, pulseHighPriority: false)
+        panel.orderFrontRegardless()
+        boardPanel = panel
+        logMessage("[board] opened always-on board on '\(screen.localizedName)' frame=\(NSStringFromRect(screen.frame))")
+    }
+
+    func updateWatcherStatus(_ status: WatcherStatus) {
+        lastWatcherStatus = status
+        boardPanel?.updateWatcherStatus(status)
+    }
+
+    private func recordRecentTitle(_ title: String) {
+        recentTitles.removeAll { $0 == title }
+        recentTitles.insert(title, at: 0)
+        if recentTitles.count > 15 {
+            recentTitles = Array(recentTitles.prefix(15))
+        }
+    }
+
+    func show(_ notification: DoorayNotification) {
+        recordRecentTitle(notification.title)
+
+        if Preferences.shared.isMuted(notification.title) {
+            logMessage("[board] muted title='\(notification.title)'; skipping")
+            return
+        }
+        if Preferences.shared.filterMode == .dmAndMentionOnly && !notification.priority.isHighPriority {
+            logMessage("[board] filtered out (\(notification.priority.logLabel)) title='\(notification.title)'")
+            return
+        }
+
+        let targetName = Preferences.shared.targetDisplayName
+        guard let screen = ScreenResolver.resolveTargetScreen(named: targetName) else {
+            logMessage("[toast] target display '\(targetName)' not connected; skipping alert '\(notification.title)'")
+            return
+        }
+
+        if Preferences.shared.displayStyle == .dedicatedBoard {
+            for p in activePanels {
+                dismiss(p, animated: false)
+            }
+
+            let targetGroupId: UUID
+            let msgCountInGroup: Int
+            if let existingIdx = findGroupIndex(channelId: notification.channelId, title: notification.title) {
+                boardGroups[existingIdx].messages.insert(notification, at: 0)
+                if boardGroups[existingIdx].messages.count > maxMessagesPerGroup {
+                    boardGroups[existingIdx].messages = Array(boardGroups[existingIdx].messages.prefix(maxMessagesPerGroup))
+                }
+                if boardGroups[existingIdx].channelId == nil {
+                    boardGroups[existingIdx].channelId = notification.channelId
+                }
+                targetGroupId = boardGroups[existingIdx].id
+                msgCountInGroup = boardGroups[existingIdx].messages.count
+            } else {
+                let newGroup = ChannelCardGroup(
+                    channelId: notification.channelId,
+                    title: notification.title,
+                    messages: [notification]
+                )
+                boardGroups.insert(newGroup, at: 0)
+                targetGroupId = newGroup.id
+                msgCountInGroup = 1
+            }
+
+            sortAndCapGroups()
+            ensureBoardVisibleIfNeeded()
+            boardPanel?.update(
+                groups: boardGroups,
+                watcherStatus: lastWatcherStatus,
+                highlightedGroupId: targetGroupId,
+                pulseHighPriority: notification.priority.isHighPriority
+            )
+            onActiveCountChanged?(activeCount)
+            logMessage("[board] groups=\(boardGroups.count) msgs=\(msgCountInGroup) prio=\(notification.priority.logLabel) on '\(screen.localizedName)' title='\(notification.title)'")
+            return
+        }
+
+        // Banner mode: ensure dedicated board panel is closed
+        closeBoardPanel()
+
+        // Enforce max visible stack
+        while activePanels.count >= maxVisibleToasts, let oldest = activePanels.first {
+            dismiss(oldest, animated: false)
+        }
+
+        let panel = ToastPanel(notification: notification)
+        panel.onDismissRequested = { [weak self] p in
+            self?.dismiss(p, animated: true)
+        }
+        panel.onActivateRequested = { [weak self] p in
+            self?.activateDoorayAndDismiss(p)
+        }
+
+        activePanels.append(panel)
+        onActiveCountChanged?(activeCount)
+
+        let frames = computeFrames(for: activePanels, on: screen)
+        guard let newFrame = frames.last else { return }
+
+        // Animate slide + fade in for the new panel, reflow existing panels
+        let position = Preferences.shared.toastPosition
+        let startOffset: CGFloat = (position == .bottomRight) ? -14 : 14
+        let initialFrame = newFrame.offsetBy(dx: 0, dy: startOffset)
+
+        panel.alphaValue = 0
+        panel.setFrame(initialFrame, display: false)
+        panel.orderFrontRegardless()
+
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.22
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            for (idx, p) in activePanels.enumerated() {
+                if idx < frames.count {
+                    p.animator().setFrame(frames[idx], display: true)
+                }
+            }
+            panel.animator().alphaValue = 1.0
+        }
+
+        panel.scheduleDismiss(after: Preferences.shared.toastDuration)
+        logMessage("[toast] shown on '\(screen.localizedName)' frame=\(NSStringFromRect(newFrame)) title='\(notification.title)'")
+    }
+
+    private func findGroupIndex(channelId: String?, title: String) -> Int? {
+        if let chId = channelId, !chId.isEmpty {
+            if let idx = boardGroups.firstIndex(where: { $0.channelId == chId }) {
+                return idx
+            }
+        }
+        return boardGroups.firstIndex(where: { $0.title == title && ($0.channelId == nil || channelId == nil || $0.channelId == channelId) })
+    }
+
+    private func sortAndCapGroups() {
+        boardGroups.sort { a, b in
+            if a.highestPriority != b.highestPriority {
+                return a.highestPriority < b.highestPriority
+            }
+            return a.latestDate > b.latestDate
+        }
+        if boardGroups.count > maxBoardGroups {
+            boardGroups = Array(boardGroups.prefix(maxBoardGroups))
+        }
+    }
+
+    func relayoutIfNeeded() {
+        ensureBoardVisibleIfNeeded()
+
+        guard !activePanels.isEmpty else { return }
+        let targetName = Preferences.shared.targetDisplayName
+        guard let screen = ScreenResolver.resolveTargetScreen(named: targetName) else {
+            dismissAllBanners()
+            return
+        }
+
+        let frames = computeFrames(for: activePanels, on: screen)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.18
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            for (idx, p) in activePanels.enumerated() {
+                if idx < frames.count {
+                    p.animator().setFrame(frames[idx], display: true)
+                }
+            }
+        }
+    }
+
+    func clearBoard() {
+        boardGroups.removeAll()
+        boardPanel?.update(groups: [], watcherStatus: lastWatcherStatus, highlightedGroupId: nil, pulseHighPriority: false)
+        onActiveCountChanged?(activeCount)
+        logMessage("[board] cleared")
+    }
+
+    func applyFilterChanges() {
+        if Preferences.shared.filterMode == .dmAndMentionOnly {
+            for idx in boardGroups.indices {
+                boardGroups[idx].messages.removeAll { !$0.priority.isHighPriority }
+            }
+            boardGroups.removeAll { $0.messages.isEmpty }
+        }
+        sortAndCapGroups()
+        boardPanel?.update(groups: boardGroups, watcherStatus: lastWatcherStatus, highlightedGroupId: nil, pulseHighPriority: false)
+        boardPanel?.refreshHeaderFilterPill()
+        onActiveCountChanged?(activeCount)
+    }
+
+    func reclassifyAllAndRefresh() {
+        for gIdx in boardGroups.indices {
+            for mIdx in boardGroups[gIdx].messages.indices {
+                let msg = boardGroups[gIdx].messages[mIdx]
+                var prio = NotificationClassifier.classify(title: msg.title, rawBody: msg.body, parsedSender: msg.sender)
+                if let att = msg.attachment, prio != .mention {
+                    let combined = [att.title ?? "", att.text ?? ""].joined(separator: "\n")
+                    if NotificationClassifier.containsMentionKeyword(in: combined) {
+                        prio = .mention
+                    }
+                }
+                boardGroups[gIdx].messages[mIdx].priority = prio
+            }
+        }
+        applyFilterChanges()
+    }
+
+    func refreshPauseState() {
+        boardPanel?.refreshPauseState()
+    }
+
+    func refreshClock() {
+        boardPanel?.refreshClock()
+    }
+
+    func muteRoom(title: String) {
+        Preferences.shared.muteTitle(title)
+        boardGroups.removeAll { $0.title == title }
+        boardPanel?.update(groups: boardGroups, watcherStatus: lastWatcherStatus, highlightedGroupId: nil, pulseHighPriority: false)
+        onActiveCountChanged?(activeCount)
+        logMessage("[board] muted room '\(title)'")
+    }
+
+    func backfillChannelId(title: String, channelId: String) {
+        var updated = false
+        for i in boardGroups.indices {
+            if boardGroups[i].channelId == nil && boardGroups[i].title == title {
+                boardGroups[i].channelId = channelId
+                for j in boardGroups[i].messages.indices {
+                    boardGroups[i].messages[j].channelId = channelId
+                }
+                updated = true
+            }
+        }
+        if updated {
+            // Merge groups that now share the same channelId
+            var merged: [ChannelCardGroup] = []
+            for grp in boardGroups {
+                if let chId = grp.channelId, let existingIdx = merged.firstIndex(where: { $0.channelId == chId }) {
+                    merged[existingIdx].messages.append(contentsOf: grp.messages)
+                    merged[existingIdx].messages.sort { $0.deliveredDate > $1.deliveredDate }
+                    if merged[existingIdx].messages.count > maxMessagesPerGroup {
+                        merged[existingIdx].messages = Array(merged[existingIdx].messages.prefix(maxMessagesPerGroup))
+                    }
+                } else {
+                    merged.append(grp)
+                }
+            }
+            boardGroups = merged
+            sortAndCapGroups()
+            boardPanel?.update(groups: boardGroups, watcherStatus: lastWatcherStatus, highlightedGroupId: nil, pulseHighPriority: false)
+            logMessage("[board] backfilled channelId=\(channelId) for title='\(title)'")
+        }
+        for p in activePanels {
+            if p.notification.channelId == nil && p.notification.title == title {
+                p.notification.channelId = channelId
+            }
+        }
+    }
+
+    func pendingUnenrichedNotifications(forChannelId channelId: String) -> [DoorayNotification] {
+        guard !channelId.isEmpty else { return [] }
+        var result: [DoorayNotification] = []
+        for grp in boardGroups where grp.channelId == channelId {
+            for msg in grp.messages where !msg.isTest && msg.attachment == nil {
+                if msg.title == "Dooray! News" || msg.priority == .bot {
+                    result.append(msg)
+                }
+            }
+        }
+        return result
+    }
+
+    @discardableResult
+    func applyAttachment(notificationId: UUID, attachment: NotificationAttachment) -> Bool {
+        guard attachment.hasContent else { return false }
+
+        let combined = [attachment.title ?? "", attachment.text ?? ""].joined(separator: "\n")
+        let mentionsUser = NotificationClassifier.containsMentionKeyword(in: combined)
+
+        for gIdx in boardGroups.indices {
+            if let mIdx = boardGroups[gIdx].messages.firstIndex(where: { $0.id == notificationId }) {
+                boardGroups[gIdx].messages[mIdx].attachment = attachment
+                var upgradedToMention = false
+                if boardGroups[gIdx].messages[mIdx].priority != .mention && mentionsUser {
+                    boardGroups[gIdx].messages[mIdx].priority = .mention
+                    upgradedToMention = true
+                }
+                let groupId = boardGroups[gIdx].id
+                let roomTitle = boardGroups[gIdx].title
+                sortAndCapGroups()
+                boardPanel?.update(
+                    groups: boardGroups,
+                    watcherStatus: lastWatcherStatus,
+                    highlightedGroupId: upgradedToMention ? groupId : nil,
+                    pulseHighPriority: upgradedToMention
+                )
+                let attTitle = attachment.title ?? ""
+                logMessage("[enrich] attached title='\(attTitle)' to '\(roomTitle)' (promotedToMention=\(upgradedToMention))")
+                return true
+            }
+        }
+
+        for p in activePanels where p.notification.id == notificationId {
+            var updated = p.notification
+            updated.attachment = attachment
+            var upgradedToMention = false
+            if updated.priority != .mention && mentionsUser {
+                updated.priority = .mention
+                upgradedToMention = true
+            }
+            p.update(with: updated)
+            relayoutIfNeeded()
+            let attTitle = attachment.title ?? ""
+            logMessage("[enrich] attached to banner title='\(attTitle)' room='\(updated.title)' (promotedToMention=\(upgradedToMention))")
+            return true
+        }
+
+        return false
+    }
+
+    func markChannelRead(channelId: String, knownTitles: Set<String>) {
+        let beforeBoard = boardGroups.count
+        boardGroups.removeAll { grp in
+            grp.channelId == channelId || (!grp.containsOnlyTest && knownTitles.contains(grp.title))
+        }
+        let removedBoard = beforeBoard - boardGroups.count
+
+        let matchingBanners = activePanels.filter { p in
+            p.notification.channelId == channelId || (!p.notification.isTest && knownTitles.contains(p.notification.title))
+        }
+        for p in matchingBanners {
+            dismiss(p, animated: true)
+        }
+
+        if removedBoard > 0 {
+            boardPanel?.update(groups: boardGroups, watcherStatus: lastWatcherStatus, highlightedGroupId: nil, pulseHighPriority: false)
+            onActiveCountChanged?(activeCount)
+        }
+        let totalRemoved = removedBoard + matchingBanners.count
+        if totalRemoved > 0 {
+            logMessage("[board] auto-dismissed \(totalRemoved) read group(s) for channel \(channelId) (remaining=\(boardGroups.count))")
+        }
+    }
+
+    func markAllRead(includeTest: Bool = false) {
+        let beforeBoard = boardGroups.count
+        for idx in boardGroups.indices {
+            boardGroups[idx].messages.removeAll { includeTest || !$0.isTest }
+        }
+        boardGroups.removeAll { $0.messages.isEmpty }
+        let removedBoard = beforeBoard - boardGroups.count
+
+        let matchingBanners = activePanels.filter { p in
+            includeTest || !p.notification.isTest
+        }
+        for p in matchingBanners {
+            dismiss(p, animated: true)
+        }
+
+        if removedBoard > 0 {
+            boardPanel?.update(groups: boardGroups, watcherStatus: lastWatcherStatus, highlightedGroupId: nil, pulseHighPriority: false)
+            onActiveCountChanged?(activeCount)
+        }
+        let totalRemoved = removedBoard + matchingBanners.count
+        if totalRemoved > 0 {
+            logMessage("[board] auto-dismissed \(totalRemoved) group(s) (unread=0, remaining=\(boardGroups.count))")
+        }
+    }
+
+    func dismissAll() {
+        clearBoard()
+        dismissAllBanners()
+    }
+
+    private func dismissAllBanners() {
+        let copy = activePanels
+        for p in copy {
+            dismiss(p, animated: true)
+        }
+    }
+
+    private func removeBoardGroup(id: UUID) {
+        boardGroups.removeAll { $0.id == id }
+        boardPanel?.update(groups: boardGroups, watcherStatus: lastWatcherStatus, highlightedGroupId: nil, pulseHighPriority: false)
+        onActiveCountChanged?(activeCount)
+    }
+
+    private func dismissBotGroups() {
+        let before = boardGroups.count
+        boardGroups.removeAll { $0.highestPriority == .bot }
+        if boardGroups.count != before {
+            boardPanel?.update(groups: boardGroups, watcherStatus: lastWatcherStatus, highlightedGroupId: nil, pulseHighPriority: false)
+            onActiveCountChanged?(activeCount)
+            logMessage("[board] dismissed \(before - boardGroups.count) bot group(s)")
+        }
+    }
+
+    private func closeBoardPanel() {
+        guard let panel = boardPanel else { return }
+        boardPanel = nil
+        panel.orderOut(nil)
+        panel.close()
+    }
+
+    private func dismiss(_ panel: ToastPanel, animated: Bool) {
+        guard let idx = activePanels.firstIndex(where: { $0 === panel }) else { return }
+        panel.markClosing()
+        activePanels.remove(at: idx)
+        onActiveCountChanged?(activeCount)
+
+        let finishClose: () -> Void = {
+            panel.orderOut(nil)
+            panel.close()
+        }
+
+        if animated {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.18
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                panel.animator().alphaValue = 0
+            }, completionHandler: finishClose)
+            relayoutIfNeeded()
+        } else {
+            finishClose()
+            relayoutIfNeeded()
+        }
+    }
+
+    private func openDoorayApp(channelId: String? = nil) {
+        if let url = DoorayDeepLinkResolver.buildChannelURL(channelId: channelId, memberId: resolveMemberId?()) {
+            logMessage("[toast] opening Dooray deep link: \(url.absoluteString)")
+            if NSWorkspace.shared.open(url) {
+                return
+            }
+        }
+        let appURL = URL(fileURLWithPath: Constants.doorayAppPath)
+        if FileManager.default.fileExists(atPath: appURL.path) {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: appURL, configuration: config) { _, err in
+                if let err {
+                    logMessage("[toast] failed to open Dooray Messenger: \(err)")
+                }
+            }
+        }
+    }
+
+    private func activateDoorayAndDismiss(_ panel: ToastPanel) {
+        openDoorayApp(channelId: panel.notification.channelId)
+        dismiss(panel, animated: true)
+    }
+
+    private func computeFrames(for panels: [ToastPanel], on screen: NSScreen) -> [NSRect] {
+        let vf = screen.visibleFrame
+        let position = Preferences.shared.toastPosition
+
+        // Newest toast is at the edge (closest to anchor), older ones stack away
+        var result = Array(repeating: NSRect.zero, count: panels.count)
+
+        switch position {
+        case .topRight, .topLeft, .topCenter:
+            var cursorY = vf.maxY - margin
+            for i in stride(from: panels.count - 1, through: 0, by: -1) {
+                let size = panels[i].cardSize
+                let x: CGFloat
+                switch position {
+                case .topRight:
+                    x = vf.maxX - size.width - margin
+                case .topLeft:
+                    x = vf.minX + margin
+                case .topCenter:
+                    x = vf.midX - size.width / 2.0
+                case .bottomRight:
+                    x = vf.maxX - size.width - margin
+                }
+                let y = cursorY - size.height
+                result[i] = NSRect(x: x, y: y, width: size.width, height: size.height)
+                cursorY = y - gap
+            }
+        case .bottomRight:
+            var cursorY = vf.minY + margin
+            for i in stride(from: panels.count - 1, through: 0, by: -1) {
+                let size = panels[i].cardSize
+                let x = vf.maxX - size.width - margin
+                let y = cursorY
+                result[i] = NSRect(x: x, y: y, width: size.width, height: size.height)
+                cursorY = y + size.height + gap
+            }
+        }
+
+        return result
+    }
+}
+
+// MARK: - AppDelegate & Menu Bar
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private var statusItem: NSStatusItem!
+    private let watcher = UserNotedWatcher()
+    private let doorayLogWatcher = DoorayLogWatcher()
+    private let attachmentEnricher = DoorayAttachmentEnricher()
+    private let toastManager = ToastManager()
+    private var screenObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
+    private var distObserver: NSObjectProtocol?
+    private var clearObserver: NSObjectProtocol?
+    private var simulateReadObserver: NSObjectProtocol?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let menu = NSMenu()
+        menu.delegate = self
+        statusItem.menu = menu
+        updateStatusIcon()
+
+        let targetName = Preferences.shared.targetDisplayName
+        if let screen = ScreenResolver.resolveTargetScreen(named: targetName) {
+            logMessage("[app] startup: target display '\(screen.localizedName)' found, frame=\(NSStringFromRect(screen.frame)), visible=\(NSStringFromRect(screen.visibleFrame))")
+        } else {
+            let names = NSScreen.screens.map { $0.localizedName }.joined(separator: ", ")
+            logMessage("[app] startup: target display '\(targetName)' NOT connected. Available: [\(names)]")
+        }
+
+        toastManager.resolveMemberId = { [weak self] in
+            if let explicit = Preferences.shared.doorayMemberId, !explicit.isEmpty {
+                return explicit
+            }
+            return self?.doorayLogWatcher.lookupChannelId(forTitle: "Dooray! News")
+        }
+        toastManager.onSelectDisplayRequested = { [weak self] name in
+            self?.applyDisplaySelection(name)
+        }
+        toastManager.onPromptCustomDisplayRequested = { [weak self] in
+            self?.promptCustomDisplayName()
+        }
+        toastManager.onOpenSettingsMenuRequested = { [weak self] anchor in
+            self?.openBoardSettingsMenu(from: anchor)
+        }
+        toastManager.ensureBoardVisibleIfNeeded()
+
+        watcher.onStatusChange = { [weak self] status in
+            self?.updateStatusIcon()
+            self?.toastManager.updateWatcherStatus(status)
+        }
+        watcher.onNewNotifications = { [weak self] notifications in
+            guard let self else { return }
+            if Preferences.shared.isPaused {
+                logMessage("[app] paused; ignoring \(notifications.count) notification(s)")
+                return
+            }
+            for item in notifications {
+                var enriched = item
+                if enriched.channelId == nil {
+                    enriched.channelId = self.doorayLogWatcher.lookupChannelId(forTitle: enriched.title)
+                }
+                if self.doorayLogWatcher.isAlreadyRead(
+                    channelId: enriched.channelId,
+                    title: enriched.title,
+                    deliveredDate: enriched.deliveredDate
+                ) {
+                    let ts = toastTimeFormatter.string(from: enriched.deliveredDate)
+                    logMessage("[app] skipped already-read delayed alert title='\(enriched.title)' delivered=\(ts)")
+                    continue
+                }
+                if Preferences.shared.isMuted(enriched.title) {
+                    logMessage("[board] muted title='\(enriched.title)'; skipping")
+                    continue
+                }
+                if Preferences.shared.filterMode == .dmAndMentionOnly && !enriched.priority.isHighPriority {
+                    if enriched.title == "Dooray! News" && self.attachmentEnricher.shouldEnrich(enriched) {
+                        var pendingItem = enriched
+                        self.attachmentEnricher.enrich(pendingItem) { [weak self] att in
+                            guard let self, let att else {
+                                logMessage("[board] filtered out (\(pendingItem.priority.logLabel)) title='\(pendingItem.title)'")
+                                return
+                            }
+                            let combined = [att.title ?? "", att.text ?? ""].joined(separator: "\n")
+                            guard NotificationClassifier.containsMentionKeyword(in: combined) else {
+                                logMessage("[board] filtered out (\(pendingItem.priority.logLabel)) title='\(pendingItem.title)'")
+                                return
+                            }
+                            pendingItem.attachment = att
+                            pendingItem.priority = .mention
+                            logMessage("[enrich] promoted filtered Dooray! News to mention via attachment")
+                            self.toastManager.show(pendingItem)
+                        }
+                    } else {
+                        self.toastManager.show(enriched)
+                    }
+                    continue
+                }
+
+                self.toastManager.show(enriched)
+                if self.attachmentEnricher.shouldEnrich(enriched) {
+                    let notifId = enriched.id
+                    self.attachmentEnricher.enrich(enriched) { [weak self] att in
+                        guard let self, let att else { return }
+                        self.toastManager.applyAttachment(notificationId: notifId, attachment: att)
+                    }
+                }
+            }
+        }
+        watcher.start()
+
+        doorayLogWatcher.onChannelMappingDiscovered = { [weak self] title, channelId in
+            guard let self else { return }
+            self.toastManager.backfillChannelId(title: title, channelId: channelId)
+            let pending = self.toastManager.pendingUnenrichedNotifications(forChannelId: channelId)
+            for item in pending where self.attachmentEnricher.shouldEnrich(item) {
+                let notifId = item.id
+                self.attachmentEnricher.enrich(item) { [weak self] att in
+                    guard let self, let att else { return }
+                    self.toastManager.applyAttachment(notificationId: notifId, attachment: att)
+                }
+            }
+        }
+        doorayLogWatcher.onChannelRead = { [weak self] channelId, titles in
+            self?.toastManager.markChannelRead(channelId: channelId, knownTitles: titles)
+        }
+        doorayLogWatcher.onAllRead = { [weak self] in
+            self?.toastManager.markAllRead()
+        }
+        doorayLogWatcher.start()
+
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            let target = Preferences.shared.targetDisplayName
+            if let screen = ScreenResolver.resolveTargetScreen(named: target) {
+                logMessage("[screen] parameters changed: target '\(screen.localizedName)' frame=\(NSStringFromRect(screen.frame))")
+            } else {
+                logMessage("[screen] parameters changed: target '\(target)' disconnected")
+            }
+            self.toastManager.relayoutIfNeeded()
+        }
+
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            logMessage("[app] system woke from sleep; refreshing board and clock")
+            self.toastManager.relayoutIfNeeded()
+            self.toastManager.refreshClock()
+        }
+
+        distObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Constants.testNotificationName,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let info = note.userInfo
+            let title = (info?["title"] as? String) ?? "Dooray 테스트 알림"
+            let body = (info?["body"] as? String) ?? "지정한 모니터에서 두레이 신규 알림이 정상 표시됩니다."
+            let subtitle = info?["subtitle"] as? String
+            let channelId = info?["channelId"] as? String
+            let attTitle = (info?["attachmentTitle"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let attText = (info?["attachmentText"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let attColor = (info?["attachmentColor"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let attLink = (info?["attachmentLink"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let attachment: NotificationAttachment?
+            if (attTitle?.isEmpty == false) || (attText?.isEmpty == false) {
+                attachment = NotificationAttachment(
+                    title: attTitle?.isEmpty == false ? attTitle : nil,
+                    text: attText?.isEmpty == false ? attText : nil,
+                    titleLink: attLink?.isEmpty == false ? attLink : nil,
+                    colorHex: attColor?.isEmpty == false ? attColor : nil
+                )
+            } else {
+                attachment = nil
+            }
+            let testItem = DoorayNotification(
+                recId: 0,
+                title: title,
+                subtitle: subtitle,
+                body: body,
+                deliveredDate: Date(),
+                isTest: true,
+                channelId: channelId,
+                attachment: attachment
+            )
+            self?.toastManager.show(testItem)
+        }
+
+        clearObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Constants.clearNotificationName,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.toastManager.clearBoard()
+        }
+
+        simulateReadObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Constants.simulateReadNotificationName,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let info = note.userInfo
+            if let all = info?["all"] as? Bool, all {
+                self?.doorayLogWatcher.recordSimulatedRead(channelId: nil)
+                self?.toastManager.markAllRead(includeTest: true)
+            } else if let chId = info?["channelId"] as? String, !chId.isEmpty {
+                self?.doorayLogWatcher.recordSimulatedRead(channelId: chId)
+                self?.toastManager.markChannelRead(channelId: chId, knownTitles: [])
+            }
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        watcher.stop()
+        doorayLogWatcher.stop()
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+        }
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
+        if let distObserver {
+            DistributedNotificationCenter.default().removeObserver(distObserver)
+        }
+        if let clearObserver {
+            DistributedNotificationCenter.default().removeObserver(clearObserver)
+        }
+        if let simulateReadObserver {
+            DistributedNotificationCenter.default().removeObserver(simulateReadObserver)
+        }
+    }
+
+    private func updateStatusIcon() {
+        guard let button = statusItem?.button else { return }
+        let symbolName: String
+        let tooltip: String
+        if Preferences.shared.isPaused {
+            symbolName = "bell.slash"
+            tooltip = "DoorayBoard (일시정지됨)"
+        } else if watcher.status.isPermissionDenied {
+            symbolName = "exclamationmark.triangle"
+            tooltip = "DoorayBoard (전체 디스크 접근 권한 필요)"
+        } else {
+            symbolName = "bell.badge"
+            tooltip = "DoorayBoard (감시 중)"
+        }
+        if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltip) {
+            image.isTemplate = true
+            button.image = image
+        } else {
+            button.title = "D"
+        }
+        button.toolTip = tooltip
+    }
+
+    // MARK: - NSMenuDelegate
+
+    func menuWillOpen(_ menu: NSMenu) {
+        populateMenu(menu)
+    }
+
+    private func openBoardSettingsMenu(from anchorView: NSView) {
+        let menu = NSMenu()
+        populateMenu(menu)
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: anchorView)
+    }
+
+    private func populateMenu(_ menu: NSMenu) {
+        menu.removeAllItems()
+
+        let targetName = Preferences.shared.targetDisplayName
+        let resolvedScreen = ScreenResolver.resolveTargetScreen(named: targetName)
+        let monitorText: String
+        if let s = resolvedScreen {
+            let w = Int(s.frame.width)
+            let h = Int(s.frame.height)
+            monitorText = "모니터: \(s.localizedName) (연결됨 · \(w)×\(h))"
+        } else {
+            monitorText = "모니터: \(targetName) (미연결)"
+        }
+        let monitorItem = NSMenuItem(title: monitorText, action: nil, keyEquivalent: "")
+        monitorItem.isEnabled = false
+        menu.addItem(monitorItem)
+
+        let watcherItem = NSMenuItem(title: watcher.status.menuDescription, action: nil, keyEquivalent: "")
+        watcherItem.isEnabled = false
+        menu.addItem(watcherItem)
+
+        if watcher.status.isPermissionDenied {
+            let fdaItem = NSMenuItem(
+                title: "전체 디스크 접근 권한 설정 열기",
+                action: #selector(openFullDiskAccessSettings),
+                keyEquivalent: ""
+            )
+            fdaItem.target = self
+            menu.addItem(fdaItem)
+        }
+
+        menu.addItem(.separator())
+
+        let testItem = NSMenuItem(title: "테스트 알림 보내기", action: #selector(sendTestToast), keyEquivalent: "")
+        testItem.target = self
+        menu.addItem(testItem)
+
+        let replayItem = NSMenuItem(title: "최근 알림 다시 보기", action: #selector(replayLatest), keyEquivalent: "")
+        replayItem.target = self
+        replayItem.isEnabled = (watcher.latestNotification != nil)
+        menu.addItem(replayItem)
+
+        let dismissAllItem = NSMenuItem(title: "표시 중인 알림 모두 지우기", action: #selector(dismissAllToasts), keyEquivalent: "")
+        dismissAllItem.target = self
+        dismissAllItem.isEnabled = (toastManager.activeCount > 0)
+        menu.addItem(dismissAllItem)
+
+        menu.addItem(.separator())
+
+        let pauseItem = NSMenuItem(title: "일시정지", action: #selector(togglePause), keyEquivalent: "")
+        pauseItem.target = self
+        pauseItem.state = Preferences.shared.isPaused ? .on : .off
+        menu.addItem(pauseItem)
+
+        // Filter submenu
+        let filterMenu = NSMenu()
+        for mode in FilterMode.allCases {
+            let item = NSMenuItem(title: mode.displayTitle, action: #selector(selectFilterMode(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            item.state = (Preferences.shared.filterMode == mode) ? .on : .off
+            filterMenu.addItem(item)
+        }
+        filterMenu.addItem(.separator())
+        let channelMentionItem = NSMenuItem(
+            title: "@Channel / @All도 멘션 포함",
+            action: #selector(toggleChannelMention),
+            keyEquivalent: ""
+        )
+        channelMentionItem.target = self
+        channelMentionItem.state = Preferences.shared.includeChannelMention ? .on : .off
+        filterMenu.addItem(channelMentionItem)
+
+        let keywords = Preferences.shared.mentionKeywords
+        let kwSummary = keywords.isEmpty ? "미설정" : keywords.joined(separator: ", ")
+        let kwItem = NSMenuItem(
+            title: "멘션 키워드 설정... (\(kwSummary))",
+            action: #selector(promptMentionKeywords),
+            keyEquivalent: ""
+        )
+        kwItem.target = self
+        filterMenu.addItem(kwItem)
+
+        let filterRoot = NSMenuItem(title: "알림 필터", action: nil, keyEquivalent: "")
+        filterRoot.submenu = filterMenu
+        menu.addItem(filterRoot)
+
+        // Muted rooms submenu
+        let muteMenu = NSMenu()
+        let mutedList = Array(Preferences.shared.mutedTitles).sorted()
+        if mutedList.isEmpty {
+            let emptyItem = NSMenuItem(title: "숨긴 방 없음", action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            muteMenu.addItem(emptyItem)
+        } else {
+            for title in mutedList {
+                let item = NSMenuItem(title: "\(title) (해제)", action: #selector(unmuteRoomMenu(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = title
+                item.state = .on
+                muteMenu.addItem(item)
+            }
+        }
+        let unmutedRecent = toastManager.recentTitles.filter { !Preferences.shared.isMuted($0) }
+        if !unmutedRecent.isEmpty {
+            muteMenu.addItem(.separator())
+            let recentMuteSub = NSMenu()
+            for title in unmutedRecent {
+                let item = NSMenuItem(title: title, action: #selector(muteRoomMenu(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = title
+                recentMuteSub.addItem(item)
+            }
+            let recentMuteRoot = NSMenuItem(title: "최근 방 숨기기", action: nil, keyEquivalent: "")
+            recentMuteRoot.submenu = recentMuteSub
+            muteMenu.addItem(recentMuteRoot)
+        }
+        let muteRootTitle = mutedList.isEmpty ? "숨긴 방 관리" : "숨긴 방 관리 (\(mutedList.count))"
+        let muteRoot = NSMenuItem(title: muteRootTitle, action: nil, keyEquivalent: "")
+        muteRoot.submenu = muteMenu
+        menu.addItem(muteRoot)
+
+        // Display style submenu
+        let styleMenu = NSMenu()
+        for style in DisplayStyle.allCases {
+            let item = NSMenuItem(title: style.displayTitle, action: #selector(selectDisplayStyle(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = style.rawValue
+            item.state = (Preferences.shared.displayStyle == style) ? .on : .off
+            styleMenu.addItem(item)
+        }
+        let styleRoot = NSMenuItem(title: "표시 방식", action: nil, keyEquivalent: "")
+        styleRoot.submenu = styleMenu
+        menu.addItem(styleRoot)
+
+        // Duration submenu (banner mode only)
+        let durationMenu = NSMenu()
+        let durations: [(String, Double)] = [
+            ("4초", 4.0),
+            ("6초", 6.0),
+            ("10초", 10.0),
+            ("직접 닫을 때까지", 0.0),
+        ]
+        for (label, sec) in durations {
+            let item = NSMenuItem(title: label, action: #selector(selectDuration(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = sec
+            item.state = (Preferences.shared.toastDuration == sec) ? .on : .off
+            durationMenu.addItem(item)
+        }
+        let durationRoot = NSMenuItem(title: "표시 시간 (배너 전용)", action: nil, keyEquivalent: "")
+        durationRoot.submenu = durationMenu
+        durationRoot.isEnabled = (Preferences.shared.displayStyle == .banner)
+        menu.addItem(durationRoot)
+
+        // Position submenu (banner mode only)
+        let posMenu = NSMenu()
+        for pos in ToastPosition.allCases {
+            let item = NSMenuItem(title: pos.displayTitle, action: #selector(selectPosition(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = pos.rawValue
+            item.state = (Preferences.shared.toastPosition == pos) ? .on : .off
+            posMenu.addItem(item)
+        }
+        let posRoot = NSMenuItem(title: "배너 표시 위치", action: nil, keyEquivalent: "")
+        posRoot.submenu = posMenu
+        posRoot.isEnabled = (Preferences.shared.displayStyle == .banner)
+        menu.addItem(posRoot)
+
+        // Target display submenu
+        let screenMenu = NSMenu()
+        for (idx, screen) in NSScreen.screens.enumerated() {
+            let w = Int(screen.frame.width)
+            let h = Int(screen.frame.height)
+            let mainTag = (idx == 0) ? " · 주 모니터" : ""
+            let item = NSMenuItem(
+                title: "\(screen.localizedName) (\(w)×\(h)\(mainTag))",
+                action: #selector(selectDisplay(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = screen.localizedName
+            item.state = (screen.localizedName == targetName) ? .on : .off
+            screenMenu.addItem(item)
+        }
+        screenMenu.addItem(.separator())
+        let customDisplayItem = NSMenuItem(
+            title: "모니터 이름 직접 입력...",
+            action: #selector(promptCustomDisplayName),
+            keyEquivalent: ""
+        )
+        customDisplayItem.target = self
+        screenMenu.addItem(customDisplayItem)
+        let screenRoot = NSMenuItem(title: "대상 모니터", action: nil, keyEquivalent: "")
+        screenRoot.submenu = screenMenu
+        menu.addItem(screenRoot)
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(title: "종료", action: #selector(quitApp), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+    }
+
+    @objc private func openFullDiskAccessSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func sendTestToast() {
+        let item = DoorayNotification(
+            recId: 0,
+            title: "Dooray 테스트 알림",
+            subtitle: "Dooray Messenger",
+            body: "지정한 모니터에서 두레이 신규 알림이 정상 표시됩니다.",
+            deliveredDate: Date(),
+            isTest: true
+        )
+        toastManager.show(item)
+    }
+
+    @objc private func replayLatest() {
+        guard let latest = watcher.latestNotification else { return }
+        toastManager.show(latest)
+    }
+
+    @objc private func dismissAllToasts() {
+        toastManager.dismissAll()
+    }
+
+    @objc private func togglePause() {
+        Preferences.shared.isPaused.toggle()
+        updateStatusIcon()
+        toastManager.refreshPauseState()
+        logMessage("[app] isPaused = \(Preferences.shared.isPaused)")
+    }
+
+    @objc private func selectFilterMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = FilterMode(rawValue: raw) else { return }
+        Preferences.shared.filterMode = mode
+        toastManager.applyFilterChanges()
+        logMessage("[app] filterMode = \(mode.rawValue)")
+    }
+
+    @objc private func toggleChannelMention() {
+        Preferences.shared.includeChannelMention.toggle()
+        toastManager.reclassifyAllAndRefresh()
+        logMessage("[app] includeChannelMention = \(Preferences.shared.includeChannelMention)")
+    }
+
+    @objc private func promptMentionKeywords() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "멘션 키워드 설정"
+        alert.informativeText = "본인 멘션으로 강조(P1)할 키워드를 쉼표(,)로 구분해 입력하세요.\n비워두면 직접 멘션 감지를 비활성화합니다.\n예: @홍길동, @닉네임"
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "저장")
+        alert.addButton(withTitle: "취소")
+
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        input.stringValue = Preferences.shared.mentionKeywords.joined(separator: ", ")
+        input.placeholderString = "예: @홍길동, @닉네임"
+        alert.accessoryView = input
+        alert.window.initialFirstResponder = input
+
+        if alert.runModal() == .alertFirstButtonReturn {
+            let parsed = input.stringValue
+                .components(separatedBy: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            Preferences.shared.mentionKeywords = parsed
+            toastManager.reclassifyAllAndRefresh()
+            logMessage("[app] updated mentionKeywords count=\(parsed.count)")
+        }
+    }
+
+    @objc private func muteRoomMenu(_ sender: NSMenuItem) {
+        guard let title = sender.representedObject as? String else { return }
+        toastManager.muteRoom(title: title)
+        toastManager.relayoutIfNeeded()
+    }
+
+    @objc private func unmuteRoomMenu(_ sender: NSMenuItem) {
+        guard let title = sender.representedObject as? String else { return }
+        Preferences.shared.unmuteTitle(title)
+        toastManager.relayoutIfNeeded()
+        logMessage("[app] unmuted room '\(title)'")
+    }
+
+    @objc private func selectDisplayStyle(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let style = DisplayStyle(rawValue: raw) else { return }
+        Preferences.shared.displayStyle = style
+        toastManager.dismissAll()
+        toastManager.ensureBoardVisibleIfNeeded()
+        logMessage("[app] displayStyle = \(style.rawValue)")
+    }
+
+    @objc private func selectDuration(_ sender: NSMenuItem) {
+        guard let sec = sender.representedObject as? Double else { return }
+        Preferences.shared.toastDuration = sec
+        logMessage("[app] toastDuration = \(sec)s")
+    }
+
+    @objc private func selectPosition(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let pos = ToastPosition(rawValue: raw) else { return }
+        Preferences.shared.toastPosition = pos
+        toastManager.relayoutIfNeeded()
+        logMessage("[app] toastPosition = \(pos.rawValue)")
+    }
+
+    @objc private func selectDisplay(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String else { return }
+        applyDisplaySelection(name)
+    }
+
+    private func applyDisplaySelection(_ name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        Preferences.shared.targetDisplayName = trimmed
+        toastManager.relayoutIfNeeded()
+        logMessage("[app] targetDisplayName = \(trimmed)")
+    }
+
+    @objc private func promptCustomDisplayName() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "대상 모니터 지정"
+        alert.informativeText = "알림 보드를 띄울 모니터 이름(또는 일부 문자열)을 입력하세요.\n예: TYPE-C, DELL U2723QE, HP E243i"
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "적용")
+        alert.addButton(withTitle: "취소")
+
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        input.stringValue = Preferences.shared.targetDisplayName
+        input.placeholderString = "예: TYPE-C"
+        alert.accessoryView = input
+        alert.window.initialFirstResponder = input
+
+        if alert.runModal() == .alertFirstButtonReturn {
+            applyDisplaySelection(input.stringValue)
+        }
+    }
+
+    @objc private func quitApp() {
+        NSApp.terminate(nil)
+    }
+}
+
+// MARK: - CLI & Entrypoint
+
+private struct CLIOptions {
+    var showHelp = false
+    var showVersion = false
+    var sendTest = false
+    var clear = false
+    var title: String?
+    var body: String?
+    var channelId: String?
+    var attachmentTitle: String?
+    var attachmentText: String?
+    var attachmentColor: String?
+    var attachmentLink: String?
+    var display: String?
+    var simulateReadChannel: String?
+    var simulateReadAll = false
+    var probeEnrichChannel: String?
+}
+
+private func printCLIUsage() {
+    print("""
+    DoorayBoard \(Constants.appVersion) — Dedicated macOS notification board for Dooray Messenger
+
+    Usage:
+      DoorayBoard [options]
+
+    Options:
+      --display <name>             Temporarily target a display by name or substring
+      --send-test                  Send a test notification to the running instance
+        --title <text>             Notification title
+        --body <text>              Notification body
+        --channel-id <id>          Channel ID for grouping / deep link
+        --attachment-title <text>  Attachment card title
+        --attachment-text <text>   Attachment card body preview
+        --attachment-color <hex>   Attachment accent color (e.g. #6a7dd0)
+        --attachment-link <url>    Attachment clickable URL (http/https)
+      --clear                      Clear all cards from the board
+      --simulate-read-channel <id> Simulate reading a channel (auto-dismiss test)
+      --simulate-read-all          Simulate marking all channels read
+      --probe-enrich <channelId>   Probe latest attachment block via Dooray WAPI
+      -v, --version                Print version and exit
+      -h, --help                   Show this help message and exit
+    """)
+}
+
+private func parseCLIArguments() -> CLIOptions {
+    let args = CommandLine.arguments
+    var opts = CLIOptions()
+
+    var i = 1
+    while i < args.count {
+        switch args[i] {
+        case "-h", "--help":
+            opts.showHelp = true
+        case "-v", "--version":
+            opts.showVersion = true
+        case "--send-test":
+            opts.sendTest = true
+        case "--clear":
+            opts.clear = true
+        case "--title":
+            if i + 1 < args.count {
+                opts.title = args[i + 1]
+                i += 1
+            }
+        case "--body":
+            if i + 1 < args.count {
+                opts.body = args[i + 1]
+                i += 1
+            }
+        case "--channel-id":
+            if i + 1 < args.count {
+                opts.channelId = args[i + 1]
+                i += 1
+            }
+        case "--attachment-title":
+            if i + 1 < args.count {
+                opts.attachmentTitle = args[i + 1]
+                i += 1
+            }
+        case "--attachment-text":
+            if i + 1 < args.count {
+                opts.attachmentText = args[i + 1]
+                i += 1
+            }
+        case "--attachment-color":
+            if i + 1 < args.count {
+                opts.attachmentColor = args[i + 1]
+                i += 1
+            }
+        case "--attachment-link":
+            if i + 1 < args.count {
+                opts.attachmentLink = args[i + 1]
+                i += 1
+            }
+        case "--display":
+            if i + 1 < args.count {
+                opts.display = args[i + 1]
+                i += 1
+            }
+        case "--simulate-read-channel":
+            if i + 1 < args.count {
+                opts.simulateReadChannel = args[i + 1]
+                i += 1
+            }
+        case "--simulate-read-all":
+            opts.simulateReadAll = true
+        case "--probe-enrich":
+            if i + 1 < args.count {
+                opts.probeEnrichChannel = args[i + 1]
+                i += 1
+            }
+        default:
+            break
+        }
+        i += 1
+    }
+    return opts
+}
+
+private var lockFD: Int32 = -1
+
+private func acquireSingleInstanceLock() -> Bool {
+    let fd = open(Constants.lockFilePath, O_CREAT | O_RDWR, 0o644)
+    guard fd >= 0 else { return true }
+    if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+        close(fd)
+        return false
+    }
+    lockFD = fd
+    let pidStr = "\(getpid())\n"
+    ftruncate(fd, 0)
+    _ = pidStr.withCString { write(fd, $0, strlen($0)) }
+    return true
+}
+
+private let cli = parseCLIArguments()
+
+if cli.showHelp {
+    printCLIUsage()
+    exit(0)
+}
+
+if cli.showVersion {
+    print("DoorayBoard \(Constants.appVersion)")
+    exit(0)
+}
+
+if cli.clear {
+    DistributedNotificationCenter.default().postNotificationName(
+        Constants.clearNotificationName,
+        object: nil,
+        userInfo: nil,
+        deliverImmediately: true
+    )
+    RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+    print("Sent clear command to running DoorayBoard instance.")
+    exit(0)
+}
+
+if cli.simulateReadAll || cli.simulateReadChannel != nil {
+    var userInfo: [AnyHashable: Any] = [:]
+    if cli.simulateReadAll {
+        userInfo["all"] = true
+    } else if let chId = cli.simulateReadChannel {
+        userInfo["channelId"] = chId
+    }
+    DistributedNotificationCenter.default().postNotificationName(
+        Constants.simulateReadNotificationName,
+        object: nil,
+        userInfo: userInfo,
+        deliverImmediately: true
+    )
+    RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+    print("Sent simulate-read command to running DoorayBoard instance.")
+    exit(0)
+}
+
+if let probeChannel = cli.probeEnrichChannel {
+    let enricher = DoorayAttachmentEnricher()
+    if let res = enricher.probeLatestAttachment(channelId: probeChannel) {
+        print("channelId: \(probeChannel)")
+        print("summary: \(res.summary)")
+        print("attachment.title: \(res.attachment.title ?? "(none)")")
+        print("attachment.text: \(res.attachment.text ?? "(none)")")
+        print("attachment.color: \(res.attachment.colorHex ?? "(none)")")
+        exit(0)
+    } else {
+        fputs("Failed to probe attachment for channelId=\(probeChannel)\n", stderr)
+        exit(1)
+    }
+}
+
+if cli.sendTest {
+    var userInfo: [AnyHashable: Any] = [:]
+    if let title = cli.title { userInfo["title"] = title }
+    if let body = cli.body { userInfo["body"] = body }
+    if let channelId = cli.channelId { userInfo["channelId"] = channelId }
+    if let attTitle = cli.attachmentTitle { userInfo["attachmentTitle"] = attTitle }
+    if let attText = cli.attachmentText { userInfo["attachmentText"] = attText }
+    if let attColor = cli.attachmentColor { userInfo["attachmentColor"] = attColor }
+    if let attLink = cli.attachmentLink { userInfo["attachmentLink"] = attLink }
+    DistributedNotificationCenter.default().postNotificationName(
+        Constants.testNotificationName,
+        object: nil,
+        userInfo: userInfo,
+        deliverImmediately: true
+    )
+    RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+    print("Sent test notification to running DoorayBoard instance.")
+    exit(0)
+}
+
+if let display = cli.display, !display.isEmpty {
+    Preferences.shared.cliDisplayOverride = display
+}
+
+let runningOthers = NSRunningApplication.runningApplications(withBundleIdentifier: Constants.bundleID)
+    .filter { $0.processIdentifier != getpid() }
+if !runningOthers.isEmpty || !acquireSingleInstanceLock() {
+    logMessage("[app] another instance is already running; exiting")
+    exit(0)
+}
+
+rotateAppLogIfNeeded()
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()
