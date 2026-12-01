@@ -52,7 +52,7 @@ private func rotateAppLogIfNeeded() {
 
 private enum Constants {
     static let bundleID = "io.github.ddangjin.dooray-board"
-    static let appVersion = "1.2.0"
+    static let appVersion = "1.3.0"
     static let testNotificationName = Notification.Name("io.github.ddangjin.dooray-board.test")
     static let clearNotificationName = Notification.Name("io.github.ddangjin.dooray-board.clear")
     static let simulateReadNotificationName = Notification.Name("io.github.ddangjin.dooray-board.simulate-read")
@@ -196,6 +196,8 @@ final class Preferences {
         static let autoExpireMinutes = "autoExpireMinutes"
         static let keepHighPriorityOnAutoExpire = "keepHighPriorityOnAutoExpire"
         static let playSoundOnHighPriority = "playSoundOnHighPriority"
+        static let isBoardHidden = "isBoardHidden"
+        static let dimStandbyMode = "dimStandbyMode"
     }
 
     var cliDisplayOverride: String?
@@ -423,6 +425,16 @@ final class Preferences {
     var playSoundOnHighPriority: Bool {
         get { defaults.bool(forKey: Keys.playSoundOnHighPriority) }
         set { defaults.set(newValue, forKey: Keys.playSoundOnHighPriority) }
+    }
+
+    var isBoardHidden: Bool {
+        get { defaults.bool(forKey: Keys.isBoardHidden) }
+        set { defaults.set(newValue, forKey: Keys.isBoardHidden) }
+    }
+
+    var dimStandbyMode: Bool {
+        get { defaults.bool(forKey: Keys.dimStandbyMode) }
+        set { defaults.set(newValue, forKey: Keys.dimStandbyMode) }
     }
 }
 
@@ -690,6 +702,7 @@ struct ChannelCardGroup {
     var channelId: String?
     var title: String
     var messages: [DoorayNotification]
+    var isPinned: Bool
 
     var latestDate: Date { messages.first?.deliveredDate ?? Date() }
     var highestPriority: NotificationPriority {
@@ -699,11 +712,12 @@ struct ChannelCardGroup {
         messages.allSatisfy(\.isTest)
     }
 
-    init(id: UUID = UUID(), channelId: String?, title: String, messages: [DoorayNotification]) {
+    init(id: UUID = UUID(), channelId: String?, title: String, messages: [DoorayNotification], isPinned: Bool = false) {
         self.id = id
         self.channelId = channelId
         self.title = title
         self.messages = messages
+        self.isPinned = isPinned
     }
 }
 
@@ -1311,12 +1325,24 @@ final class DoorayLogWatcher {
         return channelIdToTitles[channelId] ?? []
     }
 
+    private func cappedMappingSnapshot(_ map: [String: String], limit: Int = 500) -> [String: String] {
+        guard map.count > limit else { return map }
+        var trimmed: [String: String] = [:]
+        trimmed.reserveCapacity(limit)
+        for key in map.keys.sorted().suffix(limit) {
+            if let val = map[key] {
+                trimmed[key] = val
+            }
+        }
+        return trimmed
+    }
+
     private func recordMapping(title: String, channelId: String, persist: Bool) {
         mapLock.lock()
         let changed = titleToChannelId[title] != channelId
         titleToChannelId[title] = channelId
         channelIdToTitles[channelId, default: []].insert(title)
-        let snapshot = (persist && changed) ? titleToChannelId : nil
+        let snapshot = (persist && changed) ? cappedMappingSnapshot(titleToChannelId) : nil
         mapLock.unlock()
 
         if let snapshot {
@@ -1327,6 +1353,10 @@ final class DoorayLogWatcher {
     private func recordChannelReadTime(_ channelId: String, at date: Date = Date()) {
         mapLock.lock()
         lastReadAtByChannel[channelId] = date
+        if lastReadAtByChannel.count > 200 {
+            let staleCutoff = date.addingTimeInterval(-43200)
+            lastReadAtByChannel = lastReadAtByChannel.filter { $0.value >= staleCutoff }
+        }
         mapLock.unlock()
     }
 
@@ -1373,7 +1403,7 @@ final class DoorayLogWatcher {
         }
 
         mapLock.lock()
-        let snapshot = titleToChannelId
+        let snapshot = cappedMappingSnapshot(titleToChannelId)
         let titleCount = snapshot.count
         mapLock.unlock()
         Preferences.shared.cachedTitleToChannelId = snapshot
@@ -1575,6 +1605,7 @@ final class DoorayAttachmentEnricher {
     private let session: URLSession
     private var cachedCookie: (value: String, fetchedAt: Date)?
     private let cookieCacheTTL: TimeInterval = 60.0
+    private var inFlightIds: Set<UUID> = []
 
     init() {
         let cfg = URLSessionConfiguration.ephemeral
@@ -1601,13 +1632,22 @@ final class DoorayAttachmentEnricher {
                 DispatchQueue.main.async { completion(nil) }
                 return
             }
+            if attempt == 1 {
+                if self.inFlightIds.contains(notification.id) {
+                    DispatchQueue.main.async { completion(nil) }
+                    return
+                }
+                self.inFlightIds.insert(notification.id)
+            }
             guard let chId = notification.channelId, DoorayDeepLinkResolver.isStrictAsciiDigits(chId) else {
+                self.inFlightIds.remove(notification.id)
                 DispatchQueue.main.async { completion(nil) }
                 return
             }
 
             let (logs, didSucceed) = self.fetchChannelLogs(channelId: chId, limit: 10)
             if let logs, let matched = self.matchAttachment(in: logs, for: notification) {
+                self.inFlightIds.remove(notification.id)
                 DispatchQueue.main.async {
                     completion(matched)
                 }
@@ -1616,11 +1656,16 @@ final class DoorayAttachmentEnricher {
 
             if attempt == 1 && didSucceed {
                 self.enrichQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                    self?.enrich(notification, attempt: 2, completion: completion)
+                    guard let self else {
+                        DispatchQueue.main.async { completion(nil) }
+                        return
+                    }
+                    self.enrich(notification, attempt: 2, completion: completion)
                 }
                 return
             }
 
+            self.inFlightIds.remove(notification.id)
             DispatchQueue.main.async {
                 completion(nil)
             }
@@ -1896,565 +1941,7 @@ final class DoorayAttachmentEnricher {
     }
 }
 
-// MARK: - Toast Card & Panel UI
-
-private final class ToastCardView: NSView {
-    var onActivate: (() -> Void)?
-    var onDismiss: (() -> Void)?
-    var onHoverChanged: ((Bool) -> Void)?
-
-    private var trackingArea: NSTrackingArea?
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let existing = trackingArea {
-            removeTrackingArea(existing)
-        }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        super.mouseEntered(with: event)
-        onHoverChanged?(true)
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        super.mouseExited(with: event)
-        onHoverChanged?(false)
-    }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override func mouseDown(with event: NSEvent) {}
-
-    override func mouseUp(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
-        if bounds.contains(pt) {
-            onActivate?()
-        }
-    }
-
-    override func rightMouseDown(with event: NSEvent) {}
-
-    override func rightMouseUp(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
-        if bounds.contains(pt) {
-            onDismiss?()
-        }
-    }
-}
-
-final class ToastPanel: NSPanel {
-    var notification: DoorayNotification
-    var cardSize: NSSize
-    private var dismissTimer: Timer?
-    private var isHovered = false
-    private var isClosing = false
-
-    var onDismissRequested: ((ToastPanel) -> Void)?
-    var onActivateRequested: ((ToastPanel) -> Void)?
-
-    private static let cardWidth: CGFloat = 360
-    private static let minCardHeight: CGFloat = 78
-    private static let maxCardHeight: CGFloat = 224
-
-    private static let doorayIcon: NSImage = {
-        let icon: NSImage
-        if FileManager.default.fileExists(atPath: Constants.doorayAppPath) {
-            icon = NSWorkspace.shared.icon(forFile: Constants.doorayAppPath)
-        } else {
-            icon = NSImage(systemSymbolName: "bubble.left.and.bubble.right.fill", accessibilityDescription: "Dooray") ?? NSImage()
-        }
-        icon.size = NSSize(width: 38, height: 38)
-        return icon
-    }()
-
-    override var canBecomeKey: Bool { false }
-    override var canBecomeMain: Bool { false }
-
-    init(notification: DoorayNotification) {
-        self.notification = notification
-        let calculatedHeight = ToastPanel.measureHeight(for: notification)
-        self.cardSize = NSSize(width: ToastPanel.cardWidth, height: calculatedHeight)
-
-        super.init(
-            contentRect: NSRect(origin: .zero, size: self.cardSize),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-
-        self.isFloatingPanel = true
-        self.level = .statusBar
-        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
-        self.hidesOnDeactivate = false
-        self.isOpaque = false
-        self.backgroundColor = .clear
-        self.hasShadow = true
-        self.isMovable = false
-        self.acceptsMouseMovedEvents = true
-        self.ignoresMouseEvents = false
-
-        buildUI()
-    }
-
-    private static func displayBodyText(for notification: DoorayNotification) -> String {
-        if let sender = notification.sender, !sender.isEmpty {
-            return notification.cleanBody.isEmpty ? sender : "\(sender): \(notification.cleanBody)"
-        }
-        return notification.cleanBody
-    }
-
-    private static func measureHeight(for notification: DoorayNotification) -> CGFloat {
-        let textWidth = cardWidth - 14 - 38 - 12 - 14
-        var contentHeight: CGFloat = 14 + 20 // top padding + title row
-
-        if let subtitle = notification.subtitle, !subtitle.isEmpty {
-            contentHeight += 2 + 16
-        }
-
-        let bodyText = displayBodyText(for: notification)
-        if !bodyText.isEmpty {
-            let bodyFont = NSFont.systemFont(ofSize: 13, weight: .regular)
-            let rect = (bodyText as NSString).boundingRect(
-                with: NSSize(width: textWidth, height: 60),
-                options: [.usesLineFragmentOrigin, .usesFontLeading],
-                attributes: [.font: bodyFont]
-            )
-            let lineHeight: CGFloat = 17
-            let clampedBodyHeight = min(ceil(rect.height), lineHeight * 3)
-            contentHeight += 4 + max(lineHeight, clampedBodyHeight)
-        }
-
-        if let att = notification.attachment, att.hasContent {
-            var attHeight: CGFloat = 12
-            if let attTitle = att.title, !attTitle.isEmpty {
-                let titleFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
-                let rect = (attTitle as NSString).boundingRect(
-                    with: NSSize(width: textWidth - 18, height: 22),
-                    options: [.usesLineFragmentOrigin, .usesFontLeading],
-                    attributes: [.font: titleFont]
-                )
-                attHeight += min(ceil(rect.height), 18)
-            }
-            if let attText = att.text, !attText.isEmpty {
-                let textFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
-                let rect = (attText as NSString).boundingRect(
-                    with: NSSize(width: textWidth - 18, height: 40),
-                    options: [.usesLineFragmentOrigin, .usesFontLeading],
-                    attributes: [.font: textFont]
-                )
-                attHeight += 4 + min(ceil(rect.height), 32)
-            }
-            contentHeight += 6 + attHeight
-        }
-
-        contentHeight += 14 // bottom padding
-        return min(max(contentHeight, minCardHeight), maxCardHeight)
-    }
-
-    func update(with notification: DoorayNotification) {
-        self.notification = notification
-        let newHeight = ToastPanel.measureHeight(for: notification)
-        let oldFrame = self.frame
-        self.cardSize = NSSize(width: ToastPanel.cardWidth, height: newHeight)
-        buildUI()
-        let deltaH = newHeight - oldFrame.height
-        let updatedFrame = NSRect(
-            x: oldFrame.origin.x,
-            y: oldFrame.origin.y - deltaH,
-            width: ToastPanel.cardWidth,
-            height: newHeight
-        )
-        setFrame(updatedFrame, display: true)
-    }
-
-    private func buildUI() {
-        let rootRect = NSRect(origin: .zero, size: cardSize)
-
-        let cardView = ToastCardView(frame: rootRect)
-        cardView.wantsLayer = true
-        cardView.onActivate = { [weak self] in
-            guard let self else { return }
-            self.onActivateRequested?(self)
-        }
-        cardView.onDismiss = { [weak self] in
-            guard let self else { return }
-            self.onDismissRequested?(self)
-        }
-        cardView.onHoverChanged = { [weak self] hovered in
-            self?.handleHoverChanged(hovered)
-        }
-
-        let effectView = NSVisualEffectView(frame: rootRect)
-        effectView.autoresizingMask = [.width, .height]
-        effectView.material = .hudWindow
-        effectView.blendingMode = .behindWindow
-        effectView.state = .active
-        effectView.wantsLayer = true
-        effectView.layer?.cornerRadius = 16
-        effectView.layer?.masksToBounds = true
-        switch notification.priority {
-        case .mention:
-            effectView.layer?.borderWidth = 1.6
-            effectView.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.85).cgColor
-        case .dm:
-            effectView.layer?.borderWidth = 1.4
-            effectView.layer?.borderColor = NSColor.systemBlue.withAlphaComponent(0.82).cgColor
-        case .group, .bot:
-            effectView.layer?.borderWidth = 1.0
-            effectView.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.18).cgColor
-        }
-        cardView.addSubview(effectView)
-
-        let iconView = NSImageView()
-        iconView.translatesAutoresizingMaskIntoConstraints = false
-        iconView.image = ToastPanel.doorayIcon
-        iconView.imageScaling = .scaleProportionallyUpOrDown
-        iconView.wantsLayer = true
-        iconView.layer?.cornerRadius = 9
-        iconView.layer?.masksToBounds = true
-        effectView.addSubview(iconView)
-
-        let titleLabel = NSTextField(labelWithString: notification.title)
-        titleLabel.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
-        titleLabel.textColor = .labelColor
-        titleLabel.lineBreakMode = .byTruncatingTail
-        titleLabel.maximumNumberOfLines = 1
-        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        let timeText = notification.isTest
-            ? "테스트"
-            : toastTimeFormatter.string(from: notification.deliveredDate)
-        let timeLabel = NSTextField(labelWithString: timeText)
-        timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        timeLabel.textColor = .secondaryLabelColor
-        timeLabel.setContentHuggingPriority(.required, for: .horizontal)
-        timeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        let closeButton = NSButton(frame: NSRect(x: 0, y: 0, width: 18, height: 18))
-        closeButton.isBordered = false
-        closeButton.bezelStyle = .regularSquare
-        closeButton.title = "✕"
-        closeButton.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        closeButton.contentTintColor = .secondaryLabelColor
-        closeButton.target = self
-        closeButton.action = #selector(closeTapped)
-        closeButton.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            closeButton.widthAnchor.constraint(equalToConstant: 18),
-            closeButton.heightAnchor.constraint(equalToConstant: 18),
-        ])
-
-        var headerViews: [NSView] = []
-        if notification.priority.isHighPriority, let badgeText = notification.priority.badgeText {
-            let badgeBox = NSView()
-            badgeBox.translatesAutoresizingMaskIntoConstraints = false
-            badgeBox.wantsLayer = true
-            badgeBox.layer?.cornerRadius = 5
-            badgeBox.layer?.backgroundColor = (notification.priority == .mention ? NSColor.systemOrange : NSColor.systemBlue).cgColor
-            let badgeLbl = NSTextField(labelWithString: badgeText)
-            badgeLbl.translatesAutoresizingMaskIntoConstraints = false
-            badgeLbl.font = NSFont.systemFont(ofSize: 9.5, weight: .bold)
-            badgeLbl.textColor = .white
-            badgeBox.addSubview(badgeLbl)
-            NSLayoutConstraint.activate([
-                badgeLbl.leadingAnchor.constraint(equalTo: badgeBox.leadingAnchor, constant: 5),
-                badgeLbl.trailingAnchor.constraint(equalTo: badgeBox.trailingAnchor, constant: -5),
-                badgeLbl.topAnchor.constraint(equalTo: badgeBox.topAnchor, constant: 1.5),
-                badgeLbl.bottomAnchor.constraint(equalTo: badgeBox.bottomAnchor, constant: -1.5),
-            ])
-            badgeBox.setContentHuggingPriority(.required, for: .horizontal)
-            badgeBox.setContentCompressionResistancePriority(.required, for: .horizontal)
-            headerViews.append(badgeBox)
-        }
-        headerViews.append(contentsOf: [titleLabel, timeLabel, closeButton])
-
-        let headerRow = NSStackView(views: headerViews)
-        headerRow.orientation = .horizontal
-        headerRow.alignment = .centerY
-        headerRow.spacing = 6
-
-        var stackViews: [NSView] = [headerRow]
-
-        if let subtitle = notification.subtitle, !subtitle.isEmpty {
-            let subtitleLabel = NSTextField(labelWithString: subtitle)
-            subtitleLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
-            subtitleLabel.textColor = .secondaryLabelColor
-            subtitleLabel.lineBreakMode = .byTruncatingTail
-            subtitleLabel.maximumNumberOfLines = 1
-            stackViews.append(subtitleLabel)
-        }
-
-        let bodyText = ToastPanel.displayBodyText(for: notification)
-        if !bodyText.isEmpty {
-            let bodyLabel = NSTextField(wrappingLabelWithString: bodyText)
-            bodyLabel.font = NSFont.systemFont(ofSize: 13, weight: .regular)
-            bodyLabel.textColor = .labelColor.withAlphaComponent(0.92)
-            bodyLabel.usesSingleLineMode = false
-            bodyLabel.lineBreakMode = .byTruncatingTail
-            bodyLabel.maximumNumberOfLines = 3
-            bodyLabel.isSelectable = false
-            stackViews.append(bodyLabel)
-        }
-
-        if let att = notification.attachment, att.hasContent {
-            let attBox = NSView()
-            attBox.translatesAutoresizingMaskIntoConstraints = false
-            attBox.wantsLayer = true
-            attBox.layer?.cornerRadius = 6
-            attBox.layer?.masksToBounds = true
-            attBox.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.06).cgColor
-
-            let bar = NSView()
-            bar.translatesAutoresizingMaskIntoConstraints = false
-            bar.wantsLayer = true
-            bar.layer?.backgroundColor = NSColor.fromDoorayColor(att.colorHex).cgColor
-            attBox.addSubview(bar)
-
-            var attViews: [NSView] = []
-            if let attTitle = att.title, !attTitle.isEmpty {
-                let hasValidLink: Bool = {
-                    guard let raw = att.titleLink,
-                          let url = URL(string: raw),
-                          let scheme = url.scheme?.lowercased(),
-                          (scheme == "http" || scheme == "https"),
-                          let host = url.host, !host.isEmpty else {
-                        return false
-                    }
-                    return true
-                }()
-                let lbl = NSTextField(labelWithString: hasValidLink ? "\(attTitle) ↗" : attTitle)
-                lbl.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-                lbl.textColor = NSColor.systemBlue
-                lbl.lineBreakMode = .byTruncatingTail
-                lbl.maximumNumberOfLines = 1
-                attViews.append(lbl)
-            }
-            if let attText = att.text, !attText.isEmpty {
-                let lbl = NSTextField(wrappingLabelWithString: attText)
-                lbl.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
-                lbl.textColor = .labelColor.withAlphaComponent(0.84)
-                lbl.usesSingleLineMode = false
-                lbl.lineBreakMode = .byTruncatingTail
-                lbl.maximumNumberOfLines = 2
-                lbl.isSelectable = false
-                attViews.append(lbl)
-            }
-
-            let attStack = NSStackView(views: attViews)
-            attStack.translatesAutoresizingMaskIntoConstraints = false
-            attStack.orientation = .vertical
-            attStack.alignment = .leading
-            attStack.spacing = 2
-            attBox.addSubview(attStack)
-
-            NSLayoutConstraint.activate([
-                bar.leadingAnchor.constraint(equalTo: attBox.leadingAnchor),
-                bar.topAnchor.constraint(equalTo: attBox.topAnchor),
-                bar.bottomAnchor.constraint(equalTo: attBox.bottomAnchor),
-                bar.widthAnchor.constraint(equalToConstant: 3),
-
-                attStack.leadingAnchor.constraint(equalTo: bar.trailingAnchor, constant: 8),
-                attStack.trailingAnchor.constraint(equalTo: attBox.trailingAnchor, constant: -8),
-                attStack.topAnchor.constraint(equalTo: attBox.topAnchor, constant: 5),
-                attStack.bottomAnchor.constraint(equalTo: attBox.bottomAnchor, constant: -5),
-            ])
-            stackViews.append(attBox)
-        }
-
-        let textStack = NSStackView(views: stackViews)
-        textStack.translatesAutoresizingMaskIntoConstraints = false
-        textStack.orientation = .vertical
-        textStack.alignment = .leading
-        textStack.spacing = 3
-        effectView.addSubview(textStack)
-
-        NSLayoutConstraint.activate([
-            iconView.leadingAnchor.constraint(equalTo: effectView.leadingAnchor, constant: 14),
-            iconView.topAnchor.constraint(equalTo: effectView.topAnchor, constant: 14),
-            iconView.widthAnchor.constraint(equalToConstant: 38),
-            iconView.heightAnchor.constraint(equalToConstant: 38),
-
-            textStack.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 12),
-            textStack.trailingAnchor.constraint(equalTo: effectView.trailingAnchor, constant: -14),
-            textStack.topAnchor.constraint(equalTo: effectView.topAnchor, constant: 12),
-            textStack.bottomAnchor.constraint(lessThanOrEqualTo: effectView.bottomAnchor, constant: -12),
-            headerRow.widthAnchor.constraint(equalTo: textStack.widthAnchor),
-        ])
-
-        for sub in stackViews where sub !== headerRow && sub !== stackViews.first {
-            sub.widthAnchor.constraint(equalTo: textStack.widthAnchor).isActive = true
-        }
-
-        self.contentView = cardView
-    }
-
-    @objc private func closeTapped() {
-        onDismissRequested?(self)
-    }
-
-    func scheduleDismiss(after duration: Double) {
-        dismissTimer?.invalidate()
-        dismissTimer = nil
-        guard duration > 0, !isHovered, !isClosing else { return }
-        dismissTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
-            guard let self else { return }
-            self.onDismissRequested?(self)
-        }
-    }
-
-    func cancelTimer() {
-        dismissTimer?.invalidate()
-        dismissTimer = nil
-    }
-
-    private func handleHoverChanged(_ hovered: Bool) {
-        isHovered = hovered
-        if hovered {
-            cancelTimer()
-        } else {
-            let dur = Preferences.shared.toastDuration
-            if dur > 0 {
-                scheduleDismiss(after: min(dur, 2.5))
-            }
-        }
-    }
-
-    func markClosing() {
-        isClosing = true
-        cancelTimer()
-    }
-
-    override func close() {
-        cancelTimer()
-        super.close()
-    }
-}
-
-// MARK: - Dedicated Always-On Board Panel
-
-private enum CardScale {
-    case hero
-    case large
-    case medium
-    case compact
-    case dense
-
-    var titleFontSize: CGFloat {
-        let base: CGFloat
-        switch self {
-        case .hero: base = 30
-        case .large: base = 21
-        case .medium: base = 19
-        case .compact: base = 16
-        case .dense: base = 15
-        }
-        return round(base * Preferences.shared.fontScale.multiplier)
-    }
-
-    var titleMaxLines: Int {
-        return 1
-    }
-
-    var subtitleFontSize: CGFloat {
-        let base: CGFloat
-        switch self {
-        case .hero: base = 18
-        case .large: base = 15
-        case .medium: base = 13
-        case .compact: base = 12
-        case .dense: base = 11
-        }
-        return round(base * Preferences.shared.fontScale.multiplier)
-    }
-
-    var bodyFontSize: CGFloat {
-        let base: CGFloat
-        switch self {
-        case .hero: base = 22
-        case .large: base = 17
-        case .medium: base = 15
-        case .compact: base = 14
-        case .dense: base = 13
-        }
-        return round(base * Preferences.shared.fontScale.multiplier)
-    }
-
-    var bodyMaxLines: Int {
-        switch self {
-        case .hero: return 6
-        case .large: return 7
-        case .medium: return 4
-        case .compact: return 4
-        case .dense: return 3
-        }
-    }
-
-    var timeFontSize: CGFloat {
-        let base: CGFloat
-        switch self {
-        case .hero: base = 16
-        case .large: base = 13
-        case .medium, .compact: base = 12
-        case .dense: base = 11
-        }
-        return round(base * Preferences.shared.fontScale.multiplier)
-    }
-
-    var padding: CGFloat {
-        switch self {
-        case .hero: return 28
-        case .large: return 20
-        case .medium: return 16
-        case .compact, .dense: return 14
-        }
-    }
-
-    var stackSpacing: CGFloat {
-        switch self {
-        case .hero: return 12
-        case .large: return 9
-        case .medium: return 6
-        case .compact, .dense: return 5
-        }
-    }
-}
-
-private final class FlippedView: NSView {
-    override var isFlipped: Bool { true }
-}
-
-private func formatRelativeTime(from date: Date, now: Date = Date()) -> String {
-    let diff = max(0, Int(now.timeIntervalSince(date)))
-    if diff < 60 { return "방금 전" }
-    if diff < 3600 { return "\(diff / 60)분 전" }
-    if diff < 86400 { return "\(diff / 3600)시간 전" }
-    return toastTimeFormatter.string(from: date)
-}
-
-private func formatCardTimeText(date: Date, priority: NotificationPriority, scale: CardScale, isTest: Bool, now: Date = Date()) -> (text: String, isOverdue: Bool) {
-    let rel = formatRelativeTime(from: date, now: now)
-    let abs = toastTimeFormatter.string(from: date)
-    let elapsed = now.timeIntervalSince(date)
-    let overdue = priority.isHighPriority && elapsed >= 600
-    let text: String
-    if isTest {
-        text = (scale == .hero || scale == .large) ? "테스트 · \(rel)" : rel
-    } else if scale == .hero || scale == .large {
-        text = "\(abs) · \(rel)"
-    } else {
-        text = rel
-    }
-    return (text, overdue)
-}
+// MARK: - Shared Interactive Controls & Toast Card UI
 
 private final class PillActionButton: NSView {
     private let stack = NSStackView()
@@ -2691,6 +2178,577 @@ private final class ClickableAttachmentBox: NSView {
     }
 }
 
+private final class ToastCardView: NSView {
+    var onActivate: (() -> Void)?
+    var onDismiss: (() -> Void)?
+    var onHoverChanged: ((Bool) -> Void)?
+
+    private var trackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        onHoverChanged?(false)
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {}
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onActivate?()
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {}
+
+    override func rightMouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onDismiss?()
+        }
+    }
+}
+
+final class ToastPanel: NSPanel {
+    var notification: DoorayNotification
+    var cardSize: NSSize
+    private var dismissTimer: Timer?
+    private var isHovered = false
+    private var isClosing = false
+
+    var onDismissRequested: ((ToastPanel) -> Void)?
+    var onActivateRequested: ((ToastPanel) -> Void)?
+    var onOpenAttachmentLinkRequested: ((ToastPanel, URL) -> Void)?
+
+    private static let cardWidth: CGFloat = 360
+    private static let minCardHeight: CGFloat = 78
+    private static let maxCardHeight: CGFloat = 224
+
+    private static let doorayIcon: NSImage = {
+        let icon: NSImage
+        if FileManager.default.fileExists(atPath: Constants.doorayAppPath) {
+            icon = NSWorkspace.shared.icon(forFile: Constants.doorayAppPath)
+        } else {
+            icon = NSImage(systemSymbolName: "bubble.left.and.bubble.right.fill", accessibilityDescription: "Dooray") ?? NSImage()
+        }
+        icon.size = NSSize(width: 38, height: 38)
+        return icon
+    }()
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    init(notification: DoorayNotification) {
+        self.notification = notification
+        let calculatedHeight = ToastPanel.measureHeight(for: notification)
+        self.cardSize = NSSize(width: ToastPanel.cardWidth, height: calculatedHeight)
+
+        super.init(
+            contentRect: NSRect(origin: .zero, size: self.cardSize),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+
+        self.isFloatingPanel = true
+        self.level = .statusBar
+        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+        self.hidesOnDeactivate = false
+        self.isOpaque = false
+        self.backgroundColor = .clear
+        self.hasShadow = true
+        self.isMovable = false
+        self.acceptsMouseMovedEvents = true
+        self.ignoresMouseEvents = false
+
+        buildUI()
+    }
+
+    private static func displayBodyText(for notification: DoorayNotification) -> String {
+        if let sender = notification.sender, !sender.isEmpty {
+            return notification.cleanBody.isEmpty ? sender : "\(sender): \(notification.cleanBody)"
+        }
+        return notification.cleanBody
+    }
+
+    private static func measureHeight(for notification: DoorayNotification) -> CGFloat {
+        let textWidth = cardWidth - 14 - 38 - 12 - 14
+        var contentHeight: CGFloat = 14 + 20 // top padding + title row
+
+        if let subtitle = notification.subtitle, !subtitle.isEmpty {
+            contentHeight += 2 + 16
+        }
+
+        let bodyText = displayBodyText(for: notification)
+        if !bodyText.isEmpty {
+            let bodyFont = NSFont.systemFont(ofSize: 13, weight: .regular)
+            let rect = (bodyText as NSString).boundingRect(
+                with: NSSize(width: textWidth, height: 60),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: [.font: bodyFont]
+            )
+            let lineHeight: CGFloat = 17
+            let clampedBodyHeight = min(ceil(rect.height), lineHeight * 3)
+            contentHeight += 4 + max(lineHeight, clampedBodyHeight)
+        }
+
+        if let att = notification.attachment, att.hasContent {
+            var attHeight: CGFloat = 12
+            if let attTitle = att.title, !attTitle.isEmpty {
+                let titleFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
+                let rect = (attTitle as NSString).boundingRect(
+                    with: NSSize(width: textWidth - 18, height: 22),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading],
+                    attributes: [.font: titleFont]
+                )
+                attHeight += min(ceil(rect.height), 18)
+            }
+            if let attText = att.text, !attText.isEmpty {
+                let textFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+                let rect = (attText as NSString).boundingRect(
+                    with: NSSize(width: textWidth - 18, height: 40),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading],
+                    attributes: [.font: textFont]
+                )
+                attHeight += 4 + min(ceil(rect.height), 32)
+            }
+            contentHeight += 6 + attHeight
+        }
+
+        contentHeight += 14 // bottom padding
+        return min(max(contentHeight, minCardHeight), maxCardHeight)
+    }
+
+    func update(with notification: DoorayNotification) {
+        self.notification = notification
+        let newHeight = ToastPanel.measureHeight(for: notification)
+        let oldFrame = self.frame
+        self.cardSize = NSSize(width: ToastPanel.cardWidth, height: newHeight)
+        buildUI()
+        let deltaH = newHeight - oldFrame.height
+        let newY = (Preferences.shared.toastPosition == .bottomRight)
+            ? oldFrame.origin.y
+            : oldFrame.origin.y - deltaH
+        let updatedFrame = NSRect(
+            x: oldFrame.origin.x,
+            y: newY,
+            width: ToastPanel.cardWidth,
+            height: newHeight
+        )
+        setFrame(updatedFrame, display: true)
+    }
+
+    private func buildUI() {
+        let rootRect = NSRect(origin: .zero, size: cardSize)
+
+        let cardView = ToastCardView(frame: rootRect)
+        cardView.wantsLayer = true
+        cardView.onActivate = { [weak self] in
+            guard let self else { return }
+            self.onActivateRequested?(self)
+        }
+        cardView.onDismiss = { [weak self] in
+            guard let self else { return }
+            self.onDismissRequested?(self)
+        }
+        cardView.onHoverChanged = { [weak self] hovered in
+            self?.handleHoverChanged(hovered)
+        }
+
+        let effectView = NSVisualEffectView(frame: rootRect)
+        effectView.autoresizingMask = [.width, .height]
+        effectView.material = .hudWindow
+        effectView.blendingMode = .behindWindow
+        effectView.state = .active
+        effectView.wantsLayer = true
+        effectView.layer?.cornerRadius = 16
+        effectView.layer?.masksToBounds = true
+        switch notification.priority {
+        case .mention:
+            effectView.layer?.borderWidth = 1.6
+            effectView.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.85).cgColor
+        case .dm:
+            effectView.layer?.borderWidth = 1.4
+            effectView.layer?.borderColor = NSColor.systemBlue.withAlphaComponent(0.82).cgColor
+        case .group, .bot:
+            effectView.layer?.borderWidth = 1.0
+            effectView.layer?.borderColor = NSColor.labelColor.withAlphaComponent(0.18).cgColor
+        }
+        cardView.addSubview(effectView)
+
+        let iconView = NSImageView()
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.image = ToastPanel.doorayIcon
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.wantsLayer = true
+        iconView.layer?.cornerRadius = 9
+        iconView.layer?.masksToBounds = true
+        effectView.addSubview(iconView)
+
+        let titleLabel = NSTextField(labelWithString: notification.title)
+        titleLabel.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
+        titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.maximumNumberOfLines = 1
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let timeText = notification.isTest
+            ? "테스트"
+            : toastTimeFormatter.string(from: notification.deliveredDate)
+        let timeLabel = NSTextField(labelWithString: timeText)
+        timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        timeLabel.textColor = .secondaryLabelColor
+        timeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        timeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let closeButton = PillActionButton(
+            leadingSymbol: "xmark",
+            iconSize: 9.5,
+            height: 20,
+            horizontalPadding: 5,
+            cornerRadius: 10,
+            baseAlpha: 0.12,
+            hoverAlpha: 0.24,
+            borderAlpha: 0.18,
+            toolTip: "배너 닫기",
+            onTap: { [weak self] in
+                guard let self else { return }
+                self.onDismissRequested?(self)
+            }
+        )
+
+        var headerViews: [NSView] = []
+        if notification.priority.isHighPriority, let badgeText = notification.priority.badgeText {
+            let badgeBox = NSView()
+            badgeBox.translatesAutoresizingMaskIntoConstraints = false
+            badgeBox.wantsLayer = true
+            badgeBox.layer?.cornerRadius = 5
+            badgeBox.layer?.backgroundColor = (notification.priority == .mention ? NSColor.systemOrange : NSColor.systemBlue).cgColor
+            let badgeLbl = NSTextField(labelWithString: badgeText)
+            badgeLbl.translatesAutoresizingMaskIntoConstraints = false
+            badgeLbl.font = NSFont.systemFont(ofSize: 9.5, weight: .bold)
+            badgeLbl.textColor = .white
+            badgeBox.addSubview(badgeLbl)
+            NSLayoutConstraint.activate([
+                badgeLbl.leadingAnchor.constraint(equalTo: badgeBox.leadingAnchor, constant: 5),
+                badgeLbl.trailingAnchor.constraint(equalTo: badgeBox.trailingAnchor, constant: -5),
+                badgeLbl.topAnchor.constraint(equalTo: badgeBox.topAnchor, constant: 1.5),
+                badgeLbl.bottomAnchor.constraint(equalTo: badgeBox.bottomAnchor, constant: -1.5),
+            ])
+            badgeBox.setContentHuggingPriority(.required, for: .horizontal)
+            badgeBox.setContentCompressionResistancePriority(.required, for: .horizontal)
+            headerViews.append(badgeBox)
+        }
+        headerViews.append(contentsOf: [titleLabel, timeLabel, closeButton])
+
+        let headerRow = NSStackView(views: headerViews)
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = 6
+
+        var stackViews: [NSView] = [headerRow]
+
+        if let subtitle = notification.subtitle, !subtitle.isEmpty {
+            let subtitleLabel = NSTextField(labelWithString: subtitle)
+            subtitleLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+            subtitleLabel.textColor = .secondaryLabelColor
+            subtitleLabel.lineBreakMode = .byTruncatingTail
+            subtitleLabel.maximumNumberOfLines = 1
+            stackViews.append(subtitleLabel)
+        }
+
+        let bodyText = ToastPanel.displayBodyText(for: notification)
+        if !bodyText.isEmpty {
+            let bodyLabel = NSTextField(wrappingLabelWithString: bodyText)
+            bodyLabel.font = NSFont.systemFont(ofSize: 13, weight: .regular)
+            bodyLabel.textColor = .labelColor.withAlphaComponent(0.92)
+            bodyLabel.usesSingleLineMode = false
+            bodyLabel.lineBreakMode = .byTruncatingTail
+            bodyLabel.maximumNumberOfLines = 3
+            bodyLabel.isSelectable = false
+            stackViews.append(bodyLabel)
+        }
+
+        if let att = notification.attachment, att.hasContent {
+            let attBox = ClickableAttachmentBox(isPrimary: true)
+            attBox.layer?.cornerRadius = 6
+            attBox.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.06).cgColor
+
+            let linkURL: URL? = {
+                guard let raw = att.titleLink,
+                      let url = URL(string: raw),
+                      let scheme = url.scheme?.lowercased(),
+                      (scheme == "http" || scheme == "https"),
+                      let host = url.host, !host.isEmpty else {
+                    return nil
+                }
+                return url
+            }()
+
+            let bar = NSView()
+            bar.translatesAutoresizingMaskIntoConstraints = false
+            bar.wantsLayer = true
+            bar.layer?.backgroundColor = NSColor.fromDoorayColor(att.colorHex).cgColor
+            attBox.addSubview(bar)
+
+            var attViews: [NSView] = []
+            if let attTitle = att.title, !attTitle.isEmpty {
+                let lbl = NSTextField(labelWithString: linkURL != nil ? "\(attTitle) ↗" : attTitle)
+                lbl.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+                lbl.textColor = NSColor.systemBlue
+                lbl.lineBreakMode = .byTruncatingTail
+                lbl.maximumNumberOfLines = 1
+                attViews.append(lbl)
+            } else if linkURL != nil {
+                let lbl = NSTextField(labelWithString: "링크 열기 ↗")
+                lbl.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+                lbl.textColor = NSColor.systemBlue
+                attViews.append(lbl)
+            }
+            if let attText = att.text, !attText.isEmpty {
+                let lbl = NSTextField(wrappingLabelWithString: attText)
+                lbl.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+                lbl.textColor = .labelColor.withAlphaComponent(0.84)
+                lbl.usesSingleLineMode = false
+                lbl.lineBreakMode = .byTruncatingTail
+                lbl.maximumNumberOfLines = 2
+                lbl.isSelectable = false
+                attViews.append(lbl)
+            }
+
+            let attStack = NSStackView(views: attViews)
+            attStack.translatesAutoresizingMaskIntoConstraints = false
+            attStack.orientation = .vertical
+            attStack.alignment = .leading
+            attStack.spacing = 2
+            attBox.addSubview(attStack)
+
+            NSLayoutConstraint.activate([
+                bar.leadingAnchor.constraint(equalTo: attBox.leadingAnchor),
+                bar.topAnchor.constraint(equalTo: attBox.topAnchor),
+                bar.bottomAnchor.constraint(equalTo: attBox.bottomAnchor),
+                bar.widthAnchor.constraint(equalToConstant: 3),
+
+                attStack.leadingAnchor.constraint(equalTo: bar.trailingAnchor, constant: 8),
+                attStack.trailingAnchor.constraint(equalTo: attBox.trailingAnchor, constant: -8),
+                attStack.topAnchor.constraint(equalTo: attBox.topAnchor, constant: 5),
+                attStack.bottomAnchor.constraint(equalTo: attBox.bottomAnchor, constant: -5),
+            ])
+
+            if let linkURL {
+                attBox.toolTip = "클릭하여 브라우저에서 열기: \(linkURL.absoluteString)"
+                attBox.onTap = { [weak self] in
+                    guard let self else { return }
+                    self.onOpenAttachmentLinkRequested?(self, linkURL)
+                }
+            }
+            stackViews.append(attBox)
+        }
+
+        let textStack = NSStackView(views: stackViews)
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 3
+        effectView.addSubview(textStack)
+
+        NSLayoutConstraint.activate([
+            iconView.leadingAnchor.constraint(equalTo: effectView.leadingAnchor, constant: 14),
+            iconView.topAnchor.constraint(equalTo: effectView.topAnchor, constant: 14),
+            iconView.widthAnchor.constraint(equalToConstant: 38),
+            iconView.heightAnchor.constraint(equalToConstant: 38),
+
+            textStack.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 12),
+            textStack.trailingAnchor.constraint(equalTo: effectView.trailingAnchor, constant: -14),
+            textStack.topAnchor.constraint(equalTo: effectView.topAnchor, constant: 12),
+            textStack.bottomAnchor.constraint(lessThanOrEqualTo: effectView.bottomAnchor, constant: -12),
+            headerRow.widthAnchor.constraint(equalTo: textStack.widthAnchor),
+        ])
+
+        for sub in stackViews where sub !== headerRow && sub !== stackViews.first {
+            sub.widthAnchor.constraint(equalTo: textStack.widthAnchor).isActive = true
+        }
+
+        self.contentView = cardView
+    }
+
+    func scheduleDismiss(after duration: Double) {
+        dismissTimer?.invalidate()
+        dismissTimer = nil
+        guard duration > 0, !isHovered, !isClosing else { return }
+        dismissTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.onDismissRequested?(self)
+        }
+    }
+
+    func cancelTimer() {
+        dismissTimer?.invalidate()
+        dismissTimer = nil
+    }
+
+    private func handleHoverChanged(_ hovered: Bool) {
+        isHovered = hovered
+        if hovered {
+            cancelTimer()
+        } else {
+            let dur = Preferences.shared.toastDuration
+            if dur > 0 {
+                scheduleDismiss(after: min(dur, 2.5))
+            }
+        }
+    }
+
+    func markClosing() {
+        isClosing = true
+        cancelTimer()
+    }
+
+    override func close() {
+        cancelTimer()
+        super.close()
+    }
+}
+
+// MARK: - Dedicated Always-On Board Panel
+
+private enum CardScale {
+    case hero
+    case large
+    case medium
+    case compact
+    case dense
+
+    var titleFontSize: CGFloat {
+        let base: CGFloat
+        switch self {
+        case .hero: base = 30
+        case .large: base = 21
+        case .medium: base = 19
+        case .compact: base = 16
+        case .dense: base = 15
+        }
+        return round(base * Preferences.shared.fontScale.multiplier)
+    }
+
+    var titleMaxLines: Int {
+        return 1
+    }
+
+    var subtitleFontSize: CGFloat {
+        let base: CGFloat
+        switch self {
+        case .hero: base = 18
+        case .large: base = 15
+        case .medium: base = 13
+        case .compact: base = 12
+        case .dense: base = 11
+        }
+        return round(base * Preferences.shared.fontScale.multiplier)
+    }
+
+    var bodyFontSize: CGFloat {
+        let base: CGFloat
+        switch self {
+        case .hero: base = 22
+        case .large: base = 17
+        case .medium: base = 15
+        case .compact: base = 14
+        case .dense: base = 13
+        }
+        return round(base * Preferences.shared.fontScale.multiplier)
+    }
+
+    var bodyMaxLines: Int {
+        switch self {
+        case .hero: return 6
+        case .large: return 7
+        case .medium: return 4
+        case .compact: return 4
+        case .dense: return 3
+        }
+    }
+
+    var timeFontSize: CGFloat {
+        let base: CGFloat
+        switch self {
+        case .hero: base = 16
+        case .large: base = 13
+        case .medium, .compact: base = 12
+        case .dense: base = 11
+        }
+        return round(base * Preferences.shared.fontScale.multiplier)
+    }
+
+    var padding: CGFloat {
+        switch self {
+        case .hero: return 28
+        case .large: return 20
+        case .medium: return 16
+        case .compact, .dense: return 14
+        }
+    }
+
+    var stackSpacing: CGFloat {
+        switch self {
+        case .hero: return 12
+        case .large: return 9
+        case .medium: return 6
+        case .compact, .dense: return 5
+        }
+    }
+}
+
+private final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+private func formatRelativeTime(from date: Date, now: Date = Date()) -> String {
+    let diff = max(0, Int(now.timeIntervalSince(date)))
+    if diff < 60 { return "방금 전" }
+    if diff < 3600 { return "\(diff / 60)분 전" }
+    if diff < 86400 { return "\(diff / 3600)시간 전" }
+    return toastTimeFormatter.string(from: date)
+}
+
+private func formatCardTimeText(date: Date, priority: NotificationPriority, scale: CardScale, isTest: Bool, now: Date = Date()) -> (text: String, isOverdue: Bool) {
+    let rel = formatRelativeTime(from: date, now: now)
+    let abs = toastTimeFormatter.string(from: date)
+    let elapsed = now.timeIntervalSince(date)
+    let overdue = priority.isHighPriority && elapsed >= 600
+    let text: String
+    if isTest {
+        text = (scale == .hero || scale == .large) ? "테스트 · \(rel)" : rel
+    } else if scale == .hero || scale == .large {
+        text = "\(abs) · \(rel)"
+    } else {
+        text = rel
+    }
+    return (text, overdue)
+}
+
 private final class BoardCardView: NSView {
     private let group: ChannelCardGroup
     private let isHighlighted: Bool
@@ -2698,9 +2756,11 @@ private final class BoardCardView: NSView {
     private let onActivate: () -> Void
     private let onDismiss: () -> Void
     private let onMute: () -> Void
+    private let onTogglePin: () -> Void
     private let onOpenAttachmentLink: (URL) -> Void
 
     private var trackingArea: NSTrackingArea?
+    private var pinButton: PillActionButton!
     private var closeButton: PillActionButton!
     private var muteButton: PillActionButton!
     let timeLabel = NSTextField(labelWithString: "")
@@ -2717,6 +2777,7 @@ private final class BoardCardView: NSView {
         onActivate: @escaping () -> Void,
         onDismiss: @escaping () -> Void,
         onMute: @escaping () -> Void,
+        onTogglePin: @escaping () -> Void,
         onOpenAttachmentLink: @escaping (URL) -> Void
     ) {
         self.group = group
@@ -2725,6 +2786,7 @@ private final class BoardCardView: NSView {
         self.onActivate = onActivate
         self.onDismiss = onDismiss
         self.onMute = onMute
+        self.onTogglePin = onTogglePin
         self.onOpenAttachmentLink = onOpenAttachmentLink
         super.init(frame: frame)
 
@@ -2770,8 +2832,8 @@ private final class BoardCardView: NSView {
         switch group.highestPriority {
         case .mention: return 1.8
         case .dm: return 1.6
-        case .group: return isHighlighted ? 1.4 : 1.0
-        case .bot: return 1.0
+        case .group: return group.isPinned ? 1.6 : (isHighlighted ? 1.4 : 1.0)
+        case .bot: return group.isPinned ? 1.5 : 1.0
         }
     }
 
@@ -2786,7 +2848,10 @@ private final class BoardCardView: NSView {
             layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(isHovered ? 0.20 : 0.12).cgColor
             layer?.borderColor = NSColor.systemBlue.withAlphaComponent(isHovered ? 0.95 : 0.82).cgColor
         case .group:
-            if isHighlighted {
+            if group.isPinned {
+                layer?.backgroundColor = NSColor.systemYellow.withAlphaComponent(isHovered ? 0.14 : 0.08).cgColor
+                layer?.borderColor = NSColor.systemYellow.withAlphaComponent(isHovered ? 0.85 : 0.58).cgColor
+            } else if isHighlighted {
                 layer?.backgroundColor = NSColor.white.withAlphaComponent(isHovered ? 0.15 : 0.10).cgColor
                 layer?.borderColor = NSColor.white.withAlphaComponent(isHovered ? 0.42 : 0.30).cgColor
             } else {
@@ -2794,8 +2859,13 @@ private final class BoardCardView: NSView {
                 layer?.borderColor = NSColor.white.withAlphaComponent(isHovered ? 0.26 : 0.15).cgColor
             }
         case .bot:
-            layer?.backgroundColor = NSColor.white.withAlphaComponent(isHovered ? 0.09 : 0.045).cgColor
-            layer?.borderColor = NSColor.white.withAlphaComponent(isHovered ? 0.18 : 0.09).cgColor
+            if group.isPinned {
+                layer?.backgroundColor = NSColor.systemYellow.withAlphaComponent(isHovered ? 0.12 : 0.065).cgColor
+                layer?.borderColor = NSColor.systemYellow.withAlphaComponent(isHovered ? 0.80 : 0.52).cgColor
+            } else {
+                layer?.backgroundColor = NSColor.white.withAlphaComponent(isHovered ? 0.09 : 0.045).cgColor
+                layer?.borderColor = NSColor.white.withAlphaComponent(isHovered ? 0.18 : 0.09).cgColor
+            }
         }
     }
 
@@ -2804,6 +2874,16 @@ private final class BoardCardView: NSView {
         let prio = group.highestPriority
 
         var topRowViews: [NSView] = []
+
+        if group.isPinned {
+            topRowViews.append(
+                makePill(
+                    text: "📌 고정",
+                    background: NSColor.systemYellow.withAlphaComponent(0.28),
+                    textColor: NSColor.systemYellow
+                )
+            )
+        }
 
         if let badgeText = prio.badgeText {
             let badgeColor: NSColor
@@ -2925,6 +3005,22 @@ private final class BoardCardView: NSView {
         let btnPad: CGFloat = isCompactScale ? 8 : 10
         let btnIconSize: CGFloat = isCompactScale ? 10.5 : 11.5
 
+        pinButton = PillActionButton(
+            leadingSymbol: group.isPinned ? "pin.fill" : "pin",
+            fontSize: btnFontSize,
+            iconSize: btnIconSize,
+            height: btnHeight,
+            horizontalPadding: isCompactScale ? 6 : 8,
+            cornerRadius: 8,
+            baseAlpha: group.isPinned ? 0.28 : 0.14,
+            hoverAlpha: 0.36,
+            borderAlpha: group.isPinned ? 0.55 : 0.24,
+            toolTip: group.isPinned ? "상단 고정 해제" : "상단에 고정 (모두 지우기·자동 정리에서 보호)",
+            onTap: { [weak self] in
+                self?.onTogglePin()
+            }
+        )
+
         muteButton = PillActionButton(
             title: isCompactScale ? "숨김" : "숨기기",
             leadingSymbol: "bell.slash.fill",
@@ -2970,6 +3066,7 @@ private final class BoardCardView: NSView {
         actionSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         actionSpacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         actionViews.append(actionSpacer)
+        actionViews.append(pinButton)
         actionViews.append(muteButton)
         actionViews.append(closeButton)
 
@@ -3255,9 +3352,10 @@ private final class BoardCardView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
+        let pinRect = convert(pinButton.bounds, from: pinButton)
         let closeRect = convert(closeButton.bounds, from: closeButton)
         let muteRect = convert(muteButton.bounds, from: muteButton)
-        if closeRect.contains(pt) || muteRect.contains(pt) {
+        if pinRect.contains(pt) || closeRect.contains(pt) || muteRect.contains(pt) {
             return
         }
         if bounds.contains(pt) {
@@ -3529,6 +3627,8 @@ final class DedicatedBoardPanel: NSPanel {
     private var watcherStatus: WatcherStatus = .initializing
     private var clockTimer: Timer?
     private var cardViews: [BoardCardView] = []
+    private weak var activeScrollView: NSScrollView?
+    private var savedScrollY: CGFloat = 0
 
     private let backdropTintView = NSView()
     private let headerView = NSView()
@@ -3541,6 +3641,7 @@ final class DedicatedBoardPanel: NSPanel {
     private let filterPill = ClickablePillView()
     private let filterPillLabel = NSTextField(labelWithString: "")
     private let headerClockLabel = NSTextField(labelWithString: "")
+    private var hideBoardButton: PillActionButton!
     private var displayButton: PillActionButton!
     private var settingsButton: PillActionButton!
     private var clearAllButton: PillActionButton!
@@ -3553,15 +3654,18 @@ final class DedicatedBoardPanel: NSPanel {
     var onGroupActivate: ((UUID) -> Void)?
     var onGroupDismiss: ((UUID) -> Void)?
     var onGroupMute: ((String) -> Void)?
+    var onGroupTogglePin: ((UUID) -> Void)?
     var onGroupOpenLink: ((UUID, URL) -> Void)?
     var onActivateBotTicker: ((String?) -> Void)?
     var onDismissBotGroups: (() -> Void)?
+    var onHideBoard: (() -> Void)?
     var onSelectDisplay: ((String) -> Void)?
     var onPromptCustomDisplay: (() -> Void)?
     var onOpenSettingsMenu: ((NSView) -> Void)?
     var onOpenFullDiskAccess: (() -> Void)?
     var onTogglePause: (() -> Void)?
     var onResetFilterToAll: (() -> Void)?
+    var onSnoozeExpired: (() -> Void)?
     var onClearAll: (() -> Void)?
 
     override var canBecomeKey: Bool { false }
@@ -3636,11 +3740,24 @@ final class DedicatedBoardPanel: NSPanel {
     }
 
     func refreshAppearance() {
-        backdropTintView.layer?.backgroundColor = NSColor(
-            calibratedWhite: 0.06,
-            alpha: Preferences.shared.backdropOpacity.alpha
-        ).cgColor
+        updateBackdropForCurrentState()
         rebuildCanvas(highlightedGroupId: nil, pulseHighPriority: false)
+    }
+
+    private func updateBackdropForCurrentState() {
+        let isDimmedStandby = groups.isEmpty && Preferences.shared.dimStandbyMode
+        if isDimmedStandby {
+            backdropTintView.layer?.backgroundColor = NSColor(calibratedWhite: 0.02, alpha: 0.96).cgColor
+            standbyClockLabel?.textColor = NSColor.white.withAlphaComponent(0.45)
+            standbyDateLabel?.textColor = NSColor.white.withAlphaComponent(0.32)
+        } else {
+            backdropTintView.layer?.backgroundColor = NSColor(
+                calibratedWhite: 0.06,
+                alpha: Preferences.shared.backdropOpacity.alpha
+            ).cgColor
+            standbyClockLabel?.textColor = .white
+            standbyDateLabel?.textColor = NSColor.white.withAlphaComponent(0.65)
+        }
     }
 
     func updateBoardFrame(_ frame: NSRect) {
@@ -3661,6 +3778,9 @@ final class DedicatedBoardPanel: NSPanel {
     }
 
     private func updateClocks() {
+        if !pausedPill.isHidden && !Preferences.shared.isEffectivelyPaused {
+            onSnoozeExpired?()
+        }
         let now = Date()
         let timeStr = toastTimeFormatter.string(from: now)
         headerClockLabel.stringValue = timeStr
@@ -3731,6 +3851,22 @@ final class DedicatedBoardPanel: NSPanel {
         headerClockLabel.setContentHuggingPriority(.required, for: .horizontal)
         headerClockLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
+        hideBoardButton = PillActionButton(
+            leadingSymbol: "eye.slash",
+            fontSize: 12,
+            iconSize: 12,
+            height: 24,
+            horizontalPadding: 8,
+            cornerRadius: 11,
+            baseAlpha: 0.14,
+            hoverAlpha: 0.26,
+            borderAlpha: 0.24,
+            toolTip: "보드 일시 숨기기 (메뉴 막대에서 다시 보이기)",
+            onTap: { [weak self] in
+                self?.onHideBoard?()
+            }
+        )
+
         displayButton = PillActionButton(
             title: Preferences.shared.targetDisplayName,
             leadingSymbol: "display",
@@ -3787,7 +3923,7 @@ final class DedicatedBoardPanel: NSPanel {
             iconView.heightAnchor.constraint(equalToConstant: 24),
         ])
 
-        let headerRight = NSStackView(views: [displayButton, settingsButton, headerClockLabel, clearAllButton])
+        let headerRight = NSStackView(views: [hideBoardButton, displayButton, settingsButton, headerClockLabel, clearAllButton])
         headerRight.translatesAutoresizingMaskIntoConstraints = false
         headerRight.orientation = .horizontal
         headerRight.alignment = .centerY
@@ -3979,6 +4115,10 @@ final class DedicatedBoardPanel: NSPanel {
     }
 
     private func rebuildCanvas(highlightedGroupId: UUID?, pulseHighPriority: Bool) {
+        if let sv = activeScrollView {
+            savedScrollY = sv.contentView.bounds.origin.y
+        }
+        activeScrollView = nil
         for sub in canvasContainer.subviews {
             sub.removeFromSuperview()
         }
@@ -3994,11 +4134,13 @@ final class DedicatedBoardPanel: NSPanel {
 
         if groups.isEmpty {
             buildStandbyView(in: canvasContainer)
+            updateBackdropForCurrentState()
             return
         }
+        updateBackdropForCurrentState()
 
-        let mainGroups = groups.filter { $0.highestPriority != .bot }
-        let botGroups = groups.filter { $0.highestPriority == .bot }
+        let mainGroups = groups.filter { $0.isPinned || $0.highestPriority != .bot }
+        let botGroups = groups.filter { !$0.isPinned && $0.highestPriority == .bot }
 
         let displayGroups: [ChannelCardGroup]
         let upperCanvasY: CGFloat
@@ -4219,7 +4361,10 @@ final class DedicatedBoardPanel: NSPanel {
 
         scrollView.documentView = docView
         canvasContainer.addSubview(scrollView)
-        scrollView.contentView.scroll(to: .zero)
+        activeScrollView = scrollView
+        let maxScrollY = max(0, docH - canvasH)
+        let targetY = (highlightedGroupId != nil) ? 0 : min(savedScrollY, maxScrollY)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
         scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 
@@ -4368,6 +4513,9 @@ final class DedicatedBoardPanel: NSPanel {
             onMute: { [weak self] in
                 self?.onGroupMute?(roomTitle)
             },
+            onTogglePin: { [weak self] in
+                self?.onGroupTogglePin?(groupId)
+            },
             onOpenAttachmentLink: { [weak self] url in
                 self?.onGroupOpenLink?(groupId, url)
             }
@@ -4388,12 +4536,14 @@ final class ToastManager {
     private let maxVisibleToasts = 4
     private let maxBoardGroups = 30
     private let maxMessagesPerGroup = 8
+    private let maxDismissedHistory = 15
     private let margin: CGFloat = 16
     private let gap: CGFloat = 10
 
     private var activePanels: [ToastPanel] = []
     private var boardPanel: DedicatedBoardPanel?
     private var boardGroups: [ChannelCardGroup] = []
+    private(set) var dismissedHistory: [ChannelCardGroup] = []
     private var lastWatcherStatus: WatcherStatus = .initializing
     private(set) var recentTitles: [String] = []
 
@@ -4406,6 +4556,8 @@ final class ToastManager {
     var onOpenFullDiskAccessRequested: (() -> Void)?
     var onTogglePauseRequested: (() -> Void)?
     var onResetFilterToAllRequested: (() -> Void)?
+    var onHideBoardRequested: (() -> Void)?
+    var onSnoozeExpiredRequested: (() -> Void)?
 
     var activeCount: Int { activePanels.count + boardGroups.count }
     var unreadGroupCount: Int { boardGroups.count }
@@ -4417,7 +4569,8 @@ final class ToastManager {
 
     func ensureBoardVisibleIfNeeded() {
         let targetName = Preferences.shared.targetDisplayName
-        guard Preferences.shared.displayStyle == .dedicatedBoard else {
+        guard Preferences.shared.displayStyle == .dedicatedBoard,
+              !Preferences.shared.isBoardHidden else {
             closeBoardPanel()
             return
         }
@@ -4446,6 +4599,9 @@ final class ToastManager {
         panel.onGroupMute = { [weak self] title in
             self?.muteRoom(title: title)
         }
+        panel.onGroupTogglePin = { [weak self] id in
+            self?.togglePin(id: id)
+        }
         panel.onGroupOpenLink = { [weak self] id, url in
             NSWorkspace.shared.open(url)
             self?.removeBoardGroup(id: id)
@@ -4457,6 +4613,9 @@ final class ToastManager {
         }
         panel.onDismissBotGroups = { [weak self] in
             self?.dismissBotGroups()
+        }
+        panel.onHideBoard = { [weak self] in
+            self?.onHideBoardRequested?()
         }
         panel.onSelectDisplay = { [weak self] name in
             self?.onSelectDisplayRequested?(name)
@@ -4475,6 +4634,9 @@ final class ToastManager {
         }
         panel.onResetFilterToAll = { [weak self] in
             self?.onResetFilterToAllRequested?()
+        }
+        panel.onSnoozeExpired = { [weak self] in
+            self?.onSnoozeExpiredRequested?()
         }
         panel.onClearAll = { [weak self] in
             self?.clearBoard()
@@ -4545,6 +4707,11 @@ final class ToastManager {
             sortAndCapGroups()
             onActiveCountChanged?(activeCount)
 
+            if Preferences.shared.isBoardHidden {
+                logMessage("[board] board hidden; queued groups=\(boardGroups.count) title='\(notification.title)'")
+                return
+            }
+
             guard let screen = resolvedScreen else {
                 logMessage("[board] target display '\(targetName)' disconnected; queued groups=\(boardGroups.count) title='\(notification.title)'")
                 return
@@ -4580,6 +4747,11 @@ final class ToastManager {
         }
         panel.onActivateRequested = { [weak self] p in
             self?.activateDoorayAndDismiss(p)
+        }
+        panel.onOpenAttachmentLinkRequested = { [weak self] p, url in
+            NSWorkspace.shared.open(url)
+            self?.dismiss(p, animated: true)
+            logMessage("[toast] opened banner attachment link: \(url.absoluteString)")
         }
 
         activePanels.append(panel)
@@ -4623,6 +4795,9 @@ final class ToastManager {
 
     private func sortAndCapGroups() {
         boardGroups.sort { a, b in
+            if a.isPinned != b.isPinned {
+                return a.isPinned
+            }
             if a.highestPriority != b.highestPriority {
                 return a.highestPriority < b.highestPriority
             }
@@ -4631,6 +4806,16 @@ final class ToastManager {
         if boardGroups.count > maxBoardGroups {
             boardGroups = Array(boardGroups.prefix(maxBoardGroups))
         }
+    }
+
+    func switchDisplayStyle() {
+        if Preferences.shared.displayStyle == .dedicatedBoard {
+            dismissAllBanners()
+            ensureBoardVisibleIfNeeded()
+        } else {
+            closeBoardPanel()
+        }
+        onActiveCountChanged?(activeCount)
     }
 
     func relayoutIfNeeded() {
@@ -4656,10 +4841,22 @@ final class ToastManager {
     }
 
     func clearBoard() {
-        boardGroups.removeAll()
-        boardPanel?.update(groups: [], watcherStatus: lastWatcherStatus, highlightedGroupId: nil, pulseHighPriority: false)
+        let hasUnpinned = boardGroups.contains { !$0.isPinned }
+        if hasUnpinned {
+            for grp in boardGroups where !grp.isPinned {
+                archiveDismissed(grp)
+            }
+            boardGroups.removeAll { !$0.isPinned }
+            logMessage("[board] cleared unpinned cards (pinned preserved=\(boardGroups.count))")
+        } else {
+            for grp in boardGroups {
+                archiveDismissed(grp)
+            }
+            boardGroups.removeAll()
+            logMessage("[board] cleared")
+        }
+        boardPanel?.update(groups: boardGroups, watcherStatus: lastWatcherStatus, highlightedGroupId: nil, pulseHighPriority: false)
         onActiveCountChanged?(activeCount)
-        logMessage("[board] cleared")
     }
 
     func applyFilterChanges() {
@@ -4712,6 +4909,7 @@ final class ToastManager {
 
         var removedMessages = 0
         for idx in boardGroups.indices {
+            if boardGroups[idx].isPinned { continue }
             let beforeCount = boardGroups[idx].messages.count
             boardGroups[idx].messages.removeAll { msg in
                 if msg.isTest { return false }
@@ -4905,20 +5103,74 @@ final class ToastManager {
         }
     }
 
+    private func archiveDismissed(_ group: ChannelCardGroup) {
+        guard !group.messages.isEmpty else { return }
+        var copy = group
+        copy.isPinned = false
+        dismissedHistory.removeAll { $0.id == copy.id }
+        dismissedHistory.insert(copy, at: 0)
+        if dismissedHistory.count > maxDismissedHistory {
+            dismissedHistory = Array(dismissedHistory.prefix(maxDismissedHistory))
+        }
+    }
+
+    func togglePin(id: UUID) {
+        guard let idx = boardGroups.firstIndex(where: { $0.id == id }) else { return }
+        boardGroups[idx].isPinned.toggle()
+        let pinned = boardGroups[idx].isPinned
+        let title = boardGroups[idx].title
+        sortAndCapGroups()
+        boardPanel?.update(groups: boardGroups, watcherStatus: lastWatcherStatus, highlightedGroupId: nil, pulseHighPriority: false)
+        logMessage("[board] \(pinned ? "pinned" : "unpinned") room '\(title)'")
+    }
+
+    @discardableResult
+    func restoreLastDismissed() -> String? {
+        guard let first = dismissedHistory.first else { return nil }
+        return restoreDismissed(id: first.id)
+    }
+
+    @discardableResult
+    func restoreDismissed(id: UUID) -> String? {
+        guard let idx = dismissedHistory.firstIndex(where: { $0.id == id }) else { return nil }
+        let restored = dismissedHistory.remove(at: idx)
+        if let existingIdx = findGroupIndex(channelId: restored.channelId, title: restored.title) {
+            for msg in restored.messages where !boardGroups[existingIdx].messages.contains(where: { $0.id == msg.id }) {
+                boardGroups[existingIdx].messages.append(msg)
+            }
+            boardGroups[existingIdx].messages.sort { $0.deliveredDate > $1.deliveredDate }
+            if boardGroups[existingIdx].messages.count > maxMessagesPerGroup {
+                boardGroups[existingIdx].messages = Array(boardGroups[existingIdx].messages.prefix(maxMessagesPerGroup))
+            }
+        } else {
+            boardGroups.insert(restored, at: 0)
+        }
+        sortAndCapGroups()
+        boardPanel?.update(groups: boardGroups, watcherStatus: lastWatcherStatus, highlightedGroupId: restored.id, pulseHighPriority: false)
+        onActiveCountChanged?(activeCount)
+        logMessage("[board] restored dismissed card '\(restored.title)'")
+        return restored.title
+    }
+
     private func removeBoardGroup(id: UUID) {
-        boardGroups.removeAll { $0.id == id }
+        if let idx = boardGroups.firstIndex(where: { $0.id == id }) {
+            archiveDismissed(boardGroups[idx])
+            boardGroups.remove(at: idx)
+        }
         boardPanel?.update(groups: boardGroups, watcherStatus: lastWatcherStatus, highlightedGroupId: nil, pulseHighPriority: false)
         onActiveCountChanged?(activeCount)
     }
 
     private func dismissBotGroups() {
-        let before = boardGroups.count
-        boardGroups.removeAll { $0.highestPriority == .bot }
-        if boardGroups.count != before {
-            boardPanel?.update(groups: boardGroups, watcherStatus: lastWatcherStatus, highlightedGroupId: nil, pulseHighPriority: false)
-            onActiveCountChanged?(activeCount)
-            logMessage("[board] dismissed \(before - boardGroups.count) bot group(s)")
+        let targets = boardGroups.filter { !$0.isPinned && $0.highestPriority == .bot }
+        guard !targets.isEmpty else { return }
+        for grp in targets {
+            archiveDismissed(grp)
         }
+        boardGroups.removeAll { !$0.isPinned && $0.highestPriority == .bot }
+        boardPanel?.update(groups: boardGroups, watcherStatus: lastWatcherStatus, highlightedGroupId: nil, pulseHighPriority: false)
+        onActiveCountChanged?(activeCount)
+        logMessage("[board] dismissed \(targets.count) bot group(s)")
     }
 
     private func closeBoardPanel() {
@@ -5072,6 +5324,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         toastManager.onTogglePauseRequested = { [weak self] in
             self?.togglePause()
+        }
+        toastManager.onHideBoardRequested = { [weak self] in
+            self?.toggleHideBoard()
+        }
+        toastManager.onSnoozeExpiredRequested = { [weak self] in
+            self?.handleSnoozeExpired()
         }
         toastManager.onActiveCountChanged = { [weak self] _ in
             self?.updateStatusIcon()
@@ -5314,6 +5572,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else if watcher.status.isPermissionDenied {
             symbolName = "exclamationmark.triangle"
             tooltip = "DoorayBoard (전체 디스크 접근 권한 필요)"
+        } else if Preferences.shared.displayStyle == .dedicatedBoard && Preferences.shared.isBoardHidden {
+            symbolName = "eye.slash"
+            let totalGroups = toastManager.unreadGroupCount
+            let totalActive = toastManager.activeCount
+            let badgeNum = totalGroups > 0 ? totalGroups : totalActive
+            if badgeNum > 0 {
+                countTitle = " \(badgeNum)"
+                tooltip = "DoorayBoard (보드 숨김 · 대기 중 \(badgeNum)건)"
+            } else {
+                tooltip = "DoorayBoard (보드 숨김)"
+            }
         } else {
             symbolName = "bell.badge"
             let totalGroups = toastManager.unreadGroupCount
@@ -5377,15 +5646,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         let timer = Timer(timeInterval: remaining, repeats: false) { [weak self] _ in
-            guard let self else { return }
-            Preferences.shared.resumeFromPause()
-            self.snoozeTimer = nil
-            self.updateStatusIcon()
-            self.toastManager.refreshPauseState()
-            logMessage("[app] snooze expired; resumed watching")
+            self?.handleSnoozeExpired()
         }
         RunLoop.main.add(timer, forMode: .common)
         snoozeTimer = timer
+    }
+
+    private func handleSnoozeExpired() {
+        guard !Preferences.shared.isPaused, let until = Preferences.shared.pausedUntil, until <= Date() else {
+            rescheduleSnoozeTimerIfNeeded()
+            return
+        }
+        Preferences.shared.resumeFromPause()
+        snoozeTimer?.invalidate()
+        snoozeTimer = nil
+        updateStatusIcon()
+        toastManager.refreshPauseState()
+        logMessage("[app] snooze expired; resumed watching")
     }
 
     // MARK: - NSMenuDelegate
@@ -5442,12 +5719,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         replayItem.isEnabled = (watcher.latestNotification != nil)
         menu.addItem(replayItem)
 
+        let dismissed = toastManager.dismissedHistory
+        if let latestDismissed = dismissed.first {
+            let undoTitle = "↩ 방금 닫은 카드 되돌리기 (\(String(latestDismissed.title.prefix(24))))"
+            let undoItem = NSMenuItem(title: undoTitle, action: #selector(restoreLastDismissedMenu), keyEquivalent: "")
+            undoItem.target = self
+            menu.addItem(undoItem)
+
+            let historyMenu = NSMenu()
+            let formatter = DateFormatter()
+            formatter.dateFormat = "HH:mm"
+            for entry in dismissed {
+                let timeText = formatter.string(from: entry.latestDate)
+                let label = "\(entry.title) (\(entry.messages.count)건 · \(timeText))"
+                let item = NSMenuItem(title: label, action: #selector(restoreDismissedMenu(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = entry.id.uuidString
+                historyMenu.addItem(item)
+            }
+            let historyRoot = NSMenuItem(title: "최근 닫은 알림 (\(dismissed.count))", action: nil, keyEquivalent: "")
+            historyRoot.submenu = historyMenu
+            menu.addItem(historyRoot)
+        }
+
         let dismissAllItem = NSMenuItem(title: "표시 중인 알림 모두 지우기", action: #selector(dismissAllToasts), keyEquivalent: "")
         dismissAllItem.target = self
         dismissAllItem.isEnabled = (toastManager.activeCount > 0)
         menu.addItem(dismissAllItem)
 
         menu.addItem(.separator())
+
+        if Preferences.shared.displayStyle == .dedicatedBoard {
+            let hideTitle = Preferences.shared.isBoardHidden ? "👁 보드 다시 보이기" : "보드 일시 숨기기"
+            let hideItem = NSMenuItem(title: hideTitle, action: #selector(toggleHideBoard), keyEquivalent: "")
+            hideItem.target = self
+            hideItem.state = Preferences.shared.isBoardHidden ? .on : .off
+            menu.addItem(hideItem)
+        }
 
         // Pause / Snooze submenu
         let pauseMenu = NSMenu()
@@ -5624,6 +5932,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         opacityRoot.isEnabled = (Preferences.shared.displayStyle == .dedicatedBoard)
         menu.addItem(opacityRoot)
 
+        let dimStandbyItem = NSMenuItem(
+            title: "대기 화면 어둡게 (눈부심 방지)",
+            action: #selector(toggleDimStandbyMode),
+            keyEquivalent: ""
+        )
+        dimStandbyItem.target = self
+        dimStandbyItem.state = Preferences.shared.dimStandbyMode ? .on : .off
+        dimStandbyItem.isEnabled = (Preferences.shared.displayStyle == .dedicatedBoard)
+        menu.addItem(dimStandbyItem)
+
         // Duration submenu (banner mode only)
         let durationMenu = NSMenu()
         let durations: [(String, Double)] = [
@@ -5708,7 +6026,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             deliveredDate: Date(),
             isTest: true
         )
-        toastManager.show(item)
+        toastManager.show(item, bypassFilter: true)
     }
 
     @objc private func replayLatest() {
@@ -5718,6 +6036,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func dismissAllToasts() {
         toastManager.dismissAll()
+    }
+
+    @objc private func toggleHideBoard() {
+        Preferences.shared.isBoardHidden.toggle()
+        updateStatusIcon()
+        toastManager.ensureBoardVisibleIfNeeded()
+        logMessage("[app] isBoardHidden = \(Preferences.shared.isBoardHidden)")
+    }
+
+    @objc private func toggleDimStandbyMode() {
+        Preferences.shared.dimStandbyMode.toggle()
+        toastManager.refreshAppearance()
+        logMessage("[app] dimStandbyMode = \(Preferences.shared.dimStandbyMode)")
+    }
+
+    @objc private func restoreLastDismissedMenu() {
+        if let title = toastManager.restoreLastDismissed() {
+            updateStatusIcon()
+            logMessage("[app] restored last dismissed card '\(title)'")
+        }
+    }
+
+    @objc private func restoreDismissedMenu(_ sender: NSMenuItem) {
+        guard let uuidStr = sender.representedObject as? String,
+              let id = UUID(uuidString: uuidStr) else { return }
+        if let title = toastManager.restoreDismissed(id: id) {
+            updateStatusIcon()
+            logMessage("[app] restored dismissed card '\(title)'")
+        }
     }
 
     @objc private func togglePause() {
@@ -5857,8 +6204,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let raw = sender.representedObject as? String,
               let style = DisplayStyle(rawValue: raw) else { return }
         Preferences.shared.displayStyle = style
-        toastManager.dismissAll()
-        toastManager.ensureBoardVisibleIfNeeded()
+        toastManager.switchDisplayStyle()
+        updateStatusIcon()
         logMessage("[app] displayStyle = \(style.rawValue)")
     }
 
@@ -5919,6 +6266,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 private struct CLIOptions {
     var showHelp = false
     var showVersion = false
+    var showStatus = false
     var sendTest = false
     var clear = false
     var title: String?
@@ -5955,6 +6303,7 @@ private func printCLIUsage() {
       --simulate-read-channel <id> Simulate reading a channel (auto-dismiss test)
       --simulate-read-all          Simulate marking all channels read
       --probe-enrich <channelId>   Probe latest attachment block via Dooray WAPI
+      --status                     Print diagnostic summary (no PII/cookies) and exit
       -v, --version                Print version and exit
       -h, --help                   Show this help message and exit
     """)
@@ -5971,6 +6320,8 @@ private func parseCLIArguments() -> CLIOptions {
             opts.showHelp = true
         case "-v", "--version":
             opts.showVersion = true
+        case "--status":
+            opts.showStatus = true
         case "--send-test":
             opts.sendTest = true
         case "--clear":
@@ -6060,6 +6411,44 @@ if cli.showHelp {
 
 if cli.showVersion {
     print("DoorayBoard \(Constants.appVersion)")
+    exit(0)
+}
+
+if cli.showStatus {
+    let prefs = Preferences.shared
+    let running = NSRunningApplication.runningApplications(withBundleIdentifier: Constants.bundleID)
+        .filter { $0.processIdentifier != getpid() }
+    let pidsText = running.isEmpty ? "none" : running.map { "\($0.processIdentifier)" }.joined(separator: ", ")
+    let targetName = prefs.targetDisplayName
+    let resolved = ScreenResolver.resolveTargetScreen(named: targetName)
+    let screens = NSScreen.screens.enumerated().map { idx, s in
+        let tag = idx == 0 ? "primary" : "secondary"
+        return "\(s.localizedName) (\(Int(s.frame.width))x\(Int(s.frame.height)), \(tag))"
+    }
+    let lastWatcherLine: String = {
+        guard let data = FileManager.default.contents(atPath: Constants.appLogFilePath),
+              let text = String(data: data, encoding: .utf8) else {
+            return "(log unavailable)"
+        }
+        let matching = text.split(separator: "\n", omittingEmptySubsequences: true)
+            .map(String.init)
+            .filter { $0.contains("[watcher] status ->") || $0.contains("[watcher] DB access OK") }
+        return matching.last ?? "(no watcher status logged yet)"
+    }()
+    print("DoorayBoard \(Constants.appVersion)")
+    print("runningPids: \(pidsText)")
+    print("displayStyle: \(prefs.displayStyle.rawValue)")
+    print("boardHidden: \(prefs.isBoardHidden)")
+    print("targetDisplay: \(targetName) -> \(resolved.map { $0.localizedName } ?? "disconnected")")
+    print("connectedDisplays: \(screens.isEmpty ? "none" : screens.joined(separator: "; "))")
+    print("filterMode: \(prefs.filterMode.rawValue) (includeChannelMention=\(prefs.includeChannelMention))")
+    print("mentionKeywordsCount: \(prefs.mentionKeywords.count)")
+    print("mutedRoomsCount: \(prefs.mutedTitles.count)")
+    print("pauseState: \(prefs.isEffectivelyPaused ? (prefs.pauseStatusText ?? "paused") : "active")")
+    print("autoExpire: \(prefs.autoExpireOption.displayTitle) (keepP1=\(prefs.keepHighPriorityOnAutoExpire))")
+    print("appearance: fontScale=\(prefs.fontScale.rawValue), backdropOpacity=\(prefs.backdropOpacity.rawValue), dimStandby=\(prefs.dimStandbyMode)")
+    print("playSoundOnHighPriority: \(prefs.playSoundOnHighPriority)")
+    print("lastWatcherStatus: \(lastWatcherLine)")
     exit(0)
 }
 

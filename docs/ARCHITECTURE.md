@@ -32,25 +32,28 @@ flowchart LR
 - `record.data` 바이너리 plist에서 `req.titl`, `req.subt`, `req.body`를 파싱합니다.
 
 ### ② `DoorayLogWatcher` (읽음 동기화 & 유령 알림 차단)
-- `~/Library/Logs/Dooray Messenger/log.log`와 최신 일별 로테이션 로그(`YYYY-MM-DD.log`)를 읽어 `제목 ↔ channelId` 매핑을 구축하고 `UserDefaults`에 캐시합니다.
+- `~/Library/Logs/Dooray Messenger/log.log`와 최신 일별 로테이션 로그(`YYYY-MM-DD.log`)를 읽어 `제목 ↔ channelId` 매핑을 구축하고 `UserDefaults`에 캐시합니다(메모리·디스크 증가 방지를 위해 `titleToChannelId`는 최대 500개, `lastReadAtByChannel`은 200개 초과 시 12시간 경과 항목을 정리).
 - raw `Data` 버퍼(`partialDataBuffer`)에서 줄바꿈 바이트(`0x0A`) 단위로 자른 뒤 UTF-8 디코딩해 멀티바이트 한글 경계 깨짐을 방지합니다.
 - `TenantDataStore.data :: Set`과 `CountStore.data :: Set`의 2줄 레코드를 추적해 방 진입, 미읽음 감소, 전체 미읽음 `0`건 도달 시 보드 카드를 자동 닫습니다.
 - 방별 `lastReadAt`과 `lastAllReadAt`을 기록해 이미 읽은 뒤 늦게 flush된 macOS 알림은 `1.5s` 창 안에서 걸러냅니다.
 
 ### ③ `DoorayAttachmentEnricher` (첨부 블록 보강)
-- `Dooray! News` 및 봇/웹훅성 대화방(`NotificationClassifier.isBotLike`)에 대해 `channelId`가 확보되면 Dooray Messenger의 로컬 `Cookies` SQLite DB에서 `SESSION` 쿠키를 읽어 `/messenger/v1/api/channel/<channelId>/logs?limit=10`를 호출합니다 (`dmAndMentionOnly` 필터 모드에서도 모든 봇 채널의 첨부 내 `@멘션`을 검사해 승격합니다).
+- `Dooray! News` 및 봇/웹훅성 대화방(`NotificationClassifier.isBotLike`)에 대해 `channelId`가 확보되면 Dooray Messenger의 로컬 `Cookies` SQLite DB에서 `SESSION` 쿠키를 읽어 `/messenger/v1/api/channel/<channelId>/logs?limit=10`를 호출합니다 (`dmAndMentionOnly` 필터 모드에서도 모든 봇 채널의 첨부 내 `@멘션`을 검사해 승격하며, `inFlightIds`로 동일 메시지 ID 중복 조회를 차단합니다).
 - `sentAt`(±120초)과 정규화된 텍스트(`DoorayTextNormalizer.normalizeMentions`)로 매칭하며, 첫 조회에서 아직 반영 전이면 1.0초 후 1회 재시도합니다.
 - 추출한 `attachments[0]`의 `title`, `text`(또는 `fields` 배열 합성), `titleLink`, `color`를 카드/배너에 반영하고, 첨부 텍스트에 본인 멘션 키워드가 포함되어 있으면 P1 `@멘션`으로 승격합니다.
 
-### ④ `NotificationClassifier` (우선순위 분류)
-우선순위는 **`@멘션` (P1) < `1:1 DM` (P1) < `그룹` (P2) < `BOT` (P3)** 순으로 정렬됩니다.
+### ④ `NotificationClassifier` & 카드 상태 관리
+우선순위는 **`📌 고정 카드` 우선 → `@멘션` (P1) < `1:1 DM` (P1) < `그룹` (P2) < `BOT` (P3)** 순으로 정렬됩니다.
 
 | 우선순위 | 조건 | 보드/배너 표현 |
 |---|---|---|
 | **P1 `@멘션`** | 본문 또는 첨부에 사용자 지정 `mentionKeywords` 또는 `@Channel`/`@All`(옵션) 포함 | 주황색 테두리 · `@멘션` 배지 · 펄스 애니메이션 · 키워드 주황 강조 |
 | **P1 `DM`** | 봇 패턴이 아니면서 `"보낸사람: "` 접두어가 없는 1:1 메시지 | 파란색 테두리 · `DM` 배지 · 펄스 애니메이션 |
 | **P2 `그룹`** | 봇이 아니면서 `"보낸사람: "` 접두어가 있는 그룹 대화방 메시지 | 기본 카드 톤 · 발신자 색상 분리 |
-| **P3 `BOT`** | `Dooray! News`, 봇/알람/웹훅 발신자 또는 모니터링 제목 패턴 | 사람 대화와 함께 있을 때 하단 `BOT N건` 요약 바로 분리 |
+| **P3 `BOT`** | `Dooray! News`, 봇/알람/웹훅 발신자 또는 모니터링 제목 패턴 | 미고정 시 하단 `BOT N건` 요약 바로 분리 (`isPinned` 시 메인 영역 상단 유지) |
+
+- **카드 되돌리기 이력(`dismissedHistory`)**: 닫히거나 정리된 카드는 최대 15건까지 보관해 `↩ 방금 닫은 카드 되돌리기` 및 `최근 닫은 알림`에서 복원할 수 있습니다.
+- **표시 방식 전환(`switchDisplayStyle`)**: 전용 보드와 배너 모드를 오갈 때도 `boardGroups` 큐를 유지합니다.
 
 ---
 
@@ -58,7 +61,8 @@ flowchart LR
 
 - `DedicatedBoardPanel`과 `ToastPanel` 모두 `NSPanel` (`.borderless`, `.nonactivatingPanel`, `canBecomeKey = false`, `canBecomeMain = false`)로 구현되어 `orderFrontRegardless()`로만 표시됩니다.
 - 비활성 패널 위에서도 단일 클릭이 즉시 동작하도록 모든 커스텀 인터랙티브 뷰(`PillActionButton`, `ClickablePillView`, `ClickableAttachmentBox`, `BoardCardView`, `BotTickerBarView`, `ToastCardView`)가 `acceptsFirstMouse(for:) -> true`와 `mouseDown(with:)`를 구현합니다.
-- `DedicatedBoardPanel`은 메뉴 막대 영역까지 포함해 디스플레이 전체를 덮기 위해 `screen.frame`을 사용하고, `ToastPanel`은 시스템 메뉴 막대를 피하기 위해 `screen.visibleFrame`을 사용합니다.
+- `DedicatedBoardPanel`은 메뉴 막대 영역까지 포함해 디스플레이 전체를 덮기 위해 `screen.frame`을 사용하고, `ToastPanel`은 시스템 메뉴 막대를 피하기 위해 `screen.visibleFrame`을 사용합니다(`ToastPanel.update(with:)`는 `.bottomRight` 위치 시 하단 고정·상단 방향 확장 보정).
+- 전용 보드는 `isBoardHidden`으로 1클릭 일시 숨김(메뉴 막대 미확인 카운트 유지), `dimStandbyMode`로 0건 대기 화면 야간 어둡기 조절, `activeScrollView`/`savedScrollY`로 알림 갱신 시 스크롤 위치 유지를 지원합니다.
 
 ---
 
