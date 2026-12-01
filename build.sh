@@ -24,6 +24,7 @@ swiftc -O \
     -o "$TMP_BIN_PATH" \
     -framework AppKit \
     -framework Foundation \
+    -framework Carbon \
     -lsqlite3
 mv -f "$TMP_BIN_PATH" "$BIN_PATH"
 
@@ -47,9 +48,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.4.0</string>
+    <string>1.5.0</string>
     <key>CFBundleVersion</key>
-    <string>1.4.0</string>
+    <string>1.5.0</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
