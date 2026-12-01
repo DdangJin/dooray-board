@@ -30,19 +30,19 @@ flowchart LR
 
 ### ① `UserNotedWatcher` (신규 알림 감지)
 - `~/Library/Group Containers/group.com.apple.usernoted/db2/db`를 반드시 `SQLITE_OPEN_READONLY`로만 열고 쿼리 직후 닫습니다.
-- 디렉터리 `kqueue` 감시(`dirSource == nil` 중복 생성 방지, 로컬 `fd` 값 캡처 `setCancelHandler`로 안전 해제) + 0.5초 `stat(db, db-wal)` `(mtime, size, inode)` 비교를 병행합니다. `db` inode가 교체되면(`usernoted` DB 재생성) `appId`와 `lastSeenRecId`를 자동으로 재초기화하며, TCC 권한 거부 상태에서도 정확히 3초 간격으로 재시도합니다.
+- 디렉터리 `kqueue` 감시(`dirSource == nil` 중복 생성 방지, `.delete`/`.revoke` 감지 시 재등록, 로컬 `fd` 값 캡처 `setCancelHandler`로 안전 해제) + `stat(db, db-wal)` `(mtime, size, inode)` 폴링(평시 0.5초, 디스플레이 잠자기 시 3.0초)을 병행합니다. `db` inode가 교체되면 `appId`와 `lastSeenRecId`를 자동 재초기화하며, TCC 권한 거부·오류 상태에서는 `kqueue` 이벤트를 포함해 3초 재시도 간격을 엄격히 지킵니다.
 - `status`는 `NSLock`(`statusLock`)으로 보호해 워처/메인 스레드 간 데이터 레이스를 차단하고, SQLite `BUSY`/`LOCKED` 시 시그니처를 커밋하지 않고 재시도합니다.
 - 시작 시 `COALESCE(MAX(rec_id), 0)`로 커서를 잡고, 이후 배지 전용/파싱 불가 행이 있어도 조회한 최대 `rec_id`까지 커서를 전진시켜 무한 재조회를 방지합니다.
 - `record.data` 바이너리 plist에서 `req.titl`, `req.subt`, `req.body`를 파싱합니다.
 
 ### ② `DoorayLogWatcher` (읽음 동기화 & 유령 알림 차단)
 - `~/Library/Logs/Dooray Messenger/log.log`와 최신 일별 로테이션 로그(`YYYY-MM-DD.log`)를 읽어 `제목 ↔ channelId` 매핑을 구축하고 `UserDefaults`에 캐시합니다(최근 사용 시각 `titleLastSeenAt` 기준으로 `"Dooray! News"`를 보존하며 메모리·`UserDefaults` 모두 최대 500개 상한 유지, `lastReadAtByChannel`은 200개 초과 시 12시간 경과 항목 정리).
-- `FileHandle`을 먼저 연 뒤 열린 FD에 `fstat`을 수행해 로테이션 시점의 `stat`/`open` TOCTOU 레이스를 차단하며, raw `Data` 버퍼(`partialDataBuffer`)에서 `0x0A` 기준으로 잘라 한글 멀티바이트 UTF-8 깨짐을 방지합니다.
+- `FileHandle`을 열기 전 `stat`으로 변경 여부를 선별해 불필요한 파일 열기를 피하고(디스플레이 잠자기 시 3.0초 폴링), 연 뒤에는 열린 FD에 `fstat`을 수행해 로테이션 시점의 `stat`/`open` TOCTOU 레이스를 차단하며, raw `Data` 버퍼(`partialDataBuffer`)에서 `0x0A` 기준으로 잘라 한글 멀티바이트 UTF-8 깨짐을 방지합니다.
 - `TenantDataStore.data :: Set`과 `CountStore.data :: Set`의 2줄 레코드를 추적하며, 예상과 다른 라인이 끼어든 경우 해당 라인을 삼키지 않고 일반 파서로 통과시킵니다(`.tenantData`는 strict ASCII 숫자일 때만 `channelId`로 인정하고 `"null"`/`""` 전환 시 활성 채널을 비움).
 - 방별 `lastReadAt`과 `lastAllReadAt`을 기록해 이미 읽은 뒤 늦게 flush된 macOS 알림은 `1.5s` 창 안에서 걸러냅니다.
 
 ### ③ `DoorayAttachmentEnricher` (첨부 블록 보강)
-- `Dooray! News` 및 봇/웹훅성 대화방(`NotificationClassifier.isBotLike`)에 대해 `channelId`가 확보되면 Dooray Messenger의 로컬 `Cookies` SQLite DB(`sqlite3_backup_step`/`finish` 검증 + 최신 `last_access_utc` 순 `SESSION` 쿠키 1건 선택)로 `/messenger/v1/api/channel/<channelId>/logs?limit=10`를 비동기 조회합니다 (`NoRedirectSessionDelegate`로 리다이렉트 차단 및 `301~308`/`401`/`403` 시 1회 쿠키 재조회, `inFlightIds`와 FIFO 상한 300개의 `attemptedIds`로 중복/반복 WAPI 조회 차단).
+- `Dooray! News` 및 봇/웹훅성 대화방(`NotificationClassifier.isBotLike`)에 대해 `channelId`가 확보되면 `DoorayDeepLinkResolver.apiHost`에서 도출한 후보 호스트 목록(파라미터 바인딩 SQLite 조회)으로 Dooray Messenger 로컬 `Cookies` DB(`sqlite3_backup_step`/`finish` 검증 + 최신 `last_access_utc` 순 `SESSION` 쿠키 1건 선택)를 읽어 `/messenger/v1/api/channel/<channelId>/logs?limit=10`를 비동기 조회합니다 (`NoRedirectSessionDelegate`로 리다이렉트 차단 및 `301~308`/`401`/`403` 시 재시도 실패 포함 캐시 무효화, `inFlightIds`와 FIFO 상한 300개의 `attemptedIds`로 중복/반복 WAPI 조회 차단).
 - `sentAt`(±120초)과 정규화된 텍스트(`DoorayTextNormalizer.normalizeMentions`)로 매칭하며(15초 시간 폴백은 한쪽 텍스트가 비어 있을 때만 허용), 첫 조회에서 아직 반영 전이면 1.0초 후 1회 재시도합니다.
 - 추출한 `attachments[0]`의 `title`, `text`(`fields` → `pretext` → `fallback` 폴백), `titleLink`, `color` 및 추가 첨부 개수(`extraCount`)를 카드/배너에 반영하고, 첨부 텍스트에 본인 멘션 키워드가 포함되어 있으면 P1 `@멘션`으로 승격합니다.
 
@@ -53,11 +53,11 @@ flowchart LR
 |---|---|---|
 | **P1 `@멘션`** | 정규화된 본문 또는 첨부에 사용자 지정 `mentionKeywords` 또는 유니코드 스칼라 경계 검증된 `@Channel`/`@All`(옵션) 포함 | 주황색 테두리 · 좌측 3.5pt 강조선 · `@멘션` 배지 · 펄스 애니메이션 · 본문/첨부/배너 주황 강조 |
 | **P1 `DM`** | 봇 패턴이 아니면서 발신자 접두어(`MessageParser.extractSenderPrefix`)가 없는 1:1 메시지 | 파란색 테두리 · 좌측 3.5pt 강조선 · `DM` 배지 · 펄스 애니메이션 |
-| **P2 `그룹`** | 봇이 아니면서 유효한 `"보낸사람: "` 접두어가 있는 그룹 대화방 메시지 | 기본 카드 톤 · 발신자 색상 분리 |
-| **P3 `BOT`** | `Dooray! News`, 봇/알람/웹훅 발신자 또는 모니터링 제목 패턴 | 미고정 시 하단 `BOT N건` 요약 바로 분리 (`isPinned` 시 메인 영역 상단 유지, 클릭 시 봇 목록 메뉴) |
+| **P2 `그룹`** | 봇이 아니면서 유효한 `"보낸사람: "` 접두어가 있는 그룹 대화방 메시지 | 기본 카드 톤 · 발신자 색상 분리 · 시간 경과 시 시각 감쇠 |
+| **P3 `BOT`** | `Dooray! News`, 봇/알람/웹훅 발신자 또는 모니터링 제목 패턴 | 미고정 시 하단 `BOT N건` 요약 바로 분리 (`isPinned` 시 메인 영역 상단 유지, 클릭 시 바로 이동 메뉴) |
 
-- **`FocusModeWatcher`**: `~/Library/DoNotDisturb/DB` 디렉터리를 `kqueue`로 감시하고 `Assertions.json`을 읽기 전용 파싱해 macOS 집중 모드 상태를 실시간 동기화합니다(`syncWithMacOSFocus`).
-- **`GlobalHotKeyManager`**: Accessibility 권한 요청이 필요한 Event Tap 대신 `Carbon.HIToolbox` (`RegisterEventHotKey`)로 `⌃⌥⌘B/P/C/Z` 글로벌 단축키를 등록합니다.
+- **`FocusModeWatcher`**: `~/Library/DoNotDisturb/DB` 디렉터리를 `kqueue`로 감시(없으면 자동 재시도)하고 `Assertions.json`의 모든 `data` 항목 및 `assertionDetailsUserVisibleEndDate` 만료 타이머를 읽기 전용 파싱해 macOS 집중 모드 상태를 실시간 동기화하며(`syncWithMacOSFocus`), `--status`에서도 현재 `Assertions.json` 상태를 즉시 조회합니다. 방해 금지 스케줄과 집중 모드 1시간 일시 해제는 서로 다른 키(`quietHoursOverrideUntil` / `focusSyncOverrideUntil`)로 격리됩니다.
+- **`GlobalHotKeyManager`**: Accessibility 권한 요청이 필요한 Event Tap 대신 `Carbon.HIToolbox` (`RegisterEventHotKey`)로 `⌃⌥⌘B/P/C/Z` 글로벌 단축키를 등록합니다(화면 잠금 중 자동 무시, 보드 전용 단축키는 전용 보드 모드에서만 실행).
 - **카드 되돌리기 이력(`dismissedHistory`)**: 닫히거나 정리된 카드는 최대 15건까지 보관해 `↩ 방금 닫은 카드 되돌리기`, 보드 헤더 `↩` 버튼 및 `최근 닫은 알림`에서 복원할 수 있습니다.
 - **표시 방식 전환(`switchDisplayStyle`)**: 전용 보드와 배너 모드를 오갈 때도 `boardGroups` 큐를 유지합니다.
 
@@ -66,11 +66,11 @@ flowchart LR
 ## 3. 포커스 비탈취, Calm UX & UI 불변 규칙
 
 - `DedicatedBoardPanel`과 `ToastPanel` 모두 `NSPanel` (`.borderless`, `.nonactivatingPanel`, `canBecomeKey = false`, `canBecomeMain = false`)로 구현되어 `orderFrontRegardless()`로만 표시됩니다(`ToastPanel`은 라이트/다크 모드 가시성 일관성을 위해 `.darkAqua` 고정).
-- 비활성 패널 위에서도 단일 클릭이 즉시 동작하도록 모든 커스텀 인터랙티브 뷰(`PillActionButton`, `ClickablePillView`, `ClickableAttachmentBox`, `BoardCardView`, `BotTickerBarView`, `ToastCardView`)가 `acceptsFirstMouse(for:) -> true`와 `mouseDown(with:)`를 구현하며 `viewDidHide()`에서 호버 상태를 정리합니다.
-- **Calm UX & OLED · 손쉬운 사용**: `BoardCardView`는 평상시 하단 액션 줄 투명도를 낮추고(`0.42` → 호버 시 `1.0`) P1/고정 카드에만 좌측 3.5pt 강조선을 배치합니다. `dimStandbyMode`가 켜진 대기 화면에서는 순수 블랙(`OLED Black`) 배경에 1분 주기 최대 12pt 픽셀 시프트와 일일 처리 요약(`오늘 확인한 알림 N건`)을 제공하며, Apple `Reduce Motion` / `Increase Contrast` / `Reduce Transparency` 옵션을 즉시 준수합니다.
-- **화면 잠금 및 공유 보호**: `com.apple.screenIsLocked` / `sessionDidResignActiveNotification` 수신 시 큐를 유지한 채 오버레이를 숨기고 잠금 해제 시 복원하며, `hideFromScreenSharing` 설정에 따라 `NSWindow.SharingType.none`/`.readOnly`를 전환합니다.
-- `DedicatedBoardPanel`은 메뉴 막대 영역까지 포함해 디스플레이 전체를 덮기 위해 `screen.frame`을 사용하고(모달 입력 알림은 `+ 2` 레벨로 상단 배치), `ToastPanel`은 시스템 메뉴 막대를 피하기 위해 `screen.visibleFrame`을 사용합니다(`ToastPanel.update(with:)`는 `.bottomRight` 상단 방향 확장 보정 및 `isHovered` 재동기화 수행).
-- **다중 모니터 식별 및 런치 인자 안전성**: 동일 모델명 모니터 구분을 위해 `targetDisplayName`과 `NSScreenNumber`(`targetDisplayId`)를 함께 저장하며, LaunchServices의 `-psn_*` 실행 인자를 무시하고, 단일 인스턴스 잠금(`/tmp/dooray-board-<uid>.lock`)은 `O_NOFOLLOW` + `0o600` 권한으로 생성합니다.
+- 비활성 패널 위에서도 단일 클릭이 즉시 동작하도록 모든 커스텀 인터랙티브 뷰(`PillActionButton`, `ClickablePillView`, `ClickableAttachmentBox`, `BoardCardView`, `BotTickerBarView`, `ToastCardView`, `HoverTrackingHeaderView`)가 `acceptsFirstMouse(for:) -> true`와 `mouseDown(with:)`를 구현하며 `visibleRect` 기준 `.assumeInside` 호버 동기화, 모달 메뉴 종료 후 호버 재동기화, `viewDidHide()` 호버 정리를 수행합니다.
+- **Calm UX & OLED · 절전 · 손쉬운 사용**: `BoardCardView`는 원클릭 복사(`NSPasteboard` + `NSHapticFeedbackManager`), 평상시 하단 액션 줄 투명도 조절(`0.42` / `Increase Contrast` 시 `0.78` → 호버 시 `1.0`), 미고정 P2/P3 카드의 경과 시간별 시각 감쇠(`15분 / 60분`), 다중 메시지 이전 항목 `HH:mm` 표기를 제공합니다. `dimStandbyMode` 대기 화면에서는 순수 블랙 배경 + 어두운 헤더 + 1분 주기 최대 12pt 픽셀 시프트와 자정 자동 초기화 일일 요약을 제공하며, `NSWindowDelegate` (`occlusionState`)와 `screensDidSleep`/`screensDidWake`를 통해 비가시/절전 중 타이머를 정지합니다. Apple `Reduce Motion` / `Increase Contrast` / `Reduce Transparency` 옵션을 즉시 준수합니다.
+- **화면 잠금 및 공유 보호**: `com.apple.screenIsLocked` / `sessionDidResignActiveNotification` 수신 시 큐를 유지한 채 오버레이를 즉시 숨기고 잠금 해제 시 복원하며, `hideFromScreenSharing` 설정에 따라 `NSWindow.SharingType.none`/`.readOnly`를 전환합니다.
+- `DedicatedBoardPanel`은 메뉴 막대 영역까지 포함해 디스플레이 전체를 덮기 위해 `screen.frame`을 사용하고(좁은 세로 화면에서는 헤더 버튼을 자동 축약, 모달 입력 알림은 `+ 2` 레벨로 상단 배치), `ToastPanel`은 시스템 메뉴 막대를 피하기 위해 `screen.visibleFrame`을 사용합니다(`ToastPanel.update(with:)`는 `.bottomRight` 상단 방향 확장 보정 및 `isHovered` 재동기화 수행).
+- **다중 모니터 식별, 런치 인자 안전성 & 프로세스 수명**: 동일 모델명 모니터 구분을 위해 `targetDisplayName`과 `NSScreenNumber`(`targetDisplayId`)를 함께 저장하며, LaunchServices의 `-psn_*` 실행 인자를 무시하고, `SIGTERM`/`SIGINT` 수신 시 `NSApp.terminate`로 정상 종료하며, 단일 인스턴스 잠금(`/tmp/dooray-board-<uid>.lock`)은 `O_NOFOLLOW | O_NONBLOCK`, `S_IFREG`/UID 검증 및 `fchmod(0o600)`로 생성·유지합니다.
 
 ---
 

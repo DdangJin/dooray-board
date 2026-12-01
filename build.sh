@@ -12,6 +12,7 @@ MACOS_DIR="$APP_DIR/Contents/MacOS"
 RES_DIR="$APP_DIR/Contents/Resources"
 BIN_PATH="$MACOS_DIR/DoorayBoard"
 TMP_BIN_PATH="$MACOS_DIR/DoorayBoard.tmp"
+trap 'rm -f "$TMP_BIN_PATH"' EXIT
 DOORAY_ICON="/Applications/Dooray Messenger.app/Contents/Resources/electron.icns"
 SIGN_IDENTITY="${SIGN_IDENTITY:-DoorayBoard Local Signer}"
 
@@ -48,9 +49,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.5.0</string>
+    <string>1.6.0</string>
     <key>CFBundleVersion</key>
-    <string>1.5.0</string>
+    <string>1.6.0</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>

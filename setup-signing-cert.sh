@@ -31,11 +31,23 @@ fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-# Reuse existing untrusted certificate in keychain instead of importing a duplicate CN
+# Reuse existing untrusted certificate in keychain instead of importing a duplicate CN,
+# after verifying it still has a matching private key and is not expired.
 EXISTING_CERT_PEM="$(security find-certificate -c "$CERT_NAME" -p "$KEYCHAIN" 2>/dev/null || true)"
 if [[ -n "$EXISTING_CERT_PEM" ]]; then
-    echo "Found existing untrusted certificate '$CERT_NAME' in $KEYCHAIN; requesting trust..."
     printf '%s\n' "$EXISTING_CERT_PEM" > "$TMP_DIR/existing.pem"
+    ALL_CODESIGN_IDS="$(security find-identity -p codesigning "$KEYCHAIN" 2>/dev/null || true)"
+    if ! grep -Fq "\"$CERT_NAME\"" <<<"$ALL_CODESIGN_IDS"; then
+        echo "Error: Found certificate '$CERT_NAME' in $KEYCHAIN without a matching private key." >&2
+        echo "Remove the stale certificate in Keychain Access (or run: security delete-certificate -c \"$CERT_NAME\" \"$KEYCHAIN\") and re-run ./setup-signing-cert.sh." >&2
+        exit 1
+    fi
+    if ! "$OPENSSL_BIN" x509 -checkend 0 -noout -in "$TMP_DIR/existing.pem" >/dev/null 2>&1; then
+        echo "Error: Existing certificate '$CERT_NAME' in $KEYCHAIN is expired." >&2
+        echo "Remove the expired certificate in Keychain Access (or run: security delete-certificate -c \"$CERT_NAME\" \"$KEYCHAIN\") and re-run ./setup-signing-cert.sh." >&2
+        exit 1
+    fi
+    echo "Found existing untrusted certificate '$CERT_NAME' in $KEYCHAIN; requesting trust..."
     security add-trusted-cert -p codeSign -k "$KEYCHAIN" "$TMP_DIR/existing.pem"
     FINAL_IDS="$(security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null || true)"
     printf '%s\n' "$FINAL_IDS"

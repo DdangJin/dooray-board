@@ -9,14 +9,18 @@ fi
 LABEL="io.github.ddangjin.dooray-board"
 PLIST_PATH="$HOME/Library/LaunchAgents/${LABEL}.plist"
 APP_DIR="/Applications/DoorayBoard.app"
-LOCK_PATH="/tmp/dooray-board.lock"
 UID_NUM="$(id -u)"
 
 echo "Stopping DoorayBoard LaunchAgent..."
 launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
-pkill -x DoorayBoard 2>/dev/null || true
+pkill -u "$UID_NUM" -x DoorayBoard 2>/dev/null || true
+for _ in {1..10}; do
+    pgrep -u "$UID_NUM" -x DoorayBoard >/dev/null || break
+    sleep 0.2
+done
 
-rm -f "$PLIST_PATH" /tmp/dooray-board*.lock
+rm -f "$PLIST_PATH" "/tmp/dooray-board-${UID_NUM}.lock"
+rm -f "/tmp/dooray-board.lock" 2>/dev/null || true
 rm -rf "$APP_DIR"
 
 echo "Removed LaunchAgent plist, lock file, and $APP_DIR."
