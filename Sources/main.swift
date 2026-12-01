@@ -52,7 +52,7 @@ private func rotateAppLogIfNeeded() {
 
 private enum Constants {
     static let bundleID = "io.github.ddangjin.dooray-board"
-    static let appVersion = "1.1.0"
+    static let appVersion = "1.2.0"
     static let testNotificationName = Notification.Name("io.github.ddangjin.dooray-board.test")
     static let clearNotificationName = Notification.Name("io.github.ddangjin.dooray-board.clear")
     static let simulateReadNotificationName = Notification.Name("io.github.ddangjin.dooray-board.simulate-read")
@@ -106,6 +106,73 @@ enum ToastPosition: String, CaseIterable {
     }
 }
 
+enum FontScaleOption: String, CaseIterable {
+    case compact
+    case normal
+    case large
+    case extraLarge
+
+    var displayTitle: String {
+        switch self {
+        case .compact: return "작게 (85%)"
+        case .normal: return "보통 (100%)"
+        case .large: return "크게 (115%)"
+        case .extraLarge: return "매우 크게 (130%)"
+        }
+    }
+
+    var multiplier: CGFloat {
+        switch self {
+        case .compact: return 0.85
+        case .normal: return 1.0
+        case .large: return 1.15
+        case .extraLarge: return 1.3
+        }
+    }
+}
+
+enum BackdropOpacityOption: String, CaseIterable {
+    case solid
+    case normal
+    case translucent
+
+    var displayTitle: String {
+        switch self {
+        case .solid: return "진하게 (94%)"
+        case .normal: return "보통 (86%)"
+        case .translucent: return "반투명 (72%)"
+        }
+    }
+
+    var alpha: CGFloat {
+        switch self {
+        case .solid: return 0.94
+        case .normal: return 0.86
+        case .translucent: return 0.72
+        }
+    }
+}
+
+enum AutoExpireOption: Int, CaseIterable {
+    case off = 0
+    case minutes30 = 30
+    case hour1 = 60
+    case hours3 = 180
+
+    var displayTitle: String {
+        switch self {
+        case .off: return "사용 안 함"
+        case .minutes30: return "30분 후 정리"
+        case .hour1: return "1시간 후 정리"
+        case .hours3: return "3시간 후 정리"
+        }
+    }
+
+    var seconds: TimeInterval {
+        TimeInterval(rawValue * 60)
+    }
+}
+
 final class Preferences {
     static let shared = Preferences()
 
@@ -123,6 +190,12 @@ final class Preferences {
         static let toastDuration = "toastDuration"
         static let toastPosition = "toastPosition"
         static let isPaused = "isPaused"
+        static let pausedUntil = "pausedUntil"
+        static let fontScale = "fontScale"
+        static let backdropOpacity = "backdropOpacity"
+        static let autoExpireMinutes = "autoExpireMinutes"
+        static let keepHighPriorityOnAutoExpire = "keepHighPriorityOnAutoExpire"
+        static let playSoundOnHighPriority = "playSoundOnHighPriority"
     }
 
     var cliDisplayOverride: String?
@@ -258,6 +331,98 @@ final class Preferences {
     var isPaused: Bool {
         get { defaults.bool(forKey: Keys.isPaused) }
         set { defaults.set(newValue, forKey: Keys.isPaused) }
+    }
+
+    var pausedUntil: Date? {
+        get {
+            let ts = defaults.double(forKey: Keys.pausedUntil)
+            return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
+        }
+        set {
+            if let newValue {
+                defaults.set(newValue.timeIntervalSince1970, forKey: Keys.pausedUntil)
+            } else {
+                defaults.removeObject(forKey: Keys.pausedUntil)
+            }
+        }
+    }
+
+    var isEffectivelyPaused: Bool {
+        if isPaused { return true }
+        if let until = pausedUntil {
+            if until > Date() {
+                return true
+            }
+            pausedUntil = nil
+        }
+        return false
+    }
+
+    var pauseStatusText: String? {
+        if isPaused {
+            return "⏸ 일시정지됨"
+        }
+        if let until = pausedUntil, until > Date() {
+            return "⏸ \(toastTimeFormatter.string(from: until))까지 일시정지"
+        }
+        return nil
+    }
+
+    func resumeFromPause() {
+        isPaused = false
+        pausedUntil = nil
+    }
+
+    func snooze(minutes: Int) {
+        isPaused = false
+        pausedUntil = Date().addingTimeInterval(Double(minutes) * 60.0)
+    }
+
+    var fontScale: FontScaleOption {
+        get {
+            guard let raw = defaults.string(forKey: Keys.fontScale),
+                  let opt = FontScaleOption(rawValue: raw) else {
+                return .normal
+            }
+            return opt
+        }
+        set { defaults.set(newValue.rawValue, forKey: Keys.fontScale) }
+    }
+
+    var backdropOpacity: BackdropOpacityOption {
+        get {
+            guard let raw = defaults.string(forKey: Keys.backdropOpacity),
+                  let opt = BackdropOpacityOption(rawValue: raw) else {
+                return .normal
+            }
+            return opt
+        }
+        set { defaults.set(newValue.rawValue, forKey: Keys.backdropOpacity) }
+    }
+
+    var autoExpireOption: AutoExpireOption {
+        get {
+            guard defaults.object(forKey: Keys.autoExpireMinutes) != nil else {
+                return .off
+            }
+            return AutoExpireOption(rawValue: defaults.integer(forKey: Keys.autoExpireMinutes)) ?? .off
+        }
+        set { defaults.set(newValue.rawValue, forKey: Keys.autoExpireMinutes) }
+    }
+
+    var keepHighPriorityOnAutoExpire: Bool {
+        get {
+            if defaults.object(forKey: Keys.keepHighPriorityOnAutoExpire) == nil {
+                return true
+            }
+            return defaults.bool(forKey: Keys.keepHighPriorityOnAutoExpire)
+        }
+        set { defaults.set(newValue, forKey: Keys.keepHighPriorityOnAutoExpire) }
+    }
+
+    var playSoundOnHighPriority: Bool {
+        get { defaults.bool(forKey: Keys.playSoundOnHighPriority) }
+        set { defaults.set(newValue, forKey: Keys.playSoundOnHighPriority) }
     }
 }
 
@@ -1645,7 +1810,24 @@ final class DoorayAttachmentEnricher {
         guard let attachments = log["attachments"] as? [[String: Any]] else { return nil }
         for item in attachments {
             let title = cleanAttachmentText(item["title"] as? String)
-            let text = cleanAttachmentText(item["text"] as? String)
+            var text = cleanAttachmentText(item["text"] as? String)
+            if text == nil, let fields = item["fields"] as? [[String: Any]], !fields.isEmpty {
+                let fieldLines = fields.compactMap { field -> String? in
+                    let fTitle = (field["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let fValue = (field["value"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if !fTitle.isEmpty && !fValue.isEmpty {
+                        return "\(fTitle): \(fValue)"
+                    } else if !fValue.isEmpty {
+                        return fValue
+                    } else if !fTitle.isEmpty {
+                        return fTitle
+                    }
+                    return nil
+                }
+                if !fieldLines.isEmpty {
+                    text = cleanAttachmentText(fieldLines.joined(separator: "\n"))
+                }
+            }
             let titleLink = (item["titleLink"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let colorHex = (item["color"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let candidate = NotificationAttachment(
@@ -2039,7 +2221,17 @@ final class ToastPanel: NSPanel {
 
             var attViews: [NSView] = []
             if let attTitle = att.title, !attTitle.isEmpty {
-                let lbl = NSTextField(labelWithString: attTitle)
+                let hasValidLink: Bool = {
+                    guard let raw = att.titleLink,
+                          let url = URL(string: raw),
+                          let scheme = url.scheme?.lowercased(),
+                          (scheme == "http" || scheme == "https"),
+                          let host = url.host, !host.isEmpty else {
+                        return false
+                    }
+                    return true
+                }()
+                let lbl = NSTextField(labelWithString: hasValidLink ? "\(attTitle) ↗" : attTitle)
                 lbl.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
                 lbl.textColor = NSColor.systemBlue
                 lbl.lineBreakMode = .byTruncatingTail
@@ -2157,13 +2349,15 @@ private enum CardScale {
     case dense
 
     var titleFontSize: CGFloat {
+        let base: CGFloat
         switch self {
-        case .hero: return 30
-        case .large: return 21
-        case .medium: return 19
-        case .compact: return 16
-        case .dense: return 15
+        case .hero: base = 30
+        case .large: base = 21
+        case .medium: base = 19
+        case .compact: base = 16
+        case .dense: base = 15
         }
+        return round(base * Preferences.shared.fontScale.multiplier)
     }
 
     var titleMaxLines: Int {
@@ -2171,23 +2365,27 @@ private enum CardScale {
     }
 
     var subtitleFontSize: CGFloat {
+        let base: CGFloat
         switch self {
-        case .hero: return 18
-        case .large: return 15
-        case .medium: return 13
-        case .compact: return 12
-        case .dense: return 11
+        case .hero: base = 18
+        case .large: base = 15
+        case .medium: base = 13
+        case .compact: base = 12
+        case .dense: base = 11
         }
+        return round(base * Preferences.shared.fontScale.multiplier)
     }
 
     var bodyFontSize: CGFloat {
+        let base: CGFloat
         switch self {
-        case .hero: return 22
-        case .large: return 17
-        case .medium: return 15
-        case .compact: return 14
-        case .dense: return 13
+        case .hero: base = 22
+        case .large: base = 17
+        case .medium: base = 15
+        case .compact: base = 14
+        case .dense: base = 13
         }
+        return round(base * Preferences.shared.fontScale.multiplier)
     }
 
     var bodyMaxLines: Int {
@@ -2201,12 +2399,14 @@ private enum CardScale {
     }
 
     var timeFontSize: CGFloat {
+        let base: CGFloat
         switch self {
-        case .hero: return 16
-        case .large: return 13
-        case .medium, .compact: return 12
-        case .dense: return 11
+        case .hero: base = 16
+        case .large: base = 13
+        case .medium, .compact: base = 12
+        case .dense: base = 11
         }
+        return round(base * Preferences.shared.fontScale.multiplier)
     }
 
     var padding: CGFloat {
@@ -2844,8 +3044,9 @@ private final class BoardCardView: NSView {
             vPad = 5
         }
 
-        let titleSize = isPrimary ? titleBaseSize : max(10.5, titleBaseSize - 2)
-        let textSize = isPrimary ? textBaseSize : max(10.0, textBaseSize - 1.5)
+        let fontMultiplier = Preferences.shared.fontScale.multiplier
+        let titleSize = round((isPrimary ? titleBaseSize : max(10.5, titleBaseSize - 2)) * fontMultiplier)
+        let textSize = round((isPrimary ? textBaseSize : max(10.0, textBaseSize - 1.5)) * fontMultiplier)
         let textMaxLines = (messageCount == 1) ? textMaxLinesSingle : (isPrimary ? 2 : 1)
 
         let linkURL: URL? = {
@@ -3075,7 +3276,7 @@ private final class BoardCardView: NSView {
 }
 
 private final class BotTickerBarView: NSView {
-    private let closeButton = NSButton(frame: .zero)
+    private var closeButton: PillActionButton!
     private let onActivate: () -> Void
     private let onDismissAll: () -> Void
     private var trackingArea: NSTrackingArea?
@@ -3145,22 +3346,20 @@ private final class BotTickerBarView: NSView {
         summaryLabel.maximumNumberOfLines = 1
         summaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        closeButton.translatesAutoresizingMaskIntoConstraints = false
-        closeButton.isBordered = false
-        closeButton.bezelStyle = .regularSquare
-        closeButton.title = "✕"
-        closeButton.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        closeButton.contentTintColor = NSColor.white.withAlphaComponent(0.75)
-        closeButton.wantsLayer = true
-        closeButton.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
-        closeButton.layer?.cornerRadius = 10
-        closeButton.toolTip = "봇/뉴스 알림 모두 비우기"
-        closeButton.target = self
-        closeButton.action = #selector(closeTapped)
-        NSLayoutConstraint.activate([
-            closeButton.widthAnchor.constraint(equalToConstant: 20),
-            closeButton.heightAnchor.constraint(equalToConstant: 20),
-        ])
+        closeButton = PillActionButton(
+            leadingSymbol: "xmark",
+            iconSize: 10,
+            height: 22,
+            horizontalPadding: 6,
+            cornerRadius: 11,
+            baseAlpha: 0.12,
+            hoverAlpha: 0.26,
+            borderAlpha: 0.22,
+            toolTip: "봇/뉴스 알림 모두 비우기",
+            onTap: { [weak self] in
+                self?.onDismissAll()
+            }
+        )
 
         let row = NSStackView(views: [badgeContainer, summaryLabel, closeButton])
         row.translatesAutoresizingMaskIntoConstraints = false
@@ -3178,10 +3377,6 @@ private final class BotTickerBarView: NSView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
-    }
-
-    @objc private func closeTapped() {
-        onDismissAll()
     }
 
     override func updateTrackingAreas() {
@@ -3440,6 +3635,14 @@ final class DedicatedBoardPanel: NSPanel {
         updateClocks()
     }
 
+    func refreshAppearance() {
+        backdropTintView.layer?.backgroundColor = NSColor(
+            calibratedWhite: 0.06,
+            alpha: Preferences.shared.backdropOpacity.alpha
+        ).cgColor
+        rebuildCanvas(highlightedGroupId: nil, pulseHighPriority: false)
+    }
+
     func updateBoardFrame(_ frame: NSRect) {
         guard self.frame != frame else { return }
         setFrame(frame, display: true)
@@ -3448,9 +3651,10 @@ final class DedicatedBoardPanel: NSPanel {
 
     private func startClockTimer() {
         clockTimer?.invalidate()
-        let timer = Timer(timeInterval: 15.0, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 5.0, repeats: true) { [weak self] _ in
             self?.updateClocks()
         }
+        timer.tolerance = 0.5
         RunLoop.main.add(timer, forMode: .common)
         clockTimer = timer
         updateClocks()
@@ -3479,7 +3683,10 @@ final class DedicatedBoardPanel: NSPanel {
         backdropTintView.frame = rootRect
         backdropTintView.autoresizingMask = [.width, .height]
         backdropTintView.wantsLayer = true
-        backdropTintView.layer?.backgroundColor = NSColor(calibratedWhite: 0.06, alpha: 0.86).cgColor
+        backdropTintView.layer?.backgroundColor = NSColor(
+            calibratedWhite: 0.06,
+            alpha: Preferences.shared.backdropOpacity.alpha
+        ).cgColor
         effectView.addSubview(backdropTintView)
 
         // Top Header Bar
@@ -3712,7 +3919,7 @@ final class DedicatedBoardPanel: NSPanel {
             statusPillLabel.textColor = NSColor.systemRed
             statusPillLabel.stringValue = "⚠️ 감시 오류"
             clearAllButton.isHidden = true
-        } else if Preferences.shared.isPaused {
+        } else if Preferences.shared.isEffectivelyPaused {
             statusPill.isHidden = true
             statusPill.onTap = nil
             statusPill.toolTip = nil
@@ -3727,7 +3934,7 @@ final class DedicatedBoardPanel: NSPanel {
             clearAllButton.isHidden = true
         }
 
-        if Preferences.shared.isPaused {
+        if Preferences.shared.isEffectivelyPaused {
             pausedPill.isHidden = false
             pausedPill.onTap = { [weak self] in
                 self?.onTogglePause?()
@@ -3735,7 +3942,7 @@ final class DedicatedBoardPanel: NSPanel {
             pausedPill.toolTip = "클릭하여 알림 재개"
             pausedPill.layer?.backgroundColor = NSColor.systemYellow.withAlphaComponent(0.26).cgColor
             pausedPillLabel.textColor = NSColor.systemYellow
-            pausedPillLabel.stringValue = "⏸ 일시정지됨"
+            pausedPillLabel.stringValue = Preferences.shared.pauseStatusText ?? "⏸ 일시정지됨"
         } else {
             pausedPill.isHidden = true
             pausedPill.onTap = nil
@@ -3889,8 +4096,12 @@ final class DedicatedBoardPanel: NSPanel {
         } else if case .error(let msg) = watcherStatus {
             statusMsg = "알림 감시 오류: \(msg)"
             statusColor = NSColor.systemRed
-        } else if Preferences.shared.isPaused {
-            statusMsg = "알림이 일시정지되었습니다"
+        } else if Preferences.shared.isEffectivelyPaused {
+            if let until = Preferences.shared.pausedUntil, until > Date() {
+                statusMsg = "\(toastTimeFormatter.string(from: until))까지 알림이 일시정지되었습니다"
+            } else {
+                statusMsg = "알림이 일시정지되었습니다"
+            }
             statusColor = NSColor.systemYellow
         } else if Preferences.shared.filterMode == .dmAndMentionOnly {
             statusMsg = "1:1 DM · @멘션 알림 대기 중"
@@ -3923,7 +4134,7 @@ final class DedicatedBoardPanel: NSPanel {
                 }
             )
             stackViews.append(fdaButton)
-        } else if Preferences.shared.isPaused {
+        } else if Preferences.shared.isEffectivelyPaused {
             let resumeButton = PillActionButton(
                 title: "알림 재개",
                 leadingSymbol: "play.fill",
@@ -3950,7 +4161,7 @@ final class DedicatedBoardPanel: NSPanel {
         stack.spacing = 8
         stack.setCustomSpacing(12, after: iconView)
         stack.setCustomSpacing(16, after: dateLbl)
-        if watcherStatus.isPermissionDenied || Preferences.shared.isPaused {
+        if watcherStatus.isPermissionDenied || Preferences.shared.isEffectivelyPaused {
             stack.setCustomSpacing(14, after: subtitleLbl)
         }
 
@@ -3981,9 +4192,9 @@ final class DedicatedBoardPanel: NSPanel {
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
 
-        let cols = 3
+        let cols = canvasW < 840 ? 2 : 3
         let cardW = floor((canvasW - gap * CGFloat(cols - 1)) / CGFloat(cols))
-        let cardH: CGFloat = 146
+        let cardH: CGFloat = 164
         let rows = Int(ceil(Double(displayGroups.count) / Double(cols)))
         let docH = max(canvasH, CGFloat(rows) * cardH + CGFloat(max(0, rows - 1)) * gap)
 
@@ -4018,6 +4229,80 @@ final class DedicatedBoardPanel: NSPanel {
         let halfH = floor((height - gap) / 2.0)
         let bottomHalfH = height - gap - halfH
         let thirdW = floor((width - gap * 2.0) / 3.0)
+        let isPortrait = height > width * 1.15
+
+        if isPortrait {
+            switch count {
+            case 1:
+                return [(NSRect(x: 0, y: 0, width: width, height: height), .hero)]
+            case 2:
+                return [
+                    (NSRect(x: 0, y: 0, width: width, height: halfH), .large),
+                    (NSRect(x: 0, y: halfH + gap, width: width, height: bottomHalfH), .large),
+                ]
+            case 3:
+                if width < 700 {
+                    let h1 = floor((height - gap * 2.0) * 0.40)
+                    let rem = height - gap * 2.0 - h1
+                    let h2 = floor(rem / 2.0)
+                    let h3 = rem - h2
+                    return [
+                        (NSRect(x: 0, y: 0, width: width, height: h1), .large),
+                        (NSRect(x: 0, y: h1 + gap, width: width, height: h2), .medium),
+                        (NSRect(x: 0, y: h1 + gap + h2 + gap, width: width, height: h3), .medium),
+                    ]
+                } else {
+                    let topH = floor((height - gap) * 0.44)
+                    let botH = height - gap - topH
+                    return [
+                        (NSRect(x: 0, y: 0, width: width, height: topH), .large),
+                        (NSRect(x: 0, y: topH + gap, width: halfW, height: botH), .medium),
+                        (NSRect(x: halfW + gap, y: topH + gap, width: rightHalfW, height: botH), .medium),
+                    ]
+                }
+            case 4:
+                if width < 700 {
+                    let rowH = floor((height - gap * 3.0) / 4.0)
+                    let lastH = height - (rowH * 3.0 + gap * 3.0)
+                    return [
+                        (NSRect(x: 0, y: 0, width: width, height: rowH), .compact),
+                        (NSRect(x: 0, y: rowH + gap, width: width, height: rowH), .compact),
+                        (NSRect(x: 0, y: (rowH + gap) * 2.0, width: width, height: rowH), .compact),
+                        (NSRect(x: 0, y: (rowH + gap) * 3.0, width: width, height: lastH), .compact),
+                    ]
+                } else {
+                    return [
+                        (NSRect(x: 0, y: 0, width: halfW, height: halfH), .medium),
+                        (NSRect(x: halfW + gap, y: 0, width: rightHalfW, height: halfH), .medium),
+                        (NSRect(x: 0, y: halfH + gap, width: halfW, height: bottomHalfH), .medium),
+                        (NSRect(x: halfW + gap, y: halfH + gap, width: rightHalfW, height: bottomHalfH), .medium),
+                    ]
+                }
+            case 5:
+                let rowH = floor((height - gap * 2.0) / 3.0)
+                let lastH = height - (rowH * 2.0 + gap * 2.0)
+                return [
+                    (NSRect(x: 0, y: 0, width: width, height: rowH), .medium),
+                    (NSRect(x: 0, y: rowH + gap, width: halfW, height: rowH), .compact),
+                    (NSRect(x: halfW + gap, y: rowH + gap, width: rightHalfW, height: rowH), .compact),
+                    (NSRect(x: 0, y: (rowH + gap) * 2.0, width: halfW, height: lastH), .compact),
+                    (NSRect(x: halfW + gap, y: (rowH + gap) * 2.0, width: rightHalfW, height: lastH), .compact),
+                ]
+            case 6:
+                let rowH = floor((height - gap * 2.0) / 3.0)
+                let lastH = height - (rowH * 2.0 + gap * 2.0)
+                return [
+                    (NSRect(x: 0, y: 0, width: halfW, height: rowH), .compact),
+                    (NSRect(x: halfW + gap, y: 0, width: rightHalfW, height: rowH), .compact),
+                    (NSRect(x: 0, y: rowH + gap, width: halfW, height: rowH), .compact),
+                    (NSRect(x: halfW + gap, y: rowH + gap, width: rightHalfW, height: rowH), .compact),
+                    (NSRect(x: 0, y: (rowH + gap) * 2.0, width: halfW, height: lastH), .compact),
+                    (NSRect(x: halfW + gap, y: (rowH + gap) * 2.0, width: rightHalfW, height: lastH), .compact),
+                ]
+            default:
+                return []
+            }
+        }
 
         switch count {
         case 1:
@@ -4113,6 +4398,7 @@ final class ToastManager {
     private(set) var recentTitles: [String] = []
 
     var onActiveCountChanged: ((Int) -> Void)?
+    var onPromotedToMention: (() -> Void)?
     var resolveMemberId: (() -> String?)?
     var onSelectDisplayRequested: ((String) -> Void)?
     var onPromptCustomDisplayRequested: (() -> Void)?
@@ -4122,6 +4408,12 @@ final class ToastManager {
     var onResetFilterToAllRequested: (() -> Void)?
 
     var activeCount: Int { activePanels.count + boardGroups.count }
+    var unreadGroupCount: Int { boardGroups.count }
+    var highPriorityCount: Int {
+        boardGroups.reduce(0) { acc, grp in
+            acc + grp.messages.filter { $0.priority.isHighPriority }.count
+        }
+    }
 
     func ensureBoardVisibleIfNeeded() {
         let targetName = Preferences.shared.targetDisplayName
@@ -4206,23 +4498,20 @@ final class ToastManager {
         }
     }
 
-    func show(_ notification: DoorayNotification) {
+    func show(_ notification: DoorayNotification, bypassFilter: Bool = false) {
         recordRecentTitle(notification.title)
 
-        if Preferences.shared.isMuted(notification.title) {
+        if !bypassFilter && Preferences.shared.isMuted(notification.title) {
             logMessage("[board] muted title='\(notification.title)'; skipping")
             return
         }
-        if Preferences.shared.filterMode == .dmAndMentionOnly && !notification.priority.isHighPriority {
+        if !bypassFilter && Preferences.shared.filterMode == .dmAndMentionOnly && !notification.priority.isHighPriority {
             logMessage("[board] filtered out (\(notification.priority.logLabel)) title='\(notification.title)'")
             return
         }
 
         let targetName = Preferences.shared.targetDisplayName
-        guard let screen = ScreenResolver.resolveTargetScreen(named: targetName) else {
-            logMessage("[toast] target display '\(targetName)' not connected; skipping alert '\(notification.title)'")
-            return
-        }
+        let resolvedScreen = ScreenResolver.resolveTargetScreen(named: targetName)
 
         if Preferences.shared.displayStyle == .dedicatedBoard {
             for p in activePanels {
@@ -4232,6 +4521,7 @@ final class ToastManager {
             let targetGroupId: UUID
             let msgCountInGroup: Int
             if let existingIdx = findGroupIndex(channelId: notification.channelId, title: notification.title) {
+                boardGroups[existingIdx].title = notification.title
                 boardGroups[existingIdx].messages.insert(notification, at: 0)
                 if boardGroups[existingIdx].messages.count > maxMessagesPerGroup {
                     boardGroups[existingIdx].messages = Array(boardGroups[existingIdx].messages.prefix(maxMessagesPerGroup))
@@ -4253,6 +4543,13 @@ final class ToastManager {
             }
 
             sortAndCapGroups()
+            onActiveCountChanged?(activeCount)
+
+            guard let screen = resolvedScreen else {
+                logMessage("[board] target display '\(targetName)' disconnected; queued groups=\(boardGroups.count) title='\(notification.title)'")
+                return
+            }
+
             ensureBoardVisibleIfNeeded()
             boardPanel?.update(
                 groups: boardGroups,
@@ -4260,8 +4557,12 @@ final class ToastManager {
                 highlightedGroupId: targetGroupId,
                 pulseHighPriority: notification.priority.isHighPriority
             )
-            onActiveCountChanged?(activeCount)
             logMessage("[board] groups=\(boardGroups.count) msgs=\(msgCountInGroup) prio=\(notification.priority.logLabel) on '\(screen.localizedName)' title='\(notification.title)'")
+            return
+        }
+
+        guard let screen = resolvedScreen else {
+            logMessage("[toast] target display '\(targetName)' not connected; skipping banner '\(notification.title)'")
             return
         }
 
@@ -4399,6 +4700,38 @@ final class ToastManager {
         boardPanel?.refreshClock()
     }
 
+    func refreshAppearance() {
+        boardPanel?.refreshAppearance()
+    }
+
+    func pruneExpiredNotifications(now: Date = Date()) {
+        let expireOpt = Preferences.shared.autoExpireOption
+        guard expireOpt != .off else { return }
+        let cutoff = now.addingTimeInterval(-expireOpt.seconds)
+        let keepP1 = Preferences.shared.keepHighPriorityOnAutoExpire
+
+        var removedMessages = 0
+        for idx in boardGroups.indices {
+            let beforeCount = boardGroups[idx].messages.count
+            boardGroups[idx].messages.removeAll { msg in
+                if msg.isTest { return false }
+                if keepP1 && msg.priority.isHighPriority { return false }
+                return msg.deliveredDate < cutoff
+            }
+            removedMessages += (beforeCount - boardGroups[idx].messages.count)
+        }
+        let beforeGroups = boardGroups.count
+        boardGroups.removeAll { $0.messages.isEmpty }
+        let removedGroups = beforeGroups - boardGroups.count
+
+        if removedMessages > 0 || removedGroups > 0 {
+            sortAndCapGroups()
+            boardPanel?.update(groups: boardGroups, watcherStatus: lastWatcherStatus, highlightedGroupId: nil, pulseHighPriority: false)
+            onActiveCountChanged?(activeCount)
+            logMessage("[board] auto-expired \(removedMessages) message(s), \(removedGroups) group(s) (ttl=\(expireOpt.rawValue)m, keepP1=\(keepP1))")
+        }
+    }
+
     func muteRoom(title: String) {
         Preferences.shared.muteTitle(title)
         boardGroups.removeAll { $0.title == title }
@@ -4483,6 +4816,9 @@ final class ToastManager {
                 )
                 let attTitle = attachment.title ?? ""
                 logMessage("[enrich] attached title='\(attTitle)' to '\(roomTitle)' (promotedToMention=\(upgradedToMention))")
+                if upgradedToMention {
+                    onPromotedToMention?()
+                }
                 return true
             }
         }
@@ -4499,6 +4835,9 @@ final class ToastManager {
             relayoutIfNeeded()
             let attTitle = attachment.title ?? ""
             logMessage("[enrich] attached to banner title='\(attTitle)' room='\(updated.title)' (promotedToMention=\(upgradedToMention))")
+            if upgradedToMention {
+                onPromotedToMention?()
+            }
             return true
         }
 
@@ -4692,11 +5031,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var distObserver: NSObjectProtocol?
     private var clearObserver: NSObjectProtocol?
     private var simulateReadObserver: NSObjectProtocol?
+    private var snoozeTimer: Timer?
+    private var autoExpireTimer: Timer?
+    private var lastSoundDate: Date = .distantPast
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         let menu = NSMenu()
         menu.delegate = self
         statusItem.menu = menu
@@ -4731,10 +5073,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toastManager.onTogglePauseRequested = { [weak self] in
             self?.togglePause()
         }
+        toastManager.onActiveCountChanged = { [weak self] _ in
+            self?.updateStatusIcon()
+        }
+        toastManager.onPromotedToMention = { [weak self] in
+            self?.playHighPrioritySoundIfEnabled(priority: .mention, isTest: false)
+            self?.updateStatusIcon()
+        }
         toastManager.onResetFilterToAllRequested = { [weak self] in
             self?.resetFilterToAll()
         }
         toastManager.ensureBoardVisibleIfNeeded()
+        rescheduleSnoozeTimerIfNeeded()
+        startAutoExpireTimer()
 
         watcher.onStatusChange = { [weak self] status in
             self?.updateStatusIcon()
@@ -4742,7 +5093,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         watcher.onNewNotifications = { [weak self] notifications in
             guard let self else { return }
-            if Preferences.shared.isPaused {
+            if Preferences.shared.isEffectivelyPaused {
                 logMessage("[app] paused; ignoring \(notifications.count) notification(s)")
                 return
             }
@@ -4765,7 +5116,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     continue
                 }
                 if Preferences.shared.filterMode == .dmAndMentionOnly && !enriched.priority.isHighPriority {
-                    if enriched.title == "Dooray! News" && self.attachmentEnricher.shouldEnrich(enriched) {
+                    if self.attachmentEnricher.shouldEnrich(enriched) {
                         var pendingItem = enriched
                         self.attachmentEnricher.enrich(pendingItem) { [weak self] att in
                             guard let self, let att else {
@@ -4777,10 +5128,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                 logMessage("[board] filtered out (\(pendingItem.priority.logLabel)) title='\(pendingItem.title)'")
                                 return
                             }
+                            guard !Preferences.shared.isEffectivelyPaused,
+                                  !Preferences.shared.isMuted(pendingItem.title),
+                                  !self.doorayLogWatcher.isAlreadyRead(
+                                      channelId: pendingItem.channelId,
+                                      title: pendingItem.title,
+                                      deliveredDate: pendingItem.deliveredDate
+                                  ) else {
+                                return
+                            }
                             pendingItem.attachment = att
                             pendingItem.priority = .mention
-                            logMessage("[enrich] promoted filtered Dooray! News to mention via attachment")
+                            logMessage("[enrich] promoted filtered bot message to mention via attachment title='\(pendingItem.title)'")
                             self.toastManager.show(pendingItem)
+                            self.playHighPrioritySoundIfEnabled(priority: .mention, isTest: false)
                         }
                     } else {
                         self.toastManager.show(enriched)
@@ -4789,6 +5150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
 
                 self.toastManager.show(enriched)
+                self.playHighPrioritySoundIfEnabled(priority: enriched.priority, isTest: enriched.isTest)
                 if self.attachmentEnricher.shouldEnrich(enriched) {
                     let notifId = enriched.id
                     self.attachmentEnricher.enrich(enriched) { [weak self] att in
@@ -4842,8 +5204,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ) { [weak self] _ in
             guard let self else { return }
             logMessage("[app] system woke from sleep; refreshing board and clock")
+            self.rescheduleSnoozeTimerIfNeeded()
+            self.toastManager.pruneExpiredNotifications()
             self.toastManager.relayoutIfNeeded()
             self.toastManager.refreshClock()
+            self.toastManager.refreshPauseState()
+            self.updateStatusIcon()
         }
 
         distObserver = DistributedNotificationCenter.default().addObserver(
@@ -4909,6 +5275,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        snoozeTimer?.invalidate()
+        snoozeTimer = nil
+        autoExpireTimer?.invalidate()
+        autoExpireTimer = nil
         watcher.stop()
         doorayLogWatcher.stop()
         if let screenObserver {
@@ -4932,23 +5302,90 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let button = statusItem?.button else { return }
         let symbolName: String
         let tooltip: String
-        if Preferences.shared.isPaused {
+        var countTitle = ""
+
+        if Preferences.shared.isEffectivelyPaused {
             symbolName = "bell.slash"
-            tooltip = "DoorayBoard (일시정지됨)"
+            if let pauseText = Preferences.shared.pauseStatusText {
+                tooltip = "DoorayBoard (\(pauseText))"
+            } else {
+                tooltip = "DoorayBoard (일시정지됨)"
+            }
         } else if watcher.status.isPermissionDenied {
             symbolName = "exclamationmark.triangle"
             tooltip = "DoorayBoard (전체 디스크 접근 권한 필요)"
         } else {
             symbolName = "bell.badge"
-            tooltip = "DoorayBoard (감시 중)"
+            let totalGroups = toastManager.unreadGroupCount
+            let totalActive = toastManager.activeCount
+            let badgeNum = totalGroups > 0 ? totalGroups : totalActive
+            if badgeNum > 0 {
+                countTitle = " \(badgeNum)"
+                let p1Count = toastManager.highPriorityCount
+                tooltip = p1Count > 0
+                    ? "DoorayBoard (미확인 \(badgeNum)건 · 중요 \(p1Count)건)"
+                    : "DoorayBoard (미확인 \(badgeNum)건)"
+            } else {
+                tooltip = "DoorayBoard (감시 중)"
+            }
         }
+
         if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltip) {
             image.isTemplate = true
             button.image = image
+            button.title = countTitle
+            button.imagePosition = countTitle.isEmpty ? .imageOnly : .imageLeading
         } else {
-            button.title = "D"
+            button.title = countTitle.isEmpty ? "D" : "D\(countTitle)"
         }
         button.toolTip = tooltip
+    }
+
+    private func playHighPrioritySoundIfEnabled(priority: NotificationPriority, isTest: Bool) {
+        guard !isTest, priority.isHighPriority, Preferences.shared.playSoundOnHighPriority else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastSoundDate) >= 2.0 else { return }
+        lastSoundDate = now
+        if let sound = NSSound(named: NSSound.Name("Glass")) {
+            sound.play()
+        } else {
+            NSSound.beep()
+        }
+    }
+
+    private func startAutoExpireTimer() {
+        autoExpireTimer?.invalidate()
+        let timer = Timer(timeInterval: 60.0, repeats: true) { [weak self] _ in
+            self?.toastManager.pruneExpiredNotifications()
+        }
+        timer.tolerance = 5.0
+        RunLoop.main.add(timer, forMode: .common)
+        autoExpireTimer = timer
+    }
+
+    private func rescheduleSnoozeTimerIfNeeded() {
+        snoozeTimer?.invalidate()
+        snoozeTimer = nil
+        guard !Preferences.shared.isPaused, let until = Preferences.shared.pausedUntil else {
+            return
+        }
+        let remaining = until.timeIntervalSinceNow
+        if remaining <= 0 {
+            Preferences.shared.pausedUntil = nil
+            updateStatusIcon()
+            toastManager.refreshPauseState()
+            return
+        }
+        let timer = Timer(timeInterval: remaining, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            Preferences.shared.resumeFromPause()
+            self.snoozeTimer = nil
+            self.updateStatusIcon()
+            self.toastManager.refreshPauseState()
+            logMessage("[app] snooze expired; resumed watching")
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        snoozeTimer = timer
     }
 
     // MARK: - NSMenuDelegate
@@ -5012,10 +5449,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        let pauseItem = NSMenuItem(title: "일시정지", action: #selector(togglePause), keyEquivalent: "")
-        pauseItem.target = self
-        pauseItem.state = Preferences.shared.isPaused ? .on : .off
-        menu.addItem(pauseItem)
+        // Pause / Snooze submenu
+        let pauseMenu = NSMenu()
+        let isEffectivelyPaused = Preferences.shared.isEffectivelyPaused
+        if isEffectivelyPaused {
+            let resumeItem = NSMenuItem(title: "▶ 지금 재개", action: #selector(resumePauseMenu), keyEquivalent: "")
+            resumeItem.target = self
+            pauseMenu.addItem(resumeItem)
+            pauseMenu.addItem(.separator())
+        }
+        for (label, mins) in [("15분 일시정지", 15), ("30분 일시정지", 30), ("1시간 일시정지", 60)] {
+            let item = NSMenuItem(title: label, action: #selector(snoozeMinutesMenu(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mins
+            pauseMenu.addItem(item)
+        }
+        pauseMenu.addItem(.separator())
+        let manualPauseItem = NSMenuItem(title: "직접 해제할 때까지", action: #selector(pauseIndefinitelyMenu), keyEquivalent: "")
+        manualPauseItem.target = self
+        manualPauseItem.state = Preferences.shared.isPaused ? .on : .off
+        pauseMenu.addItem(manualPauseItem)
+
+        let pauseTitle: String
+        if let text = Preferences.shared.pauseStatusText {
+            pauseTitle = text
+        } else {
+            pauseTitle = "일시정지"
+        }
+        let pauseRoot = NSMenuItem(title: pauseTitle, action: nil, keyEquivalent: "")
+        pauseRoot.submenu = pauseMenu
+        menu.addItem(pauseRoot)
 
         // Filter submenu
         let filterMenu = NSMenu()
@@ -5046,9 +5509,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         kwItem.target = self
         filterMenu.addItem(kwItem)
 
+        filterMenu.addItem(.separator())
+        let soundItem = NSMenuItem(
+            title: "중요 알림(@멘션 · DM) 사운드 재생",
+            action: #selector(togglePlaySoundOnHighPriority),
+            keyEquivalent: ""
+        )
+        soundItem.target = self
+        soundItem.state = Preferences.shared.playSoundOnHighPriority ? .on : .off
+        filterMenu.addItem(soundItem)
+
         let filterRoot = NSMenuItem(title: "알림 필터", action: nil, keyEquivalent: "")
         filterRoot.submenu = filterMenu
         menu.addItem(filterRoot)
+
+        // Auto-expire submenu
+        let expireMenu = NSMenu()
+        for opt in AutoExpireOption.allCases {
+            let item = NSMenuItem(title: opt.displayTitle, action: #selector(selectAutoExpire(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = opt.rawValue
+            item.state = (Preferences.shared.autoExpireOption == opt) ? .on : .off
+            expireMenu.addItem(item)
+        }
+        expireMenu.addItem(.separator())
+        let keepP1Item = NSMenuItem(
+            title: "P1 (@멘션 · DM)은 자동 정리 제외",
+            action: #selector(toggleKeepHighPriorityOnAutoExpire),
+            keyEquivalent: ""
+        )
+        keepP1Item.target = self
+        keepP1Item.state = Preferences.shared.keepHighPriorityOnAutoExpire ? .on : .off
+        expireMenu.addItem(keepP1Item)
+        let expireRootTitle = Preferences.shared.autoExpireOption == .off
+            ? "오래된 알림 자동 정리"
+            : "오래된 알림 자동 정리 (\(Preferences.shared.autoExpireOption.displayTitle))"
+        let expireRoot = NSMenuItem(title: expireRootTitle, action: nil, keyEquivalent: "")
+        expireRoot.submenu = expireMenu
+        menu.addItem(expireRoot)
 
         // Muted rooms submenu
         let muteMenu = NSMenu()
@@ -5097,6 +5595,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let styleRoot = NSMenuItem(title: "표시 방식", action: nil, keyEquivalent: "")
         styleRoot.submenu = styleMenu
         menu.addItem(styleRoot)
+
+        // Font scale submenu (board mode)
+        let fontMenu = NSMenu()
+        for opt in FontScaleOption.allCases {
+            let item = NSMenuItem(title: opt.displayTitle, action: #selector(selectFontScale(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = opt.rawValue
+            item.state = (Preferences.shared.fontScale == opt) ? .on : .off
+            fontMenu.addItem(item)
+        }
+        let fontRoot = NSMenuItem(title: "보드 글자 크기", action: nil, keyEquivalent: "")
+        fontRoot.submenu = fontMenu
+        fontRoot.isEnabled = (Preferences.shared.displayStyle == .dedicatedBoard)
+        menu.addItem(fontRoot)
+
+        // Backdrop opacity submenu (board mode)
+        let opacityMenu = NSMenu()
+        for opt in BackdropOpacityOption.allCases {
+            let item = NSMenuItem(title: opt.displayTitle, action: #selector(selectBackdropOpacity(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = opt.rawValue
+            item.state = (Preferences.shared.backdropOpacity == opt) ? .on : .off
+            opacityMenu.addItem(item)
+        }
+        let opacityRoot = NSMenuItem(title: "보드 배경 투명도", action: nil, keyEquivalent: "")
+        opacityRoot.submenu = opacityMenu
+        opacityRoot.isEnabled = (Preferences.shared.displayStyle == .dedicatedBoard)
+        menu.addItem(opacityRoot)
 
         // Duration submenu (banner mode only)
         let durationMenu = NSMenu()
@@ -5187,7 +5713,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func replayLatest() {
         guard let latest = watcher.latestNotification else { return }
-        toastManager.show(latest)
+        toastManager.show(latest, bypassFilter: true)
     }
 
     @objc private func dismissAllToasts() {
@@ -5195,10 +5721,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func togglePause() {
-        Preferences.shared.isPaused.toggle()
+        if Preferences.shared.isEffectivelyPaused {
+            Preferences.shared.resumeFromPause()
+        } else {
+            Preferences.shared.isPaused = true
+            Preferences.shared.pausedUntil = nil
+        }
+        rescheduleSnoozeTimerIfNeeded()
         updateStatusIcon()
         toastManager.refreshPauseState()
-        logMessage("[app] isPaused = \(Preferences.shared.isPaused)")
+        logMessage("[app] isPaused = \(Preferences.shared.isEffectivelyPaused)")
+    }
+
+    @objc private func resumePauseMenu() {
+        Preferences.shared.resumeFromPause()
+        rescheduleSnoozeTimerIfNeeded()
+        updateStatusIcon()
+        toastManager.refreshPauseState()
+        logMessage("[app] resumed from pause")
+    }
+
+    @objc private func pauseIndefinitelyMenu() {
+        Preferences.shared.isPaused = true
+        Preferences.shared.pausedUntil = nil
+        rescheduleSnoozeTimerIfNeeded()
+        updateStatusIcon()
+        toastManager.refreshPauseState()
+        logMessage("[app] paused indefinitely")
+    }
+
+    @objc private func snoozeMinutesMenu(_ sender: NSMenuItem) {
+        guard let mins = sender.representedObject as? Int, mins > 0 else { return }
+        Preferences.shared.snooze(minutes: mins)
+        rescheduleSnoozeTimerIfNeeded()
+        updateStatusIcon()
+        toastManager.refreshPauseState()
+        logMessage("[app] snoozed for \(mins) minute(s)")
+    }
+
+    @objc private func togglePlaySoundOnHighPriority() {
+        Preferences.shared.playSoundOnHighPriority.toggle()
+        logMessage("[app] playSoundOnHighPriority = \(Preferences.shared.playSoundOnHighPriority)")
+    }
+
+    @objc private func selectAutoExpire(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? Int,
+              let opt = AutoExpireOption(rawValue: raw) else { return }
+        Preferences.shared.autoExpireOption = opt
+        toastManager.pruneExpiredNotifications()
+        logMessage("[app] autoExpireMinutes = \(opt.rawValue)")
+    }
+
+    @objc private func toggleKeepHighPriorityOnAutoExpire() {
+        Preferences.shared.keepHighPriorityOnAutoExpire.toggle()
+        toastManager.pruneExpiredNotifications()
+        logMessage("[app] keepHighPriorityOnAutoExpire = \(Preferences.shared.keepHighPriorityOnAutoExpire)")
+    }
+
+    @objc private func selectFontScale(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let opt = FontScaleOption(rawValue: raw) else { return }
+        Preferences.shared.fontScale = opt
+        toastManager.refreshAppearance()
+        logMessage("[app] fontScale = \(opt.rawValue)")
+    }
+
+    @objc private func selectBackdropOpacity(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let opt = BackdropOpacityOption(rawValue: raw) else { return }
+        Preferences.shared.backdropOpacity = opt
+        toastManager.refreshAppearance()
+        logMessage("[app] backdropOpacity = \(opt.rawValue)")
     }
 
     @objc private func selectFilterMode(_ sender: NSMenuItem) {

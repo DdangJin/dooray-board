@@ -38,9 +38,9 @@ flowchart LR
 - 방별 `lastReadAt`과 `lastAllReadAt`을 기록해 이미 읽은 뒤 늦게 flush된 macOS 알림은 `1.5s` 창 안에서 걸러냅니다.
 
 ### ③ `DoorayAttachmentEnricher` (첨부 블록 보강)
-- `Dooray! News` 및 봇/웹훅성 대화방(`NotificationClassifier.isBotLike`)에 대해 `channelId`가 확보되면 Dooray Messenger의 로컬 `Cookies` SQLite DB에서 `SESSION` 쿠키를 읽어 `/messenger/v1/api/channel/<channelId>/logs?limit=10`를 호출합니다.
+- `Dooray! News` 및 봇/웹훅성 대화방(`NotificationClassifier.isBotLike`)에 대해 `channelId`가 확보되면 Dooray Messenger의 로컬 `Cookies` SQLite DB에서 `SESSION` 쿠키를 읽어 `/messenger/v1/api/channel/<channelId>/logs?limit=10`를 호출합니다 (`dmAndMentionOnly` 필터 모드에서도 모든 봇 채널의 첨부 내 `@멘션`을 검사해 승격합니다).
 - `sentAt`(±120초)과 정규화된 텍스트(`DoorayTextNormalizer.normalizeMentions`)로 매칭하며, 첫 조회에서 아직 반영 전이면 1.0초 후 1회 재시도합니다.
-- 추출한 `attachments[0]`의 `title`, `text`, `titleLink`, `color`를 카드/배너에 반영하고, 첨부 텍스트에 본인 멘션 키워드가 포함되어 있으면 P1 `@멘션`으로 승격합니다.
+- 추출한 `attachments[0]`의 `title`, `text`(또는 `fields` 배열 합성), `titleLink`, `color`를 카드/배너에 반영하고, 첨부 텍스트에 본인 멘션 키워드가 포함되어 있으면 P1 `@멘션`으로 승격합니다.
 
 ### ④ `NotificationClassifier` (우선순위 분류)
 우선순위는 **`@멘션` (P1) < `1:1 DM` (P1) < `그룹` (P2) < `BOT` (P3)** 순으로 정렬됩니다.
