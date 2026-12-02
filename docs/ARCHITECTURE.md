@@ -6,7 +6,7 @@ DoorayBoard는 외부 패키지 의존성 없이 `AppKit` + `Carbon` + `Foundati
 
 | 파일 | 역할 |
 |---|---|
-| [`Preferences.swift`](../Sources/Preferences.swift) | 로깅·로그 회전, `Constants` (`v1.9.0`), `MotionPreferences`, `ContextualSnoozeHelper`, `UserDefaults` 설정 |
+| [`Preferences.swift`](../Sources/Preferences.swift) | 로깅·로그 회전, `Constants` (`v1.9.1`), `MotionPreferences`, `ContextualSnoozeHelper`, `UserDefaults` 설정 |
 | [`Models.swift`](../Sources/Models.swift) | `NotificationPriority`, 멘션/발신자 파싱·분류기, `NotificationAttachment`, `DoorayNotification`, `ScreenResolver` |
 | [`Watchers.swift`](../Sources/Watchers.swift) | `UserNotedWatcher`, `DoorayLogWatcher`, `DoorayDeepLinkResolver`, `FocusModeWatcher`, `GlobalHotKeyManager` |
 | [`AttachmentEnricher.swift`](../Sources/AttachmentEnricher.swift) | 인메모리 SQLite 쿠키 추출 및 WAPI 첨부 블록 비동기 보강·매칭 |
@@ -56,7 +56,7 @@ flowchart LR
 - 방별 `lastReadAt`과 `lastAllReadAt`을 기록해 이미 읽은 뒤 늦게 flush된 macOS 알림은 `1.5s` 창 안에서 걸러냅니다.
 
 ### ③ `DoorayAttachmentEnricher` (첨부 블록 보강)
-- `Dooray! News` 및 봇/웹훅성 대화방(`NotificationClassifier.isBotLike`)에 대해 `channelId`가 확보되면 `DoorayDeepLinkResolver.apiHost`에서 도출한 정확한 호스트 후보 목록(`.dooray.com`/`.gov-dooray.com` 공용 테넌트 루트 와일드카드 차단, 빈 호스트 목록 시 DB 미오픈, 파라미터 바인딩 SQLite 조회)으로 Dooray Messenger 로컬 `Cookies` DB(`sqlite3_backup_step`/`finish` 검증 + 최신 `last_access_utc` 순 `SESSION` 쿠키 1건 선택)를 읽어 `/messenger/v1/api/channel/<channelId>/logs?limit=10`를 비동기 조회합니다 (`NoRedirectSessionDelegate`로 리다이렉트 차단 및 `301~308`/`401`/`403` 시 재시도 실패·동일 만료 쿠키 포함 즉시 캐시 무효화, `inFlightIds`와 FIFO 상한 300개의 `attemptedIds`로 중복/반복 WAPI 조회 차단, 메모리 압박 시 `purgeCachesOnMemoryPressure`로 캐시 정리).
+- `Dooray! News` 및 봇/웹훅성 대화방(`NotificationClassifier.isBotLike`)에 대해 `channelId`가 확보되면 `config.json`의 `StatSnapshot` 변경 감지로 최신화된 `DoorayDeepLinkResolver.apiHost`(`currentTenantId` + `accessDomainName` 우선)에서 도출한 호스트 후보 목록(공개 다단계 접미사 `.co.kr` 등은 차단하고 정확한 테넌트 `host_key`를 최우선 순위로 둔 뒤 `.dooray.com`/`.gov-dooray.com` 등 RFC 6265 SSO 부모 도메인을 폴백으로 허용, 호스트별 캐시 격리 및 파라미터 바인딩 SQLite 조회)으로 Dooray Messenger 로컬 `Cookies` DB(`sqlite3_backup_step`/`finish` 검증 + `SESSION` 쿠키 1건 선택)를 읽어 `/messenger/v1/api/channel/<channelId>/logs?limit=10`를 비동기 조회합니다 (`NoRedirectSessionDelegate`로 리다이렉트 차단 및 `301~308`/`401`/`403` 시 재시도 실패·동일 만료 쿠키 포함 즉시 캐시 무효화, `inFlightIds`와 FIFO 상한 300개의 `attemptedIds`로 중복/반복 WAPI 조회 차단, 메모리 압박 시 `purgeCachesOnMemoryPressure`로 캐시 정리).
 - `sentAt`(±120초)과 정규화된 텍스트(`DoorayTextNormalizer.normalizeMentions`)로 매칭하며(15초 시간 폴백은 한쪽 텍스트가 비어 있을 때만 허용), 첫 조회에서 아직 반영 전이면 1.0초 후 1회 재시도합니다.
 - 추출한 `attachments[0]`의 `title`, `text`(`fields` → `pretext` → `fallback` 폴백), `titleLink`, `color` 및 추가 첨부 개수(`extraCount`)를 카드/배너·보류 카드(`snoozedCards`)에 반영하고, 보류 중인 카드가 첨부 텍스트의 본인 멘션 키워드로 P1 `@멘션`으로 승격되면 보드로 즉시 자동 복귀시킵니다.
 

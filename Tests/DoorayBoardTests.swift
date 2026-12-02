@@ -183,10 +183,48 @@ private func runAllTests() -> Int32 {
     t.expect(jsAtt.validLinkURL == nil, "javascript scheme rejected")
     t.expect(fileAtt.validLinkURL == nil, "file scheme rejected")
 
-    t.expect(!DoorayAttachmentEnricher.candidateCookieHosts(for: "acme.dooray.com").contains(".dooray.com"), "candidateCookieHosts never injects .dooray.com for dooray.com tenants")
-    t.expect(DoorayAttachmentEnricher.candidateCookieHosts(for: "acme.dooray.com") == [".acme.dooray.com", "acme.dooray.com"], "dooray.com tenant uses exact host + subdomain dot host only")
-    t.expect(DoorayAttachmentEnricher.candidateCookieHosts(for: "chat.corp.example.com").contains(".corp.example.com"), "Multi-level private domain keeps corporate parent cookie host")
+    t.expectEqual(
+        DoorayAttachmentEnricher.candidateCookieHosts(for: "acme.dooray.com"),
+        [".acme.dooray.com", "acme.dooray.com", ".dooray.com"],
+        "dooray.com tenant: exact hosts first, then .dooray.com SSO parent host"
+    )
+    t.expectEqual(
+        DoorayAttachmentEnricher.candidateCookieHosts(for: "beta.gov-dooray.com"),
+        [".beta.gov-dooray.com", "beta.gov-dooray.com", ".gov-dooray.com"],
+        "gov-dooray.com tenant: exact hosts first, then .gov-dooray.com SSO parent host"
+    )
+    let corpHosts = DoorayAttachmentEnricher.candidateCookieHosts(for: "chat.corp.example.com")
+    t.expectEqual(
+        corpHosts,
+        [".chat.corp.example.com", "chat.corp.example.com", ".corp.example.com", ".example.com"],
+        "Multi-level private domain lists hosts from most to least specific"
+    )
+    let coKrHosts = DoorayAttachmentEnricher.candidateCookieHosts(for: "chat.corp.co.kr")
+    t.expect(coKrHosts.contains(".corp.co.kr"), "Public multi-part suffix keeps registrable parent .corp.co.kr")
+    t.expect(!coKrHosts.contains(".co.kr"), "Public multi-part suffix .co.kr is never a cookie host candidate")
     t.expect(DoorayAttachmentEnricher.candidateCookieHosts(for: nil).isEmpty, "Empty/nil apiHost yields empty cookie hosts")
+    t.expect(DoorayAttachmentEnricher.candidateCookieHosts(for: "bad host!").isEmpty, "Invalid apiHost yields empty cookie hosts")
+
+    // Tenant domain parsing (dual-domain migration: prefer currentTenantId + accessDomainName)
+    let migrationConfig = """
+    {"currentTenantId":"t-2","tenantDomains":[
+      {"id":"t-1","default":true,"domain":"alpha.dooray.com"},
+      {"id":"t-2","default":false,"domain":"alpha.dooray.com","accessDomainName":"beta.dooray.com"}
+    ]}
+    """.data(using: .utf8)!
+    t.expectEqual(DoorayDeepLinkResolver.parseDomain(fromConfigData: migrationConfig) ?? "", "beta.dooray.com", "parseDomain prefers currentTenantId entry and accessDomainName")
+    let defaultConfig = """
+    {"tenantDomains":[
+      {"id":"t-1","default":false,"domain":"first.dooray.com"},
+      {"id":"t-2","default":true,"domain":"default.dooray.com"}
+    ]}
+    """.data(using: .utf8)!
+    t.expectEqual(DoorayDeepLinkResolver.parseDomain(fromConfigData: defaultConfig) ?? "", "default.dooray.com", "parseDomain falls back to default tenant entry")
+    let firstConfig = """
+    {"tenantDomains":[{"id":"t-1","domain":"only.dooray.com"}]}
+    """.data(using: .utf8)!
+    t.expectEqual(DoorayDeepLinkResolver.parseDomain(fromConfigData: firstConfig) ?? "", "only.dooray.com", "parseDomain falls back to first entry")
+    t.expect(DoorayDeepLinkResolver.parseDomain(fromConfigData: Data("{bad".utf8)) == nil, "parseDomain returns nil for invalid JSON")
 
     // 4. Contextual Snooze & Quiet Hours
     let cal = Calendar(identifier: .gregorian)
@@ -799,6 +837,30 @@ private func testAttachmentEnricherMatching(_ t: TestRunner) {
         ],
     ]
     t.expect(enricher.matchAttachment(in: onlyNonEmptyLogs, for: notifMismatchedNonEmpty) == nil, "matchAttachment does not cross-attach when both texts are non-empty and different")
+
+    // 4. Temp Chromium-schema Cookies SQLite DB: .dooray.com SSO parent fallback + exact-tenant priority + cross-domain isolation
+    let fm = FileManager.default
+    let cookieDir = NSTemporaryDirectory() + "doorayboard-cookietest-\(UUID().uuidString)"
+    let cookieDB = cookieDir + "/Cookies"
+    try? fm.createDirectory(atPath: cookieDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(atPath: cookieDir) }
+
+    withTempSQLiteDB(at: cookieDB) { db in
+        execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+        execSQLite(db, "INSERT INTO cookies (host_key, name, value, last_access_utc, creation_utc) VALUES ('.dooray.com', 'SESSION', 'sso-parent-token', 200, 100);")
+    }
+    let ssoEnricher = DoorayAttachmentEnricher(cookieDBPath: cookieDB)
+    t.expectEqual(ssoEnricher.readSessionCookieForTesting(host: "alpha.dooray.com") ?? "", "sso-parent-token", "readSessionCookie matches .dooray.com SSO parent for tenant alpha")
+    t.expectEqual(ssoEnricher.readSessionCookieForTesting(host: "beta.dooray.com") ?? "", "sso-parent-token", "readSessionCookie shares .dooray.com SSO parent across dual-domain migration tenant beta")
+    t.expect(ssoEnricher.readSessionCookieForTesting(host: "unrelated.example.org") == nil, "readSessionCookie never sends .dooray.com cookie to unrelated domain")
+    t.expect(ssoEnricher.readSessionCookieForTesting(host: nil) == nil, "readSessionCookie returns nil for nil host")
+
+    withTempSQLiteDB(at: cookieDB) { db in
+        execSQLite(db, "INSERT INTO cookies (host_key, name, value, last_access_utc, creation_utc) VALUES ('.alpha.dooray.com', 'SESSION', 'tenant-exact-token', 150, 100);")
+    }
+    let freshEnricher = DoorayAttachmentEnricher(cookieDBPath: cookieDB)
+    t.expectEqual(freshEnricher.readSessionCookieForTesting(host: "alpha.dooray.com") ?? "", "tenant-exact-token", "readSessionCookie prioritizes exact tenant host_key over newer .dooray.com parent cookie")
+    t.expectEqual(freshEnricher.readSessionCookieForTesting(host: "beta.dooray.com") ?? "", "sso-parent-token", "readSessionCookie isolates cache per host and keeps .dooray.com fallback for sibling tenant beta")
 }
 
 private enum ScreenshotRenderer {

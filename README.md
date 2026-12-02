@@ -127,7 +127,7 @@ cd dooray-board
 | 파일 / 경로 | 역할 |
 |---|---|
 | [`Sources/`](Sources) | 외부 의존성 없는 9개 Swift 모듈 (`Preferences`, `Models`, `Watchers`, `AttachmentEnricher`, `BannerUI`, `BoardUI`, `ToastManager`, `AppDelegate`, `main`) |
-| [`Tests/DoorayBoardTests.swift`](Tests/DoorayBoardTests.swift) | 파싱·분류·보안·보류 상태 머신·레이아웃·라이트모드·VoiceOver 및 워처(`UserNotedWatcher`·`DoorayLogWatcher`·첨부 매칭) TDD 회귀 테스트 (122 assertions) & 1920×1080 스크린샷 렌더러 |
+| [`Tests/DoorayBoardTests.swift`](Tests/DoorayBoardTests.swift) | 파싱·분류·보안·보류 상태 머신·레이아웃·라이트모드·VoiceOver 및 워처(`UserNotedWatcher`·`DoorayLogWatcher`·쿠키/첨부 매칭) TDD 회귀 테스트 (135 assertions) & 1920×1080 스크린샷 렌더러 |
 | [`test.sh`](test.sh) | 셸 문법 검사, `-warnings-as-errors` 타입체크, 자동 회귀 테스트 실행 & 정적 불변 검증 |
 | [`build.sh`](build.sh) | `swiftc -O` 컴파일(`-framework Carbon`), 번들 생성, 코드 서명, LaunchServices 갱신 |
 | [`setup-signing-cert.sh`](setup-signing-cert.sh) | 로컬 서명 인증서(`DoorayBoard Local Signer`) 1회 생성 |

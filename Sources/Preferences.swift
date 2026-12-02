@@ -61,7 +61,7 @@ func rotateAppLogIfNeeded() {
 
 enum Constants {
     static let bundleID = "io.github.ddangjin.dooray-board"
-    static let appVersion = "1.9.0"
+    static let appVersion = "1.9.1"
     static let testNotificationName = Notification.Name("io.github.ddangjin.dooray-board.test")
     static let clearNotificationName = Notification.Name("io.github.ddangjin.dooray-board.clear")
     static let simulateReadNotificationName = Notification.Name("io.github.ddangjin.dooray-board.simulate-read")

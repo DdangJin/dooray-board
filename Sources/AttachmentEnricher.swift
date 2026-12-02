@@ -16,18 +16,21 @@ private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate 
 }
 
 final class DoorayAttachmentEnricher {
+    private let cookieDBPath: String
     private let enrichQueue = DispatchQueue(label: "io.github.ddangjin.dooray-board.enrich", qos: .utility)
     private let cookieLock = NSLock()
     private let redirectDelegate = NoRedirectSessionDelegate()
     private let session: URLSession
-    private var cachedCookie: (value: String, fetchedAt: Date)?
+    private var cachedCookie: (host: String, value: String, fetchedAt: Date)?
+    private var lastCookieMissLogDate: Date = .distantPast
     private let cookieCacheTTL: TimeInterval = 60.0
     private var inFlightIds: Set<UUID> = []
     private var attemptedIds: [UUID] = []
     private var attemptedIdSet: Set<UUID> = []
     private let maxAttemptedHistory = 300
 
-    init() {
+    init(cookieDBPath: String = Constants.doorayCookieDBPath) {
+        self.cookieDBPath = cookieDBPath
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 4.0
         cfg.timeoutIntervalForResource = 6.0
@@ -182,7 +185,18 @@ final class DoorayAttachmentEnricher {
         }
     }
 
+    private static let publicMultiPartSuffixes: Set<String> = [
+        "co.kr", "or.kr", "go.kr", "ac.kr", "ne.kr", "re.kr",
+        "co.jp", "ne.jp", "or.jp",
+        "co.uk", "org.uk",
+        "com.au", "com.cn", "com.tw", "com.sg", "com.hk",
+    ]
+
     static func candidateCookieHosts(for rawHost: String? = DoorayDeepLinkResolver.apiHost) -> [String] {
+        guard let host = DoorayDeepLinkResolver.sanitizeDomain(rawHost)?.lowercased(),
+              !host.isEmpty else {
+            return []
+        }
         var result: [String] = []
         var seen: Set<String> = []
         func appendHost(_ h: String) {
@@ -190,47 +204,54 @@ final class DoorayAttachmentEnricher {
                 result.append(h)
             }
         }
-        if let host = rawHost?.lowercased(), !host.isEmpty {
-            appendHost(".\(host)")
-            appendHost(host)
-            let sharedTenantRoots: Set<String> = ["dooray.com", "gov-dooray.com"]
-            let parts = host.split(separator: ".").map(String.init)
-            if parts.count >= 3 {
-                let parent2 = parts.suffix(2).joined(separator: ".")
-                if !sharedTenantRoots.contains(parent2) {
-                    appendHost(".\(parent2)")
-                }
+
+        appendHost(".\(host)")
+        appendHost(host)
+
+        let parts = host.split(separator: ".").map(String.init)
+        if parts.count >= 4 {
+            let parent3 = parts.suffix(3).joined(separator: ".")
+            if !publicMultiPartSuffixes.contains(parent3) {
+                appendHost(".\(parent3)")
             }
-            if parts.count >= 4 {
-                let parent3 = parts.suffix(3).joined(separator: ".")
-                if !sharedTenantRoots.contains(parent3) {
-                    appendHost(".\(parent3)")
-                }
+        }
+        if parts.count >= 3 {
+            let parent2 = parts.suffix(2).joined(separator: ".")
+            if !publicMultiPartSuffixes.contains(parent2) {
+                appendHost(".\(parent2)")
             }
         }
         return result
     }
 
+    func readSessionCookieForTesting(host: String?) -> String? {
+        readSessionCookie(forHost: host)
+    }
+
     // Security invariant: never log, print, or persist the SESSION cookie value.
-    private func readSessionCookie() -> String? {
-        let hosts = Self.candidateCookieHosts()
+    private func readSessionCookie(forHost rawHost: String? = DoorayDeepLinkResolver.apiHost) -> String? {
+        guard let normalizedHost = DoorayDeepLinkResolver.sanitizeDomain(rawHost)?.lowercased() else {
+            return nil
+        }
+        let hosts = Self.candidateCookieHosts(for: normalizedHost)
         guard !hosts.isEmpty else { return nil }
 
         cookieLock.lock()
-        if let cached = cachedCookie, Date().timeIntervalSince(cached.fetchedAt) < cookieCacheTTL {
+        if let cached = cachedCookie,
+           cached.host == normalizedHost,
+           Date().timeIntervalSince(cached.fetchedAt) < cookieCacheTTL {
             let val = cached.value
             cookieLock.unlock()
             return val
         }
         cookieLock.unlock()
 
-        let dbPath = Constants.doorayCookieDBPath
-        guard FileManager.default.fileExists(atPath: dbPath) else {
+        guard FileManager.default.fileExists(atPath: cookieDBPath) else {
             return nil
         }
 
         var srcDb: OpaquePointer?
-        guard sqlite3_open_v2(dbPath, &srcDb, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let srcDb else {
+        guard sqlite3_open_v2(cookieDBPath, &srcDb, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let srcDb else {
             if let srcDb { sqlite3_close(srcDb) }
             return nil
         }
@@ -253,11 +274,14 @@ final class DoorayAttachmentEnricher {
             return nil
         }
 
+        let exactDotHost = ".\(normalizedHost)"
         let placeholders = Array(repeating: "?", count: hosts.count).joined(separator: ", ")
         let sql = """
             SELECT value FROM cookies
             WHERE host_key IN (\(placeholders)) AND name = 'SESSION' AND value != ''
-            ORDER BY last_access_utc DESC, creation_utc DESC
+            ORDER BY CASE WHEN host_key IN (?, ?) THEN 0 ELSE 1 END,
+                     last_access_utc DESC,
+                     creation_utc DESC
             LIMIT 1
             """
         var stmt: OpaquePointer?
@@ -271,15 +295,33 @@ final class DoorayAttachmentEnricher {
                 sqlite3_bind_text(stmt, Int32(idx + 1), cStr, -1, transient)
             }
         }
+        let exactDotIdx = Int32(hosts.count + 1)
+        let exactHostIdx = Int32(hosts.count + 2)
+        _ = exactDotHost.withCString { cStr in
+            sqlite3_bind_text(stmt, exactDotIdx, cStr, -1, transient)
+        }
+        _ = normalizedHost.withCString { cStr in
+            sqlite3_bind_text(stmt, exactHostIdx, cStr, -1, transient)
+        }
 
         guard sqlite3_step(stmt) == SQLITE_ROW, let cStr = sqlite3_column_text(stmt, 0) else {
+            let now = Date()
+            cookieLock.lock()
+            let shouldLog = now.timeIntervalSince(lastCookieMissLogDate) >= 600.0
+            if shouldLog {
+                lastCookieMissLogDate = now
+            }
+            cookieLock.unlock()
+            if shouldLog {
+                logMessage("[enrich] no matching SESSION cookie found (host=\(normalizedHost), candidates=\(hosts.count))")
+            }
             return nil
         }
         let value = String(cString: cStr)
         guard !value.isEmpty else { return nil }
 
         cookieLock.lock()
-        cachedCookie = (value: value, fetchedAt: Date())
+        cachedCookie = (host: normalizedHost, value: value, fetchedAt: Date())
         cookieLock.unlock()
         return value
     }

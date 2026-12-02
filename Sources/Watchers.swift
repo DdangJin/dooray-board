@@ -511,6 +511,7 @@ final class UserNotedWatcher {
 enum DoorayDeepLinkResolver {
     private static let domainLock = NSLock()
     private static var cachedDomain: String?
+    private static var cachedConfigStat: StatSnapshot?
 
     static func sanitizeDomain(_ raw: String?) -> String? {
         guard var host = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty else {
@@ -540,36 +541,52 @@ enum DoorayDeepLinkResolver {
         return validHostScalars ? host : nil
     }
 
+    static func parseDomain(fromConfigData data: Data) -> String? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let domains = obj["tenantDomains"] as? [[String: Any]], !domains.isEmpty else {
+            return nil
+        }
+
+        let currentId = (obj["currentTenantId"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let preferredEntry: [String: Any]?
+        if let currentId, !currentId.isEmpty,
+           let matched = domains.first(where: { ($0["id"] as? String) == currentId }) {
+            preferredEntry = matched
+        } else if let def = domains.first(where: { ($0["default"] as? Bool) == true }) {
+            preferredEntry = def
+        } else {
+            preferredEntry = domains.first
+        }
+
+        guard let entry = preferredEntry else { return nil }
+        return sanitizeDomain(entry["accessDomainName"] as? String)
+            ?? sanitizeDomain(entry["domain"] as? String)
+    }
+
     static func resolveDomain() -> String? {
+        let stat = StatSnapshot.capture(path: Constants.doorayConfigPath)
         domainLock.lock()
-        if let cached = cachedDomain, !cached.isEmpty {
+        if stat.exists, let cached = cachedDomain, !cached.isEmpty, cachedConfigStat == stat {
             domainLock.unlock()
             return cached
         }
         domainLock.unlock()
 
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: Constants.doorayConfigPath)),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let domains = obj["tenantDomains"] as? [[String: Any]] else {
-            return nil
-        }
-
-        let resolved: String?
-        if let def = domains.first(where: { ($0["default"] as? Bool) == true }),
-           let cleaned = sanitizeDomain(def["domain"] as? String) {
-            resolved = cleaned
-        } else if let first = domains.first,
-                  let cleaned = sanitizeDomain(first["domain"] as? String) {
-            resolved = cleaned
-        } else {
-            resolved = nil
-        }
-
-        if let resolved, !resolved.isEmpty {
+        guard stat.exists,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: Constants.doorayConfigPath)),
+              let resolved = parseDomain(fromConfigData: data),
+              !resolved.isEmpty else {
             domainLock.lock()
-            cachedDomain = resolved
+            let fallback = cachedDomain
             domainLock.unlock()
+            return fallback
         }
+
+        domainLock.lock()
+        cachedDomain = resolved
+        cachedConfigStat = stat
+        domainLock.unlock()
         return resolved
     }
 
