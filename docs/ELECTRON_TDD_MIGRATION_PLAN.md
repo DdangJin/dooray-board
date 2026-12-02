@@ -7,15 +7,15 @@
 
 ```mermaid
 flowchart LR
-    S1["Stage 1: /grill-with-docs<br/>전환 방향, ADR 및 용어집 확정"] -->|"Exit Gate 1:<br/>의사결정 완료 & Go/No-Go 합의"| S2["Stage 2: /boost<br/>고위험 PoC, 계약 동결, TDD 하네스"]
-    S2 -->|"Exit Gate 2:<br/>PoC 통과 & 계약/CI 동결"| S3["Stage 3: /teamwork<br/>병렬 Full TDD 이식 & 컷오버"]
-    S3 -->|"Exit Gate 3:<br/>100% 패리티 & 실기 검증 완료"| DONE["전환 완료"]
+    S1["Stage 1: /grill-with-docs (전환 방향 · ADR · 용어집)"] -->|"Exit Gate 1: ADR 확정 및 Go/No-Go 합의"| S2["Stage 2: /boost (PoC · 계약 동결 · TDD 하네스)"]
+    S2 -->|"Exit Gate 2: PoC 통과 및 계약/CI 동결"| S3["Stage 3: /teamwork (병렬 Full TDD 이식 · 컷오버)"]
+    S3 -->|"Exit Gate 3: 100% 패리티 및 실기 검증 완료"| DONE["전환 완료"]
 ```
 
 | 단계 | 사용 커맨드 | 핵심 목표 | 주요 산출물 | Exit Gate |
 |---|---|---|---|---|
 | **Stage 1** | `/grill-with-docs` | 전환 타당성·아키텍처·TDD 정책 의사결정 및 도메인 용어 확정 | `docs/adr/*.md`, `GLOSSARY.md` | 체크리스트 전 항목 확정 & Go/No-Go 기준 합의 |
-| **Stage 2** | `/boost` | 고위험 macOS PoC 선검증, 경계/IPC 동결, TDD 하네스 구축 | PoC 검증 결과, `src/ports/`·IPC 계약, TDD 하네스, `docs/PARITY_MATRIX.md` | PoC 전부 통과(불가 시 ADR 재검토), 계약 동결, 스켈레톤 CI 통과 |
+| **Stage 2** | `/boost` | 고위험 macOS PoC 선검증, 경계/IPC 동결, TDD 하네스 구축 | `docs/POC_RESULTS.md`, `src/ports/`·IPC 계약, TDD 하네스, `docs/PARITY_MATRIX.md` | PoC 전부 통과(불가 시 ADR 재검토), 계약 동결, 스켈레톤 CI 통과 |
 | **Stage 3** | `/teamwork` | 동결된 계약 위에서 영역별 병렬 Full TDD 이식 및 컷오버 | Electron 앱 구현체, 패리티 테스트, 빌드/배포 스크립트 | 전체 테스트(단위·통합·UI·E2E·정적 검사) 및 실기 검증 통과 |
 
 ### Git 브랜치 · 워크트리 운영 전략
@@ -53,7 +53,7 @@ flowchart LR
 3. **렌더러 UI 스택 & 상시 구동 리소스 예산**: UI 프레임워크 선택 기준 및 상주 메모리/CPU 상한 목표
 4. **Full TDD 테스트 피라미드 구성**: 단위·통합·UI 컴포넌트·Electron E2E·정적 불변 검사 도구와 Red → Green → Refactor 강제 규칙
 5. **패키징·로컬 코드 서명·TCC 유지 전략**: 기존 로컬 인증서(`setup-signing-cert.sh`)와 `LaunchAgent` 배포 흐름 유지 방안
-6. **마이그레이션 및 컷오버 전략**: 기존 Swift 앱을 유지하면서 병행 디렉터리/브랜치에서 구축할지, 컷오버 조건과 Swift 레거시 처리 시점을 어떻게 둘지
+6. **마이그레이션 및 컷오버 전략**: 기존 Swift 앱을 유지하면서 병행 디렉터리/브랜치에서 구축할지, 기존 사용자 설정(`UserDefaults`의 키워드·숨긴 대화방·모니터 ID·캐시 등)을 자동 이관할지 초기화할지, 컷오버 조건과 Swift 레거시 처리 시점을 어떻게 둘지
 
 ### 산출물 & Exit Gate
 - **산출물**: `docs/adr/*.md` (독립 의사결정별 ADR) 및 `GLOSSARY.md` (도메인 용어 확정 시 생성)
@@ -85,7 +85,7 @@ Stage 1의 ADR을 바탕으로 실패 위험이 가장 큰 macOS 저수준 제�
    - 임시 파일 없는 `:memory:` 쿠키 DB 백업 및 `SESSION` 1건 추출
    - Accessibility 권한 없는 글로벌 단축키, `Assertions.json` 감시, 로컬 서명 재빌드 시 TCC 권한 유지
 2. **포트/어댑터 경계 & IPC 계약 동결**
-   - 순수 도메인(`src/domain/`), OS/외부 포트(`src/ports/`), macOS 어댑터(`src/adapters/macos/`), Main/Preload/Renderer 및 단일 IPC 스키마(`src/shared/ipc.ts`) 스켈레톤 확정
+   - 순수 도메인(`src/domain/`), OS/외부 포트(`src/ports/`), macOS 어댑터(`src/adapters/macos/`), Main/Preload/Renderer 및 단일 IPC 스키마(`src/shared/ipc.ts`) 스켈레톤 확정 *(위 경로는 예시이며, 병행 디렉터리 `electron/src/...` 등 최종 루트 구조와 글로벌 단축키 모듈 소속은 Stage 1 ADR 및 계약 동결 시 확정)*
 3. **Full TDD 하네스 & 정적 불변 검사 구축**
    - 단위 테스트(Fake Clock/In-Memory Port), 통합 테스트(임시 SQLite·임시 로그 파일·로컬 목 서버), 컴포넌트/Electron E2E 테스트 실행 파이프라인 구축
    - 기존 [test.sh](../test.sh) 정적 불변 규칙(쓰기 DB 열기 금지, 포커스 탈취 API 금지, 도메인 순수성, PII/사내 도메인 금지, 한국어 카피 규칙)을 자동 검사 스크립트로 이식
@@ -93,7 +93,7 @@ Stage 1의 ADR을 바탕으로 실패 위험이 가장 큰 macOS 저수준 제�
    - [Tests/DoorayBoardTests.swift](../Tests/DoorayBoardTests.swift) 및 [DEVELOPMENT.md](DEVELOPMENT.md)의 모든 요구사항을 `docs/PARITY_MATRIX.md`에 매핑
 
 ### 산출물 & Exit Gate
-- **산출물**: PoC 검증 결과 기록, 동결된 `src/ports/` 및 IPC 스키마, 동작하는 TDD 하네스 및 정적 불변 검사, `docs/PARITY_MATRIX.md`
+- **산출물**: `docs/POC_RESULTS.md`, 동결된 `src/ports/` 및 IPC 스키마, 동작하는 TDD 하네스 및 정적 불변 검사, `docs/PARITY_MATRIX.md`
 - **Exit Gate**:
   - Go/No-Go PoC 전 항목 통과 (불가 시 Stage 1 ADR 재검토)
   - 포트 인터페이스·IPC 스키마 동결 완료
@@ -103,7 +103,7 @@ Stage 1의 ADR을 바탕으로 실패 위험이 가장 큰 macOS 저수준 제�
 ```text
 /boost
 docs/ELECTRON_TDD_MIGRATION_PLAN.md 의 Stage 2와 docs/adr/*.md, GLOSSARY.md 를 기준으로 진행하자.
-1) 고위험 macOS PoC(포커스 비탈취 + 비활성 단일 클릭, usernoted readonly, :memory: 쿠키 백업, 글로벌 단축키/TCC 서명 유지)를 먼저 검증하고,
+1) 고위험 macOS PoC(포커스 비탈취 + 비활성 단일 클릭, usernoted readonly, :memory: 쿠키 백업, 글로벌 단축키/TCC 서명 유지)를 먼저 검증해 docs/POC_RESULTS.md 로 남기고,
 2) 순수 도메인/포트/어댑터 디렉터리 스켈레톤과 Main-Preload-Renderer IPC 계약을 동결하고,
 3) 단위/통합/E2E Full TDD 하네스와 test.sh 기반 정적 불변 검사 스크립트를 구축하고,
 4) Tests/DoorayBoardTests.swift 및 docs/DEVELOPMENT.md 기반 docs/PARITY_MATRIX.md 를 작성해줘.
@@ -118,6 +118,8 @@ docs/ELECTRON_TDD_MIGRATION_PLAN.md 의 Stage 2와 docs/adr/*.md, GLOSSARY.md �
 Stage 2에서 동결된 계약과 TDD 하네스 위에서 영역별 워커가 파일 소유권을 분리해 병렬로 **Red → Green → Refactor** 이식을 수행하고, 최종 패리티 감사 후 컷오버합니다.
 
 ### 권장 워커 분업 단위
+> 아래 경로는 Stage 2에서 동결된 디렉터리 구조를 따르는 예시입니다. 글로벌 단축키 구현체는 Stage 2 계약 동결 결과에 따라 네이티브 어댑터(Worker 2) 또는 Electron `globalShortcut`(Worker 3) 중 한쪽으로 귀속합니다.
+
 | 워커 | 담당 영역 (파일 소유권 분리) | 주요 이식 대상 |
 |---|---|---|
 | **Worker 1 (`domain-tdd`)** | `src/domain/**`, `tests/unit/domain/**` | 설정·모델·파서·분류기(`@멘션`/`DM`/`그룹`/`BOT`)·화면 해석·큐/병합/보류/되돌리기 상태 머신 |
@@ -155,11 +157,11 @@ Wave 1(병렬 이식) → Wave 2(통합 배선 & E2E) → Wave 3(패리티 100% 
   - [ ] `docs/adr/*.md` 및 `GLOSSARY.md` 확정, Go/No-Go 기준 합의 및 `main` 커밋
 - **Stage 2 (`/boost` · 전용 브랜치 + 워크트리)**
   - [ ] 전용 브랜치/워크트리 분기 (`feat/electron-tdd`)
-  - [ ] 고위험 macOS PoC 전 항목 검증 통과
+  - [ ] 고위험 macOS PoC 전 항목 검증 통과 (`docs/POC_RESULTS.md`)
   - [ ] 포트/어댑터 스켈레톤 및 IPC 스키마 동결
   - [ ] Full TDD 하네스 및 정적 불변 검사 CI 통과
   - [ ] `docs/PARITY_MATRIX.md` 작성 완료
-- **Stage 3 (`/teamwork`)**
+- **Stage 3 (`/teamwork` · 전용 브랜치 + 워크트리)**
   - [ ] Wave 1: 도메인·워처·UI 병렬 TDD 이식 완료
   - [ ] Wave 2: Main 통합 배선 및 Electron E2E 통과
   - [ ] Wave 3: 패리티 100% 감사, 실기 검증 및 컷오버 완료
