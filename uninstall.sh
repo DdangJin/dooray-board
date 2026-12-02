@@ -18,6 +18,13 @@ for _ in {1..10}; do
     pgrep -u "$UID_NUM" -x DoorayBoard >/dev/null || break
     sleep 0.2
 done
+if pgrep -u "$UID_NUM" -x DoorayBoard >/dev/null; then
+    pkill -KILL -u "$UID_NUM" -x DoorayBoard 2>/dev/null || true
+    for _ in {1..5}; do
+        pgrep -u "$UID_NUM" -x DoorayBoard >/dev/null || break
+        sleep 0.2
+    done
+fi
 
 rm -f "$PLIST_PATH" "/tmp/dooray-board-${UID_NUM}.lock"
 rm -f "/tmp/dooray-board.lock" 2>/dev/null || true
