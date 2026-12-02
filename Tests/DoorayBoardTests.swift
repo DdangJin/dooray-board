@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import SQLite3
 
 private final class TestRunner {
     private(set) var passed = 0
@@ -435,8 +436,369 @@ private func runAllTests() -> Int32 {
         board.close()
     }
 
+    testDoorayLogWatcher(t)
+    testUserNotedWatcher(t)
+    testAttachmentEnricherMatching(t)
+
     print("DoorayBoardTests: \(t.passed) passed, \(t.failed) failed")
     return t.failed == 0 ? 0 : 1
+}
+
+private func drainMainRunLoop(_ seconds: TimeInterval = 0.05) {
+    RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+}
+
+private func makeNotifPlist(title: String, subtitle: String, body: String) -> Data {
+    let payload: [String: Any] = [
+        "req": [
+            "titl": title,
+            "subt": subtitle,
+            "body": body,
+        ],
+    ]
+    return (try? PropertyListSerialization.data(fromPropertyList: payload, format: .binary, options: 0)) ?? Data()
+}
+
+private func withTempSQLiteDB(at path: String, _ body: (OpaquePointer) -> Void) {
+    var db: OpaquePointer?
+    let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+    guard sqlite3_open_v2(path, &db, flags, nil) == SQLITE_OK, let db else {
+        if db != nil { sqlite3_close(db) }
+        return
+    }
+    defer { sqlite3_close(db) }
+    body(db)
+}
+
+private func execSQLite(_ db: OpaquePointer, _ sql: String) {
+    _ = sqlite3_exec(db, sql, nil, nil, nil)
+}
+
+private func insertTestRecord(
+    _ db: OpaquePointer,
+    recId: Int64,
+    appId: Int64,
+    deliveredDate: Date,
+    data: Data
+) {
+    let sql = "INSERT INTO record (rec_id, app_id, delivered_date, data) VALUES (?, ?, ?, ?)"
+    var stmt: OpaquePointer?
+    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
+    defer { sqlite3_finalize(stmt) }
+    sqlite3_bind_int64(stmt, 1, recId)
+    sqlite3_bind_int64(stmt, 2, appId)
+    sqlite3_bind_double(stmt, 3, deliveredDate.timeIntervalSinceReferenceDate)
+    _ = data.withUnsafeBytes { rawBuf in
+        sqlite3_bind_blob(stmt, 4, rawBuf.baseAddress, Int32(data.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+    }
+    _ = sqlite3_step(stmt)
+}
+
+private func testDoorayLogWatcher(_ t: TestRunner) {
+    let fm = FileManager.default
+    let tempDir = NSTemporaryDirectory() + "doorayboard-logtest-\(UUID().uuidString)"
+    let logPath = tempDir + "/log.log"
+    try? fm.createDirectory(atPath: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(atPath: tempDir) }
+
+    // 1. Seed empty log + test split multi-byte UTF-8 line across two incremental reads
+    fm.createFile(atPath: logPath, contents: Data())
+    let watcher = DoorayLogWatcher(logDirPath: tempDir, logFilePath: logPath)
+    var discovered: [(String, String)] = []
+    var readChannels: [String] = []
+    var allReadCount = 0
+    watcher.onChannelMappingDiscovered = { title, chId in discovered.append((title, chId)) }
+    watcher.onChannelRead = { chId, _ in readChannels.append(chId) }
+    watcher.onAllRead = { allReadCount += 1 }
+    watcher.seedForTesting()
+
+    let utf8Line = "[2026-12-02 10:00:00.000] [info] 노티 :: {\"channelId\":\"55501\",\"title\":\"코어플랫폼\"}\n"
+    let utf8Data = Data(utf8Line.utf8)
+    // Split right after the first byte of "코" (3-byte UTF-8 sequence starting at title value)
+    if let titleMarker = utf8Line.range(of: "코어")?.lowerBound {
+        let byteOffset = utf8Line.utf8.distance(from: utf8Line.startIndex, to: titleMarker) + 1
+        let chunk1 = utf8Data.prefix(byteOffset)
+        let chunk2 = utf8Data.dropFirst(byteOffset)
+        if let fh = FileHandle(forWritingAtPath: logPath) {
+            _ = try? fh.seekToEnd()
+            try? fh.write(contentsOf: chunk1)
+            try? fh.close()
+        }
+        watcher.readIncrementalForTesting(emitEvents: true)
+        drainMainRunLoop()
+        t.expect(watcher.lookupChannelId(forTitle: "코어플랫폼") == nil, "LogWatcher buffers incomplete UTF-8 line until newline")
+
+        if let fh = FileHandle(forWritingAtPath: logPath) {
+            _ = try? fh.seekToEnd()
+            try? fh.write(contentsOf: Data(chunk2))
+            try? fh.close()
+        }
+        watcher.readIncrementalForTesting(emitEvents: true)
+        drainMainRunLoop()
+    }
+    t.expectEqual(watcher.lookupChannelId(forTitle: "코어플랫폼") ?? "", "55501", "LogWatcher decodes split multi-byte UTF-8 line intact once newline arrives")
+    t.expect(discovered.contains(where: { $0.0 == "코어플랫폼" && $0.1 == "55501" }), "LogWatcher emits onChannelMappingDiscovered for new room mapping")
+
+    // 2. Two-line TenantDataStore.data :: Set -> onChannelRead + 1.5s ghost-alert suppression + null clear
+    let appendBlock: (String) -> Void = { text in
+        if let fh = FileHandle(forWritingAtPath: logPath) {
+            _ = try? fh.seekToEnd()
+            try? fh.write(contentsOf: Data(text.utf8))
+            try? fh.close()
+        }
+        watcher.readIncrementalForTesting(emitEvents: true)
+        drainMainRunLoop()
+    }
+
+    appendBlock("[2026-12-02 10:00:01.000] [info] TenantDataStore.data :: Set\n\"\" -> \"55501\"\n")
+    t.expectEqual(readChannels.last ?? "", "55501", "LogWatcher TenantDataStore triggers onChannelRead for active channel")
+    let now = Date()
+    t.expect(watcher.isAlreadyRead(channelId: "55501", title: "코어플랫폼", deliveredDate: now.addingTimeInterval(1.0)), "LogWatcher suppresses delayed ghost alerts within 1.5s grace window")
+    t.expect(!watcher.isAlreadyRead(channelId: "55501", title: "코어플랫폼", deliveredDate: now.addingTimeInterval(3.0)), "LogWatcher allows notifications delivered >1.5s after read")
+
+    let prevReadCount = readChannels.count
+    appendBlock("[2026-12-02 10:00:02.000] [info] TenantDataStore.data :: Set\n\"55501\" -> \"null\"\n")
+    t.expectEqual(readChannels.count, prevReadCount, "LogWatcher clears active channel on null without firing spurious read")
+
+    // 3. Two-line CountStore.data :: Set -> decrement triggers channel read, 0 triggers all read
+    appendBlock("[2026-12-02 10:00:03.000] [info] TenantDataStore.data :: Set\n\"\" -> \"55501\"\n")
+    let readsBeforeCount = readChannels.count
+    appendBlock("[2026-12-02 10:00:04.000] [info] CountStore.data :: Set\n5 -> 3\n")
+    t.expectEqual(readChannels.count, readsBeforeCount + 1, "LogWatcher CountStore drop triggers onChannelRead when active channel is set")
+    t.expectEqual(readChannels.last ?? "", "55501", "LogWatcher CountStore drop uses active channelId")
+
+    appendBlock("[2026-12-02 10:00:05.000] [info] CountStore.data :: Set\n3 -> 0\n")
+    t.expect(allReadCount >= 1, "LogWatcher CountStore drop to 0 triggers onAllRead")
+
+    // 4. Rotation (inode change via rename from a newly allocated temp file) & truncation (size shrink)
+    let rotatedNext = tempDir + "/log.log.next"
+    let longPadding = String(repeating: "a", count: 250)
+    let rotatedContent = "[info] # \(longPadding)\n[info] 노티 :: {\"channelId\":\"55502\",\"title\":\"회전방\"}\n"
+    try? rotatedContent.write(toFile: rotatedNext, atomically: false, encoding: .utf8)
+    _ = rename(rotatedNext, logPath)
+    watcher.readIncrementalForTesting(emitEvents: true)
+    drainMainRunLoop()
+    t.expectEqual(watcher.lookupChannelId(forTitle: "회전방") ?? "", "55502", "LogWatcher detects inode rotation and resets offset cleanly")
+
+    let shrunkContent = "[info] 노티 :: {\"channelId\":\"55503\",\"title\":\"축소방\"}\n"
+    if let fh = FileHandle(forWritingAtPath: logPath) {
+        try? fh.truncate(atOffset: 0)
+        try? fh.write(contentsOf: Data(shrunkContent.utf8))
+        try? fh.close()
+    }
+    watcher.readIncrementalForTesting(emitEvents: true)
+    drainMainRunLoop()
+    t.expectEqual(watcher.lookupChannelId(forTitle: "축소방") ?? "", "55503", "LogWatcher detects file truncation (size < offset) and resets offset")
+
+    // 5. Startup seeding from YYYY-MM-DD.log rotated daily file
+    let seedDir = NSTemporaryDirectory() + "doorayboard-seedtest-\(UUID().uuidString)"
+    try? fm.createDirectory(atPath: seedDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(atPath: seedDir) }
+    let dailyPath = seedDir + "/2026-12-01.log"
+    try? "[info] 노티 :: {\"channelId\":\"55509\",\"title\":\"어제대화방\"}\n".write(toFile: dailyPath, atomically: true, encoding: .utf8)
+    let seedWatcher = DoorayLogWatcher(logDirPath: seedDir, logFilePath: seedDir + "/log.log")
+    seedWatcher.seedForTesting()
+    t.expectEqual(seedWatcher.lookupChannelId(forTitle: "어제대화방") ?? "", "55509", "LogWatcher seeds channel mappings from newest YYYY-MM-DD.log")
+}
+
+private func testUserNotedWatcher(_ t: TestRunner) {
+    let fm = FileManager.default
+    let tempDir = NSTemporaryDirectory() + "doorayboard-dbtest-\(UUID().uuidString)"
+    let dbPath = tempDir + "/db"
+    try? fm.createDirectory(atPath: tempDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(atPath: tempDir) }
+
+    let now = Date()
+    let schemaSQL = """
+    CREATE TABLE IF NOT EXISTS app (app_id INTEGER PRIMARY KEY, identifier TEXT);
+    CREATE TABLE IF NOT EXISTS record (rec_id INTEGER PRIMARY KEY, app_id INTEGER, delivered_date REAL, data BLOB);
+    """
+
+    // 1. Cold start seeds MAX(rec_id)=1 without replaying historical rows
+    withTempSQLiteDB(at: dbPath) { db in
+        execSQLite(db, schemaSQL)
+        execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (1, 'com.dooray.messenger');")
+        insertTestRecord(db, recId: 1, appId: 1, deliveredDate: now, data: makeNotifPlist(title: "초기방", subtitle: "", body: "과거 메시지"))
+    }
+
+    let watcher = UserNotedWatcher(dbDirPath: tempDir)
+    var emittedBatches: [[DoorayNotification]] = []
+    watcher.onNewNotifications = { batch in emittedBatches.append(batch) }
+
+    watcher.pollOnceForTesting(force: true)
+    drainMainRunLoop()
+    t.expect(watcher.status.isHealthy, "UserNotedWatcher transitions to healthy watching status on valid DB")
+    t.expectEqual(emittedBatches.count, 0, "UserNotedWatcher cold start never replays historical notifications")
+
+    // Insert rec_id 2 (corrupt plist) + rec_id 3 (valid plist)
+    withTempSQLiteDB(at: dbPath) { db in
+        insertTestRecord(db, recId: 2, appId: 1, deliveredDate: now, data: Data("not-a-valid-plist".utf8))
+        insertTestRecord(db, recId: 3, appId: 1, deliveredDate: now, data: makeNotifPlist(title: "실시간방", subtitle: "", body: "김개발: 새 알림"))
+    }
+    watcher.pollOnceForTesting(force: true)
+    drainMainRunLoop()
+    let firstEmitted = emittedBatches.flatMap { $0 }
+    t.expectEqual(firstEmitted.count, 1, "UserNotedWatcher skips corrupt record blob and emits valid record")
+    t.expectEqual(firstEmitted.first?.title ?? "", "실시간방", "UserNotedWatcher emits expected notification title")
+    t.expectEqual(firstEmitted.first?.body ?? "", "김개발: 새 알림", "UserNotedWatcher emits expected notification body")
+
+    emittedBatches.removeAll()
+    watcher.pollOnceForTesting(force: true)
+    drainMainRunLoop()
+    t.expectEqual(emittedBatches.count, 0, "UserNotedWatcher advances cursor past highest rec_id (3) without duplicate emits")
+
+    // 2. Compaction reset when MAX(rec_id) < lastSeenRecId
+    withTempSQLiteDB(at: dbPath) { db in
+        execSQLite(db, "DELETE FROM record WHERE rec_id > 1;")
+    }
+    watcher.pollOnceForTesting(force: true)
+    drainMainRunLoop()
+    t.expectEqual(emittedBatches.count, 0, "UserNotedWatcher compaction reset sets cursor without replaying old row 1")
+
+    withTempSQLiteDB(at: dbPath) { db in
+        insertTestRecord(db, recId: 2, appId: 1, deliveredDate: now, data: makeNotifPlist(title: "복구방", subtitle: "", body: "컴팩션 후 메시지"))
+    }
+    watcher.pollOnceForTesting(force: true)
+    drainMainRunLoop()
+    let postCompact = emittedBatches.flatMap { $0 }
+    t.expectEqual(postCompact.first?.title ?? "", "복구방", "UserNotedWatcher resumes emitting new rows after compaction reset")
+
+    // 3. In-session DB inode recreation (create replacement file before rename so APFS allocates new inode)
+    emittedBatches.removeAll()
+    let dbNext = tempDir + "/db.next"
+    withTempSQLiteDB(at: dbNext) { db in
+        execSQLite(db, schemaSQL)
+        execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (9, 'com.dooray.messenger');")
+        insertTestRecord(db, recId: 1, appId: 9, deliveredDate: now, data: makeNotifPlist(title: "재생성DB방", subtitle: "", body: "인노드 교체 알림"))
+    }
+    try? fm.removeItem(atPath: dbPath + "-wal")
+    try? fm.removeItem(atPath: dbPath + "-shm")
+    _ = rename(dbNext, dbPath)
+    watcher.pollOnceForTesting(force: true)
+    drainMainRunLoop()
+    let postInode = emittedBatches.flatMap { $0 }
+    t.expectEqual(postInode.first?.title ?? "", "재생성DB방", "UserNotedWatcher detects DB inode recreation and immediately emits new notifications")
+
+    // 4. .appNotFound recovery sets shouldEmitOnFirstInit = true so first arrival emits immediately
+    let recoveryDir = NSTemporaryDirectory() + "doorayboard-appnotfound-\(UUID().uuidString)"
+    let recoveryDB = recoveryDir + "/db"
+    try? fm.createDirectory(atPath: recoveryDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(atPath: recoveryDir) }
+
+    withTempSQLiteDB(at: recoveryDB) { db in
+        execSQLite(db, schemaSQL)
+    }
+    let recoveryWatcher = UserNotedWatcher(dbDirPath: recoveryDir)
+    var recovered: [DoorayNotification] = []
+    recoveryWatcher.onNewNotifications = { recovered.append(contentsOf: $0) }
+
+    recoveryWatcher.pollOnceForTesting(force: true)
+    drainMainRunLoop()
+    t.expectEqual(recoveryWatcher.status, .appNotFound, "UserNotedWatcher enters .appNotFound when com.dooray.messenger is absent")
+
+    withTempSQLiteDB(at: recoveryDB) { db in
+        execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (7, 'com.dooray.messenger');")
+        insertTestRecord(db, recId: 1, appId: 7, deliveredDate: now, data: makeNotifPlist(title: "복구첫알림", subtitle: "", body: "앱 등록 직후"))
+    }
+    recoveryWatcher.pollOnceForTesting(force: true)
+    drainMainRunLoop()
+    t.expect(recoveryWatcher.status.isHealthy, "UserNotedWatcher recovers to healthy watching state once app row appears")
+    t.expectEqual(recovered.first?.title ?? "", "복구첫알림", "UserNotedWatcher emits first notification immediately after .appNotFound recovery")
+}
+
+private func testAttachmentEnricherMatching(_ t: TestRunner) {
+    let enricher = DoorayAttachmentEnricher()
+
+    // 1. extractAttachment: standard + extraCount
+    let multiLog: [String: Any] = [
+        "attachments": [
+            [
+                "title": "플랫폼개발팀/412: v1.9.0 릴리즈",
+                "text": "[@김개발](dooray://1/members/2) 승인 요청\n\n확인 부탁",
+                "titleLink": "https://example.dooray.com/project/tasks/412",
+                "color": "#ff9f0a",
+            ],
+            ["title": "두 번째 첨부", "text": "설명"],
+            ["fallback": "세 번째 첨부"],
+        ],
+    ]
+    let attMulti = enricher.extractAttachment(from: multiLog)
+    t.expectEqual(attMulti?.title ?? "", "플랫폼개발팀/412: v1.9.0 릴리즈", "extractAttachment keeps title")
+    t.expectEqual(attMulti?.text ?? "", "@김개발 승인 요청\n\n확인 부탁", "extractAttachment normalizes Dooray mention markup and spacing")
+    t.expectEqual(attMulti?.titleLink ?? "", "https://example.dooray.com/project/tasks/412", "extractAttachment keeps titleLink")
+    t.expectEqual(attMulti?.colorHex ?? "", "#ff9f0a", "extractAttachment keeps colorHex")
+    t.expectEqual(attMulti?.extraCount ?? -1, 2, "extractAttachment counts remaining valid attachments in extraCount")
+
+    // 2. extractAttachment: fields synthesis + pretext promotion + fallback
+    let fieldsLog: [String: Any] = [
+        "attachments": [
+            [
+                "pretext": "배포 파이프라인 결과",
+                "fields": [
+                    ["title": "상태", "value": "성공"],
+                    ["title": "", "value": "배포 완료"],
+                ],
+            ],
+        ],
+    ]
+    let attFields = enricher.extractAttachment(from: fieldsLog)
+    t.expectEqual(attFields?.title ?? "", "배포 파이프라인 결과", "extractAttachment promotes pretext to title when text synthesized from fields")
+    t.expectEqual(attFields?.text ?? "", "상태: 성공\n배포 완료", "extractAttachment synthesizes fields when text is missing")
+
+    let fallbackLog: [String: Any] = [
+        "attachments": [
+            ["fallback": "  Jenkins Job #99 passed  "],
+        ],
+    ]
+    t.expectEqual(enricher.extractAttachment(from: fallbackLog)?.text ?? "", "Jenkins Job #99 passed", "extractAttachment uses trimmed fallback when other fields absent")
+    t.expect(enricher.extractAttachment(from: ["attachments": [["title": "   ", "text": ""]]]) == nil, "extractAttachment returns nil for whitespace-only attachments")
+
+    // 3. matchAttachment: normalized text within 120s, >120s rejected, 15s time-only fallback rules
+    let baseTime = Date()
+    let baseMs = baseTime.timeIntervalSince1970 * 1000.0
+    let logs: [[String: Any]] = [
+        [
+            "sentAt": baseMs - 60_000.0,
+            "text": "[@김개발](dooray://1/members/2) 프로덕션 배포 확인",
+            "attachments": [["title": "배포 승인", "text": "확인 요청"]],
+        ],
+        [
+            "sentAt": baseMs - 4_000.0,
+            "text": "",
+            "attachments": [["title": "빈 본문 첨부", "text": "타임스탬프 폴백"]],
+        ],
+        [
+            "sentAt": baseMs - 3_000.0,
+            "text": "빌드 성공 로그",
+            "attachments": [["title": "잘못된 매칭", "text": "이건 붙으면 안 됨"]],
+        ],
+    ]
+
+    let notifMentionMatch = DoorayNotification(recId: 1, title: "Dooray! News", subtitle: nil, body: "Dooray! News: @김개발 프로덕션 배포 확인", deliveredDate: baseTime, isTest: false)
+    t.expectEqual(enricher.matchAttachment(in: logs, for: notifMentionMatch)?.title ?? "", "배포 승인", "matchAttachment matches normalized mention text within ±120s")
+
+    let expiredOnlyLogs: [[String: Any]] = [
+        [
+            "sentAt": baseMs - 180_000.0,
+            "text": "오래된 로그",
+            "attachments": [["title": "180초 이전", "text": "만료"]],
+        ],
+    ]
+    let notifTooOld = DoorayNotification(recId: 2, title: "Dooray! News", subtitle: nil, body: "오래된 로그", deliveredDate: baseTime, isTest: false)
+    t.expect(enricher.matchAttachment(in: expiredOnlyLogs, for: notifTooOld) == nil, "matchAttachment rejects logs outside ±120s window")
+
+    let notifForEmptyLogText = DoorayNotification(recId: 3, title: "GitHub Bot", subtitle: nil, body: "새 이벤트 알림", deliveredDate: baseTime, isTest: false)
+    t.expectEqual(enricher.matchAttachment(in: logs, for: notifForEmptyLogText)?.title ?? "", "빈 본문 첨부", "matchAttachment falls back to <=15s candidate when log text is empty")
+
+    let notifMismatchedNonEmpty = DoorayNotification(recId: 4, title: "GitHub Bot", subtitle: nil, body: "완전히 다른 메시지", deliveredDate: baseTime, isTest: false)
+    let onlyNonEmptyLogs: [[String: Any]] = [
+        [
+            "sentAt": baseMs - 3_000.0,
+            "text": "빌드 성공 로그",
+            "attachments": [["title": "잘못된 매칭", "text": "이건 붙으면 안 됨"]],
+        ],
+    ]
+    t.expect(enricher.matchAttachment(in: onlyNonEmptyLogs, for: notifMismatchedNonEmpty) == nil, "matchAttachment does not cross-attach when both texts are non-empty and different")
 }
 
 private enum ScreenshotRenderer {

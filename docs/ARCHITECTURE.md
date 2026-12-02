@@ -1,6 +1,20 @@
 # DoorayBoard 아키텍처 & 보안 모델
 
-DoorayBoard는 외부 패키지 의존성 없이 `AppKit` + `Carbon` + `Foundation` + `SQLite3`만으로 구성된 단일 파일 Swift 앱([`Sources/main.swift`](../Sources/main.swift))입니다.
+DoorayBoard는 외부 패키지 의존성 없이 `AppKit` + `Carbon` + `Foundation` + `SQLite3`만으로 구성된 제로 디펜던시 모듈형 Swift 앱([`Sources/`](../Sources))입니다.
+
+## 0. 소스 모듈 구성 (`Sources/*.swift`)
+
+| 파일 | 역할 |
+|---|---|
+| [`Preferences.swift`](../Sources/Preferences.swift) | 로깅·로그 회전, `Constants` (`v1.9.0`), `MotionPreferences`, `ContextualSnoozeHelper`, `UserDefaults` 설정 |
+| [`Models.swift`](../Sources/Models.swift) | `NotificationPriority`, 멘션/발신자 파싱·분류기, `NotificationAttachment`, `DoorayNotification`, `ScreenResolver` |
+| [`Watchers.swift`](../Sources/Watchers.swift) | `UserNotedWatcher`, `DoorayLogWatcher`, `DoorayDeepLinkResolver`, `FocusModeWatcher`, `GlobalHotKeyManager` |
+| [`AttachmentEnricher.swift`](../Sources/AttachmentEnricher.swift) | 인메모리 SQLite 쿠키 추출 및 WAPI 첨부 블록 비동기 보강·매칭 |
+| [`BannerUI.swift`](../Sources/BannerUI.swift) | 공용 인터랙티브 컨트롤(`PillActionButton`, `ClickableAttachmentBox`) 및 배너 패널(`ToastPanel`) |
+| [`BoardUI.swift`](../Sources/BoardUI.swift) | `DedicatedBoardPanel`, `BoardCardView`, `BotTickerBarView`, 좁은 화면 반응형 레이아웃 |
+| [`ToastManager.swift`](../Sources/ToastManager.swift) | 알림 큐/그룹 병합, 보류(`snoozedCards`), 되돌리기 이력, 읽음/자동 만료 상태 관리 |
+| [`AppDelegate.swift`](../Sources/AppDelegate.swift) | 메뉴 막대, 잠자기/화면 잠금/손쉬운 사용 이벤트 연동, 테스트/CLI 알림 수신 |
+| [`main.swift`](../Sources/main.swift) | CLI 인자 파싱, 단일 인스턴스 `flock`, 런치 엔트리포인트 & 테스트 하네스 분기 |
 
 ---
 

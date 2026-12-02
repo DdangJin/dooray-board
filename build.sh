@@ -21,7 +21,7 @@ rm -f "$TMP_BIN_PATH"
 
 echo "Compiling DoorayBoard..."
 swiftc -O \
-    "$SCRIPT_DIR/Sources/main.swift" \
+    "$SCRIPT_DIR"/Sources/*.swift \
     -o "$TMP_BIN_PATH" \
     -framework AppKit \
     -framework Foundation \
@@ -49,9 +49,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.8.0</string>
+    <string>1.9.0</string>
     <key>CFBundleVersion</key>
-    <string>1.8.0</string>
+    <string>1.9.0</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>

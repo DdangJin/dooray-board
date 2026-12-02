@@ -136,7 +136,7 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
   --send-test \
   --title "Dooray! News" \
   --body "Comment @김개발" \
-  --attachment-title "플랫폼개발팀/412: macOS 알림 보드 v1.1 릴리즈 체크리스트" \
+  --attachment-title "플랫폼개발팀/412: macOS 알림 보드 v1.9.0 릴리즈 체크리스트" \
   --attachment-text "@김개발 테스트 시나리오 확인했습니다." \
   --attachment-color "#6a7dd0" \
   --attachment-link "https://example.dooray.com/project/tasks/412" \
@@ -162,9 +162,10 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 # 실시간 로그 확인
 tail -f ~/Library/Logs/dooray-board.log
 
-# 실행 중인 프로세스 및 코드 서명 확인
+# 실행 중인 프로세스, 코드 서명 및 자동 테스트 확인
 pgrep -fl DoorayBoard
 codesign -dvvv /Applications/DoorayBoard.app
+./test.sh
 ```
 
 - **모니터가 연결되어 있는데 보드가 안 보이는 경우**: `⚙ 설정 → 대상 모니터`에서 현재 연결된 모니터 이름을 다시 선택하세요. (첫 실행 후 보조 모니터가 분리되면 연결 복구 시 자동으로 다시 표시됩니다.)

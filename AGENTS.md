@@ -1,13 +1,13 @@
 # DoorayBoard — AGENTS.md
 
 ## Overview
-- Native macOS menu-bar utility (`LSUIElement = true`, `v1.8.0`) that turns any chosen display (defaults to the first secondary monitor via `ScreenResolver.defaultDisplayName()`, persisted with `targetDisplayId` (`NSScreenNumber`) on first launch if no display was saved, or primary display if single-monitor; switchable via board header dropdown, menu bar, or custom input) into a dedicated, always-on Dooray Messenger (`com.dooray.messenger`) notification board without stealing keyboard focus.
-- Zero external dependencies: single-file Swift (`AppKit` + `Foundation` + `Carbon` + `SQLite3`) compiled directly with `swiftc`, verified by a permanent zero-dependency test harness (`Tests/DoorayBoardTests.swift` + `./test.sh`).
-- Additional docs: `docs/USAGE.md` (user setup, CLI, troubleshooting) and `docs/ARCHITECTURE.md` (data-flow diagram, classification rules, security invariants).
+- Native macOS menu-bar utility (`LSUIElement = true`, `v1.9.0`) that turns any chosen display (defaults to the first secondary monitor via `ScreenResolver.defaultDisplayName()`, persisted with `targetDisplayId` (`NSScreenNumber`) on first launch if no display was saved, or primary display if single-monitor; switchable via board header dropdown, menu bar, or custom input) into a dedicated, always-on Dooray Messenger (`com.dooray.messenger`) notification board without stealing keyboard focus.
+- Zero external dependencies: modular 9-file Swift (`Sources/*.swift` — `AppKit` + `Foundation` + `Carbon` + `SQLite3`) compiled directly with `swiftc`, verified by a permanent zero-dependency TDD harness (`Tests/DoorayBoardTests.swift` + `./test.sh`).
+- Additional docs: `docs/USAGE.md` (user setup, CLI, troubleshooting) and `docs/ARCHITECTURE.md` (module map, data-flow diagram, classification rules, security invariants).
 
 ## Repository & Runtime Paths
-- Source: `Sources/main.swift`
-- Tests & Screenshot renderer: `Tests/DoorayBoardTests.swift`, `./test.sh` (compiles `-DDOORAYBOARD_TESTING -warnings-as-errors`, saves/restores all `Preferences.shared` keys in `defer`, verifies 84+ assertions across parsing/classification/security/snooze/accessibility/Light Mode/narrow-header layout, and supports `--render-screenshots <dir>`).
+- Source (`Sources/`): 9 cohesive modules compiled directly via `swiftc Sources/*.swift` — `Preferences.swift`, `Models.swift`, `Watchers.swift`, `AttachmentEnricher.swift`, `BannerUI.swift`, `BoardUI.swift`, `ToastManager.swift`, `AppDelegate.swift`, `main.swift` (sole top-level entrypoint).
+- Tests & Screenshot renderer: `Tests/DoorayBoardTests.swift`, `./test.sh` (compiles `-DDOORAYBOARD_TESTING -warnings-as-errors`, saves/restores all `Preferences.shared` keys in `defer`, verifies 122+ assertions across parsing/classification/security/snooze/accessibility/Light Mode/narrow-header layout + real temp-SQLite `UserNotedWatcher`, temp-file `DoorayLogWatcher`, and `DoorayAttachmentEnricher` matching tests, and supports `--render-screenshots <dir>`).
 - Build & sign script: `build.sh` → rejects `sudo`, uses an `EXIT` trap for `DoorayBoard.tmp`, compiles atomically before `mv -f`, outputs `/Applications/DoorayBoard.app` (`CFBundleIdentifier: io.github.ddangjin.dooray-board`), resolves matching SHA-1 signing hash (`DoorayBoard Local Signer`) or falls back to ad-hoc `-`, and refreshes LaunchServices registration (`touch` + `lsregister -f`).
 - Local signing cert helper: `setup-signing-cert.sh` → 1-time creation/trust of `DoorayBoard Local Signer` in `login.keychain-db` (validates matching private key + non-expired date before trusting an existing cert, prefers `/usr/bin/openssl` LibreSSL, and rejects `sudo`).
 - LaunchAgent installer: `install-launchagent.sh` → writes & bootstraps `~/Library/LaunchAgents/io.github.ddangjin.dooray-board.plist` (rejects `sudo`, scopes `pkill`/`pgrep` with `-u "$UID_NUM"`, falls back to `SIGKILL` if stubborn, calls `launchctl enable`, avoids unnecessary `kickstart -k` after healthy `bootstrap`).
@@ -76,7 +76,7 @@
 
 ## Build, Test, Run & Verification Commands
 ```bash
-# 1. Run shell lint, strict Swift typecheck, 84+ automated tests, and static invariant audit
+# 1. Run shell lint, strict Swift typecheck, 122+ automated tests, and static invariant audit
 ./test.sh
 
 # 2. Build and codesign /Applications/DoorayBoard.app

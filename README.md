@@ -23,7 +23,7 @@
 - **전력 효율 · 저전력 모드 · 방해 금지 스케줄 · OLED 눈부심/번인 방지**: 디스플레이 잠자기(`screensDidSleep`), 창 가림(`occlusionState`), **macOS 저전력 모드(`Low Power Mode`)** 및 메모리 압박 이벤트를 감지해 폴링 주기와 애니메이션·픽셀 시프트·메모리 캐시를 자동 절전하며, 평일 근무 시간 외/야간 방해 금지 스케줄, `15분 / 30분 / 1시간` 스누즈, 자동 만료(P1·고정 카드 유지), **대기 화면 어둡게**(순수 블랙 배경 + 어두운 헤더 + 1분 주기 미세 픽셀 시프트), 일일 요약(`오늘 확인한 알림 N건`), 글자 크기·배경 투명도, macOS **동작 줄이기/대비 증가/투명도 줄이기**와 **VoiceOver(`NSAccessibilityGroup`)**를 지원합니다.
 - **읽으면 자동으로 사라짐**: Dooray Messenger에서 해당 대화방을 열어 읽으면 보드 카드도 즉시 정리되며, 이미 읽은 뒤 늦게 도착하는 macOS 지연 알림도 자동 필터링합니다.
 - **보조 모니터 분리 중에도 누락 없음**: 대상 모니터가 잠깐 분리되어도 새 알림을 안전하게 보관했다가 다시 연결하면 `displayId` 기준으로 정확한 모니터에 즉시 복원합니다.
-- **가벼운 단일 파일 Swift 앱**: 외부 라이브러리나 Electron 없이 `AppKit` + `Carbon` + `SQLite3`만으로 컴파일됩니다.
+- **가벼운 제로 디펜던시 Swift 앱**: 외부 라이브러리나 Electron 없이 역할별 9개 모듈(`Sources/*.swift`)로 정리된 `AppKit` + `Carbon` + `SQLite3` 코드를 `swiftc`로 직접 컴파일합니다.
 
 ---
 
@@ -126,8 +126,8 @@ cd dooray-board
 
 | 파일 / 경로 | 역할 |
 |---|---|
-| [`Sources/main.swift`](Sources/main.swift) | AppKit + Carbon + Foundation + SQLite3 단일 파일 구현 |
-| [`Tests/DoorayBoardTests.swift`](Tests/DoorayBoardTests.swift) | 분류·보안·보류 상태 머신·레이아웃·라이트모드·VoiceOver 자동 회귀 테스트 (84 assertions) & 1920×1080 스크린샷 렌더러 |
+| [`Sources/`](Sources) | 외부 의존성 없는 9개 Swift 모듈 (`Preferences`, `Models`, `Watchers`, `AttachmentEnricher`, `BannerUI`, `BoardUI`, `ToastManager`, `AppDelegate`, `main`) |
+| [`Tests/DoorayBoardTests.swift`](Tests/DoorayBoardTests.swift) | 파싱·분류·보안·보류 상태 머신·레이아웃·라이트모드·VoiceOver 및 워처(`UserNotedWatcher`·`DoorayLogWatcher`·첨부 매칭) TDD 회귀 테스트 (122 assertions) & 1920×1080 스크린샷 렌더러 |
 | [`test.sh`](test.sh) | 셸 문법 검사, `-warnings-as-errors` 타입체크, 자동 회귀 테스트 실행 & 정적 불변 검증 |
 | [`build.sh`](build.sh) | `swiftc -O` 컴파일(`-framework Carbon`), 번들 생성, 코드 서명, LaunchServices 갱신 |
 | [`setup-signing-cert.sh`](setup-signing-cert.sh) | 로컬 서명 인증서(`DoorayBoard Local Signer`) 1회 생성 |
