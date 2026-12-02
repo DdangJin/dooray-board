@@ -89,6 +89,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             return self?.doorayLogWatcher.lookupChannelId(forTitle: "Dooray! News")
         }
+        toastManager.resolveActiveChannelId = { [weak self] in
+            self?.doorayLogWatcher.activeChannelId
+        }
         toastManager.onSelectDisplayRequested = { [weak self] name, displayId in
             self?.applyDisplaySelection(name, displayId: displayId)
         }
@@ -1115,6 +1118,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotKeyItem.state = Preferences.shared.enableGlobalHotKeys ? .on : .off
         menu.addItem(hotKeyItem)
 
+        let deepLinkClickItem = NSMenuItem(
+            title: "카드 클릭 시 대화방 딥링크 이동 (재로딩 발생)",
+            action: #selector(toggleUseDeepLinkOnCardClick),
+            keyEquivalent: ""
+        )
+        deepLinkClickItem.target = self
+        deepLinkClickItem.state = Preferences.shared.useDeepLinkOnCardClick ? .on : .off
+        menu.addItem(deepLinkClickItem)
+
         // Duration submenu (banner mode only)
         let durationMenu = NSMenu()
         let durations: [(String, Double)] = [
@@ -1297,6 +1309,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         logMessage("[app] enableGlobalHotKeys = \(Preferences.shared.enableGlobalHotKeys)")
     }
 
+    @objc private func toggleUseDeepLinkOnCardClick() {
+        Preferences.shared.useDeepLinkOnCardClick.toggle()
+        toastManager.refreshAppearance()
+        logMessage("[app] useDeepLinkOnCardClick = \(Preferences.shared.useDeepLinkOnCardClick)")
+    }
+
     @objc private func restoreLastDismissedMenu() {
         guard !toastManager.dismissedHistory.isEmpty else { return }
         unhideBoardIfNeeded()
@@ -1331,7 +1349,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func jumpToGroupMenu(_ sender: NSMenuItem) {
         guard let uuidStr = sender.representedObject as? String,
               let id = UUID(uuidString: uuidStr) else { return }
-        toastManager.activateGroupOrBanner(id: id)
+        let optionPressed = NSApp.currentEvent?.modifierFlags.contains(.option) == true
+        toastManager.activateGroupOrBanner(id: id, optionPressed: optionPressed)
         updateStatusIcon()
     }
 

@@ -365,6 +365,7 @@ final class Preferences {
         static let dimStandbyMode = "dimStandbyMode"
         static let hideFromScreenSharing = "hideFromScreenSharing"
         static let enableGlobalHotKeys = "enableGlobalHotKeys"
+        static let useDeepLinkOnCardClick = "useDeepLinkOnCardClick"
     }
 
     var cliDisplayOverride: String?
@@ -731,6 +732,16 @@ final class Preferences {
             return defaults.bool(forKey: Keys.enableGlobalHotKeys)
         }
         set { defaults.set(newValue, forKey: Keys.enableGlobalHotKeys) }
+    }
+
+    var useDeepLinkOnCardClick: Bool {
+        get {
+            if defaults.object(forKey: Keys.useDeepLinkOnCardClick) == nil {
+                return true
+            }
+            return defaults.bool(forKey: Keys.useDeepLinkOnCardClick)
+        }
+        set { defaults.set(newValue, forKey: Keys.useDeepLinkOnCardClick) }
     }
 }
 

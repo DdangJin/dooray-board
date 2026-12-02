@@ -372,7 +372,7 @@ final class ClickableAttachmentBox: NSView {
 }
 
 final class ToastCardView: NSView {
-    var onActivate: (() -> Void)?
+    var onActivate: ((Bool) -> Void)?
     var onDismiss: (() -> Void)?
     var onHoverChanged: ((Bool) -> Void)?
     var accessibilitySummary: String?
@@ -436,7 +436,7 @@ final class ToastCardView: NSView {
     override func accessibilityLabel() -> String? { accessibilitySummary ?? toolTip ?? "두레이 알림 배너" }
     override func accessibilityPerformPress() -> Bool {
         guard let onActivate else { return false }
-        onActivate()
+        onActivate(false)
         return true
     }
 
@@ -445,7 +445,7 @@ final class ToastCardView: NSView {
     override func mouseUp(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         if bounds.contains(pt) {
-            onActivate?()
+            onActivate?(event.modifierFlags.contains(.option))
         }
     }
 
@@ -474,7 +474,7 @@ final class ToastPanel: NSPanel {
     }
 
     var onDismissRequested: ((ToastPanel) -> Void)?
-    var onActivateRequested: ((ToastPanel) -> Void)?
+    var onActivateRequested: ((ToastPanel, Bool) -> Void)?
     var onOpenAttachmentLinkRequested: ((ToastPanel, URL) -> Void)?
 
     private static let cardWidth: CGFloat = 360
@@ -633,9 +633,9 @@ final class ToastPanel: NSPanel {
         cardView.accessibilitySummary = summaryBody.isEmpty
             ? "\(notification.title)\(attSummaryPart)"
             : "\(notification.title), \(summaryBody)\(attSummaryPart)"
-        cardView.onActivate = { [weak self] in
+        cardView.onActivate = { [weak self] optionPressed in
             guard let self else { return }
-            self.onActivateRequested?(self)
+            self.onActivateRequested?(self, optionPressed)
         }
         cardView.onDismiss = { [weak self] in
             guard let self else { return }

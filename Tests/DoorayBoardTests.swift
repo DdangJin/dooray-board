@@ -36,6 +36,7 @@ private struct PreferencesBackup {
         "focusSyncOverrideUntil", "syncWithMacOSFocus", "fontScale", "backdropOpacity",
         "autoExpireMinutes", "keepHighPriorityOnAutoExpire", "playSoundOnHighPriority",
         "isBoardHidden", "dimStandbyMode", "hideFromScreenSharing", "enableGlobalHotKeys",
+        "useDeepLinkOnCardClick",
     ]
     private var snapshot: [String: Any] = [:]
     private let savedCliOverride: String?
@@ -88,6 +89,7 @@ private func resetCleanTestPreferences() {
     prefs.dimStandbyMode = false
     prefs.toastDuration = 6.0
     prefs.toastPosition = .topRight
+    prefs.useDeepLinkOnCardClick = true
     prefs.cliDisplayOverride = nil
 }
 
@@ -358,6 +360,92 @@ private func runAllTests() -> Int32 {
     t.expectEqual(tm.boardGroups.first(where: { $0.channelId == "2004" })?.messages.count, 2, "Woken card preserves prior snoozed message alongside new message")
     tm.markChannelRead(channelId: "2004", knownTitles: [])
 
+    // Zero-reload & inverted Option-click deep-link policy + card retention until read-sync
+    t.expect(
+        ToastManager.shouldUseDeepLink(channelId: "5001", activeChannelId: "9999", isDoorayRunning: true, preferDeepLink: true, optionPressed: false),
+        "Default click uses deep link when switching to another channel"
+    )
+    t.expect(
+        !ToastManager.shouldUseDeepLink(channelId: "5001", activeChannelId: "9999", isDoorayRunning: true, preferDeepLink: true, optionPressed: true),
+        "Option-click in default mode activates Messenger without reload"
+    )
+    t.expect(
+        !ToastManager.shouldUseDeepLink(channelId: "5001", activeChannelId: "9999", isDoorayRunning: true, preferDeepLink: false, optionPressed: false),
+        "Disabled deep-link preference activates Messenger without reload"
+    )
+    t.expect(
+        ToastManager.shouldUseDeepLink(channelId: "5001", activeChannelId: "9999", isDoorayRunning: true, preferDeepLink: false, optionPressed: true),
+        "Option-click when deep-link disabled forces deep link to channel"
+    )
+    t.expect(
+        !ToastManager.shouldUseDeepLink(channelId: "5001", activeChannelId: "5001", isDoorayRunning: true, preferDeepLink: true, optionPressed: false),
+        "Already active channel skips deep link even when preferDeepLink is true"
+    )
+    t.expect(
+        ToastManager.shouldUseDeepLink(channelId: "5001", activeChannelId: nil, isDoorayRunning: false, preferDeepLink: false, optionPressed: false),
+        "Cold-start launch uses deep link to jump directly to channel"
+    )
+    t.expect(
+        !ToastManager.shouldUseDeepLink(channelId: "demo-dm", activeChannelId: nil, isDoorayRunning: false, preferDeepLink: true, optionPressed: true),
+        "Non-numeric channelId never builds deep link"
+    )
+
+    tm.dismissAll()
+    var activatedAppCount = 0
+    var openedURLs: [URL] = []
+    tm.isDoorayRunningProvider = { true }
+    tm.resolveActiveChannelId = { "9999" }
+    tm.resolveMemberId = { "123456" }
+    tm.activateAppHandler = { activatedAppCount += 1 }
+    tm.openURLHandler = { url in
+        openedURLs.append(url)
+        return true
+    }
+
+    let unreadDM = DoorayNotification(recId: 30, title: "김리뷰", subtitle: nil, body: "PR 확인 부탁해요", deliveredDate: Date(), isTest: false, channelId: "5001")
+    let unreadNews = DoorayNotification(recId: 31, title: "Dooray! News", subtitle: nil, body: "Comment", deliveredDate: Date().addingTimeInterval(-5), isTest: false, channelId: "5002", attachment: httpAtt)
+    tm.showBatch([unreadDM, unreadNews])
+    t.expectEqual(tm.boardGroups.count, 2, "Two unread cards queued before click checks")
+
+    let dmGroupId = tm.boardGroups.first(where: { $0.channelId == "5001" })!.id
+    let newsGroupId = tm.boardGroups.first(where: { $0.channelId == "5002" })!.id
+    let dismissedBeforeClick = tm.dismissedHistory.count
+
+    Preferences.shared.useDeepLinkOnCardClick = true
+    tm.activateBoardGroup(id: dmGroupId, optionPressed: true)
+    t.expectEqual(activatedAppCount, 1, "Option-click in default mode activates Messenger without reload")
+    t.expectEqual(openedURLs.count, 0, "Option-click in default mode does not fire deep link URL")
+    t.expectEqual(tm.boardGroups.count, 2, "Card remains on board after Option-click until actually read")
+
+    tm.activateBoardGroup(id: dmGroupId, optionPressed: false)
+    t.expectEqual(activatedAppCount + openedURLs.count, 2, "Default click dispatches deep link (or app activation fallback if config missing)")
+    t.expectEqual(tm.boardGroups.count, 2, "Card remains on board after default deep-link click until actually read")
+
+    Preferences.shared.useDeepLinkOnCardClick = false
+    tm.activateGroupOrBanner(id: dmGroupId, optionPressed: false)
+    t.expectEqual(activatedAppCount + openedURLs.count, 3, "Menu jump with deep-link disabled activates Messenger without reload")
+    t.expectEqual(tm.boardGroups.count, 2, "Card remains on board after menu jump until read")
+
+    t.expect(tm.openTopPriorityRoom(optionPressed: false), "openTopPriorityRoom activates top P1 card")
+    t.expectEqual(activatedAppCount + openedURLs.count, 4, "openTopPriorityRoom dispatches activation without removing card")
+    t.expectEqual(tm.boardGroups.count, 2, "openTopPriorityRoom retains board card until read")
+    Preferences.shared.useDeepLinkOnCardClick = true
+
+    tm.openGroupAttachmentLink(id: newsGroupId, url: httpAtt.validLinkURL!)
+    t.expectEqual(openedURLs.last?.absoluteString ?? "", httpAtt.validLinkURL!.absoluteString, "Attachment link click opens browser URL")
+    t.expectEqual(tm.boardGroups.count, 2, "Opening attachment link retains unread card on board")
+    t.expectEqual(tm.dismissedHistory.count, dismissedBeforeClick, "Clicking card or attachment link does not archive card as dismissed")
+
+    tm.markChannelRead(channelId: "5001", knownTitles: [])
+    t.expectEqual(tm.boardGroups.count, 1, "Read-sync removes only channel actually read in Messenger")
+    t.expectEqual(tm.boardGroups.first?.channelId ?? "", "5002", "Unread sibling card stays on board")
+    tm.isDoorayRunningProvider = nil
+    tm.resolveActiveChannelId = nil
+    tm.resolveMemberId = nil
+    tm.activateAppHandler = nil
+    tm.openURLHandler = nil
+    tm.dismissAll()
+
     // Wake overdue snoozed cards & banner wakeup feedback
     let sNotif = DoorayNotification(recId: 12, title: "기획팀", subtitle: nil, body: "검토 완료", deliveredDate: Date(), isTest: true, channelId: "3003")
     tm.show(sNotif)
@@ -428,7 +516,7 @@ private func runAllTests() -> Int32 {
         group: botSample,
         isHighlighted: true,
         scale: .medium,
-        onActivate: {},
+        onActivate: { _ in },
         onDismiss: {},
         onMute: {},
         onTogglePin: {},
@@ -541,7 +629,12 @@ private func testDoorayLogWatcher(_ t: TestRunner) {
 
     // 1. Seed empty log + test split multi-byte UTF-8 line across two incremental reads
     fm.createFile(atPath: logPath, contents: Data())
-    let watcher = DoorayLogWatcher(logDirPath: tempDir, logFilePath: logPath)
+    let watcher = DoorayLogWatcher(
+        logDirPath: tempDir,
+        logFilePath: logPath,
+        allReadConfirmDelay: 0.08,
+        reloadAllReadConfirmDelay: 0.22
+    )
     var discovered: [(String, String)] = []
     var readChannels: [String] = []
     var allReadCount = 0
@@ -590,6 +683,11 @@ private func testDoorayLogWatcher(_ t: TestRunner) {
 
     appendBlock("[2026-12-02 10:00:01.000] [info] TenantDataStore.data :: Set\n\"\" -> \"55501\"\n")
     t.expectEqual(readChannels.last ?? "", "55501", "LogWatcher TenantDataStore triggers onChannelRead for active channel")
+    t.expectEqual(watcher.activeChannelId ?? "", "55501", "LogWatcher tracks activeChannelId")
+    let readsAfterOpen = readChannels.count
+    appendBlock("[2026-12-02 10:00:01.500] [info] TenantDataStore.data :: Set\n\"55501\" -> \"55501\"\n")
+    t.expectEqual(readChannels.count, readsAfterOpen, "LogWatcher ignores no-op TenantDataStore A -> A event")
+
     let now = Date()
     t.expect(watcher.isAlreadyRead(channelId: "55501", title: "코어플랫폼", deliveredDate: now.addingTimeInterval(1.0)), "LogWatcher suppresses delayed ghost alerts within 1.5s grace window")
     t.expect(!watcher.isAlreadyRead(channelId: "55501", title: "코어플랫폼", deliveredDate: now.addingTimeInterval(3.0)), "LogWatcher allows notifications delivered >1.5s after read")
@@ -597,16 +695,48 @@ private func testDoorayLogWatcher(_ t: TestRunner) {
     let prevReadCount = readChannels.count
     appendBlock("[2026-12-02 10:00:02.000] [info] TenantDataStore.data :: Set\n\"55501\" -> \"null\"\n")
     t.expectEqual(readChannels.count, prevReadCount, "LogWatcher clears active channel on null without firing spurious read")
+    t.expect(watcher.activeChannelId == nil, "LogWatcher clears activeChannelId on null")
 
-    // 3. Two-line CountStore.data :: Set -> decrement triggers channel read, 0 triggers all read
+    // 3. Two-line CountStore.data :: Set -> decrement triggers channel read; transient reload 0 does NOT fire allRead
     appendBlock("[2026-12-02 10:00:03.000] [info] TenantDataStore.data :: Set\n\"\" -> \"55501\"\n")
     let readsBeforeCount = readChannels.count
     appendBlock("[2026-12-02 10:00:04.000] [info] CountStore.data :: Set\n5 -> 3\n")
     t.expectEqual(readChannels.count, readsBeforeCount + 1, "LogWatcher CountStore drop triggers onChannelRead when active channel is set")
     t.expectEqual(readChannels.last ?? "", "55501", "LogWatcher CountStore drop uses active channelId")
 
+    // Transient 107 -> 0 -> 107 in same read chunk must cancel allRead
+    let allReadBeforeTransient = allReadCount
+    appendBlock("[2026-12-02 10:00:04.200] [info] CountStore.data :: Set\n107 -> 0\n[2026-12-02 10:00:04.400] [info] CountStore.data :: Set\n0 -> 107\n")
+    drainMainRunLoop(0.14)
+    t.expectEqual(allReadCount, allReadBeforeTransient, "LogWatcher cancels transient reload 107 -> 0 -> 107 without firing onAllRead")
+    t.expect(!watcher.isAlreadyRead(channelId: "55599", title: "안읽은방", deliveredDate: Date()), "Transient reload 0 does not pollute lastAllReadAt")
+
+    // Genuine 3 -> 0 without reload marker confirms allRead after allReadConfirmDelay (0.08s)
     appendBlock("[2026-12-02 10:00:05.000] [info] CountStore.data :: Set\n3 -> 0\n")
-    t.expect(allReadCount >= 1, "LogWatcher CountStore drop to 0 triggers onAllRead")
+    t.expectEqual(allReadCount, allReadBeforeTransient, "LogWatcher debounces 3 -> 0 before confirmation window elapses")
+    drainMainRunLoop(0.14)
+    t.expect(allReadCount >= allReadBeforeTransient + 1, "LogWatcher confirmed CountStore drop to 0 triggers onAllRead")
+
+    // Reload-guarded delayed drop: DEEP LINK marker extends delay from 0.08s to 0.22s; recovery at 0.12s cancels allRead
+    let allReadBeforeReloadGuard = allReadCount
+    appendBlock("[2026-12-02 10:00:06.000] [info] DEEP LINK :: 특정 경로로 URL 로드 중: https://example.dooray.com/messenger/channel/55501?memberId=1\n[2026-12-02 10:00:06.200] [info] CountStore.data :: Set\n107 -> 0\n")
+    drainMainRunLoop(0.12)
+    t.expectEqual(allReadCount, allReadBeforeReloadGuard, "LogWatcher extends allRead confirmation window during view reload")
+    appendBlock("[2026-12-02 10:00:06.320] [info] CountStore.data :: Set\n0 -> 107\n")
+    drainMainRunLoop(0.18)
+    t.expectEqual(allReadCount, allReadBeforeReloadGuard, "LogWatcher suppresses false allRead when reload restores unread count within extended window")
+
+    // Post-reload TenantDataStore hydration must wait for actual CountStore decrease before emitting onChannelRead
+    let readsBeforeHydration = readChannels.count
+    appendBlock("[2026-12-02 10:00:06.400] [info] TenantDataStore.data :: Set\n\"44400\" -> \"55508\"\n")
+    t.expectEqual(watcher.activeChannelId ?? "", "55508", "Post-reload hydration updates activeChannelId")
+    t.expectEqual(readChannels.count, readsBeforeHydration, "Post-reload hydration does not prematurely fire onChannelRead while room may still be unread")
+    appendBlock("[2026-12-02 10:00:06.550] [info] CountStore.data :: Set\n107 -> 105\n")
+    t.expectEqual(readChannels.count, readsBeforeHydration + 1, "Unread count decrease after reload triggers onChannelRead for hydrated channel")
+    t.expectEqual(readChannels.last ?? "", "55508", "Post-reload unread decrease emits onChannelRead for active hydrated channel")
+    appendBlock("[2026-12-02 10:00:07.000] [info] TenantDataStore.data :: Set\n\"55508\" -> \"55509\"\n")
+    t.expectEqual(readChannels.count, readsBeforeHydration + 2, "Subsequent normal channel switch after hydration emits onChannelRead immediately")
+    t.expectEqual(readChannels.last ?? "", "55509", "Subsequent normal channel switch emits new channelId")
 
     // 4. Rotation (inode change via rename from a newly allocated temp file) & truncation (size shrink)
     let rotatedNext = tempDir + "/log.log.next"

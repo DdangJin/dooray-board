@@ -35,6 +35,10 @@ final class ToastManager {
     var onActiveCountChanged: ((Int) -> Void)?
     var onPromotedToMention: (() -> Void)?
     var resolveMemberId: (() -> String?)?
+    var resolveActiveChannelId: (() -> String?)?
+    var openURLHandler: ((URL) -> Bool)?
+    var activateAppHandler: (() -> Void)?
+    var isDoorayRunningProvider: (() -> Bool)?
     var onSelectDisplayRequested: ((String, UInt32?) -> Void)?
     var onPromptCustomDisplayRequested: (() -> Void)?
     var onOpenSettingsMenuRequested: ((NSView) -> Void)?
@@ -253,11 +257,8 @@ final class ToastManager {
         }
 
         let panel = DedicatedBoardPanel(frame: screen.frame)
-        panel.onGroupActivate = { [weak self] id in
-            guard let self else { return }
-            let chId = self.boardGroups.first(where: { $0.id == id })?.channelId
-            self.openDoorayApp(channelId: chId)
-            self.removeBoardGroup(id: id)
+        panel.onGroupActivate = { [weak self] id, optionPressed in
+            self?.activateBoardGroup(id: id, optionPressed: optionPressed)
         }
         panel.onGroupDismiss = { [weak self] id in
             self?.removeBoardGroup(id: id)
@@ -278,9 +279,7 @@ final class ToastManager {
             self?.wakeAllSnoozedGroups()
         }
         panel.onGroupOpenLink = { [weak self] id, url in
-            NSWorkspace.shared.open(url)
-            self?.removeBoardGroup(id: id)
-            logMessage("[board] opened attachment link: \(url.absoluteString)")
+            self?.openGroupAttachmentLink(id: id, url: url)
         }
         panel.onDismissBotGroups = { [weak self] in
             self?.dismissBotGroups()
@@ -533,8 +532,8 @@ final class ToastManager {
         panel.onDismissRequested = { [weak self] p in
             self?.dismiss(p, animated: true)
         }
-        panel.onActivateRequested = { [weak self] p in
-            self?.activateDoorayAndDismiss(p)
+        panel.onActivateRequested = { [weak self] p, optionPressed in
+            self?.activateDoorayAndDismiss(p, optionPressed: optionPressed)
         }
         panel.onOpenAttachmentLinkRequested = { [weak self] p, url in
             NSWorkspace.shared.open(url)
@@ -613,14 +612,13 @@ final class ToastManager {
         onActiveCountChanged?(visibleCount)
     }
 
-    func activateGroupOrBanner(id: UUID) {
-        if let grp = boardGroups.first(where: { $0.id == id }) {
-            openDoorayApp(channelId: grp.channelId)
-            removeBoardGroup(id: id)
+    func activateGroupOrBanner(id: UUID, optionPressed: Bool = false) {
+        if boardGroups.contains(where: { $0.id == id }) {
+            activateBoardGroup(id: id, optionPressed: optionPressed)
             return
         }
         if let panel = activePanels.first(where: { $0.notification.id == id }) {
-            activateDoorayAndDismiss(panel)
+            activateDoorayAndDismiss(panel, optionPressed: optionPressed)
         }
     }
 
@@ -1206,19 +1204,18 @@ final class ToastManager {
     }
 
     @discardableResult
-    func openTopPriorityRoom() -> Bool {
+    func openTopPriorityRoom(optionPressed: Bool = false) -> Bool {
         if Preferences.shared.displayStyle == .dedicatedBoard {
             guard let target = boardGroups.first(where: { $0.highestPriority.isHighPriority }) ?? boardGroups.first else {
                 return false
             }
-            openDoorayApp(channelId: target.channelId)
-            removeBoardGroup(id: target.id)
+            activateBoardGroup(id: target.id, optionPressed: optionPressed)
             return true
         }
         guard let panel = activePanels.reversed().first(where: { $0.notification.priority.isHighPriority }) ?? activePanels.last else {
             return false
         }
-        activateDoorayAndDismiss(panel)
+        activateDoorayAndDismiss(panel, optionPressed: optionPressed)
         return true
     }
 
@@ -1335,17 +1332,63 @@ final class ToastManager {
         }
     }
 
-    private func openDoorayApp(channelId: String? = nil) {
-        if let url = DoorayDeepLinkResolver.buildChannelURL(channelId: channelId, memberId: resolveMemberId?()) {
+    static func shouldUseDeepLink(
+        channelId: String?,
+        activeChannelId: String?,
+        isDoorayRunning: Bool,
+        preferDeepLink: Bool,
+        optionPressed: Bool
+    ) -> Bool {
+        guard DoorayDeepLinkResolver.isStrictAsciiDigits(channelId), let chId = channelId else {
+            return false
+        }
+        if isDoorayRunning, activeChannelId == chId {
+            return false
+        }
+        if !isDoorayRunning {
+            return true
+        }
+        return optionPressed ? !preferDeepLink : preferDeepLink
+    }
+
+    func activateBoardGroup(id: UUID, optionPressed: Bool = false) {
+        guard let grp = boardGroups.first(where: { $0.id == id }) else { return }
+        openDoorayApp(channelId: grp.channelId, optionPressed: optionPressed)
+    }
+
+    func openGroupAttachmentLink(id: UUID, url: URL) {
+        _ = openURLHandler?(url) ?? NSWorkspace.shared.open(url)
+        logMessage("[board] opened attachment link: \(url.absoluteString)")
+    }
+
+    private func openDoorayApp(channelId: String? = nil, optionPressed: Bool = false) {
+        let isRunning = isDoorayRunningProvider?()
+            ?? !NSRunningApplication.runningApplications(withBundleIdentifier: Constants.doorayBundleID).isEmpty
+        let activeCh = resolveActiveChannelId?()
+
+        if ToastManager.shouldUseDeepLink(
+            channelId: channelId,
+            activeChannelId: activeCh,
+            isDoorayRunning: isRunning,
+            preferDeepLink: Preferences.shared.useDeepLinkOnCardClick,
+            optionPressed: optionPressed
+        ), let url = DoorayDeepLinkResolver.buildChannelURL(channelId: channelId, memberId: resolveMemberId?()) {
             logMessage("[toast] opening Dooray deep link: \(url.absoluteString)")
-            if NSWorkspace.shared.open(url) {
+            let opened = openURLHandler?(url) ?? NSWorkspace.shared.open(url)
+            if opened {
                 return
             }
+        }
+        if let activateAppHandler {
+            logMessage("[toast] activating Dooray Messenger without reload")
+            activateAppHandler()
+            return
         }
         let appURL = URL(fileURLWithPath: Constants.doorayAppPath)
         if FileManager.default.fileExists(atPath: appURL.path) {
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
+            logMessage("[toast] activating Dooray Messenger without reload")
             NSWorkspace.shared.openApplication(at: appURL, configuration: config) { _, err in
                 if let err {
                     logMessage("[toast] failed to open Dooray Messenger: \(err)")
@@ -1354,8 +1397,8 @@ final class ToastManager {
         }
     }
 
-    private func activateDoorayAndDismiss(_ panel: ToastPanel) {
-        openDoorayApp(channelId: panel.notification.channelId)
+    private func activateDoorayAndDismiss(_ panel: ToastPanel, optionPressed: Bool = false) {
+        openDoorayApp(channelId: panel.notification.channelId, optionPressed: optionPressed)
         dismiss(panel, animated: true)
     }
 

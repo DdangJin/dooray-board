@@ -138,7 +138,7 @@ final class BoardCardView: NSView {
     private let group: ChannelCardGroup
     private let isHighlighted: Bool
     private let scale: CardScale
-    private let onActivate: () -> Void
+    private let onActivate: (Bool) -> Void
     private let onDismiss: () -> Void
     private let onMute: () -> Void
     private let onTogglePin: () -> Void
@@ -170,7 +170,7 @@ final class BoardCardView: NSView {
         group: ChannelCardGroup,
         isHighlighted: Bool,
         scale: CardScale,
-        onActivate: @escaping () -> Void,
+        onActivate: @escaping (Bool) -> Void,
         onDismiss: @escaping () -> Void,
         onMute: @escaping () -> Void,
         onTogglePin: @escaping () -> Void,
@@ -655,9 +655,13 @@ final class BoardCardView: NSView {
 
         var actionViews: [NSView] = []
         if scale == .hero || scale == .large {
-            let openHint = NSTextField(labelWithString: "클릭하여 대화방 열기")
+            let useDeepLink = Preferences.shared.useDeepLinkOnCardClick
+            let openHint = NSTextField(labelWithString: useDeepLink ? "클릭하여 대화방 열기" : "클릭하여 메신저 열기")
             openHint.font = NSFont.systemFont(ofSize: 11, weight: .regular)
             openHint.textColor = NSColor.white.withAlphaComponent(0.42)
+            openHint.toolTip = useDeepLink
+                ? "해당 대화방으로 이동합니다 (⌥클릭: 재로딩 없이 메신저 열기)"
+                : "메신저 창을 새로고침 없이 앞으로 가져옵니다 (⌥클릭: 대화방 딥링크 이동)"
             openHint.lineBreakMode = .byTruncatingTail
             openHint.maximumNumberOfLines = 1
             openHint.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -976,7 +980,7 @@ final class BoardCardView: NSView {
         return "\(group.title), \(prioLabel) 알림 \(group.messages.count)건, \(String(snippet.prefix(80)))"
     }
     override func accessibilityPerformPress() -> Bool {
-        onActivate()
+        onActivate(false)
         return true
     }
 
@@ -997,7 +1001,7 @@ final class BoardCardView: NSView {
             return
         }
         if bounds.contains(pt) {
-            onActivate()
+            onActivate(event.modifierFlags.contains(.option))
         }
     }
 
@@ -1473,7 +1477,7 @@ final class DedicatedBoardPanel: NSPanel, NSWindowDelegate {
     private var pixelShiftStep: Int = 0
     private var lastPixelShiftMinute: Int = -1
 
-    var onGroupActivate: ((UUID) -> Void)?
+    var onGroupActivate: ((UUID, Bool) -> Void)?
     var onGroupDismiss: ((UUID) -> Void)?
     var onGroupMute: ((String) -> Void)?
     var onGroupTogglePin: ((UUID) -> Void)?
@@ -2553,7 +2557,9 @@ final class DedicatedBoardPanel: NSPanel, NSWindowDelegate {
             let item = NSMenuItem(title: itemTitle, action: #selector(botTickerOpenGroup(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = grp.id.uuidString
-            item.toolTip = "클릭하여 Dooray에서 바로 열기"
+            item.toolTip = Preferences.shared.useDeepLinkOnCardClick
+                ? "클릭하여 해당 대화방 열기 (⌥클릭: 재로딩 없이 메신저 열기)"
+                : "클릭하여 Dooray 메신저 열기 (⌥클릭: 대화방 딥링크 이동)"
             menu.addItem(item)
         }
         menu.addItem(.separator())
@@ -2608,7 +2614,8 @@ final class DedicatedBoardPanel: NSPanel, NSWindowDelegate {
 
     @objc private func botTickerOpenGroup(_ sender: NSMenuItem) {
         guard let str = sender.representedObject as? String, let id = UUID(uuidString: str) else { return }
-        onGroupActivate?(id)
+        let optionPressed = NSApp.currentEvent?.modifierFlags.contains(.option) == true
+        onGroupActivate?(id, optionPressed)
     }
 
     @objc private func botTickerPinGroup(_ sender: NSMenuItem) {
@@ -2774,8 +2781,8 @@ final class DedicatedBoardPanel: NSPanel, NSWindowDelegate {
             group: group,
             isHighlighted: isHighlighted,
             scale: scale,
-            onActivate: { [weak self] in
-                self?.onGroupActivate?(groupId)
+            onActivate: { [weak self] optionPressed in
+                self?.onGroupActivate?(groupId, optionPressed)
             },
             onDismiss: { [weak self] in
                 self?.onGroupDismiss?(groupId)

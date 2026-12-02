@@ -617,6 +617,9 @@ final class DoorayLogWatcher {
 
     private let logDirPath: String
     private let logFilePath: String
+    private let allReadConfirmDelay: TimeInterval
+    private let reloadAllReadConfirmDelay: TimeInterval
+    private let reloadGuardWindow: TimeInterval = 5.0
     private let watchQueue = DispatchQueue(label: "io.github.ddangjin.dooray-board.dooraylog", qos: .utility)
 
     private var dirSource: DispatchSourceFileSystemObject?
@@ -631,6 +634,9 @@ final class DoorayLogWatcher {
     private var isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
     private var partialDataBuffer = Data()
     private var pendingBlock: PendingBlock?
+    private var pendingAllReadWorkItem: DispatchWorkItem?
+    private var lastViewReloadAt: Date?
+    private var isAwaitingPostReloadChannelSync = false
 
     private let mapLock = NSLock()
     private var titleToChannelId: [String: String] = [:]
@@ -641,16 +647,26 @@ final class DoorayLogWatcher {
     private var currentActiveChannelId: String?
     private var currentUnreadCount: Int?
 
+    var activeChannelId: String? {
+        mapLock.lock()
+        defer { mapLock.unlock() }
+        return currentActiveChannelId
+    }
+
     var onChannelMappingDiscovered: ((_ title: String, _ channelId: String) -> Void)?
     var onChannelRead: ((_ channelId: String, _ titles: Set<String>) -> Void)?
     var onAllRead: (() -> Void)?
 
     init(
         logDirPath: String = Constants.doorayLogDirPath,
-        logFilePath: String = Constants.doorayLogFilePath
+        logFilePath: String = Constants.doorayLogFilePath,
+        allReadConfirmDelay: TimeInterval = 1.2,
+        reloadAllReadConfirmDelay: TimeInterval = 3.0
     ) {
         self.logDirPath = logDirPath
         self.logFilePath = logFilePath
+        self.allReadConfirmDelay = allReadConfirmDelay
+        self.reloadAllReadConfirmDelay = reloadAllReadConfirmDelay
     }
 
     func seedForTesting() {
@@ -699,6 +715,8 @@ final class DoorayLogWatcher {
     func stop() {
         watchQueue.sync {
             isRunning = false
+            isAwaitingPostReloadChannelSync = false
+            cancelPendingAllRead()
             pollTimer?.cancel()
             pollTimer = nil
             if let source = dirSource {
@@ -795,6 +813,40 @@ final class DoorayLogWatcher {
         }
     }
 
+    private func setActiveChannelId(_ channelId: String?) {
+        mapLock.lock()
+        currentActiveChannelId = channelId
+        mapLock.unlock()
+    }
+
+    private func cancelPendingAllRead() {
+        pendingAllReadWorkItem?.cancel()
+        pendingAllReadWorkItem = nil
+    }
+
+    private func scheduleAllReadConfirmation() {
+        cancelPendingAllRead()
+        let inReloadWindow = lastViewReloadAt.map { Date().timeIntervalSince($0) <= reloadGuardWindow } ?? false
+        let delay = inReloadWindow ? max(allReadConfirmDelay, reloadAllReadConfirmDelay) : allReadConfirmDelay
+        let confirmBlock: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.pendingAllReadWorkItem = nil
+            guard self.currentUnreadCount == 0 else { return }
+            self.recordAllReadTime()
+            logMessage("[dooray-log] unread count 0 confirmed -> allRead")
+            DispatchQueue.main.async { [weak self] in
+                self?.onAllRead?()
+            }
+        }
+        if delay <= 0 {
+            confirmBlock()
+        } else {
+            let item = DispatchWorkItem(block: confirmBlock)
+            pendingAllReadWorkItem = item
+            watchQueue.asyncAfter(deadline: .now() + delay, execute: item)
+        }
+    }
+
     private func recordChannelReadTime(_ channelId: String, at date: Date = Date()) {
         mapLock.lock()
         lastReadAtByChannel[channelId] = date
@@ -855,7 +907,7 @@ final class DoorayLogWatcher {
         mapLock.unlock()
         Preferences.shared.cachedTitleToChannelId = snapshot
 
-        let activeStr = currentActiveChannelId ?? "nil"
+        let activeStr = activeChannelId ?? "nil"
         let unreadStr = currentUnreadCount.map(String.init) ?? "nil"
         logMessage("[dooray-log] seeded: titles=\(titleCount) (incl. cache+rotated), activeChannel=\(activeStr), unread=\(unreadStr), offset=\(currentOffset)")
     }
@@ -950,6 +1002,8 @@ final class DoorayLogWatcher {
             currentOffset = 0
             partialDataBuffer.removeAll(keepingCapacity: false)
             pendingBlock = nil
+            isAwaitingPostReloadChannelSync = false
+            cancelPendingAllRead()
             if emitEvents {
                 logMessage("[dooray-log] rotation detected, resetting offset to 0")
             }
@@ -1025,18 +1079,25 @@ final class DoorayLogWatcher {
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     let unquoted = rhsRaw.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
                     if DoorayDeepLinkResolver.isStrictAsciiDigits(unquoted) {
-                        currentActiveChannelId = unquoted
-                        if emitEvents {
-                            recordChannelReadTime(unquoted)
-                            let titles = titlesForChannel(unquoted)
-                            logMessage("[dooray-log] channel opened -> \(unquoted)")
-                            DispatchQueue.main.async { [weak self] in
-                                self?.onChannelRead?(unquoted, titles)
+                        setActiveChannelId(unquoted)
+                        if emitEvents && unquoted != lhsUnquoted {
+                            let inReloadWindow = lastViewReloadAt.map { Date().timeIntervalSince($0) <= reloadGuardWindow } ?? false
+                            if isAwaitingPostReloadChannelSync && inReloadWindow {
+                                isAwaitingPostReloadChannelSync = false
+                                logMessage("[dooray-log] channel hydrated after reload -> \(unquoted) (awaiting unread decrease)")
+                            } else {
+                                isAwaitingPostReloadChannelSync = false
+                                recordChannelReadTime(unquoted)
+                                let titles = titlesForChannel(unquoted)
+                                logMessage("[dooray-log] channel opened -> \(unquoted)")
+                                DispatchQueue.main.async { [weak self] in
+                                    self?.onChannelRead?(unquoted, titles)
+                                }
                             }
                         }
                     } else if DoorayDeepLinkResolver.isStrictAsciiDigits(lhsUnquoted)
                                 && (unquoted.isEmpty || unquoted == "null" || unquoted == "undefined") {
-                        currentActiveChannelId = nil
+                        setActiveChannelId(nil)
                     }
                 }
 
@@ -1047,14 +1108,9 @@ final class DoorayLogWatcher {
                     if let oldCount = Int(lhsStr), let newCount = Int(rhsStr) {
                         handled = true
                         currentUnreadCount = newCount
-                        if emitEvents {
-                            if newCount == 0 && oldCount > 0 {
-                                recordAllReadTime()
-                                logMessage("[dooray-log] unread count 0 -> allRead")
-                                DispatchQueue.main.async { [weak self] in
-                                    self?.onAllRead?()
-                                }
-                            } else if newCount < oldCount, let active = currentActiveChannelId {
+                        if newCount > 0 {
+                            cancelPendingAllRead()
+                            if emitEvents && newCount < oldCount, let active = activeChannelId {
                                 recordChannelReadTime(active)
                                 let titles = titlesForChannel(active)
                                 logMessage("[dooray-log] unread decreased (\(oldCount)->\(newCount)) on active channel \(active)")
@@ -1062,6 +1118,8 @@ final class DoorayLogWatcher {
                                     self?.onChannelRead?(active, titles)
                                 }
                             }
+                        } else if emitEvents && newCount == 0 && oldCount > 0 {
+                            scheduleAllReadConfirmation()
                         }
                     }
                 }
@@ -1069,6 +1127,17 @@ final class DoorayLogWatcher {
             if handled {
                 return
             }
+        }
+
+        if emitEvents && (
+            line.contains("DEEP LINK ::")
+                || line.contains("ViewUrlStore.data :: Set")
+                || line.contains("ViewAction :: URL 이동 완료")
+                || line.contains("View 로드 에러")
+                || line.contains("WebContentsView URL 로드 에러")
+        ) {
+            lastViewReloadAt = Date()
+            isAwaitingPostReloadChannelSync = true
         }
 
         if line.contains("TenantDataStore.data :: Set") {
