@@ -9,7 +9,7 @@
 2. `usernoted`, Dooray logs, and Cookies are **read-only** (`SQLITE_OPEN_READONLY`; cookies via in-memory `:memory:` backup, zero temp files). Never log or persist the `SESSION` cookie. Never bypass Full Disk Access (TCC).
 3. Only `Sources/main.swift` may contain top-level executable statements; build with `swiftc Sources/*.swift` (no `-parse-as-library`, link `Carbon` + `sqlite3`).
 4. No PII or internal domains in the repo; never run the scripts with `sudo`.
-5. Korean UI copy: never "N방" counters; use `"대화방 N개"`, `"BOT N건"`, `"중요 N건"`, `"숨긴 대화방 관리"`.
+5. Korean UI copy: always use natural counters — `"대화방 N개"`, `"BOT N건"`, `"중요 N건"`, `"숨긴 대화방 관리"` (never abbreviate room counts with a bare `"방"` suffix).
 6. Honor Reduce Motion / Increase Contrast / Reduce Transparency / VoiceOver on every animation or visual change.
 
 ## Workflow

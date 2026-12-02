@@ -31,7 +31,7 @@ if grep -rnE "홍동진|nhnent|nhn\.com|payco|toast\.com" Sources Tests README.m
     echo "FAIL: Potential PII or internal domain leaked" >&2
     exit 1
 fi
-if grep -rnE "[0-9]+방|누적 방" Sources Tests README.md docs build.sh install-launchagent.sh setup-signing-cert.sh uninstall.sh >/dev/null 2>&1; then
+if grep -rnE "[0-9]+방|누적 방" Sources Tests README.md docs AGENTS.md build.sh install-launchagent.sh setup-signing-cert.sh uninstall.sh >/dev/null 2>&1; then
     echo "FAIL: Awkward Korean counter copy detected" >&2
     exit 1
 fi
