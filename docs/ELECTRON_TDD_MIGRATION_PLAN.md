@@ -2,24 +2,24 @@
 
 ## 1. 개요 & 3단계 로드맵
 
-- **목적**: 기존 Swift 기반 DoorayBoard(`v1.9.1`)를 Electron + TypeScript + Full TDD 아키텍처로 전환하기 위해, 작업을 3개의 독립 단계(`/grill-me` → `/boost` → `/teamwork`)로 나누어 순차 실행합니다.
+- **목적**: 기존 Swift 기반 DoorayBoard(`v1.9.1`)를 Electron + TypeScript + Full TDD 아키텍처로 전환하기 위해, 작업을 3개의 독립 단계(`/grill-with-docs` → `/boost` → `/teamwork`)로 나누어 순차 실행합니다.
 - **원칙**: 이 문서는 각 단계의 **실행 순서·범위·산출물·진입/완료 기준(Exit Gate)** 만 정의합니다. 세부 기술 분석, 라이브러리 선정, 구현 방식 결정은 각 단계를 실행할 때 수행합니다.
 
 ```mermaid
 flowchart LR
-    S1["Stage 1: /grill-me<br/>전환 방향 및 ADR 확정"] -->|"Exit Gate 1:<br/>의사결정 완료 & Go/No-Go 합의"| S2["Stage 2: /boost<br/>고위험 PoC, 계약 동결, TDD 하네스"]
+    S1["Stage 1: /grill-with-docs<br/>전환 방향, ADR 및 용어집 확정"] -->|"Exit Gate 1:<br/>의사결정 완료 & Go/No-Go 합의"| S2["Stage 2: /boost<br/>고위험 PoC, 계약 동결, TDD 하네스"]
     S2 -->|"Exit Gate 2:<br/>PoC 통과 & 계약/CI 동결"| S3["Stage 3: /teamwork<br/>병렬 Full TDD 이식 & 컷오버"]
     S3 -->|"Exit Gate 3:<br/>100% 패리티 & 실기 검증 완료"| DONE["전환 완료"]
 ```
 
 | 단계 | 사용 커맨드 | 핵심 목표 | 주요 산출물 | Exit Gate |
 |---|---|---|---|---|
-| **Stage 1** | `/grill-me` | 전환 타당성·아키텍처·TDD 정책 의사결정 확정 | `docs/adr/0001-electron-tdd-migration.md` | 체크리스트 전 항목 확정 & Go/No-Go 기준 합의 |
+| **Stage 1** | `/grill-with-docs` | 전환 타당성·아키텍처·TDD 정책 의사결정 및 도메인 용어 확정 | `docs/adr/*.md`, `GLOSSARY.md` | 체크리스트 전 항목 확정 & Go/No-Go 기준 합의 |
 | **Stage 2** | `/boost` | 고위험 macOS PoC 선검증, 경계/IPC 동결, TDD 하네스 구축 | PoC 검증 결과, `src/ports/`·IPC 계약, TDD 하네스, `docs/PARITY_MATRIX.md` | PoC 전부 통과(불가 시 ADR 재검토), 계약 동결, 스켈레톤 CI 통과 |
 | **Stage 3** | `/teamwork` | 동결된 계약 위에서 영역별 병렬 Full TDD 이식 및 컷오버 | Electron 앱 구현체, 패리티 테스트, 빌드/배포 스크립트 | 전체 테스트(단위·통합·UI·E2E·정적 검사) 및 실기 검증 통과 |
 
 ### Git 브랜치 · 워크트리 운영 전략
-- **계획서 & Stage 1 (`/grill-me`)**: 문서(`docs/ELECTRON_TDD_MIGRATION_PLAN.md`, `docs/adr/0001-electron-tdd-migration.md`)만 다루므로 **`main` 브랜치에서 진행 후 커밋**합니다. (이후 별도 워크트리 분기 시 계획과 ADR이 그대로 포함되도록 합니다.)
+- **계획서 & Stage 1 (`/grill-with-docs`)**: 문서(`docs/ELECTRON_TDD_MIGRATION_PLAN.md`, `docs/adr/*.md`, `GLOSSARY.md`)만 다루므로 **`main` 브랜치에서 진행 후 커밋**합니다. (이후 별도 워크트리 분기 시 계획·ADR·용어집이 그대로 포함되도록 합니다.)
 - **Stage 2 (`/boost`) ~ Stage 3 (`/teamwork`)**: 코드·PoC 작업이 시작되는 Stage 2 진입 시 **전용 브랜치 + `git worktree`** (예: `git worktree add ../dooray-board-electron -b feat/electron-tdd`)로 분기해 진행합니다.
   - 기존 Swift `main` 작업 공간과 실사용 빌드를 오염시키지 않고 격리 유지
   - Stage 2 PoC에서 No-Go 판정 시 워크트리·브랜치 삭제로 깔끔하게 롤백 가능
@@ -38,10 +38,10 @@ flowchart LR
 
 ---
 
-## 3. Stage 1: `/grill-me` — 전환 방향 및 핵심 의사결정 확정
+## 3. Stage 1: `/grill-with-docs` — 전환 방향, ADR 및 도메인 용어 확정
 
 ### 역할
-코드 작성이나 PoC 착수 전에 전환 범위, 기술적 트레이드오프, 테스트 전략, 중단 기준을 인터뷰 형식으로 모두 명확히 하여 ADR로 고정합니다.
+코드 작성이나 PoC 착수 전에 전환 범위, 기술적 트레이드오프, 테스트 전략, 중단 기준을 인터뷰 형식으로 모두 명확히 하여 `docs/adr/*.md`와 `GLOSSARY.md`로 고정합니다.
 
 ### 하지 않는 것
 - 프로덕션/PoC 코드 작성
@@ -56,16 +56,16 @@ flowchart LR
 6. **마이그레이션 및 컷오버 전략**: 기존 Swift 앱을 유지하면서 병행 디렉터리/브랜치에서 구축할지, 컷오버 조건과 Swift 레거시 처리 시점을 어떻게 둘지
 
 ### 산출물 & Exit Gate
-- **산출물**: `docs/adr/0001-electron-tdd-migration.md`
+- **산출물**: `docs/adr/*.md` (독립 의사결정별 ADR) 및 `GLOSSARY.md` (도메인 용어 확정 시 생성)
 - **Exit Gate**: 위 6가지 의사결정 항목이 모두 확정되고, Stage 2에서 실패 시 되돌리거나 선회할 Go/No-Go 기준이 문서에 명시됨
 
-### 실행용 `/grill-me` 프롬프트 템플릿
+### 실행용 `/grill-with-docs` 프롬프트 템플릿
 ```text
-/grill-me
+/grill-with-docs
 docs/ELECTRON_TDD_MIGRATION_PLAN.md 의 Stage 1을 진행하자.
 AGENTS.md, docs/ARCHITECTURE.md, docs/DEVELOPMENT.md, test.sh 를 기준으로
 Electron + Full TDD 전환에 필요한 6가지 핵심 의사결정(전환 방식, macOS 저수준 연동, UI 스택/리소스 예산, Full TDD 피라미드, 서명/TCC 유지, 마이그레이션/컷오버 전략)과 Go/No-Go 기준을 인터뷰로 확정해줘.
-코드는 작성하지 말고, 최종 합의를 docs/adr/0001-electron-tdd-migration.md 로 정리해줘.
+도메인 용어가 정리되면 GLOSSARY.md 도 함께 정리하고, 코드는 작성하지 말고 최종 합의를 docs/adr/*.md 로 남겨줘.
 ```
 
 ---
@@ -102,7 +102,7 @@ Stage 1의 ADR을 바탕으로 실패 위험이 가장 큰 macOS 저수준 제�
 ### 실행용 `/boost` 프롬프트 템플릿
 ```text
 /boost
-docs/ELECTRON_TDD_MIGRATION_PLAN.md 의 Stage 2와 docs/adr/0001-electron-tdd-migration.md 를 기준으로 진행하자.
+docs/ELECTRON_TDD_MIGRATION_PLAN.md 의 Stage 2와 docs/adr/*.md, GLOSSARY.md 를 기준으로 진행하자.
 1) 고위험 macOS PoC(포커스 비탈취 + 비활성 단일 클릭, usernoted readonly, :memory: 쿠키 백업, 글로벌 단축키/TCC 서명 유지)를 먼저 검증하고,
 2) 순수 도메인/포트/어댑터 디렉터리 스켈레톤과 Main-Preload-Renderer IPC 계약을 동결하고,
 3) 단위/통합/E2E Full TDD 하네스와 test.sh 기반 정적 불변 검사 스크립트를 구축하고,
@@ -141,7 +141,7 @@ Stage 2에서 동결된 계약과 TDD 하네스 위에서 영역별 워커가 �
 ```text
 /teamwork
 docs/ELECTRON_TDD_MIGRATION_PLAN.md 의 Stage 3을 실행하자.
-기준 문서: docs/adr/0001-electron-tdd-migration.md, docs/PARITY_MATRIX.md, AGENTS.md, docs/DEVELOPMENT.md.
+기준 문서: docs/adr/*.md, GLOSSARY.md, docs/PARITY_MATRIX.md, AGENTS.md, docs/DEVELOPMENT.md.
 동결된 src/ports/ 와 IPC 계약을 변경하지 말고(필요 시 보고), 4개 워커(domain-tdd, watchers-tdd, electron-ui-tdd, parity-verifier)가 파일 소유권을 분리해 모든 기능을 Red → Green → Refactor 순서의 Full TDD로 이식해줘.
 Wave 1(병렬 이식) → Wave 2(통합 배선 & E2E) → Wave 3(패리티 100% 감사 & 실기 검증) 순서로 완료 기준을 모두 검증해줘.
 ```
@@ -150,9 +150,9 @@ Wave 1(병렬 이식) → Wave 2(통합 배선 & E2E) → Wave 3(패리티 100% 
 
 ## 6. 진행 체크박스 트래커
 
-- **Stage 1 (`/grill-me` · `main` 브랜치)**
+- **Stage 1 (`/grill-with-docs` · `main` 브랜치)**
   - [ ] 6가지 핵심 의사결정 인터뷰 완료
-  - [ ] `docs/adr/0001-electron-tdd-migration.md` 확정, Go/No-Go 기준 합의 및 `main` 커밋
+  - [ ] `docs/adr/*.md` 및 `GLOSSARY.md` 확정, Go/No-Go 기준 합의 및 `main` 커밋
 - **Stage 2 (`/boost` · 전용 브랜치 + 워크트리)**
   - [ ] 전용 브랜치/워크트리 분기 (`feat/electron-tdd`)
   - [ ] 고위험 macOS PoC 전 항목 검증 통과
