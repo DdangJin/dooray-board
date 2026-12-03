@@ -153,8 +153,8 @@ Wave 1(병렬 TDD 분리) → Wave 2(앱 조립 & 통합 테스트) → Wave 3(�
 ## 6. 진행 체크박스 트래커
 
 - **Stage 1 (`/grill-with-docs` · `main` 브랜치)**
-  - [ ] 6가지 핵심 의사결정 인터뷰 완료
-  - [ ] `docs/adr/*.md` 및 `GLOSSARY.md` 확정, Go/No-Go 기준 합의 및 `main` 커밋
+  - [x] 6가지 핵심 의사결정 인터뷰 완료
+  - [x] `docs/adr/*.md` 및 `GLOSSARY.md` 확정, Go/No-Go 기준 합의 및 `main` 커밋
 - **Stage 2 (`/boost` · 전용 브랜치 + 워크트리)**
   - [ ] 전용 브랜치/워크트리 분기 (`refactor/swift-full-tdd`)
   - [ ] 핵심 리스크 PoC 전 항목 검증 통과 (`docs/POC_RESULTS.md`)
