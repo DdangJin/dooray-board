@@ -1,0 +1,149 @@
+import DoorayBoardCore
+import Foundation
+
+public struct DefaultBoardPresenter: BoardPresenterProtocol {
+    public init() {}
+
+    public func buildViewState(
+        snapshot: BoardSnapshot,
+        settings: SettingsSnapshot,
+        boardWidth: Double,
+        now: Date,
+        calendar: Calendar,
+        motionInput: AccessibilityMotionInput
+    ) -> BoardViewState {
+        let highMessageCount = snapshot.cards.reduce(0) { acc, card in
+            acc + card.messages.filter { $0.priority.isHighPriority }.count
+        }
+        let header = BoardHeaderViewState(
+            roomCount: snapshot.cards.count,
+            highPriorityCount: highMessageCount,
+            boardWidth: boardWidth,
+            watcherStatus: snapshot.watcherStatus,
+            pauseStatusText: settings.pauseStatusText(at: now, calendar: calendar),
+            undoTitle: snapshot.dismissedHistory.first?.title,
+            snoozedCount: snapshot.snoozedCards.count,
+            isFilterActive: settings.filterMode != .priorityAll
+        )
+
+        let hasNonBotOrPinned = snapshot.cards.contains { $0.isPinned || $0.highestPriority != .bot }
+        var mainCards: [BoardCardViewState] = []
+        var botTickerCards: [BoardCardViewState] = []
+
+        for card in snapshot.cards {
+            let latest = card.messages.first
+            let latestDate = card.latestDate ?? now
+            let relativeTimeText = BoardTimeAndDecay.formatRelativeTime(
+                from: latestDate,
+                now: now,
+                calendar: calendar
+            )
+            let decayAlpha = BoardTimeAndDecay.visualDecayAlpha(
+                latestDate: card.latestDate,
+                isPinned: card.isPinned,
+                highestPriority: card.highestPriority,
+                isHovered: false,
+                increaseContrast: motionInput.increaseContrast,
+                now: now
+            )
+            let cardState = BoardCardViewState(
+                id: card.id,
+                title: card.title,
+                priority: card.highestPriority,
+                isPinned: card.isPinned,
+                sender: latest?.sender,
+                body: latest?.cleanBody ?? "",
+                attachment: latest?.attachment,
+                relativeTimeText: relativeTimeText,
+                visualDecayAlpha: decayAlpha,
+                unreadCount: card.messages.count,
+                accessibilityLabel: Self.cardAccessibilitySummary(for: card)
+            )
+            if hasNonBotOrPinned && !card.isPinned && card.highestPriority == .bot {
+                botTickerCards.append(cardState)
+            } else {
+                mainCards.append(cardState)
+            }
+        }
+
+        let ticker = botTickerCards.isEmpty ? nil : BotTickerViewState(cards: botTickerCards)
+        let isStandby = snapshot.cards.isEmpty
+        let isDimStandby = isStandby && (
+            settings.dimStandbyMode
+                || settings.isQuietHoursActive(at: now, calendar: calendar)
+                || settings.isFocusSyncPauseActive(at: now)
+        )
+        let summary: String?
+        if snapshot.dailyHandledCount > 0 {
+            if let lastAt = snapshot.lastHandledAt {
+                summary = "오늘 확인한 알림 \(snapshot.dailyHandledCount)건 · 마지막 \(BoardFormatters.formatTime(lastAt, calendar: calendar))"
+            } else {
+                summary = "오늘 확인한 알림 \(snapshot.dailyHandledCount)건"
+            }
+        } else {
+            summary = nil
+        }
+
+        let pixelShiftOffset = OLEDPixelShift.offset(
+            isDimStandby: isDimStandby,
+            at: now,
+            motionInput: motionInput
+        )
+
+        return BoardViewState(
+            header: header,
+            mainCards: mainCards,
+            botTicker: ticker,
+            isStandby: isStandby,
+            isDimStandby: isDimStandby,
+            standbyDailySummary: summary,
+            pixelShiftOffset: pixelShiftOffset
+        )
+    }
+
+    public static func cardAccessibilitySummary(for card: ChannelCard) -> String {
+        let prioLabel = card.highestPriority.badgeText ?? "일반"
+        let latest = card.messages.first
+        let snippetRaw = latest?.attachment?.title ?? latest?.cleanBody ?? ""
+        let snippet = snippetRaw
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if snippet.isEmpty {
+            return "\(card.title), \(prioLabel) 알림 \(card.messages.count)건"
+        }
+        return "\(card.title), \(prioLabel) 알림 \(card.messages.count)건, \(String(snippet.prefix(80)))"
+    }
+}
+
+public struct DefaultBannerPresenter: BannerPresenterProtocol {
+    public init() {}
+
+    public func buildViewState(
+        notification: DoorayNotification,
+        settings: SettingsSnapshot
+    ) -> BannerViewState {
+        BannerViewState(
+            notificationId: notification.id,
+            title: notification.title,
+            sender: notification.sender,
+            body: notification.cleanBody,
+            priority: notification.priority,
+            attachment: notification.attachment,
+            accessibilityLabel: Self.accessibilitySummary(for: notification),
+            displayDuration: settings.toastDuration
+        )
+    }
+
+    public static func accessibilitySummary(for notification: DoorayNotification) -> String {
+        let bodyText: String
+        if let sender = notification.sender, !sender.isEmpty {
+            bodyText = notification.cleanBody.isEmpty ? sender : "\(sender): \(notification.cleanBody)"
+        } else {
+            bodyText = notification.cleanBody
+        }
+        let attSummaryPart = notification.attachment?.title.map { " · \($0)" } ?? ""
+        return bodyText.isEmpty
+            ? "\(notification.title)\(attSummaryPart)"
+            : "\(notification.title), \(bodyText)\(attSummaryPart)"
+    }
+}
