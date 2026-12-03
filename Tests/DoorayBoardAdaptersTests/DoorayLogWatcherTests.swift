@@ -1,0 +1,335 @@
+import Darwin
+import DoorayBoardAdapters
+import DoorayBoardCore
+import Foundation
+import Testing
+
+@Suite("DoorayLogWatcher Parity")
+struct DoorayLogWatcherTests {
+    private func append(_ text: String, to path: String) throws {
+        try appendData(Data(text.utf8), to: path)
+    }
+
+    private func appendData(_ data: Data, to path: String) throws {
+        let fh = try #require(FileHandle(forWritingAtPath: path))
+        defer { try? fh.close() }
+        try fh.seekToEnd()
+        try fh.write(contentsOf: data)
+    }
+
+    @Test("Buffers split multi-byte UTF-8 line until newline and emits mapping")
+    func splitUtf8LineAndMapping() throws {
+        try withTempDirectory { dir in
+            let logPath = dir.appendingPathComponent("log.log").path
+            FileManager.default.createFile(atPath: logPath, contents: Data())
+
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path,
+                logFilePath: logPath,
+                clock: clock,
+                scheduler: scheduler,
+                callbackQueue: nil
+            )
+
+            var discovered: [(String, String)] = []
+            watcher.onEvent = { event in
+                if case .channelMappingDiscovered(let title, let chId) = event {
+                    discovered.append((title, chId))
+                }
+            }
+            watcher.seedForTesting()
+
+            let utf8Line = "[2026-12-02 10:00:00.000] [info] 노티 :: {\"channelId\":\"55501\",\"title\":\"코어플랫폼\"}\n"
+            let utf8Data = Data(utf8Line.utf8)
+            let titleMarker = try #require(utf8Line.range(of: "코어")?.lowerBound)
+            let byteOffset = utf8Line.utf8.distance(from: utf8Line.startIndex, to: titleMarker) + 1
+
+            try appendData(Data(utf8Data.prefix(byteOffset)), to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+            // PARITY_MATRIX §1.8 L660
+            #expect(watcher.lookupChannelId(forTitle: "코어플랫폼") == nil)
+
+            try appendData(Data(utf8Data.dropFirst(byteOffset)), to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+            // PARITY_MATRIX §1.8 L670-671
+            #expect(watcher.lookupChannelId(forTitle: "코어플랫폼") == "55501")
+            #expect(discovered.contains(where: { $0.0 == "코어플랫폼" && $0.1 == "55501" }))
+        }
+    }
+
+    @Test("TenantDataStore read sync, no-op A->A suppression, 1.5s grace window, and null clear")
+    func tenantDataStoreReadSyncAndSuppression() throws {
+        try withTempDirectory { dir in
+            let logPath = dir.appendingPathComponent("log.log").path
+            FileManager.default.createFile(atPath: logPath, contents: Data())
+
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path,
+                logFilePath: logPath,
+                clock: clock,
+                scheduler: scheduler,
+                callbackQueue: nil
+            )
+
+            var readChannels: [String] = []
+            watcher.onEvent = { event in
+                if case .channelRead(let chId, _) = event {
+                    readChannels.append(chId)
+                }
+            }
+            watcher.seedForTesting()
+
+            try append("[2026-12-02 10:00:00.000] [info] 노티 :: {\"channelId\":\"55501\",\"title\":\"코어플랫폼\"}\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+
+            try append("[2026-12-02 10:00:01.000] [info] TenantDataStore.data :: Set\n\"\" -> \"55501\"\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+            // PARITY_MATRIX §1.8 L685-686
+            #expect(readChannels.last == "55501")
+            #expect(watcher.activeChannelId == "55501")
+
+            let readsAfterOpen = readChannels.count
+            try append("[2026-12-02 10:00:01.500] [info] TenantDataStore.data :: Set\n\"55501\" -> \"55501\"\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+            // PARITY_MATRIX §1.8 L689
+            #expect(readChannels.count == readsAfterOpen)
+
+            // PARITY_MATRIX §1.8 L692-693
+            let readMoment = clock.now()
+            #expect(watcher.isAlreadyRead(channelId: "55501", title: "코어플랫폼", deliveredDate: readMoment.addingTimeInterval(1.0)))
+            #expect(!watcher.isAlreadyRead(channelId: "55501", title: "코어플랫폼", deliveredDate: readMoment.addingTimeInterval(3.0)))
+
+            let prevReadCount = readChannels.count
+            try append("[2026-12-02 10:00:02.000] [info] TenantDataStore.data :: Set\n\"55501\" -> \"null\"\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+            // PARITY_MATRIX §1.8 L697-698
+            #expect(readChannels.count == prevReadCount)
+            #expect(watcher.activeChannelId == nil)
+
+            // Also clears on "undefined" and ""
+            try append("[info] TenantDataStore.data :: Set\n\"\" -> \"55501\"\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+            #expect(watcher.activeChannelId == "55501")
+            try append("[info] TenantDataStore.data :: Set\n\"55501\" -> \"undefined\"\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+            #expect(watcher.activeChannelId == nil)
+        }
+    }
+
+    @Test("CountStore decrement, transient N->0->N cancel, debounce, DEEP LINK reload guard, and hydration")
+    func countStoreReloadGuardAndHydration() throws {
+        try withTempDirectory { dir in
+            let logPath = dir.appendingPathComponent("log.log").path
+            FileManager.default.createFile(atPath: logPath, contents: Data())
+
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path,
+                logFilePath: logPath,
+                allReadConfirmDelay: 1.2,
+                reloadAllReadConfirmDelay: 3.0,
+                clock: clock,
+                scheduler: scheduler,
+                callbackQueue: nil
+            )
+
+            var readChannels: [String] = []
+            var allReadCount = 0
+            watcher.onEvent = { event in
+                switch event {
+                case .channelMappingDiscovered:
+                    break
+                case .channelRead(let chId, _):
+                    readChannels.append(chId)
+                case .allRead:
+                    allReadCount += 1
+                }
+            }
+            watcher.seedForTesting()
+
+            try append("[info] TenantDataStore.data :: Set\n\"\" -> \"55501\"\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+
+            let readsBeforeCount = readChannels.count
+            try append("[info] CountStore.data :: Set\n5 -> 3\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+            // PARITY_MATRIX §1.8 L704-705
+            #expect(readChannels.count == readsBeforeCount + 1)
+            #expect(readChannels.last == "55501")
+
+            // Transient 107 -> 0 -> 107 in same read chunk must cancel allRead
+            let allReadBeforeTransient = allReadCount
+            try append("[info] CountStore.data :: Set\n107 -> 0\n[info] CountStore.data :: Set\n0 -> 107\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+            scheduler.advance(by: 3.5)
+            // PARITY_MATRIX §1.8 L711-712
+            #expect(allReadCount == allReadBeforeTransient)
+            #expect(!watcher.isAlreadyRead(channelId: "55599", title: "안읽은방", deliveredDate: clock.now()))
+
+            // Genuine 3 -> 0 without reload marker confirms allRead after 1.2s
+            try append("[info] CountStore.data :: Set\n3 -> 0\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+            // PARITY_MATRIX §1.8 L716
+            #expect(allReadCount == allReadBeforeTransient)
+            scheduler.advance(by: 1.2)
+            // PARITY_MATRIX §1.8 L718
+            #expect(allReadCount >= allReadBeforeTransient + 1)
+
+            // Reload-guarded delayed drop: DEEP LINK marker extends delay to 3.0s; recovery before 3.0s cancels allRead
+            let allReadBeforeReloadGuard = allReadCount
+            try append("[info] DEEP LINK :: 특정 경로로 URL 로드 중: https://example.dooray.com/messenger/channel/55501?memberId=1\n[info] CountStore.data :: Set\n107 -> 0\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+            scheduler.advance(by: 1.5)
+            // PARITY_MATRIX §1.8 L724
+            #expect(allReadCount == allReadBeforeReloadGuard)
+            try append("[info] CountStore.data :: Set\n0 -> 107\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+            scheduler.advance(by: 3.5)
+            // PARITY_MATRIX §1.8 L727
+            #expect(allReadCount == allReadBeforeReloadGuard)
+
+            // Post-reload TenantDataStore hydration must wait for actual CountStore decrease before emitting channelRead
+            let readsBeforeHydration = readChannels.count
+            try append("[info] TenantDataStore.data :: Set\n\"44400\" -> \"55508\"\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+            // PARITY_MATRIX §1.8 L732-733
+            #expect(watcher.activeChannelId == "55508")
+            #expect(readChannels.count == readsBeforeHydration)
+
+            try append("[info] CountStore.data :: Set\n107 -> 105\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+            // PARITY_MATRIX §1.8 L735-736
+            #expect(readChannels.count == readsBeforeHydration + 1)
+            #expect(readChannels.last == "55508")
+
+            try append("[info] TenantDataStore.data :: Set\n\"55508\" -> \"55509\"\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+            // PARITY_MATRIX §1.8 L738-739
+            #expect(readChannels.count == readsBeforeHydration + 2)
+            #expect(readChannels.last == "55509")
+        }
+    }
+
+    @Test("Inode rotation, truncation reset, and startup seeding from YYYY-MM-DD.log")
+    func rotationTruncationAndDailySeeding() throws {
+        try withTempDirectory { dir in
+            let logPath = dir.appendingPathComponent("log.log").path
+            FileManager.default.createFile(atPath: logPath, contents: Data())
+
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path,
+                logFilePath: logPath,
+                clock: clock,
+                scheduler: scheduler,
+                callbackQueue: nil
+            )
+            watcher.seedForTesting()
+
+            try append("[info] 노티 :: {\"channelId\":\"55501\",\"title\":\"기존방\"}\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+
+            // APFS rename() inode rotation
+            let rotatedNext = dir.appendingPathComponent("log.log.next").path
+            let longPadding = String(repeating: "a", count: 250)
+            let rotatedContent = "[info] # \(longPadding)\n[info] 노티 :: {\"channelId\":\"55502\",\"title\":\"회전방\"}\n"
+            try rotatedContent.write(toFile: rotatedNext, atomically: false, encoding: .utf8)
+            #expect(rename(rotatedNext, logPath) == 0)
+
+            watcher.readIncrementalForTesting(emitEvents: true)
+            // PARITY_MATRIX §1.8 L749
+            #expect(watcher.lookupChannelId(forTitle: "회전방") == "55502")
+
+            // File truncation (size < offset)
+            let shrunkContent = "[info] 노티 :: {\"channelId\":\"55503\",\"title\":\"축소방\"}\n"
+            let fh = try #require(FileHandle(forWritingAtPath: logPath))
+            try fh.truncate(atOffset: 0)
+            try fh.write(contentsOf: Data(shrunkContent.utf8))
+            try fh.close()
+
+            watcher.readIncrementalForTesting(emitEvents: true)
+            // PARITY_MATRIX §1.8 L759
+            #expect(watcher.lookupChannelId(forTitle: "축소방") == "55503")
+
+            // Startup seeding from newest YYYY-MM-DD.log
+            try withTempDirectory { seedDir in
+                let dailyPath = seedDir.appendingPathComponent("2026-12-01.log").path
+                try "[info] 노티 :: {\"channelId\":\"55509\",\"title\":\"어제대화방\"}\n"
+                    .write(toFile: dailyPath, atomically: true, encoding: .utf8)
+
+                let settings = InMemorySettingsStore()
+                let seedWatcher = DoorayLogWatcher(
+                    logDirPath: seedDir.path,
+                    logFilePath: seedDir.appendingPathComponent("log.log").path,
+                    clock: clock,
+                    scheduler: scheduler,
+                    settingsStore: settings,
+                    callbackQueue: nil
+                )
+                seedWatcher.seedForTesting()
+                // PARITY_MATRIX §1.8 L769
+                #expect(seedWatcher.lookupChannelId(forTitle: "어제대화방") == "55509")
+                #expect(settings.load().cachedTitleToChannelId["어제대화방"] == "55509")
+            }
+        }
+    }
+
+    @Test("1 MB partial buffer cap, 500-entry title prune keeping Dooray! News, and 200-entry read prune")
+    func bufferCapAndPrunes() throws {
+        try withTempDirectory { dir in
+            let logPath = dir.appendingPathComponent("log.log").path
+            FileManager.default.createFile(atPath: logPath, contents: Data())
+
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let settings = InMemorySettingsStore()
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path,
+                logFilePath: logPath,
+                clock: clock,
+                scheduler: scheduler,
+                settingsStore: settings,
+                callbackQueue: nil
+            )
+            watcher.seedForTesting()
+
+            // 1. Over-1MB line without newline is dropped cleanly without poisoning subsequent valid lines
+            let oversized = Data(repeating: 0x41, count: 1_048_577)
+            try appendData(oversized, to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+            try append("\n[info] 노티 :: {\"channelId\":\"77701\",\"title\":\"오버플로우이후방\"}\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+            #expect(watcher.lookupChannelId(forTitle: "오버플로우이후방") == "77701")
+
+            // 2. 500-entry title cache prune preserves "Dooray! News" even if oldest
+            try append("[info] 노티 :: {\"channelId\":\"10000\",\"title\":\"Dooray! News\"}\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+            for idx in 1...520 {
+                clock.advance(by: 1)
+                try append("[info] 노티 :: {\"channelId\":\"\(20_000 + idx)\",\"title\":\"채널-\(idx)\"}\n", to: logPath)
+            }
+            watcher.readIncrementalForTesting(emitEvents: true)
+            #expect(watcher.lookupChannelId(forTitle: "Dooray! News") == "10000")
+            #expect(watcher.lookupChannelId(forTitle: "채널-1") == nil)
+            #expect(watcher.lookupChannelId(forTitle: "채널-520") == "20520")
+            #expect(settings.load().cachedTitleToChannelId.count == 500)
+
+            // 3. 200-entry / 12h lastReadAtByChannel prune
+            let oldTime = clock.now()
+            watcher.recordSimulatedRead(channelId: "90001")
+            clock.advance(by: 43_201) // > 12h
+            for idx in 1...205 {
+                try append("[info] TenantDataStore.data :: Set\n\"\" -> \"\(80_000 + idx)\"\n", to: logPath)
+                watcher.readIncrementalForTesting(emitEvents: true)
+            }
+            #expect(!watcher.isAlreadyRead(channelId: "90001", title: "없는방", deliveredDate: oldTime))
+            #expect(watcher.isAlreadyRead(channelId: "80205", title: "없는방", deliveredDate: clock.now()))
+        }
+    }
+}

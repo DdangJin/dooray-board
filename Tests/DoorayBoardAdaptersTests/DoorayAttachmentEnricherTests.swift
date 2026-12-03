@@ -1,0 +1,489 @@
+import DoorayBoardAdapters
+import DoorayBoardCore
+import Foundation
+import Testing
+
+@Suite("DoorayAttachmentEnricher Parity & Offline HTTP")
+struct DoorayAttachmentEnricherTests {
+    private struct StubDeepLinkResolver: DeepLinkResolverPort {
+        let apiHost: String?
+        func buildChannelURL(channelId: String?, memberId: String?) -> URL? { nil }
+    }
+
+    @Test("candidateCookieHosts handles dooray SSO, private multi-level, public suffix block, nil and invalid hosts")
+    func candidateCookieHosts() {
+        // PARITY_MATRIX §1.3 L188-208 (7 assertions)
+        #expect(
+            DoorayAttachmentEnricher.candidateCookieHosts(for: "acme.dooray.com")
+                == [".acme.dooray.com", "acme.dooray.com", ".dooray.com"]
+        )
+        #expect(
+            DoorayAttachmentEnricher.candidateCookieHosts(for: "beta.gov-dooray.com")
+                == [".beta.gov-dooray.com", "beta.gov-dooray.com", ".gov-dooray.com"]
+        )
+        #expect(
+            DoorayAttachmentEnricher.candidateCookieHosts(for: "chat.corp.example.com")
+                == [".chat.corp.example.com", "chat.corp.example.com", ".corp.example.com", ".example.com"]
+        )
+        let coKrHosts = DoorayAttachmentEnricher.candidateCookieHosts(for: "chat.corp.co.kr")
+        #expect(coKrHosts.contains(".corp.co.kr"))
+        #expect(!coKrHosts.contains(".co.kr"))
+        #expect(DoorayAttachmentEnricher.candidateCookieHosts(for: nil).isEmpty)
+        #expect(DoorayAttachmentEnricher.candidateCookieHosts(for: "bad host!").isEmpty)
+    }
+
+    @Test("extractAttachment handles fields, pretext, fallback, mention normalization, extraCount, and whitespace-only")
+    func extractAttachmentParity() {
+        let enricher = DoorayAttachmentEnricher()
+
+        // PARITY_MATRIX §1.10 L894-898 (5 assertions)
+        let multiLog: [String: Any] = [
+            "attachments": [
+                [
+                    "title": "플랫폼개발팀/412: v1.9.0 릴리즈",
+                    "text": "[@김개발](dooray://1/members/2) 승인 요청\n\n확인 부탁",
+                    "titleLink": "https://example.dooray.com/project/tasks/412",
+                    "color": "#ff9f0a",
+                ],
+                ["title": "두 번째 첨부", "text": "설명"],
+                ["fallback": "세 번째 첨부"],
+            ],
+        ]
+        let attMulti = enricher.extractAttachment(from: multiLog)
+        #expect(attMulti?.title == "플랫폼개발팀/412: v1.9.0 릴리즈")
+        #expect(attMulti?.text == "@김개발 승인 요청\n\n확인 부탁")
+        #expect(attMulti?.titleLink == "https://example.dooray.com/project/tasks/412")
+        #expect(attMulti?.colorHex == "#ff9f0a")
+        #expect(attMulti?.extraCount == 2)
+
+        // PARITY_MATRIX §1.10 L913-922 (4 assertions)
+        let fieldsLog: [String: Any] = [
+            "attachments": [
+                [
+                    "pretext": "배포 파이프라인 결과",
+                    "fields": [
+                        ["title": "상태", "value": "성공"],
+                        ["title": "", "value": "배포 완료"],
+                    ],
+                ],
+            ],
+        ]
+        let attFields = enricher.extractAttachment(from: fieldsLog)
+        #expect(attFields?.title == "배포 파이프라인 결과")
+        #expect(attFields?.text == "상태: 성공\n배포 완료")
+
+        let fallbackLog: [String: Any] = [
+            "attachments": [
+                ["fallback": "  Jenkins Job #99 passed  "],
+            ],
+        ]
+        #expect(enricher.extractAttachment(from: fallbackLog)?.text == "Jenkins Job #99 passed")
+        #expect(enricher.extractAttachment(from: ["attachments": [["title": "   ", "text": ""]]]) == nil)
+    }
+
+    @Test("matchAttachment honors 120s window, normalized mention match, 15s empty-text fallback, and mismatch rejection")
+    func matchAttachmentParity() {
+        let enricher = DoorayAttachmentEnricher()
+        let baseTime = Date(timeIntervalSince1970: 1_800_000_000)
+        let baseMs = baseTime.timeIntervalSince1970 * 1000.0
+
+        let logs: [[String: Any]] = [
+            [
+                "sentAt": baseMs - 60_000.0,
+                "text": "[@김개발](dooray://1/members/2) 프로덕션 배포 확인",
+                "attachments": [["title": "배포 승인", "text": "확인 요청"]],
+            ],
+            [
+                "sentAt": baseMs - 4_000.0,
+                "text": "",
+                "attachments": [["title": "빈 본문 첨부", "text": "타임스탬프 폴백"]],
+            ],
+            [
+                "sentAt": baseMs - 3_000.0,
+                "text": "빌드 성공 로그",
+                "attachments": [["title": "잘못된 매칭", "text": "이건 붙으면 안 됨"]],
+            ],
+        ]
+
+        // PARITY_MATRIX §1.10 L946-969 (4 assertions)
+        let notifMentionMatch = DoorayNotification(
+            recId: 1,
+            title: "Dooray! News",
+            subtitle: nil,
+            body: "Dooray! News: @김개발 프로덕션 배포 확인",
+            sender: "Dooray! News",
+            cleanBody: "@김개발 프로덕션 배포 확인",
+            priority: .bot,
+            deliveredDate: baseTime,
+            isTest: false
+        )
+        #expect(enricher.matchAttachment(in: logs, for: notifMentionMatch)?.title == "배포 승인")
+
+        let expiredOnlyLogs: [[String: Any]] = [
+            [
+                "sentAt": baseMs - 180_000.0,
+                "text": "오래된 로그",
+                "attachments": [["title": "180초 이전", "text": "만료"]],
+            ],
+        ]
+        let notifTooOld = DoorayNotification(
+            recId: 2,
+            title: "Dooray! News",
+            subtitle: nil,
+            body: "오래된 로그",
+            cleanBody: "오래된 로그",
+            priority: .bot,
+            deliveredDate: baseTime,
+            isTest: false
+        )
+        #expect(enricher.matchAttachment(in: expiredOnlyLogs, for: notifTooOld) == nil)
+
+        let notifForEmptyLogText = DoorayNotification(
+            recId: 3,
+            title: "GitHub Bot",
+            subtitle: nil,
+            body: "새 이벤트 알림",
+            cleanBody: "새 이벤트 알림",
+            priority: .bot,
+            deliveredDate: baseTime,
+            isTest: false
+        )
+        #expect(enricher.matchAttachment(in: logs, for: notifForEmptyLogText)?.title == "빈 본문 첨부")
+
+        let notifMismatchedNonEmpty = DoorayNotification(
+            recId: 4,
+            title: "GitHub Bot",
+            subtitle: nil,
+            body: "완전히 다른 메시지",
+            cleanBody: "완전히 다른 메시지",
+            priority: .bot,
+            deliveredDate: baseTime,
+            isTest: false
+        )
+        let onlyNonEmptyLogs: [[String: Any]] = [
+            [
+                "sentAt": baseMs - 3_000.0,
+                "text": "빌드 성공 로그",
+                "attachments": [["title": "잘못된 매칭", "text": "이건 붙으면 안 됨"]],
+            ],
+        ]
+        #expect(enricher.matchAttachment(in: onlyNonEmptyLogs, for: notifMismatchedNonEmpty) == nil)
+    }
+
+    @Test("In-memory SQLite cookie lookup supports SSO parent fallback, exact-host priority, domain isolation, and 0 temp files")
+    func cookieLookupParityAndZeroTempFiles() throws {
+        try withTempDirectory { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies (host_key, name, value, last_access_utc, creation_utc) VALUES ('.dooray.com', 'SESSION', 'sso-parent-token', 200, 100);")
+            }
+
+            let logger = StubLogger()
+            let ssoEnricher = DoorayAttachmentEnricher(cookieDBPath: cookieDB, logger: logger)
+            // PARITY_MATRIX §1.10 L983-986 (4 assertions)
+            #expect(ssoEnricher.readSessionCookieForTesting(host: "alpha.dooray.com") == "sso-parent-token")
+            #expect(ssoEnricher.readSessionCookieForTesting(host: "beta.dooray.com") == "sso-parent-token")
+            #expect(ssoEnricher.readSessionCookieForTesting(host: "unrelated.example.org") == nil)
+            #expect(ssoEnricher.readSessionCookieForTesting(host: nil) == nil)
+
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "INSERT INTO cookies (host_key, name, value, last_access_utc, creation_utc) VALUES ('.alpha.dooray.com', 'SESSION', 'tenant-exact-token', 150, 100);")
+            }
+            let freshEnricher = DoorayAttachmentEnricher(cookieDBPath: cookieDB, logger: logger)
+            // PARITY_MATRIX §1.10 L992-993 (2 assertions)
+            #expect(freshEnricher.readSessionCookieForTesting(host: "alpha.dooray.com") == "tenant-exact-token")
+            #expect(freshEnricher.readSessionCookieForTesting(host: "beta.dooray.com") == "sso-parent-token")
+
+            // Zero temp files written beside Cookies
+            let contents = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+            #expect(contents == ["Cookies"])
+            // SESSION cookie value NEVER appears in logs
+            #expect(!logger.messages.contains { $0.contains("sso-parent-token") || $0.contains("tenant-exact-token") })
+        }
+    }
+
+    @Test("Offline HTTP 200, 302 redirect cache invalidation, 401/403 cache invalidation, and 1.0s retry via StubURLProtocol")
+    func offlineHTTPFlowsAndRetry() async throws {
+        try await withTempDirectoryAsync { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies (host_key, name, value, last_access_utc, creation_utc) VALUES ('.dooray.com', 'SESSION', 'secret-token-v1', 100, 100);")
+            }
+
+            let host = "mock-\(UUID().uuidString.lowercased()).dooray.com"
+            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+            let scheduler = FakeScheduler(clock: clock)
+            let logger = StubLogger()
+
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config, delegate: NoRedirectTestDelegate(), delegateQueue: nil)
+            defer {
+                session.invalidateAndCancel()
+                StubURLProtocol.unregister(host: host)
+            }
+
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB,
+                deepLinkResolver: StubDeepLinkResolver(apiHost: host),
+                session: session,
+                clock: clock,
+                scheduler: scheduler,
+                logger: logger,
+                callbackQueue: nil
+            )
+
+            final class MockServerState: @unchecked Sendable {
+                private let lock = NSLock()
+                private var _phase = 0
+                private var _seenCookies: [String] = []
+
+                func setPhase(_ value: Int) {
+                    lock.withLock { _phase = value }
+                }
+
+                func nextRequest(cookieHeader: String) -> Int {
+                    lock.withLock {
+                        _seenCookies.append(cookieHeader)
+                        let current = _phase
+                        if current == 0 { _phase = 1 }
+                        return current
+                    }
+                }
+
+                func seenCookies() -> [String] {
+                    lock.withLock { _seenCookies }
+                }
+            }
+
+            let baseTime = clock.now()
+            let baseMs = baseTime.timeIntervalSince1970 * 1000.0
+            let serverState = MockServerState()
+
+            StubURLProtocol.register(host: host) { request in
+                let cookieHeader = request.value(forHTTPHeaderField: "Cookie") ?? ""
+                let currentPhase = serverState.nextRequest(cookieHeader: cookieHeader)
+
+                let url = request.url!
+                switch currentPhase {
+                case 0:
+                    // First attempt returns unmatched log; 1.0s retry returns matched log (HTTP 200)
+                    let emptyPayload = "{\"result\":{\"content\":{\"logs\":[]}}}"
+                    return (
+                        HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!,
+                        Data(emptyPayload.utf8)
+                    )
+                case 1:
+                    let matchedObj: [String: Any] = [
+                        "result": [
+                            "content": [
+                                "logs": [
+                                    [
+                                        "sentAt": baseMs,
+                                        "text": "배포 완료",
+                                        "attachments": [["title": "릴리즈 #1", "text": "성공"]],
+                                    ],
+                                ],
+                            ],
+                        ],
+                    ]
+                    let data = try JSONSerialization.data(withJSONObject: matchedObj)
+                    return (
+                        HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!,
+                        data
+                    )
+                case 2:
+                    // 302 redirect blocked by NoRedirectTestDelegate -> invalidates cache and refreshes cookie from DB
+                    if cookieHeader == "SESSION=secret-token-v1" {
+                        withTempSQLiteDB(at: cookieDB) { db in
+                            execSQLite(db, "UPDATE cookies SET value = 'secret-token-v2';")
+                        }
+                        return (
+                            HTTPURLResponse(url: url, statusCode: 302, httpVersion: "HTTP/1.1", headerFields: ["Location": "https://login.example.invalid"])!,
+                            Data()
+                        )
+                    }
+                    let okObj: [String: Any] = [
+                        "result": [
+                            "content": [
+                                "logs": [
+                                    [
+                                        "sentAt": baseMs,
+                                        "text": "리다이렉트 복구",
+                                        "attachments": [["title": "복구 첨부", "text": "토큰 v2"]],
+                                    ],
+                                ],
+                            ],
+                        ],
+                    ]
+                    return (
+                        HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!,
+                        try JSONSerialization.data(withJSONObject: okObj)
+                    )
+                case 3:
+                    // 401 unauthorized invalidates cached cookie and returns nil when DB cookie unchanged
+                    return (
+                        HTTPURLResponse(url: url, statusCode: 401, httpVersion: "HTTP/1.1", headerFields: nil)!,
+                        Data()
+                    )
+                default:
+                    // 403 forbidden invalidates cached cookie as well
+                    return (
+                        HTTPURLResponse(url: url, statusCode: 403, httpVersion: "HTTP/1.1", headerFields: nil)!,
+                        Data()
+                    )
+                }
+            }
+
+            // 1. HTTP 200 + 1.0s retry via FakeScheduler
+            let notif1 = DoorayNotification(
+                recId: 10,
+                title: "Dooray! News",
+                subtitle: nil,
+                body: "배포 완료",
+                cleanBody: "배포 완료",
+                priority: .bot,
+                deliveredDate: baseTime,
+                isTest: false,
+                channelId: "55501"
+            )
+            #expect(enricher.shouldEnrich(notif1))
+
+            let retryResult: NotificationAttachment? = await withCheckedContinuation { cont in
+                enricher.enrich(notification: notif1, channelId: "55501") { _, att in
+                    cont.resume(returning: att)
+                }
+                // Wait until attempt 1 completes and schedules its 1.0s retry, then advance FakeScheduler.
+                Task.detached {
+                    for _ in 0..<200 {
+                        if enricher.hasPendingRetryForTesting { break }
+                        try? await Task.sleep(nanoseconds: 5_000_000)
+                    }
+                    scheduler.advance(by: 1.0)
+                }
+            }
+            #expect(retryResult?.title == "릴리즈 #1")
+
+            // 2. HTTP 302 invalidates cached v1 cookie and immediately retries with fresh v2 cookie
+            serverState.setPhase(2)
+            let notif2 = DoorayNotification(
+                recId: 11,
+                title: "GitHub Bot",
+                subtitle: nil,
+                body: "리다이렉트 복구",
+                cleanBody: "리다이렉트 복구",
+                priority: .bot,
+                deliveredDate: baseTime,
+                isTest: false,
+                channelId: "55501"
+            )
+            let redirectRecovered: NotificationAttachment? = await withCheckedContinuation { cont in
+                enricher.enrich(notification: notif2, channelId: "55501") { _, att in
+                    cont.resume(returning: att)
+                }
+            }
+            #expect(redirectRecovered?.title == "복구 첨부")
+            let cookiesSnapshot = serverState.seenCookies()
+            #expect(cookiesSnapshot.contains("SESSION=secret-token-v1"))
+            #expect(cookiesSnapshot.contains("SESSION=secret-token-v2"))
+
+            // 3. HTTP 401 and 403 invalidate cache; probeLatestAttachment returns nil
+            serverState.setPhase(3)
+            let probe401 = enricher.probeLatestAttachment(channelId: "55501")
+            #expect(probe401 == nil)
+            #expect(enricher.hasCachedCookieForTesting == false)
+
+            serverState.setPhase(4)
+            let probe403 = enricher.probeLatestAttachment(channelId: "55501")
+            #expect(probe403 == nil)
+            #expect(enricher.hasCachedCookieForTesting == false)
+
+            // 4. Memory pressure purge clears cookie cache cleanly
+            #expect(enricher.readSessionCookieForTesting(host: host) == "secret-token-v2")
+            #expect(enricher.hasCachedCookieForTesting == true)
+            enricher.purgeCachesOnMemoryPressure(critical: true)
+            #expect(enricher.hasCachedCookieForTesting == false)
+
+            // 5. Security invariant: SESSION token NEVER logged
+            #expect(!logger.messages.contains { $0.contains("secret-token-v1") || $0.contains("secret-token-v2") })
+        }
+    }
+
+    @Test("attemptedIds caps at 300 FIFO and critical memory pressure trims to 100")
+    func attemptedIdsCapAndMemoryTrim() async throws {
+        try await withTempDirectoryAsync { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies (host_key, name, value, last_access_utc, creation_utc) VALUES ('.dooray.com', 'SESSION', 'cap-token', 100, 100);")
+            }
+
+            let host = "mock-cap-\(UUID().uuidString.lowercased()).dooray.com"
+            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+            let baseMs = clock.now().timeIntervalSince1970 * 1000.0
+            let scheduler = FakeScheduler(clock: clock)
+
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config, delegate: NoRedirectTestDelegate(), delegateQueue: nil)
+            defer {
+                session.invalidateAndCancel()
+                StubURLProtocol.unregister(host: host)
+            }
+
+            StubURLProtocol.register(host: host) { request in
+                let payload: [String: Any] = [
+                    "result": [
+                        "content": [
+                            "logs": [
+                                [
+                                    "sentAt": baseMs,
+                                    "text": "캡 테스트",
+                                    "attachments": [["title": "캡 첨부", "text": "ok"]],
+                                ],
+                            ],
+                        ],
+                    ],
+                ]
+                return (
+                    HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!,
+                    try JSONSerialization.data(withJSONObject: payload)
+                )
+            }
+
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB,
+                deepLinkResolver: StubDeepLinkResolver(apiHost: host),
+                session: session,
+                clock: clock,
+                scheduler: scheduler,
+                callbackQueue: nil
+            )
+
+            for i in 1...305 {
+                let notif = DoorayNotification(
+                    recId: Int64(i),
+                    title: "Dooray! News",
+                    subtitle: nil,
+                    body: "캡 테스트",
+                    cleanBody: "캡 테스트",
+                    priority: .bot,
+                    deliveredDate: clock.now(),
+                    isTest: false,
+                    channelId: "55501"
+                )
+                let _: NotificationAttachment? = await withCheckedContinuation { cont in
+                    enricher.enrich(notification: notif, channelId: "55501") { _, att in
+                        cont.resume(returning: att)
+                    }
+                }
+            }
+
+            #expect(enricher.attemptedCountForTesting == 300)
+            enricher.purgeCachesOnMemoryPressure(critical: true)
+            #expect(enricher.attemptedCountForTesting == 100)
+        }
+    }
+}

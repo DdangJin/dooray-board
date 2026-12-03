@@ -1,3 +1,4 @@
+import DoorayBoardCore
 import Foundation
 import SQLite3
 
@@ -7,6 +8,14 @@ func withTempDirectory(_ body: (URL) throws -> Void) throws {
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
     try body(dir)
+}
+
+func withTempDirectoryAsync(_ body: (URL) async throws -> Void) async throws {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("doorayboard-test-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try await body(dir)
 }
 
 func withTempSQLiteDB(at path: String, _ body: (OpaquePointer) -> Void) {
@@ -22,6 +31,236 @@ func withTempSQLiteDB(at path: String, _ body: (OpaquePointer) -> Void) {
 
 func execSQLite(_ db: OpaquePointer, _ sql: String) {
     _ = sqlite3_exec(db, sql, nil, nil, nil)
+}
+
+func makeNotifPlist(title: String, subtitle: String, body: String) -> Data {
+    let payload: [String: Any] = [
+        "req": [
+            "titl": title,
+            "subt": subtitle,
+            "body": body,
+        ],
+    ]
+    return (try? PropertyListSerialization.data(fromPropertyList: payload, format: .binary, options: 0)) ?? Data()
+}
+
+func insertTestRecord(
+    _ db: OpaquePointer,
+    recId: Int64,
+    appId: Int64,
+    deliveredDate: Date,
+    data: Data
+) {
+    let sql = "INSERT INTO record (rec_id, app_id, delivered_date, data) VALUES (?, ?, ?, ?)"
+    var stmt: OpaquePointer?
+    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
+    defer { sqlite3_finalize(stmt) }
+    sqlite3_bind_int64(stmt, 1, recId)
+    sqlite3_bind_int64(stmt, 2, appId)
+    sqlite3_bind_double(stmt, 3, deliveredDate.timeIntervalSinceReferenceDate)
+    _ = data.withUnsafeBytes { rawBuf in
+        sqlite3_bind_blob(stmt, 4, rawBuf.baseAddress, Int32(data.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+    }
+    _ = sqlite3_step(stmt)
+}
+
+final class FakeClock: @unchecked Sendable, ClockPort {
+    private let lock = NSLock()
+    private var currentDate: Date
+
+    init(initialDate: Date = Date(timeIntervalSince1970: 1_796_173_200)) {
+        self.currentDate = initialDate
+    }
+
+    func now() -> Date {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentDate
+    }
+
+    func advance(by seconds: TimeInterval) {
+        lock.lock()
+        currentDate = currentDate.addingTimeInterval(seconds)
+        lock.unlock()
+    }
+
+    func set(_ date: Date) {
+        lock.lock()
+        currentDate = date
+        lock.unlock()
+    }
+}
+
+final class FakeScheduler: @unchecked Sendable, SchedulerPort {
+    private final class Token: @unchecked Sendable, SchedulerToken {
+        private let onCancel: @Sendable () -> Void
+
+        init(onCancel: @escaping @Sendable () -> Void) {
+            self.onCancel = onCancel
+        }
+
+        func cancel() {
+            onCancel()
+        }
+    }
+
+    struct Entry: Sendable {
+        let id: UUID
+        var fireAt: Date
+        let interval: TimeInterval?
+        let action: @Sendable () -> Void
+        var isCancelled: Bool
+    }
+
+    private let lock = NSLock()
+    private let clock: FakeClock
+    private var entries: [Entry] = []
+    private var _repeatingIntervals: [TimeInterval] = []
+
+    init(clock: FakeClock) {
+        self.clock = clock
+    }
+
+    var repeatingIntervals: [TimeInterval] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _repeatingIntervals
+    }
+
+    @discardableResult
+    func scheduleOnce(
+        after delay: TimeInterval,
+        action: @escaping @Sendable () -> Void
+    ) -> any SchedulerToken {
+        let id = UUID()
+        let entry = Entry(
+            id: id,
+            fireAt: clock.now().addingTimeInterval(max(0, delay)),
+            interval: nil,
+            action: action,
+            isCancelled: false
+        )
+        lock.lock()
+        entries.append(entry)
+        lock.unlock()
+        return Token { [weak self] in
+            self?.cancel(id: id)
+        }
+    }
+
+    @discardableResult
+    func scheduleRepeating(
+        interval: TimeInterval,
+        action: @escaping @Sendable () -> Void
+    ) -> any SchedulerToken {
+        let id = UUID()
+        let clamped = max(0.01, interval)
+        let entry = Entry(
+            id: id,
+            fireAt: clock.now().addingTimeInterval(clamped),
+            interval: clamped,
+            action: action,
+            isCancelled: false
+        )
+        lock.lock()
+        entries.append(entry)
+        _repeatingIntervals.append(clamped)
+        lock.unlock()
+        return Token { [weak self] in
+            self?.cancel(id: id)
+        }
+    }
+
+    var pendingCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.filter { !$0.isCancelled }.count
+    }
+
+    func advance(by seconds: TimeInterval) {
+        let target = clock.now().addingTimeInterval(seconds)
+        advance(to: target)
+    }
+
+    func advance(to targetDate: Date) {
+        while true {
+            lock.lock()
+            let nextIndex = entries.indices
+                .filter { !entries[$0].isCancelled && entries[$0].fireAt <= targetDate }
+                .min(by: { entries[$0].fireAt < entries[$1].fireAt })
+            guard let idx = nextIndex else {
+                lock.unlock()
+                break
+            }
+            let item = entries[idx]
+            if let interval = item.interval {
+                entries[idx].fireAt = item.fireAt.addingTimeInterval(interval)
+            } else {
+                entries[idx].isCancelled = true
+            }
+            let fireTime = item.fireAt
+            lock.unlock()
+
+            clock.set(fireTime)
+            item.action()
+        }
+        clock.set(targetDate)
+    }
+
+    private func cancel(id: UUID) {
+        lock.lock()
+        if let idx = entries.firstIndex(where: { $0.id == id }) {
+            entries[idx].isCancelled = true
+        }
+        lock.unlock()
+    }
+}
+
+final class InMemorySettingsStore: @unchecked Sendable, SettingsStorePort {
+    private let lock = NSLock()
+    private var snapshot: SettingsSnapshot
+
+    init(initial: SettingsSnapshot = SettingsSnapshot()) {
+        self.snapshot = initial
+    }
+
+    func load() -> SettingsSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return snapshot
+    }
+
+    func save(_ snapshot: SettingsSnapshot) {
+        lock.lock()
+        self.snapshot = snapshot
+        lock.unlock()
+    }
+
+    @discardableResult
+    func update(_ mutate: (inout SettingsSnapshot) -> Void) -> SettingsSnapshot {
+        lock.lock()
+        mutate(&snapshot)
+        let copy = snapshot
+        lock.unlock()
+        return copy
+    }
+}
+
+final class StubLogger: @unchecked Sendable, LoggerPort {
+    private let lock = NSLock()
+    private var entries: [String] = []
+
+    func log(_ message: String) {
+        lock.lock()
+        entries.append(message)
+        lock.unlock()
+    }
+
+    var messages: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries
+    }
 }
 
 func makeIsolatedUserDefaults() -> (suiteName: String, defaults: UserDefaults) {

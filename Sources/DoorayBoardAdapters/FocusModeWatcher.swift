@@ -1,0 +1,237 @@
+import Darwin
+import DoorayBoardCore
+import Foundation
+
+public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
+    private let dndDirPath: String
+    private let assertionsPath: String
+    private let clock: any ClockPort
+    private let scheduler: any SchedulerPort
+    private let logger: (any LoggerPort)?
+    private let callbackQueue: DispatchQueue?
+
+    private let focusQueue = DispatchQueue(label: "io.github.ddangjin.dooray-board.focus", qos: .utility)
+    private lazy var dirMonitor = DirectoryEventMonitor(
+        path: dndDirPath,
+        queue: focusQueue,
+        onEvent: { [weak self] in
+            self?.checkNowLocked()
+        }
+    )
+
+    private var expiryToken: (any SchedulerToken)?
+    private var parseRetryToken: (any SchedulerToken)?
+    private var isRunning = false
+    private var hasConfirmedInitialState = false
+
+    private let stateLock = NSLock()
+    private var _isFocusActive = false
+    private var _onFocusStateChanged: ((Bool) -> Void)?
+
+    public var isFocusActive: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _isFocusActive
+    }
+
+    public var onFocusStateChanged: ((Bool) -> Void)? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _onFocusStateChanged
+        }
+        set {
+            stateLock.lock()
+            _onFocusStateChanged = newValue
+            stateLock.unlock()
+        }
+    }
+
+    public init(
+        dndDirPath: String = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.dndDirRelativePath),
+        assertionsPath: String = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.dndAssertionsRelativePath),
+        clock: any ClockPort = SystemClock(),
+        scheduler: (any SchedulerPort)? = nil,
+        logger: (any LoggerPort)? = nil,
+        callbackQueue: DispatchQueue? = .main
+    ) {
+        self.dndDirPath = dndDirPath
+        self.assertionsPath = assertionsPath
+        self.clock = clock
+        self.callbackQueue = callbackQueue
+        self.logger = logger
+        self.scheduler = scheduler ?? DispatchScheduler(queue: focusQueue)
+    }
+
+    deinit {
+        stop()
+    }
+
+    public static func parseAssertionsData(_ data: Data, now: Date = Date()) -> FocusReadResult {
+        let nowRef = now.timeIntervalSinceReferenceDate
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return .transientParseError
+        }
+        let dataArr = json["data"] as? [[String: Any]] ?? []
+        var active = false
+        var earliestEndRef: Double?
+        for entry in dataArr {
+            guard let records = entry["storeAssertionRecords"] as? [[String: Any]] else { continue }
+            for rec in records {
+                let details = rec["assertionDetails"] as? [String: Any]
+                if let endNum = details?["assertionDetailsUserVisibleEndDate"] as? NSNumber {
+                    let endRef = endNum.doubleValue
+                    if endRef > nowRef {
+                        active = true
+                        if earliestEndRef == nil || endRef < earliestEndRef! {
+                            earliestEndRef = endRef
+                        }
+                    }
+                } else {
+                    active = true
+                }
+            }
+        }
+        guard active else { return .inactive }
+        return .active(endDate: earliestEndRef.map { Date(timeIntervalSinceReferenceDate: $0) })
+    }
+
+    public static func readFocusState(at path: String, now: Date = Date()) -> FocusReadResult {
+        let url = URL(fileURLWithPath: path)
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch let err as NSError {
+            if (err.domain == NSCocoaErrorDomain && err.code == NSFileReadNoSuchFileError)
+                || (err.domain == NSPOSIXErrorDomain && err.code == Int(ENOENT)) {
+                return .inactive
+            }
+            if (err.domain == NSCocoaErrorDomain && err.code == NSFileReadNoPermissionError)
+                || (err.domain == NSPOSIXErrorDomain && (err.code == Int(EPERM) || err.code == Int(EACCES))) {
+                return .noAccess
+            }
+            return .transientParseError
+        }
+        return parseAssertionsData(data, now: now)
+    }
+
+    public func start() {
+        focusQueue.async { [weak self] in
+            guard let self else { return }
+            self.isRunning = true
+            self.checkNowLocked()
+            self.dirMonitor.start()
+        }
+    }
+
+    public func startForTesting() {
+        focusQueue.sync {
+            self.isRunning = true
+            self.checkNowLocked()
+            self.dirMonitor.start()
+        }
+    }
+
+    public func stop() {
+        focusQueue.sync {
+            isRunning = false
+            parseRetryToken?.cancel()
+            parseRetryToken = nil
+            expiryToken?.cancel()
+            expiryToken = nil
+            dirMonitor.stop()
+        }
+    }
+
+    public func checkNow() {
+        focusQueue.async { [weak self] in
+            self?.checkNowLocked()
+        }
+    }
+
+    public func checkNowForTesting() {
+        focusQueue.sync {
+            self.checkNowLocked()
+        }
+    }
+
+    public func syncForTesting() {
+        focusQueue.sync {}
+    }
+
+    private func scheduleExpiryTimerLocked(for endDate: Date?) {
+        expiryToken?.cancel()
+        expiryToken = nil
+        guard isRunning, let endDate else { return }
+        let delay = max(0.2, endDate.timeIntervalSince(clock.now()) + 0.5)
+        expiryToken = scheduler.scheduleOnce(after: delay) { [weak self] in
+            self?.focusQueue.async {
+                self?.checkNowLocked()
+            }
+        }
+    }
+
+    private func checkNowLocked(allowRetry: Bool = true) {
+        guard isRunning else { return }
+        if !dirMonitor.isWatching {
+            dirMonitor.ensureWatching()
+        }
+        let state = Self.readFocusState(at: assertionsPath, now: clock.now())
+        let active: Bool
+        var confirmedRead = false
+        switch state {
+        case .active(let endDate):
+            parseRetryToken?.cancel()
+            parseRetryToken = nil
+            scheduleExpiryTimerLocked(for: endDate)
+            active = true
+            confirmedRead = true
+        case .inactive:
+            parseRetryToken?.cancel()
+            parseRetryToken = nil
+            scheduleExpiryTimerLocked(for: nil)
+            active = false
+            confirmedRead = true
+        case .noAccess:
+            parseRetryToken?.cancel()
+            parseRetryToken = nil
+            scheduleExpiryTimerLocked(for: nil)
+            active = false
+        case .transientParseError:
+            if allowRetry && parseRetryToken == nil {
+                parseRetryToken = scheduler.scheduleOnce(after: 0.25) { [weak self] in
+                    self?.focusQueue.async {
+                        guard let self, self.isRunning else { return }
+                        self.parseRetryToken = nil
+                        self.checkNowLocked(allowRetry: false)
+                    }
+                }
+            }
+            return
+        }
+
+        let isFirstConfirmedInactive = confirmedRead && !hasConfirmedInitialState && !active
+        if confirmedRead {
+            hasConfirmedInitialState = true
+        }
+
+        stateLock.lock()
+        let changed = (_isFocusActive != active)
+        _isFocusActive = active
+        let handler = _onFocusStateChanged
+        stateLock.unlock()
+
+        if changed {
+            logger?.log("[focus] macOS Focus state -> \(active ? "ON" : "OFF")")
+        }
+        if changed || isFirstConfirmedInactive, let handler {
+            if let callbackQueue {
+                callbackQueue.async {
+                    handler(active)
+                }
+            } else {
+                handler(active)
+            }
+        }
+    }
+}
