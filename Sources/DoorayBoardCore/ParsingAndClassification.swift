@@ -1,0 +1,395 @@
+import Foundation
+
+// MARK: - Text Normalization & Message Parsing
+
+public enum DoorayTextNormalizer {
+    private static let mentionLinkRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\[(@[^\]]+)\]\(dooray://[^)]+\)"#,
+        options: []
+    )
+
+    public static func normalizeMentions(_ raw: String) -> String {
+        guard let regex = mentionLinkRegex else { return raw }
+        let range = NSRange(raw.startIndex..<raw.endIndex, in: raw)
+        return regex.stringByReplacingMatches(in: raw, options: [], range: range, withTemplate: "$1")
+    }
+}
+
+public enum MessageParser {
+    private static let nonSenderPrefixes: Set<String> = [
+        "re", "fwd", "fw", "todo", "note", "info", "warn", "warning", "error", "http", "https", "url",
+        "참고", "결론", "요약", "질문", "알림", "공지", "안내", "확인", "요청", "공유", "이슈", "주의",
+    ]
+
+    private static let disallowedSenderChars = CharacterSet(charactersIn: "?!/,;\"'\t[]")
+    private static let disallowedDoorayBotSenderChars = CharacterSet(charactersIn: "?/,;\"'\t[]")
+
+    public static func parse(body: String) -> (sender: String?, cleanBody: String) {
+        let normalizedBody = DoorayTextNormalizer.normalizeMentions(body)
+        let rawLines = normalizedBody
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+
+        var sender: String?
+        var bodyLines: [String] = []
+
+        for (index, rawLine) in rawLines.enumerated() {
+            var line = rawLine
+            if index == 0, let extracted = extractSenderPrefix(from: line) {
+                sender = extracted.sender
+                line = extracted.remainder
+            }
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            // Strip markdown code fence lines such as ``` or ```json
+            if trimmed.hasPrefix("```") {
+                continue
+            }
+            if trimmed.isEmpty {
+                if let last = bodyLines.last, !last.isEmpty {
+                    bodyLines.append("")
+                }
+            } else {
+                bodyLines.append(line.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+        }
+
+        while bodyLines.first?.isEmpty == true { bodyLines.removeFirst() }
+        while bodyLines.last?.isEmpty == true { bodyLines.removeLast() }
+
+        let cleaned = bodyLines.joined(separator: "\n")
+        if let sender {
+            return (sender, cleaned)
+        }
+        return (nil, cleaned.isEmpty ? normalizedBody.trimmingCharacters(in: .whitespacesAndNewlines) : cleaned)
+    }
+
+    private static func extractSenderPrefix(from firstLine: String) -> (sender: String, remainder: String)? {
+        guard let colonRange = firstLine.range(of: ": ") else { return nil }
+        let candidate = String(firstLine[..<colonRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+        guard !candidate.isEmpty, candidate.count <= 30 else { return nil }
+        if let firstScalar = candidate.unicodeScalars.first {
+            let leadingDisallowed = CharacterSet.decimalDigits.union(CharacterSet(charactersIn: "-•@#*[>"))
+            if leadingDisallowed.contains(firstScalar) {
+                return nil
+            }
+        }
+        let lower = candidate.lowercased()
+        let disallowedSet = lower.hasPrefix("dooray!") ? disallowedDoorayBotSenderChars : disallowedSenderChars
+        if candidate.unicodeScalars.contains(where: { disallowedSet.contains($0) }) {
+            return nil
+        }
+        if lower.contains("http") || candidate.contains("//") || nonSenderPrefixes.contains(lower) {
+            return nil
+        }
+        // Avoid clock timestamps like "14:00: ..."
+        let digitsAndColons = CharacterSet(charactersIn: "0123456789:")
+        if candidate.unicodeScalars.allSatisfy({ digitsAndColons.contains($0) }) {
+            return nil
+        }
+        let remainder = String(firstLine[colonRange.upperBound...])
+        return (candidate, remainder)
+    }
+}
+
+// MARK: - Mention Highlighting & Classification
+
+public struct MentionHighlighter: MentionRangeMatching, Sendable {
+    public init() {}
+
+    public func matchRanges(in text: String, rule: MentionRule) -> [TextRange] {
+        Self.matchRanges(in: text, rule: rule)
+    }
+
+    public static func matchRanges(in text: String, rule: MentionRule) -> [TextRange] {
+        guard !text.isEmpty else { return [] }
+        var ranges: [TextRange] = []
+
+        for kw in rule.keywords {
+            let trimmed = kw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            var searchStart = text.startIndex
+            while searchStart < text.endIndex,
+                  let found = text.range(of: trimmed, options: [.caseInsensitive], range: searchStart..<text.endIndex) {
+                let nsRange = NSRange(found, in: text)
+                ranges.append(TextRange(utf16Location: nsRange.location, utf16Length: nsRange.length))
+                searchStart = found.upperBound
+            }
+        }
+
+        if rule.includeChannelMention {
+            for token in ["@channel", "@all"] {
+                var searchStart = text.startIndex
+                while searchStart < text.endIndex,
+                      let found = text.range(of: token, options: [.caseInsensitive], range: searchStart..<text.endIndex) {
+                    if isTokenBoundary(text, range: found) {
+                        let nsRange = NSRange(found, in: text)
+                        ranges.append(TextRange(utf16Location: nsRange.location, utf16Length: nsRange.length))
+                    }
+                    searchStart = found.upperBound
+                }
+            }
+        }
+
+        return ranges
+    }
+
+    private static func isEmailOrWordScalar(_ scalar: UnicodeScalar) -> Bool {
+        let v = scalar.value
+        return (v >= 48 && v <= 57)   // 0-9
+            || (v >= 65 && v <= 90)   // A-Z
+            || (v >= 97 && v <= 122)  // a-z
+            || v == 46                // .
+            || v == 95                // _
+            || v == 45                // -
+    }
+
+    private static func isAsciiAlphanumeric(_ scalar: UnicodeScalar) -> Bool {
+        let v = scalar.value
+        return (v >= 48 && v <= 57)   // 0-9
+            || (v >= 65 && v <= 90)   // A-Z
+            || (v >= 97 && v <= 122)  // a-z
+    }
+
+    private static func isTokenBoundary(_ text: String, range: Range<String.Index>) -> Bool {
+        let scalars = text.unicodeScalars
+        let lower = range.lowerBound.samePosition(in: scalars) ?? range.lowerBound
+        let upper = range.upperBound.samePosition(in: scalars) ?? range.upperBound
+
+        if lower > scalars.startIndex {
+            let prevIdx = scalars.index(before: lower)
+            if isEmailOrWordScalar(scalars[prevIdx]) { return false }
+        }
+        if upper < scalars.endIndex {
+            let next = scalars[upper]
+            if next.value == 46 { // '.'
+                let afterDot = scalars.index(after: upper)
+                if afterDot < scalars.endIndex && isAsciiAlphanumeric(scalars[afterDot]) {
+                    return false
+                }
+            } else if isEmailOrWordScalar(next) {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+public extension SettingsSnapshot {
+    var mentionRule: MentionRule {
+        MentionRule(keywords: mentionKeywords, includeChannelMention: includeChannelMention)
+    }
+}
+
+public enum NotificationClassifier {
+    private static let pureBotTitles: Set<String> = [
+        "Dooray! News",
+    ]
+
+    private static let botSenderKeywords: [String] = [
+        "dooray!",
+        "watchdog",
+        "webhook",
+        "github",
+        "gitlab",
+        "jenkins",
+        "grafana",
+        "sentry",
+        "datadog",
+        "pagerduty",
+        "prometheus",
+        "alertmanager",
+    ]
+
+    public static func containsMentionKeyword(in text: String, rule: MentionRule) -> Bool {
+        !MentionHighlighter.matchRanges(in: text, rule: rule).isEmpty
+    }
+
+    public static func isBotLike(title: String, parsedSender: String?) -> Bool {
+        if pureBotTitles.contains(title) {
+            return true
+        }
+        if let sender = parsedSender {
+            let lowerSender = sender.lowercased()
+            if botSenderKeywords.contains(where: { lowerSender == $0 || lowerSender.contains($0) }) {
+                return true
+            }
+            if lowerSender.contains("bot") || lowerSender.contains("alarm") || lowerSender.contains("alert") || lowerSender.contains("notify") || lowerSender.contains("hook") {
+                return true
+            }
+            return false
+        }
+        let lowerTitle = title.lowercased()
+        return lowerTitle.contains("alert") || lowerTitle.contains("alarm") || lowerTitle.contains("watchdog") || lowerTitle.contains("monitoring") || lowerTitle.hasSuffix(" bot")
+    }
+
+    public static func classify(
+        title: String,
+        rawBody: String,
+        parsedSender: String?,
+        rule: MentionRule
+    ) -> PriorityTier {
+        // 1. Direct mention check (highest priority, even inside Dooray! News)
+        if containsMentionKeyword(in: rawBody, rule: rule) {
+            return .mention
+        }
+
+        // 2. Pure bot feeds or bot senders
+        if isBotLike(title: title, parsedSender: parsedSender) {
+            return .bot
+        }
+
+        // 3. Human messages: sender prefix -> group room, no prefix -> 1:1 DM
+        return parsedSender != nil ? .group : .dm
+    }
+
+    public static func makeNotification(
+        id: UUID = UUID(),
+        recId: Int64,
+        title: String,
+        subtitle: String?,
+        body: String,
+        deliveredDate: Date,
+        isTest: Bool,
+        channelId: String? = nil,
+        attachment: NotificationAttachment? = nil,
+        rule: MentionRule
+    ) -> DoorayNotification {
+        let parsed = MessageParser.parse(body: body)
+        var resolvedPriority = classify(
+            title: title,
+            rawBody: parsed.cleanBody,
+            parsedSender: parsed.sender,
+            rule: rule
+        )
+        if let attachment, resolvedPriority != .mention {
+            let combined = [attachment.title ?? "", attachment.text ?? ""].joined(separator: "\n")
+            if containsMentionKeyword(in: combined, rule: rule) {
+                resolvedPriority = .mention
+            }
+        }
+        return DoorayNotification(
+            id: id,
+            recId: recId,
+            title: title,
+            subtitle: subtitle,
+            body: body,
+            sender: parsed.sender,
+            cleanBody: parsed.cleanBody,
+            priority: resolvedPriority,
+            deliveredDate: deliveredDate,
+            isTest: isTest,
+            channelId: channelId,
+            attachment: attachment
+        )
+    }
+
+    public static func shouldEnrich(_ notification: DoorayNotification) -> Bool {
+        guard !notification.isTest,
+              notification.attachment == nil,
+              DeepLinkValidator.isStrictAsciiDigits(notification.channelId) else {
+            return false
+        }
+        return notification.priority == .bot || isBotLike(title: notification.title, parsedSender: notification.sender)
+    }
+}
+
+// MARK: - Deep Link Validation
+
+public enum DeepLinkValidator {
+    public static func sanitizeDomain(_ raw: String?) -> String? {
+        guard var host = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty else {
+            return nil
+        }
+        if host.lowercased().hasPrefix("https://") {
+            host = String(host.dropFirst("https://".count))
+        } else if host.lowercased().hasPrefix("http://") {
+            host = String(host.dropFirst("http://".count))
+        }
+        while host.hasSuffix("/") {
+            host.removeLast()
+        }
+        guard !host.isEmpty, host.contains("."), !host.contains(".."),
+              !host.hasPrefix("."), !host.hasSuffix("."),
+              !host.hasPrefix("-"), !host.hasSuffix("-") else {
+            return nil
+        }
+        let validHostScalars = host.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 48 && v <= 57)   // 0-9
+                || (v >= 65 && v <= 90)   // A-Z
+                || (v >= 97 && v <= 122)  // a-z
+                || v == 46                // .
+                || v == 45                // -
+        }
+        return validHostScalars ? host : nil
+    }
+
+    public static func isStrictAsciiDigits(_ value: String?) -> Bool {
+        guard let value, !value.isEmpty else { return false }
+        return value.unicodeScalars.allSatisfy { $0.value >= 48 && $0.value <= 57 }
+    }
+
+    public static func buildChannelURL(domain: String?, channelId: String?, memberId: String?) -> URL? {
+        guard let sanitizedDomain = sanitizeDomain(domain), !sanitizedDomain.isEmpty,
+              isStrictAsciiDigits(channelId), let chId = channelId,
+              isStrictAsciiDigits(memberId), let memId = memberId else {
+            return nil
+        }
+        return URL(string: "dooray-messenger-pubo://\(sanitizedDomain)/messenger/channel/\(chId)?memberId=\(memId)")
+    }
+}
+
+// MARK: - Contextual Snooze Helper
+
+public enum ContextualSnoozeHelper {
+    public static func options(now: Date, calendar: Calendar) -> [(title: String, duration: TimeInterval)] {
+        var result: [(title: String, duration: TimeInterval)] = []
+        let startOfToday = calendar.startOfDay(for: now)
+
+        if let today1330 = calendar.date(bySettingHour: 13, minute: 30, second: 0, of: startOfToday),
+           let today1400 = calendar.date(bySettingHour: 14, minute: 0, second: 0, of: startOfToday),
+           now < today1330 {
+            let secs = today1400.timeIntervalSince(now)
+            if secs >= 60 {
+                result.append(("오늘 오후 2시 (14:00)", secs))
+            }
+        }
+
+        if let today1730 = calendar.date(bySettingHour: 17, minute: 30, second: 0, of: startOfToday),
+           let today1800 = calendar.date(bySettingHour: 18, minute: 0, second: 0, of: startOfToday),
+           now < today1730 {
+            let secs = today1800.timeIntervalSince(now)
+            if secs >= 60 {
+                result.append(("오늘 퇴근 전 (18:00)", secs))
+            }
+        }
+
+        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: startOfToday),
+           let tomorrow0900 = calendar.date(bySettingHour: 9, minute: 0, second: 0, of: tomorrow) {
+            let secs = tomorrow0900.timeIntervalSince(now)
+            if secs >= 60 {
+                result.append(("내일 오전 9시 (내일 09:00)", secs))
+            }
+        }
+
+        return result
+    }
+
+    public static func formatWakeTime(_ wakeAt: Date, relativeTo now: Date, calendar: Calendar) -> String {
+        let comps = calendar.dateComponents([.month, .day, .hour, .minute], from: wakeAt)
+        let month = comps.month ?? 1
+        let day = comps.day ?? 1
+        let hour = comps.hour ?? 0
+        let minute = comps.minute ?? 0
+        let hm = String(format: "%02d:%02d", hour, minute)
+
+        if calendar.isDate(wakeAt, inSameDayAs: now) {
+            return hm
+        }
+        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now)),
+           calendar.isDate(wakeAt, inSameDayAs: tomorrow) {
+            return "내일 \(hm)"
+        }
+        return String(format: "%d/%d %@", month, day, hm)
+    }
+}
