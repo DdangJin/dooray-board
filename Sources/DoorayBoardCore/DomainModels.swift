@@ -1,0 +1,402 @@
+import Foundation
+
+// MARK: - Application Constants
+
+public enum AppConstants {
+    public static let bundleID = "io.github.ddangjin.dooray-board"
+    public static let appVersion = "1.9.1"
+    public static let doorayBundleID = "com.dooray.messenger"
+    public static let doorayAppPath = "/Applications/Dooray Messenger.app"
+
+    public static let testNotificationName = "io.github.ddangjin.dooray-board.test"
+    public static let clearNotificationName = "io.github.ddangjin.dooray-board.clear"
+    public static let simulateReadNotificationName = "io.github.ddangjin.dooray-board.simulate-read"
+
+    public static let readSuppressionWindowSeconds: TimeInterval = 1.5
+
+    // Relative paths inside the user's home directory (resolved by Adapters).
+    public static let doorayConfigRelativePath = "Library/Application Support/Dooray Messenger/config.json"
+    public static let doorayCookieDBRelativePath = "Library/Application Support/Dooray Messenger/Cookies"
+    public static let doorayLogDirRelativePath = "Library/Logs/Dooray Messenger"
+    public static let doorayLogFileRelativePath = "Library/Logs/Dooray Messenger/log.log"
+    public static let userNotedDBDirRelativePath = "Library/Group Containers/group.com.apple.usernoted/db2"
+    public static let userNotedDBRelativePath = "Library/Group Containers/group.com.apple.usernoted/db2/db"
+    public static let dndDirRelativePath = "Library/DoNotDisturb/DB"
+    public static let dndAssertionsRelativePath = "Library/DoNotDisturb/DB/Assertions.json"
+    public static let appLogFileRelativePath = "Library/Logs/dooray-board.log"
+}
+
+// MARK: - Priority & Colors
+
+public enum PriorityTier: Int, Comparable, Sendable, CaseIterable {
+    case mention = 0
+    case dm = 1
+    case group = 2
+    case bot = 3
+
+    public static func < (lhs: PriorityTier, rhs: PriorityTier) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+
+    public var isHighPriority: Bool {
+        self == .mention || self == .dm
+    }
+
+    public var badgeText: String? {
+        switch self {
+        case .mention: return "@멘션"
+        case .dm: return "DM"
+        case .group: return nil
+        case .bot: return "BOT"
+        }
+    }
+
+    public var logLabel: String {
+        switch self {
+        case .mention: return "mention"
+        case .dm: return "dm"
+        case .group: return "group"
+        case .bot: return "bot"
+        }
+    }
+}
+
+public struct RGBColor: Equatable, Sendable {
+    public let red: Double
+    public let green: Double
+    public let blue: Double
+    public let alpha: Double
+
+    public init(red: Double, green: Double, blue: Double, alpha: Double = 1.0) {
+        self.red = red
+        self.green = green
+        self.blue = blue
+        self.alpha = alpha
+    }
+}
+
+public enum DoorayColorParser {
+    public static let defaultAccent = RGBColor(red: 0.416, green: 0.490, blue: 0.816, alpha: 1.0) // #6a7dd0
+
+    private static let namedColors: [String: RGBColor] = [
+        "red": RGBColor(red: 1.0, green: 0.271, blue: 0.227),
+        "danger": RGBColor(red: 1.0, green: 0.271, blue: 0.227),
+        "orange": RGBColor(red: 1.0, green: 0.624, blue: 0.039),
+        "warning": RGBColor(red: 1.0, green: 0.624, blue: 0.039),
+        "yellow": RGBColor(red: 1.0, green: 0.839, blue: 0.039),
+        "green": RGBColor(red: 0.196, green: 0.843, blue: 0.294),
+        "good": RGBColor(red: 0.196, green: 0.843, blue: 0.294),
+        "blue": RGBColor(red: 0.039, green: 0.518, blue: 1.0),
+        "info": RGBColor(red: 0.039, green: 0.518, blue: 1.0),
+        "purple": RGBColor(red: 0.749, green: 0.353, blue: 0.949),
+        "gray": RGBColor(red: 0.557, green: 0.557, blue: 0.576),
+        "grey": RGBColor(red: 0.557, green: 0.557, blue: 0.576),
+    ]
+
+    public static func parse(_ raw: String?) -> RGBColor {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return defaultAccent
+        }
+        if let named = namedColors[trimmed.lowercased()] {
+            return named
+        }
+        let hex = trimmed.hasPrefix("#") ? String(trimmed.dropFirst()) : trimmed
+        guard hex.count == 6, let value = UInt64(hex, radix: 16) else {
+            return defaultAccent
+        }
+        let r = Double((value >> 16) & 0xFF) / 255.0
+        let g = Double((value >> 8) & 0xFF) / 255.0
+        let b = Double(value & 0xFF) / 255.0
+        return RGBColor(red: r, green: g, blue: b, alpha: 1.0)
+    }
+}
+
+// MARK: - Notifications, Channel Cards & Snooze
+
+public struct NotificationAttachment: Equatable, Sendable {
+    public let title: String?
+    public let text: String?
+    public let titleLink: String?
+    public let colorHex: String?
+    public let extraCount: Int
+
+    public init(
+        title: String?,
+        text: String?,
+        titleLink: String?,
+        colorHex: String?,
+        extraCount: Int = 0
+    ) {
+        self.title = title
+        self.text = text
+        self.titleLink = titleLink
+        self.colorHex = colorHex
+        self.extraCount = extraCount
+    }
+
+    public var hasContent: Bool {
+        !(title ?? "").isEmpty || !(text ?? "").isEmpty
+    }
+
+    public var validLinkURL: URL? {
+        guard let raw = titleLink,
+              let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.isEmpty else {
+            return nil
+        }
+        return url
+    }
+}
+
+public struct DoorayNotification: Equatable, Sendable, Identifiable {
+    public let id: UUID
+    public let recId: Int64
+    public let title: String
+    public let subtitle: String?
+    public let body: String
+    public var sender: String?
+    public var cleanBody: String
+    public var priority: PriorityTier
+    public let deliveredDate: Date
+    public let isTest: Bool
+    public var channelId: String?
+    public var attachment: NotificationAttachment?
+
+    public init(
+        id: UUID = UUID(),
+        recId: Int64,
+        title: String,
+        subtitle: String?,
+        body: String,
+        sender: String? = nil,
+        cleanBody: String? = nil,
+        priority: PriorityTier = .group,
+        deliveredDate: Date,
+        isTest: Bool,
+        channelId: String? = nil,
+        attachment: NotificationAttachment? = nil
+    ) {
+        self.id = id
+        self.recId = recId
+        self.title = title
+        self.subtitle = subtitle
+        self.body = body
+        self.sender = sender
+        self.cleanBody = cleanBody ?? body
+        self.priority = priority
+        self.deliveredDate = deliveredDate
+        self.isTest = isTest
+        self.channelId = channelId
+        self.attachment = attachment
+    }
+}
+
+public struct ChannelCard: Equatable, Sendable, Identifiable {
+    public let id: UUID
+    public var channelId: String?
+    public var title: String
+    public var messages: [DoorayNotification]
+    public var isPinned: Bool
+
+    public var latestDate: Date? {
+        messages.first?.deliveredDate
+    }
+
+    public var highestPriority: PriorityTier {
+        messages.map(\.priority).min() ?? .group
+    }
+
+    public var containsOnlyTest: Bool {
+        !messages.isEmpty && messages.allSatisfy(\.isTest)
+    }
+
+    public init(
+        id: UUID = UUID(),
+        channelId: String?,
+        title: String,
+        messages: [DoorayNotification],
+        isPinned: Bool = false
+    ) {
+        self.id = id
+        self.channelId = channelId
+        self.title = title
+        self.messages = messages
+        self.isPinned = isPinned
+    }
+}
+
+public struct SnoozedCard: Equatable, Sendable, Identifiable {
+    public let id: UUID
+    public var card: ChannelCard
+    public var wakeAt: Date
+
+    public init(id: UUID? = nil, card: ChannelCard, wakeAt: Date) {
+        self.id = id ?? card.id
+        self.card = card
+        self.wakeAt = wakeAt
+    }
+}
+
+// MARK: - Watcher, Focus, Display & Motion Models
+
+public enum WatcherStatus: Equatable, Sendable {
+    case initializing
+    case watching(appId: Int64, lastRecId: Int64)
+    case appNotFound
+    case permissionDenied(rc: Int32)
+    case error(String)
+
+    public var isPermissionDenied: Bool {
+        if case .permissionDenied = self { return true }
+        return false
+    }
+
+    public var isHealthy: Bool {
+        if case .watching = self { return true }
+        return false
+    }
+
+    public var menuDescription: String {
+        switch self {
+        case .initializing:
+            return "두레이 알림 감시 초기화 중..."
+        case .watching:
+            return "두레이 알림 감시 중"
+        case .appNotFound:
+            return "두레이 앱 알림 기록 대기 중"
+        case .permissionDenied(let rc):
+            return "⚠️ 전체 디스크 접근 권한 필요 (rc=\(rc))"
+        case .error(let msg):
+            return "⚠️ 감시 오류: \(msg)"
+        }
+    }
+}
+
+public struct DisplayRect: Equatable, Sendable {
+    public let x: Double
+    public let y: Double
+    public let width: Double
+    public let height: Double
+
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+}
+
+public struct DisplayDescriptor: Equatable, Sendable {
+    public let displayId: UInt32
+    public let name: String
+    public let frame: DisplayRect
+    public let visibleFrame: DisplayRect
+    public let isPrimary: Bool
+
+    public init(
+        displayId: UInt32,
+        name: String,
+        frame: DisplayRect,
+        visibleFrame: DisplayRect,
+        isPrimary: Bool
+    ) {
+        self.displayId = displayId
+        self.name = name
+        self.frame = frame
+        self.visibleFrame = visibleFrame
+        self.isPrimary = isPrimary
+    }
+}
+
+public enum ScreenMatcher {
+    public static func defaultDisplayName(from displays: [DisplayDescriptor]) -> String {
+        displays.dropFirst().first?.name
+            ?? displays.first?.name
+            ?? "Built-in Retina Display"
+    }
+
+    public static func resolveTargetDisplay(
+        named targetName: String,
+        preferredDisplayId: UInt32?,
+        in displays: [DisplayDescriptor]
+    ) -> DisplayDescriptor? {
+        if let preferredDisplayId,
+           let idMatch = displays.first(where: { $0.displayId == preferredDisplayId && $0.name == targetName }) {
+            return idMatch
+        }
+        if let exact = displays.first(where: { $0.name == targetName }) {
+            return exact
+        }
+        if let partial = displays.first(where: { $0.name.localizedCaseInsensitiveContains(targetName) }) {
+            return partial
+        }
+        return nil
+    }
+}
+
+public struct AccessibilityMotionInput: Equatable, Sendable {
+    public let reduceMotion: Bool
+    public let lowPowerMode: Bool
+    public let increaseContrast: Bool
+    public let reduceTransparency: Bool
+
+    public init(
+        reduceMotion: Bool = false,
+        lowPowerMode: Bool = false,
+        increaseContrast: Bool = false,
+        reduceTransparency: Bool = false
+    ) {
+        self.reduceMotion = reduceMotion
+        self.lowPowerMode = lowPowerMode
+        self.increaseContrast = increaseContrast
+        self.reduceTransparency = reduceTransparency
+    }
+}
+
+public enum MotionPolicy {
+    public static func shouldReduceMotion(input: AccessibilityMotionInput) -> Bool {
+        input.reduceMotion || input.lowPowerMode
+    }
+}
+
+public struct MentionRule: Equatable, Sendable {
+    public let keywords: [String]
+    public let includeChannelMention: Bool
+
+    public init(keywords: [String] = [], includeChannelMention: Bool = false) {
+        self.keywords = keywords
+        self.includeChannelMention = includeChannelMention
+    }
+}
+
+public struct TextRange: Equatable, Sendable {
+    public let utf16Location: Int
+    public let utf16Length: Int
+
+    public init(utf16Location: Int, utf16Length: Int) {
+        self.utf16Location = utf16Location
+        self.utf16Length = utf16Length
+    }
+}
+
+public protocol MentionRangeMatching: Sendable {
+    func matchRanges(in text: String, rule: MentionRule) -> [TextRange]
+}
+
+public enum FocusReadResult: Equatable, Sendable {
+    case active(endDate: Date?)
+    case inactive
+    case noAccess
+    case transientParseError
+}
+
+public enum HotKeyAction: Equatable, Sendable, CaseIterable {
+    case toggleHideBoard
+    case togglePause
+    case clearBoard
+    case undoDismissed
+    case openTopPriorityRoom
+}

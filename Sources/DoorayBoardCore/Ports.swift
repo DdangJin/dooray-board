@@ -1,0 +1,118 @@
+import Foundation
+
+// MARK: - Deterministic Time, Calendar & Scheduling Ports
+
+public protocol ClockPort: Sendable {
+    func now() -> Date
+}
+
+public protocol CalendarPort: Sendable {
+    var calendar: Calendar { get }
+}
+
+public protocol SchedulerToken: Sendable {
+    func cancel()
+}
+
+public protocol SchedulerPort: Sendable {
+    @discardableResult
+    func scheduleOnce(
+        after delay: TimeInterval,
+        action: @escaping @Sendable () -> Void
+    ) -> any SchedulerToken
+
+    @discardableResult
+    func scheduleRepeating(
+        interval: TimeInterval,
+        action: @escaping @Sendable () -> Void
+    ) -> any SchedulerToken
+}
+
+// MARK: - Settings & Logging Ports
+
+public protocol SettingsStorePort: Sendable {
+    func load() -> SettingsSnapshot
+    func save(_ snapshot: SettingsSnapshot)
+    @discardableResult
+    func update(_ mutate: (inout SettingsSnapshot) -> Void) -> SettingsSnapshot
+}
+
+public protocol LoggerPort: Sendable {
+    func log(_ message: String)
+}
+
+// MARK: - OS Watcher & Integration Ports
+
+public enum NotificationFeedEvent: Equatable, Sendable {
+    case notifications([DoorayNotification])
+    case statusChanged(WatcherStatus)
+}
+
+public protocol NotificationWatcherPort: AnyObject {
+    var currentStatus: WatcherStatus { get }
+    var onEvent: ((NotificationFeedEvent) -> Void)? { get set }
+
+    func start()
+    func stop()
+    func setDisplaySleeping(_ sleeping: Bool)
+    func setLowPowerMode(_ enabled: Bool)
+}
+
+public enum ReadSyncEvent: Equatable, Sendable {
+    case channelMappingDiscovered(title: String, channelId: String)
+    case channelRead(channelId: String, knownTitles: Set<String>)
+    case allRead
+}
+
+public protocol ReadSyncWatcherPort: AnyObject {
+    var activeChannelId: String? { get }
+    var onEvent: ((ReadSyncEvent) -> Void)? { get set }
+
+    func start()
+    func stop()
+    func setDisplaySleeping(_ sleeping: Bool)
+    func setLowPowerMode(_ enabled: Bool)
+    func lookupChannelId(forTitle title: String) -> String?
+    func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date) -> Bool
+    func recordSimulatedRead(channelId: String?)
+}
+
+public protocol FocusModeWatcherPort: AnyObject {
+    var isFocusActive: Bool { get }
+    var onFocusStateChanged: ((Bool) -> Void)? { get set }
+
+    func start()
+    func stop()
+    func checkNow()
+}
+
+public protocol DeepLinkResolverPort: Sendable {
+    var apiHost: String? { get }
+    func buildChannelURL(channelId: String?, memberId: String?) -> URL?
+}
+
+public protocol AttachmentEnricherPort: AnyObject {
+    func shouldEnrich(_ notification: DoorayNotification) -> Bool
+    func enrich(
+        notification: DoorayNotification,
+        channelId: String,
+        completion: @escaping @Sendable (UUID, NotificationAttachment?) -> Void
+    )
+    func probeLatestAttachment(channelId: String) -> (summary: String, attachment: NotificationAttachment)?
+    func purgeCachesOnMemoryPressure(critical: Bool)
+}
+
+public protocol HotKeyPort: AnyObject {
+    var onAction: ((HotKeyAction) -> Void)? { get set }
+
+    func registerAll()
+    func unregisterAll()
+}
+
+public protocol WorkspacePort: Sendable {
+    func isDoorayMessengerRunning() -> Bool
+    func activateDoorayMessenger()
+    func openURL(_ url: URL) -> Bool
+    func accessibilityMotionInput() -> AccessibilityMotionInput
+    func playHighPrioritySound()
+}

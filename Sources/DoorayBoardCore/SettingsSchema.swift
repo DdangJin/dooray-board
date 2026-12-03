@@ -1,0 +1,425 @@
+import Foundation
+
+// MARK: - Settings Options
+
+public enum DisplayMode: String, CaseIterable, Sendable {
+    case dedicatedBoard
+    case banner
+
+    public static func fromStoredRawValue(_ raw: String?) -> DisplayMode {
+        guard let raw else { return .dedicatedBoard }
+        if raw == "fullScreen" {
+            return .dedicatedBoard
+        }
+        return DisplayMode(rawValue: raw) ?? .dedicatedBoard
+    }
+
+    public var displayTitle: String {
+        switch self {
+        case .dedicatedBoard: return "전용 보드 (항상 표시)"
+        case .banner: return "배너 (자동 닫힘)"
+        }
+    }
+}
+
+public enum FilterMode: String, CaseIterable, Sendable {
+    case priorityAll
+    case dmAndMentionOnly
+
+    public var displayTitle: String {
+        switch self {
+        case .priorityAll: return "우선순위 정렬 (전체)"
+        case .dmAndMentionOnly: return "DM · 멘션만 표시"
+        }
+    }
+}
+
+public enum BannerPosition: String, CaseIterable, Sendable {
+    case topRight
+    case topLeft
+    case bottomRight
+    case topCenter
+
+    public var displayTitle: String {
+        switch self {
+        case .topRight: return "우상단"
+        case .topLeft: return "좌상단"
+        case .bottomRight: return "우하단"
+        case .topCenter: return "중앙 상단"
+        }
+    }
+}
+
+public enum FontScaleOption: String, CaseIterable, Sendable {
+    case compact
+    case normal
+    case large
+    case extraLarge
+
+    public var displayTitle: String {
+        switch self {
+        case .compact: return "작게 (85%)"
+        case .normal: return "보통 (100%)"
+        case .large: return "크게 (115%)"
+        case .extraLarge: return "매우 크게 (130%)"
+        }
+    }
+
+    public var multiplier: Double {
+        switch self {
+        case .compact: return 0.85
+        case .normal: return 1.0
+        case .large: return 1.15
+        case .extraLarge: return 1.3
+        }
+    }
+}
+
+public enum BackdropOpacityOption: String, CaseIterable, Sendable {
+    case solid
+    case normal
+    case translucent
+
+    public var displayTitle: String {
+        switch self {
+        case .solid: return "진하게 (94%)"
+        case .normal: return "보통 (86%)"
+        case .translucent: return "반투명 (72%)"
+        }
+    }
+
+    public var alpha: Double {
+        switch self {
+        case .solid: return 0.94
+        case .normal: return 0.86
+        case .translucent: return 0.72
+        }
+    }
+}
+
+public enum AutoExpireOption: Int, CaseIterable, Sendable {
+    case off = 0
+    case minutes30 = 30
+    case hour1 = 60
+    case hours3 = 180
+
+    public var displayTitle: String {
+        switch self {
+        case .off: return "사용 안 함"
+        case .minutes30: return "30분 후 정리"
+        case .hour1: return "1시간 후 정리"
+        case .hours3: return "3시간 후 정리"
+        }
+    }
+
+    public var seconds: TimeInterval {
+        TimeInterval(rawValue * 60)
+    }
+}
+
+public enum QuietHoursOption: String, CaseIterable, Sendable {
+    case off
+    case weekdays9to18
+    case weekdays9to19
+    case weekdays10to19
+    case nightOnly22to08
+
+    public var displayTitle: String {
+        switch self {
+        case .off: return "사용 안 함"
+        case .weekdays9to18: return "근무 시간 외 자동 (평일 09:00~18:00만 감시)"
+        case .weekdays9to19: return "근무 시간 외 자동 (평일 09:00~19:00만 감시)"
+        case .weekdays10to19: return "근무 시간 외 자동 (평일 10:00~19:00만 감시)"
+        case .nightOnly22to08: return "야간 방해 금지 (22:00~08:00)"
+        }
+    }
+
+    public func isQuiet(at date: Date, calendar: Calendar) -> Bool {
+        if self == .off { return false }
+        let comps = calendar.dateComponents([.weekday, .hour, .minute], from: date)
+        guard let weekday = comps.weekday, let hour = comps.hour, let minute = comps.minute else {
+            return false
+        }
+        let mins = hour * 60 + minute
+        switch self {
+        case .off:
+            return false
+        case .weekdays9to18:
+            guard (2...6).contains(weekday) else { return true }
+            return mins < 9 * 60 || mins >= 18 * 60
+        case .weekdays9to19:
+            guard (2...6).contains(weekday) else { return true }
+            return mins < 9 * 60 || mins >= 19 * 60
+        case .weekdays10to19:
+            guard (2...6).contains(weekday) else { return true }
+            return mins < 10 * 60 || mins >= 19 * 60
+        case .nightOnly22to08:
+            return mins >= 22 * 60 || mins < 8 * 60
+        }
+    }
+
+    public func nextTransitionDate(after now: Date, calendar: Calendar) -> Date? {
+        if self == .off { return nil }
+        let boundaryHours: [Int]
+        let weekdaysOnly: Bool
+        switch self {
+        case .off:
+            return nil
+        case .weekdays9to18:
+            boundaryHours = [9, 18]
+            weekdaysOnly = true
+        case .weekdays9to19:
+            boundaryHours = [9, 19]
+            weekdaysOnly = true
+        case .weekdays10to19:
+            boundaryHours = [10, 19]
+            weekdaysOnly = true
+        case .nightOnly22to08:
+            boundaryHours = [8, 22]
+            weekdaysOnly = false
+        }
+
+        let startOfToday = calendar.startOfDay(for: now)
+        for dayOffset in 0...7 {
+            guard let dayDate = calendar.date(byAdding: .day, value: dayOffset, to: startOfToday) else { continue }
+            if weekdaysOnly {
+                let wd = calendar.component(.weekday, from: dayDate)
+                if !(2...6).contains(wd) { continue }
+            }
+            for hour in boundaryHours {
+                if let candidate = calendar.date(bySettingHour: hour, minute: 0, second: 1, of: dayDate),
+                   candidate > now {
+                    return candidate
+                }
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - Legacy UserDefaults Key Contract (27 Keys, ADR-0005)
+
+public enum SettingsKey: String, CaseIterable, Sendable {
+    case displayStyle
+    case filterMode
+    case includeChannelMention
+    case mentionKeywords
+    case mutedTitles
+    case cachedTitleToChannelId
+    case doorayMemberId
+    case targetDisplayName
+    case targetDisplayId
+    case toastDuration
+    case toastPosition
+    case isPaused
+    case pausedUntil
+    case quietHoursOption
+    case quietHoursOverrideUntil
+    case focusSyncOverrideUntil
+    case syncWithMacOSFocus
+    case fontScale
+    case backdropOpacity
+    case autoExpireMinutes
+    case keepHighPriorityOnAutoExpire
+    case playSoundOnHighPriority
+    case isBoardHidden
+    case dimStandbyMode
+    case hideFromScreenSharing
+    case enableGlobalHotKeys
+    case useDeepLinkOnCardClick
+}
+
+// MARK: - Alert Pause State & Settings Snapshot
+
+public enum AlertPauseState: Equatable, Sendable {
+    case active
+    case manualPaused
+    case pausedUntil(Date)
+    case focusSyncPaused
+    case quietHoursPaused
+}
+
+public struct SettingsSnapshot: Equatable, Sendable {
+    public var displayMode: DisplayMode
+    public var filterMode: FilterMode
+    public var includeChannelMention: Bool
+    public var mentionKeywords: [String]
+    /// Canonical domain name for the legacy `"mutedTitles"` UserDefaults key.
+    public var hiddenChannelTitles: Set<String>
+    public var cachedTitleToChannelId: [String: String]
+    public var doorayMemberId: String?
+    public var targetDisplayName: String?
+    public var targetDisplayId: UInt32?
+    public var toastDuration: Double
+    public var bannerPosition: BannerPosition
+    public var isPaused: Bool
+    public var pausedUntil: Date?
+    public var quietHoursOption: QuietHoursOption
+    public var quietHoursOverrideUntil: Date?
+    public var focusSyncOverrideUntil: Date?
+    public var syncWithMacOSFocus: Bool
+    public var fontScale: FontScaleOption
+    public var backdropOpacity: BackdropOpacityOption
+    public var autoExpireOption: AutoExpireOption
+    public var keepHighPriorityOnAutoExpire: Bool
+    public var playSoundOnHighPriority: Bool
+    public var isBoardHidden: Bool
+    public var dimStandbyMode: Bool
+    public var hideFromScreenSharing: Bool
+    public var enableGlobalHotKeys: Bool
+    public var useDeepLinkOnCardClick: Bool
+
+    // Transient runtime overrides (never persisted to UserDefaults).
+    public var cliDisplayOverride: String?
+    public var isMacOSFocusActive: Bool
+
+    public init(
+        displayMode: DisplayMode = .dedicatedBoard,
+        filterMode: FilterMode = .priorityAll,
+        includeChannelMention: Bool = false,
+        mentionKeywords: [String] = [],
+        hiddenChannelTitles: Set<String> = [],
+        cachedTitleToChannelId: [String: String] = [:],
+        doorayMemberId: String? = nil,
+        targetDisplayName: String? = nil,
+        targetDisplayId: UInt32? = nil,
+        toastDuration: Double = 6.0,
+        bannerPosition: BannerPosition = .topRight,
+        isPaused: Bool = false,
+        pausedUntil: Date? = nil,
+        quietHoursOption: QuietHoursOption = .off,
+        quietHoursOverrideUntil: Date? = nil,
+        focusSyncOverrideUntil: Date? = nil,
+        syncWithMacOSFocus: Bool = false,
+        fontScale: FontScaleOption = .normal,
+        backdropOpacity: BackdropOpacityOption = .normal,
+        autoExpireOption: AutoExpireOption = .off,
+        keepHighPriorityOnAutoExpire: Bool = true,
+        playSoundOnHighPriority: Bool = false,
+        isBoardHidden: Bool = false,
+        dimStandbyMode: Bool = false,
+        hideFromScreenSharing: Bool = false,
+        enableGlobalHotKeys: Bool = true,
+        useDeepLinkOnCardClick: Bool = true,
+        cliDisplayOverride: String? = nil,
+        isMacOSFocusActive: Bool = false
+    ) {
+        self.displayMode = displayMode
+        self.filterMode = filterMode
+        self.includeChannelMention = includeChannelMention
+        self.mentionKeywords = mentionKeywords
+        self.hiddenChannelTitles = hiddenChannelTitles
+        self.cachedTitleToChannelId = cachedTitleToChannelId
+        self.doorayMemberId = doorayMemberId
+        self.targetDisplayName = targetDisplayName
+        self.targetDisplayId = targetDisplayId
+        self.toastDuration = toastDuration
+        self.bannerPosition = bannerPosition
+        self.isPaused = isPaused
+        self.pausedUntil = pausedUntil
+        self.quietHoursOption = quietHoursOption
+        self.quietHoursOverrideUntil = quietHoursOverrideUntil
+        self.focusSyncOverrideUntil = focusSyncOverrideUntil
+        self.syncWithMacOSFocus = syncWithMacOSFocus
+        self.fontScale = fontScale
+        self.backdropOpacity = backdropOpacity
+        self.autoExpireOption = autoExpireOption
+        self.keepHighPriorityOnAutoExpire = keepHighPriorityOnAutoExpire
+        self.playSoundOnHighPriority = playSoundOnHighPriority
+        self.isBoardHidden = isBoardHidden
+        self.dimStandbyMode = dimStandbyMode
+        self.hideFromScreenSharing = hideFromScreenSharing
+        self.enableGlobalHotKeys = enableGlobalHotKeys
+        self.useDeepLinkOnCardClick = useDeepLinkOnCardClick
+        self.cliDisplayOverride = cliDisplayOverride
+        self.isMacOSFocusActive = isMacOSFocusActive
+    }
+
+    public var effectiveTargetDisplayId: UInt32? {
+        cliDisplayOverride == nil ? targetDisplayId : nil
+    }
+
+    public func isQuietHoursActive(at now: Date, calendar: Calendar) -> Bool {
+        guard quietHoursOption.isQuiet(at: now, calendar: calendar) else { return false }
+        if let overrideUntil = quietHoursOverrideUntil, overrideUntil > now {
+            return false
+        }
+        return true
+    }
+
+    public func isFocusSyncPauseActive(at now: Date) -> Bool {
+        guard syncWithMacOSFocus && isMacOSFocusActive else { return false }
+        if let overrideUntil = focusSyncOverrideUntil, overrideUntil > now {
+            return false
+        }
+        return true
+    }
+
+    public func pauseState(at now: Date, calendar: Calendar) -> AlertPauseState {
+        if isPaused {
+            return .manualPaused
+        }
+        if let until = pausedUntil, until > now {
+            return .pausedUntil(until)
+        }
+        if isFocusSyncPauseActive(at: now) {
+            return .focusSyncPaused
+        }
+        if isQuietHoursActive(at: now, calendar: calendar) {
+            return .quietHoursPaused
+        }
+        return .active
+    }
+
+    public func isEffectivelyPaused(at now: Date, calendar: Calendar) -> Bool {
+        pauseState(at: now, calendar: calendar) != .active
+    }
+
+    public func hasExpiredPauseTimer(at now: Date) -> Bool {
+        guard !isPaused else { return false }
+        if let until = pausedUntil, until <= now {
+            return true
+        }
+        if let overrideUntil = quietHoursOverrideUntil, overrideUntil <= now {
+            return true
+        }
+        if let focusOverrideUntil = focusSyncOverrideUntil, focusOverrideUntil <= now {
+            return true
+        }
+        return false
+    }
+
+    public func pauseStatusText(at now: Date, calendar: Calendar) -> String? {
+        switch pauseState(at: now, calendar: calendar) {
+        case .active:
+            return nil
+        case .manualPaused:
+            return "⏸ 일시정지됨"
+        case .pausedUntil(let until):
+            let hm = Self.formatHourMinute(until, calendar: calendar)
+            return "⏸ \(hm)까지 일시정지"
+        case .focusSyncPaused:
+            return "🌙 macOS 집중 모드"
+        case .quietHoursPaused:
+            return "🌙 방해 금지 중"
+        }
+    }
+
+    public mutating func resumeFromPause(at now: Date, calendar: Calendar) {
+        isPaused = false
+        pausedUntil = nil
+        quietHoursOverrideUntil = quietHoursOption.isQuiet(at: now, calendar: calendar)
+            ? now.addingTimeInterval(3600)
+            : nil
+        focusSyncOverrideUntil = (syncWithMacOSFocus && isMacOSFocusActive)
+            ? now.addingTimeInterval(3600)
+            : nil
+    }
+
+    private static func formatHourMinute(_ date: Date, calendar: Calendar) -> String {
+        let comps = calendar.dateComponents([.hour, .minute], from: date)
+        let hour = comps.hour ?? 0
+        let minute = comps.minute ?? 0
+        return String(format: "%02d:%02d", hour, minute)
+    }
+}
