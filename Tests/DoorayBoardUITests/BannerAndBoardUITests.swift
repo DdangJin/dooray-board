@@ -316,8 +316,9 @@ final class BannerAndBoardUITests: XCTestCase {
         coordinator.apply([.showBanner(secondNotif)])
         XCTAssertEqual(coordinator.activeBannerCount, 2)
         let panels = coordinator.activeBannerPanelsForTesting
-        // Newest banner (index 1) is anchored near bottom edge; older banner (index 0) sits above it
+        // Newest banner (index 1) is anchored near bottom edge of visibleFrame; older banner (index 0) sits above it
         XCTAssertGreaterThan(panels[0].frame.minY, panels[1].frame.maxY)
+        XCTAssertEqual(panels[1].frame.minY, CGFloat(screenDescriptor.visibleFrame.y) + 16, accuracy: 0.5)
 
         coordinator.setScreenLocked(true)
         XCTAssertEqual(coordinator.activeBannerCount, 0)
@@ -331,6 +332,7 @@ final class BannerAndBoardUITests: XCTestCase {
 
         coordinator.setScreenLocked(false)
         XCTAssertNotNil(coordinator.boardPanelForTesting)
+        XCTAssertEqual(coordinator.boardPanelForTesting?.frame, NSRect(x: -5000, y: -5000, width: 1280, height: 800))
         XCTAssertEqual(coordinator.boardPanelForTesting?.sharingType, NSWindow.SharingType.none)
         XCTAssertEqual(coordinator.boardPanelForTesting?.level, NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1))
 

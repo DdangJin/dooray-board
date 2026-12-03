@@ -512,4 +512,40 @@ struct BoardEngineTests {
         #expect(h.engine.snapshot.cards.count == 1)
         #expect(wakeEffects.contains(.scheduleNextSnoozeWake(at: nil)))
     }
+
+    @Test("Banner-mode activateCard and openTopPriorityCard dismiss banner, record handled count, and dispatch activation")
+    func bannerModeActivationParity() {
+        let workspace = StubWorkspace()
+        workspace.isRunning = true
+        let readSync = StubReadSyncWatcher()
+        readSync.activeChannelId = "9999"
+        let h = makeHarness(
+            settings: SettingsSnapshot(
+                displayMode: .banner,
+                mentionKeywords: ["@김개발"],
+                doorayMemberId: "123456",
+                useDeepLinkOnCardClick: true
+            ),
+            workspace: workspace,
+            readSyncWatcher: readSync
+        )
+        let now = h.clock.now()
+        let bot = makeNotif(recId: 70, title: "GitHub Actions", body: "GitHub Bot: build ok", deliveredDate: now, channelId: "7100")
+        let dm = makeNotif(recId: 71, title: "이디자인", body: "확인 부탁해요", deliveredDate: now.addingTimeInterval(1), channelId: "7200")
+        let batchEffects = h.engine.showBatch([bot, dm], bypassFilter: false)
+        #expect(batchEffects.contains(.showBanner(bot)))
+        #expect(batchEffects.contains(.showBanner(dm)))
+
+        let (activated, topEffects) = h.engine.openTopPriorityCard(optionPressed: false)
+        #expect(activated)
+        let expectedDMURL = URL(string: "dooray-messenger-pubo://example.dooray.com/messenger/channel/7200?memberId=123456")!
+        #expect(topEffects.contains(.executeActivation(.openDeepLink(expectedDMURL))))
+        #expect(topEffects.contains(.notifyActiveCountChanged(1)))
+        #expect(h.engine.snapshot.dailyHandledCount == 1)
+
+        let optEffects = h.engine.activateCard(cardId: bot.id, optionPressed: true)
+        #expect(optEffects.contains(.executeActivation(.activateMessenger)))
+        #expect(optEffects.contains(.notifyActiveCountChanged(0)))
+        #expect(h.engine.snapshot.dailyHandledCount == 2)
+    }
 }

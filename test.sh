@@ -4,11 +4,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
-SWIFTPM_ONLY=0
-if [[ "${1:-}" == "--swiftpm-only" ]]; then
-    SWIFTPM_ONLY=1
-fi
-
 strip_swift_comments() {
     local target="$1"
     if [[ -d "$target" ]]; then
@@ -20,32 +15,21 @@ strip_swift_comments() {
     fi
 }
 
-echo "1/6 Linting shell scripts..."
+echo "1/4 Linting shell scripts..."
 bash -n build.sh install-launchagent.sh setup-signing-cert.sh uninstall.sh test.sh
 
-if [[ "$SWIFTPM_ONLY" -eq 0 ]]; then
-    echo "2/6 Typechecking legacy production target..."
-    swiftc -typecheck -warnings-as-errors Sources/*.swift -framework AppKit -framework Foundation -framework Carbon -lsqlite3
-
-    TMP_BIN="$(mktemp -t doorayboard-tests)"
-    trap 'rm -f "$TMP_BIN"' EXIT
-
-    echo "3/6 Compiling & running legacy automated test suite..."
-    swiftc -DDOORAYBOARD_TESTING -warnings-as-errors Sources/*.swift Tests/DoorayBoardTests.swift \
-        -framework AppKit -framework Foundation -framework Carbon -lsqlite3 -o "$TMP_BIN"
-    "$TMP_BIN"
-else
-    echo "2/6 Skipping legacy typecheck (--swiftpm-only)"
-    echo "3/6 Skipping legacy test suite (--swiftpm-only)"
-fi
-
-echo "4/6 Building SwiftPM targets with -warnings-as-errors..."
+echo "2/4 Building SwiftPM targets with -warnings-as-errors..."
 swift build -Xswiftc -warnings-as-errors
 
-echo "5/6 Running SwiftPM Full TDD suite (Core, Adapters, UI)..."
+echo "3/4 Running SwiftPM Full TDD suite (Core, Adapters, UI)..."
 swift test -Xswiftc -warnings-as-errors
 
-echo "6/6 Checking static & architectural invariants..."
+echo "4/4 Checking static & architectural invariants..."
+if find Sources -maxdepth 1 -name '*.swift' -print -quit | grep -q .; then
+    echo "FAIL: Legacy root Sources/*.swift files must not exist" >&2
+    find Sources -maxdepth 1 -name '*.swift' >&2
+    exit 1
+fi
 if strip_swift_comments Sources | grep -n "SQLITE_OPEN_READWRITE" >/dev/null 2>&1; then
     echo "FAIL: Forbidden SQLITE_OPEN_READWRITE found in Sources/" >&2
     exit 1

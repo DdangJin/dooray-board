@@ -633,6 +633,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     attachment: attachment,
                     rule: settings.mentionRule
                 )
+                self.logger.log("[cli] received test notification title='\(title)' channelId=\(channelId ?? "nil") prio=\(testItem.priority.logLabel)")
                 self.applyEffects(self.engine.show(testItem, bypassFilter: true))
             }
         }
@@ -644,6 +645,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                self.logger.log("[cli] received clear command; dismissing all cards")
                 self.applyEffects(self.engine.dismissAll())
             }
         }
@@ -658,9 +660,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if all {
+                    self.logger.log("[cli] simulate-read-all received")
                     self.doorayLogWatcher.recordSimulatedRead(channelId: nil)
                     self.applyEffects(self.engine.markAllRead(includeTest: true))
                 } else if let channelId, !channelId.isEmpty {
+                    self.logger.log("[cli] simulate-read-channel received channelId=\(channelId)")
                     self.doorayLogWatcher.recordSimulatedRead(channelId: channelId)
                     self.applyEffects(self.engine.markChannelRead(channelId: channelId, knownTitles: []))
                 }

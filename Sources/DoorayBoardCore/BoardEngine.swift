@@ -253,6 +253,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             appendHighPrioritySoundIfNeededLocked(isTest: false, settings: settings, now: now, to: &effects)
         }
         if !_snapshot.isScreenLocked && !settings.isBoardHidden {
+            logger?.log("[board] groups=\(_snapshot.cards.count) msgs=\(acceptedCount) prio=\(latestNotification?.priority.logLabel ?? "unknown") title='\(latestNotification?.title ?? "")'")
             effects.append(.renderBoard(_snapshot))
         }
         return effects
@@ -911,6 +912,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         if removedBoard > 0 || removedSnoozed > 0 || !matchingBanners.isEmpty {
             _snapshot.highlightedCardId = nil
             _snapshot.pulseHighPriority = false
+            logger?.log("[board] auto-dismissed \(removedBoard) read group(s) for channel \(channelId) (remaining=\(_snapshot.cards.count))")
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
             if settingsStore.load().displayMode == .dedicatedBoard {
                 effects.append(.renderBoard(_snapshot))
