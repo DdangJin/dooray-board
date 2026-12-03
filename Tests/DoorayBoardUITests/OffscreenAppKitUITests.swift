@@ -1,0 +1,74 @@
+import AppKit
+import DoorayBoardCore
+import DoorayBoardUI
+import XCTest
+
+@MainActor
+final class OffscreenAppKitUITests: XCTestCase {
+    override func setUp() async throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+    }
+
+    func testNonActivatingOverlayPanelNeverStealsFocus() {
+        let panel = NonActivatingOverlayPanel(contentRect: NSRect(x: -5000, y: -5000, width: 400, height: 220))
+        defer { panel.close() }
+
+        XCTAssertTrue(panel.styleMask.contains(.nonactivatingPanel))
+        XCTAssertTrue(panel.styleMask.contains(.borderless))
+        XCTAssertFalse(panel.canBecomeKey)
+        XCTAssertFalse(panel.canBecomeMain)
+        XCTAssertEqual(panel.appearance?.name, .darkAqua)
+
+        panel.showWithoutActivating()
+        XCTAssertFalse(panel.isKeyWindow)
+        XCTAssertFalse(panel.isMainWindow)
+    }
+
+    func testAccessibleCardContainerAndChildControl() {
+        let container = AccessibleCardContainerView(frame: NSRect(x: 0, y: 0, width: 320, height: 140))
+        container.accessibilitySummary = "프로덕션 배포방 알림 1건"
+
+        let button = AccessibleActionControlView(frame: NSRect(x: 12, y: 12, width: 80, height: 28))
+        button.actionLabel = "닫기"
+        container.addSubview(button)
+
+        XCTAssertTrue(container.acceptsFirstMouse(for: nil))
+        XCTAssertFalse(container.isAccessibilityElement())
+        XCTAssertEqual(container.accessibilityRole(), .group)
+        XCTAssertEqual(container.accessibilityLabel(), "프로덕션 배포방 알림 1건")
+
+        XCTAssertTrue(button.acceptsFirstMouse(for: nil))
+        XCTAssertTrue(button.isAccessibilityElement())
+        XCTAssertEqual(button.accessibilityRole(), .button)
+        XCTAssertEqual(button.accessibilityLabel(), "닫기")
+    }
+
+    func testNarrowAndPortraitHeaderDoesNotOverlap() {
+        for size in [NSSize(width: 960, height: 540), NSSize(width: 720, height: 1280)] {
+            let panel = NonActivatingOverlayPanel(contentRect: NSRect(origin: NSPoint(x: -5000, y: -5000), size: size))
+            let header = HeaderLayoutProbeView(frame: NSRect(origin: .zero, size: NSSize(width: size.width, height: 56)))
+            panel.contentView = header
+            header.layoutSubtreeIfNeeded()
+
+            let left = header.headerLeftFrame
+            let right = header.headerRightFrame
+            XCTAssertGreaterThan(left.width, 0)
+            XCTAssertGreaterThan(right.width, 0)
+            XCTAssertLessThanOrEqual(left.maxX, right.minX + 0.5, "Header overlapped at \(Int(size.width))x\(Int(size.height))")
+            panel.close()
+        }
+    }
+
+    func testLightModeColorLuminanceBridge() throws {
+        let aqua = try XCTUnwrap(NSAppearance(named: .aqua))
+        aqua.performAsCurrentDrawingAppearance {
+            let color = NSColor.fromDoorayRGB(DoorayColorParser.parse("#ff9f0a"))
+            let srgb = color.usingColorSpace(.sRGB)
+            XCTAssertNotNil(srgb)
+            if let srgb {
+                let lum = 0.2126 * srgb.redComponent + 0.7152 * srgb.greenComponent + 0.0722 * srgb.blueComponent
+                XCTAssertGreaterThan(lum, 0.45)
+            }
+        }
+    }
+}
