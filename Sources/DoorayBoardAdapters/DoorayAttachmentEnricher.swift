@@ -15,43 +15,12 @@ private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate 
 }
 
 public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnricherPort {
-    private static let defaultMentionLinkRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"\[(@[^\]]+)\]\(dooray://[^)]+\)"#,
-        options: []
-    )
-
-    private static let botSenderKeywords: [String] = [
-        "dooray!", "watchdog", "webhook", "github", "gitlab", "jenkins",
-        "grafana", "sentry", "datadog", "pagerduty", "prometheus", "alertmanager",
-    ]
-
     public static let defaultMentionNormalizer: @Sendable (String) -> String = { raw in
-        guard let regex = defaultMentionLinkRegex else { return raw }
-        let range = NSRange(raw.startIndex..<raw.endIndex, in: raw)
-        return regex.stringByReplacingMatches(in: raw, options: [], range: range, withTemplate: "$1")
+        DoorayTextNormalizer.normalizeMentions(raw)
     }
 
     public static let defaultIsBotLike: @Sendable (DoorayNotification) -> Bool = { notification in
-        if notification.title == "Dooray! News" {
-            return true
-        }
-        if let sender = notification.sender {
-            let lowerSender = sender.lowercased()
-            if botSenderKeywords.contains(where: { lowerSender == $0 || lowerSender.contains($0) }) {
-                return true
-            }
-            return lowerSender.contains("bot")
-                || lowerSender.contains("alarm")
-                || lowerSender.contains("alert")
-                || lowerSender.contains("notify")
-                || lowerSender.contains("hook")
-        }
-        let lowerTitle = notification.title.lowercased()
-        return lowerTitle.contains("alert")
-            || lowerTitle.contains("alarm")
-            || lowerTitle.contains("watchdog")
-            || lowerTitle.contains("monitoring")
-            || lowerTitle.hasSuffix(" bot")
+        NotificationClassifier.isBotLike(title: notification.title, parsedSender: notification.sender)
     }
 
     private static let publicMultiPartSuffixes: Set<String> = [

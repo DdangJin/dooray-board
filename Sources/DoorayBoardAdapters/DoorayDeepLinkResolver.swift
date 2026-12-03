@@ -18,12 +18,11 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
     }
 
     public func buildChannelURL(channelId: String?, memberId: String?) -> URL? {
-        guard let domain = resolveDomain(), !domain.isEmpty,
-              Self.isStrictAsciiDigits(channelId), let chId = channelId,
-              Self.isStrictAsciiDigits(memberId), let memId = memberId else {
-            return nil
-        }
-        return URL(string: "dooray-messenger-pubo://\(domain)/messenger/channel/\(chId)?memberId=\(memId)")
+        DeepLinkValidator.buildChannelURL(
+            domain: resolveDomain(),
+            channelId: channelId,
+            memberId: memberId
+        )
     }
 
     public func resolveDomain() -> String? {
@@ -53,31 +52,7 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
     }
 
     public static func sanitizeDomain(_ raw: String?) -> String? {
-        guard var host = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty else {
-            return nil
-        }
-        if host.lowercased().hasPrefix("https://") {
-            host = String(host.dropFirst("https://".count))
-        } else if host.lowercased().hasPrefix("http://") {
-            host = String(host.dropFirst("http://".count))
-        }
-        while host.hasSuffix("/") {
-            host.removeLast()
-        }
-        guard !host.isEmpty, host.contains("."), !host.contains(".."),
-              !host.hasPrefix("."), !host.hasSuffix("."),
-              !host.hasPrefix("-"), !host.hasSuffix("-") else {
-            return nil
-        }
-        let validHostScalars = host.unicodeScalars.allSatisfy { scalar in
-            let v = scalar.value
-            return (v >= 48 && v <= 57)   // 0-9
-                || (v >= 65 && v <= 90)   // A-Z
-                || (v >= 97 && v <= 122)  // a-z
-                || v == 46                // .
-                || v == 45                // -
-        }
-        return validHostScalars ? host : nil
+        DeepLinkValidator.sanitizeDomain(raw)
     }
 
     public static func parseDomain(fromConfigData data: Data) -> String? {
@@ -104,7 +79,6 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
     }
 
     public static func isStrictAsciiDigits(_ value: String?) -> Bool {
-        guard let value, !value.isEmpty else { return false }
-        return value.unicodeScalars.allSatisfy { $0.value >= 48 && $0.value <= 57 }
+        DeepLinkValidator.isStrictAsciiDigits(value)
     }
 }

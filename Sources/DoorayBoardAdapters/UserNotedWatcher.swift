@@ -97,16 +97,8 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         scheduler: (any SchedulerPort)? = nil,
         logger: (any LoggerPort)? = nil,
         callbackQueue: DispatchQueue? = .main,
-        notificationFactory: @escaping NotificationFactory = { recId, title, subtitle, body, deliveredDate in
-            DoorayNotification(
-                recId: recId,
-                title: title,
-                subtitle: subtitle,
-                body: body,
-                deliveredDate: deliveredDate,
-                isTest: false
-            )
-        }
+        settingsStore: (any SettingsStorePort)? = nil,
+        notificationFactory: NotificationFactory? = nil
     ) {
         self.dbDirPath = dbDirPath
         self.dbPath = dbDirPath + "/db"
@@ -114,7 +106,18 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         self.clock = clock
         self.logger = logger
         self.callbackQueue = callbackQueue
-        self.notificationFactory = notificationFactory
+        self.notificationFactory = notificationFactory ?? { recId, title, subtitle, body, deliveredDate in
+            let rule = settingsStore?.load().mentionRule ?? MentionRule()
+            return NotificationClassifier.makeNotification(
+                recId: recId,
+                title: title,
+                subtitle: subtitle,
+                body: body,
+                deliveredDate: deliveredDate,
+                isTest: false,
+                rule: rule
+            )
+        }
         self.scheduler = scheduler ?? DispatchScheduler(queue: watchQueue)
     }
 

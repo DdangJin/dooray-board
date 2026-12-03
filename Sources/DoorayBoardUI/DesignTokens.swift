@@ -203,82 +203,7 @@ public enum BoardColors {
 
 // MARK: - Mention Matching & Attributed Text Builder
 
-public struct DefaultMentionRangeMatcher: MentionRangeMatching, Sendable {
-    public init() {}
-
-    private static func isEmailOrWordScalar(_ scalar: UnicodeScalar) -> Bool {
-        let v = scalar.value
-        return (v >= 48 && v <= 57)   // 0-9
-            || (v >= 65 && v <= 90)   // A-Z
-            || (v >= 97 && v <= 122)  // a-z
-            || v == 46                // .
-            || v == 95                // _
-            || v == 45                // -
-    }
-
-    private static func isAsciiAlphanumeric(_ scalar: UnicodeScalar) -> Bool {
-        let v = scalar.value
-        return (v >= 48 && v <= 57)
-            || (v >= 65 && v <= 90)
-            || (v >= 97 && v <= 122)
-    }
-
-    private static func isTokenBoundary(_ text: String, range: Range<String.Index>) -> Bool {
-        let scalars = text.unicodeScalars
-        let lower = range.lowerBound.samePosition(in: scalars) ?? range.lowerBound
-        let upper = range.upperBound.samePosition(in: scalars) ?? range.upperBound
-
-        if lower > scalars.startIndex {
-            let prevIdx = scalars.index(before: lower)
-            if isEmailOrWordScalar(scalars[prevIdx]) { return false }
-        }
-        if upper < scalars.endIndex {
-            let next = scalars[upper]
-            if next.value == 46 { // '.'
-                let afterDot = scalars.index(after: upper)
-                if afterDot < scalars.endIndex && isAsciiAlphanumeric(scalars[afterDot]) {
-                    return false
-                }
-            } else if isEmailOrWordScalar(next) {
-                return false
-            }
-        }
-        return true
-    }
-
-    public func matchRanges(in text: String, rule: MentionRule) -> [DoorayBoardCore.TextRange] {
-        guard !text.isEmpty else { return [] }
-        var ranges: [DoorayBoardCore.TextRange] = []
-
-        for kw in rule.keywords {
-            let trimmed = kw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            var searchStart = text.startIndex
-            while searchStart < text.endIndex,
-                  let found = text.range(of: trimmed, options: [.caseInsensitive], range: searchStart..<text.endIndex) {
-                let nsRange = NSRange(found, in: text)
-                ranges.append(DoorayBoardCore.TextRange(utf16Location: nsRange.location, utf16Length: nsRange.length))
-                searchStart = found.upperBound
-            }
-        }
-
-        if rule.includeChannelMention {
-            for token in ["@channel", "@all"] {
-                var searchStart = text.startIndex
-                while searchStart < text.endIndex,
-                      let found = text.range(of: token, options: [.caseInsensitive], range: searchStart..<text.endIndex) {
-                    if Self.isTokenBoundary(text, range: found) {
-                        let nsRange = NSRange(found, in: text)
-                        ranges.append(DoorayBoardCore.TextRange(utf16Location: nsRange.location, utf16Length: nsRange.length))
-                    }
-                    searchStart = found.upperBound
-                }
-            }
-        }
-
-        return ranges
-    }
-}
+public typealias DefaultMentionRangeMatcher = MentionHighlighter
 
 public struct MentionAttributedTextBuilder: Sendable {
     private let matcher: any MentionRangeMatching
@@ -475,50 +400,14 @@ public enum BoardFormatters {
         relativeTo now: Date = Date(),
         calendar: Calendar = .current
     ) -> String {
-        if calendar.isDate(wakeAt, inSameDayAs: now) {
-            return formatTime(wakeAt, calendar: calendar)
-        }
-        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now)),
-           calendar.isDate(wakeAt, inSameDayAs: tomorrow) {
-            return "내일 \(formatTime(wakeAt, calendar: calendar))"
-        }
-        return formatShortDateTime(wakeAt, calendar: calendar)
+        ContextualSnoozeHelper.formatWakeTime(wakeAt, relativeTo: now, calendar: calendar)
     }
 
     public static func contextualSnoozeOptions(
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> [(title: String, duration: TimeInterval)] {
-        var result: [(title: String, duration: TimeInterval)] = []
-        let startOfToday = calendar.startOfDay(for: now)
-
-        if let today1330 = calendar.date(bySettingHour: 13, minute: 30, second: 0, of: startOfToday),
-           let today1400 = calendar.date(bySettingHour: 14, minute: 0, second: 0, of: startOfToday),
-           now < today1330 {
-            let secs = today1400.timeIntervalSince(now)
-            if secs >= 60 {
-                result.append(("오늘 오후 2시 (14:00)", secs))
-            }
-        }
-
-        if let today1730 = calendar.date(bySettingHour: 17, minute: 30, second: 0, of: startOfToday),
-           let today1800 = calendar.date(bySettingHour: 18, minute: 0, second: 0, of: startOfToday),
-           now < today1730 {
-            let secs = today1800.timeIntervalSince(now)
-            if secs >= 60 {
-                result.append(("오늘 퇴근 전 (18:00)", secs))
-            }
-        }
-
-        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: startOfToday),
-           let tomorrow0900 = calendar.date(bySettingHour: 9, minute: 0, second: 0, of: tomorrow) {
-            let secs = tomorrow0900.timeIntervalSince(now)
-            if secs >= 60 {
-                result.append(("내일 오전 9시 (내일 09:00)", secs))
-            }
-        }
-
-        return result
+        ContextualSnoozeHelper.options(now: now, calendar: calendar)
     }
 
     @MainActor
