@@ -156,12 +156,12 @@ Wave 1(병렬 TDD 분리) → Wave 2(앱 조립 & 통합 테스트) → Wave 3(�
   - [x] 6가지 핵심 의사결정 인터뷰 완료
   - [x] `docs/adr/*.md` 및 `GLOSSARY.md` 확정, Go/No-Go 기준 합의 및 `main` 커밋
 - **Stage 2 (`/boost` · 전용 브랜치 + 워크트리)**
-  - [ ] 전용 브랜치/워크트리 분기 (`refactor/swift-full-tdd`)
-  - [ ] 핵심 리스크 PoC 전 항목 검증 통과 (`docs/POC_RESULTS.md`)
-  - [ ] 프로토콜 경계 및 타깃 스켈레톤 동결
-  - [ ] Full TDD 하네스 및 정적 불변 검사 CI 통과
-  - [ ] `docs/PARITY_MATRIX.md` 작성 완료
+  - [x] 전용 브랜치/워크트리 분기 (`refactor/swift-full-tdd`)
+  - [x] 핵심 리스크 PoC 전 항목 검증 통과 (`docs/POC_RESULTS.md`)
+  - [x] 프로토콜 경계 및 타깃 스켈레톤 동결
+  - [x] Full TDD 하네스 및 정적 불변 검사 CI 통과
+  - [x] `docs/PARITY_MATRIX.md` 작성 완료
 - **Stage 3 (`/teamwork` · 전용 브랜치 + 워크트리)**
-  - [ ] Wave 1: 도메인·어댑터·UI 병렬 Full TDD 리팩터링 완료
-  - [ ] Wave 2: 앱 조립 배선 및 통합/UI 테스트 통과
-  - [ ] Wave 3: 패리티 100% 감사, 실기 검증 및 `main` 머지 완료
+  - [x] Wave 1: 도메인·어댑터·UI 병렬 Full TDD 리팩터링 완료
+  - [x] Wave 2: 앱 조립 배선 및 통합/UI 테스트 통과
+  - [x] Wave 3: 패리티 100% 감사, 실기 검증 완료 (`main` 머지 대기)

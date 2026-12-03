@@ -1,0 +1,551 @@
+import DoorayBoardCore
+import Foundation
+import Testing
+
+private struct StubDeepLinkResolver: DeepLinkResolverPort {
+    let apiHost: String?
+
+    init(apiHost: String? = "example.dooray.com") {
+        self.apiHost = apiHost
+    }
+
+    func buildChannelURL(channelId: String?, memberId: String?) -> URL? {
+        DeepLinkValidator.buildChannelURL(domain: apiHost, channelId: channelId, memberId: memberId)
+    }
+}
+
+private final class StubWorkspace: @unchecked Sendable, WorkspacePort {
+    var isRunning = true
+    var motionInput = AccessibilityMotionInput()
+
+    func isDoorayMessengerRunning() -> Bool { isRunning }
+    func activateDoorayMessenger() {}
+    func openURL(_ url: URL) -> Bool { true }
+    func accessibilityMotionInput() -> AccessibilityMotionInput { motionInput }
+    func playHighPrioritySound() {}
+}
+
+private final class StubReadSyncWatcher: ReadSyncWatcherPort {
+    var activeChannelId: String?
+    var onEvent: ((ReadSyncEvent) -> Void)?
+    var titleToChannelId: [String: String] = [:]
+    var alreadyReadHandler: ((String?, String, Date) -> Bool)?
+
+    func start() {}
+    func stop() {}
+    func setDisplaySleeping(_ sleeping: Bool) {}
+    func setLowPowerMode(_ enabled: Bool) {}
+    func lookupChannelId(forTitle title: String) -> String? { titleToChannelId[title] }
+    func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date) -> Bool {
+        alreadyReadHandler?(channelId, title, deliveredDate) ?? false
+    }
+    func recordSimulatedRead(channelId: String?) {}
+}
+
+@Suite("BoardEngine State Machine")
+struct BoardEngineTests {
+    private func makeHarness(
+        settings: SettingsSnapshot = SettingsSnapshot(mentionKeywords: ["@김개발"]),
+        deepLinkResolver: (any DeepLinkResolverPort)? = StubDeepLinkResolver(),
+        workspace: StubWorkspace? = StubWorkspace(),
+        readSyncWatcher: StubReadSyncWatcher? = StubReadSyncWatcher()
+    ) -> (
+        engine: BoardEngine,
+        clock: FakeClock,
+        calendar: FakeCalendar,
+        store: InMemorySettingsStore,
+        scheduler: FakeScheduler,
+        logger: StubLogger
+    ) {
+        let clock = FakeClock()
+        let cal = FakeCalendar()
+        let store = InMemorySettingsStore(initial: settings)
+        let scheduler = FakeScheduler(clock: clock)
+        let logger = StubLogger()
+        let engine = BoardEngine(
+            clock: clock,
+            calendar: cal,
+            settingsStore: store,
+            scheduler: scheduler,
+            deepLinkResolver: deepLinkResolver,
+            workspace: workspace,
+            readSyncWatcher: readSyncWatcher,
+            logger: logger
+        )
+        return (engine, clock, cal, store, scheduler, logger)
+    }
+
+    private func makeNotif(
+        id: UUID = UUID(),
+        recId: Int64,
+        title: String,
+        body: String,
+        deliveredDate: Date,
+        isTest: Bool = false,
+        channelId: String? = nil,
+        attachment: NotificationAttachment? = nil,
+        rule: MentionRule = MentionRule(keywords: ["@김개발"])
+    ) -> DoorayNotification {
+        NotificationClassifier.makeNotification(
+            id: id,
+            recId: recId,
+            title: title,
+            subtitle: nil,
+            body: body,
+            deliveredDate: deliveredDate,
+            isTest: isTest,
+            channelId: channelId,
+            attachment: attachment,
+            rule: rule
+        )
+    }
+
+    @Test("showBatch coalesces, sorts by priority, and supports pin/clear/undo order")
+    func batchingPinClearAndUndoOrder() {
+        let h = makeHarness()
+        let now = h.clock.now()
+        let dmNotif = makeNotif(recId: 1, title: "이디자인", body: "DM 확인 부탁해요", deliveredDate: now.addingTimeInterval(-30), channelId: "1001")
+        let groupNotif = makeNotif(recId: 2, title: "백엔드 채널", body: "최백엔드: PR 머지 완료", deliveredDate: now.addingTimeInterval(-20), channelId: "1002")
+        let botNotif = makeNotif(recId: 3, title: "Dooray! News", body: "Comment", deliveredDate: now.addingTimeInterval(-10), channelId: nil)
+
+        let effects = h.engine.showBatch([botNotif, groupNotif, dmNotif], bypassFilter: false)
+        #expect(h.engine.snapshot.cards.count == 3)
+        #expect(h.engine.snapshot.cards[0].highestPriority == .dm)
+        #expect(h.engine.snapshot.cards[1].highestPriority == .group)
+        #expect(h.engine.snapshot.cards[2].highestPriority == .bot)
+        #expect(effects.contains(.notifyActiveCountChanged(3)))
+
+        let groupId = h.engine.snapshot.cards[1].id
+        h.engine.togglePin(cardId: h.engine.snapshot.cards[0].id)
+        h.engine.clearBoard(includePinned: false)
+
+        #expect(h.engine.snapshot.cards.count == 1)
+        #expect(h.engine.snapshot.dismissedHistory.first?.title == "백엔드 채널")
+
+        _ = h.engine.restoreLastDismissed()
+        _ = h.engine.restoreLastDismissed()
+        #expect(h.engine.snapshot.cards.count == 3)
+        #expect(h.engine.snapshot.cards[1].id == groupId)
+    }
+
+    @Test("Snooze, backfillChannelId, cachedAttachment, and mention-promotion auto-wake")
+    func snoozeBackfillAttachmentPromotion() {
+        let h = makeHarness()
+        let now = h.clock.now()
+        let dmNotif = makeNotif(recId: 1, title: "이디자인", body: "DM 확인", deliveredDate: now.addingTimeInterval(-30), channelId: "1001")
+        let groupNotif = makeNotif(recId: 2, title: "백엔드 채널", body: "최백엔드: PR 머지 완료", deliveredDate: now.addingTimeInterval(-20), channelId: "1002")
+        let botNotif = makeNotif(recId: 3, title: "Dooray! News", body: "Comment", deliveredDate: now.addingTimeInterval(-10), channelId: nil)
+        h.engine.showBatch([botNotif, groupNotif, dmNotif], bypassFilter: false)
+
+        let botCardId = h.engine.snapshot.cards.first(where: { $0.title == "Dooray! News" })!.id
+        let snoozeEffects = h.engine.snoozeCard(cardId: botCardId, duration: 1800)
+        #expect(h.engine.snapshot.cards.count == 2)
+        #expect(h.engine.snapshot.snoozedCards.count == 1)
+        #expect(snoozeEffects.contains(.scheduleNextSnoozeWake(at: now.addingTimeInterval(1800))))
+
+        let (backfilled, _) = h.engine.backfillChannelId(title: "Dooray! News", channelId: "9999")
+        #expect(backfilled.count == 1)
+        #expect(h.engine.snapshot.snoozedCards.first?.card.channelId == "9999")
+
+        let attWithMention = NotificationAttachment(
+            title: "플랫폼개발팀/101: 배포 승인 요청",
+            text: "@김개발 프로덕션 반영 승인 부탁드립니다.",
+            titleLink: "https://example.dooray.com/task/101",
+            colorHex: "#6a7dd0"
+        )
+        let (applied, applyEffects) = h.engine.applyAttachment(notificationId: botNotif.id, attachment: attWithMention)
+        #expect(applied)
+        #expect(h.engine.cachedAttachment(forNotificationId: botNotif.id) != nil)
+        #expect(h.engine.snapshot.snoozedCards.isEmpty)
+        #expect(h.engine.snapshot.cards.contains(where: { $0.title == "Dooray! News" && $0.highestPriority == .mention }))
+        #expect(applyEffects.contains(.notifyPromotedToMention))
+    }
+
+    @Test("applyFilterChanges strips non-P1 snoozed cards in dmAndMentionOnly")
+    func applyFilterChangesStripsSnoozedNonP1() {
+        let h = makeHarness()
+        let now = h.clock.now()
+        let dmNotif = makeNotif(recId: 1, title: "이디자인", body: "DM", deliveredDate: now, channelId: "1001")
+        let groupNotif = makeNotif(recId: 2, title: "백엔드 채널", body: "최백엔드: PR 머지 완료", deliveredDate: now, channelId: "1002")
+        h.engine.showBatch([dmNotif, groupNotif], bypassFilter: false)
+
+        let beId = h.engine.snapshot.cards.first(where: { $0.title == "백엔드 채널" })!.id
+        h.engine.snoozeCard(cardId: beId, duration: 1800)
+        #expect(h.engine.snapshot.snoozedCards.count == 1)
+
+        h.store.update { $0.filterMode = .dmAndMentionOnly }
+        h.engine.applyFilterChanges()
+        #expect(h.engine.snapshot.snoozedCards.isEmpty)
+    }
+
+    @Test("Duplicate snooze merges by channelId and markChannelRead clears snoozed cards without undo archive")
+    func duplicateSnoozeMergeAndReadSync() {
+        let h = makeHarness()
+        let now = h.clock.now()
+        let group2a = makeNotif(recId: 10, title: "모바일팀", body: "김모바일: 첫 메시지", deliveredDate: now.addingTimeInterval(-10), channelId: "2002")
+        let group2b = makeNotif(recId: 11, title: "모바일팀", body: "김모바일: 두번째 메시지", deliveredDate: now, channelId: "2002")
+
+        h.engine.showBatch([group2a], bypassFilter: false)
+        let group2aId = h.engine.snapshot.cards.first(where: { $0.channelId == "2002" })!.id
+        h.engine.clearBoard(includePinned: true)
+        h.engine.show(group2b)
+
+        let mId2 = h.engine.snapshot.cards.first(where: { $0.channelId == "2002" })!.id
+        h.engine.snoozeCard(cardId: mId2, duration: 1800)
+        _ = h.engine.restoreDismissed(cardId: group2aId)
+        let mId1 = h.engine.snapshot.cards.first(where: { $0.channelId == "2002" })!.id
+        h.engine.snoozeCard(cardId: mId1, duration: 1800)
+
+        #expect(h.engine.snapshot.snoozedCards.count == 1)
+        #expect(h.engine.snapshot.snoozedCards.first?.card.messages.count == 2)
+
+        let historyCountBeforeRead = h.engine.snapshot.dismissedHistory.count
+        h.engine.markChannelRead(channelId: "2002", knownTitles: [])
+        #expect(h.engine.snapshot.snoozedCards.isEmpty)
+        #expect(h.engine.snapshot.dismissedHistory.count == historyCountBeforeRead)
+        #expect(h.engine.snapshot.dailyHandledCount == 2)
+        #expect(h.engine.snapshot.lastHandledAt == now)
+    }
+
+    @Test("New incoming message auto-wakes snoozed card while preserving prior snoozed messages")
+    func incomingMessageWakesSnoozedAndPreservesMessages() {
+        let h = makeHarness()
+        let now = h.clock.now()
+        let group3a = makeNotif(recId: 12, title: "QA팀", body: "최QA: 기존 알림", deliveredDate: now.addingTimeInterval(-15), channelId: "2004")
+        let group3b = makeNotif(recId: 13, title: "QA팀", body: "최QA: 신규 알림", deliveredDate: now, channelId: "2004")
+
+        h.engine.showBatch([group3a], bypassFilter: false)
+        let qaId = h.engine.snapshot.cards.first(where: { $0.channelId == "2004" })!.id
+        h.engine.snoozeCard(cardId: qaId, duration: 1800)
+        h.engine.show(group3b)
+
+        #expect(h.engine.snapshot.snoozedCards.isEmpty)
+        #expect(h.engine.snapshot.cards.first(where: { $0.channelId == "2004" })?.messages.count == 2)
+    }
+
+    @Test("shouldUseDeepLink covers all 7 policy matrix cases")
+    func shouldUseDeepLinkMatrix() {
+        #expect(BoardEngine.shouldUseDeepLink(channelId: "5001", activeChannelId: "9999", isDoorayRunning: true, preferDeepLink: true, optionPressed: false))
+        #expect(!BoardEngine.shouldUseDeepLink(channelId: "5001", activeChannelId: "9999", isDoorayRunning: true, preferDeepLink: true, optionPressed: true))
+        #expect(!BoardEngine.shouldUseDeepLink(channelId: "5001", activeChannelId: "9999", isDoorayRunning: true, preferDeepLink: false, optionPressed: false))
+        #expect(BoardEngine.shouldUseDeepLink(channelId: "5001", activeChannelId: "9999", isDoorayRunning: true, preferDeepLink: false, optionPressed: true))
+        #expect(!BoardEngine.shouldUseDeepLink(channelId: "5001", activeChannelId: "5001", isDoorayRunning: true, preferDeepLink: true, optionPressed: false))
+        #expect(BoardEngine.shouldUseDeepLink(channelId: "5001", activeChannelId: nil, isDoorayRunning: false, preferDeepLink: false, optionPressed: false))
+        #expect(!BoardEngine.shouldUseDeepLink(channelId: "demo-dm", activeChannelId: nil, isDoorayRunning: false, preferDeepLink: true, optionPressed: true))
+    }
+
+    @Test("Card activation, top-priority open, and attachment link retain unread cards until markChannelRead")
+    func activationRetainsUnreadCardsUntilRead() {
+        let workspace = StubWorkspace()
+        workspace.isRunning = true
+        let readSync = StubReadSyncWatcher()
+        readSync.activeChannelId = "9999"
+        let h = makeHarness(
+            settings: SettingsSnapshot(mentionKeywords: ["@김개발"], doorayMemberId: "123456", useDeepLinkOnCardClick: true),
+            workspace: workspace,
+            readSyncWatcher: readSync
+        )
+        let now = h.clock.now()
+        let httpAtt = NotificationAttachment(title: "t", text: nil, titleLink: "https://example.dooray.com/task/1", colorHex: "#6a7dd0")
+        let unreadDM = makeNotif(recId: 30, title: "김리뷰", body: "PR 확인 부탁해요", deliveredDate: now, channelId: "5001")
+        let unreadNews = makeNotif(recId: 31, title: "Dooray! News", body: "Comment", deliveredDate: now.addingTimeInterval(-5), channelId: "5002", attachment: httpAtt)
+
+        h.engine.showBatch([unreadDM, unreadNews], bypassFilter: false)
+        #expect(h.engine.snapshot.cards.count == 2)
+
+        let dmGroupId = h.engine.snapshot.cards.first(where: { $0.channelId == "5001" })!.id
+        let newsGroupId = h.engine.snapshot.cards.first(where: { $0.channelId == "5002" })!.id
+        let dismissedBeforeClick = h.engine.snapshot.dismissedHistory.count
+
+        let optEffects = h.engine.activateCard(cardId: dmGroupId, optionPressed: true)
+        #expect(optEffects == [.executeActivation(.activateMessenger)])
+        #expect(h.engine.snapshot.cards.count == 2)
+
+        let defaultEffects = h.engine.activateCard(cardId: dmGroupId, optionPressed: false)
+        let expectedURL = URL(string: "dooray-messenger-pubo://example.dooray.com/messenger/channel/5001?memberId=123456")!
+        #expect(defaultEffects == [.executeActivation(.openDeepLink(expectedURL))])
+        #expect(h.engine.snapshot.cards.count == 2)
+
+        h.store.update { $0.useDeepLinkOnCardClick = false }
+        let disabledEffects = h.engine.activateCard(cardId: dmGroupId, optionPressed: false)
+        #expect(disabledEffects == [.executeActivation(.activateMessenger)])
+        #expect(h.engine.snapshot.cards.count == 2)
+
+        let (activated, topEffects) = h.engine.openTopPriorityCard(optionPressed: false)
+        #expect(activated)
+        #expect(topEffects == [.executeActivation(.activateMessenger)])
+        #expect(h.engine.snapshot.cards.count == 2)
+
+        h.store.update { $0.useDeepLinkOnCardClick = true }
+        let attEffects = h.engine.openAttachmentLink(cardId: newsGroupId, url: httpAtt.validLinkURL!)
+        #expect(attEffects == [.executeActivation(.openExternalURL(httpAtt.validLinkURL!))])
+        #expect(h.engine.snapshot.cards.count == 2)
+        #expect(h.engine.snapshot.dismissedHistory.count == dismissedBeforeClick)
+
+        h.engine.markChannelRead(channelId: "5001", knownTitles: [])
+        #expect(h.engine.snapshot.cards.count == 1)
+        #expect(h.engine.snapshot.cards.first?.channelId == "5002")
+    }
+
+    @Test("Waking snoozed card in banner mode emits .showBanner instead of silent drop")
+    func wakeSnoozedCardInBannerModeEmitsShowBanner() {
+        let h = makeHarness()
+        let notif = makeNotif(recId: 12, title: "기획팀", body: "검토 완료", deliveredDate: h.clock.now(), isTest: true, channelId: "3003")
+        h.engine.show(notif)
+        let cardId = h.engine.snapshot.cards.first(where: { $0.channelId == "3003" })!.id
+        h.engine.snoozeCard(cardId: cardId, duration: 1800)
+
+        h.engine.switchDisplayMode()
+        #expect(h.engine.snapshot.displayMode == .banner)
+
+        let wakeEffects = h.engine.wakeSnoozedCard(cardId: cardId)
+        #expect(wakeEffects.contains(.showBanner(notif)))
+    }
+
+    @Test("FakeScheduler deterministically wakes snoozed card when time advances")
+    func deterministicSnoozeWakeWithFakeScheduler() {
+        let h = makeHarness()
+        let notif = makeNotif(recId: 40, title: "인프라팀", body: "김인프라: 점검 시작", deliveredDate: h.clock.now(), channelId: "4001")
+        h.engine.show(notif)
+        let cardId = h.engine.snapshot.cards.first!.id
+
+        h.engine.snoozeCard(cardId: cardId, duration: 1800)
+        #expect(h.scheduler.pendingCount == 1)
+        #expect(h.engine.snapshot.cards.isEmpty)
+
+        h.scheduler.advance(by: 1799)
+        #expect(h.engine.snapshot.snoozedCards.count == 1)
+
+        h.scheduler.advance(by: 1)
+        #expect(h.engine.snapshot.snoozedCards.isEmpty)
+        #expect(h.engine.snapshot.cards.count == 1)
+    }
+
+    @Test("showBatch enforces pause, hidden channels, read suppression, dedup, enrichment, and sound")
+    func showBatchFiltersDedupEnrichmentAndSound() {
+        let readSync = StubReadSyncWatcher()
+        readSync.alreadyReadHandler = { chId, _, _ in chId == "read-room" }
+
+        let h = makeHarness(
+            settings: SettingsSnapshot(
+                mentionKeywords: ["@김개발"],
+                hiddenChannelTitles: ["숨김방"],
+                isPaused: true,
+                playSoundOnHighPriority: true
+            ),
+            readSyncWatcher: readSync
+        )
+        let now = h.clock.now()
+        let dm = makeNotif(recId: 1, title: "이디자인", body: "DM", deliveredDate: now, channelId: "100")
+        #expect(h.engine.showBatch([dm], bypassFilter: false).isEmpty)
+
+        h.store.update { $0.isPaused = false }
+        let hidden = makeNotif(recId: 2, title: "숨김방", body: "무시됨", deliveredDate: now, channelId: "101")
+        let alreadyRead = makeNotif(recId: 3, title: "읽은방", body: "지연알림", deliveredDate: now, channelId: "read-room")
+        let bot = makeNotif(recId: 4, title: "Dooray! News", body: "Comment", deliveredDate: now, channelId: "9001")
+
+        let effects = h.engine.showBatch([dm, dm, hidden, alreadyRead, bot], bypassFilter: false)
+        #expect(h.engine.snapshot.cards.count == 2)
+        #expect(h.engine.snapshot.cards.first?.messages.count == 1) // deduped by UUID
+        #expect(effects.contains(.playHighPrioritySound))
+        #expect(effects.contains(.requestAttachmentEnrichment(notification: bot, channelId: "9001")))
+    }
+
+    @Test("FIFO 2000 countedHandledMessageOrder deduplicates daily count and caps at 2000")
+    func fifo2000HandledCountAndMemoryPressure() {
+        let h = makeHarness()
+        let baseDate = h.clock.now()
+        var batch: [DoorayNotification] = []
+        for i in 0..<2050 {
+            let n = makeNotif(
+                recId: Int64(i + 1),
+                title: "채널\(i % 10)",
+                body: "메시지 \(i)",
+                deliveredDate: baseDate.addingTimeInterval(Double(i)),
+                channelId: "ch-\(i % 10)"
+            )
+            batch.append(n)
+            if batch.count == 50 {
+                h.engine.showBatch(batch, bypassFilter: false)
+                h.engine.clearBoard(includePinned: true)
+                batch.removeAll()
+            }
+        }
+        #expect(h.engine.snapshot.dailyHandledCount == 2050)
+        #expect(h.engine.snapshot.dismissedHistory.count == 15)
+
+        h.engine.purgeCachesOnMemoryPressure(critical: true)
+        #expect(h.engine.snapshot.dismissedHistory.count == 5)
+    }
+
+    @Test("autoExpire prunes expired non-P1 messages while preserving P1 when configured")
+    func autoExpirePrunesCorrectly() {
+        let h = makeHarness(
+            settings: SettingsSnapshot(
+                autoExpireOption: .minutes30,
+                keepHighPriorityOnAutoExpire: true
+            )
+        )
+        let t0 = h.clock.now()
+        let oldGroup = makeNotif(recId: 1, title: "일반방", body: "박리드: 오래된 메시지", deliveredDate: t0, channelId: "11")
+        let oldDM = makeNotif(recId: 2, title: "이디자인", body: "오래된 DM", deliveredDate: t0, channelId: "12")
+        h.engine.showBatch([oldGroup, oldDM], bypassFilter: false)
+
+        h.clock.advance(by: 31 * 60)
+        let effects = h.engine.pruneExpiredNotifications()
+        #expect(h.engine.snapshot.cards.count == 1)
+        #expect(h.engine.snapshot.cards.first?.channelId == "12")
+        #expect(effects.contains(.notifyActiveCountChanged(1)))
+    }
+
+    @Test("replayLatest preserves attachment and mention classification")
+    func replayLatestPreservesAttachmentAndMention() {
+        let h = makeHarness()
+        let bot = makeNotif(recId: 50, title: "Dooray! News", body: "Comment", deliveredDate: h.clock.now(), channelId: "8888")
+        h.engine.show(bot)
+        let att = NotificationAttachment(title: "태스크", text: "@김개발 확인", titleLink: "https://example.dooray.com/1", colorHex: "#6a7dd0")
+        _ = h.engine.applyAttachment(notificationId: bot.id, attachment: att)
+
+        h.engine.markChannelRead(channelId: "8888", knownTitles: [])
+        #expect(h.engine.snapshot.cards.isEmpty)
+
+        h.engine.replayLatest()
+        #expect(h.engine.snapshot.cards.count == 1)
+        #expect(h.engine.snapshot.cards.first?.highestPriority == .mention)
+        #expect(h.engine.snapshot.cards.first?.messages.first?.attachment == att)
+    }
+
+    @Test("reclassifyAll, hideChannel, markAllRead, setBoardHidden, setScreenLocked, setDisplaySleeping")
+    func remainingStateTransitions() {
+        let h = makeHarness(settings: SettingsSnapshot(mentionKeywords: []))
+        let now = h.clock.now()
+        let msg = makeNotif(recId: 60, title: "알림방", body: "홍길동: @김개발 확인", deliveredDate: now, channelId: "7001", rule: MentionRule())
+        let testMsg = makeNotif(recId: 61, title: "테스트", body: "테스트 본문", deliveredDate: now, isTest: true, channelId: "7002")
+        h.engine.showBatch([msg, testMsg], bypassFilter: false)
+        #expect(h.engine.snapshot.cards.first(where: { $0.channelId == "7001" })?.highestPriority == .group)
+
+        h.store.update { $0.mentionKeywords = ["@김개발"] }
+        h.engine.reclassifyAll()
+        #expect(h.engine.snapshot.cards.first(where: { $0.channelId == "7001" })?.highestPriority == .mention)
+
+        h.engine.markAllRead(includeTest: false)
+        #expect(h.engine.snapshot.cards.count == 1)
+        #expect(h.engine.snapshot.cards.first?.channelId == "7002")
+
+        h.engine.hideChannel(title: "테스트")
+        #expect(h.engine.snapshot.cards.isEmpty)
+        #expect(h.store.load().hiddenChannelTitles.contains("테스트"))
+
+        h.engine.setBoardHidden(true)
+        #expect(h.engine.snapshot.isBoardHidden)
+        h.engine.setDisplaySleeping(true)
+        #expect(h.engine.snapshot.isDisplaySleeping)
+        let lockEffects = h.engine.setScreenLocked(true)
+        #expect(h.engine.snapshot.isScreenLocked)
+        #expect(lockEffects.contains(.dismissAllBanners))
+    }
+
+    @Test("FIFO 2000 evicts oldest handled UUID and day rollover resets dailyHandledCount")
+    func fifo2000EvictionAndDayRollover() {
+        let h = makeHarness()
+        let baseDate = h.clock.now()
+        var firstMsg: DoorayNotification?
+        var secondMsg: DoorayNotification?
+
+        for i in 0..<2001 {
+            let n = makeNotif(
+                recId: Int64(i + 1),
+                title: "채널\(i % 5)",
+                body: "본문 \(i)",
+                deliveredDate: baseDate.addingTimeInterval(Double(i)),
+                channelId: "fifo-\(i % 5)"
+            )
+            if i == 0 { firstMsg = n }
+            if i == 1 { secondMsg = n }
+            h.engine.show(n)
+            h.engine.clearBoard(includePinned: true)
+        }
+        #expect(h.engine.snapshot.dailyHandledCount == 2001)
+
+        // secondMsg is still within the 2000 FIFO window -> deduplicated
+        if let secondMsg {
+            h.engine.show(secondMsg)
+            h.engine.clearBoard(includePinned: true)
+            #expect(h.engine.snapshot.dailyHandledCount == 2001)
+        }
+
+        // firstMsg was evicted from the 2000 FIFO window -> counted again
+        if let firstMsg {
+            h.engine.show(firstMsg)
+            h.engine.clearBoard(includePinned: true)
+            #expect(h.engine.snapshot.dailyHandledCount == 2002)
+        }
+
+        // Advance clock to next day -> resets dailyHandledCount
+        h.clock.advance(by: 24 * 3600)
+        let nextDayMsg = makeNotif(recId: 9999, title: "새날", body: "내일 알림", deliveredDate: h.clock.now(), channelId: "next-day")
+        h.engine.show(nextDayMsg)
+        h.engine.clearBoard(includePinned: true)
+        #expect(h.engine.snapshot.dailyHandledCount == 1)
+    }
+
+    @Test("backfillChannelId merges cards sharing newly discovered channelId and wakeAllSnoozedCards wakes all")
+    func backfillMergesCardsAndWakeAll() {
+        let h = makeHarness()
+        let now = h.clock.now()
+        let withId = makeNotif(recId: 1, title: "개편전이름", body: "박리드: 기존", deliveredDate: now.addingTimeInterval(-10), channelId: "6001")
+        let withoutId = makeNotif(recId: 2, title: "개편후이름", body: "박리드: 신규", deliveredDate: now, channelId: nil)
+        h.engine.showBatch([withId, withoutId], bypassFilter: false)
+        #expect(h.engine.snapshot.cards.count == 2)
+
+        _ = h.engine.backfillChannelId(title: "개편후이름", channelId: "6001")
+        #expect(h.engine.snapshot.cards.count == 1)
+        #expect(h.engine.snapshot.cards.first?.messages.count == 2)
+
+        let cardId = h.engine.snapshot.cards.first!.id
+        h.engine.snoozeCard(cardId: cardId, duration: 1800)
+        #expect(h.engine.snapshot.cards.isEmpty)
+        #expect(h.engine.snapshot.snoozedCards.count == 1)
+
+        let wakeEffects = h.engine.wakeAllSnoozedCards()
+        #expect(h.engine.snapshot.snoozedCards.isEmpty)
+        #expect(h.engine.snapshot.cards.count == 1)
+        #expect(wakeEffects.contains(.scheduleNextSnoozeWake(at: nil)))
+    }
+
+    @Test("Banner-mode activateCard and openTopPriorityCard dismiss banner, record handled count, and dispatch activation")
+    func bannerModeActivationParity() {
+        let workspace = StubWorkspace()
+        workspace.isRunning = true
+        let readSync = StubReadSyncWatcher()
+        readSync.activeChannelId = "9999"
+        let h = makeHarness(
+            settings: SettingsSnapshot(
+                displayMode: .banner,
+                mentionKeywords: ["@김개발"],
+                doorayMemberId: "123456",
+                useDeepLinkOnCardClick: true
+            ),
+            workspace: workspace,
+            readSyncWatcher: readSync
+        )
+        let now = h.clock.now()
+        let bot = makeNotif(recId: 70, title: "GitHub Actions", body: "GitHub Bot: build ok", deliveredDate: now, channelId: "7100")
+        let dm = makeNotif(recId: 71, title: "이디자인", body: "확인 부탁해요", deliveredDate: now.addingTimeInterval(1), channelId: "7200")
+        let batchEffects = h.engine.showBatch([bot, dm], bypassFilter: false)
+        #expect(batchEffects.contains(.showBanner(bot)))
+        #expect(batchEffects.contains(.showBanner(dm)))
+
+        let (activated, topEffects) = h.engine.openTopPriorityCard(optionPressed: false)
+        #expect(activated)
+        let expectedDMURL = URL(string: "dooray-messenger-pubo://example.dooray.com/messenger/channel/7200?memberId=123456")!
+        #expect(topEffects.contains(.executeActivation(.openDeepLink(expectedDMURL))))
+        #expect(topEffects.contains(.notifyActiveCountChanged(1)))
+        #expect(h.engine.snapshot.dailyHandledCount == 1)
+
+        let optEffects = h.engine.activateCard(cardId: bot.id, optionPressed: true)
+        #expect(optEffects.contains(.executeActivation(.activateMessenger)))
+        #expect(optEffects.contains(.notifyActiveCountChanged(0)))
+        #expect(h.engine.snapshot.dailyHandledCount == 2)
+    }
+}

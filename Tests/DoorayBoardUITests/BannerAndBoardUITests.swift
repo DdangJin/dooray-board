@@ -1,0 +1,488 @@
+import AppKit
+import DoorayBoardCore
+import DoorayBoardUI
+import XCTest
+
+@MainActor
+final class BannerAndBoardUITests: XCTestCase {
+    override func setUp() async throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+    }
+
+    private func collectSubviews<T: NSView>(ofType type: T.Type, in root: NSView) -> [T] {
+        var result: [T] = []
+        for sub in root.subviews {
+            if let match = sub as? T {
+                result.append(match)
+            }
+            result.append(contentsOf: collectSubviews(ofType: type, in: sub))
+        }
+        return result
+    }
+
+    private func relativeLuminance(of color: NSColor) -> CGFloat? {
+        guard let srgb = color.usingColorSpace(.sRGB) else { return nil }
+        return 0.2126 * srgb.redComponent + 0.7152 * srgb.greenComponent + 0.0722 * srgb.blueComponent
+    }
+
+    private func makeMouseUpEvent(in window: NSWindow, at viewPoint: NSPoint, from view: NSView, optionPressed: Bool = false) throws -> NSEvent {
+        let winPt = view.convert(viewPoint, to: nil)
+        let flags: NSEvent.ModifierFlags = optionPressed ? [.option] : []
+        return try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: winPt,
+            modifierFlags: flags,
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1.0
+        ))
+    }
+
+    // PARITY_MATRIX §1.7 L477-502: BannerPanel & BannerCardView + Light Mode luminance
+    func testBannerPanelNonActivatingAccessibilityAndLightModeLuminance() throws {
+        let httpAtt = NotificationAttachment(
+            title: "플랫폼개발팀/412: 릴리즈 체크리스트",
+            text: "첨부 본문 미리보기",
+            titleLink: "https://example.dooray.com/project/tasks/412",
+            colorHex: "#ff9f0a"
+        )
+        var aquaFailure = false
+        let aqua = try XCTUnwrap(NSAppearance(named: .aqua))
+        aqua.performAsCurrentDrawingAppearance {
+            let bannerPanel = BannerPanel(
+                notification: DoorayNotification(
+                    recId: 20,
+                    title: "Dooray! News",
+                    subtitle: nil,
+                    body: "박리드: 배너 라이트모드 본문 테스트",
+                    sender: "박리드",
+                    cleanBody: "배너 라이트모드 본문 테스트",
+                    deliveredDate: Date(),
+                    isTest: true,
+                    attachment: httpAtt
+                ),
+                settings: SettingsSnapshot()
+            )
+            defer {
+                bannerPanel.markClosing()
+                bannerPanel.close()
+            }
+
+            XCTAssertTrue(bannerPanel.styleMask.contains(.nonactivatingPanel))
+            XCTAssertTrue(!bannerPanel.canBecomeKey && !bannerPanel.canBecomeMain)
+            XCTAssertEqual(bannerPanel.appearance?.name, .darkAqua)
+
+            if let root = bannerPanel.contentView {
+                XCTAssertTrue(root is BannerCardView)
+                XCTAssertFalse(root.isAccessibilityElement())
+                XCTAssertEqual(root.accessibilityRole(), .group)
+                XCTAssertTrue((root.accessibilityLabel() ?? "").contains("Dooray! News"))
+
+                for field in collectSubviews(ofType: NSTextField.self, in: root) {
+                    let attr = field.attributedStringValue
+                    if attr.string.contains("배너 라이트모드 본문 테스트") || attr.string.contains("첨부") || attr.string.contains("릴리즈 체크리스트") {
+                        if let fg = attr.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor,
+                           let lum = relativeLuminance(of: fg),
+                           lum < 0.45 {
+                            aquaFailure = true
+                        }
+                    }
+                }
+            } else {
+                XCTFail("BannerPanel contentView should exist")
+            }
+        }
+        XCTAssertFalse(aquaFailure, "BannerPanel body & attachment text must keep luminance >= 0.45 in Light Mode")
+    }
+
+    // PARITY_MATRIX §1.7 L505-507: Numeric-only PillActionButton VoiceOver preference
+    func testNumericOnlyPillActionButtonPrefersToolTipForVoiceOver() {
+        let numBtn = PillActionButton(
+            title: "3",
+            leadingSymbol: "gearshape.fill",
+            toolTip: "필터 · 숨긴 대화방(3) · 표시 방식 설정"
+        )
+        XCTAssertTrue(numBtn.acceptsFirstMouse(for: nil))
+        XCTAssertTrue(numBtn.isAccessibilityElement())
+        XCTAssertEqual(numBtn.accessibilityRole(), .button)
+        XCTAssertTrue((numBtn.accessibilityLabel() ?? "").contains("숨긴 대화방(3)"))
+    }
+
+    // PARITY_MATRIX §1.7 L526-532: BoardCardView & BotTickerBarView accessibility containers
+    func testBoardCardViewAndBotTickerBarViewAccessibility() {
+        let httpAtt = NotificationAttachment(
+            title: "빌드 성공",
+            text: "main 브랜치 통과",
+            titleLink: "https://example.dooray.com/builds/1",
+            colorHex: "#30d158"
+        )
+        let botSample = ChannelCard(
+            channelId: "4001",
+            title: "GitHub Actions",
+            messages: [
+                DoorayNotification(
+                    recId: 21,
+                    title: "GitHub Actions",
+                    subtitle: nil,
+                    body: "GitHub Bot: build passed",
+                    sender: "GitHub Bot",
+                    cleanBody: "build passed",
+                    priority: .bot,
+                    deliveredDate: Date(),
+                    isTest: true,
+                    channelId: "4001",
+                    attachment: httpAtt
+                ),
+            ]
+        )
+        let cardView = BoardCardView(
+            frame: NSRect(x: 0, y: 0, width: 420, height: 220),
+            card: botSample,
+            isHighlighted: true,
+            scale: .medium,
+            onActivate: { _ in },
+            onDismiss: {},
+            onMute: {},
+            onTogglePin: {},
+            onSnooze: { _ in },
+            onOpenAttachmentLink: { _ in }
+        )
+        XCTAssertTrue(cardView.acceptsFirstMouse(for: nil))
+        XCTAssertFalse(cardView.isAccessibilityElement())
+        XCTAssertEqual(cardView.accessibilityRole(), .group)
+        XCTAssertTrue((cardView.accessibilityLabel() ?? "").contains("GitHub Actions"))
+
+        let tickerView = BotTickerBarView(
+            frame: NSRect(x: 0, y: 0, width: 800, height: 38),
+            botCards: [botSample],
+            onActivate: { _ in },
+            onDismissAll: {}
+        )
+        XCTAssertTrue(tickerView.acceptsFirstMouse(for: nil))
+        XCTAssertFalse(tickerView.isAccessibilityElement())
+        XCTAssertEqual(tickerView.accessibilityRole(), .group)
+    }
+
+    // PARITY_MATRIX §1.7 L554-561: Narrow & Portrait DedicatedBoardPanel header non-overlap & Bot Ticker menu
+    func testDedicatedBoardPanelNarrowAndPortraitHeaderAndBotMenu() {
+        let httpAtt = NotificationAttachment(
+            title: "릴리즈 노트",
+            text: nil,
+            titleLink: "https://example.dooray.com/releases/1",
+            colorHex: nil
+        )
+        let botSample = ChannelCard(
+            channelId: "4001",
+            title: "GitHub Actions",
+            messages: [
+                DoorayNotification(
+                    recId: 21,
+                    title: "GitHub Actions",
+                    subtitle: nil,
+                    body: "build passed",
+                    priority: .bot,
+                    deliveredDate: Date(),
+                    isTest: true,
+                    channelId: "4001",
+                    attachment: httpAtt
+                ),
+            ]
+        )
+        let allCards = [
+            ChannelCard(
+                channelId: "1",
+                title: "프로덕션 배포방",
+                messages: [
+                    DoorayNotification(
+                        recId: 1,
+                        title: "프로덕션 배포방",
+                        subtitle: nil,
+                        body: "@김개발 확인 요청",
+                        priority: .mention,
+                        deliveredDate: Date(),
+                        isTest: true,
+                        channelId: "1"
+                    ),
+                ],
+                isPinned: true
+            ),
+            botSample,
+        ]
+        let settings = SettingsSnapshot(
+            filterMode: .dmAndMentionOnly,
+            hiddenChannelTitles: ["숨김1", "숨김2"],
+            isPaused: true
+        )
+        let snapshot = BoardSnapshot(
+            cards: allCards,
+            snoozedCards: [SnoozedCard(card: ChannelCard(channelId: "99", title: "기획팀", messages: []), wakeAt: Date().addingTimeInterval(900))],
+            dismissedHistory: [ChannelCard(channelId: "88", title: "이디자인", messages: [])],
+            watcherStatus: .permissionDenied(rc: 14)
+        )
+
+        for size in [NSSize(width: 960, height: 540), NSSize(width: 720, height: 1280)] {
+            let board = DedicatedBoardPanel(
+                frame: NSRect(origin: NSPoint(x: -5000, y: -5000), size: size),
+                settings: settings
+            )
+            board.update(
+                snapshot: snapshot,
+                settings: settings,
+                highlightedCardId: nil,
+                pulseHighPriority: false
+            )
+            board.contentView?.layoutSubtreeIfNeeded()
+
+            let leftRect = board.headerLeftFrameForTesting
+            let rightRect = board.headerRightFrameForTesting
+            XCTAssertGreaterThan(leftRect.width, 0)
+            XCTAssertGreaterThan(rightRect.width, 0)
+            XCTAssertLessThanOrEqual(
+                leftRect.maxX,
+                rightRect.minX + 0.5,
+                "Header stacks overlapped at \(Int(size.width))x\(Int(size.height))"
+            )
+            XCTAssertTrue(!board.canBecomeKey && !board.canBecomeMain)
+            XCTAssertEqual(board.appearance?.name, .darkAqua)
+            XCTAssertEqual(board.botTickerFrameForTesting?.origin.y, 16)
+
+            let botMenu = board.botTickerMenuForTesting(for: [botSample])
+            let firstItem = botMenu.items.first
+            XCTAssertNotNil(firstItem?.action)
+            XCTAssertNil(firstItem?.submenu)
+            XCTAssertTrue(botMenu.items.contains(where: { $0.title.contains("개별 관리") && $0.submenu != nil }))
+
+            board.close()
+        }
+    }
+
+    // PARITY_MATRIX §1.6 L458 + §2.2: OverlayCoordinator banner wake, bottomRight upward stacking, screen lock, sharingType
+    func testOverlayCoordinatorBannerWakeAndScreenLockAndSharingType() {
+        let now = Date()
+        var bannerSettings = SettingsSnapshot(
+            displayMode: .banner,
+            bannerPosition: .bottomRight,
+            hideFromScreenSharing: true
+        )
+        let screenDescriptor = DisplayDescriptor(
+            displayId: 1,
+            name: "TestDisplay",
+            frame: DisplayRect(x: -5000, y: -5000, width: 1280, height: 800),
+            visibleFrame: DisplayRect(x: -5000, y: -5000, width: 1280, height: 775),
+            isPrimary: true
+        )
+        var playedSound = 0
+        var executedActions: [ActivationAction] = []
+
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { [screenDescriptor] },
+            settingsProvider: { bannerSettings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            onActivationAction: { executedActions.append($0) },
+            onPlayHighPrioritySound: { playedSound += 1 }
+        )
+        defer { coordinator.stop() }
+
+        let wokenNotif = DoorayNotification(
+            recId: 12,
+            title: "기획팀",
+            subtitle: nil,
+            body: "검토 완료",
+            priority: .dm,
+            deliveredDate: now,
+            isTest: true,
+            channelId: "3003"
+        )
+        let secondNotif = DoorayNotification(
+            recId: 13,
+            title: "개발팀",
+            subtitle: nil,
+            body: "배포 완료",
+            priority: .group,
+            deliveredDate: now,
+            isTest: true,
+            channelId: "3004"
+        )
+
+        coordinator.apply([.showBanner(wokenNotif), .playHighPrioritySound])
+        XCTAssertEqual(coordinator.activeBannerCount, 1)
+        XCTAssertEqual(playedSound, 1)
+        XCTAssertEqual(coordinator.activeBannerPanelsForTesting.first?.level, .statusBar)
+        XCTAssertEqual(coordinator.activeBannerPanelsForTesting.first?.sharingType, NSWindow.SharingType.none)
+
+        coordinator.apply([.showBanner(secondNotif)])
+        XCTAssertEqual(coordinator.activeBannerCount, 2)
+        let panels = coordinator.activeBannerPanelsForTesting
+        // Newest banner (index 1) is anchored near bottom edge of visibleFrame; older banner (index 0) sits above it
+        XCTAssertGreaterThan(panels[0].frame.minY, panels[1].frame.maxY)
+        XCTAssertEqual(panels[1].frame.minY, CGFloat(screenDescriptor.visibleFrame.y) + 16, accuracy: 0.5)
+
+        coordinator.setScreenLocked(true)
+        XCTAssertEqual(coordinator.activeBannerCount, 0)
+
+        // DedicatedBoard mode renders when unlocked and hides when locked
+        bannerSettings.displayMode = .dedicatedBoard
+        let card = ChannelCard(channelId: "3003", title: "기획팀", messages: [wokenNotif])
+        let boardSnapshot = BoardSnapshot(cards: [card], displayMode: .dedicatedBoard)
+        coordinator.apply([.renderBoard(boardSnapshot)])
+        XCTAssertNil(coordinator.boardPanelForTesting)
+
+        coordinator.setScreenLocked(false)
+        XCTAssertNotNil(coordinator.boardPanelForTesting)
+        XCTAssertEqual(coordinator.boardPanelForTesting?.frame, NSRect(x: -5000, y: -5000, width: 1280, height: 800))
+        XCTAssertEqual(coordinator.boardPanelForTesting?.sharingType, NSWindow.SharingType.none)
+        XCTAssertEqual(coordinator.boardPanelForTesting?.level, NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1))
+
+        coordinator.apply([.executeActivation(.activateMessenger)])
+        XCTAssertEqual(executedActions, [.activateMessenger])
+    }
+
+    // §2.2: BoardCardView action button bounds guard before onActivate + snooze options provider + attachment click
+    func testBoardCardViewActionButtonsBlockOnActivateAndSnoozeProviderWorks() throws {
+        var activatedOption: Bool?
+        var dismissed = false
+        var muted = false
+        var toggledPin = false
+        var openedURL: URL?
+
+        let link = try XCTUnwrap(URL(string: "https://example.dooray.com/issues/99"))
+        let card = ChannelCard(
+            channelId: "501",
+            title: "플랫폼팀",
+            messages: [
+                DoorayNotification(
+                    recId: 30,
+                    title: "플랫폼팀",
+                    subtitle: nil,
+                    body: "배포 확인 요청",
+                    sender: "김개발",
+                    cleanBody: "배포 확인 요청",
+                    priority: .mention,
+                    deliveredDate: Date(),
+                    isTest: true,
+                    channelId: "501",
+                    attachment: NotificationAttachment(title: "이슈 #99", text: "상세 내용", titleLink: link.absoluteString, colorHex: "#0a84ff")
+                ),
+            ]
+        )
+
+        let panel = NonActivatingOverlayPanel(contentRect: NSRect(x: -5000, y: -5000, width: 520, height: 300))
+        defer { panel.close() }
+
+        let cardView = BoardCardView(
+            frame: NSRect(x: 0, y: 0, width: 520, height: 300),
+            card: card,
+            isHighlighted: true,
+            scale: .large,
+            snoozeOptionsProvider: { [("오늘 오후 2시 (14:00)", 3600)] },
+            onActivate: { activatedOption = $0 },
+            onDismiss: { dismissed = true },
+            onMute: { muted = true },
+            onTogglePin: { toggledPin = true },
+            onSnooze: { _ in },
+            onOpenAttachmentLink: { openedURL = $0 }
+        )
+        panel.contentView = cardView
+        cardView.layoutSubtreeIfNeeded()
+
+        for btn in cardView.actionButtonsForTesting {
+            let centerInCard = cardView.convert(NSPoint(x: btn.bounds.midX, y: btn.bounds.midY), from: btn)
+            let event = try makeMouseUpEvent(in: panel, at: centerInCard, from: cardView)
+            cardView.mouseUp(with: event)
+            XCTAssertNil(activatedOption, "Clicking inside action button must NOT trigger onActivate")
+        }
+
+        // Click on card body triggers onActivate(optionPressed)
+        let bodyEvent = try makeMouseUpEvent(in: panel, at: NSPoint(x: 40, y: 150), from: cardView, optionPressed: true)
+        cardView.mouseUp(with: bodyEvent)
+        XCTAssertEqual(activatedOption, true)
+
+        // Contextual snooze menu includes injected option
+        let snoozeMenu = cardView.buildSnoozeMenuForTesting()
+        XCTAssertTrue(snoozeMenu.items.contains(where: { $0.title == "오늘 오후 2시 (14:00)" }))
+
+        // Attachment box acceptsFirstMouse and fires onOpenAttachmentLink
+        let attBox = try XCTUnwrap(collectSubviews(ofType: ClickableAttachmentBox.self, in: cardView).first)
+        XCTAssertTrue(attBox.acceptsFirstMouse(for: nil))
+        let attEvent = try makeMouseUpEvent(in: panel, at: NSPoint(x: attBox.bounds.midX, y: attBox.bounds.midY), from: attBox)
+        attBox.mouseUp(with: attEvent)
+        XCTAssertEqual(openedURL, link)
+
+        // Individual button taps work (skip snoozeButton which runs modal NSMenu.popUp)
+        for btn in cardView.actionButtonsForTesting where btn.toolTip != "나중에 다시 보기 (카드 임시 보류)" {
+            let event = try makeMouseUpEvent(in: panel, at: NSPoint(x: btn.bounds.midX, y: btn.bounds.midY), from: btn)
+            btn.mouseUp(with: event)
+        }
+        XCTAssertTrue(dismissed)
+        XCTAssertTrue(muted)
+        XCTAssertTrue(toggledPin)
+    }
+
+    // §2.2: Clock timer suspension on display sleep and cleanup on close
+    func testDedicatedBoardPanelClockTimerSuspendsOnDisplaySleepAndClosesCleanly() {
+        let board = DedicatedBoardPanel(frame: NSRect(x: -5000, y: -5000, width: 1000, height: 600))
+        board.setDisplaySleeping(true)
+        XCTAssertFalse(board.isClockTimerRunningForTesting)
+        board.close()
+        XCTAssertFalse(board.isClockTimerRunningForTesting)
+    }
+
+    // §2.2: BannerPanel bottomRight upward anchor on update & DedicatedBoardPanel standby pixel shift + scrollable grid
+    func testBannerBottomRightUpdateAndBoardStandbyAndScrollableGrid() {
+        let bottomSettings = SettingsSnapshot(bannerPosition: .bottomRight)
+        let shortNotif = DoorayNotification(recId: 40, title: "채널A", subtitle: nil, body: "짧은 본문", deliveredDate: Date(), isTest: true)
+        let banner = BannerPanel(notification: shortNotif, settings: bottomSettings)
+        defer {
+            banner.markClosing()
+            banner.close()
+        }
+        banner.setFrame(NSRect(x: -5000, y: -4984, width: BannerPanel.cardWidth, height: banner.cardSize.height), display: false)
+        let initialMinY = banner.frame.minY
+
+        let tallAtt = NotificationAttachment(title: "긴 첨부 제목", text: "여러 줄 첨부 본문\n두 번째 줄", titleLink: "https://example.dooray.com/1", colorHex: "#ff9f0a")
+        let tallNotif = DoorayNotification(id: shortNotif.id, recId: 40, title: "채널A", subtitle: "부제", body: "첫 줄\n둘째 줄\n셋째 줄", deliveredDate: Date(), isTest: true, attachment: tallAtt)
+        banner.update(with: tallNotif, settings: bottomSettings)
+        XCTAssertEqual(banner.frame.minY, initialMinY, accuracy: 0.5)
+        XCTAssertGreaterThan(banner.frame.height, shortNotif.cleanBody.isEmpty ? 0 : 78)
+
+        let dimSettings = SettingsSnapshot(dimStandbyMode: true)
+        let now = Date(timeIntervalSince1970: 1_796_173_260)
+        let dimBoard = DedicatedBoardPanel(
+            frame: NSRect(x: -5000, y: -5000, width: 1200, height: 800),
+            settings: dimSettings,
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: false) },
+            nowProvider: { now }
+        )
+        defer { dimBoard.close() }
+        dimBoard.update(snapshot: BoardSnapshot(cards: [], dailyHandledCount: 3, lastHandledAt: now), settings: dimSettings)
+        let shift = dimBoard.standbyViewForTesting?.currentPixelShiftOffset
+        XCTAssertNotNil(shift)
+        if let shift {
+            XCTAssertLessThanOrEqual(abs(shift.x), 12.0)
+            XCTAssertLessThanOrEqual(abs(shift.y), 12.0)
+        }
+
+        let reducedBoard = DedicatedBoardPanel(
+            frame: NSRect(x: -5000, y: -5000, width: 1200, height: 800),
+            settings: dimSettings,
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            nowProvider: { now }
+        )
+        defer { reducedBoard.close() }
+        reducedBoard.update(snapshot: BoardSnapshot(cards: []), settings: dimSettings)
+        XCTAssertEqual(reducedBoard.standbyViewForTesting?.currentPixelShiftOffset, NSPoint(x: 0, y: -6))
+
+        let manyCards = (1...8).map { idx in
+            ChannelCard(
+                channelId: "\(idx)",
+                title: "대화방 \(idx)",
+                messages: [DoorayNotification(recId: Int64(idx), title: "대화방 \(idx)", subtitle: nil, body: "메시지 \(idx)", deliveredDate: now, isTest: true, channelId: "\(idx)")]
+            )
+        }
+        dimBoard.update(snapshot: BoardSnapshot(cards: manyCards), settings: SettingsSnapshot())
+        XCTAssertEqual(dimBoard.cardViewsForTesting.count, 8)
+    }
+}

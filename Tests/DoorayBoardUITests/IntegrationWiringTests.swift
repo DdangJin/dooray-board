@@ -1,0 +1,137 @@
+import AppKit
+import DoorayBoardCore
+import DoorayBoardUI
+import XCTest
+
+@MainActor
+final class IntegrationWiringTests: XCTestCase {
+    private final class FixedClock: @unchecked Sendable, ClockPort {
+        var current: Date
+        init(_ date: Date) { self.current = date }
+        func now() -> Date { current }
+    }
+
+    private struct FixedCalendar: CalendarPort {
+        let calendar: Calendar = {
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = TimeZone(identifier: "Asia/Seoul")!
+            return cal
+        }()
+    }
+
+    private final class InlineScheduler: @unchecked Sendable, SchedulerPort {
+        private final class Token: @unchecked Sendable, SchedulerToken {
+            func cancel() {}
+        }
+        func scheduleOnce(after delay: TimeInterval, action: @escaping @Sendable () -> Void) -> any SchedulerToken {
+            _ = (delay, action)
+            return Token()
+        }
+        func scheduleRepeating(interval: TimeInterval, action: @escaping @Sendable () -> Void) -> any SchedulerToken {
+            _ = (interval, action)
+            return Token()
+        }
+    }
+
+    private final class MemorySettings: @unchecked Sendable, SettingsStorePort {
+        var current: SettingsSnapshot
+        init(_ initial: SettingsSnapshot) { self.current = initial }
+        func load() -> SettingsSnapshot { current }
+        func save(_ snapshot: SettingsSnapshot) { current = snapshot }
+        @discardableResult
+        func update(_ mutate: (inout SettingsSnapshot) -> Void) -> SettingsSnapshot {
+            mutate(&current)
+            return current
+        }
+    }
+
+    override func setUp() async throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+    }
+
+    func testBoardEngineAndOverlayCoordinatorEndToEndLifecycle() throws {
+        let now = Date(timeIntervalSince1970: 1_796_173_200)
+        let clock = FixedClock(now)
+        let cal = FixedCalendar()
+        let screenRect = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let display = DisplayDescriptor(displayId: 1, name: "Offscreen Display", frame: screenRect, visibleFrame: screenRect, isPrimary: true)
+        let settings = MemorySettings(SettingsSnapshot(
+            displayMode: .dedicatedBoard,
+            filterMode: .priorityAll,
+            mentionKeywords: ["@김개발"],
+            targetDisplayName: "Offscreen Display",
+            targetDisplayId: 1,
+            toastDuration: 6.0
+        ))
+
+        let engine = BoardEngine(
+            clock: clock,
+            calendar: cal,
+            settingsStore: settings,
+            scheduler: InlineScheduler()
+        )
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { [display] },
+            settingsProvider: { settings.load() },
+            mentionMatcher: MentionHighlighter(),
+            snoozeOptionsProvider: { ContextualSnoozeHelper.options(now: clock.now(), calendar: cal.calendar) },
+            nowProvider: { clock.now() },
+            calendar: cal.calendar
+        )
+        defer { coordinator.stop() }
+
+        let rule = settings.load().mentionRule
+        let dm = NotificationClassifier.makeNotification(
+            recId: 1,
+            title: "이디자인",
+            subtitle: nil,
+            body: "확인 부탁해요",
+            deliveredDate: now,
+            isTest: false,
+            channelId: "1001",
+            rule: rule
+        )
+        let bot = NotificationClassifier.makeNotification(
+            recId: 2,
+            title: "Dooray! News",
+            subtitle: nil,
+            body: "Comment",
+            deliveredDate: now.addingTimeInterval(-5),
+            isTest: false,
+            channelId: "1002",
+            rule: rule
+        )
+
+        coordinator.apply(engine.showBatch([dm, bot], bypassFilter: false))
+        let board = try XCTUnwrap(coordinator.boardPanelForTesting)
+        XCTAssertEqual(board.cardViewsForTesting.count, 1) // Dooray! News folded into Bot Ticker
+
+        // Attachment promotion moves Dooray! News out of Bot Ticker to main cards
+        let mentionAtt = NotificationAttachment(
+            title: "플랫폼개발팀/101",
+            text: "@김개발 검토 요청",
+            titleLink: "https://example.dooray.com/task/101",
+            colorHex: "#6a7dd0"
+        )
+        let (applied, attEffects) = engine.applyAttachment(notificationId: bot.id, attachment: mentionAtt)
+        XCTAssertTrue(applied)
+        coordinator.apply(attEffects)
+        XCTAssertEqual(board.cardViewsForTesting.count, 2)
+
+        // Snooze Dooray! News, switch to banner mode, wake snoozed card -> banner appears
+        let newsCardId = try XCTUnwrap(engine.snapshot.cards.first(where: { $0.channelId == "1002" })?.id)
+        coordinator.apply(engine.snoozeCard(cardId: newsCardId, duration: 1800))
+        coordinator.apply(engine.setDisplayMode(.banner))
+        XCTAssertNil(coordinator.boardPanelForTesting)
+
+        clock.current = now.addingTimeInterval(1801)
+        coordinator.apply(engine.wakeDueSnoozedCards())
+        XCTAssertGreaterThanOrEqual(coordinator.activeBannerCount, 1)
+
+        // Switch back to board & markChannelRead clears without undo history
+        coordinator.apply(engine.setDisplayMode(.dedicatedBoard))
+        coordinator.apply(engine.markChannelRead(channelId: "1002", knownTitles: []))
+        XCTAssertEqual(engine.snapshot.cards.count, 1)
+        XCTAssertTrue(engine.snapshot.dismissedHistory.isEmpty)
+    }
+}

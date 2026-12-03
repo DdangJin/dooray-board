@@ -1,0 +1,277 @@
+import Darwin
+import DoorayBoardAdapters
+import DoorayBoardCore
+import Foundation
+import Testing
+
+@Suite("DeepLink, FocusMode, LogRotator, HotKey & Workspace Adapters")
+struct DeepLinkAndFocusTests {
+    @Test("DoorayDeepLinkResolver.sanitizeDomain and isStrictAsciiDigits enforce strict validation")
+    func sanitizeDomainAndAsciiDigits() {
+        #expect(DoorayDeepLinkResolver.sanitizeDomain("https://example.dooray.com/") == "example.dooray.com")
+        #expect(DoorayDeepLinkResolver.sanitizeDomain("http://sub.example.dooray.com///") == "sub.example.dooray.com")
+        #expect(DoorayDeepLinkResolver.sanitizeDomain("bad host!name") == nil)
+        #expect(DoorayDeepLinkResolver.sanitizeDomain("bad..dooray.com") == nil)
+        #expect(DoorayDeepLinkResolver.sanitizeDomain("-bad.dooray.com") == nil)
+        #expect(DoorayDeepLinkResolver.sanitizeDomain("nodot") == nil)
+
+        #expect(DoorayDeepLinkResolver.isStrictAsciiDigits("4218237920827996422"))
+        #expect(!DoorayDeepLinkResolver.isStrictAsciiDigits("1234?foo=bar"))
+        #expect(!DoorayDeepLinkResolver.isStrictAsciiDigits("١٢٣"))
+        #expect(!DoorayDeepLinkResolver.isStrictAsciiDigits(nil))
+        #expect(!DoorayDeepLinkResolver.isStrictAsciiDigits(""))
+    }
+
+    @Test("DoorayDeepLinkResolver.parseDomain prefers currentTenantId + accessDomainName, falls back to default then first")
+    func parseDomainPrecedence() throws {
+        // PARITY_MATRIX §1.3 L217-229 (4 assertions)
+        let migrationConfig = try #require("""
+        {"currentTenantId":"t-2","tenantDomains":[
+          {"id":"t-1","default":true,"domain":"alpha.dooray.com"},
+          {"id":"t-2","default":false,"domain":"alpha.dooray.com","accessDomainName":"beta.dooray.com"}
+        ]}
+        """.data(using: .utf8))
+        #expect(DoorayDeepLinkResolver.parseDomain(fromConfigData: migrationConfig) == "beta.dooray.com")
+
+        let defaultConfig = try #require("""
+        {"tenantDomains":[
+          {"id":"t-1","default":false,"domain":"first.dooray.com"},
+          {"id":"t-2","default":true,"domain":"default.dooray.com"}
+        ]}
+        """.data(using: .utf8))
+        #expect(DoorayDeepLinkResolver.parseDomain(fromConfigData: defaultConfig) == "default.dooray.com")
+
+        let firstConfig = try #require("""
+        {"tenantDomains":[{"id":"t-1","domain":"only.dooray.com"}]}
+        """.data(using: .utf8))
+        #expect(DoorayDeepLinkResolver.parseDomain(fromConfigData: firstConfig) == "only.dooray.com")
+
+        #expect(DoorayDeepLinkResolver.parseDomain(fromConfigData: Data("{bad".utf8)) == nil)
+    }
+
+    @Test("DoorayDeepLinkResolver invalidates cached config via StatSnapshot on atomic replace and builds valid URLs")
+    func liveStatInvalidationAndURLBuilder() throws {
+        try withTempDirectory { dir in
+            let configURL = dir.appendingPathComponent("config.json")
+            let initialJSON = """
+            {"currentTenantId":"t1","tenantDomains":[{"id":"t1","domain":"alpha.dooray.com"}]}
+            """
+            try initialJSON.write(to: configURL, atomically: true, encoding: .utf8)
+
+            let resolver = DoorayDeepLinkResolver(configPath: configURL.path)
+            #expect(resolver.apiHost == "alpha.dooray.com")
+            #expect(
+                resolver.buildChannelURL(channelId: "55501", memberId: "998877")?.absoluteString
+                    == "dooray-messenger-pubo://alpha.dooray.com/messenger/channel/55501?memberId=998877"
+            )
+            #expect(resolver.buildChannelURL(channelId: "55501?x=1", memberId: "998877") == nil)
+            #expect(resolver.buildChannelURL(channelId: "55501", memberId: nil) == nil)
+
+            let nextURL = dir.appendingPathComponent("config.json.next")
+            let updatedJSON = """
+            {"currentTenantId":"t2","tenantDomains":[{"id":"t2","accessDomainName":"beta.dooray.com","domain":"alpha.dooray.com"}]}
+            """
+            try updatedJSON.write(to: nextURL, atomically: false, encoding: .utf8)
+            #expect(rename(nextURL.path, configURL.path) == 0)
+
+            #expect(resolver.apiHost == "beta.dooray.com")
+            #expect(
+                resolver.buildChannelURL(channelId: "55501", memberId: "998877")?.absoluteString
+                    == "dooray-messenger-pubo://beta.dooray.com/messenger/channel/55501?memberId=998877"
+            )
+        }
+    }
+
+    @Test("FocusModeWatcher.parseAssertionsData parses active, expired, indefinite, and malformed JSON")
+    func focusAssertionsParser() throws {
+        // PARITY_MATRIX §1.5 L256-273 (3 assertions + extra edge cases)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let nowRef = now.timeIntervalSinceReferenceDate
+
+        let futureJSON = try #require("""
+        {"data":[{"storeAssertionRecords":[{"assertionDetails":{"assertionDetailsUserVisibleEndDate":\(nowRef + 600)}}]}]}
+        """.data(using: .utf8))
+        if case .active(let endDate) = FocusModeWatcher.parseAssertionsData(futureJSON, now: now) {
+            #expect(endDate != nil)
+        } else {
+            Issue.record("Expected Focus active for future end date")
+        }
+
+        let expiredJSON = try #require("""
+        {"data":[{"storeAssertionRecords":[{"assertionDetails":{"assertionDetailsUserVisibleEndDate":\(nowRef - 60)}}]}]}
+        """.data(using: .utf8))
+        #expect(FocusModeWatcher.parseAssertionsData(expiredJSON, now: now) == .inactive)
+
+        #expect(FocusModeWatcher.parseAssertionsData(Data("{bad json".utf8), now: now) == .transientParseError)
+
+        let indefiniteJSON = try #require("""
+        {"data":[{"storeAssertionRecords":[{"assertionDetails":{}}]}]}
+        """.data(using: .utf8))
+        #expect(FocusModeWatcher.parseAssertionsData(indefiniteJSON, now: now) == .active(endDate: nil))
+    }
+
+    @Test("FocusModeWatcher .noAccess resets isFocusActive to false without spin loops")
+    func focusWatcherNoAccessResetsWithoutSpinLoop() throws {
+        try withTempDirectory { dir in
+            let assertionsURL = dir.appendingPathComponent("Assertions.json")
+            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+            let scheduler = FakeScheduler(clock: clock)
+            let logger = StubLogger()
+
+            let futureRef = clock.now().timeIntervalSinceReferenceDate + 600
+            let json = """
+            {"data":[{"storeAssertionRecords":[{"assertionDetails":{"assertionDetailsUserVisibleEndDate":\(futureRef)}}]}]}
+            """
+            try json.write(to: assertionsURL, atomically: true, encoding: .utf8)
+
+            var states: [Bool] = []
+            let watcher = FocusModeWatcher(
+                dndDirPath: dir.path,
+                assertionsPath: assertionsURL.path,
+                clock: clock,
+                scheduler: scheduler,
+                logger: logger,
+                callbackQueue: nil
+            )
+            watcher.onFocusStateChanged = { states.append($0) }
+            watcher.startForTesting()
+
+            #expect(watcher.isFocusActive == true)
+            #expect(states == [true])
+            // One expiry timer scheduled for endDate + 0.5s
+            #expect(scheduler.pendingCount == 1)
+
+            // Revoke read permission -> .noAccess resets focus to false and cancels timers (no retry spin)
+            #expect(chmod(assertionsURL.path, 0o000) == 0)
+            defer { _ = chmod(assertionsURL.path, 0o600) }
+
+            watcher.checkNowForTesting()
+            #expect(watcher.isFocusActive == false)
+            #expect(states == [true, false])
+            #expect(scheduler.pendingCount == 0)
+
+            // Repeated checkNow under .noAccess stays false without scheduling retry timers
+            watcher.checkNowForTesting()
+            #expect(watcher.isFocusActive == false)
+            #expect(states == [true, false])
+            #expect(scheduler.pendingCount == 0)
+            watcher.stop()
+        }
+    }
+
+    @Test("FocusModeWatcher retries transientParseError once without spin loop and fires expiry timer")
+    func focusTransientRetryAndExpiry() throws {
+        try withTempDirectory { dir in
+            let assertionsURL = dir.appendingPathComponent("Assertions.json")
+            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+            let scheduler = FakeScheduler(clock: clock)
+
+            try Data("{malformed".utf8).write(to: assertionsURL)
+
+            var states: [Bool] = []
+            let watcher = FocusModeWatcher(
+                dndDirPath: dir.path,
+                assertionsPath: assertionsURL.path,
+                clock: clock,
+                scheduler: scheduler,
+                callbackQueue: nil
+            )
+            watcher.onFocusStateChanged = { states.append($0) }
+            watcher.startForTesting()
+
+            // One 0.25s retry scheduled
+            #expect(scheduler.pendingCount == 1)
+            scheduler.advance(by: 0.25)
+            watcher.syncForTesting()
+            // Still malformed -> allowRetry=false on retry prevents spin loop
+            #expect(scheduler.pendingCount == 0)
+
+            // Write active focus ending in 10s, verify expiry timer turns it off at +10.5s
+            let endRef = clock.now().addingTimeInterval(10.0).timeIntervalSinceReferenceDate
+            let activeJSON = """
+            {"data":[{"storeAssertionRecords":[{"assertionDetails":{"assertionDetailsUserVisibleEndDate":\(endRef)}}]}]}
+            """
+            try activeJSON.write(to: assertionsURL, atomically: true, encoding: .utf8)
+            watcher.checkNowForTesting()
+            #expect(watcher.isFocusActive == true)
+            #expect(states == [true])
+
+            scheduler.advance(by: 10.6)
+            watcher.syncForTesting()
+            #expect(watcher.isFocusActive == false)
+            #expect(states == [true, false])
+            watcher.stop()
+        }
+    }
+
+    @Test("StatSnapshot.capture and AppLogRotator trim oversized logs at newline boundary")
+    func statSnapshotAndAppLogRotator() throws {
+        try withTempDirectory { dir in
+            let logURL = dir.appendingPathComponent("dooray-board.log")
+            let line = "[2026-12-03] 멀티바이트 로그 라인 테스트 ABCDEFGHIJKLMNOPQRSTUVWXYZ\n"
+            let repeated = String(repeating: line, count: 40)
+            try repeated.write(to: logURL, atomically: true, encoding: .utf8)
+
+            let snapBefore = StatSnapshot.capture(path: logURL.path)
+            #expect(snapBefore.exists)
+            #expect(snapBefore.size > 500)
+            #expect(snapBefore.inode != 0)
+
+            let logger = StubLogger()
+            AppLogRotator.rotateIfNeeded(path: logURL.path, maxBytes: 500, keepBytes: 200, logger: logger)
+
+            let snapAfter = StatSnapshot.capture(path: logURL.path)
+            #expect(snapAfter.exists)
+            #expect(snapAfter.size <= 200)
+            let trimmed = try String(contentsOf: logURL, encoding: .utf8)
+            #expect(trimmed.hasPrefix("[2026-12-03]"))
+            #expect(logger.messages.contains { $0.contains("trimmed app log") })
+        }
+    }
+
+    @Test("GlobalHotKeyManager maps hotkeys and respects screen-lock and settings guards")
+    func globalHotKeyGuards() {
+        final class LockBox: @unchecked Sendable {
+            var isLocked = false
+        }
+        let lockBox = LockBox()
+        let settings = InMemorySettingsStore(initial: SettingsSnapshot(enableGlobalHotKeys: true))
+        let manager = GlobalHotKeyManager(
+            settingsStore: settings,
+            logger: StubLogger(),
+            isScreenLocked: { lockBox.isLocked }
+        )
+
+        var received: [HotKeyAction] = []
+        manager.onAction = { received.append($0) }
+
+        manager.dispatchHotKeyForTesting(id: 1)
+        manager.dispatchHotKeyForTesting(id: 2)
+        manager.dispatchHotKeyForTesting(id: 3)
+        manager.dispatchHotKeyForTesting(id: 4)
+        manager.dispatchHotKeyForTesting(id: 5)
+        #expect(received == [.toggleHideBoard, .togglePause, .clearBoard, .undoDismissed, .openTopPriorityRoom])
+
+        lockBox.isLocked = true
+        manager.dispatchHotKeyForTesting(id: 1)
+        #expect(received.count == 5)
+
+        lockBox.isLocked = false
+        _ = settings.update { $0.enableGlobalHotKeys = false }
+        manager.dispatchHotKeyForTesting(id: 2)
+        #expect(received.count == 5)
+    }
+
+    @Test("MacWorkspaceAdapter conforms to WorkspacePort and reads accessibility motion input")
+    func macWorkspaceAdapterConformance() {
+        let adapter: any WorkspacePort = MacWorkspaceAdapter()
+        let motion = adapter.accessibilityMotionInput()
+        #expect(motion == AccessibilityMotionInput(
+            reduceMotion: motion.reduceMotion,
+            lowPowerMode: motion.lowPowerMode,
+            increaseContrast: motion.increaseContrast,
+            reduceTransparency: motion.reduceTransparency
+        ))
+        _ = adapter.isDoorayMessengerRunning()
+    }
+}

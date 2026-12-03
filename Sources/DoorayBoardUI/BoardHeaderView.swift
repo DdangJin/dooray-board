@@ -1,0 +1,520 @@
+import AppKit
+import DoorayBoardCore
+import Foundation
+
+@MainActor
+public final class BoardHeaderView: HoverTrackingHeaderView {
+    public static let preferredHeight: CGFloat = 48
+
+    private var headerLeftStack: NSStackView!
+    private var headerRightStack: NSStackView!
+    private var headerTitleLabel: NSTextField!
+
+    private let statusPill = ClickablePillView()
+    private let statusPillLabel = NSTextField(labelWithString: "")
+    private let watcherErrorPill = ClickablePillView()
+    private let watcherErrorPillLabel = NSTextField(labelWithString: "")
+    private let pausedPill = ClickablePillView()
+    private let pausedPillLabel = NSTextField(labelWithString: "")
+    private let snoozedPill = ClickablePillView()
+    private let snoozedPillLabel = NSTextField(labelWithString: "")
+    private let priorityPill = NSView()
+    private let priorityPillLabel = NSTextField(labelWithString: "")
+    private let filterPill = ClickablePillView()
+    private let filterPillLabel = NSTextField(labelWithString: "")
+    private let headerClockLabel = NSTextField(labelWithString: "")
+
+    private var hideBoardButton: PillActionButton!
+    private var displayButton: PillActionButton!
+    private var displayButtonMaxWidthConstraint: NSLayoutConstraint?
+    private var settingsButton: PillActionButton!
+    private var undoButton: PillActionButton!
+    private var clearAllButton: PillActionButton!
+
+    private var currentSnoozedSummaries: [SnoozedCard] = []
+    private var currentWakeTimeNow: Date = Date()
+    private var currentCalendar: Calendar = .current
+
+    public var headerLeftFrame: NSRect { headerLeftStack.frame }
+    public var headerRightFrame: NSRect { headerRightStack.frame }
+    public var isPausedPillVisible: Bool { !pausedPill.isHidden }
+
+    public var onHideBoard: (() -> Void)?
+    public var onDisplayButtonTapped: ((NSView) -> Void)?
+    public var onOpenSettingsMenu: ((NSView) -> Void)?
+    public var onOpenFullDiskAccess: (() -> Void)?
+    public var onTogglePause: (() -> Void)?
+    public var onResetFilterToAll: (() -> Void)?
+    public var onUndoDismissed: (() -> Void)?
+    public var onClearAll: (() -> Void)?
+    public var onWakeSnoozedCard: ((UUID) -> Void)?
+    public var onWakeAllSnoozed: (() -> Void)?
+
+    public init(boardWidth: CGFloat, targetDisplayTitle: String) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        setupViews(boardWidth: boardWidth, targetDisplayTitle: targetDisplayTitle)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func setupViews(boardWidth: CGFloat, targetDisplayTitle: String) {
+        let divider = NSView()
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        divider.wantsLayer = true
+        divider.layer?.backgroundColor = BoardColors.textWhite(alpha: 0.10).cgColor
+        addSubview(divider)
+
+        let iconView = NSImageView()
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.image = BoardFormatters.doorayAppIcon(size: NSSize(width: 24, height: 24))
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.wantsLayer = true
+        iconView.layer?.cornerRadius = 6
+        iconView.layer?.masksToBounds = true
+
+        let titleLabel = NSTextField(labelWithString: "Dooray 알림")
+        titleLabel.font = NSFont.systemFont(ofSize: 15, weight: .bold)
+        titleLabel.textColor = BoardColors.textPrimary
+        titleLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        self.headerTitleLabel = titleLabel
+
+        configureHeaderPill(statusPill, label: statusPillLabel)
+        configureHeaderPill(watcherErrorPill, label: watcherErrorPillLabel)
+        configureHeaderPill(pausedPill, label: pausedPillLabel)
+        configureHeaderPill(snoozedPill, label: snoozedPillLabel)
+        configureHeaderPill(priorityPill, label: priorityPillLabel)
+        configureHeaderPill(filterPill, label: filterPillLabel)
+
+        statusPillLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        filterPillLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(rawValue: 680), for: .horizontal)
+        pausedPillLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(rawValue: 700), for: .horizontal)
+        priorityPillLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        snoozedPillLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        watcherErrorPillLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let headerLeft = NSStackView(views: [
+            iconView,
+            titleLabel,
+            statusPill,
+            watcherErrorPill,
+            pausedPill,
+            snoozedPill,
+            priorityPill,
+            filterPill,
+        ])
+        headerLeft.translatesAutoresizingMaskIntoConstraints = false
+        headerLeft.orientation = .horizontal
+        headerLeft.alignment = .centerY
+        headerLeft.spacing = boardWidth < 940 ? 6 : 8
+        headerLeft.detachesHiddenViews = true
+        headerLeft.setHuggingPriority(.required, for: .horizontal)
+        self.headerLeftStack = headerLeft
+
+        headerClockLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 15, weight: .medium)
+        headerClockLabel.textColor = BoardColors.textWhite(alpha: 0.78)
+        headerClockLabel.setContentHuggingPriority(.required, for: .horizontal)
+        headerClockLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        hideBoardButton = PillActionButton(
+            leadingSymbol: "eye.slash",
+            fontSize: 12,
+            iconSize: 12,
+            height: 24,
+            horizontalPadding: 8,
+            cornerRadius: 11,
+            baseAlpha: 0.14,
+            hoverAlpha: 0.26,
+            borderAlpha: 0.24,
+            toolTip: "보드 일시 숨기기 (메뉴 막대에서 다시 보이기)",
+            onTap: { [weak self] in
+                self?.onHideBoard?()
+            }
+        )
+
+        displayButton = PillActionButton(
+            title: targetDisplayTitle,
+            leadingSymbol: "display",
+            trailingSymbol: "chevron.down",
+            fontSize: 12,
+            iconSize: 12,
+            height: 24,
+            horizontalPadding: 10,
+            cornerRadius: 11,
+            baseAlpha: 0.14,
+            hoverAlpha: 0.26,
+            borderAlpha: 0.24,
+            toolTip: "알림 보드를 표시할 모니터 변경",
+            onTap: { [weak self] in
+                guard let self else { return }
+                self.onDisplayButtonTapped?(self.displayButton)
+            }
+        )
+
+        settingsButton = PillActionButton(
+            title: "설정",
+            leadingSymbol: "gearshape.fill",
+            fontSize: 12,
+            iconSize: 12,
+            height: 24,
+            horizontalPadding: 10,
+            cornerRadius: 11,
+            baseAlpha: 0.14,
+            hoverAlpha: 0.26,
+            borderAlpha: 0.24,
+            toolTip: "필터 · 숨긴 대화방 · 표시 방식 설정",
+            onTap: { [weak self] in
+                guard let self else { return }
+                self.onOpenSettingsMenu?(self.settingsButton)
+            }
+        )
+
+        clearAllButton = PillActionButton(
+            title: "모두 지우기",
+            leadingSymbol: "trash",
+            fontSize: 12,
+            iconSize: 11,
+            height: 24,
+            horizontalPadding: 10,
+            cornerRadius: 11,
+            baseAlpha: 0.14,
+            hoverAlpha: 0.26,
+            borderAlpha: 0.24,
+            toolTip: "보드에 표시 중인 알림 모두 지우기",
+            onTap: { [weak self] in
+                self?.onClearAll?()
+            }
+        )
+
+        undoButton = PillActionButton(
+            leadingSymbol: "arrow.uturn.backward",
+            fontSize: 12,
+            iconSize: 12,
+            height: 24,
+            horizontalPadding: 8,
+            cornerRadius: 11,
+            baseAlpha: 0.14,
+            hoverAlpha: 0.26,
+            borderAlpha: 0.24,
+            toolTip: "방금 닫은 카드 되돌리기",
+            onTap: { [weak self] in
+                self?.onUndoDismissed?()
+            }
+        )
+        undoButton.isHidden = true
+
+        let maxDispW = displayButton.widthAnchor.constraint(lessThanOrEqualToConstant: boardWidth < 1180 ? 140 : 210)
+        self.displayButtonMaxWidthConstraint = maxDispW
+        NSLayoutConstraint.activate([
+            iconView.widthAnchor.constraint(equalToConstant: 24),
+            iconView.heightAnchor.constraint(equalToConstant: 24),
+            maxDispW,
+        ])
+
+        let headerRight = NSStackView(views: [
+            hideBoardButton,
+            displayButton,
+            settingsButton,
+            headerClockLabel,
+            undoButton,
+            clearAllButton,
+        ])
+        headerRight.translatesAutoresizingMaskIntoConstraints = false
+        headerRight.orientation = .horizontal
+        headerRight.alignment = .centerY
+        headerRight.spacing = boardWidth < 940 ? 6 : 8
+        headerRight.detachesHiddenViews = true
+        headerRight.setHuggingPriority(.required, for: .horizontal)
+        self.headerRightStack = headerRight
+
+        addSubview(headerLeft)
+        addSubview(headerRight)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: Self.preferredHeight),
+
+            headerLeft.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
+            headerLeft.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            headerRight.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
+            headerRight.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            headerLeft.trailingAnchor.constraint(lessThanOrEqualTo: headerRight.leadingAnchor, constant: -12),
+
+            divider.leadingAnchor.constraint(equalTo: leadingAnchor),
+            divider.trailingAnchor.constraint(equalTo: trailingAnchor),
+            divider.bottomAnchor.constraint(equalTo: bottomAnchor),
+            divider.heightAnchor.constraint(equalToConstant: 1),
+        ])
+    }
+
+    private func configureHeaderPill(_ container: NSView, label: NSTextField) {
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.wantsLayer = true
+        container.layer?.cornerRadius = 10
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 1
+        container.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 9),
+            label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -9),
+            label.topAnchor.constraint(equalTo: container.topAnchor, constant: 3),
+            label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -3),
+        ])
+    }
+
+    public func update(
+        cards: [ChannelCard],
+        snoozedCards: [SnoozedCard],
+        watcherStatus: WatcherStatus,
+        undoTitle: String?,
+        settings: SettingsSnapshot,
+        targetDisplayTitle: String,
+        boardWidth: CGFloat,
+        now: Date,
+        calendar: Calendar = .current
+    ) {
+        self.currentSnoozedSummaries = snoozedCards.sorted { $0.wakeAt < $1.wakeAt }
+        self.currentWakeTimeNow = now
+        self.currentCalendar = calendar
+
+        let compactness = HeaderLayoutCompactness.forWidth(Double(boardWidth))
+        let isNarrowHeader = (compactness != .full)
+        let isUltraNarrowHeader = (compactness == .portrait)
+
+        headerLeftStack.spacing = boardWidth < 940 ? 6 : 8
+        headerRightStack.spacing = boardWidth < 940 ? 6 : 8
+        headerTitleLabel.isHidden = (compactness == .narrow || compactness == .portrait)
+        displayButtonMaxWidthConstraint?.constant = isUltraNarrowHeader ? 96 : (isNarrowHeader ? 140 : 210)
+
+        if boardWidth < 760 {
+            displayButton.setTitle(nil, toolTip: "알림 보드 모니터: \(targetDisplayTitle)")
+        } else {
+            displayButton.setTitle(targetDisplayTitle, toolTip: "알림 보드를 표시할 모니터 변경")
+        }
+
+        let hiddenCount = settings.hiddenChannelTitles.count
+        if isNarrowHeader {
+            settingsButton.setTitle(
+                hiddenCount > 0 ? "\(hiddenCount)" : nil,
+                toolTip: "필터 · 숨긴 대화방(\(hiddenCount)) · 표시 방식 설정"
+            )
+        } else {
+            settingsButton.setTitle(
+                hiddenCount > 0 ? "설정 · 숨김 \(hiddenCount)" : "설정",
+                toolTip: "필터 · 숨긴 대화방 · 표시 방식 설정"
+            )
+        }
+
+        if let undoTitle, !undoTitle.isEmpty {
+            undoButton.isHidden = false
+            undoButton.toolTip = "↩ '\(undoTitle)' 되돌리기"
+        } else {
+            undoButton.isHidden = true
+        }
+
+        if watcherStatus.isPermissionDenied {
+            watcherErrorPill.isHidden = false
+            watcherErrorPill.onTap = { [weak self] in
+                self?.onOpenFullDiskAccess?()
+            }
+            watcherErrorPill.toolTip = "클릭하여 전체 디스크 접근 권한 설정 열기"
+            watcherErrorPill.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.28).cgColor
+            watcherErrorPillLabel.textColor = NSColor.systemYellow
+            watcherErrorPillLabel.stringValue = "⚠️ 권한 필요"
+        } else if case .error = watcherStatus {
+            watcherErrorPill.isHidden = false
+            watcherErrorPill.onTap = nil
+            watcherErrorPill.toolTip = "usernoted DB 감시 오류"
+            watcherErrorPill.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.28).cgColor
+            watcherErrorPillLabel.textColor = NSColor.systemRed
+            watcherErrorPillLabel.stringValue = "⚠️ 감시 오류"
+        } else {
+            watcherErrorPill.isHidden = true
+            watcherErrorPill.onTap = nil
+            watcherErrorPill.toolTip = nil
+        }
+
+        let isPausedNow = settings.isEffectivelyPaused(at: now, calendar: calendar)
+        if !cards.isEmpty {
+            let totalMsgs = cards.reduce(0) { $0 + $1.messages.count }
+            statusPill.isHidden = false
+            statusPill.onTap = nil
+            statusPill.toolTip = nil
+            statusPill.layer?.backgroundColor = BoardColors.textWhite(alpha: 0.14).cgColor
+            statusPillLabel.textColor = BoardColors.textPrimary
+            if isNarrowHeader {
+                statusPillLabel.stringValue = totalMsgs > cards.count
+                    ? "\(cards.count)개 · \(totalMsgs)건"
+                    : "대화방 \(cards.count)개"
+            } else {
+                statusPillLabel.stringValue = totalMsgs > cards.count
+                    ? "대화방 \(cards.count)개 · \(totalMsgs)건"
+                    : "대화방 \(cards.count)개"
+            }
+            clearAllButton.isHidden = false
+            let hasPinned = cards.contains { $0.isPinned }
+            let hasUnpinned = cards.contains { !$0.isPinned }
+            if hasPinned && hasUnpinned {
+                clearAllButton.setTitle(
+                    isNarrowHeader ? nil : "고정 제외 지우기",
+                    toolTip: "고정(📌)된 카드는 유지하고 나머지 알림만 지웁니다"
+                )
+            } else if hasPinned {
+                clearAllButton.setTitle(
+                    isNarrowHeader ? nil : "고정 포함 지우기",
+                    toolTip: "남아 있는 고정(📌) 카드까지 모두 지웁니다"
+                )
+            } else {
+                clearAllButton.setTitle(
+                    isNarrowHeader ? nil : "모두 지우기",
+                    toolTip: "보드에 표시 중인 알림 모두 지우기"
+                )
+            }
+        } else if watcherStatus.isPermissionDenied || !watcherErrorPill.isHidden || isPausedNow {
+            statusPill.isHidden = true
+            statusPill.onTap = nil
+            statusPill.toolTip = nil
+            clearAllButton.isHidden = true
+        } else {
+            statusPill.isHidden = false
+            statusPill.onTap = nil
+            statusPill.toolTip = nil
+            statusPill.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.22).cgColor
+            statusPillLabel.textColor = NSColor.systemGreen
+            statusPillLabel.stringValue = "● 대기 중"
+            clearAllButton.isHidden = true
+        }
+
+        if isPausedNow {
+            pausedPill.isHidden = false
+            pausedPill.onTap = { [weak self] in
+                self?.onTogglePause?()
+            }
+            let autoQuiet = settings.isQuietHoursActive(at: now, calendar: calendar)
+                || settings.isFocusSyncPauseActive(at: now)
+            pausedPill.toolTip = autoQuiet ? "클릭하여 1시간 동안 알림 재개" : "클릭하여 알림 재개"
+            pausedPill.layer?.backgroundColor = NSColor.systemYellow.withAlphaComponent(0.26).cgColor
+            pausedPillLabel.textColor = NSColor.systemYellow
+            if isNarrowHeader {
+                switch settings.pauseState(at: now, calendar: calendar) {
+                case .manualPaused:
+                    pausedPillLabel.stringValue = "⏸ 정지"
+                case .pausedUntil(let until):
+                    pausedPillLabel.stringValue = "⏸ \(BoardFormatters.formatTime(until, calendar: calendar))"
+                case .focusSyncPaused:
+                    pausedPillLabel.stringValue = "🌙 집중"
+                case .quietHoursPaused:
+                    pausedPillLabel.stringValue = "🌙 방해금지"
+                case .active:
+                    pausedPillLabel.stringValue = "⏸ 정지"
+                }
+            } else {
+                pausedPillLabel.stringValue = settings.pauseStatusText(at: now, calendar: calendar) ?? "⏸ 일시정지됨"
+            }
+        } else {
+            pausedPill.isHidden = true
+            pausedPill.onTap = nil
+            pausedPill.toolTip = nil
+        }
+
+        let highMsgCount = cards.reduce(0) { acc, card in
+            acc + card.messages.filter { $0.priority.isHighPriority }.count
+        }
+        if highMsgCount > 0 {
+            let hasMention = cards.contains { $0.highestPriority == .mention }
+            priorityPill.isHidden = false
+            priorityPill.layer?.backgroundColor = (hasMention ? NSColor.systemOrange : NSColor.systemBlue).cgColor
+            priorityPillLabel.textColor = BoardColors.textPrimary
+            priorityPillLabel.stringValue = isUltraNarrowHeader ? "⚡\(highMsgCount)" : "중요 \(highMsgCount)건"
+        } else {
+            priorityPill.isHidden = true
+        }
+
+        if settings.filterMode == .dmAndMentionOnly {
+            filterPill.isHidden = false
+            filterPill.onTap = { [weak self] in
+                self?.onResetFilterToAll?()
+            }
+            filterPill.toolTip = "클릭하여 전체 알림 보기로 전환"
+            filterPill.layer?.backgroundColor = NSColor.systemPurple.withAlphaComponent(0.45).cgColor
+            filterPillLabel.textColor = BoardColors.textPrimary
+            filterPillLabel.stringValue = isNarrowHeader ? "DM·멘션" : "DM·멘션 집중"
+        } else {
+            filterPill.isHidden = true
+            filterPill.onTap = nil
+            filterPill.toolTip = nil
+        }
+
+        if !currentSnoozedSummaries.isEmpty {
+            snoozedPill.isHidden = false
+            snoozedPill.onTap = { [weak self] in
+                self?.showSnoozedMenu()
+            }
+            snoozedPill.toolTip = "임시 보류 중인 대화방 확인 및 즉시 다시 보기"
+            snoozedPill.layer?.backgroundColor = NSColor.systemIndigo.withAlphaComponent(0.32).cgColor
+            snoozedPillLabel.textColor = BoardColors.textPrimary
+            snoozedPillLabel.stringValue = isUltraNarrowHeader
+                ? "⏰ \(currentSnoozedSummaries.count)"
+                : "⏰ 보류 \(currentSnoozedSummaries.count)건"
+        } else {
+            snoozedPill.isHidden = true
+            snoozedPill.onTap = nil
+            snoozedPill.toolTip = nil
+        }
+
+        updateClock(now: now, calendar: calendar)
+    }
+
+    public func updateClock(now: Date, calendar: Calendar = .current) {
+        headerClockLabel.stringValue = BoardFormatters.formatTime(now, calendar: calendar)
+    }
+
+    public func syncControlsHoverFromCursor() {
+        displayButton.syncHoverFromCursor()
+        snoozedPill.syncHoverFromCursor()
+        syncHoverFromCursor()
+    }
+
+    private func showSnoozedMenu() {
+        let menu = NSMenu()
+        for entry in currentSnoozedSummaries {
+            let timeStr = BoardFormatters.formatWakeTime(entry.wakeAt, relativeTo: currentWakeTimeNow, calendar: currentCalendar)
+            let item = NSMenuItem(
+                title: "⏰ \(entry.card.title) (\(timeStr) 복귀 · 지금 보기)",
+                action: #selector(wakeSnoozedMenuItemTapped(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = entry.id.uuidString
+            menu.addItem(item)
+        }
+        if currentSnoozedSummaries.count > 1 {
+            menu.addItem(.separator())
+            let allItem = NSMenuItem(
+                title: "보류 중인 카드 모두 지금 다시 보기",
+                action: #selector(wakeAllSnoozedMenuItemTapped),
+                keyEquivalent: ""
+            )
+            allItem.target = self
+            menu.addItem(allItem)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: snoozedPill)
+        snoozedPill.syncHoverFromCursor()
+        syncHoverFromCursor()
+    }
+
+    @objc private func wakeSnoozedMenuItemTapped(_ sender: NSMenuItem) {
+        guard let str = sender.representedObject as? String, let id = UUID(uuidString: str) else { return }
+        onWakeSnoozedCard?(id)
+    }
+
+    @objc private func wakeAllSnoozedMenuItemTapped() {
+        onWakeAllSnoozed?()
+    }
+}

@@ -1,20 +1,16 @@
 # DoorayBoard 아키텍처 & 보안 모델
 
-DoorayBoard는 외부 패키지 의존성 없이 `AppKit` + `Carbon` + `Foundation` + `SQLite3`만으로 구성된 제로 디펜던시 모듈형 Swift 앱([`Sources/`](../Sources))입니다.
+DoorayBoard는 외부 패키지 의존성(`.package(` 금지) 없이 `Foundation` + `AppKit` + `Carbon` + `SQLite3`만으로 구성된 제로 디펜던시 모듈형 SwiftPM 앱([`Package.swift`](../Package.swift) · [`Sources/`](../Sources))입니다.
 
-## 0. 소스 모듈 구성 (`Sources/*.swift`)
+## 0. SwiftPM 모듈 구성 (`Sources/`)
 
-| 파일 | 역할 |
-|---|---|
-| [`Preferences.swift`](../Sources/Preferences.swift) | 로깅·로그 회전, `Constants` (`v1.9.1`), `MotionPreferences`, `ContextualSnoozeHelper`, `UserDefaults` 설정 |
-| [`Models.swift`](../Sources/Models.swift) | `NotificationPriority`, 멘션/발신자 파싱·분류기, `NotificationAttachment`, `DoorayNotification`, `ScreenResolver` |
-| [`Watchers.swift`](../Sources/Watchers.swift) | `UserNotedWatcher`, `DoorayLogWatcher`, `DoorayDeepLinkResolver`, `FocusModeWatcher`, `GlobalHotKeyManager` |
-| [`AttachmentEnricher.swift`](../Sources/AttachmentEnricher.swift) | 인메모리 SQLite 쿠키 추출 및 WAPI 첨부 블록 비동기 보강·매칭 |
-| [`BannerUI.swift`](../Sources/BannerUI.swift) | 공용 인터랙티브 컨트롤(`PillActionButton`, `ClickableAttachmentBox`) 및 배너 패널(`ToastPanel`) |
-| [`BoardUI.swift`](../Sources/BoardUI.swift) | `DedicatedBoardPanel`, `BoardCardView`, `BotTickerBarView`, 좁은 화면 반응형 레이아웃 |
-| [`ToastManager.swift`](../Sources/ToastManager.swift) | 알림 큐/그룹 병합, 보류(`snoozedCards`), 되돌리기 이력, 읽음/자동 만료 상태 관리 |
-| [`AppDelegate.swift`](../Sources/AppDelegate.swift) | 메뉴 막대, 잠자기/화면 잠금/손쉬운 사용 이벤트 연동, 테스트/CLI 알림 수신 |
-| [`main.swift`](../Sources/main.swift) | CLI 인자 파싱, 단일 인스턴스 `flock`, 런치 엔트리포인트 & 테스트 하네스 분기 |
+| 타깃 | 파일 | 역할 |
+|---|---|---|
+| **`DoorayBoardCore`** *(순수 Foundation)* | [`DomainModels.swift`](../Sources/DoorayBoardCore/DomainModels.swift), [`SettingsSchema.swift`](../Sources/DoorayBoardCore/SettingsSchema.swift), [`Ports.swift`](../Sources/DoorayBoardCore/Ports.swift), [`ParsingAndClassification.swift`](../Sources/DoorayBoardCore/ParsingAndClassification.swift), [`BoardEngineContract.swift`](../Sources/DoorayBoardCore/BoardEngineContract.swift), [`BoardEngine.swift`](../Sources/DoorayBoardCore/BoardEngine.swift) | 도메인 모델(`ChannelCard`, `SnoozedCard`, `PriorityTier`), 27개 설정 스키마(`SettingsSnapshot`), 포트 프로토콜, 멘션/발신자 파서·분류기, `BoardEngine` 상태 머신(전역 상태·`RunLoop`·`AppKit` 의존 없음) |
+| **`DoorayBoardAdapters`** *(OS/I/O 어댑터)* | [`SystemClock.swift`](../Sources/DoorayBoardAdapters/SystemClock.swift), [`StatSnapshot.swift`](../Sources/DoorayBoardAdapters/StatSnapshot.swift), [`UserDefaultsSettingsStore.swift`](../Sources/DoorayBoardAdapters/UserDefaultsSettingsStore.swift), [`UserNotedWatcher.swift`](../Sources/DoorayBoardAdapters/UserNotedWatcher.swift), [`DoorayLogWatcher.swift`](../Sources/DoorayBoardAdapters/DoorayLogWatcher.swift), [`DoorayDeepLinkResolver.swift`](../Sources/DoorayBoardAdapters/DoorayDeepLinkResolver.swift), [`FocusModeWatcher.swift`](../Sources/DoorayBoardAdapters/FocusModeWatcher.swift), [`GlobalHotKeyManager.swift`](../Sources/DoorayBoardAdapters/GlobalHotKeyManager.swift), [`DoorayAttachmentEnricher.swift`](../Sources/DoorayBoardAdapters/DoorayAttachmentEnricher.swift), [`MacWorkspaceAdapter.swift`](../Sources/DoorayBoardAdapters/MacWorkspaceAdapter.swift) | `usernoted` 읽기 전용 SQLite 워처, Dooray 로그 읽음 동기화 워처, `config.json` 딥링크 리졸버, 집중 모드 워처, Carbon 글로벌 단축키, `:memory:` 쿠키 + WAPI 첨부 보강기, `UserDefaults` 설정 저장소, macOS 작업 공간 어댑터 |
+| **`DoorayBoardUI`** *(AppKit HUD & 프레젠터)* | [`DesignTokens.swift`](../Sources/DoorayBoardUI/DesignTokens.swift), [`AppKitBridge.swift`](../Sources/DoorayBoardUI/AppKitBridge.swift), [`BoardPresenterContract.swift`](../Sources/DoorayBoardUI/BoardPresenterContract.swift), [`Presenters.swift`](../Sources/DoorayBoardUI/Presenters.swift), [`InteractiveControls.swift`](../Sources/DoorayBoardUI/InteractiveControls.swift), [`BannerCardView.swift`](../Sources/DoorayBoardUI/BannerCardView.swift), [`BannerPanel.swift`](../Sources/DoorayBoardUI/BannerPanel.swift), [`BoardCardView.swift`](../Sources/DoorayBoardUI/BoardCardView.swift), [`BoardHeaderView.swift`](../Sources/DoorayBoardUI/BoardHeaderView.swift), [`BoardStandbyView.swift`](../Sources/DoorayBoardUI/BoardStandbyView.swift), [`BotTickerBarView.swift`](../Sources/DoorayBoardUI/BotTickerBarView.swift), [`DedicatedBoardPanel.swift`](../Sources/DoorayBoardUI/DedicatedBoardPanel.swift), [`OverlayCoordinator.swift`](../Sources/DoorayBoardUI/OverlayCoordinator.swift) | `DefaultBoardPresenter` / `DefaultBannerPresenter` 뷰 상태 매핑, 포커스 비탈취 `NonActivatingOverlayPanel`, 배너(`BannerPanel` / `BannerCardView`), 전용 보드(`DedicatedBoardPanel` / `BoardCardView` / `BoardHeaderView` / `BoardStandbyView` / `BotTickerBarView`), `OverlayCoordinator` 이펙트 실행기 (`DoorayBoardAdapters`·`SQLite3` 비의존) |
+| **`DoorayBoard`** *(실행 타깃)* | [`CLIOptions.swift`](../Sources/DoorayBoard/CLIOptions.swift), [`SingleInstanceLock.swift`](../Sources/DoorayBoard/SingleInstanceLock.swift), [`AppDelegate.swift`](../Sources/DoorayBoard/AppDelegate.swift), [`main.swift`](../Sources/DoorayBoard/main.swift) | CLI 인자 파서(`CLIParser`), POSIX 단일 인스턴스 락(`SingleInstanceLock`), `SIGTERM`/`SIGINT` 처리, 메뉴 막대/시스템 이벤트 배선(`AppDelegate`) |
+| **`DoorayBoardScreenshots`** *(보조 실행 타깃)* | [`main.swift`](../Sources/DoorayBoardScreenshots/main.swift) | `docs/images/*.png` 4종을 오프스크린 렌더링하는 독립 PNG 생성 도구 |
 
 ---
 
@@ -22,20 +18,21 @@ DoorayBoard는 외부 패키지 의존성 없이 `AppKit` + `Carbon` + `Foundati
 
 ```mermaid
 flowchart LR
-    UN["macOS usernoted DB<br/>(db2/db · 읽기 전용)"] -->|"kqueue + 0.5s stat 폴링"| UNW["UserNotedWatcher"]
-    DL["Dooray Messenger<br/>log.log + YYYY-MM-DD.log"] -->|"inode/offset tail 감시"| DLW["DoorayLogWatcher"]
-    DND["macOS DoNotDisturb<br/>Assertions.json (읽기 전용)"] -->|"kqueue 감시"| FMW["FocusModeWatcher"]
-    DC["Dooray Cookies + config.json<br/>(인메모리 SQLite :memory:)"] -->|"WAPI /channel/{id}/logs"| ENR["DoorayAttachmentEnricher"]
+    UN["macOS usernoted DB<br/>(db2/db · 읽기 전용)"] -->|"kqueue + 0.5s stat 폴링"| UNW["UserNotedWatcher<br/>(DoorayBoardAdapters)"]
+    DL["Dooray Messenger<br/>log.log + YYYY-MM-DD.log"] -->|"inode/offset tail 감시"| DLW["DoorayLogWatcher<br/>(DoorayBoardAdapters)"]
+    DND["macOS DoNotDisturb<br/>Assertions.json (읽기 전용)"] -->|"kqueue 감시"| FMW["FocusModeWatcher<br/>(DoorayBoardAdapters)"]
+    DC["Dooray Cookies + config.json<br/>(인메모리 SQLite :memory:)"] -->|"WAPI /channel/{id}/logs"| ENR["DoorayAttachmentEnricher<br/>(DoorayBoardAdapters)"]
 
-    UNW -->|"신규 알림 (최대 20건/배치)"| APP["AppDelegate"]
-    DLW -->|"channelId 매핑 · 읽음 동기화 · 지연 필터"| APP
-    FMW -->|"집중 모드 일시정지 연동"| APP
-    HK["GlobalHotKeyManager<br/>(Carbon ⌃⌥⌘B/P/C/Z)"] -->|"단축키 제어"| APP
-    ENR -->|"첨부 title/text/color/link + 멘션 승격"| TM["ToastManager"]
-    APP --> TM
+    UNW -->|"NotificationWatcherEvent"| APP["AppDelegate<br/>(DoorayBoard)"]
+    DLW -->|"ReadSyncEvent"| APP
+    FMW -->|"집중 모드 상태"| APP
+    HK["GlobalHotKeyManager<br/>(Carbon ⌃⌥⌘B/P/C/Z/O)"] -->|"HotKeyAction"| APP
+    ENR -->|"첨부 보강 결과"| ENG["BoardEngine<br/>(DoorayBoardCore)"]
+    APP --> ENG
 
-    TM -->|"대화방별 병합 · 우선순위 정렬"| BP["DedicatedBoardPanel<br/>(NSPanel · nonactivatingPanel)"]
-    TM -->|"배너 모드"| TP["ToastPanel<br/>(NSPanel · nonactivatingPanel)"]
+    ENG -->|"[BoardEffect]"| OC["OverlayCoordinator<br/>(DoorayBoardUI)"]
+    OC -->|"전용 보드 모드"| BP["DedicatedBoardPanel<br/>(NSPanel · nonactivatingPanel)"]
+    OC -->|"배너 모드"| TP["BannerPanel<br/>(NSPanel · nonactivatingPanel)"]
 ```
 
 ---
@@ -44,16 +41,16 @@ flowchart LR
 
 ### ① `UserNotedWatcher` (신규 알림 감지)
 - `~/Library/Group Containers/group.com.apple.usernoted/db2/db`를 반드시 `SQLITE_OPEN_READONLY`로만 열고 쿼리 직후 닫습니다.
-- 디렉터리 `kqueue` 감시(`dirSource == nil` 중복 생성 방지, `.delete`/`.revoke`/`.rename` 감지 시 재등록, `isRunning` 수명 가드, 로컬 `fd` 값 캡처 `setCancelHandler`로 안전 해제) + `stat(db, db-wal)` `(mtime, size, inode)` 폴링(평시 0.5초, 저전력 모드 2.0초, 디스플레이 잠자기 시 3.0초)을 병행하며, 한 배치 알림은 `showBatch`로 단일 보드 재렌더링으로 처리합니다. `db` inode가 교체되면 `appId`와 `lastSeenRecId`를 자동 재초기화하며, TCC 권한 거부·오류 상태에서는 `kqueue` 이벤트를 포함해 3초 재시도 간격을 엄격히 지킵니다.
-- `status`는 `NSLock`(`statusLock`)으로 보호해 워처/메인 스레드 간 데이터 레이스를 차단하고, SQLite `BUSY`/`LOCKED` 시 시그니처를 커밋하지 않고 재시도합니다.
+- 디렉터리 `kqueue` 감시(`dirSource == nil` 중복 생성 방지, `.delete`/`.revoke`/`.rename` 감지 시 재등록, `isRunning` 수명 가드, 로컬 `fd` 값 캡처 `setCancelHandler`로 안전 해제) + `stat(db, db-wal)` `(mtime, size, inode)` 폴링(평시 0.5초, 저전력 모드 2.0초, 디스플레이 잠자기 시 3.0초)을 병행하며, 한 배치 알림은 `BoardEngine.showBatch`로 단일 보드 재렌더링으로 처리합니다. `db` inode가 교체되면 `appId`와 `lastSeenRecId`를 자동 재초기화하며, TCC 권한 거부·오류 상태에서는 `kqueue` 이벤트를 포함해 3초 재시도 간격을 엄격히 지킵니다.
+- `currentStatus`는 `NSLock`(`statusLock`)으로 보호해 워처/메인 스레드 간 데이터 레이스를 차단하고, SQLite `BUSY`/`LOCKED` 시 시그니처를 커밋하지 않고 재시도합니다.
 - 시작 시 `COALESCE(MAX(rec_id), 0)`로 커서를 잡고, 이후 배지 전용/파싱 불가 행이 있어도 조회한 최대 `rec_id`까지 커서를 전진시켜 무한 재조회를 방지합니다.
 - `record.data` 바이너리 plist에서 `req.titl`, `req.subt`, `req.body`를 파싱합니다.
 
 ### ② `DoorayLogWatcher` (읽음 동기화 & 유령 알림 차단)
-- `~/Library/Logs/Dooray Messenger/log.log`와 최신 일별 로테이션 로그(`YYYY-MM-DD.log`)를 읽어 `제목 ↔ channelId` 매핑을 구축하고 `UserDefaults`에 캐시합니다(최근 사용 시각 `titleLastSeenAt` 기준으로 `"Dooray! News"`를 보존하며 메모리·`UserDefaults` 모두 최대 500개 상한 유지, `lastReadAtByChannel`은 200개 초과 시 12시간 경과 항목 정리).
+- `~/Library/Logs/Dooray Messenger/log.log`와 최신 일별 로테이션 로그(`YYYY-MM-DD.log`)를 읽어 `제목 ↔ channelId` 매핑을 구축하고 `SettingsStorePort`(`UserDefaults`)에 캐시합니다(최근 사용 시각 `titleLastSeenAt` 기준으로 `"Dooray! News"`를 보존하며 메모리·`UserDefaults` 모두 최대 500개 상한 유지, `lastReadAtByChannel`은 200개 초과 시 12시간 경과 항목 정리).
 - `FileHandle`을 열기 전 `stat`으로 변경 여부를 선별해 불필요한 파일 열기를 피하고(저전력 모드 2.0초, 디스플레이 잠자기 3.0초 폴링), 연 뒤에는 열린 FD에 `fstat`을 수행해 실제 읽은 오프셋·inode 기준 스냅샷을 갱신함으로써 로테이션 시점의 `stat`/`open` TOCTOU 레이스를 차단합니다. raw `Data` 버퍼(`partialDataBuffer`)에서 `0x0A` 기준으로 잘라 한글 멀티바이트 UTF-8 깨짐을 방지하며, `.rename`/`.delete`/`.revoke` 이벤트를 처리합니다.
 - `TenantDataStore.data :: Set`과 `CountStore.data :: Set`의 2줄 레코드를 추적하며, 예상과 다른 라인이 끼어든 경우 해당 라인을 삼키지 않고 일반 파서로 통과시킵니다(`.tenantData`는 strict ASCII 숫자일 때만 `activeChannelId`로 인정하고 `"A" -> "A"` 중복 전이를 무시하며 `"null"`/`""` 전환 시 활성 채널을 비움).
-- Electron 뷰 재로드 직후(`DEEP LINK ::`·`ViewUrlStore.data` 등 후 `5.0s` 이내)에 발생하는 첫 `TenantDataStore` 수화(`isAwaitingPostReloadChannelSync`)는 `activeChannelId`만 갱신하고 즉시 `onChannelRead`를 발생시키지 않으며, 실제 `CountStore` 안 읽음 수 감소(`newCount < oldCount`)가 뒤따를 때만 해당 방을 읽음 처리합니다. 또한 재로드 중 `CountStore`가 일시적으로 `N -> 0 -> N`으로 깜빡여 미확인 카드를 모두 지우는 현상을 막기 위해, `CountStore` `0` 전이는 디바운스(`1.2s`, 재로드 직후 `5.0s` 구간에서는 `3.0s`) 후에도 `0`일 때만 `onAllRead` 및 `lastAllReadAt`을 확정하고, 그사이 `newCount > 0` 복구나 로그 로테이션/`stop()` 시 대기 작업을 즉시 취소합니다.
+- Electron 뷰 재로드 직후(`DEEP LINK ::`·`ViewUrlStore.data` 등 후 `5.0s` 이내)에 발생하는 첫 `TenantDataStore` 수화(`isAwaitingPostReloadChannelSync`)는 `activeChannelId`만 갱신하고 즉시 `.channelRead` 이벤트를 발생시키지 않으며, 실제 `CountStore` 안 읽음 수 감소(`newCount < oldCount`)가 뒤따를 때만 해당 방을 읽음 처리합니다. 또한 재로드 중 `CountStore`가 일시적으로 `N -> 0 -> N`으로 깜빡여 미확인 카드를 모두 지우는 현상을 막기 위해, `CountStore` `0` 전이는 디바운스(`1.2s`, 재로드 직후 `5.0s` 구간에서는 `3.0s`) 후에도 `0`일 때만 `.allRead` 및 `lastAllReadAt`을 확정하고, 그사이 `newCount > 0` 복구나 로그 로테이션/`stop()` 시 대기 작업을 즉시 취소합니다.
 - 방별 `lastReadAt`과 확정된 `lastAllReadAt`을 기록해 이미 읽은 뒤 늦게 flush된 macOS 알림은 `1.5s` 창 안에서 걸러냅니다. 보드 카드 및 첨부 링크 클릭 시에는 카드를 선제 삭제하지 않고 실제 읽음 동기화 또는 명시적 닫기 시점까지 유지합니다.
 
 ### ③ `DoorayAttachmentEnricher` (첨부 블록 보강)
@@ -61,7 +58,7 @@ flowchart LR
 - `sentAt`(±120초)과 정규화된 텍스트(`DoorayTextNormalizer.normalizeMentions`)로 매칭하며(15초 시간 폴백은 한쪽 텍스트가 비어 있을 때만 허용), 첫 조회에서 아직 반영 전이면 1.0초 후 1회 재시도합니다.
 - 추출한 `attachments[0]`의 `title`, `text`(`fields` → `pretext` → `fallback` 폴백), `titleLink`, `color` 및 추가 첨부 개수(`extraCount`)를 카드/배너·보류 카드(`snoozedCards`)에 반영하고, 보류 중인 카드가 첨부 텍스트의 본인 멘션 키워드로 P1 `@멘션`으로 승격되면 보드로 즉시 자동 복귀시킵니다.
 
-### ④ `NotificationClassifier`, `FocusModeWatcher`, `GlobalHotKeyManager` & 카드 상태 관리
+### ④ `NotificationClassifier`, `FocusModeWatcher`, `GlobalHotKeyManager` & `BoardEngine`
 우선순위는 **`📌 고정 카드` 우선 → `@멘션` (P1) < `1:1 DM` (P1) < `그룹` (P2) < `BOT` (P3)** 순으로 정렬됩니다.
 
 | 우선순위 | 조건 | 보드/배너 표현 |
@@ -73,18 +70,18 @@ flowchart LR
 
 - **`FocusModeWatcher`**: `~/Library/DoNotDisturb/DB` 디렉터리를 `kqueue`로 감시(없으면 자동 재시도, `.delete`/`.revoke`/`.rename` 재오픈, 취소 가능한 파싱 재시도 타이머)하고 `Assertions.json`의 모든 `data` 항목 및 `assertionDetailsUserVisibleEndDate` 만료 타이머를 읽기 전용 파싱(`parseAssertionsData`)해 macOS 집중 모드 상태를 실시간 동기화하며(`syncWithMacOSFocus`), Full Disk Access 미허용 시(`.noAccess`) 상태를 비활성(`false`)으로 초기화하고 스핀 루프 없이 대기합니다. 방해 금지 스케줄과 집중 모드 1시간 일시 해제는 서로 다른 키(`quietHoursOverrideUntil` / `focusSyncOverrideUntil`)로 격리됩니다.
 - **`GlobalHotKeyManager`**: Accessibility 권한 요청이 필요한 Event Tap 대신 `Carbon.HIToolbox` (`RegisterEventHotKey`)로 `⌃⌥⌘B/P/C/Z/O` 글로벌 단축키를 등록합니다(화면 잠금 중 자동 무시, 보드 전용 단축키는 전용 보드 모드에서만 실행).
-- **카드 임시 보류(`snoozedCards`) & 되돌리기 이력(`dismissedHistory`)**: 카드별 `⏰ 보류`(15분/30분/1시간/3시간 + `ContextualSnoozeHelper` 문맥 시간대)는 동일 채널 병합·중복 방지 및 일회성 타이머·기상/시각 변경 동기화로 자동 복귀하며(`.banner` 모드에서는 배너로 전달), 첨부 보강·재분류·`dmAndMentionOnly` 필터·읽음 동기화와 대칭 동작합니다. 닫히거나 정리된 카드는 `.reversed()` 순서 보존으로 최대 15건까지 보관(`dismissedHistory`)하며, 일일 확인 건수 중복 방지 집합(`countedHandledMessageOrder`)과 함께 메모리 압박 시 FIFO 상한을 자동 축소합니다.
-- **표시 방식 전환(`switchDisplayStyle`)**: 전용 보드와 배너 모드를 오갈 때도 `boardGroups` 큐를 유지하며, 전용 보드 재선택 시 숨김 상태를 자동 해제합니다.
+- **카드 임시 보류(`snoozedCards`) & 되돌리기 이력(`dismissedHistory`)**: 카드별 `⏰ 보류`(15분/30분/1시간/3시간 + `ContextualSnoozeHelper` 문맥 시간대)는 동일 채널 병합·중복 방지 및 일회성 타이머·기상/시각 변경 동기화로 자동 복귀하며(`.banner` 모드에서는 `.showBanner` 이펙트로 전달), 첨부 보강·재분류·`dmAndMentionOnly` 필터·읽음 동기화와 대칭 동작합니다. 닫히거나 정리된 카드는 `.reversed()` 순서 보존으로 최대 15건까지 보관(`dismissedHistory`)하며, 일일 확인 건수 중복 방지 집합(`countedHandledMessageOrder`, FIFO 2000)과 함께 메모리 압박 시 FIFO 상한을 자동 축소합니다.
+- **표시 방식 전환(`switchDisplayMode`)**: 전용 보드와 배너 모드를 오갈 때도 `cards` 큐를 유지하며, 전용 보드 재선택 시 숨김 상태를 자동 해제합니다.
 
 ---
 
 ## 3. 포커스 비탈취, Calm UX & UI 불변 규칙
 
-- `DedicatedBoardPanel`과 `ToastPanel` 모두 `NSPanel` (`.borderless`, `.nonactivatingPanel`, `canBecomeKey = false`, `canBecomeMain = false`)에 `.darkAqua` 외관과 명시적 흰색/알파 텍스트 색상을 적용해 macOS 라이트/다크 모드에 상관없이 동일한 HUD 가독성을 유지하며 `orderFrontRegardless()`로만 표시됩니다.
-- 비활성 패널 위에서도 단일 클릭이 즉시 동작하고 VoiceOver가 모든 내부 버튼과 본문을 탐색할 수 있도록 컨테이너 뷰(`BoardCardView`, `ToastCardView`, `BotTickerBarView`)는 `NSAccessibilityGroup` 컨테이너(`isAccessibilityElement = false`, `.group`, 요약 `accessibilityLabel`)로 동작하고 개별 제어 뷰(`PillActionButton`, `ClickablePillView`, `ClickableAttachmentBox`, `HoverTrackingHeaderView`)가 `acceptsFirstMouse(for:) -> true`, `mouseDown(with:)`, `NSAccessibility` 액션을 구현하며 `visibleRect` 기준 `.assumeInside` 호버 동기화, 모달 메뉴 종료 후 호버 재동기화, `viewDidHide()` 호버 정리를 수행합니다.
-- **Calm UX & OLED · 저전력/절전 · 손쉬운 사용**: `BoardCardView`와 `ToastPanel` 모두 원클릭 복사(`NSPasteboard` + `NSHapticFeedbackManager`)를 지원하고, `BoardCardView`는 평상시 하단 액션 줄 투명도 조절(`0.42` / `Increase Contrast` 시 `0.78` → 호버 시 `1.0`), 미고정 P2/P3 카드의 경과 시간별 시각 감쇠(`15분 / 60분`, 마우스 호버 시 즉시 `1.0` 복원), 다중 메시지 이전 항목 `HH:mm` 표기를 제공합니다. `dimStandbyMode` 대기 화면에서는 순수 블랙 배경 + 어두운 헤더(보류 카드·권한 경고 배지 존재 시 1.0 유지) + 1분 주기 최대 12pt 픽셀 시프트와 자정 자동 초기화 일일 요약을 제공하며, `NSWindowDelegate` (`occlusionState`), `screensDidSleep`/`screensDidWake`, `NSProcessInfoPowerStateDidChange`(`MotionPreferences.shouldReduceMotion`)를 통해 비가시/절전/저전력 모드에서 애니메이션과 폴링을 일관되게 절감합니다. Apple `Reduce Motion` / `Increase Contrast` / `Reduce Transparency` 옵션을 즉시 준수합니다.
+- `DedicatedBoardPanel`과 `BannerPanel` 모두 `NonActivatingOverlayPanel`(`NSPanel` `.borderless`, `.nonactivatingPanel`, `canBecomeKey = false`, `canBecomeMain = false`)에 `.darkAqua` 외관과 명시적 흰색/알파 텍스트 색상을 적용해 macOS 라이트/다크 모드에 상관없이 동일한 HUD 가독성을 유지하며 `orderFrontRegardless()`로만 표시됩니다.
+- 비활성 패널 위에서도 단일 클릭이 즉시 동작하고 VoiceOver가 모든 내부 버튼과 본문을 탐색할 수 있도록 컨테이너 뷰(`BoardCardView`, `BannerCardView`, `BotTickerBarView`)는 `NSAccessibilityGroup` 컨테이너(`isAccessibilityElement = false`, `.group`, 요약 `accessibilityLabel`)로 동작하고 개별 제어 뷰(`PillActionButton`, `ClickablePillView`, `ClickableAttachmentBox`, `HoverTrackingHeaderView`)가 `acceptsFirstMouse(for:) -> true`, `mouseDown(with:)`, `NSAccessibility` 액션을 구현하며 `visibleRect` 기준 `.assumeInside` 호버 동기화, 모달 메뉴 종료 후 호버 재동기화, `viewDidHide()` 호버 정리를 수행합니다.
+- **Calm UX & OLED · 저전력/절전 · 손쉬운 사용**: `BoardCardView`와 `BannerPanel` 모두 원클릭 복사(`NSPasteboard` + `NSHapticFeedbackManager`)를 지원하고, `BoardCardView`는 평상시 하단 액션 줄 투명도 조절(`0.42` / `Increase Contrast` 시 `0.78` → 호버 시 `1.0`), 미고정 P2/P3 카드의 경과 시간별 시각 감쇠(`15분 / 60분`, 마우스 호버 시 즉시 `1.0` 복원), 다중 메시지 이전 항목 `HH:mm` 표기를 제공합니다. `dimStandbyMode` 대기 화면에서는 순수 블랙 배경 + 어두운 헤더(보류 카드·권한 경고 배지 존재 시 1.0 유지) + 1분 주기 최대 12pt 픽셀 시프트(`DefaultBoardPresenter`)와 자정 자동 초기화 일일 요약을 제공하며, `NSWindowDelegate` (`occlusionState`), `screensDidSleep`/`screensDidWake`, `NSProcessInfoPowerStateDidChange`(`MotionPolicy.shouldReduceMotion`)를 통해 비가시/절전/저전력 모드에서 애니메이션과 폴링을 일관되게 절감합니다. Apple `Reduce Motion` / `Increase Contrast` / `Reduce Transparency` 옵션을 즉시 준수합니다.
 - **화면 잠금 및 공유 보호**: `com.apple.screenIsLocked` / `sessionDidResignActiveNotification` 수신 시 큐를 유지한 채 오버레이를 즉시 숨기고 잠금 해제 시 복원하며, `hideFromScreenSharing` 설정에 따라 `NSWindow.SharingType.none`/`.readOnly`를 전환합니다.
-- `DedicatedBoardPanel`은 메뉴 막대 영역까지 포함해 디스플레이 전체를 덮기 위해 `screen.frame`을 사용하고(좁은 세로 화면에서는 헤더 버튼을 자동 축약, 모달 입력 알림은 `+ 2` 레벨로 상단 배치), `ToastPanel`은 시스템 메뉴 막대를 피하기 위해 `screen.visibleFrame`을 사용합니다(`ToastPanel.update(with:)`는 `.bottomRight` 상단 방향 확장 보정 및 `isHovered` 재동기화 수행).
+- `DedicatedBoardPanel`은 메뉴 막대 영역까지 포함해 디스플레이 전체를 덮기 위해 `screen.frame`을 사용하고(좁은 세로 화면에서는 헤더 버튼을 자동 축약, 모달 입력 알림은 `statusWindow + 2` 레벨로 상단 배치), `BannerPanel`은 시스템 메뉴 막대를 피하기 위해 `screen.visibleFrame`을 사용합니다(`BannerPanel.update(with:)`는 `.bottomRight` 상단 방향 확장 보정 및 `isHovered` 재동기화 수행).
 - **다중 모니터 식별, 런치 인자 안전성 & 프로세스 수명**: 동일 모델명 모니터 구분을 위해 `targetDisplayName`과 `NSScreenNumber`(`targetDisplayId`)를 함께 저장하며, LaunchServices의 `-psn_*` 실행 인자를 무시하고, `SIGTERM`/`SIGINT` 수신 시 `NSApp.terminate`로 정상 종료하며, 단일 인스턴스 잠금(`/tmp/dooray-board-<uid>.lock`)은 `O_NOFOLLOW | O_NONBLOCK`, `S_IFREG`/UID 검증 및 `fchmod(0o600)`로 생성·유지합니다.
 
 ---
@@ -92,6 +89,6 @@ flowchart LR
 ## 4. 개인정보 보호 및 보안 보장
 
 1. **임시 파일 미생성 & 쿠키 비노출**: Dooray `Cookies` DB는 `sqlite3_backup_init`으로 `:memory:`에 복제해 읽기 전용으로만 조회하며, `SESSION` 쿠키 값은 디스크·로그·`UserDefaults` 어디에도 남기지 않습니다.
-2. **안전한 딥링크 검증**: `DoorayDeepLinkResolver`는 `config.json`에서 테넌트 도메인을 동적으로 읽고, `channelId`와 `memberId`가 엄격한 ASCII 숫자일 때만 `dooray-messenger-pubo://` URL을 생성합니다.
+2. **안전한 딥링크 검증**: `DoorayDeepLinkResolver` / `DeepLinkValidator`는 `config.json`에서 테넌트 도메인을 동적으로 읽고, `channelId`와 `memberId`가 엄격한 ASCII 숫자일 때만 `dooray-messenger-pubo://` URL을 생성합니다.
 3. **첨부 URL 스킴 검증**: 첨부 링크(`titleLink`)는 `http` 또는 `https` 스킴과 유효한 호스트가 있을 때만 클릭 열기를 허용합니다.
 4. **TCC 우회 없음**: macOS 전체 디스크 접근 권한이 없으면 우회하지 않고 `⚠️ 권한 필요` 상태로 대기하며 3초마다 안전하게 재확인합니다.
