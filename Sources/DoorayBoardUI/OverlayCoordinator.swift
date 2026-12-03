@@ -1,0 +1,441 @@
+import AppKit
+import DoorayBoardCore
+import Foundation
+
+@MainActor
+public final class OverlayCoordinator: OverlayCoordinatorProtocol {
+    private let maxVisibleBanners = 4
+    private let margin: CGFloat = 16
+    private let gap: CGFloat = 10
+
+    private var activeBanners: [BannerPanel] = []
+    private var boardPanel: DedicatedBoardPanel?
+    private var latestSnapshot: BoardSnapshot = BoardSnapshot()
+    private var isScreenLocked = false
+    private var isDisplaySleeping = false
+
+    private let displaysProvider: @MainActor () -> [DisplayDescriptor]
+    private let settingsProvider: () -> SettingsSnapshot
+    private let presenter: any BoardPresenterProtocol
+    private let bannerPresenter: any BannerPresenterProtocol
+    private let motionInputProvider: @MainActor () -> AccessibilityMotionInput
+    private let mentionMatcher: any MentionRangeMatching
+    private let snoozeOptionsProvider: @MainActor () -> [(title: String, duration: TimeInterval)]
+    private let nowProvider: () -> Date
+    private let calendar: Calendar
+
+    public var onActivationAction: ((ActivationAction) -> Void)?
+    public var onPlayHighPrioritySound: (() -> Void)?
+    public var onBannerDismissed: ((DoorayNotification) -> Void)?
+    public var onBannerActivated: ((DoorayNotification, Bool) -> Void)?
+
+    // Board interaction hooks for AppDelegate / Engine wiring
+    public var onCardActivate: ((UUID, Bool) -> Void)?
+    public var onCardDismiss: ((UUID) -> Void)?
+    public var onChannelMute: ((String) -> Void)?
+    public var onCardTogglePin: ((UUID) -> Void)?
+    public var onCardSnooze: ((UUID, TimeInterval) -> Void)?
+    public var onWakeSnoozedCard: ((UUID) -> Void)?
+    public var onWakeAllSnoozed: (() -> Void)?
+    public var onCardOpenLink: ((UUID, URL) -> Void)?
+    public var onDismissBotCards: (() -> Void)?
+    public var onHideBoard: (() -> Void)?
+    public var onSelectDisplay: ((String, UInt32?) -> Void)?
+    public var onPromptCustomDisplay: (() -> Void)?
+    public var onOpenSettingsMenu: ((NSView) -> Void)?
+    public var onOpenFullDiskAccess: (() -> Void)?
+    public var onTogglePause: (() -> Void)?
+    public var onResetFilterToAll: (() -> Void)?
+    public var onPauseStateTransition: (() -> Void)?
+    public var onUndoDismissed: (() -> Void)?
+    public var onClearAll: (() -> Void)?
+
+    public var activeBannerCount: Int { activeBanners.count }
+    public var boardPanelForTesting: DedicatedBoardPanel? { boardPanel }
+    public var activeBannerPanelsForTesting: [BannerPanel] { activeBanners }
+
+    public init(
+        displaysProvider: (@MainActor () -> [DisplayDescriptor])? = nil,
+        settingsProvider: @escaping () -> SettingsSnapshot = { SettingsSnapshot() },
+        presenter: any BoardPresenterProtocol = DefaultBoardPresenter(),
+        bannerPresenter: any BannerPresenterProtocol = DefaultBannerPresenter(),
+        motionInputProvider: (@MainActor () -> AccessibilityMotionInput)? = nil,
+        mentionMatcher: any MentionRangeMatching = DefaultMentionRangeMatcher(),
+        snoozeOptionsProvider: (@MainActor () -> [(title: String, duration: TimeInterval)])? = nil,
+        nowProvider: @escaping () -> Date = { Date() },
+        calendar: Calendar = .current,
+        onActivationAction: ((ActivationAction) -> Void)? = nil,
+        onPlayHighPrioritySound: (() -> Void)? = nil
+    ) {
+        self.displaysProvider = displaysProvider ?? { ScreenBridge.descriptors() }
+        self.settingsProvider = settingsProvider
+        self.presenter = presenter
+        self.bannerPresenter = bannerPresenter
+        self.motionInputProvider = motionInputProvider ?? { SystemAccessibilityMotionReader.current() }
+        self.mentionMatcher = mentionMatcher
+        self.snoozeOptionsProvider = snoozeOptionsProvider ?? { BoardFormatters.contextualSnoozeOptions() }
+        self.nowProvider = nowProvider
+        self.calendar = calendar
+        self.onActivationAction = onActivationAction
+        self.onPlayHighPrioritySound = onPlayHighPrioritySound
+    }
+
+    public func apply(_ effects: [BoardEffect]) {
+        for effect in effects {
+            switch effect {
+            case .renderBoard(let snapshot):
+                latestSnapshot = snapshot
+                renderBoardIfEligible(snapshot)
+
+            case .showBanner(let notification):
+                showBanner(notification)
+
+            case .dismissAllBanners:
+                dismissAllBanners(animated: true)
+
+            case .executeActivation(let action):
+                onActivationAction?(action)
+
+            case .playHighPrioritySound:
+                onPlayHighPrioritySound?()
+
+            case .requestAttachmentEnrichment,
+                 .scheduleNextSnoozeWake,
+                 .notifyActiveCountChanged,
+                 .notifyPromotedToMention:
+                break
+            }
+        }
+    }
+
+    public func setScreenLocked(_ locked: Bool) {
+        guard isScreenLocked != locked else { return }
+        isScreenLocked = locked
+        if locked {
+            closeBoardPanel()
+            dismissAllBanners(animated: false)
+        } else {
+            renderBoardIfEligible(latestSnapshot)
+        }
+    }
+
+    public func setDisplaySleeping(_ sleeping: Bool) {
+        guard isDisplaySleeping != sleeping else { return }
+        isDisplaySleeping = sleeping
+        boardPanel?.setDisplaySleeping(sleeping)
+    }
+
+    public func stop() {
+        closeBoardPanel()
+        dismissAllBanners(animated: false)
+    }
+
+    public func refreshAppearance() {
+        let settings = settingsProvider()
+        boardPanel?.refreshAppearance(settings: settings)
+        for panel in activeBanners {
+            panel.updateSettings(settings)
+        }
+    }
+
+    public func refreshSharingType() {
+        let hide = settingsProvider().hideFromScreenSharing
+        boardPanel?.updateSharingType(hideFromScreenSharing: hide)
+        for panel in activeBanners {
+            panel.updateSharingType(hideFromScreenSharing: hide)
+        }
+    }
+
+    public func syncBoardHeaderHover() {
+        boardPanel?.syncHeaderHoverFromCursor()
+    }
+
+    public func relayoutIfNeeded() {
+        renderBoardIfEligible(latestSnapshot)
+
+        guard !activeBanners.isEmpty else { return }
+        let settings = settingsProvider()
+        guard let display = resolveTargetDisplay(settings: settings) else {
+            dismissAllBanners(animated: false)
+            return
+        }
+
+        let frames = computeBannerFrames(
+            for: activeBanners,
+            in: display.visibleFrame,
+            position: settings.bannerPosition
+        )
+        if MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
+            for (idx, panel) in activeBanners.enumerated() where idx < frames.count {
+                panel.setFrame(frames[idx], display: true)
+            }
+        } else {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.18
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                for (idx, panel) in activeBanners.enumerated() where idx < frames.count {
+                    panel.animator().setFrame(frames[idx], display: true)
+                }
+            }
+        }
+    }
+
+    // MARK: - Board Panel Management
+
+    private func resolveTargetDisplay(settings: SettingsSnapshot) -> DisplayDescriptor? {
+        let displays = displaysProvider()
+        guard !displays.isEmpty else { return nil }
+        let targetName = settings.cliDisplayOverride
+            ?? settings.targetDisplayName
+            ?? ScreenMatcher.defaultDisplayName(from: displays)
+        return ScreenMatcher.resolveTargetDisplay(
+            named: targetName,
+            preferredDisplayId: settings.effectiveTargetDisplayId,
+            in: displays
+        )
+    }
+
+    private func renderBoardIfEligible(_ snapshot: BoardSnapshot) {
+        let settings = settingsProvider()
+        let shouldShow = !isScreenLocked
+            && !snapshot.isScreenLocked
+            && snapshot.displayMode == .dedicatedBoard
+            && !snapshot.isBoardHidden
+            && !settings.isBoardHidden
+
+        guard shouldShow, let display = resolveTargetDisplay(settings: settings) else {
+            closeBoardPanel()
+            return
+        }
+
+        dismissAllBanners(animated: false)
+
+        let screenRect = NSRect(
+            x: display.frame.x,
+            y: display.frame.y,
+            width: display.frame.width,
+            height: display.frame.height
+        )
+
+        if let existing = boardPanel {
+            existing.updateSharingType(hideFromScreenSharing: settings.hideFromScreenSharing)
+            existing.updateBoardFrame(screenRect)
+            existing.update(
+                snapshot: snapshot,
+                settings: settings,
+                highlightedCardId: snapshot.highlightedCardId,
+                pulseHighPriority: snapshot.pulseHighPriority
+            )
+            existing.showWithoutActivating()
+            return
+        }
+
+        let panel = DedicatedBoardPanel(
+            frame: screenRect,
+            settings: settings,
+            presenter: presenter,
+            mentionMatcher: mentionMatcher,
+            motionInputProvider: motionInputProvider,
+            snoozeOptionsProvider: snoozeOptionsProvider,
+            displaysProvider: displaysProvider,
+            nowProvider: nowProvider,
+            calendar: calendar
+        )
+        wireBoardCallbacks(panel)
+        panel.setDisplaySleeping(isDisplaySleeping || snapshot.isDisplaySleeping)
+        panel.update(
+            snapshot: snapshot,
+            settings: settings,
+            highlightedCardId: snapshot.highlightedCardId,
+            pulseHighPriority: snapshot.pulseHighPriority
+        )
+        panel.showWithoutActivating()
+        boardPanel = panel
+    }
+
+    private func wireBoardCallbacks(_ panel: DedicatedBoardPanel) {
+        panel.onCardActivate = { [weak self] id, opt in self?.onCardActivate?(id, opt) }
+        panel.onCardDismiss = { [weak self] id in self?.onCardDismiss?(id) }
+        panel.onChannelMute = { [weak self] title in self?.onChannelMute?(title) }
+        panel.onCardTogglePin = { [weak self] id in self?.onCardTogglePin?(id) }
+        panel.onCardSnooze = { [weak self] id, dur in self?.onCardSnooze?(id, dur) }
+        panel.onWakeSnoozedCard = { [weak self] id in self?.onWakeSnoozedCard?(id) }
+        panel.onWakeAllSnoozed = { [weak self] in self?.onWakeAllSnoozed?() }
+        panel.onCardOpenLink = { [weak self] id, url in self?.onCardOpenLink?(id, url) }
+        panel.onDismissBotCards = { [weak self] in self?.onDismissBotCards?() }
+        panel.onHideBoard = { [weak self] in self?.onHideBoard?() }
+        panel.onSelectDisplay = { [weak self] name, dispId in self?.onSelectDisplay?(name, dispId) }
+        panel.onPromptCustomDisplay = { [weak self] in self?.onPromptCustomDisplay?() }
+        panel.onOpenSettingsMenu = { [weak self] anchor in self?.onOpenSettingsMenu?(anchor) }
+        panel.onOpenFullDiskAccess = { [weak self] in self?.onOpenFullDiskAccess?() }
+        panel.onTogglePause = { [weak self] in self?.onTogglePause?() }
+        panel.onResetFilterToAll = { [weak self] in self?.onResetFilterToAll?() }
+        panel.onPauseStateTransition = { [weak self] in self?.onPauseStateTransition?() }
+        panel.onUndoDismissed = { [weak self] in self?.onUndoDismissed?() }
+        panel.onClearAll = { [weak self] in self?.onClearAll?() }
+    }
+
+    private func closeBoardPanel() {
+        guard let panel = boardPanel else { return }
+        boardPanel = nil
+        panel.orderOut(nil)
+        panel.close()
+    }
+
+    // MARK: - Banner Panel Management
+
+    private func showBanner(_ notification: DoorayNotification) {
+        guard !isScreenLocked, !latestSnapshot.isScreenLocked else { return }
+        let settings = settingsProvider()
+        guard let display = resolveTargetDisplay(settings: settings) else { return }
+
+        closeBoardPanel()
+
+        if let existingPanel = activeBanners.first(where: { $0.notification.id == notification.id }) {
+            existingPanel.update(with: notification, settings: settings)
+            relayoutIfNeeded()
+            existingPanel.scheduleDismiss(after: settings.toastDuration)
+            return
+        }
+
+        while activeBanners.count >= maxVisibleBanners, let oldest = activeBanners.first {
+            dismiss(oldest, animated: false, relayout: false)
+        }
+
+        let panel = BannerPanel(
+            notification: notification,
+            settings: settings,
+            mentionMatcher: mentionMatcher,
+            motionInputProvider: motionInputProvider,
+            presenter: bannerPresenter
+        )
+        panel.onDismissRequested = { [weak self] p in
+            self?.onBannerDismissed?(p.notification)
+            self?.dismiss(p, animated: true)
+        }
+        panel.onActivateRequested = { [weak self] p, optionPressed in
+            self?.onBannerActivated?(p.notification, optionPressed)
+            self?.dismiss(p, animated: true)
+        }
+        panel.onOpenAttachmentLinkRequested = { [weak self] p, url in
+            self?.onActivationAction?(.openExternalURL(url))
+            self?.dismiss(p, animated: true)
+        }
+
+        activeBanners.append(panel)
+
+        let frames = computeBannerFrames(
+            for: activeBanners,
+            in: display.visibleFrame,
+            position: settings.bannerPosition
+        )
+        guard let newFrame = frames.last else { return }
+
+        if MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
+            for (idx, p) in activeBanners.enumerated() where idx < frames.count {
+                p.setFrame(frames[idx], display: true)
+            }
+            panel.alphaValue = 1.0
+            panel.showWithoutActivating()
+        } else {
+            let startOffset: CGFloat = (settings.bannerPosition == .bottomRight) ? -14 : 14
+            let initialFrame = newFrame.offsetBy(dx: 0, dy: startOffset)
+
+            panel.alphaValue = 0
+            panel.setFrame(initialFrame, display: false)
+            panel.showWithoutActivating()
+
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.22
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                for (idx, p) in activeBanners.enumerated() where idx < frames.count {
+                    p.animator().setFrame(frames[idx], display: true)
+                }
+                panel.animator().alphaValue = 1.0
+            }
+        }
+
+        panel.scheduleDismiss(after: settings.toastDuration)
+    }
+
+    private func dismissAllBanners(animated: Bool) {
+        let copy = activeBanners
+        for panel in copy {
+            dismiss(panel, animated: animated, relayout: false)
+        }
+    }
+
+    private func dismiss(_ panel: BannerPanel, animated: Bool, relayout: Bool = true) {
+        guard let idx = activeBanners.firstIndex(where: { $0 === panel }) else { return }
+        panel.markClosing()
+        activeBanners.remove(at: idx)
+
+        let finishClose: @MainActor () -> Void = {
+            panel.orderOut(nil)
+            panel.close()
+        }
+
+        if animated && !MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.18
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                panel.animator().alphaValue = 0
+            }, completionHandler: {
+                MainActor.assumeIsolated {
+                    finishClose()
+                }
+            })
+            if relayout { relayoutIfNeeded() }
+        } else {
+            finishClose()
+            if relayout { relayoutIfNeeded() }
+        }
+    }
+
+    private func computeBannerFrames(
+        for panels: [BannerPanel],
+        in visibleFrame: DisplayRect,
+        position: BannerPosition
+    ) -> [NSRect] {
+        let vf = NSRect(
+            x: visibleFrame.x,
+            y: visibleFrame.y,
+            width: visibleFrame.width,
+            height: visibleFrame.height
+        )
+        var result = Array(repeating: NSRect.zero, count: panels.count)
+
+        switch position {
+        case .topRight, .topLeft, .topCenter:
+            var cursorY = vf.maxY - margin
+            for i in stride(from: panels.count - 1, through: 0, by: -1) {
+                let size = panels[i].cardSize
+                let x: CGFloat
+                switch position {
+                case .topRight:
+                    x = vf.maxX - size.width - margin
+                case .topLeft:
+                    x = vf.minX + margin
+                case .topCenter:
+                    x = vf.midX - size.width / 2.0
+                case .bottomRight:
+                    x = vf.maxX - size.width - margin
+                }
+                let y = cursorY - size.height
+                result[i] = NSRect(x: x, y: y, width: size.width, height: size.height)
+                cursorY = y - gap
+            }
+        case .bottomRight:
+            var cursorY = vf.minY + margin
+            for i in stride(from: panels.count - 1, through: 0, by: -1) {
+                let size = panels[i].cardSize
+                let x = vf.maxX - size.width - margin
+                let y = cursorY
+                result[i] = NSRect(x: x, y: y, width: size.width, height: size.height)
+                cursorY = y + size.height + gap
+            }
+        }
+
+        return result
+    }
+}

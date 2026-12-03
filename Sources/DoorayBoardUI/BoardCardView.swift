@@ -1,0 +1,837 @@
+import AppKit
+import DoorayBoardCore
+import Foundation
+
+@MainActor
+public final class BoardCardView: AccessibleCardContainerView {
+    private let card: ChannelCard
+    private let isHighlighted: Bool
+    private let scale: CardScale
+    private let isDense: Bool
+    private let fontMultiplier: Double
+    private let useDeepLinkOnCardClick: Bool
+    private let mentionBuilder: MentionAttributedTextBuilder
+    private let motionInputProvider: @MainActor () -> AccessibilityMotionInput
+    private let snoozeOptionsProvider: @MainActor () -> [(title: String, duration: TimeInterval)]
+
+    private let onActivate: (Bool) -> Void
+    private let onDismiss: () -> Void
+    private let onMute: () -> Void
+    private let onTogglePin: () -> Void
+    private let onSnooze: ((TimeInterval) -> Void)?
+    private let onOpenAttachmentLink: (URL) -> Void
+
+    private var trackingArea: NSTrackingArea?
+    private var copyButton: PillActionButton!
+    private var snoozeButton: PillActionButton!
+    private var pinButton: PillActionButton!
+    private var closeButton: PillActionButton!
+    private var muteButton: PillActionButton!
+    private var copyFeedbackWorkItem: DispatchWorkItem?
+    private var mainStackView: NSStackView?
+    private var actionRowView: NSStackView?
+    private let accentStripeView = NSView()
+    public let timeLabel = NSTextField(labelWithString: "")
+
+    public var actionButtonsForTesting: [PillActionButton] {
+        [copyButton, snoozeButton, pinButton, muteButton, closeButton].compactMap { $0 }
+    }
+
+    private var isHovered = false {
+        didSet {
+            updateAppearance()
+            updateActionRowAlpha()
+            applyVisualDecay(now: Date())
+        }
+    }
+
+    public init(
+        frame: NSRect,
+        card: ChannelCard,
+        isHighlighted: Bool,
+        scale: CardScale,
+        isDense: Bool = false,
+        fontMultiplier: Double = 1.0,
+        useDeepLinkOnCardClick: Bool = true,
+        mentionMatcher: any MentionRangeMatching = DefaultMentionRangeMatcher(),
+        mentionRule: MentionRule = MentionRule(),
+        motionInputProvider: (@MainActor () -> AccessibilityMotionInput)? = nil,
+        snoozeOptionsProvider: (@MainActor () -> [(title: String, duration: TimeInterval)])? = nil,
+        onActivate: @escaping (Bool) -> Void,
+        onDismiss: @escaping () -> Void,
+        onMute: @escaping () -> Void,
+        onTogglePin: @escaping () -> Void,
+        onSnooze: ((TimeInterval) -> Void)? = nil,
+        onOpenAttachmentLink: @escaping (URL) -> Void
+    ) {
+        self.card = card
+        self.isHighlighted = isHighlighted
+        self.scale = scale
+        self.isDense = isDense
+        self.fontMultiplier = fontMultiplier
+        self.useDeepLinkOnCardClick = useDeepLinkOnCardClick
+        self.mentionBuilder = MentionAttributedTextBuilder(matcher: mentionMatcher, rule: mentionRule)
+        self.motionInputProvider = motionInputProvider ?? { SystemAccessibilityMotionReader.current() }
+        self.snoozeOptionsProvider = snoozeOptionsProvider ?? { BoardFormatters.contextualSnoozeOptions() }
+        self.onActivate = onActivate
+        self.onDismiss = onDismiss
+        self.onMute = onMute
+        self.onTogglePin = onTogglePin
+        self.onSnooze = onSnooze
+        self.onOpenAttachmentLink = onOpenAttachmentLink
+        super.init(frame: frame)
+
+        self.accessibilitySummary = DefaultBoardPresenter.cardAccessibilitySummary(for: card)
+        wantsLayer = true
+        layer?.cornerRadius = 14
+        layer?.masksToBounds = true
+        updateAppearance()
+        buildContent()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        copyFeedbackWorkItem?.cancel()
+    }
+
+    public func updateRelativeTime(now: Date = Date(), calendar: Calendar = .current) {
+        let latestDate = card.latestDate ?? now
+        let earliestP1Date = card.messages
+            .filter { $0.priority.isHighPriority }
+            .map(\.deliveredDate)
+            .min()
+        let info = BoardTimeAndDecay.formatCardTimeText(
+            date: latestDate,
+            priority: card.highestPriority,
+            earliestHighPriorityDate: earliestP1Date,
+            scale: scale,
+            isTest: card.containsOnlyTest,
+            now: now,
+            calendar: calendar
+        )
+        timeLabel.stringValue = info.text
+        timeLabel.toolTip = BoardFormatters.formatFullDateTime(latestDate)
+        timeLabel.textColor = info.isOverdue
+            ? NSColor.systemYellow
+            : BoardColors.textWhite(alpha: 0.64)
+        applyVisualDecay(now: now)
+    }
+
+    private func applyVisualDecay(now: Date) {
+        guard let mainStackView else { return }
+        let motionInput = motionInputProvider()
+        let targetAlpha = CGFloat(
+            BoardTimeAndDecay.visualDecayAlpha(
+                latestDate: card.latestDate,
+                isPinned: card.isPinned,
+                highestPriority: card.highestPriority,
+                isHovered: isHovered,
+                increaseContrast: motionInput.increaseContrast,
+                now: now
+            )
+        )
+        if MotionPolicy.shouldReduceMotion(input: motionInput) || window == nil {
+            mainStackView.alphaValue = targetAlpha
+        } else {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.14
+                mainStackView.animator().alphaValue = targetAlpha
+            }
+        }
+    }
+
+    public func triggerBorderPulse() {
+        let motionInput = motionInputProvider()
+        guard !MotionPolicy.shouldReduceMotion(input: motionInput),
+              let layer else { return }
+        let baseWidth: CGFloat = baseBorderWidth()
+        let anim = CABasicAnimation(keyPath: "borderWidth")
+        anim.fromValue = baseWidth
+        anim.toValue = 4.2
+        anim.duration = 0.38
+        anim.autoreverses = true
+        anim.repeatCount = 3
+        anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        layer.add(anim, forKey: "priorityPulse")
+    }
+
+    private func baseBorderWidth() -> CGFloat {
+        switch card.highestPriority {
+        case .mention: return 1.8
+        case .dm: return 1.6
+        case .group: return card.isPinned ? 1.6 : (isHighlighted ? 1.4 : 1.0)
+        case .bot: return card.isPinned ? 1.5 : 1.0
+        }
+    }
+
+    private func updateActionRowAlpha() {
+        guard let actionRowView else { return }
+        let motionInput = motionInputProvider()
+        let idleAlpha: CGFloat = motionInput.increaseContrast ? 0.78 : 0.42
+        let targetAlpha: CGFloat = isHovered ? 1.0 : idleAlpha
+        if MotionPolicy.shouldReduceMotion(input: motionInput) || window == nil {
+            actionRowView.alphaValue = targetAlpha
+            return
+        }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.14
+            actionRowView.animator().alphaValue = targetAlpha
+        }
+    }
+
+    private func copyLatestPayload() {
+        guard let latest = card.messages.first else { return }
+        let copiedLink: Bool
+        let payload: String
+        if let linkURL = latest.attachment?.validLinkURL {
+            payload = linkURL.absoluteString
+            copiedLink = true
+        } else {
+            copiedLink = false
+            var parts: [String] = []
+            if let sender = latest.sender, !sender.isEmpty {
+                parts.append(latest.cleanBody.isEmpty ? "[\(card.title)] \(sender)" : "[\(card.title)] \(sender): \(latest.cleanBody)")
+            } else if !latest.cleanBody.isEmpty {
+                parts.append("[\(card.title)] \(latest.cleanBody)")
+            } else {
+                parts.append("[\(card.title)]")
+            }
+            if let attTitle = latest.attachment?.title, !attTitle.isEmpty {
+                parts.append(attTitle)
+            }
+            if let attText = latest.attachment?.text, !attText.isEmpty {
+                parts.append(attText)
+            }
+            payload = parts.joined(separator: "\n")
+        }
+
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(payload, forType: .string)
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
+
+        copyFeedbackWorkItem?.cancel()
+        let isCompactCopy = (scale == .compact || isDense || bounds.width < 480)
+        copyButton.setLeadingSymbol("checkmark")
+        copyButton.setTitle(isCompactCopy ? nil : (copiedLink ? "링크 복사됨" : "복사됨"))
+        let restore = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.copyButton.setLeadingSymbol("doc.on.doc")
+            self.copyButton.setTitle(nil)
+        }
+        copyFeedbackWorkItem = restore
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.3, execute: restore)
+    }
+
+    public func buildSnoozeMenuForTesting() -> NSMenu {
+        buildSnoozeMenu()
+    }
+
+    private func buildSnoozeMenu() -> NSMenu {
+        let menu = NSMenu()
+        let presets: [(String, TimeInterval)] = [
+            ("15분 뒤 다시 알림", 15 * 60),
+            ("30분 뒤 다시 알림", 30 * 60),
+            ("1시간 뒤 다시 알림", 60 * 60),
+            ("3시간 뒤 다시 알림", 3 * 60 * 60),
+        ]
+        for (title, sec) in presets {
+            let item = NSMenuItem(title: title, action: #selector(cardSnoozeOptionSelected(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = sec
+            menu.addItem(item)
+        }
+        let contextual = snoozeOptionsProvider()
+        if !contextual.isEmpty {
+            menu.addItem(.separator())
+            for entry in contextual {
+                let item = NSMenuItem(title: entry.title, action: #selector(cardSnoozeOptionSelected(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = entry.duration
+                menu.addItem(item)
+            }
+        }
+        return menu
+    }
+
+    private func showSnoozeMenu() {
+        let menu = buildSnoozeMenu()
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: snoozeButton.bounds.height + 6 + menu.size.height), in: snoozeButton)
+        snoozeButton.syncHoverFromCursor()
+        syncHoverFromCursor()
+    }
+
+    @objc private func cardSnoozeOptionSelected(_ sender: NSMenuItem) {
+        guard let seconds = sender.representedObject as? TimeInterval, seconds > 0 else { return }
+        onSnooze?(seconds)
+    }
+
+    private func updateAppearance() {
+        let prio = card.highestPriority
+        let contrastBoost: CGFloat = motionInputProvider().increaseContrast ? 0.15 : 0
+        layer?.borderWidth = baseBorderWidth()
+        switch prio {
+        case .mention:
+            layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(isHovered ? 0.22 : 0.13).cgColor
+            layer?.borderColor = NSColor.systemOrange.withAlphaComponent(min(1.0, (isHovered ? 0.95 : 0.85) + contrastBoost)).cgColor
+        case .dm:
+            layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(isHovered ? 0.20 : 0.12).cgColor
+            layer?.borderColor = NSColor.systemBlue.withAlphaComponent(min(1.0, (isHovered ? 0.95 : 0.82) + contrastBoost)).cgColor
+        case .group:
+            if card.isPinned {
+                layer?.backgroundColor = NSColor.systemYellow.withAlphaComponent(isHovered ? 0.14 : 0.08).cgColor
+                layer?.borderColor = NSColor.systemYellow.withAlphaComponent(min(1.0, (isHovered ? 0.85 : 0.58) + contrastBoost)).cgColor
+            } else if isHighlighted {
+                layer?.backgroundColor = BoardColors.textWhite(alpha: isHovered ? 0.15 : 0.10).cgColor
+                layer?.borderColor = BoardColors.textWhite(alpha: min(1.0, (isHovered ? 0.42 : 0.30) + contrastBoost)).cgColor
+            } else {
+                layer?.backgroundColor = BoardColors.textWhite(alpha: isHovered ? 0.12 : 0.08).cgColor
+                layer?.borderColor = BoardColors.textWhite(alpha: min(1.0, (isHovered ? 0.26 : 0.15) + contrastBoost)).cgColor
+            }
+        case .bot:
+            if card.isPinned {
+                layer?.backgroundColor = NSColor.systemYellow.withAlphaComponent(isHovered ? 0.12 : 0.065).cgColor
+                layer?.borderColor = NSColor.systemYellow.withAlphaComponent(min(1.0, (isHovered ? 0.80 : 0.52) + contrastBoost)).cgColor
+            } else {
+                layer?.backgroundColor = BoardColors.textWhite(alpha: isHovered ? 0.09 : 0.045).cgColor
+                layer?.borderColor = BoardColors.textWhite(alpha: min(1.0, (isHovered ? 0.18 : 0.09) + contrastBoost)).cgColor
+            }
+        }
+    }
+
+    private func buildContent() {
+        let pad = scale.padding
+        let prio = card.highestPriority
+
+        let stripeColor: NSColor?
+        switch prio {
+        case .mention: stripeColor = NSColor.systemOrange
+        case .dm: stripeColor = NSColor.systemBlue
+        case .group, .bot: stripeColor = card.isPinned ? NSColor.systemYellow : nil
+        }
+        if let stripeColor {
+            accentStripeView.translatesAutoresizingMaskIntoConstraints = false
+            accentStripeView.wantsLayer = true
+            accentStripeView.layer?.backgroundColor = stripeColor.withAlphaComponent(0.92).cgColor
+            addSubview(accentStripeView)
+            NSLayoutConstraint.activate([
+                accentStripeView.leadingAnchor.constraint(equalTo: leadingAnchor),
+                accentStripeView.topAnchor.constraint(equalTo: topAnchor),
+                accentStripeView.bottomAnchor.constraint(equalTo: bottomAnchor),
+                accentStripeView.widthAnchor.constraint(equalToConstant: 3.5),
+            ])
+        }
+
+        var topRowViews: [NSView] = []
+
+        if card.isPinned {
+            topRowViews.append(
+                makePill(
+                    text: "📌 고정",
+                    background: NSColor.systemYellow.withAlphaComponent(0.28),
+                    textColor: NSColor.systemYellow
+                )
+            )
+        }
+
+        if let badgeText = prio.badgeText {
+            let badgeColor: NSColor
+            switch prio {
+            case .mention: badgeColor = NSColor.systemOrange
+            case .dm: badgeColor = NSColor.systemBlue
+            case .bot: badgeColor = BoardColors.textWhite(alpha: 0.20)
+            case .group: badgeColor = NSColor.systemGray
+            }
+            topRowViews.append(makePill(text: badgeText, background: badgeColor, textColor: BoardColors.textPrimary))
+        }
+
+        let titleLabel = NSTextField(wrappingLabelWithString: card.title)
+        titleLabel.font = NSFont.systemFont(ofSize: scale.titleFontSize(multiplier: fontMultiplier, isDense: isDense), weight: .bold)
+        titleLabel.textColor = prio == .bot ? BoardColors.textWhite(alpha: 0.84) : BoardColors.textPrimary
+        titleLabel.usesSingleLineMode = (scale.titleMaxLines == 1)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.maximumNumberOfLines = scale.titleMaxLines
+        titleLabel.isSelectable = false
+        titleLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        topRowViews.append(titleLabel)
+
+        if card.messages.count > 1 {
+            topRowViews.append(
+                makePill(
+                    text: "\(card.messages.count)건",
+                    background: BoardColors.textWhite(alpha: 0.18),
+                    textColor: BoardColors.textWhite(alpha: 0.92)
+                )
+            )
+        }
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        topRowViews.append(spacer)
+
+        let timeFontSize = scale.timeFontSize(multiplier: fontMultiplier, isDense: isDense)
+        timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: timeFontSize, weight: .medium)
+        timeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        timeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        updateRelativeTime()
+        topRowViews.append(timeLabel)
+
+        let topRow = NSStackView(views: topRowViews)
+        topRow.orientation = .horizontal
+        topRow.alignment = .centerY
+        topRow.spacing = 8
+        topRow.setContentCompressionResistancePriority(.required, for: .vertical)
+
+        var verticalViews: [NSView] = [topRow]
+
+        let maxMessagesToShow = scale.maxMessagesToShow(isDense: isDense)
+        if card.messages.count > maxMessagesToShow {
+            let hiddenCount = card.messages.count - maxMessagesToShow
+            let foldedLbl = NSTextField(labelWithString: "이전 메시지 \(hiddenCount)건 더 있음")
+            foldedLbl.font = NSFont.systemFont(ofSize: max(10, timeFontSize - 1), weight: .medium)
+            foldedLbl.textColor = BoardColors.textWhite(alpha: 0.46)
+            foldedLbl.setContentCompressionResistancePriority(.defaultHigh, for: .vertical)
+            verticalViews.append(foldedLbl)
+        }
+
+        let bodyFontSize = scale.bodyFontSize(multiplier: fontMultiplier, isDense: isDense)
+        let bodyMaxLines = scale.bodyMaxLines(isDense: isDense)
+        let visibleMessages = Array(card.messages.prefix(maxMessagesToShow).reversed())
+        for (msgIdx, msg) in visibleMessages.enumerated() {
+            if msgIdx > 0 {
+                let sep = NSView()
+                sep.translatesAutoresizingMaskIntoConstraints = false
+                sep.wantsLayer = true
+                sep.layer?.backgroundColor = BoardColors.textWhite(alpha: 0.08).cgColor
+                sep.heightAnchor.constraint(equalToConstant: 1).isActive = true
+                verticalViews.append(sep)
+            }
+
+            let isPrimaryMsg = (msgIdx == visibleMessages.count - 1)
+            let fontSize = isPrimaryMsg ? bodyFontSize : max(12, bodyFontSize - 3)
+            let maxLines: Int
+            if visibleMessages.count == 1 {
+                maxLines = bodyMaxLines
+            } else if isPrimaryMsg {
+                maxLines = max(2, bodyMaxLines - 2)
+            } else {
+                maxLines = 2
+            }
+
+            let hasBodyOrSender = !msg.cleanBody.isEmpty || !(msg.sender ?? "").isEmpty
+            if hasBodyOrSender || msg.attachment?.hasContent != true {
+                let msgLabel = NSTextField(wrappingLabelWithString: "")
+                msgLabel.attributedStringValue = formatMessageAttributedString(
+                    message: msg,
+                    fontSize: fontSize,
+                    isPrimary: isPrimaryMsg,
+                    isBotCard: prio == .bot,
+                    showTimeCue: visibleMessages.count > 1 && !isPrimaryMsg
+                )
+                msgLabel.usesSingleLineMode = false
+                msgLabel.lineBreakMode = .byTruncatingTail
+                msgLabel.maximumNumberOfLines = (msg.attachment?.hasContent == true) ? min(maxLines, 2) : maxLines
+                msgLabel.isSelectable = false
+                msgLabel.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+                verticalViews.append(msgLabel)
+            }
+
+            if let att = msg.attachment, att.hasContent {
+                verticalViews.append(
+                    makeAttachmentView(
+                        attachment: att,
+                        isPrimary: isPrimaryMsg,
+                        messageCount: visibleMessages.count
+                    )
+                )
+            }
+        }
+
+        let mainStack = NSStackView(views: verticalViews)
+        mainStack.translatesAutoresizingMaskIntoConstraints = false
+        mainStack.orientation = .vertical
+        mainStack.alignment = .leading
+        mainStack.spacing = scale.stackSpacing
+        self.mainStackView = mainStack
+        addSubview(mainStack)
+        applyVisualDecay(now: Date())
+
+        let isCompactScale = (scale == .compact || isDense)
+        let btnHeight: CGFloat = isCompactScale ? 22 : 26
+        let btnFontSize: CGFloat = isCompactScale ? 10.5 : 11.5
+        let btnPad: CGFloat = isCompactScale ? 8 : 10
+        let btnIconSize: CGFloat = isCompactScale ? 10.5 : 11.5
+
+        copyButton = PillActionButton(
+            leadingSymbol: "doc.on.doc",
+            fontSize: btnFontSize,
+            iconSize: btnIconSize,
+            height: btnHeight,
+            horizontalPadding: isCompactScale ? 6 : 8,
+            cornerRadius: 8,
+            baseAlpha: 0.14,
+            hoverAlpha: 0.28,
+            borderAlpha: 0.24,
+            toolTip: card.messages.first?.attachment?.validLinkURL != nil ? "첨부 링크 복사" : "최신 메시지 복사",
+            onTap: { [weak self] in
+                self?.copyLatestPayload()
+            }
+        )
+
+        snoozeButton = PillActionButton(
+            leadingSymbol: "clock",
+            fontSize: btnFontSize,
+            iconSize: btnIconSize,
+            height: btnHeight,
+            horizontalPadding: isCompactScale ? 6 : 8,
+            cornerRadius: 8,
+            baseAlpha: 0.14,
+            hoverAlpha: 0.28,
+            borderAlpha: 0.24,
+            toolTip: "나중에 다시 보기 (카드 임시 보류)",
+            onTap: { [weak self] in
+                self?.showSnoozeMenu()
+            }
+        )
+        snoozeButton.isHidden = (onSnooze == nil)
+
+        pinButton = PillActionButton(
+            leadingSymbol: card.isPinned ? "pin.fill" : "pin",
+            fontSize: btnFontSize,
+            iconSize: btnIconSize,
+            height: btnHeight,
+            horizontalPadding: isCompactScale ? 6 : 8,
+            cornerRadius: 8,
+            baseAlpha: card.isPinned ? 0.28 : 0.14,
+            hoverAlpha: 0.36,
+            borderAlpha: card.isPinned ? 0.55 : 0.24,
+            toolTip: card.isPinned ? "상단 고정 해제" : "상단에 고정 (모두 지우기·자동 정리에서 보호)",
+            onTap: { [weak self] in
+                self?.onTogglePin()
+            }
+        )
+
+        muteButton = PillActionButton(
+            title: isCompactScale ? "숨김" : "숨기기",
+            leadingSymbol: "bell.slash.fill",
+            fontSize: btnFontSize,
+            iconSize: btnIconSize,
+            height: btnHeight,
+            horizontalPadding: btnPad,
+            cornerRadius: 8,
+            baseAlpha: 0.16,
+            hoverAlpha: 0.28,
+            borderAlpha: 0.28,
+            toolTip: "이 대화방 알림 숨기기",
+            onTap: { [weak self] in
+                self?.onMute()
+            }
+        )
+
+        closeButton = PillActionButton(
+            title: isCompactScale ? nil : "닫기",
+            leadingSymbol: "xmark",
+            fontSize: btnFontSize,
+            iconSize: btnIconSize,
+            height: btnHeight,
+            horizontalPadding: isCompactScale ? 7 : btnPad,
+            cornerRadius: 8,
+            baseAlpha: 0.16,
+            hoverAlpha: 0.28,
+            borderAlpha: 0.28,
+            toolTip: "두레이를 열지 않고 카드만 닫기",
+            onTap: { [weak self] in
+                self?.onDismiss()
+            }
+        )
+
+        var actionViews: [NSView] = []
+        if scale == .hero || scale == .large {
+            let openHint = NSTextField(labelWithString: useDeepLinkOnCardClick ? "클릭하여 대화방 열기" : "클릭하여 메신저 열기")
+            openHint.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+            openHint.textColor = BoardColors.textWhite(alpha: 0.42)
+            openHint.toolTip = useDeepLinkOnCardClick
+                ? "해당 대화방으로 이동합니다 (⌥클릭: 재로딩 없이 메신저 열기)"
+                : "메신저 창을 새로고침 없이 앞으로 가져옵니다 (⌥클릭: 대화방 딥링크 이동)"
+            openHint.lineBreakMode = .byTruncatingTail
+            openHint.maximumNumberOfLines = 1
+            openHint.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            actionViews.append(openHint)
+        }
+        let actionSpacer = NSView()
+        actionSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        actionSpacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        actionViews.append(actionSpacer)
+        actionViews.append(copyButton)
+        actionViews.append(snoozeButton)
+        actionViews.append(pinButton)
+        actionViews.append(muteButton)
+        actionViews.append(closeButton)
+
+        let actionRow = NSStackView(views: actionViews)
+        actionRow.translatesAutoresizingMaskIntoConstraints = false
+        actionRow.orientation = .horizontal
+        actionRow.alignment = .centerY
+        actionRow.spacing = 6
+        actionRow.setContentCompressionResistancePriority(.required, for: .vertical)
+        let idleAlpha: CGFloat = motionInputProvider().increaseContrast ? 0.78 : 0.42
+        actionRow.alphaValue = isHovered ? 1.0 : idleAlpha
+        self.actionRowView = actionRow
+        addSubview(actionRow)
+
+        let bottomPad = max(10, pad - 6)
+        NSLayoutConstraint.activate([
+            mainStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
+            mainStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
+            mainStack.topAnchor.constraint(equalTo: topAnchor, constant: pad),
+            mainStack.bottomAnchor.constraint(lessThanOrEqualTo: actionRow.topAnchor, constant: -8),
+            topRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
+
+            actionRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
+            actionRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
+            actionRow.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -bottomPad),
+        ])
+
+        for subview in verticalViews where subview !== topRow {
+            subview.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
+        }
+    }
+
+    private func makeAttachmentView(
+        attachment: NotificationAttachment,
+        isPrimary: Bool,
+        messageCount: Int
+    ) -> NSView {
+        let container = ClickableAttachmentBox(isPrimary: isPrimary)
+
+        let accentBar = NSView()
+        accentBar.translatesAutoresizingMaskIntoConstraints = false
+        accentBar.wantsLayer = true
+        accentBar.layer?.backgroundColor = BoardColors.doorayAccent(from: attachment.colorHex).cgColor
+        container.addSubview(accentBar)
+
+        let metrics = scale.attachmentMetrics(
+            isPrimary: isPrimary,
+            messageCount: messageCount,
+            multiplier: fontMultiplier,
+            isDense: isDense
+        )
+        let linkURL = attachment.validLinkURL
+        let extraSuffix = attachment.extraCount > 0 ? " (+\(attachment.extraCount)개 첨부)" : ""
+        let titleBaseColor = BoardColors.attachmentTitle(isPrimary: isPrimary)
+        let titleFont = NSFont.systemFont(ofSize: metrics.titleSize, weight: .semibold)
+
+        var innerViews: [NSView] = []
+        if let title = attachment.title, !title.isEmpty {
+            let displayTitle = (linkURL != nil ? "\(title) ↗" : title) + extraSuffix
+            let titleLbl = NSTextField(wrappingLabelWithString: "")
+            titleLbl.attributedStringValue = mentionBuilder.attributedString(
+                text: displayTitle,
+                baseFont: titleFont,
+                baseColor: titleBaseColor
+            )
+            titleLbl.usesSingleLineMode = (scale != .hero && scale != .large)
+            titleLbl.lineBreakMode = .byTruncatingTail
+            titleLbl.maximumNumberOfLines = (scale == .hero || scale == .large) ? 2 : 1
+            titleLbl.isSelectable = false
+            innerViews.append(titleLbl)
+        } else if linkURL != nil || attachment.extraCount > 0 {
+            let labelStr = (linkURL != nil ? "링크 열기 ↗" : "첨부") + extraSuffix
+            let linkLbl = NSTextField(labelWithString: labelStr)
+            linkLbl.font = titleFont
+            linkLbl.textColor = titleBaseColor
+            linkLbl.isSelectable = false
+            innerViews.append(linkLbl)
+        }
+
+        if let text = attachment.text, !text.isEmpty {
+            let textLbl = NSTextField(wrappingLabelWithString: "")
+            textLbl.attributedStringValue = mentionBuilder.attributedString(
+                text: text,
+                baseFont: NSFont.systemFont(ofSize: metrics.textSize, weight: .regular),
+                baseColor: BoardColors.textWhite(alpha: isPrimary ? 0.88 : 0.68)
+            )
+            textLbl.usesSingleLineMode = false
+            textLbl.lineBreakMode = .byTruncatingTail
+            textLbl.maximumNumberOfLines = metrics.textMaxLines
+            textLbl.isSelectable = false
+            textLbl.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+            innerViews.append(textLbl)
+        }
+
+        let stack = NSStackView(views: innerViews)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 4
+        container.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            accentBar.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            accentBar.topAnchor.constraint(equalTo: container.topAnchor),
+            accentBar.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            accentBar.widthAnchor.constraint(equalToConstant: 3.5),
+
+            stack.leadingAnchor.constraint(equalTo: accentBar.trailingAnchor, constant: 10),
+            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
+            stack.topAnchor.constraint(equalTo: container.topAnchor, constant: metrics.verticalPadding),
+            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -metrics.verticalPadding),
+        ])
+
+        for sub in innerViews {
+            sub.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+
+        var attSummaryParts: [String] = []
+        if let attTitle = attachment.title, !attTitle.isEmpty { attSummaryParts.append(attTitle) }
+        if let attText = attachment.text, !attText.isEmpty { attSummaryParts.append(attText) }
+        if linkURL != nil { attSummaryParts.append("링크 열기") }
+        if !attSummaryParts.isEmpty {
+            container.accessibilitySummary = attSummaryParts.joined(separator: ", ")
+        }
+
+        if let linkURL {
+            container.toolTip = "클릭하여 브라우저에서 열기: \(linkURL.absoluteString)"
+            container.onTap = { [weak self] in
+                self?.onOpenAttachmentLink(linkURL)
+            }
+        }
+
+        return container
+    }
+
+    private func makePill(text: String, background: NSColor, textColor: NSColor) -> NSView {
+        let container = NSView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.wantsLayer = true
+        container.layer?.backgroundColor = background.cgColor
+        container.layer?.cornerRadius = 6
+
+        let lbl = NSTextField(labelWithString: text)
+        lbl.translatesAutoresizingMaskIntoConstraints = false
+        lbl.font = NSFont.systemFont(ofSize: round(10 * CGFloat(fontMultiplier)), weight: .bold)
+        lbl.textColor = textColor
+        container.addSubview(lbl)
+        NSLayoutConstraint.activate([
+            lbl.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 6),
+            lbl.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -6),
+            lbl.topAnchor.constraint(equalTo: container.topAnchor, constant: 2),
+            lbl.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -2),
+        ])
+        container.setContentHuggingPriority(.required, for: .horizontal)
+        container.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return container
+    }
+
+    private func formatMessageAttributedString(
+        message: DoorayNotification,
+        fontSize: CGFloat,
+        isPrimary: Bool,
+        isBotCard: Bool,
+        showTimeCue: Bool = false
+    ) -> NSAttributedString {
+        let result = NSMutableAttributedString()
+        let baseAlpha: CGFloat = isBotCard ? (isPrimary ? 0.78 : 0.62) : (isPrimary ? 0.94 : 0.72)
+        let bodyColor = BoardColors.textWhite(alpha: baseAlpha)
+
+        if showTimeCue {
+            let cueAttr: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: max(10, fontSize - 2), weight: .regular),
+                .foregroundColor: BoardColors.textWhite(alpha: 0.45),
+            ]
+            result.append(NSAttributedString(string: "\(BoardFormatters.formatTime(message.deliveredDate))  ", attributes: cueAttr))
+        }
+
+        if let sender = message.sender, !sender.isEmpty {
+            let senderColor = BoardColors.senderColor(priority: message.priority, isPrimary: isPrimary)
+            let senderAttr: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: fontSize, weight: .semibold),
+                .foregroundColor: senderColor,
+            ]
+            let senderText = message.cleanBody.isEmpty ? sender : "\(sender)  "
+            result.append(NSAttributedString(string: senderText, attributes: senderAttr))
+        }
+
+        if !message.cleanBody.isEmpty {
+            result.append(
+                mentionBuilder.attributedString(
+                    text: message.cleanBody,
+                    baseFont: NSFont.systemFont(ofSize: fontSize, weight: .regular),
+                    baseColor: bodyColor
+                )
+            )
+        }
+        return result
+    }
+
+    override public func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        let inside = reinstallHoverTrackingArea(&trackingArea)
+        if isHovered != inside {
+            isHovered = inside
+        }
+    }
+
+    public func syncHoverFromCursor() {
+        let inside = isCursorInsideVisibleRect()
+        if isHovered != inside {
+            isHovered = inside
+        }
+    }
+
+    override public func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        isHovered = true
+    }
+
+    override public func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        isHovered = false
+    }
+
+    override public func viewDidHide() {
+        super.viewDidHide()
+        isHovered = false
+    }
+
+    override public func accessibilityPerformPress() -> Bool {
+        onActivate(false)
+        return true
+    }
+
+    override public func mouseDown(with event: NSEvent) {}
+
+    override public func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let copyRect = convert(copyButton.bounds, from: copyButton)
+        let snoozeRect = convert(snoozeButton.bounds, from: snoozeButton)
+        let pinRect = convert(pinButton.bounds, from: pinButton)
+        let closeRect = convert(closeButton.bounds, from: closeButton)
+        let muteRect = convert(muteButton.bounds, from: muteButton)
+        if copyRect.contains(pt)
+            || (!snoozeButton.isHidden && snoozeRect.contains(pt))
+            || pinRect.contains(pt)
+            || closeRect.contains(pt)
+            || muteRect.contains(pt) {
+            return
+        }
+        if bounds.contains(pt) {
+            onActivate(event.modifierFlags.contains(.option))
+        }
+    }
+
+    override public func rightMouseDown(with event: NSEvent) {}
+
+    override public func rightMouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onDismiss()
+        }
+    }
+}

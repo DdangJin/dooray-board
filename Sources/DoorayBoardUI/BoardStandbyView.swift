@@ -1,0 +1,264 @@
+import AppKit
+import DoorayBoardCore
+import Foundation
+
+@MainActor
+public final class BoardStandbyView: NSView {
+    private let iconView = NSImageView()
+    private let clockLabel = NSTextField(labelWithString: "")
+    private let dateLabel = NSTextField(labelWithString: "")
+    private let subtitleLabel = NSTextField(labelWithString: "")
+    private let summaryLabel = NSTextField(labelWithString: "")
+    private let stack = NSStackView()
+
+    private var centerXConstraint: NSLayoutConstraint!
+    private var centerYConstraint: NSLayoutConstraint!
+
+    public var onOpenFullDiskAccess: (() -> Void)?
+    public var onTogglePause: (() -> Void)?
+    public var onWakeAllSnoozed: (() -> Void)?
+
+    public var currentPixelShiftOffset: NSPoint {
+        NSPoint(x: centerXConstraint.constant, y: centerYConstraint.constant)
+    }
+
+    public init(
+        watcherStatus: WatcherStatus,
+        snoozedCards: [SnoozedCard],
+        settings: SettingsSnapshot,
+        dailySummary: String?,
+        isDimStandby: Bool,
+        pixelShiftOffset: DisplayPoint,
+        motionInput: AccessibilityMotionInput,
+        now: Date = Date(),
+        calendar: Calendar = .current,
+        onOpenFullDiskAccess: (() -> Void)? = nil,
+        onTogglePause: (() -> Void)? = nil,
+        onWakeAllSnoozed: (() -> Void)? = nil
+    ) {
+        self.onOpenFullDiskAccess = onOpenFullDiskAccess
+        self.onTogglePause = onTogglePause
+        self.onWakeAllSnoozed = onWakeAllSnoozed
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+
+        buildUI(
+            watcherStatus: watcherStatus,
+            snoozedCards: snoozedCards,
+            settings: settings,
+            dailySummary: dailySummary,
+            isDimStandby: isDimStandby,
+            pixelShiftOffset: pixelShiftOffset,
+            motionInput: motionInput,
+            now: now,
+            calendar: calendar
+        )
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func buildUI(
+        watcherStatus: WatcherStatus,
+        snoozedCards: [SnoozedCard],
+        settings: SettingsSnapshot,
+        dailySummary: String?,
+        isDimStandby: Bool,
+        pixelShiftOffset: DisplayPoint,
+        motionInput: AccessibilityMotionInput,
+        now: Date,
+        calendar: Calendar
+    ) {
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.image = BoardFormatters.doorayAppIcon(size: NSSize(width: 52, height: 52))
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.wantsLayer = true
+        iconView.layer?.cornerRadius = 12
+        iconView.layer?.masksToBounds = true
+        NSLayoutConstraint.activate([
+            iconView.widthAnchor.constraint(equalToConstant: 52),
+            iconView.heightAnchor.constraint(equalToConstant: 52),
+        ])
+
+        clockLabel.stringValue = BoardFormatters.formatTime(now, calendar: calendar)
+        clockLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 56, weight: .light)
+
+        dateLabel.stringValue = BoardFormatters.formatKoreanDate(now)
+        dateLabel.font = NSFont.systemFont(ofSize: 18, weight: .regular)
+
+        let isPaused = settings.isEffectivelyPaused(at: now, calendar: calendar)
+        let statusMsg: String
+        let statusColor: NSColor
+        if watcherStatus.isPermissionDenied {
+            statusMsg = "전체 디스크 접근 권한을 허용해 주세요"
+            statusColor = NSColor.systemYellow
+        } else if case .error(let msg) = watcherStatus {
+            statusMsg = "알림 감시 오류: \(msg)"
+            statusColor = NSColor.systemRed
+        } else if isPaused {
+            switch settings.pauseState(at: now, calendar: calendar) {
+            case .manualPaused:
+                statusMsg = "알림이 일시정지되었습니다"
+            case .pausedUntil(let until):
+                statusMsg = "\(BoardFormatters.formatTime(until, calendar: calendar))까지 알림이 일시정지되었습니다"
+            case .focusSyncPaused:
+                statusMsg = "macOS 집중 모드가 활성화되어 알림이 일시정지되었습니다"
+            case .quietHoursPaused:
+                statusMsg = "방해 금지 시간 중입니다 (\(settings.quietHoursOption.displayTitle))"
+            case .active:
+                statusMsg = "알림이 일시정지되었습니다"
+            }
+            statusColor = NSColor.systemYellow
+        } else if watcherStatus == .appNotFound {
+            statusMsg = "두레이 앱 알림 기록 대기 중"
+            statusColor = BoardColors.textWhite(alpha: 0.55)
+        } else if !snoozedCards.isEmpty, let earliest = snoozedCards.map(\.wakeAt).min() {
+            let wakeText = BoardFormatters.formatWakeTime(earliest, relativeTo: now, calendar: calendar)
+            statusMsg = "임시 보류 중인 알림 \(snoozedCards.count)건 (\(wakeText) 복귀)"
+            statusColor = NSColor.systemIndigo.blended(withFraction: 0.45, of: .white) ?? BoardColors.textPrimary
+        } else if settings.filterMode == .dmAndMentionOnly {
+            statusMsg = "1:1 DM · @멘션 알림 대기 중"
+            statusColor = BoardColors.textWhite(alpha: 0.55)
+        } else {
+            statusMsg = "새로운 두레이 알림 대기 중"
+            statusColor = BoardColors.textWhite(alpha: 0.50)
+        }
+
+        subtitleLabel.stringValue = statusMsg
+        subtitleLabel.font = NSFont.systemFont(ofSize: 15, weight: .medium)
+        subtitleLabel.textColor = statusColor
+
+        summaryLabel.stringValue = dailySummary ?? ""
+        summaryLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+        summaryLabel.textColor = BoardColors.textWhite(alpha: 0.36)
+        summaryLabel.isHidden = (dailySummary ?? "").isEmpty
+
+        var stackViews: [NSView] = [iconView, clockLabel, dateLabel, subtitleLabel, summaryLabel]
+        if watcherStatus.isPermissionDenied {
+            let fdaButton = PillActionButton(
+                title: "전체 디스크 접근 권한 설정 열기",
+                leadingSymbol: "lock.shield.fill",
+                fontSize: 13,
+                iconSize: 13,
+                height: 34,
+                horizontalPadding: 14,
+                cornerRadius: 10,
+                baseAlpha: 0.22,
+                hoverAlpha: 0.34,
+                borderAlpha: 0.42,
+                toolTip: "시스템 설정 → 개인정보 보호 및 보안 → 전체 디스크 접근 권한 열기",
+                onTap: { [weak self] in
+                    self?.onOpenFullDiskAccess?()
+                }
+            )
+            stackViews.append(fdaButton)
+        } else if isPaused {
+            let autoQuiet = settings.isQuietHoursActive(at: now, calendar: calendar)
+                || settings.isFocusSyncPauseActive(at: now)
+            let resumeButton = PillActionButton(
+                title: autoQuiet ? "1시간 알림 재개" : "알림 재개",
+                leadingSymbol: "play.fill",
+                fontSize: 13,
+                iconSize: 12,
+                height: 32,
+                horizontalPadding: 14,
+                cornerRadius: 10,
+                baseAlpha: 0.20,
+                hoverAlpha: 0.32,
+                borderAlpha: 0.38,
+                toolTip: "일시정지 해제 및 알림 감시 재개",
+                onTap: { [weak self] in
+                    self?.onTogglePause?()
+                }
+            )
+            stackViews.append(resumeButton)
+        } else if !snoozedCards.isEmpty {
+            let wakeAllButton = PillActionButton(
+                title: "보류 알림 모두 지금 보기",
+                leadingSymbol: "clock.arrow.circlepath",
+                fontSize: 13,
+                iconSize: 12,
+                height: 32,
+                horizontalPadding: 14,
+                cornerRadius: 10,
+                baseAlpha: 0.20,
+                hoverAlpha: 0.32,
+                borderAlpha: 0.38,
+                toolTip: "임시 보류된 대화방 카드를 보드에 즉시 복귀시킵니다",
+                onTap: { [weak self] in
+                    self?.onWakeAllSnoozed?()
+                }
+            )
+            stackViews.append(wakeAllButton)
+        }
+
+        for view in stackViews {
+            stack.addArrangedSubview(view)
+        }
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.detachesHiddenViews = true
+        stack.spacing = 8
+        stack.setCustomSpacing(12, after: iconView)
+        stack.setCustomSpacing(16, after: dateLabel)
+        if watcherStatus.isPermissionDenied || isPaused || !snoozedCards.isEmpty {
+            stack.setCustomSpacing(14, after: summaryLabel)
+        }
+
+        addSubview(stack)
+        centerXConstraint = stack.centerXAnchor.constraint(equalTo: centerXAnchor, constant: 0)
+        centerYConstraint = stack.centerYAnchor.constraint(equalTo: centerYAnchor, constant: -6)
+        NSLayoutConstraint.activate([centerXConstraint, centerYConstraint])
+
+        applyDimAndShift(isDimStandby: isDimStandby, pixelShiftOffset: pixelShiftOffset, motionInput: motionInput)
+    }
+
+    public func updateClock(
+        now: Date,
+        calendar: Calendar = .current,
+        dailySummary: String?,
+        isDimStandby: Bool,
+        pixelShiftOffset: DisplayPoint,
+        motionInput: AccessibilityMotionInput
+    ) {
+        clockLabel.stringValue = BoardFormatters.formatTime(now, calendar: calendar)
+        dateLabel.stringValue = BoardFormatters.formatKoreanDate(now)
+        if let dailySummary, !dailySummary.isEmpty {
+            summaryLabel.stringValue = dailySummary
+            summaryLabel.isHidden = false
+        } else {
+            summaryLabel.stringValue = ""
+            summaryLabel.isHidden = true
+        }
+        applyDimAndShift(isDimStandby: isDimStandby, pixelShiftOffset: pixelShiftOffset, motionInput: motionInput)
+    }
+
+    public func applyDimAndShift(
+        isDimStandby: Bool,
+        pixelShiftOffset: DisplayPoint,
+        motionInput: AccessibilityMotionInput
+    ) {
+        if isDimStandby {
+            iconView.alphaValue = 0.45
+            clockLabel.textColor = BoardColors.textWhite(alpha: 0.42)
+            dateLabel.textColor = BoardColors.textWhite(alpha: 0.30)
+        } else {
+            iconView.alphaValue = 1.0
+            clockLabel.textColor = BoardColors.textPrimary
+            dateLabel.textColor = BoardColors.textWhite(alpha: 0.65)
+        }
+
+        if isDimStandby && !MotionPolicy.shouldReduceMotion(input: motionInput) {
+            let clampedX = max(-OLEDPixelShift.maxShiftPoints, min(OLEDPixelShift.maxShiftPoints, pixelShiftOffset.x))
+            let clampedY = max(-OLEDPixelShift.maxShiftPoints, min(OLEDPixelShift.maxShiftPoints, pixelShiftOffset.y))
+            centerXConstraint.constant = CGFloat(clampedX)
+            centerYConstraint.constant = CGFloat(clampedY)
+        } else {
+            centerXConstraint.constant = 0
+            centerYConstraint.constant = -6
+        }
+    }
+}
