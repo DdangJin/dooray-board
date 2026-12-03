@@ -150,6 +150,18 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         boardPanel?.syncHeaderHoverFromCursor()
     }
 
+    public func refreshClock() {
+        boardPanel?.refreshClock()
+    }
+
+    public func refreshPauseState() {
+        boardPanel?.refreshPauseState(settings: settingsProvider())
+    }
+
+    public func refreshBoardIfEligible() {
+        renderBoardIfEligible(latestSnapshot)
+    }
+
     public func relayoutIfNeeded() {
         renderBoardIfEligible(latestSnapshot)
 

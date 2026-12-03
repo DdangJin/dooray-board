@@ -19,14 +19,10 @@ SIGN_IDENTITY="${SIGN_IDENTITY:-DoorayBoard Local Signer}"
 mkdir -p "$MACOS_DIR" "$RES_DIR"
 rm -f "$TMP_BIN_PATH"
 
-echo "Compiling DoorayBoard..."
-swiftc -O \
-    "$SCRIPT_DIR"/Sources/*.swift \
-    -o "$TMP_BIN_PATH" \
-    -framework AppKit \
-    -framework Foundation \
-    -framework Carbon \
-    -lsqlite3
+echo "Compiling DoorayBoard (SwiftPM release)..."
+swift build --package-path "$SCRIPT_DIR" -c release -Xswiftc -warnings-as-errors
+cp -f "$SCRIPT_DIR/.build/release/DoorayBoard" "$TMP_BIN_PATH"
+chmod +x "$TMP_BIN_PATH"
 mv -f "$TMP_BIN_PATH" "$BIN_PATH"
 
 cat > "$APP_DIR/Contents/Info.plist" <<'EOF'

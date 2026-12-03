@@ -2,6 +2,13 @@ import Foundation
 
 // MARK: - Production BoardEngine State Machine
 
+public struct HighPriorityMenuItem: Equatable, Sendable {
+    public let id: UUID
+    public let title: String
+    public let priority: PriorityTier
+    public let snippet: String
+}
+
 public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     private let maxVisibleBanners = 4
     private let maxBoardCards = 30
@@ -52,6 +59,62 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return visibleCountLocked
+    }
+
+    public var visibleHighPriorityCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        if _snapshot.displayMode == .dedicatedBoard {
+            return _snapshot.cards.filter { $0.highestPriority.isHighPriority }.count
+        }
+        return bannerNotifications.filter { $0.priority.isHighPriority }.count
+    }
+
+    public var totalHighPriorityRoomCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        if _snapshot.displayMode == .dedicatedBoard {
+            return _snapshot.cards.filter { $0.highestPriority.isHighPriority }.count
+        }
+        return bannerNotifications.filter { $0.priority.isHighPriority }.count
+    }
+
+    public var hasLatestNotification: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return latestNotification != nil
+    }
+
+    public var activeHighPriorityItems: [HighPriorityMenuItem] {
+        lock.lock()
+        defer { lock.unlock() }
+        if _snapshot.displayMode == .dedicatedBoard {
+            return _snapshot.cards
+                .filter { $0.highestPriority.isHighPriority }
+                .prefix(8)
+                .map { card in
+                    let latest = card.messages.first
+                    let snippet = latest?.cleanBody.replacingOccurrences(of: "\n", with: " ") ?? ""
+                    return HighPriorityMenuItem(
+                        id: card.id,
+                        title: card.title,
+                        priority: card.highestPriority,
+                        snippet: snippet
+                    )
+                }
+        }
+        return bannerNotifications
+            .reversed()
+            .filter { $0.priority.isHighPriority }
+            .prefix(8)
+            .map { notif in
+                HighPriorityMenuItem(
+                    id: notif.id,
+                    title: notif.title,
+                    priority: notif.priority,
+                    snippet: notif.cleanBody.replacingOccurrences(of: "\n", with: " ")
+                )
+            }
     }
 
     public init(
@@ -305,6 +368,17 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         _snapshot.highlightedCardId = nil
         _snapshot.pulseHighPriority = false
         return [.notifyActiveCountChanged(visibleCountLocked), .renderBoard(_snapshot)]
+    }
+
+    @discardableResult
+    public func dismissBanner(notificationId: UUID) -> [BoardEffect] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let idx = bannerNotifications.firstIndex(where: { $0.id == notificationId }) else { return [] }
+        let removed = bannerNotifications.remove(at: idx)
+        recordHandledMessagesLocked([removed])
+        return [.notifyActiveCountChanged(visibleCountLocked)]
     }
 
     @discardableResult
@@ -1173,10 +1247,22 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
+        let current = settingsStore.load().displayMode
+        let next: DisplayMode = (current == .dedicatedBoard) ? .banner : .dedicatedBoard
+        return setDisplayModeLocked(next)
+    }
+
+    @discardableResult
+    public func setDisplayMode(_ mode: DisplayMode) -> [BoardEffect] {
+        lock.lock()
+        defer { lock.unlock() }
+        return setDisplayModeLocked(mode)
+    }
+
+    private func setDisplayModeLocked(_ mode: DisplayMode) -> [BoardEffect] {
         let updatedSettings = settingsStore.update { settings in
-            let next: DisplayMode = (settings.displayMode == .dedicatedBoard) ? .banner : .dedicatedBoard
-            settings.displayMode = next
-            if next == .dedicatedBoard {
+            settings.displayMode = mode
+            if mode == .dedicatedBoard {
                 settings.isBoardHidden = false
             }
         }
