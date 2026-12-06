@@ -117,6 +117,31 @@ struct PresenterTests {
         )
         #expect(mixedState.mainCards.count == 1)
         #expect(mixedState.botTicker?.badgeText == "BOT 1건")
+
+        // Multi-message bot card sums unreadCount in BotTickerViewState.badgeText
+        let secondBotMsg = DoorayNotification(
+            recId: 4,
+            title: "GitHub Actions",
+            subtitle: nil,
+            body: "deploy ok",
+            priority: .bot,
+            deliveredDate: now.addingTimeInterval(1),
+            isTest: false,
+            channelId: "1"
+        )
+        let multiBotSnapshot = BoardSnapshot(cards: [
+            ChannelCard(channelId: "2", title: "이디자인", messages: [dmMsg]),
+            ChannelCard(channelId: "1", title: "GitHub Actions", messages: [secondBotMsg, botMsg]),
+        ])
+        let multiBotState = presenter.buildViewState(
+            snapshot: multiBotSnapshot,
+            settings: settings,
+            boardWidth: 1440,
+            now: now,
+            calendar: cal,
+            motionInput: AccessibilityMotionInput()
+        )
+        #expect(multiBotState.botTicker?.badgeText == "BOT 2건")
     }
 
     @Test("DefaultBoardPresenter computes relative time, visual decay alpha, and standby summary")
@@ -289,5 +314,20 @@ struct PresenterTests {
         #expect(CardScale.compact.bodyFontSize(multiplier: 1.0, isDense: true) == 13)
         #expect(CardScale.hero.padding == 28)
         #expect(CardScale.compact.padding == 14)
+    }
+
+    @Test("BoardFormatters honor explicit calendar TimeZone across UTC/KST/PST boundaries")
+    func boardFormattersHonorCalendarTimeZone() {
+        // 2026-12-06 16:30:00 UTC -> 2026-12-07 01:30 KST / 2026-12-06 08:30 PST
+        let instant = Date(timeIntervalSince1970: 1_796_574_600)
+        var kstCal = Calendar(identifier: .gregorian)
+        kstCal.timeZone = TimeZone(secondsFromGMT: 9 * 3600)!
+        var pstCal = Calendar(identifier: .gregorian)
+        pstCal.timeZone = TimeZone(secondsFromGMT: -8 * 3600)!
+
+        #expect(BoardFormatters.formatFullDateTime(instant, calendar: kstCal) == "2026-12-07 01:30:00")
+        #expect(BoardFormatters.formatFullDateTime(instant, calendar: pstCal) == "2026-12-06 08:30:00")
+        #expect(BoardFormatters.formatKoreanDate(instant, calendar: kstCal).hasPrefix("12월 7일"))
+        #expect(BoardFormatters.formatKoreanDate(instant, calendar: pstCal).hasPrefix("12월 6일"))
     }
 }

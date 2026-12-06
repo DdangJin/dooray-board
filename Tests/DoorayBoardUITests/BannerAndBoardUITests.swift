@@ -854,4 +854,93 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertEqual(coordinator.activeBannerCount, 1)
         XCTAssertEqual(coordinator.activeBannerPanelsForTesting.first?.notification.id, n2.id)
     }
+
+    // Step 3 audit: BannerPanel width constraint, ignoresMouseEvents on closing, dim standby Increase Contrast, and BoardCardView attachment guard
+    func testBannerPanelWidthStaysWithin360MarkClosingDisablesMouseEventsAndStandbyIncreaseContrast() throws {
+        let now = Date(timeIntervalSince1970: 1_796_173_200)
+        let longSub = String(repeating: "매우긴부제목텍스트", count: 16)
+        let longAttTitle = String(repeating: "매우긴첨부파일제목", count: 16)
+        let notif = DoorayNotification(
+            recId: 301,
+            title: "플랫폼 개발방",
+            subtitle: longSub,
+            body: "박리드: 확인 부탁합니다",
+            sender: "박리드",
+            cleanBody: "확인 부탁합니다",
+            priority: .group,
+            deliveredDate: now,
+            isTest: true,
+            channelId: "801",
+            attachment: NotificationAttachment(
+                title: longAttTitle,
+                text: "상세 설명",
+                titleLink: "https://example.dooray.com/task/801",
+                colorHex: "#6a7dd0"
+            )
+        )
+        let banner = BannerPanel(
+            notification: notif,
+            settings: SettingsSnapshot(displayMode: .banner),
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) }
+        )
+        defer { banner.close() }
+        banner.setFrameOrigin(NSPoint(x: -5000, y: -5000))
+        banner.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertLessThanOrEqual(banner.frame.width, BannerPanel.cardWidth + 0.5)
+
+        // Hovering while Copy feedback is pending must not cancel copyFeedbackWorkItem
+        banner.triggerCopyForTesting()
+        XCTAssertTrue(banner.isCopyFeedbackPendingForTesting)
+        banner.setHoveredForTesting(true)
+        XCTAssertTrue(banner.isCopyFeedbackPendingForTesting)
+
+        banner.markClosing()
+        XCTAssertTrue(banner.ignoresMouseEvents)
+
+        // Dim standby respects increaseContrast
+        let standbyHost = NonActivatingOverlayPanel(contentRect: NSRect(x: -5000, y: -5000, width: 1200, height: 700))
+        defer { standbyHost.close() }
+        let standby = BoardStandbyView(
+            watcherStatus: .watching(appId: 1, lastRecId: 10),
+            snoozedCards: [],
+            settings: SettingsSnapshot(dimStandbyMode: true),
+            dailySummary: nil,
+            isDimStandby: true,
+            pixelShiftOffset: DisplayPoint(x: 0, y: 0),
+            motionInput: AccessibilityMotionInput(reduceMotion: true, increaseContrast: true),
+            now: now
+        )
+        standbyHost.contentView = standby
+        let standbyLabels = collectSubviews(ofType: NSTextField.self, in: standby)
+        let clockLbl = try XCTUnwrap(standbyLabels.first { ($0.font?.pointSize ?? 0) > 50 })
+        XCTAssertGreaterThanOrEqual(clockLbl.textColor?.alphaComponent ?? 0, 0.72)
+
+        // Clicking inside ClickableAttachmentBox in BoardCardView must not trigger onActivate
+        var cardActivated = false
+        var attOpened = false
+        let card = ChannelCard(channelId: "802", title: "이디자인", messages: [notif])
+        let cardHost = NonActivatingOverlayPanel(contentRect: NSRect(x: -5000, y: -5000, width: 520, height: 300))
+        defer { cardHost.close() }
+        let cardView = BoardCardView(
+            frame: NSRect(x: 0, y: 0, width: 520, height: 300),
+            card: card,
+            isHighlighted: true,
+            scale: .large,
+            onActivate: { _ in cardActivated = true },
+            onDismiss: {},
+            onMute: {},
+            onTogglePin: {},
+            onOpenAttachmentLink: { _ in attOpened = true }
+        )
+        cardHost.contentView = cardView
+        cardView.layoutSubtreeIfNeeded()
+        let attBox = try XCTUnwrap(collectSubviews(ofType: ClickableAttachmentBox.self, in: cardView).first)
+        let attCenter = cardView.convert(NSPoint(x: attBox.bounds.midX, y: attBox.bounds.midY), from: attBox)
+        let upEvt = try makeMouseUpEvent(in: cardHost, at: attCenter, from: cardView)
+        cardView.mouseUp(with: upEvt)
+        XCTAssertFalse(cardActivated)
+        let directEvt = try makeMouseUpEvent(in: cardHost, at: NSPoint(x: attBox.bounds.midX, y: attBox.bounds.midY), from: attBox)
+        attBox.mouseUp(with: directEvt)
+        XCTAssertTrue(attOpened)
+    }
 }

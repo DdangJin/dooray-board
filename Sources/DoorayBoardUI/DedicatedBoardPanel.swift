@@ -63,14 +63,14 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         snoozeOptionsProvider: (@MainActor () -> [(title: String, duration: TimeInterval)])? = nil,
         displaysProvider: (@MainActor () -> [DisplayDescriptor])? = nil,
         nowProvider: @escaping () -> Date = { Date() },
-        calendar: Calendar = .current
+        calendar: Calendar = .autoupdatingCurrent
     ) {
         let resolvedDisplaysProvider: @MainActor () -> [DisplayDescriptor] = displaysProvider ?? { ScreenBridge.descriptors() }
         self.settings = settings
         self.presenter = presenter
         self.mentionMatcher = mentionMatcher
         self.motionInputProvider = motionInputProvider ?? { SystemAccessibilityMotionReader.current() }
-        self.snoozeOptionsProvider = snoozeOptionsProvider ?? { BoardFormatters.contextualSnoozeOptions() }
+        self.snoozeOptionsProvider = snoozeOptionsProvider ?? { BoardFormatters.contextualSnoozeOptions(now: nowProvider(), calendar: calendar) }
         self.displaysProvider = resolvedDisplaysProvider
         self.nowProvider = nowProvider
         self.calendar = calendar
@@ -268,6 +268,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         for cardView in cardViews {
             cardView.updateRelativeTime(now: now, calendar: calendar)
         }
+        updateBackdropForCurrentState()
     }
 
     private func updateClocks() {
@@ -310,7 +311,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             )
             let keepHeaderBright = !self.snapshot.snoozedCards.isEmpty || self.snapshot.watcherStatus.isPermissionDenied
             if dimStandby && !keepHeaderBright {
-                self.headerView.alphaValue = inside ? 1.0 : 0.38
+                let dimAlpha: CGFloat = self.motionInputProvider().increaseContrast ? 0.78 : 0.38
+                self.headerView.alphaValue = inside ? 1.0 : dimAlpha
             } else {
                 self.headerView.alphaValue = 1.0
             }
@@ -416,7 +418,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         if dimStandby {
             backdropTintView.layer?.backgroundColor = BoardColors.oledBlack.cgColor
             let keepHeaderBright = !snapshot.snoozedCards.isEmpty || snapshot.watcherStatus.isPermissionDenied
-            headerView.alphaValue = (isHeaderHovered || keepHeaderBright) ? 1.0 : 0.38
+            let dimAlpha: CGFloat = motionInput.increaseContrast ? 0.78 : 0.38
+            headerView.alphaValue = (isHeaderHovered || keepHeaderBright) ? 1.0 : dimAlpha
         } else {
             backdropTintView.layer?.backgroundColor = BoardColors.backdrop(
                 opacity: settings.backdropOpacity,
@@ -576,13 +579,14 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
 
-        let cols = canvasW < 840 ? 2 : 3
-        let cardW = floor((canvasW - gap * CGFloat(cols - 1)) / CGFloat(cols))
+        let contentW = scrollView.contentSize.width > 0 ? scrollView.contentSize.width : canvasW
+        let cols = contentW < 840 ? 2 : 3
+        let cardW = floor((contentW - gap * CGFloat(cols - 1)) / CGFloat(cols))
         let cardH: CGFloat = ceil(186 * CGFloat(settings.fontScale.multiplier))
         let rows = Int(ceil(Double(displayCards.count) / Double(cols)))
         let docH = max(canvasH, CGFloat(rows) * cardH + CGFloat(max(0, rows - 1)) * gap)
 
-        let docView = FlippedView(frame: NSRect(x: 0, y: 0, width: canvasW, height: docH))
+        let docView = FlippedView(frame: NSRect(x: 0, y: 0, width: contentW, height: docH))
         var highlightedRect: NSRect?
         for (idx, card) in displayCards.enumerated() {
             let row = idx / cols

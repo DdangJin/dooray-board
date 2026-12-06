@@ -31,7 +31,7 @@ public final class BoardStandbyView: NSView {
         pixelShiftOffset: DisplayPoint,
         motionInput: AccessibilityMotionInput,
         now: Date = Date(),
-        calendar: Calendar = .current,
+        calendar: Calendar = .autoupdatingCurrent,
         onOpenFullDiskAccess: (() -> Void)? = nil,
         onTogglePause: (() -> Void)? = nil,
         onWakeAllSnoozed: (() -> Void)? = nil
@@ -85,7 +85,7 @@ public final class BoardStandbyView: NSView {
         clockLabel.stringValue = BoardFormatters.formatTime(now, calendar: calendar)
         clockLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 56, weight: .light)
 
-        dateLabel.stringValue = BoardFormatters.formatKoreanDate(now)
+        dateLabel.stringValue = BoardFormatters.formatKoreanDate(now, calendar: calendar)
         dateLabel.font = NSFont.systemFont(ofSize: 18, weight: .regular)
 
         let isPaused = settings.isEffectivelyPaused(at: now, calendar: calendar)
@@ -218,14 +218,14 @@ public final class BoardStandbyView: NSView {
 
     public func updateClock(
         now: Date,
-        calendar: Calendar = .current,
+        calendar: Calendar = .autoupdatingCurrent,
         dailySummary: String?,
         isDimStandby: Bool,
         pixelShiftOffset: DisplayPoint,
         motionInput: AccessibilityMotionInput
     ) {
         clockLabel.stringValue = BoardFormatters.formatTime(now, calendar: calendar)
-        dateLabel.stringValue = BoardFormatters.formatKoreanDate(now)
+        dateLabel.stringValue = BoardFormatters.formatKoreanDate(now, calendar: calendar)
         if let dailySummary, !dailySummary.isEmpty {
             summaryLabel.stringValue = dailySummary
             summaryLabel.isHidden = false
@@ -242,13 +242,22 @@ public final class BoardStandbyView: NSView {
         motionInput: AccessibilityMotionInput
     ) {
         if isDimStandby {
-            iconView.alphaValue = 0.45
-            clockLabel.textColor = BoardColors.textWhite(alpha: 0.42)
-            dateLabel.textColor = BoardColors.textWhite(alpha: 0.30)
+            if motionInput.increaseContrast {
+                iconView.alphaValue = 0.72
+                clockLabel.textColor = BoardColors.textWhite(alpha: 0.76)
+                dateLabel.textColor = BoardColors.textWhite(alpha: 0.72)
+                summaryLabel.textColor = BoardColors.textWhite(alpha: 0.72)
+            } else {
+                iconView.alphaValue = 0.45
+                clockLabel.textColor = BoardColors.textWhite(alpha: 0.42)
+                dateLabel.textColor = BoardColors.textWhite(alpha: 0.30)
+                summaryLabel.textColor = BoardColors.textWhite(alpha: 0.36)
+            }
         } else {
             iconView.alphaValue = 1.0
             clockLabel.textColor = BoardColors.textPrimary
             dateLabel.textColor = BoardColors.textWhite(alpha: 0.65)
+            summaryLabel.textColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.68 : 0.36)
         }
 
         if isDimStandby && !MotionPolicy.shouldReduceMotion(input: motionInput) {

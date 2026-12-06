@@ -358,25 +358,12 @@ public enum OLEDPixelShift {
 // MARK: - Formatting, Snooze Defaults, Icons & Motion Input
 
 public enum BoardFormatters {
-    private static let fullDateTimeFormatter: DateFormatter = {
-        let df = DateFormatter()
-        df.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        return df
-    }()
-
-    private static let koreanDateFormatter: DateFormatter = {
-        let df = DateFormatter()
-        df.dateFormat = "M월 d일 (E)"
-        df.locale = Locale(identifier: "ko_KR")
-        return df
-    }()
-
-    public static func formatTime(_ date: Date, calendar: Calendar = .current) -> String {
+    public static func formatTime(_ date: Date, calendar: Calendar = .autoupdatingCurrent) -> String {
         let comps = calendar.dateComponents([.hour, .minute], from: date)
         return String(format: "%02d:%02d", comps.hour ?? 0, comps.minute ?? 0)
     }
 
-    public static func formatShortDateTime(_ date: Date, calendar: Calendar = .current) -> String {
+    public static func formatShortDateTime(_ date: Date, calendar: Calendar = .autoupdatingCurrent) -> String {
         let comps = calendar.dateComponents([.month, .day, .hour, .minute], from: date)
         return String(
             format: "%d/%d %02d:%02d",
@@ -387,25 +374,34 @@ public enum BoardFormatters {
         )
     }
 
-    public static func formatFullDateTime(_ date: Date) -> String {
-        fullDateTimeFormatter.string(from: date)
+    public static func formatFullDateTime(_ date: Date, calendar: Calendar = .autoupdatingCurrent) -> String {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        df.calendar = calendar
+        df.timeZone = calendar.timeZone
+        return df.string(from: date)
     }
 
-    public static func formatKoreanDate(_ date: Date) -> String {
-        koreanDateFormatter.string(from: date)
+    public static func formatKoreanDate(_ date: Date, calendar: Calendar = .autoupdatingCurrent) -> String {
+        let df = DateFormatter()
+        df.dateFormat = "M월 d일 (E)"
+        df.locale = Locale(identifier: "ko_KR")
+        df.calendar = calendar
+        df.timeZone = calendar.timeZone
+        return df.string(from: date)
     }
 
     public static func formatWakeTime(
         _ wakeAt: Date,
         relativeTo now: Date = Date(),
-        calendar: Calendar = .current
+        calendar: Calendar = .autoupdatingCurrent
     ) -> String {
         ContextualSnoozeHelper.formatWakeTime(wakeAt, relativeTo: now, calendar: calendar)
     }
 
     public static func contextualSnoozeOptions(
         now: Date = Date(),
-        calendar: Calendar = .current
+        calendar: Calendar = .autoupdatingCurrent
     ) -> [(title: String, duration: TimeInterval)] {
         ContextualSnoozeHelper.options(now: now, calendar: calendar)
     }

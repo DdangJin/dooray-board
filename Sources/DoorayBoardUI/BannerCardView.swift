@@ -7,6 +7,7 @@ public final class BannerCardView: AccessibleCardContainerView {
     public var onDismiss: (() -> Void)?
     public var onHoverChanged: ((Bool) -> Void)?
     public var actionButtons: [NSView] = []
+    public var attachmentBoxes: [NSView] = []
 
     private var trackingArea: NSTrackingArea?
     private var isCursorInside = false
@@ -60,6 +61,12 @@ public final class BannerCardView: AccessibleCardContainerView {
         for btn in actionButtons where !btn.isHidden {
             let btnRect = convert(btn.bounds, from: btn)
             if btnRect.contains(pt) {
+                return
+            }
+        }
+        for box in attachmentBoxes where !box.isHidden {
+            let boxRect = convert(box.bounds, from: box)
+            if boxRect.contains(pt) {
                 return
             }
         }

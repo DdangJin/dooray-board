@@ -32,6 +32,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     private var copyFeedbackWorkItem: DispatchWorkItem?
     private var mainStackView: NSStackView?
     private var actionRowView: NSStackView?
+    private var clickableAttachmentBoxes: [ClickableAttachmentBox] = []
     private let accentStripeView = NSView()
     public let timeLabel = NSTextField(labelWithString: "")
 
@@ -60,7 +61,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         motionInputProvider: (@MainActor () -> AccessibilityMotionInput)? = nil,
         snoozeOptionsProvider: (@MainActor () -> [(title: String, duration: TimeInterval)])? = nil,
         nowProvider: @escaping () -> Date = { Date() },
-        calendar: Calendar = .current,
+        calendar: Calendar = .autoupdatingCurrent,
         onActivate: @escaping (Bool) -> Void,
         onDismiss: @escaping () -> Void,
         onMute: @escaping () -> Void,
@@ -76,7 +77,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         self.useDeepLinkOnCardClick = useDeepLinkOnCardClick
         self.mentionBuilder = MentionAttributedTextBuilder(matcher: mentionMatcher, rule: mentionRule)
         self.motionInputProvider = motionInputProvider ?? { SystemAccessibilityMotionReader.current() }
-        self.snoozeOptionsProvider = snoozeOptionsProvider ?? { BoardFormatters.contextualSnoozeOptions() }
+        self.snoozeOptionsProvider = snoozeOptionsProvider ?? { BoardFormatters.contextualSnoozeOptions(now: nowProvider(), calendar: calendar) }
         self.nowProvider = nowProvider
         self.calendar = calendar
         self.onActivate = onActivate
@@ -104,8 +105,10 @@ public final class BoardCardView: AccessibleCardContainerView {
         copyFeedbackWorkItem?.cancel()
     }
 
-    public func updateRelativeTime(now: Date = Date(), calendar: Calendar = .current) {
-        let latestDate = card.latestDate ?? now
+    public func updateRelativeTime(now: Date? = nil, calendar: Calendar? = nil) {
+        let resolvedNow = now ?? nowProvider()
+        let resolvedCalendar = calendar ?? self.calendar
+        let latestDate = card.latestDate ?? resolvedNow
         let earliestP1Date = card.messages
             .filter { $0.priority.isHighPriority }
             .map(\.deliveredDate)
@@ -116,15 +119,15 @@ public final class BoardCardView: AccessibleCardContainerView {
             earliestHighPriorityDate: earliestP1Date,
             scale: scale,
             isTest: card.containsOnlyTest,
-            now: now,
-            calendar: calendar
+            now: resolvedNow,
+            calendar: resolvedCalendar
         )
         timeLabel.stringValue = info.text
-        timeLabel.toolTip = BoardFormatters.formatFullDateTime(latestDate)
+        timeLabel.toolTip = BoardFormatters.formatFullDateTime(latestDate, calendar: resolvedCalendar)
         timeLabel.textColor = info.isOverdue
             ? NSColor.systemYellow
             : BoardColors.textWhite(alpha: 0.64)
-        applyVisualDecay(now: now)
+        applyVisualDecay(now: resolvedNow)
     }
 
     private func applyVisualDecay(now: Date) {
@@ -266,7 +269,19 @@ public final class BoardCardView: AccessibleCardContainerView {
 
     private func showSnoozeMenu() {
         let menu = buildSnoozeMenu()
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: snoozeButton.bounds.height + 6 + menu.size.height), in: snoozeButton)
+        let desiredY = snoozeButton.bounds.height + 6 + menu.size.height
+        if let win = window, let screen = win.screen {
+            let buttonFrameInWindow = snoozeButton.convert(snoozeButton.bounds, to: nil)
+            let buttonFrameOnScreen = win.convertToScreen(buttonFrameInWindow)
+            let spaceAbove = screen.visibleFrame.maxY - buttonFrameOnScreen.maxY
+            if spaceAbove < menu.size.height + 12 {
+                menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: snoozeButton)
+                snoozeButton.syncHoverFromCursor()
+                syncHoverFromCursor()
+                return
+            }
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: desiredY), in: snoozeButton)
         snoozeButton.syncHoverFromCursor()
         syncHoverFromCursor()
     }
@@ -402,6 +417,9 @@ public final class BoardCardView: AccessibleCardContainerView {
             let foldedLbl = NSTextField(labelWithString: "이전 메시지 \(hiddenCount)건 더 있음")
             foldedLbl.font = NSFont.systemFont(ofSize: max(10, timeFontSize - 1), weight: .medium)
             foldedLbl.textColor = BoardColors.textWhite(alpha: 0.46)
+            foldedLbl.lineBreakMode = .byTruncatingTail
+            foldedLbl.maximumNumberOfLines = 1
+            foldedLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             foldedLbl.setContentCompressionResistancePriority(.defaultHigh, for: .vertical)
             verticalViews.append(foldedLbl)
         }
@@ -652,6 +670,9 @@ public final class BoardCardView: AccessibleCardContainerView {
             let linkLbl = NSTextField(labelWithString: labelStr)
             linkLbl.font = titleFont
             linkLbl.textColor = titleBaseColor
+            linkLbl.lineBreakMode = .byTruncatingTail
+            linkLbl.maximumNumberOfLines = 1
+            linkLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             linkLbl.isSelectable = false
             innerViews.append(linkLbl)
         }
@@ -707,6 +728,7 @@ public final class BoardCardView: AccessibleCardContainerView {
             container.onTap = { [weak self] in
                 self?.onOpenAttachmentLink(linkURL)
             }
+            clickableAttachmentBoxes.append(container)
         }
 
         return container
@@ -826,7 +848,8 @@ public final class BoardCardView: AccessibleCardContainerView {
             || (!snoozeButton.isHidden && snoozeRect.contains(pt))
             || pinRect.contains(pt)
             || closeRect.contains(pt)
-            || muteRect.contains(pt) {
+            || muteRect.contains(pt)
+            || clickableAttachmentBoxes.contains(where: { !$0.isHidden && convert($0.bounds, from: $0).contains(pt) }) {
             return
         }
         if bounds.contains(pt) {

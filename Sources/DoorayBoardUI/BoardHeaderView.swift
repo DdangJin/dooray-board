@@ -471,7 +471,9 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         updateClock(now: now, calendar: calendar)
     }
 
-    public func updateClock(now: Date, calendar: Calendar = .current) {
+    public func updateClock(now: Date, calendar: Calendar = .autoupdatingCurrent) {
+        self.currentWakeTimeNow = now
+        self.currentCalendar = calendar
         headerClockLabel.stringValue = BoardFormatters.formatTime(now, calendar: calendar)
     }
 

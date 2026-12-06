@@ -81,7 +81,8 @@ public struct BotTickerViewState: Equatable, Sendable {
 
     public init(cards: [BoardCardViewState]) {
         self.count = cards.count
-        self.badgeText = "BOT \(cards.count)건"
+        let totalMessages = cards.reduce(0) { $0 + $1.unreadCount }
+        self.badgeText = "BOT \(totalMessages)건"
         self.cards = cards
     }
 }

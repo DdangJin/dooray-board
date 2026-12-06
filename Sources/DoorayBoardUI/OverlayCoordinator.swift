@@ -63,7 +63,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         mentionMatcher: any MentionRangeMatching = DefaultMentionRangeMatcher(),
         snoozeOptionsProvider: (@MainActor () -> [(title: String, duration: TimeInterval)])? = nil,
         nowProvider: @escaping () -> Date = { Date() },
-        calendar: Calendar = .current,
+        calendar: Calendar = .autoupdatingCurrent,
         onActivationAction: ((ActivationAction) -> Void)? = nil,
         onPlayHighPrioritySound: (() -> Void)? = nil
     ) {
@@ -73,7 +73,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         self.bannerPresenter = bannerPresenter
         self.motionInputProvider = motionInputProvider ?? { SystemAccessibilityMotionReader.current() }
         self.mentionMatcher = mentionMatcher
-        self.snoozeOptionsProvider = snoozeOptionsProvider ?? { BoardFormatters.contextualSnoozeOptions() }
+        self.snoozeOptionsProvider = snoozeOptionsProvider ?? { BoardFormatters.contextualSnoozeOptions(now: nowProvider(), calendar: calendar) }
         self.nowProvider = nowProvider
         self.calendar = calendar
         self.onActivationAction = onActivationAction
@@ -195,6 +195,9 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                     panel.animator().setFrame(frames[idx], display: true)
                 }
             }
+        }
+        for panel in activeBanners {
+            panel.syncHoverFromCursor()
         }
     }
 

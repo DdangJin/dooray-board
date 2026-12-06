@@ -18,6 +18,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var isHovered = false
     private var isClosing = false
 
+    public var isCopyFeedbackPendingForTesting: Bool { copyFeedbackWorkItem != nil }
+    public func triggerCopyForTesting() { copyNotificationPayload() }
+    public func setHoveredForTesting(_ hovered: Bool) { handleHoverChanged(hovered) }
+
     public var onDismissRequested: ((BannerPanel) -> Void)?
     public var onActivateRequested: ((BannerPanel, Bool) -> Void)?
     public var onOpenAttachmentLinkRequested: ((BannerPanel, URL) -> Void)?
@@ -111,16 +115,28 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
     }
 
-    public func cancelTimer() {
+    public func cancelDismissTimer() {
         dismissTimer?.invalidate()
         dismissTimer = nil
+    }
+
+    public func cancelTimer() {
+        cancelDismissTimer()
         copyFeedbackWorkItem?.cancel()
         copyFeedbackWorkItem = nil
     }
 
     public func markClosing() {
         isClosing = true
+        ignoresMouseEvents = true
         cancelTimer()
+    }
+
+    public func syncHoverFromCursor() {
+        let inside = NSPointInRect(NSEvent.mouseLocation, self.frame)
+        if isHovered != inside {
+            handleHoverChanged(inside)
+        }
     }
 
     override public func close() {
@@ -216,11 +232,11 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         cardView.wantsLayer = true
         cardView.accessibilitySummary = viewState.accessibilityLabel
         cardView.onActivate = { [weak self] optionPressed in
-            guard let self else { return }
+            guard let self, !self.isClosing else { return }
             self.onActivateRequested?(self, optionPressed)
         }
         cardView.onDismiss = { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isClosing else { return }
             self.onDismissRequested?(self)
         }
         cardView.onHoverChanged = { [weak self] hovered in
@@ -267,11 +283,11 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
         let timeText = notification.isTest
             ? "테스트"
-            : BoardFormatters.formatTime(notification.deliveredDate)
+            : BoardFormatters.formatTime(notification.deliveredDate, calendar: .autoupdatingCurrent)
         let timeLabel = NSTextField(labelWithString: timeText)
         timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         timeLabel.textColor = BoardColors.textWhite(alpha: 0.65)
-        timeLabel.toolTip = BoardFormatters.formatFullDateTime(notification.deliveredDate)
+        timeLabel.toolTip = BoardFormatters.formatFullDateTime(notification.deliveredDate, calendar: .autoupdatingCurrent)
         timeLabel.setContentHuggingPriority(.required, for: .horizontal)
         timeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
@@ -286,7 +302,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             borderAlpha: 0.18,
             toolTip: notification.attachment?.validLinkURL != nil ? "첨부 링크 복사" : "메시지 복사",
             onTap: { [weak self] in
-                self?.copyNotificationPayload()
+                guard let self, !self.isClosing else { return }
+                self.copyNotificationPayload()
             }
         )
         self.copyButton = bannerCopyButton
@@ -302,7 +319,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             borderAlpha: 0.18,
             toolTip: "배너 닫기",
             onTap: { [weak self] in
-                guard let self else { return }
+                guard let self, !self.isClosing else { return }
                 self.onDismissRequested?(self)
             }
         )
@@ -348,6 +365,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             subtitleLabel.textColor = BoardColors.textWhite(alpha: 0.68)
             subtitleLabel.lineBreakMode = .byTruncatingTail
             subtitleLabel.maximumNumberOfLines = 1
+            subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             stackViews.append(subtitleLabel)
         }
 
@@ -404,6 +422,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 )
                 lbl.lineBreakMode = .byTruncatingTail
                 lbl.maximumNumberOfLines = 1
+                lbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
                 attViews.append(lbl)
             }
             if let attText = att.text, !attText.isEmpty {
@@ -455,9 +474,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             if let linkURL {
                 attBox.toolTip = "클릭하여 브라우저에서 열기: \(linkURL.absoluteString)"
                 attBox.onTap = { [weak self] in
-                    guard let self else { return }
+                    guard let self, !self.isClosing else { return }
                     self.onOpenAttachmentLinkRequested?(self, linkURL)
                 }
+                cardView.attachmentBoxes.append(attBox)
             }
             stackViews.append(attBox)
         }
@@ -527,7 +547,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private func handleHoverChanged(_ hovered: Bool) {
         isHovered = hovered
         if hovered {
-            cancelTimer()
+            cancelDismissTimer()
         } else {
             let dur = settings.toastDuration
             if dur > 0 {
