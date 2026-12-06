@@ -122,7 +122,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
     }
 
     deinit {
-        stop()
+        stopLocked()
     }
 
     public func pollOnceForTesting(force: Bool = true) {
@@ -148,11 +148,15 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
 
     public func stop() {
         watchQueue.sync {
-            isRunning = false
-            pollToken?.cancel()
-            pollToken = nil
-            dirMonitor.stop()
+            self.stopLocked()
         }
+    }
+
+    private func stopLocked() {
+        isRunning = false
+        pollToken?.cancel()
+        pollToken = nil
+        dirMonitor.stop()
     }
 
     public func setDisplaySleeping(_ sleeping: Bool) {
@@ -178,13 +182,18 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
 
     private func setStatus(_ newValue: WatcherStatus) {
         statusLock.lock()
-        let changed = (_status != newValue)
+        let oldValue = _status
+        let changed = (oldValue != newValue)
         _status = newValue
         statusLock.unlock()
-        if changed {
-            logger?.log("[watcher] status -> \(newValue)")
-            emit(.statusChanged(newValue))
+        guard changed else { return }
+        if case .watching(let oldAppId, _) = oldValue,
+           case .watching(let newAppId, _) = newValue,
+           oldAppId == newAppId {
+            return
         }
+        logger?.log("[watcher] status -> \(newValue)")
+        emit(.statusChanged(newValue))
     }
 
     private func emit(_ event: NotificationFeedEvent) {

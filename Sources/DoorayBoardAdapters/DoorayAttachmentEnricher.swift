@@ -194,7 +194,11 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                     if attempt == 1 && didSucceed {
                         self.pendingRetryIds.insert(notification.id)
                         self.scheduler.scheduleOnce(after: 1.0) { [weak self] in
-                            self?.performEnrich(
+                            guard let self else {
+                                completion(notification.id, nil)
+                                return
+                            }
+                            self.performEnrich(
                                 notification: notification,
                                 channelId: channelId,
                                 attempt: 2,

@@ -47,6 +47,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private var titleLastSeenAt: [String: Date] = [:]
     private var lastReadAtByChannel: [String: Date] = [:]
     private var lastAllReadAt: Date?
+    private var zeroObservedAt: Date?
     private var currentActiveChannelId: String?
     private var currentUnreadCount: Int?
     private var pendingAllReadToken: (any SchedulerToken)?
@@ -96,7 +97,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     deinit {
-        stop()
+        stopLocked()
     }
 
     public func seedForTesting() {
@@ -144,15 +145,20 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
 
     public func stop() {
         watchQueue.sync {
-            isRunning = false
-            mapLock.lock()
-            isAwaitingPostReloadChannelSync = false
-            mapLock.unlock()
-            cancelPendingAllRead()
-            pollToken?.cancel()
-            pollToken = nil
-            dirMonitor.stop()
+            self.stopLocked()
         }
+    }
+
+    private func stopLocked() {
+        isRunning = false
+        mapLock.lock()
+        isAwaitingPostReloadChannelSync = false
+        zeroObservedAt = nil
+        mapLock.unlock()
+        cancelPendingAllRead()
+        pollToken?.cancel()
+        pollToken = nil
+        dirMonitor.stop()
     }
 
     public func lookupChannelId(forTitle title: String) -> String? {
@@ -271,6 +277,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         mapLock.lock()
         let token = pendingAllReadToken
         pendingAllReadToken = nil
+        zeroObservedAt = nil
         mapLock.unlock()
         token?.cancel()
     }
@@ -280,6 +287,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         let now = clock.now()
         mapLock.lock()
         let inReloadWindow = lastViewReloadAt.map { now.timeIntervalSince($0) <= reloadGuardWindow } ?? false
+        zeroObservedAt = now
         mapLock.unlock()
         let delay = inReloadWindow ? max(allReadConfirmDelay, reloadAllReadConfirmDelay) : allReadConfirmDelay
 
@@ -289,7 +297,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             self.pendingAllReadToken = nil
             let isZero = (self.currentUnreadCount == 0)
             if isZero {
-                self.lastAllReadAt = self.clock.now()
+                self.lastAllReadAt = self.zeroObservedAt ?? self.clock.now()
+                self.zeroObservedAt = nil
             }
             self.mapLock.unlock()
 
@@ -536,7 +545,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     private func handlePendingBlock(_ block: PendingBlock, line: String, emitEvents: Bool) -> Bool {
-        guard let range = line.range(of: " -> ") else { return false }
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.hasPrefix("["), let range = line.range(of: " -> ") else { return false }
         let lhsRaw = String(line[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
         let rhsRaw = String(line[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -575,6 +585,10 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             }
             mapLock.lock()
             currentUnreadCount = newCount
+            if newCount > oldCount {
+                lastAllReadAt = nil
+                zeroObservedAt = nil
+            }
             mapLock.unlock()
 
             if newCount > 0 {

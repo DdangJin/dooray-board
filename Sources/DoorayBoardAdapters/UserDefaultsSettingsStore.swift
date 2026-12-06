@@ -28,10 +28,25 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
     public func update(_ mutate: (inout SettingsSnapshot) -> Void) -> SettingsSnapshot {
         lock.lock()
         defer { lock.unlock() }
-        var snapshot = loadLocked()
+        let previous = loadLocked()
+        var snapshot = previous
         mutate(&snapshot)
-        saveLocked(snapshot)
+        cliDisplayOverride = snapshot.cliDisplayOverride
+        isMacOSFocusActive = snapshot.isMacOSFocusActive
+        if hasPersistentChanges(from: previous, to: snapshot) {
+            saveLocked(snapshot)
+        }
         return snapshot
+    }
+
+    private func hasPersistentChanges(from old: SettingsSnapshot, to new: SettingsSnapshot) -> Bool {
+        var lhs = old
+        lhs.cliDisplayOverride = nil
+        lhs.isMacOSFocusActive = false
+        var rhs = new
+        rhs.cliDisplayOverride = nil
+        rhs.isMacOSFocusActive = false
+        return lhs != rhs
     }
 
     private func loadLocked() -> SettingsSnapshot {

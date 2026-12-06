@@ -14,6 +14,13 @@ public enum ReadOnlySQLiteProbe {
     }
 
     public static func canOpenReadOnly(at path: String) -> OpenProbeResult {
+        if access(path, R_OK) != 0 {
+            let err = errno
+            if err == EACCES || err == EPERM {
+                return .permissionDenied(rc: SQLITE_CANTOPEN)
+            }
+            return .error(rc: err)
+        }
         var db: OpaquePointer?
         let rc = sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil)
         defer {

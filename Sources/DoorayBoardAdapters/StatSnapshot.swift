@@ -63,9 +63,13 @@ public enum AppLogRotator {
             let offset = size > clampedKeep ? size - clampedKeep : 0
             try fh.seek(toOffset: offset)
             var tailData = try fh.readToEnd() ?? Data()
-            // Advance past the first newline so multi-byte UTF-8 characters/lines are never split.
-            if let newlineIndex = tailData.firstIndex(of: 0x0A), newlineIndex + 1 < tailData.count {
-                tailData = Data(tailData[(newlineIndex + 1)...])
+            // Advance past the first newline when seeking mid-file so UTF-8 lines stay intact.
+            if offset > 0 {
+                if let newlineIndex = tailData.firstIndex(of: 0x0A), newlineIndex + 1 < tailData.count {
+                    tailData = Data(tailData[(newlineIndex + 1)...])
+                } else {
+                    tailData = Data()
+                }
             }
             try fh.truncate(atOffset: 0)
             try fh.seek(toOffset: 0)

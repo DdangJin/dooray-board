@@ -226,6 +226,20 @@ struct DeepLinkAndFocusTests {
             let trimmed = try String(contentsOf: logURL, encoding: .utf8)
             #expect(trimmed.hasPrefix("[2026-12-03]"))
             #expect(logger.messages.contains { $0.contains("trimmed app log") })
+
+            // offset == 0 must preserve first line
+            let zeroOffsetURL = dir.appendingPathComponent("zero-offset.log")
+            try "first-line\nsecond-line\n".write(to: zeroOffsetURL, atomically: true, encoding: .utf8)
+            AppLogRotator.rotateIfNeeded(path: zeroOffsetURL.path, maxBytes: 10, keepBytes: 1024, logger: logger)
+            let zeroContent = try String(contentsOf: zeroOffsetURL, encoding: .utf8)
+            #expect(zeroContent == "first-line\nsecond-line\n")
+
+            // offset > 0 with trailing newline only (newlineIndex + 1 == tailData.count) trims to empty
+            let trailingOnlyURL = dir.appendingPathComponent("trailing-nl.log")
+            try "01234567890123456789\n".write(to: trailingOnlyURL, atomically: true, encoding: .utf8)
+            AppLogRotator.rotateIfNeeded(path: trailingOnlyURL.path, maxBytes: 10, keepBytes: 8, logger: logger)
+            let trailingContent = try Data(contentsOf: trailingOnlyURL)
+            #expect(trailingContent.isEmpty)
         }
     }
 

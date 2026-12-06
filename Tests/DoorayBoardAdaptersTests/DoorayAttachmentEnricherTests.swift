@@ -486,4 +486,82 @@ struct DoorayAttachmentEnricherTests {
             #expect(enricher.attemptedCountForTesting == 100)
         }
     }
+
+    @Test("Step 4 audit: retry completion fires with nil even if enricher deallocates before retry timer")
+    func retryCompletionFiresOnDeinit() async throws {
+        try await withTempDirectoryAsync { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies (host_key, name, value, last_access_utc, creation_utc) VALUES ('.dooray.com', 'SESSION', 'tok', 100, 100);")
+            }
+
+            let host = "mock-\(UUID().uuidString.lowercased()).dooray.com"
+            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+            let scheduler = FakeScheduler(clock: clock)
+
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config, delegate: NoRedirectTestDelegate(), delegateQueue: nil)
+            defer {
+                session.invalidateAndCancel()
+                StubURLProtocol.unregister(host: host)
+            }
+
+            StubURLProtocol.register(host: host) { request in
+                let payload = "{\"result\":{\"content\":{\"logs\":[]}}}"
+                return (
+                    HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!,
+                    Data(payload.utf8)
+                )
+            }
+
+            final class ResultBox: @unchecked Sendable {
+                private let lock = NSLock()
+                var called = false
+                var att: NotificationAttachment?
+                func record(_ a: NotificationAttachment?) {
+                    lock.withLock {
+                        called = true
+                        att = a
+                    }
+                }
+            }
+            let result = ResultBox()
+
+            do {
+                let enricher = DoorayAttachmentEnricher(
+                    cookieDBPath: cookieDB,
+                    deepLinkResolver: StubDeepLinkResolver(apiHost: host),
+                    session: session,
+                    clock: clock,
+                    scheduler: scheduler,
+                    callbackQueue: nil
+                )
+                let notif = DoorayNotification(
+                    recId: 77,
+                    title: "Dooray! News",
+                    subtitle: nil,
+                    body: "Comment",
+                    cleanBody: "Comment",
+                    priority: .bot,
+                    deliveredDate: clock.now(),
+                    isTest: false,
+                    channelId: "55501"
+                )
+                enricher.enrich(notification: notif, channelId: "55501") { _, att in
+                    result.record(att)
+                }
+                for _ in 0..<50 where scheduler.pendingCount == 0 {
+                    try await Task.sleep(nanoseconds: 10_000_000)
+                }
+                #expect(scheduler.pendingCount == 1)
+            }
+
+            // Enricher is now deallocated; advancing scheduler must still invoke completion(nil)
+            scheduler.advance(by: 1.0)
+            #expect(result.called)
+            #expect(result.att == nil)
+        }
+    }
 }

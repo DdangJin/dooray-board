@@ -20,7 +20,8 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore) {
         return false
     }()
 
-    let settings = settingsStore.update { $0.isMacOSFocusActive = focusActive }
+    var settings = settingsStore.load()
+    settings.isMacOSFocusActive = focusActive
     let running = NSRunningApplication.runningApplications(withBundleIdentifier: AppConstants.bundleID)
         .filter { $0.processIdentifier != getpid() }
     let pidsText = running.isEmpty ? "none" : running.map { "\($0.processIdentifier)" }.joined(separator: ", ")
@@ -186,10 +187,6 @@ struct DoorayBoardMain {
             exit(0)
         }
 
-        if let display = cli.display, !display.isEmpty {
-            settingsStore.update { $0.cliDisplayOverride = display }
-        }
-
         let logger = ConsoleLogger()
         let lock = SingleInstanceLock()
         switch lock.acquire() {
@@ -201,6 +198,10 @@ struct DoorayBoardMain {
         case .failed(let code):
             logger.log("[app] failed to acquire single-instance lock at \(SingleInstanceLock.defaultLockFilePath) (errno=\(code))")
             exit(1)
+        }
+
+        if let display = cli.display, !display.isEmpty {
+            settingsStore.update { $0.cliDisplayOverride = display }
         }
 
         let appLogPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.appLogFileRelativePath)

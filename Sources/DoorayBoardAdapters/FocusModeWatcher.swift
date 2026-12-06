@@ -64,7 +64,7 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
     }
 
     deinit {
-        stop()
+        stopLocked()
     }
 
     public static func parseAssertionsData(_ data: Data, now: Date = Date()) -> FocusReadResult {
@@ -134,13 +134,17 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
 
     public func stop() {
         focusQueue.sync {
-            isRunning = false
-            parseRetryToken?.cancel()
-            parseRetryToken = nil
-            expiryToken?.cancel()
-            expiryToken = nil
-            dirMonitor.stop()
+            self.stopLocked()
         }
+    }
+
+    private func stopLocked() {
+        isRunning = false
+        parseRetryToken?.cancel()
+        parseRetryToken = nil
+        expiryToken?.cancel()
+        expiryToken = nil
+        dirMonitor.stop()
     }
 
     public func checkNow() {

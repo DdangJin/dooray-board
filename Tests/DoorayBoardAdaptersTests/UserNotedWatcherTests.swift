@@ -258,4 +258,38 @@ struct UserNotedWatcherTests {
             watcher.stop()
         }
     }
+
+    @Test("Step 4 audit: same-appId lastRecId changes do not emit redundant .statusChanged")
+    func sameAppIdRecIdDoesNotEmitRedundantStatusChanged() throws {
+        try withTempDirectory { dir in
+            let dbPath = dir.appendingPathComponent("db").path
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let now = clock.now()
+
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, schemaSQL)
+                execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (1, 'com.dooray.messenger');")
+                insertTestRecord(db, recId: 1, appId: 1, deliveredDate: now, data: makeNotifPlist(title: "방1", subtitle: "", body: "김개발: 첫 알림"))
+            }
+
+            let watcher = UserNotedWatcher(dbDirPath: dir.path, clock: clock, scheduler: scheduler, callbackQueue: nil)
+            var statuses: [WatcherStatus] = []
+            watcher.onEvent = { event in
+                if case .statusChanged(let s) = event {
+                    statuses.append(s)
+                }
+            }
+
+            watcher.pollOnceForTesting(force: true)
+            #expect(statuses.count == 1)
+
+            withTempSQLiteDB(at: dbPath) { db in
+                insertTestRecord(db, recId: 2, appId: 1, deliveredDate: now.addingTimeInterval(1), data: makeNotifPlist(title: "방2", subtitle: "", body: "김개발: 둘째 알림"))
+            }
+            watcher.pollOnceForTesting(force: true)
+            #expect(statuses.count == 1)
+            #expect(watcher.currentStatus == .watching(appId: 1, lastRecId: 2))
+        }
+    }
 }

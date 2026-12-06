@@ -10,7 +10,7 @@ public struct SystemClock: ClockPort {
 }
 
 public struct SystemCalendar: CalendarPort {
-    public var calendar: Calendar { Calendar.current }
+    public var calendar: Calendar { Calendar.autoupdatingCurrent }
 
     public init() {}
 }

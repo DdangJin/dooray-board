@@ -367,4 +367,45 @@ struct DoorayLogWatcherTests {
             #expect(!watcher.isAlreadyRead(channelId: nil, title: parentRoom, deliveredDate: clock.now()))
         }
     }
+
+    @Test("Step 4 audit: allRead stamps zeroObservedAt, clears on unread increase, and does not swallow interleaved timestamped lines")
+    func zeroObservedAtClearOnIncreaseAndInterleavedLineGuard() throws {
+        try withTempDirectory { dir in
+            let logPath = dir.appendingPathComponent("log.log").path
+            FileManager.default.createFile(atPath: logPath, contents: Data())
+
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path,
+                logFilePath: logPath,
+                clock: clock,
+                scheduler: scheduler,
+                callbackQueue: nil
+            )
+            watcher.seedForTesting()
+
+            let tZero = clock.now()
+            try append("[info] CountStore.data :: Set\n2 -> 0\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+
+            // Confirm at tZero + 1.2s: lastAllReadAt must be anchored at tZero (not tZero + 1.2s),
+            // so a fresh alert delivered at tZero + 2.0s (past tZero + 1.5s grace) is NOT suppressed.
+            scheduler.advance(by: 1.2)
+            let postGraceArrival = tZero.addingTimeInterval(2.0)
+            #expect(!watcher.isAlreadyRead(channelId: "1234", title: "신규방", deliveredDate: postGraceArrival))
+
+            // Even within tZero + 1.0s, once CountStore jumps 0 -> 1, lastAllReadAt clears so new unread alert isn't suppressed.
+            let midGraceArrival = tZero.addingTimeInterval(1.0)
+            #expect(watcher.isAlreadyRead(channelId: "1234", title: "신규방", deliveredDate: midGraceArrival))
+            try append("[info] CountStore.data :: Set\n0 -> 1\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+            #expect(!watcher.isAlreadyRead(channelId: "1234", title: "신규방", deliveredDate: midGraceArrival))
+
+            // Interleaved timestamped line containing " -> " after CountStore.data :: Set must NOT be swallowed
+            try append("[info] CountStore.data :: Set\n[info] 노티 :: {\"channelId\":\"55577\",\"title\":\"끼어든방 -> 테스트\"}\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+            #expect(watcher.lookupChannelId(forTitle: "끼어든방 -> 테스트") == "55577")
+        }
+    }
 }

@@ -939,7 +939,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
         let replayItem = NSMenuItem(title: "최근 알림 다시 보기", action: #selector(replayLatest), keyEquivalent: "")
         replayItem.target = self
-        replayItem.isEnabled = engine.hasLatestNotification
+        replayItem.isEnabled = (engine.hasLatestNotification || watcher.latestNotification != nil)
         menu.addItem(replayItem)
 
         let dismissed = snapshot.dismissedHistory
@@ -1359,7 +1359,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     @objc private func replayLatest() {
-        applyEffects(engine.replayLatest())
+        let effects = engine.replayLatest()
+        if !effects.isEmpty {
+            applyEffects(effects)
+            return
+        }
+        if let fallback = watcher.latestNotification {
+            let current = settingsStore.load()
+            if current.displayMode == .dedicatedBoard && current.isBoardHidden {
+                applyEffects(engine.setBoardHidden(false))
+            }
+            applyEffects(engine.show(fallback, bypassFilter: true))
+        }
     }
 
     @objc private func dismissAllToasts() {
@@ -1655,6 +1666,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         settingsStore.update { settings in
             settings.targetDisplayName = trimmed
             settings.targetDisplayId = displayId
+            settings.cliDisplayOverride = nil
         }
         overlayCoordinator.relayoutIfNeeded()
         logger.log("[app] targetDisplayName = \(trimmed) (id=\(displayId.map(String.init) ?? "none"))")

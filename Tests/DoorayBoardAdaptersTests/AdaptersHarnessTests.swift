@@ -128,4 +128,32 @@ struct AdaptersHarnessTests {
         let httpResponse = try #require(response as? HTTPURLResponse)
         #expect(httpResponse.statusCode == 302)
     }
+
+    @Test("Step 4 audit: ReadOnlySQLiteProbe reports ENOENT as .error and transient-only update skips UserDefaults write")
+    func probeENOENTAndTransientOnlyUpdate() throws {
+        try withTempDirectory { dir in
+            let missing = dir.appendingPathComponent("does-not-exist").path
+            let missingProbe = ReadOnlySQLiteProbe.canOpenReadOnly(at: missing)
+            if case .error = missingProbe {
+                // expected
+            } else {
+                Issue.record("Expected .error for missing path, got \(missingProbe)")
+            }
+
+            let (suiteName, defaults) = makeIsolatedUserDefaults()
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            let store = UserDefaultsSettingsStore(defaults: defaults)
+            store.save(SettingsSnapshot(targetDisplayName: "Primary"))
+            // Wipe one key on disk to detect whether update(transientOnly) touches UserDefaults
+            defaults.removeObject(forKey: SettingsKey.displayStyle.rawValue)
+            _ = store.update {
+                $0.cliDisplayOverride = "TempDisplay"
+                $0.isMacOSFocusActive = true
+            }
+            #expect(defaults.object(forKey: SettingsKey.displayStyle.rawValue) == nil)
+            #expect(store.load().cliDisplayOverride == "TempDisplay")
+            #expect(store.load().isMacOSFocusActive == true)
+        }
+    }
 }
