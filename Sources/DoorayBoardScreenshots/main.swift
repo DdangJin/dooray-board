@@ -43,7 +43,7 @@ struct DoorayBoardScreenshotsMain {
         )
 
         let mentionAtt = NotificationAttachment(
-            title: "플랫폼개발팀/412: v1.8.0 배포 체크리스트 승인 요청",
+            title: "플랫폼개발팀/412: v1.9.1 배포 체크리스트 승인 요청",
             text: "@김개발 스테이징 검증 완료되었으니 프로덕션 배포 검토 부탁드립니다.",
             titleLink: "https://example.dooray.com/project/tasks/412",
             colorHex: "#ff9f0a",
@@ -183,8 +183,8 @@ struct DoorayBoardScreenshotsMain {
         )
 
         let doorayNewsAtt = NotificationAttachment(
-            title: "플랫폼개발팀/412: macOS 알림 보드 v1.8.0 QA 체크리스트",
-            text: "@김개발 첨부 본문 내 멘션 키워드가 감지되어 P1 @멘션 카드로 자동 승격되었습니다. 회귀 테스트 40건 및 라이트 모드 가독성 검증을 확인해 주세요.",
+            title: "플랫폼개발팀/412: macOS 알림 보드 v1.9.1 QA 체크리스트",
+            text: "@김개발 첨부 본문 내 멘션 키워드가 감지되어 P1 @멘션 카드로 자동 승격되었습니다. 자동 테스트 및 라이트 모드 가독성 검증을 확인해 주세요.",
             titleLink: "https://example.dooray.com/project/tasks/412",
             colorHex: "#6a7dd0",
             extraCount: 2
@@ -239,7 +239,7 @@ struct DoorayBoardScreenshotsMain {
                     recId: 203,
                     title: "GitHub Actions",
                     subtitle: nil,
-                    body: "GitHub Bot: release-v1.8.0 checks passed",
+                    body: "GitHub Bot: release-v1.9.1 checks passed",
                     deliveredDate: now.addingTimeInterval(-310),
                     isTest: false,
                     channelId: "203",
