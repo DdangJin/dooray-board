@@ -21,8 +21,8 @@ public enum MessageParser {
         "참고", "결론", "요약", "질문", "알림", "공지", "안내", "확인", "요청", "공유", "이슈", "주의",
     ]
 
-    private static let disallowedSenderChars = CharacterSet(charactersIn: "?!/,;\"'\t[]")
-    private static let disallowedDoorayBotSenderChars = CharacterSet(charactersIn: "?/,;\"'\t[]")
+    private static let disallowedSenderChars = CharacterSet(charactersIn: "?!,;\"'\t[]")
+    private static let disallowedDoorayBotSenderChars = CharacterSet(charactersIn: "?,;\"'\t[]")
 
     public static func parse(body: String) -> (sender: String?, cleanBody: String) {
         let normalizedBody = DoorayTextNormalizer.normalizeMentions(body)
@@ -68,7 +68,7 @@ public enum MessageParser {
         let candidate = String(firstLine[..<colonRange.lowerBound]).trimmingCharacters(in: .whitespaces)
         guard !candidate.isEmpty, candidate.count <= 30 else { return nil }
         if let firstScalar = candidate.unicodeScalars.first {
-            let leadingDisallowed = CharacterSet.decimalDigits.union(CharacterSet(charactersIn: "-•@#*[>"))
+            let leadingDisallowed = CharacterSet.decimalDigits.union(CharacterSet(charactersIn: "-•@#*[>/"))
             if leadingDisallowed.contains(firstScalar) {
                 return nil
             }
@@ -78,7 +78,7 @@ public enum MessageParser {
         if candidate.unicodeScalars.contains(where: { disallowedSet.contains($0) }) {
             return nil
         }
-        if lower.contains("http") || candidate.contains("//") || nonSenderPrefixes.contains(lower) {
+        if lower.contains("http") || candidate.contains("//") || candidate.hasSuffix("/") || nonSenderPrefixes.contains(lower) {
             return nil
         }
         // Avoid clock timestamps like "14:00: ..."
@@ -205,7 +205,7 @@ public enum NotificationClassifier {
     }
 
     public static func isBotLike(title: String, parsedSender: String?) -> Bool {
-        if pureBotTitles.contains(title) {
+        if pureBotTitles.contains(title) || title.lowercased().hasPrefix("dooray!") {
             return true
         }
         if let sender = parsedSender {
@@ -238,8 +238,22 @@ public enum NotificationClassifier {
             return .bot
         }
 
-        // 3. Human messages: sender prefix -> group room, no prefix -> 1:1 DM
-        return parsedSender != nil ? .group : .dm
+        // 3. Human messages: sender prefix or group system event -> group room, else -> 1:1 DM
+        if parsedSender != nil || isGroupSystemMessage(rawBody) {
+            return .group
+        }
+        return .dm
+    }
+
+    private static func isGroupSystemMessage(_ body: String) -> Bool {
+        let markers = [
+            "님이 대화방에 ",
+            "님이 대화방에서 ",
+            "님을 초대했습니다",
+            "님이 초대되었습니다",
+            "대화방 이름을 변경",
+        ]
+        return markers.contains { body.contains($0) }
     }
 
     public static func makeNotification(
@@ -391,5 +405,121 @@ public enum ContextualSnoozeHelper {
             return "내일 \(hm)"
         }
         return String(format: "%d/%d %@", month, day, hm)
+    }
+}
+
+// MARK: - Channel & Thread Title Matching
+
+public enum ChannelTitleMatcher {
+    public static func normalize(_ title: String) -> String {
+        title
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    public static func strippingMultiTenantPrefix(_ title: String) -> String {
+        guard title.hasPrefix("["),
+              let closeBracket = title.range(of: "] ") else {
+            return title
+        }
+        let tag = title[title.index(after: title.startIndex)..<closeBracket.lowerBound]
+        guard !tag.isEmpty, tag.count <= 24 else { return title }
+        let isTenantTag = tag.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 65 && v <= 90)    // A-Z
+                || (v >= 48 && v <= 57)   // 0-9
+                || v == 45                // -
+                || v == 95                // _
+        }
+        guard isTenantTag else { return title }
+        return String(title[closeBracket.upperBound...])
+    }
+
+    public static func parentRoomTitle(fromThreadTitle title: String) -> String? {
+        guard let pipeRange = title.range(of: " | ") else { return nil }
+        let prefix = String(title[..<pipeRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return prefix.isEmpty ? nil : prefix
+    }
+
+    public static func titlesMatch(_ lhs: String, _ rhs: String) -> Bool {
+        if lhs == rhs { return true }
+        if isExactNormalizedMatch(lhs, rhs) { return true }
+        return isTruncatedPrefixMatch(lhs, rhs)
+    }
+
+    public static func lookupChannelId(
+        forTitle title: String,
+        in titleToChannelId: [String: String],
+        lastSeenAt: [String: Date] = [:]
+    ) -> String? {
+        if let exact = titleToChannelId[title] {
+            return exact
+        }
+        let normMatches = titleToChannelId.keys.filter { isExactNormalizedMatch(title, $0) }
+        if let best = bestKey(from: normMatches, lastSeenAt: lastSeenAt) {
+            return titleToChannelId[best]
+        }
+        let prefixMatches = titleToChannelId.keys.filter { isTruncatedPrefixMatch(title, $0) }
+        if let best = bestKey(from: prefixMatches, lastSeenAt: lastSeenAt) {
+            return titleToChannelId[best]
+        }
+        return nil
+    }
+
+    private static func isExactNormalizedMatch(_ lhs: String, _ rhs: String) -> Bool {
+        let normA = normalize(lhs)
+        let normB = normalize(rhs)
+        guard !normA.isEmpty, !normB.isEmpty else { return false }
+        if normA == normB { return true }
+        let strippedA = normalize(strippingMultiTenantPrefix(lhs))
+        let strippedB = normalize(strippingMultiTenantPrefix(rhs))
+        return !strippedA.isEmpty && strippedA == strippedB
+    }
+
+    private static func isTruncatedPrefixMatch(_ lhs: String, _ rhs: String) -> Bool {
+        let normA = normalize(lhs)
+        let normB = normalize(rhs)
+        guard !normA.isEmpty, !normB.isEmpty else { return false }
+        if isPairTruncatedPrefix(rawA: lhs, normA: normA, rawB: rhs, normB: normB) {
+            return true
+        }
+        let strippedRawA = strippingMultiTenantPrefix(lhs)
+        let strippedRawB = strippingMultiTenantPrefix(rhs)
+        let strippedNormA = normalize(strippedRawA)
+        let strippedNormB = normalize(strippedRawB)
+        return isPairTruncatedPrefix(
+            rawA: strippedRawA,
+            normA: strippedNormA,
+            rawB: strippedRawB,
+            normB: strippedNormB
+        )
+    }
+
+    private static func isPairTruncatedPrefix(
+        rawA: String,
+        normA: String,
+        rawB: String,
+        normB: String
+    ) -> Bool {
+        guard !normA.isEmpty, !normB.isEmpty else { return false }
+        // Never match a parent room name against a thread title ("room | body").
+        guard normA.contains(" | ") == normB.contains(" | ") else { return false }
+        let (shortRaw, shortNorm, longRaw, longNorm) = normA.utf16.count <= normB.utf16.count
+            ? (rawA, normA, rawB, normB)
+            : (rawB, normB, rawA, normA)
+        guard longRaw.utf16.count > 120 else { return false }
+        guard shortNorm.utf16.count >= 80 || shortRaw.utf16.count >= 80 else { return false }
+        return longNorm.hasPrefix(shortNorm)
+    }
+
+    private static func bestKey(from candidates: [String], lastSeenAt: [String: Date]) -> String? {
+        candidates.max { a, b in
+            let dateA = lastSeenAt[a] ?? Date.distantPast
+            let dateB = lastSeenAt[b] ?? Date.distantPast
+            if dateA != dateB { return dateA < dateB }
+            if a.utf16.count != b.utf16.count { return a.utf16.count < b.utf16.count }
+            return a < b
+        }
     }
 }

@@ -35,7 +35,9 @@ private final class StubReadSyncWatcher: ReadSyncWatcherPort {
     func stop() {}
     func setDisplaySleeping(_ sleeping: Bool) {}
     func setLowPowerMode(_ enabled: Bool) {}
-    func lookupChannelId(forTitle title: String) -> String? { titleToChannelId[title] }
+    func lookupChannelId(forTitle title: String) -> String? {
+        ChannelTitleMatcher.lookupChannelId(forTitle: title, in: titleToChannelId)
+    }
     func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date) -> Bool {
         alreadyReadHandler?(channelId, title, deliveredDate) ?? false
     }
@@ -547,5 +549,91 @@ struct BoardEngineTests {
         #expect(optEffects.contains(.executeActivation(.activateMessenger)))
         #expect(optEffects.contains(.notifyActiveCountChanged(0)))
         #expect(h.engine.snapshot.dailyHandledCount == 2)
+    }
+
+    @Test("Truncated thread title resolves thread channelId, supports backfill/read-sync, and falls back to parent room on click")
+    func threadTitleResolutionBackfillReadAndParentFallback() {
+        let fullThreadTitle = "서버 배포 도구 (DEPLOY/CI) | [릴리즈 작업 TASK-412](https://example.dooray.com/task/412)에서 배포 전 검증이 정상적으로 완료되었는지 담당자 확인 요청드립니다. 추가 세부 내역이 이어지는 매우 긴 글타래 제목입니다."
+        let truncatedTitle = String(fullThreadTitle.prefix(128))
+        let parentRoomTitle = "서버 배포 도구 (DEPLOY/CI)"
+
+        // 1. Cached full thread title resolves truncated 128-char notification at ingestion + click
+        let workspace = StubWorkspace()
+        workspace.isRunning = true
+        let readSync = StubReadSyncWatcher()
+        readSync.activeChannelId = "9999"
+        let cachedSettings = SettingsSnapshot(
+            mentionKeywords: ["@김개발"],
+            cachedTitleToChannelId: [
+                parentRoomTitle: "100100",
+                fullThreadTitle: "200200",
+            ],
+            doorayMemberId: "123456",
+            useDeepLinkOnCardClick: true
+        )
+        let h = makeHarness(settings: cachedSettings, workspace: workspace, readSyncWatcher: readSync)
+        let now = h.clock.now()
+        let threadNotif = makeNotif(recId: 80, title: truncatedTitle, body: "박리드: 확인했습니다", deliveredDate: now, channelId: nil)
+        h.engine.showBatch([threadNotif], bypassFilter: false)
+
+        let card1 = h.engine.snapshot.cards.first!
+        #expect(card1.channelId == "200200")
+        let clickEffects1 = h.engine.activateCard(cardId: card1.id, optionPressed: false)
+        let expectedThreadURL = URL(string: "dooray-messenger-pubo://example.dooray.com/messenger/channel/200200?memberId=123456")!
+        #expect(clickEffects1 == [.executeActivation(.openDeepLink(expectedThreadURL))])
+
+        // 2. Unknown thread at ingestion: backfillChannelId & markChannelRead match truncated card title
+        let h2 = makeHarness(
+            settings: SettingsSnapshot(
+                mentionKeywords: ["@김개발"],
+                cachedTitleToChannelId: [parentRoomTitle: "100100"],
+                doorayMemberId: "123456",
+                useDeepLinkOnCardClick: true
+            ),
+            workspace: workspace,
+            readSyncWatcher: readSync
+        )
+        let unmappedThread = makeNotif(recId: 81, title: truncatedTitle, body: "박리드: 아직 캐시 전", deliveredDate: now, channelId: nil)
+        h2.engine.showBatch([unmappedThread], bypassFilter: false)
+        let card2 = h2.engine.snapshot.cards.first!
+        #expect(card2.channelId == nil)
+
+        // Parent room fallback on click WITHOUT mutating card.channelId
+        let fallbackEffects = h2.engine.activateCard(cardId: card2.id, optionPressed: false)
+        let expectedParentURL = URL(string: "dooray-messenger-pubo://example.dooray.com/messenger/channel/100100?memberId=123456")!
+        #expect(fallbackEffects == [.executeActivation(.openDeepLink(expectedParentURL))])
+        #expect(h2.engine.snapshot.cards.first?.channelId == nil)
+
+        // Reading parent room must NOT dismiss unmapped thread card
+        h2.engine.markChannelRead(channelId: "100100", knownTitles: [parentRoomTitle])
+        #expect(h2.engine.snapshot.cards.count == 1)
+
+        // Backfill with full 220-char title attaches real thread channelId, and markChannelRead dismisses it
+        let (backfilled, _) = h2.engine.backfillChannelId(title: fullThreadTitle, channelId: "200200")
+        #expect(backfilled.count == 1)
+        #expect(h2.engine.snapshot.cards.first?.channelId == "200200")
+        let postBackfillEffects = h2.engine.activateCard(cardId: card2.id, optionPressed: false)
+        #expect(postBackfillEffects == [.executeActivation(.openDeepLink(expectedThreadURL))])
+
+        h2.engine.markChannelRead(channelId: "200200", knownTitles: [fullThreadTitle])
+        #expect(h2.engine.snapshot.cards.isEmpty)
+
+        // 3. Late-populated readSyncWatcher lookup on click without backfill
+        let readSync3 = StubReadSyncWatcher()
+        readSync3.activeChannelId = "9999"
+        let h3 = makeHarness(
+            settings: SettingsSnapshot(doorayMemberId: "123456", useDeepLinkOnCardClick: true),
+            workspace: workspace,
+            readSyncWatcher: readSync3
+        )
+        let lateThread = makeNotif(recId: 82, title: truncatedTitle, body: "박리드: 지연 매핑", deliveredDate: now, channelId: nil)
+        h3.engine.showBatch([lateThread], bypassFilter: false)
+        let card3 = h3.engine.snapshot.cards.first!
+        #expect(card3.channelId == nil)
+
+        readSync3.titleToChannelId[fullThreadTitle] = "200200"
+        let lateClickEffects = h3.engine.activateCard(cardId: card3.id, optionPressed: false)
+        #expect(lateClickEffects == [.executeActivation(.openDeepLink(expectedThreadURL))])
+        #expect(h3.engine.snapshot.cards.first?.channelId == "200200")
     }
 }

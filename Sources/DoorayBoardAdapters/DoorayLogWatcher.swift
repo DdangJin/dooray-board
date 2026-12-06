@@ -158,13 +158,21 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     public func lookupChannelId(forTitle title: String) -> String? {
         mapLock.lock()
         defer { mapLock.unlock() }
-        return titleToChannelId[title]
+        return lookupChannelIdLocked(forTitle: title)
+    }
+
+    private func lookupChannelIdLocked(forTitle title: String) -> String? {
+        ChannelTitleMatcher.lookupChannelId(
+            forTitle: title,
+            in: titleToChannelId,
+            lastSeenAt: titleLastSeenAt
+        )
     }
 
     public func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date) -> Bool {
         mapLock.lock()
         let allRead = lastAllReadAt
-        let resolvedChId = (channelId?.isEmpty == false) ? channelId : titleToChannelId[title]
+        let resolvedChId = (channelId?.isEmpty == false) ? channelId : lookupChannelIdLocked(forTitle: title)
         let channelRead = resolvedChId.flatMap { lastReadAtByChannel[$0] }
         mapLock.unlock()
 

@@ -332,4 +332,39 @@ struct DoorayLogWatcherTests {
             #expect(watcher.isAlreadyRead(channelId: "80205", title: "없는방", deliveredDate: clock.now()))
         }
     }
+
+    @Test("Truncated 128-char thread title resolves thread channelId and read-suppression instead of parent room")
+    func truncatedThreadTitleLookupAndReadSuppression() throws {
+        try withTempDirectory { dir in
+            let logPath = dir.appendingPathComponent("log.log").path
+            FileManager.default.createFile(atPath: logPath, contents: Data())
+
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path,
+                logFilePath: logPath,
+                clock: clock,
+                scheduler: scheduler,
+                callbackQueue: nil
+            )
+            watcher.seedForTesting()
+
+            let parentRoom = "서버 배포 도구 (DEPLOY/CI)"
+            let fullThreadTitle = "서버 배포 도구 (DEPLOY/CI) | [릴리즈 작업 TASK-412](https://example.dooray.com/task/412)에서 배포 전 검증이 정상적으로 완료되었는지 담당자 확인 요청드립니다. 추가 세부 내역이 이어지는 매우 긴 글타래 제목입니다."
+            let truncated128 = String(fullThreadTitle.prefix(128))
+
+            try append("[info] 노티 :: {\"channelId\":\"9001000000000001001\",\"title\":\"\(parentRoom)\"}\n", to: logPath)
+            try append("[info] 노티 :: {\"channelId\":\"9001000000000002002\",\"title\":\"\(fullThreadTitle)\"}\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+
+            #expect(watcher.lookupChannelId(forTitle: truncated128) == "9001000000000002002")
+            #expect(watcher.lookupChannelId(forTitle: parentRoom) == "9001000000000001001")
+
+            try append("[info] TenantDataStore.data :: Set\n\"\" -> \"9001000000000002002\"\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+            #expect(watcher.isAlreadyRead(channelId: nil, title: truncated128, deliveredDate: clock.now()))
+            #expect(!watcher.isAlreadyRead(channelId: nil, title: parentRoom, deliveredDate: clock.now()))
+        }
+    }
 }

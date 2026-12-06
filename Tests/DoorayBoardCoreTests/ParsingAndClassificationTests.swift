@@ -183,4 +183,127 @@ struct ParsingAndClassificationTests {
         let weekendSat = try #require(cal.date(from: DateComponents(year: 2026, month: 12, day: 5, hour: 12, minute: 0)))
         #expect(QuietHoursOption.weekdays9to18.isQuiet(at: weekendSat, calendar: cal))
     }
+
+    // MARK: - §1.5 ChannelTitleMatcher (Thread & Truncated Title Resolution)
+
+    @Test("ChannelTitleMatcher matches normalized, multi-tenant, and truncated thread titles safely")
+    func channelTitleMatcherBehavior() {
+        let fullThread = "서버 배포 도구 (DEPLOY/CI) | [릴리즈 작업 TASK-412](https://example.dooray.com/task/412)에서 배포 전 검증이 정상적으로 완료되었는지 담당자 확인 요청드립니다. 추가 확인 사항 포함 긴 글타래 본문 요약입니다."
+        #expect(fullThread.utf16.count > 128)
+        let truncated128 = String(fullThread.prefix(128))
+        let parentRoom = "서버 배포 도구 (DEPLOY/CI)"
+
+        #expect(ChannelTitleMatcher.titlesMatch(fullThread, fullThread))
+        #expect(ChannelTitleMatcher.titlesMatch("방 | 첫줄\n둘째줄", "방 | 첫줄   둘째줄"))
+        #expect(ChannelTitleMatcher.titlesMatch("[DEMO] 방 | 내용", "방 | 내용"))
+        #expect(ChannelTitleMatcher.titlesMatch(truncated128, fullThread))
+        #expect(ChannelTitleMatcher.titlesMatch("[DEMO] " + truncated128, fullThread))
+
+        // Safety guards: parent room must never match thread, and two short distinct threads must not match
+        #expect(!ChannelTitleMatcher.titlesMatch(parentRoom, fullThread))
+        #expect(!ChannelTitleMatcher.titlesMatch("방 | 메시지A", "방 | 메시지B"))
+
+        #expect(ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: fullThread) == parentRoom)
+        #expect(ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: parentRoom) == nil)
+
+        let map: [String: String] = [
+            parentRoom: "100100",
+            fullThread: "200200",
+        ]
+        #expect(ChannelTitleMatcher.lookupChannelId(forTitle: truncated128, in: map) == "200200")
+        #expect(ChannelTitleMatcher.lookupChannelId(forTitle: parentRoom, in: map) == "100100")
+    }
+
+    @Test("MessageParser allows internal slash in sender names while rejecting paths, URLs, and dates; classifier avoids false DM")
+    func slashSendersGroupSystemMessagesAndDoorayBotTitles() {
+        // Internal '/' in sender prefix -> group chat, NOT DM
+        let devOpsParsed = MessageParser.parse(body: "DEV/OPS: 정기 점검이 완료되었습니다")
+        #expect(devOpsParsed.sender == "DEV/OPS")
+        #expect(devOpsParsed.cleanBody == "정기 점검이 완료되었습니다")
+        #expect(
+            NotificationClassifier.classify(
+                title: "DEV/OPS",
+                rawBody: devOpsParsed.cleanBody,
+                parsedSender: devOpsParsed.sender,
+                rule: MentionRule()
+            ) == .group
+        )
+
+        let deptParsed = MessageParser.parse(body: "김개발/플랫폼팀: 배포 완료했습니다")
+        #expect(deptParsed.sender == "김개발/플랫폼팀")
+        #expect(deptParsed.cleanBody == "배포 완료했습니다")
+        #expect(
+            NotificationClassifier.classify(
+                title: "플랫폼팀",
+                rawBody: deptParsed.cleanBody,
+                parsedSender: deptParsed.sender,
+                rule: MentionRule()
+            ) == .group
+        )
+
+        let cicdParsed = MessageParser.parse(body: "CI/CD: 파이프라인 완료")
+        #expect(cicdParsed.sender == "CI/CD")
+        #expect(
+            NotificationClassifier.classify(
+                title: "릴리즈방",
+                rawBody: cicdParsed.cleanBody,
+                parsedSender: cicdParsed.sender,
+                rule: MentionRule()
+            ) == .group
+        )
+
+        // Reject invalid slash prefixes
+        #expect(MessageParser.parse(body: "/usr/bin: not found").sender == nil)
+        #expect(MessageParser.parse(body: "https://example.dooray.com: 443").sender == nil)
+        #expect(MessageParser.parse(body: "ftp://host: ok").sender == nil)
+        #expect(MessageParser.parse(body: "12/06: 회의 일정").sender == nil)
+        #expect(MessageParser.parse(body: "2026/12/06: 배포").sender == nil)
+        #expect(MessageParser.parse(body: "foo/: bar").sender == nil)
+
+        // Group room Korean system events without sender prefix -> .group
+        #expect(
+            NotificationClassifier.classify(
+                title: "플랫폼 개발방",
+                rawBody: "김개발님이 대화방에 입장했습니다",
+                parsedSender: nil,
+                rule: MentionRule()
+            ) == .group
+        )
+        #expect(
+            NotificationClassifier.classify(
+                title: "플랫폼 개발방",
+                rawBody: "박리드님이 이디자인님을 초대했습니다",
+                parsedSender: nil,
+                rule: MentionRule()
+            ) == .group
+        )
+
+        // Dooray! bot titles without sender prefix -> .bot
+        #expect(
+            NotificationClassifier.classify(
+                title: "Dooray! 업무",
+                rawBody: "새 댓글이 등록되었습니다",
+                parsedSender: nil,
+                rule: MentionRule()
+            ) == .bot
+        )
+        #expect(
+            NotificationClassifier.classify(
+                title: "Dooray! 메일",
+                rawBody: "새 메일이 도착했습니다",
+                parsedSender: nil,
+                rule: MentionRule()
+            ) == .bot
+        )
+
+        // Real 1:1 DM stays .dm
+        #expect(
+            NotificationClassifier.classify(
+                title: "이디자인",
+                rawBody: "잠시 통화 가능하신가요?",
+                parsedSender: nil,
+                rule: MentionRule()
+            ) == .dm
+        )
+    }
 }

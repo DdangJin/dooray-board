@@ -688,7 +688,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         var boardUpdated = false
 
         for i in _snapshot.cards.indices where !_snapshot.cards[i].containsOnlyTest {
-            if _snapshot.cards[i].channelId == nil && _snapshot.cards[i].title == title {
+            if _snapshot.cards[i].channelId == nil && ChannelTitleMatcher.titlesMatch(_snapshot.cards[i].title, title) {
                 _snapshot.cards[i].channelId = channelId
                 for j in _snapshot.cards[i].messages.indices where _snapshot.cards[i].messages[j].channelId == nil {
                     _snapshot.cards[i].messages[j].channelId = channelId
@@ -699,7 +699,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         }
 
         for i in _snapshot.snoozedCards.indices where !_snapshot.snoozedCards[i].card.containsOnlyTest {
-            if _snapshot.snoozedCards[i].card.channelId == nil && _snapshot.snoozedCards[i].card.title == title {
+            if _snapshot.snoozedCards[i].card.channelId == nil && ChannelTitleMatcher.titlesMatch(_snapshot.snoozedCards[i].card.title, title) {
                 _snapshot.snoozedCards[i].card.channelId = channelId
                 for j in _snapshot.snoozedCards[i].card.messages.indices where _snapshot.snoozedCards[i].card.messages[j].channelId == nil {
                     _snapshot.snoozedCards[i].card.messages[j].channelId = channelId
@@ -709,13 +709,13 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         }
 
         for i in bannerNotifications.indices where !bannerNotifications[i].isTest {
-            if bannerNotifications[i].channelId == nil && bannerNotifications[i].title == title {
+            if bannerNotifications[i].channelId == nil && ChannelTitleMatcher.titlesMatch(bannerNotifications[i].title, title) {
                 bannerNotifications[i].channelId = channelId
                 backfilled.append(bannerNotifications[i])
             }
         }
 
-        if var latest = latestNotification, !latest.isTest, latest.channelId == nil, latest.title == title {
+        if var latest = latestNotification, !latest.isTest, latest.channelId == nil, ChannelTitleMatcher.titlesMatch(latest.title, title) {
             latest.channelId = channelId
             latestNotification = latest
         }
@@ -866,9 +866,12 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
+        let matchesKnownTitle: (String) -> Bool = { cardTitle in
+            knownTitles.contains(where: { ChannelTitleMatcher.titlesMatch(cardTitle, $0) })
+        }
         let matchesCard: (ChannelCard) -> Bool = { card in
             card.channelId == channelId
-                || (card.channelId == nil && !card.containsOnlyTest && knownTitles.contains(card.title))
+                || (card.channelId == nil && !card.containsOnlyTest && matchesKnownTitle(card.title))
         }
 
         let removedCards = _snapshot.cards.filter(matchesCard)
@@ -887,21 +890,18 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         _snapshot.snoozedCards.removeAll { matchesCard($0.card) }
         let removedSnoozed = beforeSnoozed - _snapshot.snoozedCards.count
 
-        let matchingBanners = bannerNotifications.filter { notif in
+        let matchesNotification: (DoorayNotification) -> Bool = { notif in
             notif.channelId == channelId
-                || (notif.channelId == nil && !notif.isTest && knownTitles.contains(notif.title))
+                || (notif.channelId == nil && !notif.isTest && matchesKnownTitle(notif.title))
         }
+        let matchingBanners = bannerNotifications.filter(matchesNotification)
         if !matchingBanners.isEmpty {
             recordHandledMessagesLocked(matchingBanners)
-            bannerNotifications.removeAll { notif in
-                notif.channelId == channelId
-                    || (notif.channelId == nil && !notif.isTest && knownTitles.contains(notif.title))
-            }
+            bannerNotifications.removeAll(where: matchesNotification)
         }
 
         pendingFilteredForEnrichment = pendingFilteredForEnrichment.filter { _, notif in
-            !(notif.channelId == channelId
-                || (notif.channelId == nil && !notif.isTest && knownTitles.contains(notif.title)))
+            !matchesNotification(notif)
         }
 
         var effects: [BoardEffect] = []
@@ -1169,18 +1169,39 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
     private func activateCardLocked(cardId: UUID, optionPressed: Bool) -> [BoardEffect] {
         let settings = settingsStore.load()
-        let channelId: String?
+        var channelId: String?
+        let cardTitle: String
         var dismissedBanner = false
 
-        if let card = _snapshot.cards.first(where: { $0.id == cardId }) {
-            channelId = card.channelId
+        if let cardIdx = _snapshot.cards.firstIndex(where: { $0.id == cardId }) {
+            cardTitle = _snapshot.cards[cardIdx].title
+            channelId = _snapshot.cards[cardIdx].channelId
+            if channelId == nil, let resolved = lookupChannelIdForTitleLocked(cardTitle, settings: settings) {
+                channelId = resolved
+                _snapshot.cards[cardIdx].channelId = resolved
+                for j in _snapshot.cards[cardIdx].messages.indices where _snapshot.cards[cardIdx].messages[j].channelId == nil {
+                    _snapshot.cards[cardIdx].messages[j].channelId = resolved
+                }
+            }
         } else if let bIdx = bannerNotifications.firstIndex(where: { $0.id == cardId }) {
             let banner = bannerNotifications.remove(at: bIdx)
-            channelId = banner.channelId
+            cardTitle = banner.title
+            channelId = banner.channelId ?? lookupChannelIdForTitleLocked(cardTitle, settings: settings)
             recordHandledMessagesLocked([banner])
             dismissedBanner = true
         } else {
             return []
+        }
+
+        var navChannelId = channelId
+        if navChannelId == nil, let parentTitle = ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: cardTitle) {
+            navChannelId = lookupChannelIdForTitleLocked(parentTitle, settings: settings)
+            if navChannelId == nil {
+                let strippedParent = ChannelTitleMatcher.strippingMultiTenantPrefix(parentTitle)
+                if strippedParent != parentTitle {
+                    navChannelId = lookupChannelIdForTitleLocked(strippedParent, settings: settings)
+                }
+            }
         }
 
         let isRunning = workspace?.isDoorayMessengerRunning() ?? true
@@ -1191,15 +1212,17 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
         let action: ActivationAction
         if Self.shouldUseDeepLink(
-            channelId: channelId,
+            channelId: navChannelId,
             activeChannelId: activeCh,
             isDoorayRunning: isRunning,
             preferDeepLink: settings.useDeepLinkOnCardClick,
             optionPressed: optionPressed
-        ), let url = deepLinkResolver?.buildChannelURL(channelId: channelId, memberId: memberId) {
+        ), let url = deepLinkResolver?.buildChannelURL(channelId: navChannelId, memberId: memberId) {
             action = .openDeepLink(url)
+            logger?.log("[activate] action=deepLink hasChannelId=\(navChannelId != nil) parentFallback=\(channelId == nil && navChannelId != nil)")
         } else {
             action = .activateMessenger
+            logger?.log("[activate] action=activateMessenger hasChannelId=\(navChannelId != nil) activeMatch=\(activeCh != nil && activeCh == navChannelId)")
         }
 
         var effects: [BoardEffect] = [.executeActivation(action)]
@@ -1399,10 +1422,14 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     private func resolveChannelIdIfMissingLocked(_ notification: DoorayNotification, settings: SettingsSnapshot) -> DoorayNotification {
         var copy = notification
         if copy.channelId == nil {
-            copy.channelId = readSyncWatcher?.lookupChannelId(forTitle: copy.title)
-                ?? settings.cachedTitleToChannelId[copy.title]
+            copy.channelId = lookupChannelIdForTitleLocked(copy.title, settings: settings)
         }
         return copy
+    }
+
+    private func lookupChannelIdForTitleLocked(_ title: String, settings: SettingsSnapshot) -> String? {
+        readSyncWatcher?.lookupChannelId(forTitle: title)
+            ?? ChannelTitleMatcher.lookupChannelId(forTitle: title, in: settings.cachedTitleToChannelId)
     }
 
     private func canQueueForMentionPromotionLocked(_ item: DoorayNotification, settings: SettingsSnapshot) -> Bool {
