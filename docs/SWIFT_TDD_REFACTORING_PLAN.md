@@ -1,5 +1,7 @@
 # DoorayBoard Swift 네이티브 유지 + Full TDD 리팩터링 3단계 실행 계획
 
+> **상태: 완료** — Stage 1(ADR·용어집 확정) → Stage 2(PoC·경계 동결·TDD 하네스·매트릭스) → Stage 3(Wave 1 병렬 TDD · Wave 2 앱 조립 · Wave 3 패리티 172/172 감사, SwiftPM 85개 테스트 통과, 실기 배포·서명·TCC·RSS 검증 및 `main` 머지) 전 단계가 완료되었습니다. ([`docs/PARITY_MATRIX.md`](PARITY_MATRIX.md) 참고)
+
 ## 1. 개요 & 3단계 로드맵
 
 - **목적**: DoorayBoard(`v1.9.1`)의 macOS 네이티브 강점(저메모리, 포커스 비탈취 `NSPanel`, macOS 1급 API, TCC·로컬 코드 서명 안정성)을 그대로 유지하면서, 기존 구조를 **Full TDD 친화적인 모듈형 Swift 아키텍처**로 개선하기 위해 작업을 3개의 독립 단계(`/grill-with-docs` → `/boost` → `/teamwork`)로 나누어 순차 실행합니다.

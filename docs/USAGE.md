@@ -10,7 +10,7 @@
 
 ### 요구 사항
 - **macOS 14.0** 이상
-- **Xcode Command Line Tools** (`swiftc` 포함 — 미설치 시 `xcode-select --install`)
+- **Xcode Command Line Tools** (`swift` / SwiftPM 포함 — 미설치 시 `xcode-select --install`)
 - **Dooray Messenger** (`/Applications/Dooray Messenger.app`)
 
 ### 설치 명령 (일반 사용자 권한으로 실행)

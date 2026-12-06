@@ -23,7 +23,7 @@
 - **전력 효율 · 저전력 모드 · 방해 금지 스케줄 · OLED 눈부심/번인 방지**: 디스플레이 잠자기(`screensDidSleep`), 창 가림(`occlusionState`), **macOS 저전력 모드(`Low Power Mode`)** 및 메모리 압박 이벤트를 감지해 폴링 주기와 애니메이션·픽셀 시프트·메모리 캐시를 자동 절전하며, 평일 근무 시간 외/야간 방해 금지 스케줄, `15분 / 30분 / 1시간` 스누즈, 자동 만료(P1·고정 카드 유지), **대기 화면 어둡게**(순수 블랙 배경 + 어두운 헤더 + 1분 주기 미세 픽셀 시프트), 일일 요약(`오늘 확인한 알림 N건`), 글자 크기·배경 투명도, macOS **동작 줄이기/대비 증가/투명도 줄이기**와 **VoiceOver(`NSAccessibilityGroup`)**를 지원합니다.
 - **읽으면 자동으로 사라짐**: Dooray Messenger에서 해당 대화방을 열어 읽으면 보드 카드도 즉시 정리되며, 이미 읽은 뒤 늦게 도착하는 macOS 지연 알림도 자동 필터링합니다.
 - **보조 모니터 분리 중에도 누락 없음**: 대상 모니터가 잠깐 분리되어도 새 알림을 안전하게 보관했다가 다시 연결하면 `displayId` 기준으로 정확한 모니터에 즉시 복원합니다.
-- **가벼운 제로 디펜던시 Swift 앱**: 외부 라이브러리나 Electron 없이 역할별 9개 모듈(`Sources/*.swift`)로 정리된 `AppKit` + `Carbon` + `SQLite3` 코드를 `swiftc`로 직접 컴파일합니다.
+- **가벼운 제로 디펜던시 SwiftPM 앱**: 외부 라이브러리나 Electron 없이 [`Package.swift`](Package.swift) 기준 5개 SwiftPM 타깃(`DoorayBoardCore`, `DoorayBoardAdapters`, `DoorayBoardUI`, `DoorayBoard`, `DoorayBoardScreenshots`)으로 분리된 순수 `Foundation` + `AppKit` + `Carbon` + `SQLite3` 앱입니다.
 
 ---
 
@@ -92,7 +92,7 @@ DoorayBoard는 Dooray Messenger의 로컬 세션을 안전하게(메모리 전�
 ## 요구 사항
 
 - macOS 14.0 이상
-- Swift 컴파일러 (`swiftc`, Xcode Command Line Tools)
+- Swift 6 툴체인 (`swift` / SwiftPM, Xcode Command Line Tools)
 - `/Applications/Dooray Messenger.app`
 
 ---
@@ -122,14 +122,16 @@ cd dooray-board
 ## 문서 & 프로젝트 구조
 
 - **상세 가이드**: [사용 가이드 (docs/USAGE.md)](docs/USAGE.md) — 권한 설정 팁, 기본 모니터 배너 끄기, CLI 옵션, 문제 해결, 제거 방법
-- **기술 문서**: [아키텍처 & 보안 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) — 데이터 흐름, 분류 규칙, 포커스 비탈취·쿠키 보안 원칙
+- **기술 문서**: [아키텍처 & 보안 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md) — SwiftPM 5-타깃 구조, 데이터 흐름, 분류 규칙, 포커스 비탈취·쿠키 보안 원칙
+- **도메인 용어 & 의사결정**: [도메인 용어집 (GLOSSARY.md)](GLOSSARY.md) · [아키텍처 결정 기록 (docs/adr/)](docs/adr)
 
 | 파일 / 경로 | 역할 |
 |---|---|
-| [`Sources/`](Sources) | 외부 의존성 없는 9개 Swift 모듈 (`Preferences`, `Models`, `Watchers`, `AttachmentEnricher`, `BannerUI`, `BoardUI`, `ToastManager`, `AppDelegate`, `main`) |
-| [`Tests/DoorayBoardTests.swift`](Tests/DoorayBoardTests.swift) | 파싱·분류·보안·보류 상태 머신·레이아웃·라이트모드·VoiceOver 및 워처(`UserNotedWatcher`·`DoorayLogWatcher`·쿠키/첨부 매칭) TDD 회귀 테스트 (135 assertions) & 1920×1080 스크린샷 렌더러 |
-| [`test.sh`](test.sh) | 셸 문법 검사, `-warnings-as-errors` 타입체크, 자동 회귀 테스트 실행 & 정적 불변 검증 |
-| [`build.sh`](build.sh) | `swiftc -O` 컴파일(`-framework Carbon`), 번들 생성, 코드 서명, LaunchServices 갱신 |
+| [`Package.swift`](Package.swift) | 외부 의존성 0개(`dependencies: []`) SwiftPM 매니페스트 (`DoorayBoardCore` Swift 6 엄격 동시성) |
+| [`Sources/`](Sources) | 포트/어댑터 5개 타깃 (`DoorayBoardCore`, `DoorayBoardAdapters`, `DoorayBoardUI`, `DoorayBoard`, `DoorayBoardScreenshots`) |
+| [`Tests/`](Tests) | 3개 SwiftPM Full TDD 스위트 (`DoorayBoardCoreTests`, `DoorayBoardAdaptersTests`, `DoorayBoardUITests` — 총 85개 테스트, Swift Testing + 오프스크린 AppKit XCTest) |
+| [`test.sh`](test.sh) | 셸 문법 검사, `-warnings-as-errors` SwiftPM 빌드, Full TDD 스위트 실행 & 10개 정적·아키텍처 불변 검증 |
+| [`build.sh`](build.sh) | `swift build -c release -Xswiftc -warnings-as-errors` 컴파일, 번들 생성, 코드 서명, LaunchServices 갱신 |
 | [`setup-signing-cert.sh`](setup-signing-cert.sh) | 로컬 서명 인증서(`DoorayBoard Local Signer`) 1회 생성 |
 | [`install-launchagent.sh`](install-launchagent.sh) | `LaunchAgents` 등록 및 시작/재시작 |
 | [`uninstall.sh`](uninstall.sh) | LaunchAgent 및 앱 번들 제거 |
