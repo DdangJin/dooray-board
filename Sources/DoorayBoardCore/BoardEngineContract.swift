@@ -54,6 +54,7 @@ public enum ActivationAction: Equatable, Sendable {
 public enum BoardEffect: Equatable, Sendable {
     case renderBoard(BoardSnapshot)
     case showBanner(DoorayNotification)
+    case dismissBanner(UUID)
     case dismissAllBanners
     case requestAttachmentEnrichment(notification: DoorayNotification, channelId: String)
     case executeActivation(ActivationAction)

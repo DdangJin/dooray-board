@@ -779,4 +779,79 @@ final class BannerAndBoardUITests: XCTestCase {
         let ctaRect = standbyContainer.convert(ctaBtn.bounds, from: ctaBtn)
         XCTAssertEqual(ctaRect.midX, 600, accuracy: 1.0)
     }
+
+    // Step 2 audit: banner mode lock->unlock, relayoutIfNeeded must not open board, and .dismissBanner removes single banner
+    func testOverlayCoordinatorBannerLockUnlockRelayoutAndSingleDismiss() {
+        let now = Date()
+        let screenDescriptor = DisplayDescriptor(
+            displayId: 2,
+            name: "Offscreen Board",
+            frame: DisplayRect(x: -5000, y: -5000, width: 1280, height: 800),
+            visibleFrame: DisplayRect(x: -5000, y: -5000, width: 1280, height: 775),
+            isPrimary: true
+        )
+        let settings = SettingsSnapshot(
+            displayMode: .banner,
+            targetDisplayName: "Offscreen Board",
+            targetDisplayId: 2,
+            bannerPosition: .bottomRight
+        )
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { [screenDescriptor] },
+            settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            snoozeOptionsProvider: { [] },
+            nowProvider: { now }
+        )
+        defer { coordinator.stop() }
+
+        let n1 = DoorayNotification(
+            recId: 201,
+            title: "김개발",
+            subtitle: nil,
+            body: "잠금 전 배너",
+            sender: nil,
+            cleanBody: "잠금 전 배너",
+            priority: .dm,
+            deliveredDate: now,
+            isTest: true,
+            channelId: "101"
+        )
+        let n2 = DoorayNotification(
+            recId: 202,
+            title: "이디자인",
+            subtitle: nil,
+            body: "잠금 해제 후 배너",
+            sender: nil,
+            cleanBody: "잠금 해제 후 배너",
+            priority: .dm,
+            deliveredDate: now.addingTimeInterval(1),
+            isTest: true,
+            channelId: "102"
+        )
+
+        coordinator.apply([.showBanner(n1)])
+        XCTAssertEqual(coordinator.activeBannerCount, 1)
+
+        // relayoutIfNeeded in banner mode must NOT open DedicatedBoardPanel or wipe banners
+        coordinator.relayoutIfNeeded()
+        XCTAssertNil(coordinator.boardPanelForTesting)
+        XCTAssertEqual(coordinator.activeBannerCount, 1)
+
+        // Simulate engine setScreenLocked(true) emitting .renderBoard with isScreenLocked = true
+        coordinator.setScreenLocked(true)
+        coordinator.apply([.dismissAllBanners, .notifyActiveCountChanged(0), .renderBoard(BoardSnapshot(displayMode: .banner, isScreenLocked: true))])
+        XCTAssertEqual(coordinator.activeBannerCount, 0)
+
+        // Unlocking in banner mode must clear snapshot lock state so subsequent banners render
+        coordinator.setScreenLocked(false)
+        coordinator.apply([.showBanner(n1), .showBanner(n2)])
+        XCTAssertEqual(coordinator.activeBannerCount, 2)
+        XCTAssertNil(coordinator.boardPanelForTesting)
+
+        // .dismissBanner dismisses only matching banner
+        coordinator.apply([.dismissBanner(n1.id)])
+        XCTAssertEqual(coordinator.activeBannerCount, 1)
+        XCTAssertEqual(coordinator.activeBannerPanelsForTesting.first?.notification.id, n2.id)
+    }
 }

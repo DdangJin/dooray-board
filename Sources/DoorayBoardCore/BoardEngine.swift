@@ -954,6 +954,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             _snapshot.highlightedCardId = nil
             _snapshot.pulseHighPriority = false
             logger?.log("[board] auto-dismissed \(removedBoard) read group(s) for channel \(channelId) (remaining=\(_snapshot.cards.count))")
+            for removedBanner in matchingBanners {
+                effects.append(.dismissBanner(removedBanner.id))
+            }
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
             if settingsStore.load().displayMode == .dedicatedBoard {
                 effects.append(.renderBoard(_snapshot))
@@ -1013,11 +1016,19 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             sortAndCapCardsLocked()
             _snapshot.highlightedCardId = nil
             _snapshot.pulseHighPriority = false
+            let mode = settingsStore.load().displayMode
+            if mode != .dedicatedBoard || !matchingBanners.isEmpty {
+                if bannerNotifications.isEmpty {
+                    effects.append(.dismissAllBanners)
+                } else {
+                    for removedBanner in matchingBanners {
+                        effects.append(.dismissBanner(removedBanner.id))
+                    }
+                }
+            }
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
-            if settingsStore.load().displayMode == .dedicatedBoard {
+            if mode == .dedicatedBoard {
                 effects.append(.renderBoard(_snapshot))
-            } else if !matchingBanners.isEmpty && bannerNotifications.isEmpty {
-                effects.append(.dismissAllBanners)
             }
         }
         return effects
@@ -1035,6 +1046,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         _snapshot.snoozedCards.removeAll { $0.card.title == title }
         let snoozedChanged = _snapshot.snoozedCards.count != beforeSnoozed
 
+        let removedBanners = bannerNotifications.filter { $0.title == title }
         bannerNotifications.removeAll { $0.title == title }
         pendingFilteredForEnrichment = pendingFilteredForEnrichment.filter { $0.value.title != title }
         pendingFilteredOrder.removeAll { pendingFilteredForEnrichment[$0] == nil }
@@ -1046,6 +1058,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         if snoozedChanged {
             let nextWake = rescheduleSnoozeWakeLocked()
             effects.append(.scheduleNextSnoozeWake(at: nextWake))
+        }
+        for removedBanner in removedBanners {
+            effects.append(.dismissBanner(removedBanner.id))
         }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         effects.append(.renderBoard(_snapshot))
@@ -1106,10 +1121,12 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 effects.append(.scheduleNextSnoozeWake(at: nextWake))
             }
 
-            let beforeBanners = bannerNotifications.count
-            bannerNotifications.removeAll { !$0.priority.isHighPriority && !$0.isTest }
-            if beforeBanners > 0 && bannerNotifications.isEmpty {
-                effects.append(.dismissAllBanners)
+            let removedBanners = bannerNotifications.filter { !$0.priority.isHighPriority && !$0.isTest }
+            if !removedBanners.isEmpty {
+                bannerNotifications.removeAll { !$0.priority.isHighPriority && !$0.isTest }
+                for removedBanner in removedBanners {
+                    effects.append(.dismissBanner(removedBanner.id))
+                }
             }
         }
 
@@ -1140,10 +1157,30 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 )
             }
         }
+        var changedBannerIds: Set<UUID> = []
         for bIdx in bannerNotifications.indices {
-            bannerNotifications[bIdx] = reclassifyNotification(bannerNotifications[bIdx], rule: rule)
+            let oldPriority = bannerNotifications[bIdx].priority
+            let updated = reclassifyNotification(bannerNotifications[bIdx], rule: rule)
+            bannerNotifications[bIdx] = updated
+            if updated.priority != oldPriority {
+                changedBannerIds.insert(updated.id)
+            }
         }
-        return applyFilterChangesLocked()
+        for hIdx in _snapshot.dismissedHistory.indices {
+            for mIdx in _snapshot.dismissedHistory[hIdx].messages.indices {
+                _snapshot.dismissedHistory[hIdx].messages[mIdx] = reclassifyNotification(
+                    _snapshot.dismissedHistory[hIdx].messages[mIdx],
+                    rule: rule
+                )
+            }
+        }
+        var effects = applyFilterChangesLocked()
+        if !_snapshot.isScreenLocked {
+            for banner in bannerNotifications where changedBannerIds.contains(banner.id) {
+                effects.append(.showBanner(banner))
+            }
+        }
+        return effects
     }
 
     @discardableResult
@@ -1291,6 +1328,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
         var effects: [BoardEffect] = [.executeActivation(action)]
         if dismissedBanner {
+            effects.append(.dismissBanner(cardId))
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
         }
         return effects
@@ -1324,6 +1362,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         if let bIdx = bannerNotifications.firstIndex(where: { $0.id == cardId }) {
             let banner = bannerNotifications.remove(at: bIdx)
             recordHandledMessagesLocked([banner])
+            effects.append(.dismissBanner(cardId))
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
         }
         return effects
@@ -1413,8 +1452,14 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         _snapshot.isScreenLocked = locked
 
         if locked {
+            let hadBanners = !bannerNotifications.isEmpty
             bannerNotifications.removeAll()
-            return [.dismissAllBanners, .renderBoard(_snapshot)]
+            var effects: [BoardEffect] = [.dismissAllBanners]
+            if hadBanners && _snapshot.displayMode != .dedicatedBoard {
+                effects.append(.notifyActiveCountChanged(0))
+            }
+            effects.append(.renderBoard(_snapshot))
+            return effects
         }
 
         var effects: [BoardEffect] = []

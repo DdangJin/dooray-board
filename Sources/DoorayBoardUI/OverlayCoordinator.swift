@@ -90,6 +90,11 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             case .showBanner(let notification):
                 showBanner(notification)
 
+            case .dismissBanner(let id):
+                if let panel = activeBanners.first(where: { $0.notification.id == id }) {
+                    dismiss(panel, animated: true)
+                }
+
             case .dismissAllBanners:
                 dismissAllBanners(animated: true)
 
@@ -111,6 +116,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public func setScreenLocked(_ locked: Bool) {
         guard isScreenLocked != locked else { return }
         isScreenLocked = locked
+        latestSnapshot.isScreenLocked = locked
         if locked {
             closeBoardPanel()
             dismissAllBanners(animated: false)
@@ -211,6 +217,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         let settings = settingsProvider()
         let shouldShow = !isScreenLocked
             && !snapshot.isScreenLocked
+            && settings.displayMode == .dedicatedBoard
             && snapshot.displayMode == .dedicatedBoard
             && !snapshot.isBoardHidden
             && !settings.isBoardHidden
@@ -239,6 +246,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                 pulseHighPriority: snapshot.pulseHighPriority
             )
             existing.showWithoutActivating()
+            latestSnapshot.highlightedCardId = nil
+            latestSnapshot.pulseHighPriority = false
             return
         }
 
@@ -263,6 +272,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         )
         panel.showWithoutActivating()
         boardPanel = panel
+        latestSnapshot.highlightedCardId = nil
+        latestSnapshot.pulseHighPriority = false
     }
 
     private func wireBoardCallbacks(_ panel: DedicatedBoardPanel) {
@@ -330,8 +341,13 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             self?.dismiss(p, animated: true)
         }
         panel.onOpenAttachmentLinkRequested = { [weak self] p, url in
-            self?.onActivationAction?(.openExternalURL(url))
-            self?.dismiss(p, animated: true)
+            guard let self else { return }
+            if let onCardOpenLink = self.onCardOpenLink {
+                onCardOpenLink(p.notification.id, url)
+            } else {
+                self.onActivationAction?(.openExternalURL(url))
+            }
+            self.dismiss(p, animated: true)
         }
 
         activeBanners.append(panel)

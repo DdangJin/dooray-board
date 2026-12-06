@@ -414,7 +414,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 }
             case .notifyActiveCountChanged, .notifyPromotedToMention:
                 updateStatusIcon()
-            case .renderBoard, .showBanner, .dismissAllBanners, .executeActivation, .playHighPrioritySound, .scheduleNextSnoozeWake:
+            case .renderBoard, .showBanner, .dismissBanner, .dismissAllBanners, .executeActivation, .playHighPrioritySound, .scheduleNextSnoozeWake:
                 break
             }
         }
@@ -989,8 +989,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             menu.addItem(snoozedRoot)
         }
 
-        let hasPinned = snapshot.cards.contains(where: \.isPinned)
-        let hasUnpinned = snapshot.cards.contains(where: { !$0.isPinned })
+        let hasPinned = settings.displayMode == .dedicatedBoard && snapshot.cards.contains(where: \.isPinned)
+        let hasUnpinned = settings.displayMode == .dedicatedBoard && snapshot.cards.contains(where: { !$0.isPinned })
         let clearHint = showHints ? " (⌃⌥⌘C)" : ""
         let clearMenuTitle: String
         if hasPinned && hasUnpinned {

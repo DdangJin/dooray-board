@@ -736,4 +736,44 @@ struct BoardEngineTests {
         #expect(!promoAccepted)
         #expect(!promoWhilePausedEffects.contains(.notifyPromotedToMention))
     }
+
+    @Test("Step 2 audit: banner mode emits .dismissBanner(id), lock emits activeCount 0, reclassifyAll updates history and active banners")
+    func bannerDismissEffectsLockZeroAndReclassify() {
+        let h = makeHarness(
+            settings: SettingsSnapshot(displayMode: .banner, mentionKeywords: [])
+        )
+        let now = h.clock.now()
+        let b1 = makeNotif(recId: 101, title: "일반방1", body: "박리드: 일반 메시지 @김개발", deliveredDate: now, channelId: "c1", rule: MentionRule())
+        let b2 = makeNotif(recId: 102, title: "이디자인", body: "DM 메시지", deliveredDate: now.addingTimeInterval(1), channelId: "c2", rule: MentionRule())
+        _ = h.engine.showBatch([b1, b2], bypassFilter: false)
+        #expect(h.engine.visibleCount == 2)
+
+        // reclassifyAll with new keyword updates b1 and emits .showBanner(updated b1)
+        h.store.update { $0.mentionKeywords = ["@김개발"] }
+        let reclassEffects = h.engine.reclassifyAll()
+        #expect(reclassEffects.contains(where: {
+            if case .showBanner(let shown) = $0 { return shown.id == b1.id && shown.priority == .mention }
+            return false
+        }))
+
+        // markChannelRead emits .dismissBanner(b1.id)
+        let readEffects = h.engine.markChannelRead(channelId: "c1", knownTitles: [])
+        #expect(readEffects.contains(.dismissBanner(b1.id)))
+        #expect(h.engine.visibleCount == 1)
+
+        // openTopPriorityCard (hotkey) emits .dismissBanner(b2.id)
+        let (activated, topEffects) = h.engine.openTopPriorityCard(optionPressed: false)
+        #expect(activated)
+        #expect(topEffects.contains(.dismissBanner(b2.id)))
+        #expect(h.engine.visibleCount == 0)
+
+        // Lock clears banner and emits .notifyActiveCountChanged(0)
+        let b3 = makeNotif(recId: 103, title: "이디자인", body: "잠금전 DM", deliveredDate: now.addingTimeInterval(2), channelId: "c3")
+        _ = h.engine.show(b3)
+        #expect(h.engine.visibleCount == 1)
+        let lockEffects = h.engine.setScreenLocked(true)
+        #expect(lockEffects.contains(.dismissAllBanners))
+        #expect(lockEffects.contains(.notifyActiveCountChanged(0)))
+        #expect(h.engine.visibleCount == 0)
+    }
 }

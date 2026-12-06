@@ -134,4 +134,67 @@ final class IntegrationWiringTests: XCTestCase {
         XCTAssertEqual(engine.snapshot.cards.count, 1)
         XCTAssertTrue(engine.snapshot.dismissedHistory.isEmpty)
     }
+
+    func testBannerAttachmentLinkRoutesThroughEngineAndUpdatesActiveCount() throws {
+        let now = Date(timeIntervalSince1970: 1_796_173_200)
+        let clock = FixedClock(now)
+        let cal = FixedCalendar()
+        let screenRect = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let display = DisplayDescriptor(displayId: 1, name: "Offscreen Display", frame: screenRect, visibleFrame: screenRect, isPrimary: true)
+        let settings = MemorySettings(SettingsSnapshot(
+            displayMode: .banner,
+            filterMode: .priorityAll,
+            mentionKeywords: ["@김개발"],
+            targetDisplayName: "Offscreen Display",
+            targetDisplayId: 1,
+            toastDuration: 6.0
+        ))
+        let engine = BoardEngine(
+            clock: clock,
+            calendar: cal,
+            settingsStore: settings,
+            scheduler: InlineScheduler()
+        )
+        var openedURLs: [URL] = []
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { [display] },
+            settingsProvider: { settings.load() },
+            mentionMatcher: MentionHighlighter(),
+            snoozeOptionsProvider: { ContextualSnoozeHelper.options(now: clock.now(), calendar: cal.calendar) },
+            nowProvider: { clock.now() },
+            calendar: cal.calendar,
+            onActivationAction: { action in
+                if case .openExternalURL(let url) = action {
+                    openedURLs.append(url)
+                }
+            }
+        )
+        defer { coordinator.stop() }
+
+        coordinator.onCardOpenLink = { id, url in
+            coordinator.apply(engine.openAttachmentLink(cardId: id, url: url))
+        }
+
+        let link = try XCTUnwrap(URL(string: "https://example.dooray.com/task/77"))
+        let banner = NotificationClassifier.makeNotification(
+            recId: 10,
+            title: "Dooray! News",
+            subtitle: nil,
+            body: "Comment",
+            deliveredDate: now,
+            isTest: false,
+            channelId: "1009",
+            attachment: NotificationAttachment(title: "태스크 #77", text: "내용", titleLink: link.absoluteString, colorHex: "#6a7dd0"),
+            rule: settings.load().mentionRule
+        )
+        coordinator.apply(engine.showBatch([banner], bypassFilter: false))
+        XCTAssertEqual(engine.visibleCount, 1)
+        XCTAssertEqual(coordinator.activeBannerCount, 1)
+
+        let panel = try XCTUnwrap(coordinator.activeBannerPanelsForTesting.first)
+        panel.onOpenAttachmentLinkRequested?(panel, link)
+        XCTAssertEqual(openedURLs, [link])
+        XCTAssertEqual(engine.visibleCount, 0)
+        XCTAssertEqual(engine.snapshot.dailyHandledCount, 1)
+    }
 }
