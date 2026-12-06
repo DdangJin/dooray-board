@@ -32,17 +32,22 @@ public enum MessageParser {
 
         var sender: String?
         var bodyLines: [String] = []
+        var firstLineRemainder: String?
 
         for (index, rawLine) in rawLines.enumerated() {
             var line = rawLine
             if index == 0, let extracted = extractSenderPrefix(from: line) {
                 sender = extracted.sender
                 line = extracted.remainder
+                firstLineRemainder = extracted.remainder
             }
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            // Strip markdown code fence lines such as ``` or ```json
+            // Strip markdown code fence lines such as ``` or ```json (but keep inline code like ```SELECT *```)
             if trimmed.hasPrefix("```") {
-                continue
+                let afterTicks = trimmed.dropFirst(3)
+                if !afterTicks.contains("`") {
+                    continue
+                }
             }
             if trimmed.isEmpty {
                 if let last = bodyLines.last, !last.isEmpty {
@@ -58,7 +63,8 @@ public enum MessageParser {
 
         let cleaned = bodyLines.joined(separator: "\n")
         if let sender {
-            return (sender, cleaned)
+            let trimmedFallback = firstLineRemainder?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return (sender, cleaned.isEmpty ? trimmedFallback : cleaned)
         }
         return (nil, cleaned.isEmpty ? normalizedBody.trimmingCharacters(in: .whitespacesAndNewlines) : cleaned)
     }
@@ -205,7 +211,10 @@ public enum NotificationClassifier {
     }
 
     public static func isBotLike(title: String, parsedSender: String?) -> Bool {
-        if pureBotTitles.contains(title) || title.lowercased().hasPrefix("dooray!") {
+        let strippedTitle = ChannelTitleMatcher.strippingMultiTenantPrefix(title)
+        if pureBotTitles.contains(title) || pureBotTitles.contains(strippedTitle)
+            || title.lowercased().hasPrefix("dooray!")
+            || strippedTitle.lowercased().hasPrefix("dooray!") {
             return true
         }
         if let sender = parsedSender {
@@ -218,7 +227,7 @@ public enum NotificationClassifier {
             }
             return false
         }
-        let lowerTitle = title.lowercased()
+        let lowerTitle = strippedTitle.lowercased()
         return lowerTitle.contains("alert") || lowerTitle.contains("alarm") || lowerTitle.contains("watchdog") || lowerTitle.contains("monitoring") || lowerTitle.hasSuffix(" bot")
     }
 
@@ -419,12 +428,16 @@ public enum ChannelTitleMatcher {
     }
 
     public static func strippingMultiTenantPrefix(_ title: String) -> String {
+        stripTenantInfo(from: title).stripped
+    }
+
+    private static func stripTenantInfo(from title: String) -> (stripped: String, hadPrefix: Bool) {
         guard title.hasPrefix("["),
               let closeBracket = title.range(of: "] ") else {
-            return title
+            return (title, false)
         }
         let tag = title[title.index(after: title.startIndex)..<closeBracket.lowerBound]
-        guard !tag.isEmpty, tag.count <= 24 else { return title }
+        guard !tag.isEmpty, tag.count <= 24 else { return (title, false) }
         let isTenantTag = tag.unicodeScalars.allSatisfy { scalar in
             let v = scalar.value
             return (v >= 65 && v <= 90)    // A-Z
@@ -432,8 +445,8 @@ public enum ChannelTitleMatcher {
                 || v == 45                // -
                 || v == 95                // _
         }
-        guard isTenantTag else { return title }
-        return String(title[closeBracket.upperBound...])
+        guard isTenantTag else { return (title, false) }
+        return (String(title[closeBracket.upperBound...]), true)
     }
 
     public static func parentRoomTitle(fromThreadTitle title: String) -> String? {
@@ -472,27 +485,38 @@ public enum ChannelTitleMatcher {
         let normB = normalize(rhs)
         guard !normA.isEmpty, !normB.isEmpty else { return false }
         if normA == normB { return true }
-        let strippedA = normalize(strippingMultiTenantPrefix(lhs))
-        let strippedB = normalize(strippingMultiTenantPrefix(rhs))
-        return !strippedA.isEmpty && strippedA == strippedB
+        let infoA = stripTenantInfo(from: normA)
+        let infoB = stripTenantInfo(from: normB)
+        // Prevent cross-tenant collisions when both sides carry distinct [TENANT] prefixes.
+        guard !(infoA.hadPrefix && infoB.hadPrefix) else { return false }
+        return !infoA.stripped.isEmpty && infoA.stripped == infoB.stripped
     }
 
     private static func isTruncatedPrefixMatch(_ lhs: String, _ rhs: String) -> Bool {
         let normA = normalize(lhs)
         let normB = normalize(rhs)
         guard !normA.isEmpty, !normB.isEmpty else { return false }
-        if isPairTruncatedPrefix(rawA: lhs, normA: normA, rawB: rhs, normB: normB) {
+        let maxOriginalRawLen = max(lhs.utf16.count, rhs.utf16.count)
+        if isPairTruncatedPrefix(
+            rawA: lhs,
+            normA: normA,
+            rawB: rhs,
+            normB: normB,
+            maxOriginalRawLen: maxOriginalRawLen
+        ) {
             return true
         }
-        let strippedRawA = strippingMultiTenantPrefix(lhs)
-        let strippedRawB = strippingMultiTenantPrefix(rhs)
-        let strippedNormA = normalize(strippedRawA)
-        let strippedNormB = normalize(strippedRawB)
+        let infoA = stripTenantInfo(from: normA)
+        let infoB = stripTenantInfo(from: normB)
+        guard !(infoA.hadPrefix && infoB.hadPrefix) else { return false }
+        let strippedRawA = stripTenantInfo(from: lhs).stripped
+        let strippedRawB = stripTenantInfo(from: rhs).stripped
         return isPairTruncatedPrefix(
             rawA: strippedRawA,
-            normA: strippedNormA,
+            normA: infoA.stripped,
             rawB: strippedRawB,
-            normB: strippedNormB
+            normB: infoB.stripped,
+            maxOriginalRawLen: maxOriginalRawLen
         )
     }
 
@@ -500,15 +524,16 @@ public enum ChannelTitleMatcher {
         rawA: String,
         normA: String,
         rawB: String,
-        normB: String
+        normB: String,
+        maxOriginalRawLen: Int
     ) -> Bool {
         guard !normA.isEmpty, !normB.isEmpty else { return false }
         // Never match a parent room name against a thread title ("room | body").
         guard normA.contains(" | ") == normB.contains(" | ") else { return false }
-        let (shortRaw, shortNorm, longRaw, longNorm) = normA.utf16.count <= normB.utf16.count
+        guard maxOriginalRawLen > 120 else { return false }
+        let (shortRaw, shortNorm, _, longNorm) = normA.utf16.count <= normB.utf16.count
             ? (rawA, normA, rawB, normB)
             : (rawB, normB, rawA, normA)
-        guard longRaw.utf16.count > 120 else { return false }
         guard shortNorm.utf16.count >= 80 || shortRaw.utf16.count >= 80 else { return false }
         return longNorm.hasPrefix(shortNorm)
     }

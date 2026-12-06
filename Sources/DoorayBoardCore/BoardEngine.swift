@@ -17,6 +17,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     private let maxHandledOrder = 2000
     private let maxRecentTitles = 15
     private let maxPendingFiltered = 100
+    private let maxAttachmentCache = 500
 
     private let lock = NSRecursiveLock()
     private var _snapshot: BoardSnapshot
@@ -34,14 +35,29 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     private var countedHandledMessageIds: Set<UUID> = []
     private var countedHandledMessageOrder: [UUID] = []
     private var attachmentCache: [UUID: NotificationAttachment] = [:]
+    private var attachmentCacheOrder: [UUID] = []
     private var bannerNotifications: [DoorayNotification] = []
     private var pendingFilteredForEnrichment: [UUID: DoorayNotification] = [:]
+    private var pendingFilteredOrder: [UUID] = []
+    private var autoExpireGraceByCardId: [UUID: Date] = [:]
     private var _recentTitles: [String] = []
     private var latestNotification: DoorayNotification?
     private var lastSoundDate: Date = .distantPast
     private var snoozeWakeToken: (any SchedulerToken)?
 
-    public var onScheduledEffects: (@Sendable ([BoardEffect]) -> Void)?
+    private var _onScheduledEffects: (@Sendable ([BoardEffect]) -> Void)?
+    public var onScheduledEffects: (@Sendable ([BoardEffect]) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onScheduledEffects
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            _onScheduledEffects = newValue
+        }
+    }
 
     public var snapshot: BoardSnapshot {
         lock.lock()
@@ -210,7 +226,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             if item.attachment == nil, let cachedAtt = attachmentCache[item.id] {
                 item.attachment = cachedAtt
             } else if let att = item.attachment {
-                attachmentCache[item.id] = att
+                cacheAttachmentLocked(att, for: item.id)
             }
             latestNotification = item
 
@@ -265,6 +281,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         now: Date,
         bypassFilter: Bool
     ) -> [BoardEffect] {
+        guard !_snapshot.isScreenLocked else { return [] }
         var effects: [BoardEffect] = []
         var acceptedCount = 0
         var wokeSnoozed = false
@@ -300,7 +317,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             if item.attachment == nil, let cachedAtt = attachmentCache[item.id] {
                 item.attachment = cachedAtt
             } else if let att = item.attachment {
-                attachmentCache[item.id] = att
+                cacheAttachmentLocked(att, for: item.id)
             }
             latestNotification = item
 
@@ -316,10 +333,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 enrichmentRequests.append((item, chId))
             }
 
-            if !_snapshot.isScreenLocked {
-                upsertBannerLocked(item)
-                bannerItems.append(item)
-            }
+            upsertBannerLocked(item)
+            bannerItems.append(item)
         }
 
         if wokeSnoozed {
@@ -508,10 +523,13 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
         if let existingIdx = _snapshot.snoozedCards.firstIndex(where: { entry in
             if entry.card.id == card.id { return true }
-            if let chId = card.channelId, !chId.isEmpty {
-                return entry.card.channelId == chId
+            if let chId = card.channelId, !chId.isEmpty,
+               let entryChId = entry.card.channelId, !entryChId.isEmpty {
+                return entryChId == chId
             }
-            return entry.card.title == card.title && (entry.card.channelId == nil || card.channelId == nil)
+            return (entry.card.channelId == nil || entry.card.channelId?.isEmpty == true
+                    || card.channelId == nil || card.channelId?.isEmpty == true)
+                && ChannelTitleMatcher.titlesMatch(entry.card.title, card.title)
         }) {
             let existing = _snapshot.snoozedCards.remove(at: existingIdx).card
             mergeCardData(into: &card, from: existing, updateTitleFromLatest: false)
@@ -606,6 +624,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     }
 
     private func wakeDueSnoozedCardsLocked() -> [BoardEffect] {
+        guard !_snapshot.isScreenLocked else { return [] }
         let now = clock.now()
         guard !_snapshot.snoozedCards.isEmpty else {
             _ = rescheduleSnoozeWakeLocked()
@@ -684,6 +703,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
+        guard !channelId.isEmpty else { return ([], []) }
+
         var backfilled: [DoorayNotification] = []
         var boardUpdated = false
 
@@ -746,7 +767,11 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        guard attachment.hasContent else { return (false, []) }
+        guard attachment.hasContent else {
+            pendingFilteredForEnrichment.removeValue(forKey: notificationId)
+            pendingFilteredOrder.removeAll { $0 == notificationId }
+            return (false, [])
+        }
 
         let settings = settingsStore.load()
         let now = clock.now()
@@ -759,17 +784,22 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 latestNotification?.priority = .mention
             }
         }
+        updateAttachmentInDismissedHistoryLocked(notificationId: notificationId, attachment: attachment, mentionsUser: mentionsUser)
 
         // 1. Active board cards
         for cIdx in _snapshot.cards.indices {
             if let mIdx = _snapshot.cards[cIdx].messages.firstIndex(where: { $0.id == notificationId }) {
-                attachmentCache[notificationId] = attachment
+                cacheAttachmentLocked(attachment, for: notificationId)
                 let upgradedToMention = attachAndPromoteLocked(
                     &_snapshot.cards[cIdx].messages[mIdx],
                     attachment: attachment,
                     mentionsUser: mentionsUser
                 )
-                let isTest = _snapshot.cards[cIdx].messages[mIdx].isTest
+                let updatedMsg = _snapshot.cards[cIdx].messages[mIdx]
+                if let bIdx = bannerNotifications.firstIndex(where: { $0.id == notificationId }) {
+                    bannerNotifications[bIdx] = updatedMsg
+                }
+                let isTest = updatedMsg.isTest
                 let cardId = _snapshot.cards[cIdx].id
                 sortAndCapCardsLocked()
                 _snapshot.highlightedCardId = upgradedToMention ? cardId : nil
@@ -778,6 +808,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 var effects: [BoardEffect] = []
                 if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked {
                     effects.append(.renderBoard(_snapshot))
+                } else if settings.displayMode != .dedicatedBoard, !_snapshot.isScreenLocked,
+                          bannerNotifications.contains(where: { $0.id == notificationId }) {
+                    effects.append(.showBanner(updatedMsg))
                 }
                 if upgradedToMention {
                     effects.append(.notifyPromotedToMention)
@@ -790,13 +823,14 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         // 2. Snoozed cards
         for sIdx in _snapshot.snoozedCards.indices {
             if let mIdx = _snapshot.snoozedCards[sIdx].card.messages.firstIndex(where: { $0.id == notificationId }) {
-                attachmentCache[notificationId] = attachment
+                cacheAttachmentLocked(attachment, for: notificationId)
                 let upgradedToMention = attachAndPromoteLocked(
                     &_snapshot.snoozedCards[sIdx].card.messages[mIdx],
                     attachment: attachment,
                     mentionsUser: mentionsUser
                 )
-                let isTest = _snapshot.snoozedCards[sIdx].card.messages[mIdx].isTest
+                let promotedMsg = _snapshot.snoozedCards[sIdx].card.messages[mIdx]
+                let isTest = promotedMsg.isTest
 
                 var effects: [BoardEffect] = []
                 if upgradedToMention {
@@ -811,9 +845,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                         if !_snapshot.isScreenLocked {
                             effects.append(.renderBoard(_snapshot))
                         }
-                    } else if !_snapshot.isScreenLocked, let latestMsg = entry.card.messages.first {
-                        upsertBannerLocked(latestMsg)
-                        effects.append(.showBanner(latestMsg))
+                    } else if !_snapshot.isScreenLocked {
+                        upsertBannerLocked(promotedMsg)
+                        effects.append(.showBanner(promotedMsg))
                     }
                     effects.append(.notifyActiveCountChanged(visibleCountLocked))
                     effects.append(.notifyPromotedToMention)
@@ -825,7 +859,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
         // 3. Active banner notifications
         if let bIdx = bannerNotifications.firstIndex(where: { $0.id == notificationId }) {
-            attachmentCache[notificationId] = attachment
+            cacheAttachmentLocked(attachment, for: notificationId)
             let upgradedToMention = attachAndPromoteLocked(
                 &bannerNotifications[bIdx],
                 attachment: attachment,
@@ -845,13 +879,19 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
         // 4. Filtered dmAndMentionOnly pending enrichment promotion
         if var pending = pendingFilteredForEnrichment.removeValue(forKey: notificationId) {
-            attachmentCache[notificationId] = attachment
+            pendingFilteredOrder.removeAll { $0 == notificationId }
+            cacheAttachmentLocked(attachment, for: notificationId)
             if mentionsUser {
                 pending.attachment = attachment
                 pending.priority = .mention
                 var effects = showBatch([pending], bypassFilter: false)
-                effects.append(.notifyPromotedToMention)
-                return (true, effects)
+                let accepted = _snapshot.cards.contains(where: { card in
+                    card.messages.contains(where: { $0.id == pending.id })
+                }) || bannerNotifications.contains(where: { $0.id == pending.id })
+                if accepted {
+                    effects.append(.notifyPromotedToMention)
+                }
+                return (accepted, effects)
             }
             return (false, [])
         }
@@ -903,6 +943,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         pendingFilteredForEnrichment = pendingFilteredForEnrichment.filter { _, notif in
             !matchesNotification(notif)
         }
+        pendingFilteredOrder.removeAll { pendingFilteredForEnrichment[$0] == nil }
 
         var effects: [BoardEffect] = []
         if removedSnoozed > 0 {
@@ -957,8 +998,10 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
         if includeTest {
             pendingFilteredForEnrichment.removeAll()
+            pendingFilteredOrder.removeAll()
         } else {
             pendingFilteredForEnrichment = pendingFilteredForEnrichment.filter { $0.value.isTest }
+            pendingFilteredOrder.removeAll { pendingFilteredForEnrichment[$0] == nil }
         }
 
         var effects: [BoardEffect] = []
@@ -994,6 +1037,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
         bannerNotifications.removeAll { $0.title == title }
         pendingFilteredForEnrichment = pendingFilteredForEnrichment.filter { $0.value.title != title }
+        pendingFilteredOrder.removeAll { pendingFilteredForEnrichment[$0] == nil }
 
         _snapshot.highlightedCardId = nil
         _snapshot.pulseHighPriority = false
@@ -1110,29 +1154,44 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     }
 
     private func pruneExpiredNotificationsLocked() -> [BoardEffect] {
+        let now = clock.now()
+        let rolledOver = rolloverDailyCountIfNeededLocked(now: now)
         let settings = settingsStore.load()
         let expireOpt = settings.autoExpireOption
-        guard expireOpt != .off else { return [] }
+        guard expireOpt != .off else {
+            if rolledOver && settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
+                return [.renderBoard(_snapshot)]
+            }
+            return []
+        }
 
-        let cutoff = clock.now().addingTimeInterval(-expireOpt.seconds)
+        let cutoff = now.addingTimeInterval(-expireOpt.seconds)
         let keepP1 = settings.keepHighPriorityOnAutoExpire
 
         var removedMessages = 0
         for idx in _snapshot.cards.indices {
             if _snapshot.cards[idx].isPinned { continue }
+            let grace = autoExpireGraceByCardId[_snapshot.cards[idx].id] ?? .distantPast
             let beforeCount = _snapshot.cards[idx].messages.count
             _snapshot.cards[idx].messages.removeAll { msg in
                 if msg.isTest { return false }
                 if keepP1 && msg.priority.isHighPriority { return false }
-                return msg.deliveredDate < cutoff
+                return max(msg.deliveredDate, grace) < cutoff
             }
             removedMessages += (beforeCount - _snapshot.cards[idx].messages.count)
         }
         let beforeCards = _snapshot.cards.count
         _snapshot.cards.removeAll { $0.messages.isEmpty }
         let removedCards = beforeCards - _snapshot.cards.count
+        let liveCardIds = Set(_snapshot.cards.map(\.id))
+        autoExpireGraceByCardId = autoExpireGraceByCardId.filter { liveCardIds.contains($0.key) }
 
-        guard removedMessages > 0 || removedCards > 0 else { return [] }
+        guard removedMessages > 0 || removedCards > 0 else {
+            if rolledOver && settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
+                return [.renderBoard(_snapshot)]
+            }
+            return []
+        }
         sortAndCapCardsLocked()
         _snapshot.highlightedCardId = nil
         _snapshot.pulseHighPriority = false
@@ -1176,12 +1235,17 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         if let cardIdx = _snapshot.cards.firstIndex(where: { $0.id == cardId }) {
             cardTitle = _snapshot.cards[cardIdx].title
             channelId = _snapshot.cards[cardIdx].channelId
-            if channelId == nil, let resolved = lookupChannelIdForTitleLocked(cardTitle, settings: settings) {
+            if channelId == nil,
+               !_snapshot.cards[cardIdx].containsOnlyTest,
+               let resolved = lookupChannelIdForTitleLocked(cardTitle, settings: settings),
+               !resolved.isEmpty {
                 channelId = resolved
                 _snapshot.cards[cardIdx].channelId = resolved
                 for j in _snapshot.cards[cardIdx].messages.indices where _snapshot.cards[cardIdx].messages[j].channelId == nil {
                     _snapshot.cards[cardIdx].messages[j].channelId = resolved
                 }
+                mergeCardsWithSameChannelIdLocked()
+                sortAndCapCardsLocked()
             }
         } else if let bIdx = bannerNotifications.firstIndex(where: { $0.id == cardId }) {
             let banner = bannerNotifications.remove(at: bIdx)
@@ -1354,6 +1418,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         }
 
         var effects: [BoardEffect] = []
+        _ = rolloverDailyCountIfNeededLocked(now: clock.now())
         effects.append(contentsOf: pruneExpiredNotificationsLocked())
         effects.append(contentsOf: wakeDueSnoozedCardsLocked())
         if settingsStore.load().displayMode == .dedicatedBoard {
@@ -1369,6 +1434,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
         guard _snapshot.isDisplaySleeping != sleeping else { return [] }
         _snapshot.isDisplaySleeping = sleeping
+        if !sleeping {
+            _ = rolloverDailyCountIfNeededLocked(now: clock.now())
+        }
         return [.renderBoard(_snapshot)]
     }
 
@@ -1377,8 +1445,14 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        guard _snapshot.watcherStatus != status else { return [] }
+        let oldStatus = _snapshot.watcherStatus
+        guard oldStatus != status else { return [] }
         _snapshot.watcherStatus = status
+        if case .watching(let oldAppId, _) = oldStatus,
+           case .watching(let newAppId, _) = status,
+           oldAppId == newAppId {
+            return []
+        }
         return [.renderBoard(_snapshot)]
     }
 
@@ -1409,7 +1483,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             for msg in bannerNotifications { liveIds.insert(msg.id) }
             if let latestId = latestNotification?.id { liveIds.insert(latestId) }
             attachmentCache = attachmentCache.filter { liveIds.contains($0.key) }
+            attachmentCacheOrder.removeAll { attachmentCache[$0] == nil }
             pendingFilteredForEnrichment.removeAll()
+            pendingFilteredOrder.removeAll()
         }
     }
 
@@ -1438,11 +1514,47 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     }
 
     private func enqueuePendingEnrichmentLocked(_ item: DoorayNotification) {
-        if pendingFilteredForEnrichment.count >= maxPendingFiltered,
-           let oldestKey = pendingFilteredForEnrichment.keys.first {
+        if pendingFilteredForEnrichment[item.id] != nil {
+            pendingFilteredForEnrichment[item.id] = item
+            return
+        }
+        while pendingFilteredForEnrichment.count >= maxPendingFiltered, !pendingFilteredOrder.isEmpty {
+            let oldestKey = pendingFilteredOrder.removeFirst()
             pendingFilteredForEnrichment.removeValue(forKey: oldestKey)
         }
         pendingFilteredForEnrichment[item.id] = item
+        pendingFilteredOrder.append(item.id)
+    }
+
+    private func cacheAttachmentLocked(_ attachment: NotificationAttachment, for notificationId: UUID) {
+        if attachmentCache[notificationId] != nil {
+            attachmentCache[notificationId] = attachment
+            attachmentCacheOrder.removeAll { $0 == notificationId }
+            attachmentCacheOrder.append(notificationId)
+            return
+        }
+        while attachmentCache.count >= maxAttachmentCache, !attachmentCacheOrder.isEmpty {
+            let oldestId = attachmentCacheOrder.removeFirst()
+            attachmentCache.removeValue(forKey: oldestId)
+        }
+        attachmentCache[notificationId] = attachment
+        attachmentCacheOrder.append(notificationId)
+    }
+
+    private func updateAttachmentInDismissedHistoryLocked(
+        notificationId: UUID,
+        attachment: NotificationAttachment,
+        mentionsUser: Bool
+    ) {
+        for hIdx in _snapshot.dismissedHistory.indices {
+            if let mIdx = _snapshot.dismissedHistory[hIdx].messages.firstIndex(where: { $0.id == notificationId }) {
+                _ = attachAndPromoteLocked(
+                    &_snapshot.dismissedHistory[hIdx].messages[mIdx],
+                    attachment: attachment,
+                    mentionsUser: mentionsUser
+                )
+            }
+        }
     }
 
     private func recordRecentTitleLocked(_ title: String) {
@@ -1453,16 +1565,24 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         }
     }
 
-    private func recordHandledMessagesLocked(_ messages: [DoorayNotification]) {
-        let now = clock.now()
+    @discardableResult
+    private func rolloverDailyCountIfNeededLocked(now: Date) -> Bool {
         let comps = calendar.calendar.dateComponents([.year, .month, .day], from: now)
         let today = String(format: "%04d-%02d-%02d", comps.year ?? 0, comps.month ?? 0, comps.day ?? 0)
-        if dailyCountDayKey != today {
-            dailyCountDayKey = today
-            _snapshot.dailyHandledCount = 0
-            countedHandledMessageIds.removeAll(keepingCapacity: false)
-            countedHandledMessageOrder.removeAll(keepingCapacity: false)
-        }
+        guard dailyCountDayKey != today else { return false }
+        let hadPriorDay = !dailyCountDayKey.isEmpty || _snapshot.dailyHandledCount > 0 || _snapshot.lastHandledAt != nil
+        dailyCountDayKey = today
+        guard hadPriorDay else { return false }
+        _snapshot.dailyHandledCount = 0
+        _snapshot.lastHandledAt = nil
+        countedHandledMessageIds.removeAll(keepingCapacity: false)
+        countedHandledMessageOrder.removeAll(keepingCapacity: false)
+        return true
+    }
+
+    private func recordHandledMessagesLocked(_ messages: [DoorayNotification]) {
+        let now = clock.now()
+        _ = rolloverDailyCountIfNeededLocked(now: now)
 
         var added = 0
         for msg in messages where !msg.isTest {
@@ -1501,7 +1621,10 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             }
         }
         return _snapshot.cards.firstIndex(where: {
-            $0.title == title && ($0.channelId == nil || channelId == nil || $0.channelId == channelId)
+            ChannelTitleMatcher.titlesMatch($0.title, title)
+                && ($0.channelId == nil || $0.channelId?.isEmpty == true
+                    || channelId == nil || channelId?.isEmpty == true
+                    || $0.channelId == channelId)
         })
     }
 
@@ -1562,10 +1685,13 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     private func wakeMatchingSnoozedCardIfNeededLocked(channelId: String?, title: String) -> Bool {
         var wokeAny = false
         while let idx = _snapshot.snoozedCards.firstIndex(where: { entry in
-            if let chId = channelId, !chId.isEmpty {
-                return entry.card.channelId == chId || (entry.card.channelId == nil && entry.card.title == title)
+            if let chId = channelId, !chId.isEmpty,
+               let entryChId = entry.card.channelId, !entryChId.isEmpty {
+                return entryChId == chId
             }
-            return entry.card.title == title
+            return (entry.card.channelId == nil || entry.card.channelId?.isEmpty == true
+                    || channelId == nil || channelId?.isEmpty == true)
+                && ChannelTitleMatcher.titlesMatch(entry.card.title, title)
         }) {
             let entry = _snapshot.snoozedCards.remove(at: idx)
             _ = mergeRestoredOrWokenCardLocked(entry.card)
@@ -1581,14 +1707,29 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         updateTitleFromLatest: Bool
     ) {
         target.isPinned = target.isPinned || source.isPinned
-        for msg in source.messages where !target.messages.contains(where: { $0.id == msg.id }) {
-            target.messages.append(msg)
+        for var msg in source.messages {
+            if let existingIdx = target.messages.firstIndex(where: { $0.id == msg.id }) {
+                if target.messages[existingIdx].attachment == nil, let att = msg.attachment {
+                    target.messages[existingIdx].attachment = att
+                }
+                if target.messages[existingIdx].channelId == nil, let chId = msg.channelId, !chId.isEmpty {
+                    target.messages[existingIdx].channelId = chId
+                }
+                if target.messages[existingIdx].priority != .mention && msg.priority == .mention {
+                    target.messages[existingIdx].priority = .mention
+                }
+            } else {
+                if msg.channelId == nil, let chId = target.channelId, !chId.isEmpty {
+                    msg.channelId = chId
+                }
+                target.messages.append(msg)
+            }
         }
         target.messages.sort { $0.deliveredDate > $1.deliveredDate }
         if target.messages.count > maxMessagesPerCard {
             target.messages = Array(target.messages.prefix(maxMessagesPerCard))
         }
-        if target.channelId == nil, let chId = source.channelId {
+        if (target.channelId == nil || target.channelId?.isEmpty == true), let chId = source.channelId, !chId.isEmpty {
             target.channelId = chId
             for j in target.messages.indices where target.messages[j].channelId == nil {
                 target.messages[j].channelId = chId
@@ -1628,19 +1769,23 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     }
 
     private func mergeRestoredOrWokenCardLocked(_ card: ChannelCard) -> UUID {
+        let now = clock.now()
+        let resultId: UUID
         if let existingIdx = findCardIndexLocked(channelId: card.channelId, title: card.title) {
             mergeCardData(into: &_snapshot.cards[existingIdx], from: card, updateTitleFromLatest: false)
-            return _snapshot.cards[existingIdx].id
+            resultId = _snapshot.cards[existingIdx].id
         } else {
             _snapshot.cards.insert(card, at: 0)
-            return card.id
+            resultId = card.id
         }
+        autoExpireGraceByCardId[resultId] = now
+        return resultId
     }
 
     private func mergeCardsWithSameChannelIdLocked() {
         var merged: [ChannelCard] = []
         for card in _snapshot.cards {
-            if let chId = card.channelId,
+            if let chId = card.channelId, !chId.isEmpty,
                let existingIdx = merged.firstIndex(where: { $0.channelId == chId }) {
                 mergeCardData(into: &merged[existingIdx], from: card, updateTitleFromLatest: true)
             } else {

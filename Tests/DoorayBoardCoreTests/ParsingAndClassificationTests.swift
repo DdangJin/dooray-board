@@ -306,4 +306,42 @@ struct ParsingAndClassificationTests {
             ) == .dm
         )
     }
+
+    @Test("Step 1 audit: multi-tenant cross-tenant collision prevented, tenant bot titles recognized, inline backticks preserved")
+    func multiTenantCollisionTenantBotsAndInlineBackticks() {
+        // Cross-tenant titles with different prefixes must NOT match
+        #expect(!ChannelTitleMatcher.titlesMatch("[CORP-A] 공지", "[CORP-B] 공지"))
+
+        // Single-side tenant prefix with truncation (> 120 raw UTF-16) still matches unprefixed full title
+        let bodyLong = String(repeating: "가", count: 118)
+        let prefixedTruncated = "[VERYLONGTENANT] " + String(bodyLong.prefix(111))
+        #expect(prefixedTruncated.utf16.count > 120)
+        #expect(ChannelTitleMatcher.titlesMatch(prefixedTruncated, bodyLong))
+
+        // Cross-tenant truncated thread mismatch must NOT match
+        #expect(!ChannelTitleMatcher.titlesMatch("[CORP-A] 방 | " + bodyLong, "[CORP-B] 방 | " + bodyLong))
+
+        // Multi-tenant bot title classifies as .bot (not .dm)
+        #expect(
+            NotificationClassifier.classify(
+                title: "[ACME] Dooray! News",
+                rawBody: "새 공지가 등록되었습니다",
+                parsedSender: nil,
+                rule: MentionRule()
+            ) == .bot
+        )
+
+        // Inline triple-backtick code is NOT stripped as a code fence delimiter
+        let inlineCode = MessageParser.parse(body: "김개발: ```SELECT *``` @이디자인 확인 부탁")
+        #expect(inlineCode.sender == "김개발")
+        #expect(inlineCode.cleanBody == "```SELECT *``` @이디자인 확인 부탁")
+        #expect(
+            NotificationClassifier.classify(
+                title: "개발방",
+                rawBody: inlineCode.cleanBody,
+                parsedSender: inlineCode.sender,
+                rule: MentionRule(keywords: ["@이디자인"])
+            ) == .mention
+        )
+    }
 }

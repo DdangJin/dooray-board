@@ -636,4 +636,104 @@ struct BoardEngineTests {
         #expect(lateClickEffects == [.executeActivation(.openDeepLink(expectedThreadURL))])
         #expect(h3.engine.snapshot.cards.first?.channelId == "200200")
     }
+
+    @Test("Step 1 audit: snooze wake skipped while locked, grace prevents immediate expire, nil channelId merges & empty channelId guarded")
+    func snoozeLockWakeGraceAndChannelIdHygiene() {
+        let h = makeHarness(
+            settings: SettingsSnapshot(
+                displayMode: .banner,
+                mentionKeywords: ["@김개발"],
+                autoExpireOption: .minutes30,
+                keepHighPriorityOnAutoExpire: false,
+                playSoundOnHighPriority: true
+            )
+        )
+        let notif = makeNotif(recId: 90, title: "일반방", body: "박리드: 리마인드", deliveredDate: h.clock.now(), channelId: "901")
+        h.engine.show(notif)
+
+        // Switch to board temporarily so we have a board card to snooze, then switch back to banner
+        h.engine.setDisplayMode(.dedicatedBoard)
+        h.engine.show(notif)
+        let cardId = h.engine.snapshot.cards.first!.id
+        h.engine.snoozeCard(cardId: cardId, duration: 3600)
+        h.engine.setDisplayMode(.banner)
+
+        // Lock screen, advance past snooze & autoExpire, fire scheduler: snoozed card must stay snoozed!
+        _ = h.engine.setScreenLocked(true)
+        h.scheduler.advance(by: 3600)
+        #expect(h.engine.snapshot.snoozedCards.count == 1)
+
+        // Incoming banner batch while screen locked must not emit sound or wake snoozed card
+        let lockedBanner = makeNotif(recId: 91, title: "이디자인", body: "잠금중 DM", deliveredDate: h.clock.now(), channelId: "902")
+        let lockedEffects = h.engine.show(lockedBanner)
+        #expect(lockedEffects.isEmpty)
+        #expect(h.engine.snapshot.snoozedCards.count == 1)
+
+        // Unlocking wakes the due snoozed card in banner mode without auto-expiring it
+        let unlockEffects = h.engine.setScreenLocked(false)
+        #expect(h.engine.snapshot.snoozedCards.isEmpty)
+        #expect(unlockEffects.contains(.showBanner(notif)))
+        #expect(h.engine.visibleCount == 1)
+
+        // Subsequent pruneExpiredNotifications immediately after wake must keep the woken card under grace
+        h.clock.advance(by: 60)
+        _ = h.engine.pruneExpiredNotifications()
+        #expect(h.engine.snapshot.cards.count == 1)
+
+        // Empty channelId must be ignored by backfillChannelId
+        let (emptyBackfilled, _) = h.engine.backfillChannelId(title: "일반방", channelId: "")
+        #expect(emptyBackfilled.isEmpty)
+    }
+
+    @Test("Step 1 audit: watcher status watching->watching avoids board re-render, rollover clears lastHandledAt, snooze promotion shows promoted message")
+    func watcherStatusRolloverAndSnoozePromotion() {
+        let h = makeHarness(
+            settings: SettingsSnapshot(displayMode: .dedicatedBoard, mentionKeywords: ["@김개발"])
+        )
+        // Watching status transition with same appId must not emit .renderBoard
+        let firstWatch = h.engine.updateWatcherStatus(.watching(appId: 10, lastRecId: 100))
+        #expect(firstWatch.count == 1)
+        let nextWatch = h.engine.updateWatcherStatus(.watching(appId: 10, lastRecId: 105))
+        #expect(nextWatch.isEmpty)
+
+        // Midnight rollover via setDisplaySleeping(false) resets dailyHandledCount and lastHandledAt
+        let n1 = makeNotif(recId: 1, title: "이디자인", body: "안녕", deliveredDate: h.clock.now(), channelId: "1")
+        h.engine.show(n1)
+        h.engine.dismissCard(cardId: h.engine.snapshot.cards.first!.id)
+        #expect(h.engine.snapshot.dailyHandledCount == 1)
+        #expect(h.engine.snapshot.lastHandledAt != nil)
+
+        h.clock.advance(by: 24 * 3600)
+        _ = h.engine.setDisplaySleeping(true)
+        _ = h.engine.setDisplaySleeping(false)
+        #expect(h.engine.snapshot.dailyHandledCount == 0)
+        #expect(h.engine.snapshot.lastHandledAt == nil)
+
+        // Snoozed multi-message card promoted via older message shows the promoted message in banner mode
+        let botOld = makeNotif(recId: 2, title: "Dooray! News", body: "Comment 1", deliveredDate: h.clock.now(), channelId: "2")
+        let botNew = makeNotif(recId: 3, title: "Dooray! News", body: "Comment 2", deliveredDate: h.clock.now().addingTimeInterval(5), channelId: "2")
+        h.engine.showBatch([botOld, botNew], bypassFilter: false)
+        let cardId = h.engine.snapshot.cards.first!.id
+        h.engine.snoozeCard(cardId: cardId, duration: 1800)
+        h.engine.setDisplayMode(.banner)
+
+        let attWithMention = NotificationAttachment(title: "태스크", text: "@김개발 확인 요청", titleLink: "https://example.dooray.com/1", colorHex: nil)
+        let (applied, promoEffects) = h.engine.applyAttachment(notificationId: botOld.id, attachment: attWithMention)
+        #expect(applied)
+        #expect(promoEffects.contains(where: {
+            if case .showBanner(let shown) = $0 { return shown.id == botOld.id }
+            return false
+        }))
+
+        // Filtered empty attachment cleans pendingFiltered and pauses prevent .notifyPromotedToMention
+        let hFiltered = makeHarness(
+            settings: SettingsSnapshot(filterMode: .dmAndMentionOnly, mentionKeywords: ["@김개발"], isPaused: false)
+        )
+        let pendingBot = makeNotif(recId: 4, title: "Dooray! News", body: "Comment", deliveredDate: hFiltered.clock.now(), channelId: "44")
+        _ = hFiltered.engine.show(pendingBot)
+        hFiltered.store.update { $0.isPaused = true }
+        let (promoAccepted, promoWhilePausedEffects) = hFiltered.engine.applyAttachment(notificationId: pendingBot.id, attachment: attWithMention)
+        #expect(!promoAccepted)
+        #expect(!promoWhilePausedEffects.contains(.notifyPromotedToMention))
+    }
 }
