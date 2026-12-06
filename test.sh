@@ -42,6 +42,12 @@ if grep -rnE "홍동진|nhnent|nhn\.com|payco|toast\.com" Sources Tests Package.
     echo "FAIL: Potential PII or internal domain leaked" >&2
     exit 1
 fi
+bad_urls="$(grep -rohE "https?://[A-Za-z0-9._-]+" Sources Tests | grep -viE "^https?://([a-z0-9-]+\.)*(example\.dooray\.com|example\.com|example\.invalid|localhost)$" || true)"
+if [[ -n "$bad_urls" ]]; then
+    echo "FAIL: Non-placeholder URL host found in Sources/ or Tests/:" >&2
+    echo "$bad_urls" >&2
+    exit 1
+fi
 if grep -rnE "[0-9]+방|누적 방" Sources Tests Package.swift README.md docs AGENTS.md GLOSSARY.md build.sh install-launchagent.sh setup-signing-cert.sh uninstall.sh >/dev/null 2>&1; then
     echo "FAIL: Awkward Korean counter copy detected" >&2
     exit 1

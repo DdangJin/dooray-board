@@ -664,4 +664,91 @@ final class BannerAndBoardUITests: XCTestCase {
         board.contentView?.layoutSubtreeIfNeeded()
         XCTAssertLessThanOrEqual(board.headerLeftFrameForTesting.maxX, board.headerRightFrameForTesting.minX + 0.5)
     }
+
+    func testAllPillActionButtonsAcrossBoardCardsAndStandbyStayCompact() throws {
+        let now = Date()
+        let sampleCard = ChannelCard(
+            channelId: "5001",
+            title: "플랫폼 개발방",
+            messages: [
+                DoorayNotification(
+                    recId: 100,
+                    title: "플랫폼 개발방",
+                    subtitle: nil,
+                    body: "박리드: 배포 확인",
+                    sender: "박리드",
+                    cleanBody: "배포 확인",
+                    priority: .group,
+                    deliveredDate: now,
+                    isTest: true,
+                    channelId: "5001"
+                ),
+            ]
+        )
+
+        let scaleConfigs: [(CardScale, NSSize)] = [
+            (.hero, NSSize(width: 1200, height: 360)),
+            (.large, NSSize(width: 1200, height: 360)),
+            (.medium, NSSize(width: 600, height: 240)),
+            (.compact, NSSize(width: 600, height: 240)),
+        ]
+
+        for (scale, size) in scaleConfigs {
+            let host = NonActivatingOverlayPanel(contentRect: NSRect(x: -5000, y: -5000, width: size.width, height: size.height))
+            defer { host.close() }
+            let cardView = BoardCardView(
+                frame: NSRect(origin: .zero, size: size),
+                card: sampleCard,
+                isHighlighted: true,
+                scale: scale,
+                onActivate: { _ in },
+                onDismiss: {},
+                onMute: {},
+                onTogglePin: {},
+                onSnooze: { _ in },
+                onOpenAttachmentLink: { _ in }
+            )
+            host.contentView = cardView
+            cardView.layoutSubtreeIfNeeded()
+
+            let buttons = cardView.actionButtonsForTesting
+            XCTAssertEqual(buttons.count, 5)
+            for (idx, btn) in buttons.enumerated() {
+                XCTAssertGreaterThan(btn.frame.width, 16, "Button \(idx) at \(scale) too narrow")
+                XCTAssertLessThanOrEqual(btn.frame.width, 110, "Button \(idx) at \(scale) stretched to \(btn.frame.width)")
+                if idx < 3 || (scale == .compact && idx == 4) {
+                    XCTAssertLessThanOrEqual(btn.frame.width, 40, "Icon-only button \(idx) at \(scale) stretched to \(btn.frame.width)")
+                }
+            }
+        }
+
+        let standbyHost = NonActivatingOverlayPanel(contentRect: NSRect(x: -5000, y: -5000, width: 1200, height: 700))
+        defer { standbyHost.close() }
+        let standbyContainer = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 700))
+        let standby = BoardStandbyView(
+            watcherStatus: .permissionDenied(rc: 14),
+            snoozedCards: [],
+            settings: SettingsSnapshot(),
+            dailySummary: nil,
+            isDimStandby: false,
+            pixelShiftOffset: DisplayPoint(x: 0, y: 0),
+            motionInput: AccessibilityMotionInput(),
+            now: now
+        )
+        standbyContainer.addSubview(standby)
+        NSLayoutConstraint.activate([
+            standby.leadingAnchor.constraint(equalTo: standbyContainer.leadingAnchor),
+            standby.trailingAnchor.constraint(equalTo: standbyContainer.trailingAnchor),
+            standby.topAnchor.constraint(equalTo: standbyContainer.topAnchor),
+            standby.bottomAnchor.constraint(equalTo: standbyContainer.bottomAnchor),
+        ])
+        standbyHost.contentView = standbyContainer
+        standbyContainer.layoutSubtreeIfNeeded()
+
+        let ctaBtn = try XCTUnwrap(collectSubviews(ofType: PillActionButton.self, in: standby).first)
+        XCTAssertGreaterThan(ctaBtn.frame.width, 100)
+        XCTAssertLessThanOrEqual(ctaBtn.frame.width, 320, "Standby CTA button stretched to \(ctaBtn.frame.width)")
+        let ctaRect = standbyContainer.convert(ctaBtn.bounds, from: ctaBtn)
+        XCTAssertEqual(ctaRect.midX, 600, accuracy: 1.0)
+    }
 }

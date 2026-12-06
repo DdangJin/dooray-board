@@ -13,7 +13,7 @@
 6. Honor Reduce Motion / Increase Contrast / Reduce Transparency / VoiceOver on every animation or visual change.
 
 ## Workflow
-- TDD: write/update a failing test in `Tests/DoorayBoardCoreTests/`, `Tests/DoorayBoardAdaptersTests/`, or `Tests/DoorayBoardUITests/` first, implement in the owning `Sources/` target, then run `./test.sh` (shell lint → `-warnings-as-errors` SwiftPM build → SwiftPM Full TDD suite → 10 static & architectural invariant checks).
+- TDD: write/update a failing test in `Tests/DoorayBoardCoreTests/`, `Tests/DoorayBoardAdaptersTests/`, or `Tests/DoorayBoardUITests/` first, implement in the owning `Sources/` target, then run `./test.sh` (shell lint → `-warnings-as-errors` SwiftPM build → SwiftPM Full TDD suite → 11 static & architectural invariant checks).
 - Git commits: after completing each verified step (tests passing + relevant docs updated), always stage only the files from that step and make a clear `git commit` so work is recorded step-by-step; defer `git push` until final delivery or explicit user request.
 - Deploy: `./build.sh && ./install-launchagent.sh`; verify with `pgrep -fl DoorayBoard`, `$APP --version`, `$APP --status`, `tail ~/Library/Logs/dooray-board.log` (`APP=/Applications/DoorayBoard.app/Contents/MacOS/DoorayBoard`).
 - Rebuilding with ad-hoc signing invalidates TCC: run `./setup-signing-cert.sh` once.
