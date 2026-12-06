@@ -13,6 +13,8 @@ public final class BoardCardView: AccessibleCardContainerView {
     private let mentionBuilder: MentionAttributedTextBuilder
     private let motionInputProvider: @MainActor () -> AccessibilityMotionInput
     private let snoozeOptionsProvider: @MainActor () -> [(title: String, duration: TimeInterval)]
+    private let nowProvider: () -> Date
+    private let calendar: Calendar
 
     private let onActivate: (Bool) -> Void
     private let onDismiss: () -> Void
@@ -41,7 +43,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         didSet {
             updateAppearance()
             updateActionRowAlpha()
-            applyVisualDecay(now: Date())
+            applyVisualDecay(now: nowProvider())
         }
     }
 
@@ -57,6 +59,8 @@ public final class BoardCardView: AccessibleCardContainerView {
         mentionRule: MentionRule = MentionRule(),
         motionInputProvider: (@MainActor () -> AccessibilityMotionInput)? = nil,
         snoozeOptionsProvider: (@MainActor () -> [(title: String, duration: TimeInterval)])? = nil,
+        nowProvider: @escaping () -> Date = { Date() },
+        calendar: Calendar = .current,
         onActivate: @escaping (Bool) -> Void,
         onDismiss: @escaping () -> Void,
         onMute: @escaping () -> Void,
@@ -73,6 +77,8 @@ public final class BoardCardView: AccessibleCardContainerView {
         self.mentionBuilder = MentionAttributedTextBuilder(matcher: mentionMatcher, rule: mentionRule)
         self.motionInputProvider = motionInputProvider ?? { SystemAccessibilityMotionReader.current() }
         self.snoozeOptionsProvider = snoozeOptionsProvider ?? { BoardFormatters.contextualSnoozeOptions() }
+        self.nowProvider = nowProvider
+        self.calendar = calendar
         self.onActivate = onActivate
         self.onDismiss = onDismiss
         self.onMute = onMute
@@ -379,7 +385,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: timeFontSize, weight: .medium)
         timeLabel.setContentHuggingPriority(.required, for: .horizontal)
         timeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-        updateRelativeTime()
+        updateRelativeTime(now: nowProvider(), calendar: calendar)
         topRowViews.append(timeLabel)
 
         let topRow = NSStackView(views: topRowViews)
@@ -460,7 +466,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         mainStack.spacing = scale.stackSpacing
         self.mainStackView = mainStack
         addSubview(mainStack)
-        applyVisualDecay(now: Date())
+        applyVisualDecay(now: nowProvider())
 
         let isCompactScale = (scale == .compact || isDense)
         let btnHeight: CGFloat = isCompactScale ? 22 : 26
@@ -747,7 +753,7 @@ public final class BoardCardView: AccessibleCardContainerView {
                 .font: NSFont.monospacedDigitSystemFont(ofSize: max(10, fontSize - 2), weight: .regular),
                 .foregroundColor: BoardColors.textWhite(alpha: isPrimary ? 0.56 : 0.45),
             ]
-            result.append(NSAttributedString(string: "\(BoardFormatters.formatTime(message.deliveredDate))  ", attributes: cueAttr))
+            result.append(NSAttributedString(string: "\(BoardFormatters.formatTime(message.deliveredDate, calendar: calendar))  ", attributes: cueAttr))
         }
 
         if let sender = message.sender, !sender.isEmpty {

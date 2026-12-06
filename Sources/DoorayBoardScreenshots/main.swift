@@ -33,13 +33,34 @@ struct DoorayBoardScreenshotsMain {
         let fm = FileManager.default
         try? fm.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
 
-        let now = Date()
+        var kstCalendar = Calendar(identifier: .gregorian)
+        kstCalendar.timeZone = TimeZone(secondsFromGMT: 9 * 3600) ?? .current
+        let now = kstCalendar.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 10, minute: 13, second: 0))
+            ?? Date(timeIntervalSince1970: 1_796_605_980)
         let boardSize = NSSize(width: 1920, height: 1080)
+        let syntheticDisplays = [
+            DisplayDescriptor(
+                displayId: 1,
+                name: "Built-in Retina Display",
+                frame: DisplayRect(x: 0, y: 0, width: 1512, height: 982),
+                visibleFrame: DisplayRect(x: 0, y: 0, width: 1512, height: 944),
+                isPrimary: true
+            ),
+            DisplayDescriptor(
+                displayId: 2,
+                name: "Studio Display",
+                frame: DisplayRect(x: 1512, y: 0, width: 1920, height: 1080),
+                visibleFrame: DisplayRect(x: 1512, y: 0, width: 1920, height: 1055),
+                isPrimary: false
+            ),
+        ]
         let rule = MentionRule(keywords: ["@김개발"], includeChannelMention: false)
         let settings = SettingsSnapshot(
             displayMode: .dedicatedBoard,
             filterMode: .priorityAll,
-            mentionKeywords: rule.keywords
+            mentionKeywords: rule.keywords,
+            targetDisplayName: "Studio Display",
+            targetDisplayId: 2
         )
 
         let mentionAtt = NotificationAttachment(
@@ -178,7 +199,9 @@ struct DoorayBoardScreenshotsMain {
             size: boardSize,
             snapshot: multiSnapshot,
             settings: settings,
+            displays: syntheticDisplays,
             now: now,
+            calendar: kstCalendar,
             to: (outputDir as NSString).appendingPathComponent("board-multi.png")
         )
 
@@ -256,7 +279,9 @@ struct DoorayBoardScreenshotsMain {
             size: boardSize,
             snapshot: attachmentsSnapshot,
             settings: settings,
+            displays: syntheticDisplays,
             now: now,
+            calendar: kstCalendar,
             to: (outputDir as NSString).appendingPathComponent("board-attachments.png")
         )
 
@@ -296,7 +321,9 @@ struct DoorayBoardScreenshotsMain {
             size: boardSize,
             snapshot: heroSnapshot,
             settings: settings,
+            displays: syntheticDisplays,
             now: now,
+            calendar: kstCalendar,
             to: (outputDir as NSString).appendingPathComponent("board-hero.png")
         )
 
@@ -310,7 +337,9 @@ struct DoorayBoardScreenshotsMain {
             size: boardSize,
             snapshot: standbySnapshot,
             settings: settings,
+            displays: syntheticDisplays,
             now: now,
+            calendar: kstCalendar,
             to: (outputDir as NSString).appendingPathComponent("board-standby.png")
         )
 
@@ -322,14 +351,19 @@ struct DoorayBoardScreenshotsMain {
         size: NSSize,
         snapshot: BoardSnapshot,
         settings: SettingsSnapshot,
+        displays: [DisplayDescriptor],
         now: Date,
+        calendar: Calendar,
         to outputPath: String
     ) {
         let board = DedicatedBoardPanel(
             frame: NSRect(origin: .zero, size: size),
             settings: settings,
             mentionMatcher: MentionHighlighter(),
-            nowProvider: { now }
+            motionInputProvider: { AccessibilityMotionInput() },
+            displaysProvider: { displays },
+            nowProvider: { now },
+            calendar: calendar
         )
         board.update(
             snapshot: snapshot,

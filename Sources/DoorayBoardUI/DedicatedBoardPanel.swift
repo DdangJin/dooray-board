@@ -886,6 +886,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             mentionRule: mentionRule,
             motionInputProvider: motionInputProvider,
             snoozeOptionsProvider: snoozeOptionsProvider,
+            nowProvider: nowProvider,
+            calendar: calendar,
             onActivate: { [weak self] optionPressed in
                 self?.onCardActivate?(cardId, optionPressed)
             },

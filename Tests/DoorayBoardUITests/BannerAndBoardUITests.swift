@@ -578,6 +578,34 @@ final class BannerAndBoardUITests: XCTestCase {
         let singleFields = collectSubviews(ofType: NSTextField.self, in: singleView)
         let singleField = try XCTUnwrap(singleFields.first(where: { $0.attributedStringValue.string.contains("단일 메시지") }))
         XCTAssertFalse(singleField.attributedStringValue.string.hasPrefix("\(latestTime)  "))
+
+        // DedicatedBoardPanel injected nowProvider/calendar must drive initial card relative time regardless of host clock
+        let fixedNow = try XCTUnwrap(cal.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 10, minute: 13)))
+        let panel = DedicatedBoardPanel(
+            frame: NSRect(x: -5000, y: -5000, width: 1200, height: 800),
+            settings: SettingsSnapshot(),
+            nowProvider: { fixedNow },
+            calendar: cal
+        )
+        defer { panel.close() }
+        let oneMinCard = ChannelCard(
+            channelId: "201",
+            title: "최근방",
+            messages: [
+                DoorayNotification(recId: 10, title: "최근방", subtitle: nil, body: "박리드: 1분 전", sender: "박리드", cleanBody: "1분 전", priority: .group, deliveredDate: fixedNow.addingTimeInterval(-90), isTest: false, channelId: "201"),
+            ]
+        )
+        let oneHourCard = ChannelCard(
+            channelId: "202",
+            title: "이전방",
+            messages: [
+                DoorayNotification(recId: 11, title: "이전방", subtitle: nil, body: "박리드: 1시간 전", sender: "박리드", cleanBody: "1시간 전", priority: .group, deliveredDate: fixedNow.addingTimeInterval(-4200), isTest: false, channelId: "202"),
+            ]
+        )
+        panel.update(snapshot: BoardSnapshot(cards: [oneMinCard, oneHourCard]), settings: SettingsSnapshot())
+        XCTAssertEqual(panel.cardViewsForTesting.count, 2)
+        XCTAssertEqual(panel.cardViewsForTesting[0].timeLabel.stringValue, "10:11 · 1분 전")
+        XCTAssertEqual(panel.cardViewsForTesting[1].timeLabel.stringValue, "09:03 · 1시간 전")
     }
 
     func testBotTickerAndBannerCloseButtonsStayCompactInWideContainers() throws {
