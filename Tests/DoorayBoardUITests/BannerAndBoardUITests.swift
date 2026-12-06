@@ -485,4 +485,183 @@ final class BannerAndBoardUITests: XCTestCase {
         dimBoard.update(snapshot: BoardSnapshot(cards: manyCards), settings: SettingsSnapshot())
         XCTAssertEqual(dimBoard.cardViewsForTesting.count, 8)
     }
+
+    func testBoardCardViewMultiMessageShowsTimeCueOnLatestMessage() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 9 * 3600)!
+        let oldDate = try XCTUnwrap(cal.date(from: DateComponents(year: 2026, month: 12, day: 6, hour: 15, minute: 34)))
+        let latestDate = try XCTUnwrap(cal.date(from: DateComponents(year: 2026, month: 12, day: 6, hour: 15, minute: 35)))
+        let oldTime = BoardFormatters.formatTime(oldDate)
+        let latestTime = BoardFormatters.formatTime(latestDate)
+
+        let multiCard = ChannelCard(
+            channelId: "100",
+            title: "그룹방",
+            messages: [
+                DoorayNotification(
+                    recId: 2,
+                    title: "그룹방",
+                    subtitle: nil,
+                    body: "김개발: 최신 메시지",
+                    sender: "김개발",
+                    cleanBody: "최신 메시지",
+                    priority: .group,
+                    deliveredDate: latestDate,
+                    isTest: false,
+                    channelId: "100"
+                ),
+                DoorayNotification(
+                    recId: 1,
+                    title: "그룹방",
+                    subtitle: nil,
+                    body: "박리드: 이전 메시지",
+                    sender: "박리드",
+                    cleanBody: "이전 메시지",
+                    priority: .group,
+                    deliveredDate: oldDate,
+                    isTest: false,
+                    channelId: "100"
+                ),
+            ]
+        )
+
+        let multiView = BoardCardView(
+            frame: NSRect(x: 0, y: 0, width: 520, height: 320),
+            card: multiCard,
+            isHighlighted: true,
+            scale: .hero,
+            onActivate: { _ in },
+            onDismiss: {},
+            onMute: {},
+            onTogglePin: {},
+            onSnooze: { _ in },
+            onOpenAttachmentLink: { _ in }
+        )
+        multiView.layoutSubtreeIfNeeded()
+        let multiFields = collectSubviews(ofType: NSTextField.self, in: multiView)
+        let oldField = try XCTUnwrap(multiFields.first(where: { $0.attributedStringValue.string.contains("이전 메시지") }))
+        let latestField = try XCTUnwrap(multiFields.first(where: { $0.attributedStringValue.string.contains("최신 메시지") }))
+        XCTAssertTrue(oldField.attributedStringValue.string.hasPrefix("\(oldTime)  "))
+        XCTAssertTrue(latestField.attributedStringValue.string.hasPrefix("\(latestTime)  "))
+
+        let singleCard = ChannelCard(
+            channelId: "101",
+            title: "단일방",
+            messages: [
+                DoorayNotification(
+                    recId: 3,
+                    title: "단일방",
+                    subtitle: nil,
+                    body: "김개발: 단일 메시지",
+                    sender: "김개발",
+                    cleanBody: "단일 메시지",
+                    priority: .group,
+                    deliveredDate: latestDate,
+                    isTest: false,
+                    channelId: "101"
+                ),
+            ]
+        )
+        let singleView = BoardCardView(
+            frame: NSRect(x: 0, y: 0, width: 520, height: 280),
+            card: singleCard,
+            isHighlighted: true,
+            scale: .hero,
+            onActivate: { _ in },
+            onDismiss: {},
+            onMute: {},
+            onTogglePin: {},
+            onSnooze: { _ in },
+            onOpenAttachmentLink: { _ in }
+        )
+        singleView.layoutSubtreeIfNeeded()
+        let singleFields = collectSubviews(ofType: NSTextField.self, in: singleView)
+        let singleField = try XCTUnwrap(singleFields.first(where: { $0.attributedStringValue.string.contains("단일 메시지") }))
+        XCTAssertFalse(singleField.attributedStringValue.string.hasPrefix("\(latestTime)  "))
+    }
+
+    func testBotTickerAndBannerCloseButtonsStayCompactInWideContainers() throws {
+        let now = Date()
+        let shortBotCard = ChannelCard(
+            channelId: "4001",
+            title: "Dooray! News",
+            messages: [
+                DoorayNotification(
+                    recId: 90,
+                    title: "Dooray! News",
+                    subtitle: nil,
+                    body: "짧은 봇 알림",
+                    priority: .bot,
+                    deliveredDate: now,
+                    isTest: true,
+                    channelId: "4001"
+                ),
+            ]
+        )
+
+        let tickerHost = NonActivatingOverlayPanel(contentRect: NSRect(x: -5000, y: -5000, width: 1600, height: 38))
+        defer { tickerHost.close() }
+        let tickerView = BotTickerBarView(
+            frame: NSRect(x: 0, y: 0, width: 1600, height: 38),
+            botCards: [shortBotCard],
+            onActivate: { _ in },
+            onDismissAll: {}
+        )
+        tickerHost.contentView = tickerView
+        tickerView.layoutSubtreeIfNeeded()
+
+        let tickerCloseBtn = try XCTUnwrap(collectSubviews(ofType: PillActionButton.self, in: tickerView).first)
+        XCTAssertGreaterThan(tickerCloseBtn.frame.width, 16)
+        XCTAssertLessThanOrEqual(tickerCloseBtn.frame.width, 36, "BotTicker closeButton must stay compact, got \(tickerCloseBtn.frame.width)")
+        let closeRectInTicker = tickerView.convert(tickerCloseBtn.bounds, from: tickerCloseBtn)
+        XCTAssertGreaterThanOrEqual(closeRectInTicker.maxX, 1580)
+
+        let summaryField = try XCTUnwrap(
+            collectSubviews(ofType: NSTextField.self, in: tickerView).first(where: { $0.stringValue.contains("짧은 봇 알림") })
+        )
+        XCTAssertGreaterThan(summaryField.frame.width, 500)
+
+        let shortBanner = BannerPanel(
+            notification: DoorayNotification(
+                recId: 91,
+                title: "김",
+                subtitle: nil,
+                body: "확인",
+                priority: .dm,
+                deliveredDate: now,
+                isTest: true,
+                channelId: "4002"
+            ),
+            settings: SettingsSnapshot()
+        )
+        defer {
+            shortBanner.markClosing()
+            shortBanner.close()
+        }
+        let bannerRoot = try XCTUnwrap(shortBanner.contentView)
+        bannerRoot.layoutSubtreeIfNeeded()
+        let bannerButtons = collectSubviews(ofType: PillActionButton.self, in: bannerRoot)
+        XCTAssertEqual(bannerButtons.count, 2)
+        for btn in bannerButtons {
+            XCTAssertLessThanOrEqual(btn.frame.width, 34, "Banner button must stay compact, got \(btn.frame.width)")
+        }
+
+        let longDisplay = DisplayDescriptor(
+            displayId: 99,
+            name: String(repeating: "매우긴외부모니터이름테스트", count: 4),
+            frame: DisplayRect(x: -5000, y: -5000, width: 960, height: 540),
+            visibleFrame: DisplayRect(x: -5000, y: -5000, width: 960, height: 515),
+            isPrimary: true
+        )
+        let headerSettings = SettingsSnapshot(targetDisplayName: longDisplay.name, targetDisplayId: longDisplay.displayId)
+        let board = DedicatedBoardPanel(
+            frame: NSRect(x: -5000, y: -5000, width: 960, height: 540),
+            settings: headerSettings,
+            displaysProvider: { [longDisplay] }
+        )
+        defer { board.close() }
+        board.update(snapshot: BoardSnapshot(cards: [shortBotCard]), settings: headerSettings)
+        board.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertLessThanOrEqual(board.headerLeftFrameForTesting.maxX, board.headerRightFrameForTesting.minX + 0.5)
+    }
 }

@@ -432,7 +432,7 @@ public final class BoardCardView: AccessibleCardContainerView {
                     fontSize: fontSize,
                     isPrimary: isPrimaryMsg,
                     isBotCard: prio == .bot,
-                    showTimeCue: visibleMessages.count > 1 && !isPrimaryMsg
+                    showTimeCue: visibleMessages.count > 1
                 )
                 msgLabel.usesSingleLineMode = false
                 msgLabel.lineBreakMode = .byTruncatingTail
@@ -717,6 +717,8 @@ public final class BoardCardView: AccessibleCardContainerView {
         lbl.translatesAutoresizingMaskIntoConstraints = false
         lbl.font = NSFont.systemFont(ofSize: round(10 * CGFloat(fontMultiplier)), weight: .bold)
         lbl.textColor = textColor
+        lbl.setContentHuggingPriority(.required, for: .horizontal)
+        lbl.setContentCompressionResistancePriority(.required, for: .horizontal)
         container.addSubview(lbl)
         NSLayoutConstraint.activate([
             lbl.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 6),
@@ -743,7 +745,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         if showTimeCue {
             let cueAttr: [NSAttributedString.Key: Any] = [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: max(10, fontSize - 2), weight: .regular),
-                .foregroundColor: BoardColors.textWhite(alpha: 0.45),
+                .foregroundColor: BoardColors.textWhite(alpha: isPrimary ? 0.56 : 0.45),
             ]
             result.append(NSAttributedString(string: "\(BoardFormatters.formatTime(message.deliveredDate))  ", attributes: cueAttr))
         }

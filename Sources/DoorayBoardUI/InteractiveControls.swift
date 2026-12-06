@@ -111,6 +111,7 @@ public final class PillActionButton: NSView {
         }
         stack.addArrangedSubview(titleLabel)
         stack.detachesHiddenViews = true
+        stack.setHuggingPriority(NSLayoutConstraint.Priority(990), for: .horizontal)
 
         if let trailingSymbol, let img = NSImage(systemSymbolName: trailingSymbol, accessibilityDescription: nil) {
             let cfg = NSImage.SymbolConfiguration(pointSize: max(9, iconSize - 2), weight: .bold)

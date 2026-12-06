@@ -9,6 +9,8 @@ public final class BotTickerBarView: AccessibleCardContainerView {
     private let onDismissAll: () -> Void
     private var trackingArea: NSTrackingArea?
 
+    public var closeButtonForTesting: PillActionButton { closeButton }
+
     private var isHovered = false {
         didSet {
             layer?.backgroundColor = BoardColors.textWhite(alpha: isHovered ? 0.11 : 0.06).cgColor
@@ -49,6 +51,8 @@ public final class BotTickerBarView: AccessibleCardContainerView {
         badgeLabel.translatesAutoresizingMaskIntoConstraints = false
         badgeLabel.font = NSFont.systemFont(ofSize: round(10 * mult), weight: .bold)
         badgeLabel.textColor = BoardColors.textWhite(alpha: 0.90)
+        badgeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        badgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         badgeContainer.addSubview(badgeLabel)
         NSLayoutConstraint.activate([
             badgeLabel.leadingAnchor.constraint(equalTo: badgeContainer.leadingAnchor, constant: 6),
@@ -79,6 +83,7 @@ public final class BotTickerBarView: AccessibleCardContainerView {
         summaryLabel.textColor = BoardColors.textWhite(alpha: 0.76)
         summaryLabel.lineBreakMode = .byTruncatingTail
         summaryLabel.maximumNumberOfLines = 1
+        summaryLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
         summaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         closeButton = PillActionButton(
@@ -100,6 +105,7 @@ public final class BotTickerBarView: AccessibleCardContainerView {
         row.translatesAutoresizingMaskIntoConstraints = false
         row.orientation = .horizontal
         row.alignment = .centerY
+        row.distribution = .fill
         row.spacing = 10
         addSubview(row)
 

@@ -262,6 +262,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         titleLabel.textColor = BoardColors.textPrimary
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.maximumNumberOfLines = 1
+        titleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let timeText = notification.isTest
@@ -318,6 +319,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             badgeLbl.translatesAutoresizingMaskIntoConstraints = false
             badgeLbl.font = NSFont.systemFont(ofSize: 9.5, weight: .bold)
             badgeLbl.textColor = BoardColors.textPrimary
+            badgeLbl.setContentHuggingPriority(.required, for: .horizontal)
+            badgeLbl.setContentCompressionResistancePriority(.required, for: .horizontal)
             badgeBox.addSubview(badgeLbl)
             NSLayoutConstraint.activate([
                 badgeLbl.leadingAnchor.constraint(equalTo: badgeBox.leadingAnchor, constant: 5),
@@ -334,6 +337,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         let headerRow = NSStackView(views: headerViews)
         headerRow.orientation = .horizontal
         headerRow.alignment = .centerY
+        headerRow.distribution = .fill
         headerRow.spacing = 6
 
         var stackViews: [NSView] = [headerRow]
