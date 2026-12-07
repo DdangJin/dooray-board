@@ -344,4 +344,15 @@ struct ParsingAndClassificationTests {
             ) == .mention
         )
     }
+
+    @Test("SwipeTriagePolicy evaluates horizontal swipes, snooze availability, vertical guard, and clamps visual offset")
+    func swipeTriagePolicyEvaluation() {
+        #expect(SwipeTriagePolicy.evaluate(accumulatedDeltaX: 80, accumulatedDeltaY: 10, allowSnooze: true) == .dismiss)
+        #expect(SwipeTriagePolicy.evaluate(accumulatedDeltaX: -80, accumulatedDeltaY: 10, allowSnooze: true) == .snooze(30 * 60))
+        #expect(SwipeTriagePolicy.evaluate(accumulatedDeltaX: -80, accumulatedDeltaY: 10, allowSnooze: false) == .none)
+        #expect(SwipeTriagePolicy.evaluate(accumulatedDeltaX: 50, accumulatedDeltaY: 0, allowSnooze: true) == .none)
+        #expect(SwipeTriagePolicy.evaluate(accumulatedDeltaX: 90, accumulatedDeltaY: 80, allowSnooze: true) == .none)
+        #expect(SwipeTriagePolicy.clampedVisualOffset(for: 200, maxOffset: 24) == 24)
+        #expect(SwipeTriagePolicy.clampedVisualOffset(for: -200, maxOffset: 24) == -24)
+    }
 }

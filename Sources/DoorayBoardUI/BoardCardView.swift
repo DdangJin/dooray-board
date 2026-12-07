@@ -8,6 +8,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     private let isHighlighted: Bool
     private let scale: CardScale
     private let isDense: Bool
+    private var isExpanded: Bool
     private let fontMultiplier: Double
     private let useDeepLinkOnCardClick: Bool
     private let mentionBuilder: MentionAttributedTextBuilder
@@ -22,6 +23,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     private let onTogglePin: () -> Void
     private let onSnooze: ((TimeInterval) -> Void)?
     private let onOpenAttachmentLink: (URL) -> Void
+    private let onToggleExpand: (() -> Void)?
 
     private var trackingArea: NSTrackingArea?
     private var copyButton: PillActionButton!
@@ -29,15 +31,30 @@ public final class BoardCardView: AccessibleCardContainerView {
     private var pinButton: PillActionButton!
     private var closeButton: PillActionButton!
     private var muteButton: PillActionButton!
+    private var expandButton: PillActionButton?
     private let copyFeedbackWorkItem = WorkItemBox()
     private var mainStackView: NSStackView?
     private var actionRowView: NSStackView?
     private var clickableAttachmentBoxes: [ClickableAttachmentBox] = []
     private let accentStripeView = NSView()
+    private var swipeDeltaX: CGFloat = 0
+    private var swipeDeltaY: CGFloat = 0
+    private var swipeThresholdHapticFired = false
     public let timeLabel = NSTextField(labelWithString: "")
 
     public var actionButtonsForTesting: [PillActionButton] {
         [copyButton, snoozeButton, pinButton, muteButton, closeButton].compactMap { $0 }
+    }
+    public var isExpandedForTesting: Bool { isExpanded }
+    public var expandButtonForTesting: PillActionButton? { expandButton }
+    public func toggleExpandForTesting() { toggleExpanded() }
+    public func simulateSwipeForTesting(deltaX: CGFloat, deltaY: CGFloat) {
+        let action = SwipeTriagePolicy.evaluate(
+            accumulatedDeltaX: Double(deltaX),
+            accumulatedDeltaY: Double(deltaY),
+            allowSnooze: onSnooze != nil
+        )
+        dispatchSwipeAction(action)
     }
 
     private var isHovered = false {
@@ -54,6 +71,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         isHighlighted: Bool,
         scale: CardScale,
         isDense: Bool = false,
+        isExpanded: Bool = false,
         fontMultiplier: Double = 1.0,
         useDeepLinkOnCardClick: Bool = true,
         mentionMatcher: any MentionRangeMatching = DefaultMentionRangeMatcher(),
@@ -67,12 +85,14 @@ public final class BoardCardView: AccessibleCardContainerView {
         onMute: @escaping () -> Void,
         onTogglePin: @escaping () -> Void,
         onSnooze: ((TimeInterval) -> Void)? = nil,
-        onOpenAttachmentLink: @escaping (URL) -> Void
+        onOpenAttachmentLink: @escaping (URL) -> Void,
+        onToggleExpand: (() -> Void)? = nil
     ) {
         self.card = card
         self.isHighlighted = isHighlighted
         self.scale = scale
         self.isDense = isDense
+        self.isExpanded = isExpanded
         self.fontMultiplier = fontMultiplier
         self.useDeepLinkOnCardClick = useDeepLinkOnCardClick
         self.mentionBuilder = MentionAttributedTextBuilder(matcher: mentionMatcher, rule: mentionRule)
@@ -86,6 +106,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         self.onTogglePin = onTogglePin
         self.onSnooze = onSnooze
         self.onOpenAttachmentLink = onOpenAttachmentLink
+        self.onToggleExpand = onToggleExpand
         super.init(frame: frame)
 
         self.accessibilitySummary = DefaultBoardPresenter.cardAccessibilitySummary(for: card)
@@ -328,6 +349,24 @@ public final class BoardCardView: AccessibleCardContainerView {
         }
     }
 
+    private func toggleExpanded() {
+        isExpanded.toggle()
+        rebuildContent()
+        onToggleExpand?()
+    }
+
+    private func rebuildContent() {
+        clickableAttachmentBoxes.removeAll()
+        expandButton = nil
+        mainStackView = nil
+        actionRowView = nil
+        for subview in subviews {
+            subview.removeFromSuperview()
+        }
+        buildContent()
+        layoutSubtreeIfNeeded()
+    }
+
     private func buildContent() {
         let pad = scale.padding
         let prio = card.highestPriority
@@ -416,21 +455,37 @@ public final class BoardCardView: AccessibleCardContainerView {
         var verticalViews: [NSView] = [topRow]
 
         let maxMessagesToShow = scale.maxMessagesToShow(isDense: isDense)
+        var expandControl: PillActionButton?
         if card.messages.count > maxMessagesToShow {
             let hiddenCount = card.messages.count - maxMessagesToShow
-            let foldedLbl = NSTextField(labelWithString: "이전 메시지 \(hiddenCount)건 더 있음")
-            foldedLbl.font = NSFont.systemFont(ofSize: max(10, timeFontSize - 1), weight: .medium)
-            foldedLbl.textColor = BoardColors.textWhite(alpha: 0.46)
-            foldedLbl.lineBreakMode = .byTruncatingTail
-            foldedLbl.maximumNumberOfLines = 1
-            foldedLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            foldedLbl.setContentCompressionResistancePriority(.defaultHigh, for: .vertical)
-            verticalViews.append(foldedLbl)
+            let btn = PillActionButton(
+                title: isExpanded ? "메시지 접기" : "이전 메시지 \(hiddenCount)건 펼치기",
+                leadingSymbol: isExpanded ? "chevron.up" : "chevron.down",
+                fontSize: max(10, timeFontSize - 1),
+                iconSize: max(9, timeFontSize - 2),
+                height: isDense ? 20 : 22,
+                horizontalPadding: 8,
+                cornerRadius: 7,
+                baseAlpha: 0.12,
+                hoverAlpha: 0.24,
+                borderAlpha: 0.20,
+                toolTip: isExpanded ? "메시지 목록 접기" : "숨겨진 이전 메시지 \(hiddenCount)건 펼치기",
+                onTap: { [weak self] in
+                    self?.toggleExpanded()
+                }
+            )
+            expandButton = btn
+            expandControl = btn
+            verticalViews.append(btn)
         }
 
         let bodyFontSize = scale.bodyFontSize(multiplier: fontMultiplier, isDense: isDense)
         let bodyMaxLines = scale.bodyMaxLines(isDense: isDense)
-        let visibleMessages = Array(card.messages.prefix(maxMessagesToShow).reversed())
+        let visibleMessages: [DoorayNotification] = isExpanded
+            ? Array(card.messages.reversed())
+            : Array(card.messages.prefix(maxMessagesToShow).reversed())
+
+        var messageViews: [NSView] = []
         for (msgIdx, msg) in visibleMessages.enumerated() {
             if msgIdx > 0 {
                 let sep = NSView()
@@ -438,13 +493,15 @@ public final class BoardCardView: AccessibleCardContainerView {
                 sep.wantsLayer = true
                 sep.layer?.backgroundColor = BoardColors.textWhite(alpha: 0.08).cgColor
                 sep.heightAnchor.constraint(equalToConstant: 1).isActive = true
-                verticalViews.append(sep)
+                messageViews.append(sep)
             }
 
             let isPrimaryMsg = (msgIdx == visibleMessages.count - 1)
             let fontSize = isPrimaryMsg ? bodyFontSize : max(12, bodyFontSize - 3)
             let maxLines: Int
-            if visibleMessages.count == 1 {
+            if isExpanded {
+                maxLines = (msg.attachment?.hasContent == true) ? 3 : 6
+            } else if visibleMessages.count == 1 {
                 maxLines = bodyMaxLines
             } else if isPrimaryMsg {
                 maxLines = max(2, bodyMaxLines - 2)
@@ -467,11 +524,11 @@ public final class BoardCardView: AccessibleCardContainerView {
                 msgLabel.maximumNumberOfLines = (msg.attachment?.hasContent == true) ? min(maxLines, 2) : maxLines
                 msgLabel.isSelectable = false
                 msgLabel.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-                verticalViews.append(msgLabel)
+                messageViews.append(msgLabel)
             }
 
             if let att = msg.attachment, att.hasContent {
-                verticalViews.append(
+                messageViews.append(
                     makeAttachmentView(
                         attachment: att,
                         isPrimary: isPrimaryMsg,
@@ -481,11 +538,57 @@ public final class BoardCardView: AccessibleCardContainerView {
             }
         }
 
+        var expandedScrollView: NSScrollView?
+        if isExpanded && !messageViews.isEmpty {
+            let msgStack = NSStackView(views: messageViews)
+            msgStack.translatesAutoresizingMaskIntoConstraints = false
+            msgStack.orientation = .vertical
+            msgStack.alignment = .leading
+            msgStack.spacing = scale.stackSpacing
+
+            let docContainer = FlippedView(frame: .zero)
+            docContainer.translatesAutoresizingMaskIntoConstraints = false
+            docContainer.addSubview(msgStack)
+
+            let scrollView = NSScrollView()
+            scrollView.translatesAutoresizingMaskIntoConstraints = false
+            scrollView.drawsBackground = false
+            scrollView.hasVerticalScroller = true
+            scrollView.hasHorizontalScroller = false
+            scrollView.autohidesScrollers = true
+            scrollView.borderType = .noBorder
+            scrollView.documentView = docContainer
+            scrollView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+            let minHeightConstraint = scrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 60)
+            minHeightConstraint.priority = .defaultHigh
+            minHeightConstraint.isActive = true
+
+            NSLayoutConstraint.activate([
+                msgStack.leadingAnchor.constraint(equalTo: docContainer.leadingAnchor),
+                msgStack.trailingAnchor.constraint(equalTo: docContainer.trailingAnchor),
+                msgStack.topAnchor.constraint(equalTo: docContainer.topAnchor),
+                msgStack.bottomAnchor.constraint(equalTo: docContainer.bottomAnchor),
+
+                docContainer.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
+                docContainer.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor),
+                docContainer.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor),
+                docContainer.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor),
+            ])
+            for subview in messageViews {
+                subview.widthAnchor.constraint(equalTo: msgStack.widthAnchor).isActive = true
+            }
+            expandedScrollView = scrollView
+            verticalViews.append(scrollView)
+        } else {
+            verticalViews.append(contentsOf: messageViews)
+        }
+
         let mainStack = NSStackView(views: verticalViews)
         mainStack.translatesAutoresizingMaskIntoConstraints = false
         mainStack.orientation = .vertical
         mainStack.alignment = .leading
         mainStack.spacing = scale.stackSpacing
+        mainStack.wantsLayer = true
         self.mainStackView = mainStack
         addSubview(mainStack)
         applyVisualDecay(now: nowProvider())
@@ -628,8 +731,11 @@ public final class BoardCardView: AccessibleCardContainerView {
             actionRow.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -bottomPad),
         ])
 
-        for subview in verticalViews where subview !== topRow {
+        for subview in verticalViews where subview !== topRow && subview !== expandControl {
             subview.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
+        }
+        if let expandedScrollView {
+            expandedScrollView.bottomAnchor.constraint(lessThanOrEqualTo: actionRow.topAnchor, constant: -8).isActive = true
         }
     }
 
@@ -855,11 +961,92 @@ public final class BoardCardView: AccessibleCardContainerView {
             || pinRect.contains(pt)
             || closeRect.contains(pt)
             || muteRect.contains(pt)
+            || (expandButton.map { convert($0.bounds, from: $0).contains(pt) } ?? false)
             || clickableAttachmentBoxes.contains(where: { !$0.isHidden && convert($0.bounds, from: $0).contains(pt) }) {
             return
         }
         if bounds.contains(pt) {
             onActivate(event.modifierFlags.contains(.option))
+        }
+    }
+
+    override public func scrollWheel(with event: NSEvent) {
+        if !event.momentumPhase.isEmpty {
+            super.scrollWheel(with: event)
+            return
+        }
+        if event.phase.isEmpty {
+            super.scrollWheel(with: event)
+            return
+        }
+
+        switch event.phase {
+        case .began:
+            swipeDeltaX = 0
+            swipeDeltaY = 0
+            swipeThresholdHapticFired = false
+        case .changed:
+            swipeDeltaX += event.scrollingDeltaX
+            swipeDeltaY += event.scrollingDeltaY
+            if abs(swipeDeltaY) > abs(swipeDeltaX) {
+                applySwipeVisualOffset(0)
+                super.scrollWheel(with: event)
+                return
+            }
+            let offset = SwipeTriagePolicy.clampedVisualOffset(for: Double(swipeDeltaX))
+            applySwipeVisualOffset(CGFloat(offset))
+            if !swipeThresholdHapticFired {
+                let candidate = SwipeTriagePolicy.evaluate(
+                    accumulatedDeltaX: Double(swipeDeltaX),
+                    accumulatedDeltaY: Double(swipeDeltaY),
+                    allowSnooze: onSnooze != nil
+                )
+                if candidate != .none {
+                    swipeThresholdHapticFired = true
+                    NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+                }
+            }
+        case .ended:
+            let action = SwipeTriagePolicy.evaluate(
+                accumulatedDeltaX: Double(swipeDeltaX),
+                accumulatedDeltaY: Double(swipeDeltaY),
+                allowSnooze: onSnooze != nil
+            )
+            swipeDeltaX = 0
+            swipeDeltaY = 0
+            swipeThresholdHapticFired = false
+            applySwipeVisualOffset(0)
+            dispatchSwipeAction(action)
+        case .cancelled:
+            swipeDeltaX = 0
+            swipeDeltaY = 0
+            swipeThresholdHapticFired = false
+            applySwipeVisualOffset(0)
+        default:
+            break
+        }
+    }
+
+    private func applySwipeVisualOffset(_ offset: CGFloat) {
+        guard !MotionPolicy.shouldReduceMotion(input: motionInputProvider()) else {
+            mainStackView?.layer?.setAffineTransform(.identity)
+            return
+        }
+        mainStackView?.layer?.setAffineTransform(
+            offset == 0 ? .identity : CGAffineTransform(translationX: offset, y: 0)
+        )
+    }
+
+    private func dispatchSwipeAction(_ action: SwipeTriageAction) {
+        switch action {
+        case .none:
+            break
+        case .dismiss:
+            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
+            onDismiss()
+        case .snooze(let duration):
+            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
+            onSnooze?(duration)
         }
     }
 

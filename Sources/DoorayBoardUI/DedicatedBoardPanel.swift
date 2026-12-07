@@ -21,6 +21,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     private var cardViews: [BoardCardView] = []
     private weak var activeScrollView: NSScrollView?
     private var savedScrollY: CGFloat = 0
+    private var expandedCardIds: Set<UUID> = []
     private var isDisplaySleeping = false
     private var isHeaderHovered = false
 
@@ -401,6 +402,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
 
     private func refreshAll(highlightedCardId: UUID?, pulseHighPriority: Bool) {
+        let liveCardIds = Set(snapshot.cards.map(\.id))
+        expandedCardIds.formIntersection(liveCardIds)
         refreshHeaderControls()
         rebuildCanvas(highlightedCardId: highlightedCardId, pulseHighPriority: pulseHighPriority)
     }
@@ -883,6 +886,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             isHighlighted: isHighlighted,
             scale: scale,
             isDense: isDense,
+            isExpanded: expandedCardIds.contains(cardId),
             fontMultiplier: settings.fontScale.multiplier,
             useDeepLinkOnCardClick: settings.useDeepLinkOnCardClick,
             mentionMatcher: mentionMatcher,
@@ -908,6 +912,15 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             },
             onOpenAttachmentLink: { [weak self] url in
                 self?.onCardOpenLink?(cardId, url)
+            },
+            onToggleExpand: { [weak self] in
+                guard let self else { return }
+                if self.expandedCardIds.contains(cardId) {
+                    self.expandedCardIds.remove(cardId)
+                } else {
+                    self.expandedCardIds.insert(cardId)
+                }
+                self.rebuildCanvas(highlightedCardId: nil, pulseHighPriority: false)
             }
         )
     }

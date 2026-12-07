@@ -1051,4 +1051,78 @@ final class BannerAndBoardUITests: XCTestCase {
         button.triggerSymbolBounce(reduceMotion: true)
         XCTAssertEqual(button.accessibilityLabel(), "복사")
     }
+
+    func testBoardCardQuickPeekExpandAndSwipeTriage() throws {
+        let now = Date()
+        let messages = (1...5).map { idx in
+            DoorayNotification(
+                recId: Int64(idx),
+                title: "플랫폼 개발방",
+                subtitle: nil,
+                body: "김개발: 메시지 #\(idx)",
+                sender: "김개발",
+                cleanBody: "메시지 #\(idx)",
+                priority: .group,
+                deliveredDate: now.addingTimeInterval(TimeInterval(idx * 60)),
+                isTest: true,
+                channelId: "5100"
+            )
+        }.sorted { $0.deliveredDate > $1.deliveredDate }
+        let card = ChannelCard(channelId: "5100", title: "플랫폼 개발방", messages: messages)
+
+        let host = NonActivatingOverlayPanel(contentRect: NSRect(x: -5000, y: -5000, width: 460, height: 340))
+        defer { host.close() }
+
+        var activatedCount = 0
+        var dismissedCount = 0
+        var snoozedDuration: TimeInterval?
+
+        let cardView = BoardCardView(
+            frame: NSRect(x: 0, y: 0, width: 460, height: 340),
+            card: card,
+            isHighlighted: true,
+            scale: .medium,
+            onActivate: { _ in activatedCount += 1 },
+            onDismiss: { dismissedCount += 1 },
+            onMute: {},
+            onTogglePin: {},
+            onSnooze: { dur in snoozedDuration = dur },
+            onOpenAttachmentLink: { _ in }
+        )
+        host.contentView = cardView
+        cardView.layoutSubtreeIfNeeded()
+
+        // Initially .medium shows 2 messages + expandButton ("이전 메시지 3건 펼치기")
+        let expandBtn = try XCTUnwrap(cardView.expandButtonForTesting)
+        XCTAssertFalse(cardView.isExpandedForTesting)
+        XCTAssertLessThanOrEqual(expandBtn.frame.width, 190)
+
+        // Clicking expandButton bounds must NOT trigger card activation
+        let expandCenter = cardView.convert(NSPoint(x: expandBtn.bounds.midX, y: expandBtn.bounds.midY), from: expandBtn)
+        let upEvt = try makeMouseUpEvent(in: host, at: expandCenter, from: cardView)
+        cardView.mouseUp(with: upEvt)
+        XCTAssertEqual(activatedCount, 0)
+
+        // Expand shows all 5 messages inside card
+        cardView.toggleExpandForTesting()
+        XCTAssertTrue(cardView.isExpandedForTesting)
+        let allTexts = collectSubviews(ofType: NSTextField.self, in: cardView).map { $0.attributedStringValue.string }
+        XCTAssertTrue(allTexts.contains(where: { $0.contains("메시지 #1") }))
+        XCTAssertTrue(allTexts.contains(where: { $0.contains("메시지 #5") }))
+
+        // Collapse returns cleanly
+        cardView.toggleExpandForTesting()
+        XCTAssertFalse(cardView.isExpandedForTesting)
+
+        // Trackpad swipe triage
+        cardView.simulateSwipeForTesting(deltaX: 15, deltaY: 120) // vertical scroll ignored
+        XCTAssertEqual(dismissedCount, 0)
+        XCTAssertNil(snoozedDuration)
+
+        cardView.simulateSwipeForTesting(deltaX: -95, deltaY: 8)
+        XCTAssertEqual(snoozedDuration, 30 * 60)
+
+        cardView.simulateSwipeForTesting(deltaX: 95, deltaY: 5)
+        XCTAssertEqual(dismissedCount, 1)
+    }
 }
