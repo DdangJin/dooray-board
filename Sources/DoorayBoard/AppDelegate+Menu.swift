@@ -513,6 +513,20 @@ extension AppDelegate {
 
         menu.addItem(.separator())
 
+        if let loginState = sessionCoordinator.loginItemMenuState() {
+            let loginItem = NSMenuItem(
+                title: loginState.title,
+                action: #selector(toggleLaunchAtLogin),
+                keyEquivalent: ""
+            )
+            loginItem.target = self
+            loginItem.state = loginState.isMixed ? .mixed : (loginState.isChecked ? .on : .off)
+            loginItem.isEnabled = loginState.isEnabled
+            loginItem.toolTip = loginState.toolTip
+            menu.addItem(loginItem)
+            menu.addItem(.separator())
+        }
+
         let quitItem = NSMenuItem(title: "종료", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)

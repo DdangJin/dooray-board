@@ -14,6 +14,7 @@ public final class AppSessionCoordinator {
     public let focusWatcher: any FocusModeWatcherPort
     public let attachmentEnricher: any AttachmentEnricherPort
     public let summarizer: (any MessageSummarizerPort)?
+    public let loginItemManager: (any LoginItemPort)?
     public let hotKeyManager: any HotKeyPort
     public let engine: BoardEngine
     public let overlayCoordinator: OverlayCoordinator
@@ -37,6 +38,7 @@ public final class AppSessionCoordinator {
         focusWatcher: any FocusModeWatcherPort,
         attachmentEnricher: any AttachmentEnricherPort,
         summarizer: (any MessageSummarizerPort)? = nil,
+        loginItemManager: (any LoginItemPort)? = nil,
         hotKeyManager: any HotKeyPort,
         engine: BoardEngine,
         overlayCoordinator: OverlayCoordinator
@@ -51,6 +53,7 @@ public final class AppSessionCoordinator {
         self.focusWatcher = focusWatcher
         self.attachmentEnricher = attachmentEnricher
         self.summarizer = summarizer
+        self.loginItemManager = loginItemManager
         self.hotKeyManager = hotKeyManager
         self.engine = engine
         self.overlayCoordinator = overlayCoordinator
@@ -495,6 +498,61 @@ public final class AppSessionCoordinator {
         let updated = settingsStore.update { $0.enableOnDeviceSummary.toggle() }
         applyEffects(engine.refreshSummariesForSettingsChange())
         logger?.log("[app] enableOnDeviceSummary = \(updated.enableOnDeviceSummary)")
+    }
+
+    public func loginItemMenuState() -> LoginItemMenuState? {
+        guard let mgr = loginItemManager else { return nil }
+        return LoginItemPolicy.menuState(
+            status: mgr.status,
+            location: mgr.locationState,
+            hasLegacyLaunchAgent: mgr.legacyLaunchAgentPath != nil
+        )
+    }
+
+    @discardableResult
+    public func toggleLaunchAtLogin() -> LoginItemToggleResult {
+        guard let mgr = loginItemManager else {
+            return .failed("로그인 항목 관리자를 사용할 수 없습니다.")
+        }
+        switch mgr.status {
+        case .enabled:
+            do {
+                try mgr.unregister()
+                let next = mgr.status
+                logger?.log("[app] launchAtLogin unregistered -> \(next.rawValue)")
+                return .updated(next)
+            } catch {
+                logger?.log("[app] launchAtLogin unregister failed: \(error.localizedDescription)")
+                return .failed(error.localizedDescription)
+            }
+        case .requiresApproval:
+            mgr.openSystemSettingsLoginItems()
+            logger?.log("[app] launchAtLogin requires approval; opened System Settings")
+            return .requiresApproval
+        case .notRegistered, .notFound:
+            let location = mgr.locationState
+            guard location.isEligible else {
+                logger?.log("[app] launchAtLogin blocked by bundle location: \(location)")
+                return .blockedByLocation(location)
+            }
+            if let legacyPath = mgr.legacyLaunchAgentPath {
+                logger?.log("[app] launchAtLogin skipped; legacy LaunchAgent active at \(legacyPath)")
+                return .legacyLaunchAgentActive(plistPath: legacyPath)
+            }
+            do {
+                try mgr.register()
+                let next = mgr.status
+                logger?.log("[app] launchAtLogin registered -> \(next.rawValue)")
+                if next == .requiresApproval {
+                    mgr.openSystemSettingsLoginItems()
+                    return .requiresApproval
+                }
+                return .updated(next)
+            } catch {
+                logger?.log("[app] launchAtLogin register failed: \(error.localizedDescription)")
+                return .failed(error.localizedDescription)
+            }
+        }
     }
 
     public func restoreLastDismissed() {

@@ -18,6 +18,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     let focusWatcher: FocusModeWatcher
     let attachmentEnricher: DoorayAttachmentEnricher
     let summarizer: AppleIntelligenceSummarizer
+    let loginItemManager: ServiceManagementLoginItemManager
     let hotKeyManager: GlobalHotKeyManager
     let engine: BoardEngine
     let overlayCoordinator: OverlayCoordinator
@@ -72,6 +73,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             isBotLike: { NotificationClassifier.isBotLike(title: $0.title, parsedSender: $0.sender) }
         )
         let summarizer = AppleIntelligenceSummarizer(logger: logger)
+        let loginItemManager = ServiceManagementLoginItemManager()
         let engine = BoardEngine(
             clock: clock,
             calendar: calendar,
@@ -116,6 +118,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             focusWatcher: focusWatcher,
             attachmentEnricher: attachmentEnricher,
             summarizer: summarizer,
+            loginItemManager: loginItemManager,
             hotKeyManager: hotKeyManager,
             engine: engine,
             overlayCoordinator: overlayCoordinator
@@ -133,6 +136,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         self.focusWatcher = focusWatcher
         self.attachmentEnricher = attachmentEnricher
         self.summarizer = summarizer
+        self.loginItemManager = loginItemManager
         self.hotKeyManager = hotKeyManager
         self.engine = engine
         self.overlayCoordinator = overlayCoordinator

@@ -149,4 +149,39 @@ struct CoreBaselineTests {
         #expect(!switchEffects.isEmpty)
         #expect(store.load().displayMode == .banner)
     }
+
+    @Test("LoginItemPolicy validates bundle locations and renders all menu states")
+    func loginItemPolicyAndMenuStates() {
+        let home = "/Users/tester"
+        #expect(LoginItemPolicy.validateBundlePath("/Applications/DoorayBoard.app", homeDirectory: home) == .eligible)
+        #expect(LoginItemPolicy.validateBundlePath("\(home)/Applications/DoorayBoard.app", homeDirectory: home) == .eligible)
+        #expect(LoginItemPolicy.validateBundlePath("/private/var/folders/xx/T/AppTranslocation/ABC/d/DoorayBoard.app", homeDirectory: home) == .translocated)
+        #expect(LoginItemPolicy.validateBundlePath("/Volumes/DoorayBoard/DoorayBoard.app", homeDirectory: home) == .mountedVolume)
+        #expect(LoginItemPolicy.validateBundlePath("\(home)/Downloads/DoorayBoard.app", homeDirectory: home) == .outsideApplications)
+        #expect(LoginItemPolicy.validateBundlePath("/tmp/DoorayBoard", homeDirectory: home) == .notAppBundle)
+
+        let enabledState = LoginItemPolicy.menuState(status: .enabled, location: .eligible, hasLegacyLaunchAgent: false)
+        #expect(enabledState.isChecked)
+        #expect(!enabledState.isMixed)
+        #expect(enabledState.title == "로그인 시 자동 시작")
+
+        let approvalState = LoginItemPolicy.menuState(status: .requiresApproval, location: .eligible, hasLegacyLaunchAgent: false)
+        #expect(!approvalState.isChecked)
+        #expect(approvalState.isMixed)
+        #expect(approvalState.title.contains("승인 필요"))
+
+        let dmgBlocked = LoginItemPolicy.menuState(status: .notRegistered, location: .mountedVolume, hasLegacyLaunchAgent: false)
+        #expect(!dmgBlocked.isChecked)
+        #expect(dmgBlocked.isEnabled)
+        #expect(dmgBlocked.title.contains("/Applications 이동 필요"))
+
+        let legacyActive = LoginItemPolicy.menuState(status: .notRegistered, location: .eligible, hasLegacyLaunchAgent: true)
+        #expect(legacyActive.isChecked)
+        #expect(legacyActive.title.contains("LaunchAgent"))
+
+        let offState = LoginItemPolicy.menuState(status: .notRegistered, location: .eligible, hasLegacyLaunchAgent: false)
+        #expect(!offState.isChecked)
+        #expect(!offState.isMixed)
+        #expect(offState.title == "로그인 시 자동 시작")
+    }
 }

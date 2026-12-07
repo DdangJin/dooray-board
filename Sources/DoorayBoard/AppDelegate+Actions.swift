@@ -104,6 +104,43 @@ extension AppDelegate {
         sessionCoordinator.toggleEnableOnDeviceSummary()
     }
 
+    @objc func toggleLaunchAtLogin() {
+        switch sessionCoordinator.toggleLaunchAtLogin() {
+        case .updated, .requiresApproval:
+            break
+        case .blockedByLocation:
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "응용 프로그램(/Applications) 폴더 이동 필요"
+            alert.informativeText = "DMG 이미지나 임시(AppTranslocation) 경로에서는 '로그인 시 자동 시작'을 등록할 수 없습니다.\nDoorayBoard.app을 응용 프로그램(/Applications) 폴더로 옮긴 뒤 실행해 설정해 주세요."
+            alert.alertStyle = .informational
+            alert.addButton(withTitle: "확인")
+            alert.window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
+            alert.runModal()
+        case .legacyLaunchAgentActive(let plistPath):
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "기존 LaunchAgent가 활성화되어 있습니다"
+            alert.informativeText = "현재 LaunchAgent(\(plistPath))로 자동 시작이 관리되고 있습니다.\n'로그인 시 자동 시작(SMAppService)'으로 전환하려면 아래 명령으로 LaunchAgent를 해제한 뒤 다시 선택해 주세요:\n\nlaunchctl bootout gui/$(id -u)/\(AppConstants.bundleID)\nrm \"\(plistPath)\""
+            alert.alertStyle = .informational
+            alert.addButton(withTitle: "확인")
+            alert.window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
+            alert.runModal()
+        case .failed(let message):
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "로그인 시 자동 시작 설정 실패"
+            alert.informativeText = "시스템 설정에서 로그인 항목 권한을 확인해 주세요.\n(\(message))"
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "시스템 설정 열기")
+            alert.addButton(withTitle: "닫기")
+            alert.window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
+            if alert.runModal() == .alertFirstButtonReturn {
+                loginItemManager.openSystemSettingsLoginItems()
+            }
+        }
+    }
+
     @objc func selectAutoExpire(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? Int,
               let opt = AutoExpireOption(rawValue: raw) else { return }

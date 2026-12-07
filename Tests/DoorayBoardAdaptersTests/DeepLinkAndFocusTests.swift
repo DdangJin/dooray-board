@@ -2,6 +2,7 @@ import Darwin
 import DoorayBoardAdapters
 import DoorayBoardCore
 import Foundation
+import ServiceManagement
 import Testing
 
 @Suite("DeepLink, FocusMode, LogRotator, HotKey & Workspace Adapters")
@@ -338,5 +339,34 @@ struct DeepLinkAndFocusTests {
         let oldestRange = prompt.range(of: "김개발")
         let newestRange = prompt.range(of: "이리드")
         #expect(oldestRange != nil && newestRange != nil && oldestRange!.lowerBound < newestRange!.lowerBound)
+    }
+
+    @Test("ServiceManagementLoginItemManager maps SMAppService.Status, validates bundle location, and detects legacy LaunchAgent")
+    func serviceManagementLoginItemManager() throws {
+        #expect(ServiceManagementLoginItemManager.mapSMStatus(.notRegistered) == .notRegistered)
+        #expect(ServiceManagementLoginItemManager.mapSMStatus(.enabled) == .enabled)
+        #expect(ServiceManagementLoginItemManager.mapSMStatus(.requiresApproval) == .requiresApproval)
+        #expect(ServiceManagementLoginItemManager.mapSMStatus(.notFound) == .notFound)
+
+        try withTempDirectory { dir in
+            let plistPath = dir.appendingPathComponent("\(AppConstants.bundleID).plist")
+            let mgrWithoutPlist = ServiceManagementLoginItemManager(
+                bundlePath: "/Applications/DoorayBoard.app",
+                homeDirectory: "/Users/tester",
+                launchAgentsDir: dir.path
+            )
+            #expect(mgrWithoutPlist.locationState == .eligible)
+            #expect(mgrWithoutPlist.legacyLaunchAgentPath == nil)
+
+            try Data("plist".utf8).write(to: plistPath)
+            #expect(mgrWithoutPlist.legacyLaunchAgentPath == plistPath.path)
+
+            let dmgMgr = ServiceManagementLoginItemManager(
+                bundlePath: "/Volumes/DoorayBoard/DoorayBoard.app",
+                homeDirectory: "/Users/tester",
+                launchAgentsDir: dir.path
+            )
+            #expect(dmgMgr.locationState == .mountedVolume)
+        }
     }
 }

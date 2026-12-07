@@ -84,6 +84,8 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore) {
     print("globalHotKeys: \(settings.enableGlobalHotKeys)")
     print("lowPowerMode: \(ProcessInfo.processInfo.isLowPowerModeEnabled)")
     print("playSoundOnHighPriority: \(settings.playSoundOnHighPriority)")
+    let loginManager = ServiceManagementLoginItemManager()
+    print("launchAtLogin: \(loginManager.status.rawValue) (legacyLaunchAgent=\(loginManager.legacyLaunchAgentPath != nil))")
     print("usernotedReadOnly: \(userNotedStatus)")
     print("lastWatcherStatus: \(lastWatcherLine)")
 }

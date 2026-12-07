@@ -133,6 +133,32 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    private final class FakeLoginItemManager: @unchecked Sendable, LoginItemPort {
+        var status: LoginItemStatus = .notRegistered
+        var locationState: LoginItemLocationState = .eligible
+        var legacyLaunchAgentPath: String?
+        var registerNextStatus: LoginItemStatus = .enabled
+        var registerError: Error?
+        var registerCount = 0
+        var unregisterCount = 0
+        var openSettingsCount = 0
+
+        func register() throws {
+            registerCount += 1
+            if let registerError { throw registerError }
+            status = registerNextStatus
+        }
+
+        func unregister() throws {
+            unregisterCount += 1
+            status = .notRegistered
+        }
+
+        func openSystemSettingsLoginItems() {
+            openSettingsCount += 1
+        }
+    }
+
     private final class FakeHotKeyManager: @unchecked Sendable, HotKeyPort {
         var onAction: (@Sendable (HotKeyAction) -> Void)?
         var registerCount = 0
@@ -176,6 +202,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let focusWatcher: FakeFocusWatcher
         let enricher: FakeAttachmentEnricher
         let summarizer: FakeMessageSummarizer
+        let loginItem: FakeLoginItemManager
         let hotKeys: FakeHotKeyManager
         let workspace: FakeWorkspace
         let engine: BoardEngine
@@ -211,6 +238,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let focus = FakeFocusWatcher()
         let enricher = FakeAttachmentEnricher()
         let summarizer = FakeMessageSummarizer()
+        let loginItem = FakeLoginItemManager()
         let hotKeys = FakeHotKeyManager()
         let workspace = FakeWorkspace()
         let engine = BoardEngine(
@@ -253,6 +281,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             focusWatcher: focus,
             attachmentEnricher: enricher,
             summarizer: summarizer,
+            loginItemManager: loginItem,
             hotKeyManager: hotKeys,
             engine: engine,
             overlayCoordinator: overlay
@@ -267,6 +296,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             focusWatcher: focus,
             enricher: enricher,
             summarizer: summarizer,
+            loginItem: loginItem,
             hotKeys: hotKeys,
             workspace: workspace,
             engine: engine,
@@ -703,5 +733,41 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
         h.coordinator.handleMemoryPressure(critical: true)
         XCTAssertEqual(h.summarizer.purgeCalls, [true])
+    }
+
+    func testLaunchAtLoginCoordinatorToggleAndGuards() {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+
+        // 1. Eligible -> register -> .enabled -> toggle again -> .notRegistered
+        XCTAssertEqual(h.coordinator.loginItemMenuState()?.isChecked, false)
+        XCTAssertEqual(h.coordinator.toggleLaunchAtLogin(), .updated(.enabled))
+        XCTAssertEqual(h.loginItem.registerCount, 1)
+        XCTAssertEqual(h.coordinator.loginItemMenuState()?.isChecked, true)
+        XCTAssertEqual(h.coordinator.toggleLaunchAtLogin(), .updated(.notRegistered))
+        XCTAssertEqual(h.loginItem.unregisterCount, 1)
+
+        // 2. Requires approval on register -> opens System Settings Login Items
+        h.loginItem.registerNextStatus = .requiresApproval
+        XCTAssertEqual(h.coordinator.toggleLaunchAtLogin(), .requiresApproval)
+        XCTAssertEqual(h.loginItem.openSettingsCount, 1)
+        XCTAssertEqual(h.coordinator.loginItemMenuState()?.isMixed, true)
+        XCTAssertEqual(h.coordinator.toggleLaunchAtLogin(), .requiresApproval)
+        XCTAssertEqual(h.loginItem.openSettingsCount, 2)
+
+        // 3. DMG mounted volume blocks register before calling SMAppService
+        h.loginItem.status = .notRegistered
+        h.loginItem.locationState = .mountedVolume
+        XCTAssertEqual(h.coordinator.toggleLaunchAtLogin(), .blockedByLocation(.mountedVolume))
+        XCTAssertEqual(h.loginItem.registerCount, 2)
+
+        // 4. Legacy LaunchAgent plist active blocks double-registration
+        h.loginItem.locationState = .eligible
+        h.loginItem.legacyLaunchAgentPath = "/Users/tester/Library/LaunchAgents/io.github.ddangjin.dooray-board.plist"
+        XCTAssertEqual(
+            h.coordinator.toggleLaunchAtLogin(),
+            .legacyLaunchAgentActive(plistPath: "/Users/tester/Library/LaunchAgents/io.github.ddangjin.dooray-board.plist")
+        )
+        XCTAssertEqual(h.loginItem.registerCount, 2)
     }
 }

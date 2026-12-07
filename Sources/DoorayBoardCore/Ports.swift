@@ -113,6 +113,15 @@ public protocol MessageSummarizerPort: Sendable {
     func purgeCachesOnMemoryPressure(critical: Bool)
 }
 
+public protocol LoginItemPort: Sendable {
+    var status: LoginItemStatus { get }
+    var locationState: LoginItemLocationState { get }
+    var legacyLaunchAgentPath: String? { get }
+    func register() throws
+    func unregister() throws
+    func openSystemSettingsLoginItems()
+}
+
 public protocol HotKeyPort: AnyObject {
     var onAction: (@Sendable (HotKeyAction) -> Void)? { get set }
 

@@ -69,7 +69,11 @@ SIGN_HASH="$(
     '
 )"
 if [[ -n "$SIGN_HASH" ]]; then
-    codesign --force --deep --sign "$SIGN_HASH" "$APP_DIR"
+    if [[ "$SIGN_IDENTITY" == Developer\ ID\ Application* ]]; then
+        codesign --force --deep --options runtime --timestamp --sign "$SIGN_HASH" "$APP_DIR"
+    else
+        codesign --force --deep --sign "$SIGN_HASH" "$APP_DIR"
+    fi
     echo "Signed with certificate: $SIGN_IDENTITY ($SIGN_HASH)"
 else
     codesign --force --deep --sign - "$APP_DIR"
