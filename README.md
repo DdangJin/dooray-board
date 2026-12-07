@@ -68,7 +68,7 @@ DoorayBoard는 Dooray Messenger의 로컬 세션을 안전하게(메모리 전�
 3. **같은 대화방 묶기 & 카드 문맥 보류**: 동일 대화방에서 연속으로 온 메시지는 카드 1장으로 병합(`N건` 배지, 최신순 배치·대화순 출력, 최신 포함 전 항목 `HH:mm` 시각 표기)되며, 당장 처리하기 어려운 카드는 **`⏰ 보류`**(`15분~3시간` 또는 `오늘 오후 2시 / 퇴근 전 / 내일 오전 9시`)로 숨겼다가 설정 시각 또는 새 메시지 도착 시 자동 복귀합니다.
 4. **읽음 자동 동기화 & 유령 알림 방지**: `~/Library/Logs/Dooray Messenger/log.log`를 읽기 전용으로 추적해 메신저에서 방을 열거나 모두 읽으면 보드·보류 카드에서도 자동 제거하며, macOS 알림 길이 제한으로 잘린 글타래 제목(`<방> | ...`)도 원문 로그와 매칭해 글타래 딥링크 이동(미수집 시 부모 대화방 폴백)을 지원합니다.
 5. **다중 모니터·세로 모니터 대응 & 잠자기/화면 잠금 동기화**: 첫 실행 시 보조 모니터를 자동 선택해 `displayId`와 함께 기억하며, 세로 모니터(`height > width`)·좁은 창에서는 헤더 자동 축약 및 세로형 분할·2열 스크롤 격자로 전환됩니다. 화면 잠금 해제 및 시스템 기상 시 집중 모드·보류 타이머와 함께 복원되며, 표시 방식 전환(`전용 보드 ↔ 배너`) 시에도 보드 카드는 유지됩니다.
-6. **집중 모드 · 글로벌 단축키 · 프라이버시 & 손쉬운 사용 · 로그인 자동 시작**: `macOS 집중 모드` 자동 연동, 권한 불필요 글로벌 단축키(`⌃⌥⌘B/P/C/Z/O`), `화면 공유·녹화에서 보드 숨기기`, 카드 고정(`📌`), `↩` 되돌리기(최대 15건), 방해 금지 스케줄, OLED 어두운 대기 화면(미세 픽셀 시프트 · 보류 카운트다운 `약 N분 뒤`), Ambient P1 상단 바, 글자 크기(85%~130%)·배경 투명도, macOS 저전력 모드, 손쉬운 사용(`동작 줄이기`/`대비 증가`/`투명도 줄이기` · `VoiceOver`), macOS 26+ Liquid Glass·SF Symbols 모션 및 `SMAppService.mainApp` **로그인 시 자동 시작**(DMG/`/Applications` 위치 검증 포함)을 지원합니다.
+6. **집중 모드 · 글로벌 단축키 · 프라이버시 & 손쉬운 사용 · 로그인 자동 시작 · 하이브리드 업데이트**: `macOS 집중 모드` 자동 연동, 권한 불필요 글로벌 단축키(`⌃⌥⌘B/P/C/Z/O`), `화면 공유·녹화에서 보드 숨기기`, 카드 고정(`📌`), `↩` 되돌리기(최대 15건), 방해 금지 스케줄, OLED 어두운 대기 화면(미세 픽셀 시프트 · 보류 카운트다운 `약 N분 뒤`), Ambient P1 상단 바, 글자 크기(85%~130%)·배경 투명도, macOS 저전력 모드, 손쉬운 사용(`동작 줄이기`/`대비 증가`/`투명도 줄이기` · `VoiceOver`), macOS 26+ Liquid Glass·SF Symbols 모션, `SMAppService.mainApp` **로그인 시 자동 시작**, GitHub Releases **하이브리드 업데이트**(기본: 새 버전 알림 후 릴리즈 페이지 열기 / 선택: `SHA256SUMS.txt` + 서명 검증 후 인앱 교체·재시작)를 지원합니다.
 
 ---
 
@@ -140,7 +140,7 @@ cd dooray-board
 |---|---|
 | [`Package.swift`](Package.swift) | 외부 의존성 0개(`dependencies: []`) SwiftPM 매니페스트 (전 타깃 Swift 6 엄격 동시성 적용) |
 | [`Sources/`](Sources) | 포트/어댑터 5개 타깃 (`DoorayBoardCore`, `DoorayBoardAdapters`, `DoorayBoardUI`, `DoorayBoard`, `DoorayBoardScreenshots`) |
-| [`Tests/`](Tests) | 3개 SwiftPM Full TDD 스위트 (`DoorayBoardCoreTests`, `DoorayBoardAdaptersTests`, `DoorayBoardUITests` — 총 124개 테스트, Swift Testing + 오프스크린 AppKit XCTest) |
+| [`Tests/`](Tests) | 3개 SwiftPM Full TDD 스위트 (`DoorayBoardCoreTests`, `DoorayBoardAdaptersTests`, `DoorayBoardUITests` — 총 127개 테스트, Swift Testing + 오프스크린 AppKit XCTest) |
 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | macOS SwiftPM 빌드·테스트·정적 불변 검증 GitHub Actions CI 워크플로 |
 | [`.github/workflows/release.yml`](.github/workflows/release.yml) | 태그(`v*`) 푸시 시 Universal `.dmg` 자동 패키징 및 GitHub Release 업로드 워크플로 |
 | [`test.sh`](test.sh) | 셸 문법 검사, `-warnings-as-errors` SwiftPM 빌드, Full TDD 스위트 실행 & 11개 정적·아키텍처 불변 검증 |

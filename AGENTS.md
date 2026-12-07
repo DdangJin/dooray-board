@@ -19,8 +19,8 @@
 - Rebuilding with ad-hoc signing invalidates TCC: run `./setup-signing-cert.sh` once.
 
 ## Modules (`Sources/`)
-- `DoorayBoardCore`: `DomainModels`, `SettingsSchema`, `Ports`, `ParsingAndClassification`, `TriageAndSummary`, `LoginItemPolicy`, `BoardEngineContract`, `BoardEngine` (`+Snooze`, `+Enrichment`, `+ReadSyncAndFilter`, `+Lifecycle`, `+Helpers`)
-- `DoorayBoardAdapters`: `SystemClock`, `StatSnapshot`, `ReadOnlySQLiteProbe`, `UserDefaultsSettingsStore`, `UserNotedWatcher`, `DoorayLogWatcher`, `DoorayDeepLinkResolver`, `FocusModeWatcher`, `GlobalHotKeyManager`, `DoorayAttachmentEnricher`, `AppleIntelligenceSummarizer`, `ServiceManagementLoginItemManager`, `MacWorkspaceAdapter`
+- `DoorayBoardCore`: `DomainModels`, `SettingsSchema`, `Ports`, `ParsingAndClassification`, `TriageAndSummary`, `LoginItemPolicy`, `AppUpdatePolicy`, `BoardEngineContract`, `BoardEngine` (`+Snooze`, `+Enrichment`, `+ReadSyncAndFilter`, `+Lifecycle`, `+Helpers`)
+- `DoorayBoardAdapters`: `SystemClock`, `StatSnapshot`, `ReadOnlySQLiteProbe`, `UserDefaultsSettingsStore`, `UserNotedWatcher`, `DoorayLogWatcher`, `DoorayDeepLinkResolver`, `FocusModeWatcher`, `GlobalHotKeyManager`, `DoorayAttachmentEnricher`, `AppleIntelligenceSummarizer`, `ServiceManagementLoginItemManager`, `GitHubReleaseUpdater`, `MacWorkspaceAdapter`
 - `DoorayBoardUI`: `DesignTokens`, `AppKitBridge`, `BoardPresenterContract`, `Presenters`, `StatusIconPresenter`, `InteractiveControls`, `BannerCardView`, `BannerPanel`, `BoardCardView`, `BoardHeaderView`, `BoardStandbyView`, `BotTickerBarView`, `DedicatedBoardPanel`, `OverlayCoordinator`, `AppSessionCoordinator`
 - `DoorayBoard` (executable): `CLIOptions`, `SingleInstanceLock`, `AppDelegate` (`+Menu`, `+Actions`), `main`
 - `DoorayBoardScreenshots` (executable): standalone PNG generator (`main.swift`)
