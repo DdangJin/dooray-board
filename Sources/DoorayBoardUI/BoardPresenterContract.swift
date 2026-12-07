@@ -181,7 +181,7 @@ public struct BannerViewState: Equatable, Sendable {
     }
 }
 
-// MARK: - Frozen Presenter Protocols & Stage 2 Skeletons
+// MARK: - Frozen Presenter Protocols
 
 public protocol BoardPresenterProtocol: Sendable {
     func buildViewState(
@@ -199,87 +199,4 @@ public protocol BannerPresenterProtocol: Sendable {
         notification: DoorayNotification,
         settings: SettingsSnapshot
     ) -> BannerViewState
-}
-
-public struct BoardPresenter: BoardPresenterProtocol {
-    public init() {}
-
-    public func buildViewState(
-        snapshot: BoardSnapshot,
-        settings: SettingsSnapshot,
-        boardWidth: Double,
-        now: Date,
-        calendar: Calendar,
-        motionInput: AccessibilityMotionInput
-    ) -> BoardViewState {
-        _ = motionInput
-        let highCount = snapshot.cards.filter { $0.highestPriority.isHighPriority }.count
-        let header = BoardHeaderViewState(
-            roomCount: snapshot.cards.count,
-            highPriorityCount: highCount,
-            boardWidth: boardWidth,
-            watcherStatus: snapshot.watcherStatus,
-            pauseStatusText: settings.pauseStatusText(at: now, calendar: calendar),
-            undoTitle: snapshot.dismissedHistory.first?.title,
-            snoozedCount: snapshot.snoozedCards.count,
-            isFilterActive: settings.filterMode != .priorityAll
-        )
-
-        let hasNonBotOrPinned = snapshot.cards.contains { $0.isPinned || $0.highestPriority != .bot }
-        var mainCards: [BoardCardViewState] = []
-        var botTickerCards: [BoardCardViewState] = []
-
-        for card in snapshot.cards {
-            let latest = card.messages.first
-            let cardState = BoardCardViewState(
-                id: card.id,
-                title: card.title,
-                priority: card.highestPriority,
-                isPinned: card.isPinned,
-                sender: latest?.sender,
-                body: latest?.cleanBody ?? "",
-                attachment: latest?.attachment,
-                relativeTimeText: "방금",
-                visualDecayAlpha: 1.0,
-                unreadCount: card.messages.count,
-                accessibilityLabel: "\(card.title) 알림 \(card.messages.count)건"
-            )
-            if hasNonBotOrPinned && !card.isPinned && card.highestPriority == .bot {
-                botTickerCards.append(cardState)
-            } else {
-                mainCards.append(cardState)
-            }
-        }
-
-        let ticker = botTickerCards.isEmpty ? nil : BotTickerViewState(cards: botTickerCards)
-        let isStandby = snapshot.cards.isEmpty
-        return BoardViewState(
-            header: header,
-            mainCards: mainCards,
-            botTicker: ticker,
-            isStandby: isStandby,
-            isDimStandby: isStandby && settings.dimStandbyMode,
-            standbyDailySummary: snapshot.dailyHandledCount > 0 ? "오늘 확인한 알림 \(snapshot.dailyHandledCount)건" : nil
-        )
-    }
-}
-
-public struct BannerPresenter: BannerPresenterProtocol {
-    public init() {}
-
-    public func buildViewState(
-        notification: DoorayNotification,
-        settings: SettingsSnapshot
-    ) -> BannerViewState {
-        BannerViewState(
-            notificationId: notification.id,
-            title: notification.title,
-            sender: notification.sender,
-            body: notification.cleanBody,
-            priority: notification.priority,
-            attachment: notification.attachment,
-            accessibilityLabel: "\(notification.title): \(notification.cleanBody)",
-            displayDuration: settings.toastDuration
-        )
-    }
 }

@@ -103,13 +103,13 @@ struct CoreBaselineTests {
         #expect(settings.pauseState(at: clock.now(), calendar: cal) == .active)
     }
 
-    @Test("BoardEngineSkeleton coordinates FakeClock, InMemorySettingsStore, and FakeScheduler")
-    func boardEngineSkeletonBaseline() {
+    @Test("BoardEngine coordinates FakeClock, InMemorySettingsStore, and FakeScheduler")
+    func boardEngineBaseline() {
         let clock = FakeClock()
         let cal = FakeCalendar()
         let store = InMemorySettingsStore(initial: SettingsSnapshot(displayMode: .dedicatedBoard, isBoardHidden: true))
         let scheduler = FakeScheduler(clock: clock)
-        let engine = BoardEngineSkeleton(clock: clock, calendar: cal, settingsStore: store, scheduler: scheduler)
+        let engine = BoardEngine(clock: clock, calendar: cal, settingsStore: store, scheduler: scheduler)
 
         let statusEffects = engine.updateWatcherStatus(.watching(appId: 59, lastRecId: 100))
         #expect(statusEffects.count == 1)

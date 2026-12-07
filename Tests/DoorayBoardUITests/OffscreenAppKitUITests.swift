@@ -4,6 +4,62 @@ import DoorayBoardUI
 import XCTest
 
 @MainActor
+private final class HeaderLayoutProbeView: NSView {
+    let headerLeftStack = NSStackView()
+    let headerRightStack = NSStackView()
+
+    var headerLeftFrame: NSRect { headerLeftStack.frame }
+    var headerRightFrame: NSRect { headerRightStack.frame }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setupLayout()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func setupLayout() {
+        headerLeftStack.translatesAutoresizingMaskIntoConstraints = false
+        headerLeftStack.orientation = .horizontal
+        headerLeftStack.spacing = 8
+        headerLeftStack.detachesHiddenViews = true
+        headerLeftStack.setContentHuggingPriority(.required, for: .horizontal)
+
+        headerRightStack.translatesAutoresizingMaskIntoConstraints = false
+        headerRightStack.orientation = .horizontal
+        headerRightStack.spacing = 6
+        headerRightStack.detachesHiddenViews = true
+        headerRightStack.setContentHuggingPriority(.required, for: .horizontal)
+
+        let leftTitle = NSTextField(labelWithString: "DoorayBoard")
+        let roomBadge = NSTextField(labelWithString: "대화방 2개")
+        let highBadge = NSTextField(labelWithString: "중요 1건")
+        headerLeftStack.addArrangedSubview(leftTitle)
+        headerLeftStack.addArrangedSubview(roomBadge)
+        headerLeftStack.addArrangedSubview(highBadge)
+
+        let pausePill = NSTextField(labelWithString: "일시정지")
+        let settingsPill = NSTextField(labelWithString: "설정")
+        headerRightStack.addArrangedSubview(pausePill)
+        headerRightStack.addArrangedSubview(settingsPill)
+
+        addSubview(headerLeftStack)
+        addSubview(headerRightStack)
+
+        NSLayoutConstraint.activate([
+            headerLeftStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
+            headerLeftStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            headerRightStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
+            headerRightStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            headerLeftStack.trailingAnchor.constraint(lessThanOrEqualTo: headerRightStack.leadingAnchor, constant: -8),
+        ])
+    }
+}
+
+@MainActor
 final class OffscreenAppKitUITests: XCTestCase {
     override func setUp() async throws {
         NSApplication.shared.setActivationPolicy(.prohibited)

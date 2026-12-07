@@ -41,7 +41,7 @@ public enum ScreenBridge {
     }
 }
 
-// MARK: - Non-Focus-Stealing Overlay Panel & Accessibility Skeletons
+// MARK: - Non-Focus-Stealing Overlay Panel & Accessibility Primitives
 
 @MainActor
 open class NonActivatingOverlayPanel: NSPanel {
@@ -108,64 +108,6 @@ open class AccessibleActionControlView: NSView {
 
     override public func accessibilityLabel() -> String? {
         actionLabel
-    }
-}
-
-// MARK: - Offscreen Header Layout Probe (Verifies Non-Overlapping Stacks at Narrow/Portrait Widths)
-
-@MainActor
-public final class HeaderLayoutProbeView: NSView {
-    public let headerLeftStack = NSStackView()
-    public let headerRightStack = NSStackView()
-
-    public var headerLeftFrame: NSRect { headerLeftStack.frame }
-    public var headerRightFrame: NSRect { headerRightStack.frame }
-
-    override public init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        setupLayout()
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    private func setupLayout() {
-        headerLeftStack.translatesAutoresizingMaskIntoConstraints = false
-        headerLeftStack.orientation = .horizontal
-        headerLeftStack.spacing = 8
-        headerLeftStack.detachesHiddenViews = true
-        headerLeftStack.setContentHuggingPriority(.required, for: .horizontal)
-
-        headerRightStack.translatesAutoresizingMaskIntoConstraints = false
-        headerRightStack.orientation = .horizontal
-        headerRightStack.spacing = 6
-        headerRightStack.detachesHiddenViews = true
-        headerRightStack.setContentHuggingPriority(.required, for: .horizontal)
-
-        let leftTitle = NSTextField(labelWithString: "DoorayBoard")
-        let roomBadge = NSTextField(labelWithString: "대화방 2개")
-        let highBadge = NSTextField(labelWithString: "중요 1건")
-        headerLeftStack.addArrangedSubview(leftTitle)
-        headerLeftStack.addArrangedSubview(roomBadge)
-        headerLeftStack.addArrangedSubview(highBadge)
-
-        let pausePill = NSTextField(labelWithString: "일시정지")
-        let settingsPill = NSTextField(labelWithString: "설정")
-        headerRightStack.addArrangedSubview(pausePill)
-        headerRightStack.addArrangedSubview(settingsPill)
-
-        addSubview(headerLeftStack)
-        addSubview(headerRightStack)
-
-        NSLayoutConstraint.activate([
-            headerLeftStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
-            headerLeftStack.centerYAnchor.constraint(equalTo: centerYAnchor),
-            headerRightStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
-            headerRightStack.centerYAnchor.constraint(equalTo: centerYAnchor),
-            headerLeftStack.trailingAnchor.constraint(lessThanOrEqualTo: headerRightStack.leadingAnchor, constant: -8),
-        ])
     }
 }
 
