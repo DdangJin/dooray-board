@@ -22,6 +22,7 @@ public final class BotTickerBarView: AccessibleCardContainerView {
         frame: NSRect,
         botCards: [ChannelCard],
         fontMultiplier: Double = 1.0,
+        motionInput: AccessibilityMotionInput = AccessibilityMotionInput(),
         onActivate: @escaping (NSView) -> Void,
         onDismissAll: @escaping () -> Void
     ) {
@@ -107,12 +108,28 @@ public final class BotTickerBarView: AccessibleCardContainerView {
         row.alignment = .centerY
         row.distribution = .fill
         row.spacing = 10
-        addSubview(row)
+
+        var rowHost: NSView = self
+        #if canImport(FoundationModels)
+        if !motionInput.reduceTransparency, #available(macOS 26.0, *) {
+            let surface = GlassSurfaceFactory.makeSurface(
+                frame: bounds,
+                cornerRadius: 10,
+                tintColor: NSColor.black.withAlphaComponent(0.28),
+                reduceTransparency: false
+            )
+            addSubview(surface.container)
+            rowHost = surface.contentHost
+        }
+        #else
+        _ = motionInput
+        #endif
+        rowHost.addSubview(row)
 
         NSLayoutConstraint.activate([
-            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            row.centerYAnchor.constraint(equalTo: centerYAnchor),
+            row.leadingAnchor.constraint(equalTo: rowHost.leadingAnchor, constant: 12),
+            row.trailingAnchor.constraint(equalTo: rowHost.trailingAnchor, constant: -10),
+            row.centerYAnchor.constraint(equalTo: rowHost.centerYAnchor),
         ])
     }
 

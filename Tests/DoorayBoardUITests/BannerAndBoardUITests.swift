@@ -1014,4 +1014,41 @@ final class BannerAndBoardUITests: XCTestCase {
         let renderedBoard = try XCTUnwrap(coordinator.boardPanelForTesting)
         XCTAssertTrue(renderedBoard.cardViewsForTesting.isEmpty)
     }
+
+    func testGlassSurfaceFactoryAndSymbolAnimationsRespectAccessibility() {
+        let rect = NSRect(x: 0, y: 0, width: 320, height: 80)
+
+        let reducedSurface = GlassSurfaceFactory.makeSurface(
+            frame: rect,
+            cornerRadius: 12,
+            tintColor: .systemBlue,
+            reduceTransparency: true
+        )
+        XCTAssertTrue(reducedSurface.container is NSVisualEffectView)
+        XCTAssertTrue(reducedSurface.container === reducedSurface.contentHost)
+
+        let normalSurface = GlassSurfaceFactory.makeSurface(
+            frame: rect,
+            cornerRadius: 12,
+            tintColor: .systemBlue,
+            reduceTransparency: false
+        )
+        #if canImport(FoundationModels)
+        if #available(macOS 26.0, *) {
+            XCTAssertTrue(normalSurface.container is NSGlassEffectView)
+            XCTAssertFalse(normalSurface.container === normalSurface.contentHost)
+        } else {
+            XCTAssertTrue(normalSurface.container is NSVisualEffectView)
+        }
+        #else
+        XCTAssertTrue(normalSurface.container is NSVisualEffectView)
+        #endif
+
+        let button = PillActionButton(title: "복사", leadingSymbol: "doc.on.doc")
+        button.setLeadingSymbol("checkmark", animated: true)
+        button.setLeadingSymbol("doc.on.doc", animated: false)
+        button.triggerSymbolBounce(reduceMotion: false)
+        button.triggerSymbolBounce(reduceMotion: true)
+        XCTAssertEqual(button.accessibilityLabel(), "복사")
+    }
 }

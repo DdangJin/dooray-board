@@ -225,12 +225,14 @@ public final class BoardCardView: AccessibleCardContainerView {
 
         copyFeedbackWorkItem.cancel()
         let isCompactCopy = (scale == .compact || isDense || bounds.width < 480)
-        copyButton.setLeadingSymbol("checkmark")
+        let animated = !MotionPolicy.shouldReduceMotion(input: motionInputProvider())
+        copyButton.setLeadingSymbol("checkmark", animated: animated)
         copyButton.setTitle(isCompactCopy ? nil : (copiedLink ? "링크 복사됨" : "복사됨"))
         let restore = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.copyButton.setLeadingSymbol("doc.on.doc")
+                let restoreAnimated = !MotionPolicy.shouldReduceMotion(input: self.motionInputProvider())
+                self.copyButton.setLeadingSymbol("doc.on.doc", animated: restoreAnimated)
                 self.copyButton.setTitle(nil)
             }
         }
@@ -539,7 +541,9 @@ public final class BoardCardView: AccessibleCardContainerView {
             borderAlpha: card.isPinned ? 0.55 : 0.24,
             toolTip: card.isPinned ? "상단 고정 해제" : "상단에 고정 (모두 지우기·자동 정리에서 보호)",
             onTap: { [weak self] in
-                self?.onTogglePin()
+                guard let self else { return }
+                self.pinButton.triggerSymbolBounce(reduceMotion: MotionPolicy.shouldReduceMotion(input: self.motionInputProvider()))
+                self.onTogglePin()
             }
         )
 

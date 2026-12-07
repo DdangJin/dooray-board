@@ -177,3 +177,40 @@ final class WorkItemBox: @unchecked Sendable {
         replace(with: nil)
     }
 }
+
+// MARK: - macOS 26+ Liquid Glass Surface Factory (with macOS 14-15 & Reduce Transparency Fallback)
+
+@MainActor
+public enum GlassSurfaceFactory {
+    public static func makeSurface(
+        frame: NSRect,
+        cornerRadius: CGFloat,
+        tintColor: NSColor? = nil,
+        reduceTransparency: Bool,
+        fallbackMaterial: NSVisualEffectView.Material = .hudWindow
+    ) -> (container: NSView, contentHost: NSView) {
+        #if canImport(FoundationModels)
+        if !reduceTransparency, #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: frame)
+            glass.autoresizingMask = [.width, .height]
+            glass.cornerRadius = cornerRadius
+            glass.style = .regular
+            glass.tintColor = tintColor
+            let contentHost = NSView(frame: NSRect(origin: .zero, size: frame.size))
+            contentHost.autoresizingMask = [.width, .height]
+            glass.contentView = contentHost
+            return (glass, contentHost)
+        }
+        #endif
+
+        let effectView = NSVisualEffectView(frame: frame)
+        effectView.autoresizingMask = [.width, .height]
+        effectView.material = fallbackMaterial
+        effectView.blendingMode = .behindWindow
+        effectView.state = .active
+        effectView.wantsLayer = true
+        effectView.layer?.cornerRadius = cornerRadius
+        effectView.layer?.masksToBounds = true
+        return (effectView, effectView)
+    }
+}

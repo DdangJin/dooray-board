@@ -154,11 +154,21 @@ public final class PillActionButton: NSView {
         }
     }
 
-    public func setLeadingSymbol(_ symbolName: String) {
+    public func setLeadingSymbol(_ symbolName: String, animated: Bool = false) {
         if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil) {
             let cfg = NSImage.SymbolConfiguration(pointSize: buttonIconSize, weight: .semibold)
-            leadingImageView.image = img.withSymbolConfiguration(cfg) ?? img
+            let configured = img.withSymbolConfiguration(cfg) ?? img
+            if animated {
+                leadingImageView.setSymbolImage(configured, contentTransition: .replace)
+            } else {
+                leadingImageView.image = configured
+            }
         }
+    }
+
+    public func triggerSymbolBounce(reduceMotion: Bool) {
+        guard !reduceMotion else { return }
+        leadingImageView.addSymbolEffect(.bounce)
     }
 
     public func syncHoverFromCursor() {

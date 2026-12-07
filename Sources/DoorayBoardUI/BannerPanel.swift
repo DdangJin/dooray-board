@@ -242,26 +242,40 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             self?.handleHoverChanged(hovered)
         }
 
-        let effectView = NSVisualEffectView(frame: rootRect)
-        effectView.autoresizingMask = [.width, .height]
-        effectView.material = .hudWindow
-        effectView.blendingMode = .behindWindow
-        effectView.state = .active
-        effectView.wantsLayer = true
-        effectView.layer?.cornerRadius = 16
-        effectView.layer?.masksToBounds = true
+        let priorityTint: NSColor?
         switch notification.priority {
         case .mention:
-            effectView.layer?.borderWidth = 1.6
-            effectView.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.85).cgColor
+            priorityTint = NSColor.systemOrange.withAlphaComponent(0.14)
         case .dm:
-            effectView.layer?.borderWidth = 1.4
-            effectView.layer?.borderColor = NSColor.systemBlue.withAlphaComponent(0.82).cgColor
+            priorityTint = NSColor.systemBlue.withAlphaComponent(0.12)
         case .group, .bot:
-            effectView.layer?.borderWidth = 1.0
-            effectView.layer?.borderColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.34 : 0.18).cgColor
+            priorityTint = nil
         }
-        cardView.addSubview(effectView)
+
+        let surface = GlassSurfaceFactory.makeSurface(
+            frame: rootRect,
+            cornerRadius: 16,
+            tintColor: priorityTint,
+            reduceTransparency: motionInput.reduceTransparency,
+            fallbackMaterial: .hudWindow
+        )
+        let container = surface.container
+        let contentHost = surface.contentHost
+        container.wantsLayer = true
+        container.layer?.cornerRadius = 16
+        container.layer?.masksToBounds = true
+        switch notification.priority {
+        case .mention:
+            container.layer?.borderWidth = 1.6
+            container.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.85).cgColor
+        case .dm:
+            container.layer?.borderWidth = 1.4
+            container.layer?.borderColor = NSColor.systemBlue.withAlphaComponent(0.82).cgColor
+        case .group, .bot:
+            container.layer?.borderWidth = 1.0
+            container.layer?.borderColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.34 : 0.18).cgColor
+        }
+        cardView.addSubview(container)
 
         let iconView = NSImageView()
         iconView.translatesAutoresizingMaskIntoConstraints = false
@@ -270,7 +284,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         iconView.wantsLayer = true
         iconView.layer?.cornerRadius = 9
         iconView.layer?.masksToBounds = true
-        effectView.addSubview(iconView)
+        contentHost.addSubview(iconView)
 
         let titleLabel = NSTextField(labelWithString: notification.title)
         titleLabel.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
@@ -486,18 +500,18 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         textStack.orientation = .vertical
         textStack.alignment = .leading
         textStack.spacing = 3
-        effectView.addSubview(textStack)
+        contentHost.addSubview(textStack)
 
         NSLayoutConstraint.activate([
-            iconView.leadingAnchor.constraint(equalTo: effectView.leadingAnchor, constant: 14),
-            iconView.topAnchor.constraint(equalTo: effectView.topAnchor, constant: 14),
+            iconView.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor, constant: 14),
+            iconView.topAnchor.constraint(equalTo: contentHost.topAnchor, constant: 14),
             iconView.widthAnchor.constraint(equalToConstant: 38),
             iconView.heightAnchor.constraint(equalToConstant: 38),
 
             textStack.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 12),
-            textStack.trailingAnchor.constraint(equalTo: effectView.trailingAnchor, constant: -14),
-            textStack.topAnchor.constraint(equalTo: effectView.topAnchor, constant: 12),
-            textStack.bottomAnchor.constraint(lessThanOrEqualTo: effectView.bottomAnchor, constant: -12),
+            textStack.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor, constant: -14),
+            textStack.topAnchor.constraint(equalTo: contentHost.topAnchor, constant: 12),
+            textStack.bottomAnchor.constraint(lessThanOrEqualTo: contentHost.bottomAnchor, constant: -12),
             headerRow.widthAnchor.constraint(equalTo: textStack.widthAnchor),
         ])
 
@@ -535,10 +549,13 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         pb.setString(payload, forType: .string)
         NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
         copyFeedbackWorkItem.cancel()
-        copyButton?.setLeadingSymbol("checkmark")
+        let animated = !MotionPolicy.shouldReduceMotion(input: motionInputProvider())
+        copyButton?.setLeadingSymbol("checkmark", animated: animated)
         let restore = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
-                self?.copyButton?.setLeadingSymbol("doc.on.doc")
+                guard let self else { return }
+                let restoreAnimated = !MotionPolicy.shouldReduceMotion(input: self.motionInputProvider())
+                self.copyButton?.setLeadingSymbol("doc.on.doc", animated: restoreAnimated)
             }
         }
         copyFeedbackWorkItem.replace(with: restore)

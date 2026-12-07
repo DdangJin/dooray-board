@@ -500,6 +500,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 frame: tickerFrame,
                 botCards: botCards,
                 fontMultiplier: settings.fontScale.multiplier,
+                motionInput: motionInputProvider(),
                 onActivate: { [weak self] anchor in
                     self?.showBotTickerMenu(from: anchor, botCards: botCards)
                 },
