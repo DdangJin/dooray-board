@@ -18,6 +18,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     let maxRecentTitles = 15
     let maxPendingFiltered = 100
     let maxAttachmentCache = 500
+    let maxSummaryCache = 200
 
     let lock = NSRecursiveLock()
     var _snapshot: BoardSnapshot
@@ -36,6 +37,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var countedHandledMessageOrder: [UUID] = []
     var attachmentCache: [UUID: NotificationAttachment] = [:]
     var attachmentCacheOrder: [UUID] = []
+    var summaryCache: [String: String] = [:]
+    var summaryCacheOrder: [String] = []
+    var inFlightSummaryFingerprints: Set<String> = []
     var bannerNotifications: [DoorayNotification] = []
     var pendingFilteredForEnrichment: [UUID: DoorayNotification] = [:]
     var pendingFilteredOrder: [UUID] = []
@@ -269,6 +273,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             appendHighPrioritySoundIfNeededLocked(isTest: false, settings: settings, now: now, to: &effects)
         }
         if !_snapshot.isScreenLocked && !settings.isBoardHidden {
+            syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
             logger?.log("[board] groups=\(_snapshot.cards.count) msgs=\(acceptedCount) prio=\(latestNotification?.priority.logLabel ?? "unknown") title='\(latestNotification?.title ?? "")'")
             effects.append(.renderBoard(_snapshot))
         }
@@ -507,6 +512,12 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         sortAndCapCardsLocked()
         _snapshot.highlightedCardId = targetId
         _snapshot.pulseHighPriority = false
-        return (restored.title, [.notifyActiveCountChanged(visibleCountLocked), .renderBoard(_snapshot)])
+        var effects: [BoardEffect] = [.notifyActiveCountChanged(visibleCountLocked)]
+        let settings = settingsStore.load()
+        if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked {
+            syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
+        }
+        effects.append(.renderBoard(_snapshot))
+        return (restored.title, effects)
     }
 }

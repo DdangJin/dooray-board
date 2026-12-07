@@ -284,6 +284,26 @@ extension AppDelegate {
         soundItem.state = settings.playSoundOnHighPriority ? .on : .off
         filterMenu.addItem(soundItem)
 
+        filterMenu.addItem(.separator())
+        if summarizer.isAvailable {
+            let summaryItem = NSMenuItem(
+                title: "온디바이스 AI 요약 (Apple Intelligence)",
+                action: #selector(toggleEnableOnDeviceSummary),
+                keyEquivalent: ""
+            )
+            summaryItem.target = self
+            summaryItem.state = settings.enableOnDeviceSummary ? .on : .off
+            filterMenu.addItem(summaryItem)
+        } else {
+            let unavailableItem = NSMenuItem(
+                title: "온디바이스 AI 요약 (Apple Intelligence 필요)",
+                action: nil,
+                keyEquivalent: ""
+            )
+            unavailableItem.isEnabled = false
+            filterMenu.addItem(unavailableItem)
+        }
+
         let filterRoot = NSMenuItem(title: "알림 필터", action: nil, keyEquivalent: "")
         filterRoot.submenu = filterMenu
         menu.addItem(filterRoot)

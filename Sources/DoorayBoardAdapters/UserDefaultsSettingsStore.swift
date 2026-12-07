@@ -101,6 +101,7 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         let hideFromScreenSharing = defaults.bool(forKey: SettingsKey.hideFromScreenSharing.rawValue)
         let enableGlobalHotKeys = readBool(forKey: SettingsKey.enableGlobalHotKeys.rawValue, defaultValue: true)
         let useDeepLinkOnCardClick = readBool(forKey: SettingsKey.useDeepLinkOnCardClick.rawValue, defaultValue: true)
+        let enableOnDeviceSummary = readBool(forKey: SettingsKey.enableOnDeviceSummary.rawValue, defaultValue: false)
 
         return SettingsSnapshot(
             displayMode: displayMode,
@@ -130,6 +131,7 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             hideFromScreenSharing: hideFromScreenSharing,
             enableGlobalHotKeys: enableGlobalHotKeys,
             useDeepLinkOnCardClick: useDeepLinkOnCardClick,
+            enableOnDeviceSummary: enableOnDeviceSummary,
             cliDisplayOverride: cliDisplayOverride,
             isMacOSFocusActive: isMacOSFocusActive
         )
@@ -172,6 +174,7 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         defaults.set(snapshot.hideFromScreenSharing, forKey: SettingsKey.hideFromScreenSharing.rawValue)
         defaults.set(snapshot.enableGlobalHotKeys, forKey: SettingsKey.enableGlobalHotKeys.rawValue)
         defaults.set(snapshot.useDeepLinkOnCardClick, forKey: SettingsKey.useDeepLinkOnCardClick.rawValue)
+        defaults.set(snapshot.enableOnDeviceSummary, forKey: SettingsKey.enableOnDeviceSummary.rawValue)
 
         cliDisplayOverride = snapshot.cliDisplayOverride
         isMacOSFocusActive = snapshot.isMacOSFocusActive

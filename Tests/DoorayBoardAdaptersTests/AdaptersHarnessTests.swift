@@ -6,8 +6,8 @@ import Testing
 
 @Suite("DoorayBoardAdapters Harness")
 struct AdaptersHarnessTests {
-    @Test("UserDefaultsSettingsStore preserves all 27 legacy keys without touching UserDefaults.standard")
-    func legacy27KeysRoundTrip() {
+    @Test("UserDefaultsSettingsStore preserves all 28 keys without touching UserDefaults.standard")
+    func legacy28KeysRoundTrip() {
         let (suiteName, defaults) = makeIsolatedUserDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -43,7 +43,8 @@ struct AdaptersHarnessTests {
             dimStandbyMode: true,
             hideFromScreenSharing: true,
             enableGlobalHotKeys: false,
-            useDeepLinkOnCardClick: false
+            useDeepLinkOnCardClick: false,
+            enableOnDeviceSummary: true
         )
         store.save(input)
 

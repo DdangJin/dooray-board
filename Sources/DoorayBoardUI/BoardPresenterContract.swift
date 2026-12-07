@@ -46,6 +46,7 @@ public struct BoardCardViewState: Equatable, Sendable, Identifiable {
     public let visualDecayAlpha: Double
     public let unreadCount: Int
     public let accessibilityLabel: String
+    public let summaryText: String?
 
     public init(
         id: UUID,
@@ -58,7 +59,8 @@ public struct BoardCardViewState: Equatable, Sendable, Identifiable {
         relativeTimeText: String,
         visualDecayAlpha: Double,
         unreadCount: Int,
-        accessibilityLabel: String
+        accessibilityLabel: String,
+        summaryText: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -71,6 +73,7 @@ public struct BoardCardViewState: Equatable, Sendable, Identifiable {
         self.visualDecayAlpha = visualDecayAlpha
         self.unreadCount = unreadCount
         self.accessibilityLabel = accessibilityLabel
+        self.summaryText = summaryText
     }
 }
 

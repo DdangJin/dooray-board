@@ -53,6 +53,63 @@ extension BoardEngine {
         attachmentCacheOrder.append(notificationId)
     }
 
+    func cacheSummaryLocked(_ summary: String, for fingerprint: String) {
+        if summaryCache[fingerprint] != nil {
+            summaryCache[fingerprint] = summary
+            summaryCacheOrder.removeAll { $0 == fingerprint }
+            summaryCacheOrder.append(fingerprint)
+            return
+        }
+        while summaryCache.count >= maxSummaryCache, !summaryCacheOrder.isEmpty {
+            let oldest = summaryCacheOrder.removeFirst()
+            summaryCache.removeValue(forKey: oldest)
+        }
+        summaryCache[fingerprint] = summary
+        summaryCacheOrder.append(fingerprint)
+    }
+
+    @discardableResult
+    func syncSummaryAndAppendRequestsLocked(
+        settings: SettingsSnapshot,
+        to effects: inout [BoardEffect]
+    ) -> Bool {
+        var changedAny = false
+        guard settings.enableOnDeviceSummary else {
+            for i in _snapshot.cards.indices where _snapshot.cards[i].summaryText != nil {
+                _snapshot.cards[i].summaryText = nil
+                changedAny = true
+            }
+            return changedAny
+        }
+
+        for i in _snapshot.cards.indices {
+            guard CardSummaryPolicy.shouldSummarize(_snapshot.cards[i]) else {
+                if _snapshot.cards[i].summaryText != nil {
+                    _snapshot.cards[i].summaryText = nil
+                    changedAny = true
+                }
+                continue
+            }
+            let fp = CardSummaryPolicy.fingerprint(for: _snapshot.cards[i])
+            if let cached = summaryCache[fp] {
+                if _snapshot.cards[i].summaryText != cached {
+                    _snapshot.cards[i].summaryText = cached
+                    changedAny = true
+                }
+            } else {
+                if _snapshot.cards[i].summaryText != nil {
+                    _snapshot.cards[i].summaryText = nil
+                    changedAny = true
+                }
+                if !inFlightSummaryFingerprints.contains(fp) {
+                    inFlightSummaryFingerprints.insert(fp)
+                    effects.append(.requestCardSummary(card: _snapshot.cards[i], fingerprint: fp))
+                }
+            }
+        }
+        return changedAny
+    }
+
     func updateAttachmentInDismissedHistoryLocked(
         notificationId: UUID,
         attachment: NotificationAttachment,
@@ -170,6 +227,7 @@ extension BoardEngine {
                     _snapshot.cards[existingIdx].messages[j].channelId = chId
                 }
             }
+            _snapshot.cards[existingIdx].summaryText = nil
             return (_snapshot.cards[existingIdx].id, _snapshot.cards[existingIdx].messages.count)
         } else {
             let newCard = ChannelCard(
@@ -250,6 +308,7 @@ extension BoardEngine {
         if updateTitleFromLatest, let newestTitle = target.messages.first?.title {
             target.title = newestTitle
         }
+        target.summaryText = nil
     }
 
     func attachAndPromoteLocked(

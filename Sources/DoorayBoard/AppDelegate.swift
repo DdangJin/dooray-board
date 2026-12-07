@@ -17,6 +17,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     let doorayLogWatcher: DoorayLogWatcher
     let focusWatcher: FocusModeWatcher
     let attachmentEnricher: DoorayAttachmentEnricher
+    let summarizer: AppleIntelligenceSummarizer
     let hotKeyManager: GlobalHotKeyManager
     let engine: BoardEngine
     let overlayCoordinator: OverlayCoordinator
@@ -70,6 +71,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             mentionNormalizer: { DoorayTextNormalizer.normalizeMentions($0) },
             isBotLike: { NotificationClassifier.isBotLike(title: $0.title, parsedSender: $0.sender) }
         )
+        let summarizer = AppleIntelligenceSummarizer(logger: logger)
         let engine = BoardEngine(
             clock: clock,
             calendar: calendar,
@@ -113,6 +115,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             doorayLogWatcher: doorayLogWatcher,
             focusWatcher: focusWatcher,
             attachmentEnricher: attachmentEnricher,
+            summarizer: summarizer,
             hotKeyManager: hotKeyManager,
             engine: engine,
             overlayCoordinator: overlayCoordinator
@@ -129,6 +132,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         self.doorayLogWatcher = doorayLogWatcher
         self.focusWatcher = focusWatcher
         self.attachmentEnricher = attachmentEnricher
+        self.summarizer = summarizer
         self.hotKeyManager = hotKeyManager
         self.engine = engine
         self.overlayCoordinator = overlayCoordinator

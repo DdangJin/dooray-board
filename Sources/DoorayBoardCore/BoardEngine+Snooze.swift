@@ -58,6 +58,9 @@ extension BoardEngine {
         if settings.displayMode == .dedicatedBoard {
             _snapshot.highlightedCardId = targetId
             _snapshot.pulseHighPriority = entry.card.highestPriority.isHighPriority
+            if !_snapshot.isScreenLocked {
+                syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
+            }
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
             effects.append(.renderBoard(_snapshot))
         } else {
@@ -91,6 +94,9 @@ extension BoardEngine {
         var effects: [BoardEffect] = [.scheduleNextSnoozeWake(at: nextWake)]
 
         if settings.displayMode == .dedicatedBoard {
+            if !_snapshot.isScreenLocked {
+                syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
+            }
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
             effects.append(.renderBoard(_snapshot))
         } else {
@@ -146,6 +152,9 @@ extension BoardEngine {
         if settings.displayMode == .dedicatedBoard {
             _snapshot.highlightedCardId = lastId
             _snapshot.pulseHighPriority = anyHighPriority
+            if !_snapshot.isScreenLocked {
+                syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
+            }
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
             effects.append(.renderBoard(_snapshot))
         } else {

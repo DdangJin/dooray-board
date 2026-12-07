@@ -103,6 +103,16 @@ public protocol AttachmentEnricherPort: AnyObject {
     func purgeCachesOnMemoryPressure(critical: Bool)
 }
 
+public protocol MessageSummarizerPort: Sendable {
+    var isAvailable: Bool { get }
+    func summarize(
+        card: ChannelCard,
+        fingerprint: String,
+        completion: @escaping @Sendable (_ cardId: UUID, _ fingerprint: String, _ summary: String?) -> Void
+    )
+    func purgeCachesOnMemoryPressure(critical: Bool)
+}
+
 public protocol HotKeyPort: AnyObject {
     var onAction: (@Sendable (HotKeyAction) -> Void)? { get set }
 

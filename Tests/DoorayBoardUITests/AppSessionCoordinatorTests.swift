@@ -113,6 +113,26 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    private final class FakeMessageSummarizer: @unchecked Sendable, MessageSummarizerPort {
+        var isAvailable: Bool = true
+        var nextSummary: String? = "배포 PR 리뷰 및 승인 요청"
+        var calls: [(cardId: UUID, fingerprint: String)] = []
+        var purgeCalls: [Bool] = []
+
+        func summarize(
+            card: ChannelCard,
+            fingerprint: String,
+            completion: @escaping @Sendable (_ cardId: UUID, _ fingerprint: String, _ summary: String?) -> Void
+        ) {
+            calls.append((card.id, fingerprint))
+            completion(card.id, fingerprint, nextSummary)
+        }
+
+        func purgeCachesOnMemoryPressure(critical: Bool) {
+            purgeCalls.append(critical)
+        }
+    }
+
     private final class FakeHotKeyManager: @unchecked Sendable, HotKeyPort {
         var onAction: (@Sendable (HotKeyAction) -> Void)?
         var registerCount = 0
@@ -155,6 +175,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let readSyncWatcher: FakeReadSyncWatcher
         let focusWatcher: FakeFocusWatcher
         let enricher: FakeAttachmentEnricher
+        let summarizer: FakeMessageSummarizer
         let hotKeys: FakeHotKeyManager
         let workspace: FakeWorkspace
         let engine: BoardEngine
@@ -189,6 +210,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let readSync = FakeReadSyncWatcher()
         let focus = FakeFocusWatcher()
         let enricher = FakeAttachmentEnricher()
+        let summarizer = FakeMessageSummarizer()
         let hotKeys = FakeHotKeyManager()
         let workspace = FakeWorkspace()
         let engine = BoardEngine(
@@ -230,6 +252,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             doorayLogWatcher: readSync,
             focusWatcher: focus,
             attachmentEnricher: enricher,
+            summarizer: summarizer,
             hotKeyManager: hotKeys,
             engine: engine,
             overlayCoordinator: overlay
@@ -243,6 +266,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             readSyncWatcher: readSync,
             focusWatcher: focus,
             enricher: enricher,
+            summarizer: summarizer,
             hotKeys: hotKeys,
             workspace: workspace,
             engine: engine,
@@ -627,5 +651,57 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertFalse(h.coordinator.lastEffectivePauseState)
         XCTAssertGreaterThanOrEqual(statusUpdateCount, 1)
         XCTAssertGreaterThanOrEqual(rescheduleCount, 1)
+    }
+
+    func testOnDeviceSummaryCoordinatorAndCardStripWiring() {
+        let baseNow = Date(timeIntervalSince1970: 1_796_173_200)
+        let h = makeHarness(
+            now: baseNow,
+            initialSettings: SettingsSnapshot(
+                displayMode: .dedicatedBoard,
+                filterMode: .priorityAll,
+                targetDisplayName: "Offscreen Display",
+                targetDisplayId: 1,
+                enableOnDeviceSummary: true
+            )
+        )
+        defer { h.overlay.stop() }
+
+        let rule = h.settings.load().mentionRule
+        let msgs = [
+            NotificationClassifier.makeNotification(recId: 301, title: "배포 채널", subtitle: nil, body: "김개발: 빌드 시작", deliveredDate: baseNow, isTest: false, channelId: "c-sum", rule: rule),
+            NotificationClassifier.makeNotification(recId: 302, title: "배포 채널", subtitle: nil, body: "박리드: 테스트 통과", deliveredDate: baseNow.addingTimeInterval(2), isTest: false, channelId: "c-sum", rule: rule),
+            NotificationClassifier.makeNotification(recId: 303, title: "배포 채널", subtitle: nil, body: "이운영: 승인 부탁합니다", deliveredDate: baseNow.addingTimeInterval(4), isTest: false, channelId: "c-sum", rule: rule),
+        ]
+        h.coordinator.handleWatcherEvent(.notifications(msgs))
+        XCTAssertEqual(h.summarizer.calls.count, 1)
+
+        let exp = expectation(description: "DispatchQueue.main applies card summary")
+        DispatchQueue.main.async { exp.fulfill() }
+        wait(for: [exp], timeout: 2.0)
+
+        XCTAssertEqual(h.engine.snapshot.cards.first?.summaryText, "배포 PR 리뷰 및 승인 요청")
+
+        let card = h.engine.snapshot.cards.first!
+        let cardView = BoardCardView(
+            frame: NSRect(x: 0, y: 0, width: 480, height: 220),
+            card: card,
+            isHighlighted: false,
+            scale: .medium,
+            motionInputProvider: { AccessibilityMotionInput() },
+            onActivate: { _ in },
+            onDismiss: {},
+            onMute: {},
+            onTogglePin: {},
+            onOpenAttachmentLink: { _ in }
+        )
+        XCTAssertEqual(cardView.summaryLabelTextForTesting, "✨ 배포 PR 리뷰 및 승인 요청")
+
+        h.coordinator.toggleEnableOnDeviceSummary()
+        XCTAssertFalse(h.settings.load().enableOnDeviceSummary)
+        XCTAssertNil(h.engine.snapshot.cards.first?.summaryText)
+
+        h.coordinator.handleMemoryPressure(critical: true)
+        XCTAssertEqual(h.summarizer.purgeCalls, [true])
     }
 }

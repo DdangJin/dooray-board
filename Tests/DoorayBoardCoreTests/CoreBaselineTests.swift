@@ -4,9 +4,9 @@ import Testing
 
 @Suite("DoorayBoardCore Baseline")
 struct CoreBaselineTests {
-    @Test("All 27 legacy UserDefaults keys are enumerated")
+    @Test("All 28 persisted UserDefaults keys are enumerated")
     func settingsKeyCount() {
-        #expect(SettingsKey.allCases.count == 27)
+        #expect(SettingsKey.allCases.count == 28)
     }
 
     @Test("Legacy fullScreen displayStyle maps cleanly to dedicatedBoard")

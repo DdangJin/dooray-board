@@ -284,7 +284,16 @@ extension BoardEngine {
         if critical && _recentTitles.count > 5 {
             _recentTitles = Array(_recentTitles.prefix(5))
         }
+        let maxSummaries = critical ? 40 : 100
+        if summaryCacheOrder.count > maxSummaries {
+            let excess = summaryCacheOrder.count - maxSummaries
+            for oldFp in summaryCacheOrder.prefix(excess) {
+                summaryCache.removeValue(forKey: oldFp)
+            }
+            summaryCacheOrder.removeFirst(excess)
+        }
         if critical {
+            inFlightSummaryFingerprints.removeAll()
             var liveIds: Set<UUID> = []
             for card in _snapshot.cards { liveIds.formUnion(card.messages.map(\.id)) }
             for entry in _snapshot.snoozedCards { liveIds.formUnion(entry.card.messages.map(\.id)) }

@@ -776,4 +776,105 @@ struct BoardEngineTests {
         #expect(lockEffects.contains(.notifyActiveCountChanged(0)))
         #expect(h.engine.visibleCount == 0)
     }
+
+    @Test("Step 4: CardSummaryPolicy thresholds, sanitization, fingerprint invalidation, and BoardEngine summary cache")
+    func cardSummaryPolicyAndEngineCaching() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let shortMsg1 = makeNotif(recId: 201, title: "기획 논의방", body: "안녕하세요", deliveredDate: now, channelId: "sum1")
+        let shortMsg2 = makeNotif(recId: 202, title: "기획 논의방", body: "잠시만요", deliveredDate: now.addingTimeInterval(1), channelId: "sum1")
+        let shortCard = ChannelCard(channelId: "sum1", title: "기획 논의방", messages: [shortMsg2, shortMsg1])
+        #expect(!CardSummaryPolicy.shouldSummarize(shortCard))
+
+        let shortMsg3 = makeNotif(recId: 203, title: "기획 논의방", body: "배포 일정 확정", deliveredDate: now.addingTimeInterval(2), channelId: "sum1")
+        let threeMsgCard = ChannelCard(channelId: "sum1", title: "기획 논의방", messages: [shortMsg3, shortMsg2, shortMsg1])
+        #expect(CardSummaryPolicy.shouldSummarize(threeMsgCard))
+
+        let longBody = String(repeating: "가", count: 190)
+        let longMsg = makeNotif(recId: 204, title: "장문 공지", body: longBody, deliveredDate: now, channelId: "sum2")
+        let longCard = ChannelCard(channelId: "sum2", title: "장문 공지", messages: [longMsg])
+        #expect(CardSummaryPolicy.shouldSummarize(longCard))
+
+        let testCard = ChannelCard(channelId: nil, title: "테스트", messages: [
+            makeNotif(recId: 0, title: "테스트", body: longBody, deliveredDate: now, isTest: true)
+        ])
+        #expect(!CardSummaryPolicy.shouldSummarize(testCard))
+
+        #expect(CardSummaryPolicy.sanitizeSummary("   ") == nil)
+        #expect(CardSummaryPolicy.sanitizeSummary("✨ 요약:   배포 PR  승인\n필요  ") == "배포 PR 승인 필요")
+        let overlong = String(repeating: "한", count: CardSummaryPolicy.maxSummaryLength + 20)
+        let sanitized = CardSummaryPolicy.sanitizeSummary(overlong)
+        #expect(sanitized?.count == CardSummaryPolicy.maxSummaryLength)
+        #expect(sanitized?.hasSuffix("…") == true)
+
+        // Engine opt-in guard: off -> never requests summary
+        let hOff = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, enableOnDeviceSummary: false))
+        let offEffects = hOff.engine.showBatch([shortMsg1, shortMsg2, shortMsg3], bypassFilter: false)
+        #expect(!offEffects.contains(where: {
+            if case .requestCardSummary = $0 { return true }
+            return false
+        }))
+
+        // Engine opt-in on -> emits .requestCardSummary once (deduped), applies matching fingerprint, rejects stale
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, enableOnDeviceSummary: true))
+        let batchEffects = h.engine.showBatch([shortMsg1, shortMsg2, shortMsg3], bypassFilter: false)
+        var requestedFP: String?
+        var requestedCardId: UUID?
+        var requestCount = 0
+        for effect in batchEffects {
+            if case .requestCardSummary(let card, let fp) = effect {
+                requestedCardId = card.id
+                requestedFP = fp
+                requestCount += 1
+            }
+        }
+        #expect(requestCount == 1)
+        let cardId = requestedCardId!
+        let fp1 = requestedFP!
+
+        // Refresh while in-flight must not duplicate request
+        let dupeRefresh = h.engine.refreshSummariesForSettingsChange()
+        #expect(!dupeRefresh.contains(where: {
+            if case .requestCardSummary = $0 { return true }
+            return false
+        }))
+
+        // Stale fingerprint does not attach to card
+        let staleEffects = h.engine.applyCardSummary(cardId: cardId, fingerprint: "stale-fp", summary: "오래된 요약")
+        #expect(staleEffects.isEmpty)
+        #expect(h.engine.snapshot.cards.first?.summaryText == nil)
+
+        // Matching fingerprint renders summary
+        let applyEffects = h.engine.applyCardSummary(cardId: cardId, fingerprint: fp1, summary: "요약: 배포 일정 오늘 17시 확정")
+        #expect(applyEffects.contains(where: {
+            if case .renderBoard(let snap) = $0 {
+                return snap.cards.first?.summaryText == "배포 일정 오늘 17시 확정"
+            }
+            return false
+        }))
+
+        // Toggling off clears summaryText; toggling back on restores from summaryCache without re-requesting
+        h.store.update { $0.enableOnDeviceSummary = false }
+        let disableEffects = h.engine.refreshSummariesForSettingsChange()
+        #expect(disableEffects.contains(where: {
+            if case .renderBoard(let snap) = $0 { return snap.cards.first?.summaryText == nil }
+            return false
+        }))
+
+        h.store.update { $0.enableOnDeviceSummary = true }
+        let reenableEffects = h.engine.refreshSummariesForSettingsChange()
+        #expect(!reenableEffects.contains(where: {
+            if case .requestCardSummary = $0 { return true }
+            return false
+        }))
+        #expect(h.engine.snapshot.cards.first?.summaryText == "배포 일정 오늘 17시 확정")
+
+        // New message invalidates old fingerprint and requests new summary
+        let msg4 = makeNotif(recId: 204, title: "기획 논의방", body: "QA 완료", deliveredDate: now.addingTimeInterval(10), channelId: "sum1")
+        let nextEffects = h.engine.show(msg4)
+        #expect(h.engine.snapshot.cards.first?.summaryText == nil)
+        #expect(nextEffects.contains(where: {
+            if case .requestCardSummary(_, let fp2) = $0 { return fp2 != fp1 }
+            return false
+        }))
+    }
 }

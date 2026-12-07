@@ -227,6 +227,7 @@ public enum SettingsKey: String, CaseIterable, Sendable {
     case hideFromScreenSharing
     case enableGlobalHotKeys
     case useDeepLinkOnCardClick
+    case enableOnDeviceSummary
 }
 
 // MARK: - Alert Pause State & Settings Snapshot
@@ -268,6 +269,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
     public var hideFromScreenSharing: Bool
     public var enableGlobalHotKeys: Bool
     public var useDeepLinkOnCardClick: Bool
+    public var enableOnDeviceSummary: Bool
 
     // Transient runtime overrides (never persisted to UserDefaults).
     public var cliDisplayOverride: String?
@@ -301,6 +303,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
         hideFromScreenSharing: Bool = false,
         enableGlobalHotKeys: Bool = true,
         useDeepLinkOnCardClick: Bool = true,
+        enableOnDeviceSummary: Bool = false,
         cliDisplayOverride: String? = nil,
         isMacOSFocusActive: Bool = false
     ) {
@@ -331,6 +334,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
         self.hideFromScreenSharing = hideFromScreenSharing
         self.enableGlobalHotKeys = enableGlobalHotKeys
         self.useDeepLinkOnCardClick = useDeepLinkOnCardClick
+        self.enableOnDeviceSummary = enableOnDeviceSummary
         self.cliDisplayOverride = cliDisplayOverride
         self.isMacOSFocusActive = isMacOSFocusActive
     }

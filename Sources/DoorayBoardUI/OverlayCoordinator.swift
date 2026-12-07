@@ -107,7 +107,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             case .requestAttachmentEnrichment,
                  .scheduleNextSnoozeWake,
                  .notifyActiveCountChanged,
-                 .notifyPromotedToMention:
+                 .notifyPromotedToMention,
+                 .requestCardSummary:
                 break
             }
         }

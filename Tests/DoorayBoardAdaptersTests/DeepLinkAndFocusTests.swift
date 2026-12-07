@@ -300,4 +300,43 @@ struct DeepLinkAndFocusTests {
         #expect(redacted.contains("SESSION=[REDACTED]"))
         #expect(ConsoleLogger.redactSensitiveTokens("normal log line") == "normal log line")
     }
+
+    @Test("AppleIntelligenceSummarizer.buildPrompt formats room title, chronological messages, and attachments")
+    func appleIntelligencePromptBuilder() {
+        let base = Date(timeIntervalSince1970: 1_800_000_000)
+        let att = NotificationAttachment(title: "릴리즈 체크리스트", text: "스테이징 검증 완료", titleLink: nil, colorHex: nil)
+        let oldest = DoorayNotification(
+            recId: 1,
+            title: "릴리즈 준비방",
+            subtitle: nil,
+            body: "김개발: PR 올렸습니다",
+            sender: "김개발",
+            cleanBody: "PR 올렸습니다",
+            priority: .group,
+            deliveredDate: base,
+            isTest: false,
+            channelId: "ch1"
+        )
+        let newest = DoorayNotification(
+            recId: 2,
+            title: "릴리즈 준비방",
+            subtitle: nil,
+            body: "이리드: 첨부 확인 부탁",
+            sender: "이리드",
+            cleanBody: "첨부 확인 부탁",
+            priority: .mention,
+            deliveredDate: base.addingTimeInterval(30),
+            isTest: false,
+            channelId: "ch1",
+            attachment: att
+        )
+        let card = ChannelCard(channelId: "ch1", title: "릴리즈 준비방", messages: [newest, oldest])
+        let prompt = AppleIntelligenceSummarizer.buildPrompt(for: card)
+        #expect(prompt.contains("대화방: 릴리즈 준비방"))
+        #expect(prompt.contains("- 김개발: PR 올렸습니다"))
+        #expect(prompt.contains("- 이리드: 첨부 확인 부탁 [첨부: 릴리즈 체크리스트 / 스테이징 검증 완료]"))
+        let oldestRange = prompt.range(of: "김개발")
+        let newestRange = prompt.range(of: "이리드")
+        #expect(oldestRange != nil && newestRange != nil && oldestRange!.lowerBound < newestRange!.lowerBound)
+    }
 }

@@ -37,3 +37,57 @@ public enum SwipeTriagePolicy {
         return min(limit, max(-limit, deltaX * 0.35))
     }
 }
+
+// MARK: - On-Device Card Summarization Policy
+
+public enum CardSummaryPolicy {
+    public static let minMessageCount = 3
+    public static let minCombinedLength = 180
+    public static let maxSummaryLength = 110
+
+    public static func shouldSummarize(_ card: ChannelCard) -> Bool {
+        guard !card.messages.isEmpty, !card.containsOnlyTest else { return false }
+        if card.messages.count >= minMessageCount {
+            return true
+        }
+        let totalLength = card.messages.reduce(0) { acc, msg in
+            let bodyCount = msg.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines).count
+            let attTitleCount = msg.attachment?.title?.count ?? 0
+            let attTextCount = msg.attachment?.text?.count ?? 0
+            return acc + bodyCount + attTitleCount + attTextCount
+        }
+        return totalLength >= minCombinedLength
+    }
+
+    public static func fingerprint(for card: ChannelCard) -> String {
+        var parts: [String] = [card.id.uuidString]
+        parts.reserveCapacity(card.messages.count + 1)
+        for msg in card.messages {
+            let attCount = msg.attachment?.text?.count ?? 0
+            parts.append("\(msg.id.uuidString):\(msg.cleanBody.count):\(attCount)")
+        }
+        return parts.joined(separator: "|")
+    }
+
+    public static func sanitizeSummary(_ raw: String) -> String? {
+        let collapsed = raw
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        var trimmed = collapsed.trimmingCharacters(in: .whitespacesAndNewlines)
+        var stripped = true
+        while stripped {
+            stripped = false
+            for prefix in ["요약:", "✨", "•", "-"] where trimmed.hasPrefix(prefix) {
+                trimmed = String(trimmed.dropFirst(prefix.count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                stripped = true
+            }
+        }
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.count > maxSummaryLength {
+            return String(trimmed.prefix(maxSummaryLength - 1)) + "…"
+        }
+        return trimmed
+    }
+}

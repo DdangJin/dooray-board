@@ -100,6 +100,10 @@ extension AppDelegate {
         sessionCoordinator.togglePlaySoundOnHighPriority()
     }
 
+    @objc func toggleEnableOnDeviceSummary() {
+        sessionCoordinator.toggleEnableOnDeviceSummary()
+    }
+
     @objc func selectAutoExpire(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? Int,
               let opt = AutoExpireOption(rawValue: raw) else { return }

@@ -13,6 +13,7 @@ public final class AppSessionCoordinator {
     public let doorayLogWatcher: any ReadSyncWatcherPort
     public let focusWatcher: any FocusModeWatcherPort
     public let attachmentEnricher: any AttachmentEnricherPort
+    public let summarizer: (any MessageSummarizerPort)?
     public let hotKeyManager: any HotKeyPort
     public let engine: BoardEngine
     public let overlayCoordinator: OverlayCoordinator
@@ -35,6 +36,7 @@ public final class AppSessionCoordinator {
         doorayLogWatcher: any ReadSyncWatcherPort,
         focusWatcher: any FocusModeWatcherPort,
         attachmentEnricher: any AttachmentEnricherPort,
+        summarizer: (any MessageSummarizerPort)? = nil,
         hotKeyManager: any HotKeyPort,
         engine: BoardEngine,
         overlayCoordinator: OverlayCoordinator
@@ -48,6 +50,7 @@ public final class AppSessionCoordinator {
         self.doorayLogWatcher = doorayLogWatcher
         self.focusWatcher = focusWatcher
         self.attachmentEnricher = attachmentEnricher
+        self.summarizer = summarizer
         self.hotKeyManager = hotKeyManager
         self.engine = engine
         self.overlayCoordinator = overlayCoordinator
@@ -193,6 +196,16 @@ public final class AppSessionCoordinator {
                         }
                     }
                 }
+            case .requestCardSummary(let card, let fingerprint):
+                summarizer?.summarize(card: card, fingerprint: fingerprint) { [weak self] cardId, fp, summary in
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            let summaryEffects = self.engine.applyCardSummary(cardId: cardId, fingerprint: fp, summary: summary)
+                            self.applyEffects(summaryEffects)
+                        }
+                    }
+                }
             case .notifyActiveCountChanged, .notifyPromotedToMention:
                 onStatusIconNeedsUpdate?()
             case .renderBoard, .showBanner, .dismissBanner, .dismissAllBanners, .executeActivation, .playHighPrioritySound, .scheduleNextSnoozeWake:
@@ -327,6 +340,7 @@ public final class AppSessionCoordinator {
 
     public func handleMemoryPressure(critical: Bool) {
         attachmentEnricher.purgeCachesOnMemoryPressure(critical: critical)
+        summarizer?.purgeCachesOnMemoryPressure(critical: critical)
         engine.purgeCachesOnMemoryPressure(critical: critical)
         logger?.log("[app] memory pressure handled (critical=\(critical))")
     }
@@ -475,6 +489,12 @@ public final class AppSessionCoordinator {
         let updated = settingsStore.update { $0.useDeepLinkOnCardClick.toggle() }
         overlayCoordinator.refreshAppearance()
         logger?.log("[app] useDeepLinkOnCardClick = \(updated.useDeepLinkOnCardClick)")
+    }
+
+    public func toggleEnableOnDeviceSummary() {
+        let updated = settingsStore.update { $0.enableOnDeviceSummary.toggle() }
+        applyEffects(engine.refreshSummariesForSettingsChange())
+        logger?.log("[app] enableOnDeviceSummary = \(updated.enableOnDeviceSummary)")
     }
 
     public func restoreLastDismissed() {

@@ -35,6 +35,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     private let copyFeedbackWorkItem = WorkItemBox()
     private var mainStackView: NSStackView?
     private var actionRowView: NSStackView?
+    private var summaryLabel: NSTextField?
     private var clickableAttachmentBoxes: [ClickableAttachmentBox] = []
     private let accentStripeView = NSView()
     private var swipeDeltaX: CGFloat = 0
@@ -45,6 +46,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     public var actionButtonsForTesting: [PillActionButton] {
         [copyButton, snoozeButton, pinButton, muteButton, closeButton].compactMap { $0 }
     }
+    public var summaryLabelTextForTesting: String? { summaryLabel?.stringValue }
     public var isExpandedForTesting: Bool { isExpanded }
     public var expandButtonForTesting: PillActionButton? { expandButton }
     public func toggleExpandForTesting() { toggleExpanded() }
@@ -454,6 +456,11 @@ public final class BoardCardView: AccessibleCardContainerView {
 
         var verticalViews: [NSView] = [topRow]
 
+        if let summary = card.summaryText, !summary.isEmpty {
+            let summaryBox = makeSummaryStripView(summary: summary)
+            verticalViews.append(summaryBox)
+        }
+
         let maxMessagesToShow = scale.maxMessagesToShow(isDense: isDense)
         var expandControl: PillActionButton?
         if card.messages.count > maxMessagesToShow {
@@ -737,6 +744,39 @@ public final class BoardCardView: AccessibleCardContainerView {
         if let expandedScrollView {
             expandedScrollView.bottomAnchor.constraint(lessThanOrEqualTo: actionRow.topAnchor, constant: -8).isActive = true
         }
+    }
+
+    private func makeSummaryStripView(summary: String) -> NSView {
+        let container = NSView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.wantsLayer = true
+        container.layer?.cornerRadius = 7
+        container.layer?.masksToBounds = true
+        let highContrast = motionInputProvider().increaseContrast
+        container.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(highContrast ? 0.22 : 0.14).cgColor
+        container.layer?.borderWidth = highContrast ? 1.0 : 0.75
+        container.layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(highContrast ? 0.55 : 0.30).cgColor
+
+        let fontSize = max(10.5, scale.timeFontSize(multiplier: fontMultiplier, isDense: isDense))
+        let label = NSTextField(labelWithString: "✨ \(summary)")
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.font = NSFont.systemFont(ofSize: fontSize, weight: .medium)
+        label.textColor = BoardColors.textWhite(alpha: highContrast ? 0.98 : 0.90)
+        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 1
+        label.usesSingleLineMode = true
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        label.setAccessibilityLabel("요약: \(summary)")
+        self.summaryLabel = label
+
+        container.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 8),
+            label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -8),
+            label.topAnchor.constraint(equalTo: container.topAnchor, constant: 4),
+            label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -4),
+        ])
+        return container
     }
 
     private func makeAttachmentView(

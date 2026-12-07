@@ -62,6 +62,7 @@ public enum BoardEffect: Equatable, Sendable {
     case scheduleNextSnoozeWake(at: Date?)
     case notifyActiveCountChanged(Int)
     case notifyPromotedToMention
+    case requestCardSummary(card: ChannelCard, fingerprint: String)
 }
 
 // MARK: - Frozen Domain Engine Contract
@@ -119,5 +120,9 @@ public protocol BoardEngineProtocol: AnyObject {
     func switchDisplayMode() -> [BoardEffect]
     @discardableResult
     func updateWatcherStatus(_ status: WatcherStatus) -> [BoardEffect]
+    @discardableResult
+    func applyCardSummary(cardId: UUID, fingerprint: String, summary: String?) -> [BoardEffect]
+    @discardableResult
+    func refreshSummariesForSettingsChange() -> [BoardEffect]
     func purgeCachesOnMemoryPressure(critical: Bool)
 }
