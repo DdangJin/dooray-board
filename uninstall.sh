@@ -28,7 +28,7 @@ fi
 
 rm -f "$PLIST_PATH" "/tmp/dooray-board-${UID_NUM}.lock"
 rm -f "/tmp/dooray-board.lock" 2>/dev/null || true
-rm -rf "$APP_DIR"
+rm -rf "$APP_DIR" /Applications/.DoorayBoard.app.new.* /Applications/.DoorayBoard.app.old.*
 
 echo "Removed LaunchAgent plist, lock file, and $APP_DIR."
 echo ""

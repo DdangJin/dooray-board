@@ -45,6 +45,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var snoozeTimer: Timer?
     private var autoExpireTimer: Timer?
     private var updateCheckTimer: Timer?
+    private var initialUpdateCheckWorkItem: DispatchWorkItem?
     private var autoExpireTickCount = 0
 
     public init(
@@ -259,6 +260,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         autoExpireTimer = nil
         updateCheckTimer?.invalidate()
         updateCheckTimer = nil
+        initialUpdateCheckWorkItem?.cancel()
+        initialUpdateCheckWorkItem = nil
         memoryPressureSource?.cancel()
         memoryPressureSource = nil
 
@@ -524,11 +527,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func startPassiveUpdateChecks() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 15.0) { [weak self] in
+        initialUpdateCheckWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 self?.sessionCoordinator.checkForUpdates(userInitiated: false)
             }
         }
+        initialUpdateCheckWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15.0, execute: work)
         updateCheckTimer?.invalidate()
         let timer = Timer(timeInterval: 24 * 60 * 60, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {

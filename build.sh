@@ -12,8 +12,8 @@ MACOS_DIR="$APP_DIR/Contents/MacOS"
 RES_DIR="$APP_DIR/Contents/Resources"
 BIN_PATH="$MACOS_DIR/DoorayBoard"
 TMP_BIN_PATH="$MACOS_DIR/DoorayBoard.tmp"
-trap 'rm -f "$TMP_BIN_PATH"' EXIT
-DOORAY_ICON="/Applications/Dooray Messenger.app/Contents/Resources/electron.icns"
+TMP_ICONSET_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dooray-board-icon.XXXXXX")"
+trap 'rm -f "$TMP_BIN_PATH"; rm -rf "$TMP_ICONSET_DIR"' EXIT
 SIGN_IDENTITY="${SIGN_IDENTITY:-DoorayBoard Local Signer}"
 
 mkdir -p "$MACOS_DIR" "$RES_DIR"
@@ -21,7 +21,8 @@ rm -f "$TMP_BIN_PATH"
 
 echo "Compiling DoorayBoard (SwiftPM release)..."
 swift build --package-path "$SCRIPT_DIR" -c release -Xswiftc -warnings-as-errors
-cp -f "$SCRIPT_DIR/.build/release/DoorayBoard" "$TMP_BIN_PATH"
+RELEASE_BIN_DIR="$(swift build --package-path "$SCRIPT_DIR" -c release --show-bin-path)"
+cp -f "$RELEASE_BIN_DIR/DoorayBoard" "$TMP_BIN_PATH"
 chmod +x "$TMP_BIN_PATH"
 mv -f "$TMP_BIN_PATH" "$BIN_PATH"
 
@@ -58,8 +59,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
 </plist>
 EOF
 
-if [[ -f "$DOORAY_ICON" ]]; then
-    cp -f "$DOORAY_ICON" "$RES_DIR/AppIcon.icns"
+if [[ -x "$RELEASE_BIN_DIR/DoorayBoardScreenshots" ]]; then
+    "$RELEASE_BIN_DIR/DoorayBoardScreenshots" --generate-icon "$TMP_ICONSET_DIR"
+    iconutil -c icns "$TMP_ICONSET_DIR" -o "$RES_DIR/AppIcon.icns"
 fi
 
 CODESIGN_IDS="$(security find-identity -v -p codesigning 2>/dev/null || true)"

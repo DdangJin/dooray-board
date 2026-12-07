@@ -27,6 +27,7 @@ private final class TrustedGitHubRedirectDelegate: NSObject, URLSessionTaskDeleg
 /// Checks GitHub Releases (Mode A) and optionally performs SHA-256 verified
 /// in-place DMG installation into `/Applications` on explicit user request (Mode B).
 public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
+    public static let maxMetadataBytes = 256 * 1024
     public static let maxChecksumsBytes = 64 * 1024
     public static let maxDMGBytes = 50 * 1024 * 1024
 
@@ -46,10 +47,12 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
     private let bundlePath: String
     private let homeDirectory: String
     private let session: URLSession
+    private let ownsSession: Bool
     private let logger: (any LoggerPort)?
     private let cacheLock = NSLock()
     private var lastETag: String?
     private var lastCachedRelease: AppReleaseInfo?
+    private var isInstallingUpdate = false
 
     public init(
         owner: String = "DdangJin",
@@ -71,6 +74,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         self.homeDirectory = homeDirectory
         if let session {
             self.session = session
+            self.ownsSession = false
         } else {
             let config = URLSessionConfiguration.ephemeral
             config.timeoutIntervalForRequest = 10
@@ -81,8 +85,15 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
                 delegate: TrustedGitHubRedirectDelegate(allowedHosts: allowedHosts),
                 delegateQueue: nil
             )
+            self.ownsSession = true
         }
         self.logger = logger
+    }
+
+    deinit {
+        if ownsSession {
+            session.invalidateAndCancel()
+        }
     }
 
     public var canInstallInPlace: Bool {
@@ -137,6 +148,11 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
                 completion(.failure(.network("HTTP \(http.statusCode)")))
                 return
             }
+            guard data.count <= Self.maxMetadataBytes else {
+                logger?.log("[updater] metadata payload too large (\(data.count) bytes)")
+                completion(.failure(.invalidResponse))
+                return
+            }
             let release = AppUpdatePolicy.parseLatestReleaseJSON(
                 data,
                 currentVersion: currentVer,
@@ -157,7 +173,19 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         release: AppReleaseInfo,
         completion: @escaping @Sendable (Result<AppUpdateInstallResult, AppUpdateError>) -> Void
     ) {
+        let acquired = cacheLock.withLock { () -> Bool in
+            guard !isInstallingUpdate else { return false }
+            isInstallingUpdate = true
+            return true
+        }
+        guard acquired else {
+            completion(.failure(.installFailed("이미 업데이트가 진행 중입니다.")))
+            return
+        }
         DispatchQueue.global(qos: .userInitiated).async { [self] in
+            defer {
+                self.cacheLock.withLock { self.isInstallingUpdate = false }
+            }
             let result = self.performInstallSync(release: release)
             completion(result)
         }

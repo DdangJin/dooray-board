@@ -580,5 +580,24 @@ struct DeepLinkAndFocusTests {
             return
         }
         #expect(msg.contains("한도 초과"))
+
+        // Oversized metadata payload (> maxMetadataBytes) must be rejected cleanly
+        let bigMetaHost = "bigmeta.example.com"
+        StubURLProtocol.register(host: bigMetaHost) { request in
+            let big = Data(repeating: 0x7b, count: GitHubReleaseUpdater.maxMetadataBytes + 1)
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, big)
+        }
+        defer { StubURLProtocol.unregister(host: bigMetaHost) }
+        let bigMetaUpdater = GitHubReleaseUpdater(
+            apiBaseURL: URL(string: "https://bigmeta.example.com")!,
+            allowedHosts: [bigMetaHost],
+            currentVersion: "1.11.0",
+            session: session
+        )
+        let bigMetaResult: Result<AppReleaseInfo?, AppUpdateError> = await withCheckedContinuation { cont in
+            bigMetaUpdater.checkLatestRelease { cont.resume(returning: $0) }
+        }
+        #expect(bigMetaResult == .failure(.invalidResponse))
     }
 }
