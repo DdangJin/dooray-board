@@ -33,7 +33,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
 
     private var currentSnoozedSummaries: [SnoozedCard] = []
     private var currentWakeTimeNow: Date = Date()
-    private var currentCalendar: Calendar = .current
+    private var currentCalendar: Calendar = .autoupdatingCurrent
 
     public var headerLeftFrame: NSRect { headerLeftStack.frame }
     public var headerRightFrame: NSRect { headerRightStack.frame }
@@ -277,7 +277,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         targetDisplayTitle: String,
         boardWidth: CGFloat,
         now: Date,
-        calendar: Calendar = .current
+        calendar: Calendar = .autoupdatingCurrent
     ) {
         self.currentSnoozedSummaries = snoozedCards.sorted { $0.wakeAt < $1.wakeAt }
         self.currentWakeTimeNow = now

@@ -129,7 +129,7 @@ cd dooray-board
 |---|---|
 | [`Package.swift`](Package.swift) | 외부 의존성 0개(`dependencies: []`) SwiftPM 매니페스트 (`DoorayBoardCore` Swift 6 엄격 동시성) |
 | [`Sources/`](Sources) | 포트/어댑터 5개 타깃 (`DoorayBoardCore`, `DoorayBoardAdapters`, `DoorayBoardUI`, `DoorayBoard`, `DoorayBoardScreenshots`) |
-| [`Tests/`](Tests) | 3개 SwiftPM Full TDD 스위트 (`DoorayBoardCoreTests`, `DoorayBoardAdaptersTests`, `DoorayBoardUITests` — 총 104개 테스트, Swift Testing + 오프스크린 AppKit XCTest) |
+| [`Tests/`](Tests) | 3개 SwiftPM Full TDD 스위트 (`DoorayBoardCoreTests`, `DoorayBoardAdaptersTests`, `DoorayBoardUITests` — 총 105개 테스트, Swift Testing + 오프스크린 AppKit XCTest) |
 | [`test.sh`](test.sh) | 셸 문법 검사, `-warnings-as-errors` SwiftPM 빌드, Full TDD 스위트 실행 & 11개 정적·아키텍처 불변 검증 |
 | [`build.sh`](build.sh) | `swift build -c release -Xswiftc -warnings-as-errors` 컴파일, 번들 생성, 코드 서명, LaunchServices 갱신 |
 | [`setup-signing-cert.sh`](setup-signing-cert.sh) | 로컬 서명 인증서(`DoorayBoard Local Signer`) 1회 생성 |

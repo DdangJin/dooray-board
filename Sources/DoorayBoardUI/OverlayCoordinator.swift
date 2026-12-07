@@ -114,13 +114,17 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     }
 
     public func setScreenLocked(_ locked: Bool) {
+        setScreenLocked(locked, renderIfEligible: true)
+    }
+
+    public func setScreenLocked(_ locked: Bool, renderIfEligible: Bool) {
         guard isScreenLocked != locked else { return }
         isScreenLocked = locked
         latestSnapshot.isScreenLocked = locked
         if locked {
             closeBoardPanel()
             dismissAllBanners(animated: false)
-        } else {
+        } else if renderIfEligible {
             renderBoardIfEligible(latestSnapshot)
         }
     }
@@ -141,6 +145,9 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         boardPanel?.refreshAppearance(settings: settings)
         for panel in activeBanners {
             panel.updateSettings(settings)
+        }
+        if !activeBanners.isEmpty {
+            relayoutIfNeeded()
         }
     }
 

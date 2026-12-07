@@ -19,6 +19,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var isClosing = false
 
     public var isCopyFeedbackPendingForTesting: Bool { copyFeedbackWorkItem != nil }
+    public var hasDismissTimerForTesting: Bool { dismissTimer != nil }
     public func triggerCopyForTesting() { copyNotificationPayload() }
     public func setHoveredForTesting(_ hovered: Bool) { handleHoverChanged(hovered) }
 
@@ -71,6 +72,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         self.settings = newSettings
         updateSharingType(hideFromScreenSharing: newSettings.hideFromScreenSharing)
         update(with: notification, settings: newSettings)
+        scheduleDismiss(after: newSettings.toastDuration)
     }
 
     public func update(with notification: DoorayNotification, settings: SettingsSnapshot? = nil) {

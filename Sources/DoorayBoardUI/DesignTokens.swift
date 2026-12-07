@@ -259,7 +259,7 @@ public enum BoardTimeAndDecay {
     public static func formatRelativeTime(
         from date: Date,
         now: Date,
-        calendar: Calendar = .current
+        calendar: Calendar = .autoupdatingCurrent
     ) -> String {
         let diff = max(0, Int(now.timeIntervalSince(date)))
         if diff < 60 { return "방금 전" }
@@ -280,7 +280,7 @@ public enum BoardTimeAndDecay {
         scale: CardScale,
         isTest: Bool,
         now: Date,
-        calendar: Calendar = .current
+        calendar: Calendar = .autoupdatingCurrent
     ) -> (text: String, isOverdue: Bool) {
         let rel = formatRelativeTime(from: date, now: now, calendar: calendar)
         let sameDay = calendar.isDate(date, inSameDayAs: now)

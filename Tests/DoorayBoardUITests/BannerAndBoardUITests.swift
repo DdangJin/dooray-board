@@ -943,4 +943,75 @@ final class BannerAndBoardUITests: XCTestCase {
         attBox.mouseUp(with: directEvt)
         XCTAssertTrue(attOpened)
     }
+
+    func testBannerPanelUpdateSettingsReschedulesDismissTimerAndOverlayRefreshRelayouts() throws {
+        let now = Date(timeIntervalSince1970: 1_796_173_200)
+        let screenDescriptor = DisplayDescriptor(
+            displayId: 3,
+            name: "Offscreen Screen",
+            frame: DisplayRect(x: -5000, y: -5000, width: 1280, height: 800),
+            visibleFrame: DisplayRect(x: -5000, y: -5000, width: 1280, height: 775),
+            isPrimary: true
+        )
+        var settings = SettingsSnapshot(
+            displayMode: .banner,
+            targetDisplayName: "Offscreen Screen",
+            targetDisplayId: 3,
+            toastDuration: 4.0,
+            bannerPosition: .bottomRight
+        )
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { [screenDescriptor] },
+            settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            snoozeOptionsProvider: { [] },
+            nowProvider: { now }
+        )
+        defer { coordinator.stop() }
+
+        let notif = DoorayNotification(
+            recId: 401,
+            title: "김개발",
+            subtitle: nil,
+            body: "배너 설정 동기화 테스트",
+            sender: nil,
+            cleanBody: "배너 설정 동기화 테스트",
+            priority: .dm,
+            deliveredDate: now,
+            isTest: true,
+            channelId: "901"
+        )
+        coordinator.apply([.showBanner(notif)])
+        let panel = try XCTUnwrap(coordinator.activeBannerPanelsForTesting.first)
+        XCTAssertTrue(panel.hasDismissTimerForTesting)
+        XCTAssertEqual(panel.frame.minY, CGFloat(screenDescriptor.visibleFrame.y) + 16, accuracy: 0.5)
+
+        // Switching toastDuration to 0.0 and position to .topLeft updates active banner timer + frame
+        settings.toastDuration = 0.0
+        settings.bannerPosition = .topLeft
+        coordinator.refreshAppearance()
+        XCTAssertFalse(panel.hasDismissTimerForTesting)
+        XCTAssertGreaterThan(panel.frame.minY, CGFloat(screenDescriptor.visibleFrame.y) + 400)
+
+        // Switching back to 4.0 reschedules dismissTimer
+        settings.toastDuration = 4.0
+        coordinator.refreshAppearance()
+        XCTAssertTrue(panel.hasDismissTimerForTesting)
+
+        // Dedicated board unlock with renderIfEligible: false clears lock without premature stale render
+        settings.displayMode = .dedicatedBoard
+        let staleCard = ChannelCard(channelId: "902", title: "박리드", messages: [notif])
+        coordinator.apply([.renderBoard(BoardSnapshot(cards: [staleCard], displayMode: .dedicatedBoard))])
+        XCTAssertNotNil(coordinator.boardPanelForTesting)
+
+        coordinator.setScreenLocked(true)
+        XCTAssertNil(coordinator.boardPanelForTesting)
+
+        coordinator.setScreenLocked(false, renderIfEligible: false)
+        XCTAssertNil(coordinator.boardPanelForTesting)
+
+        coordinator.apply([.renderBoard(BoardSnapshot(cards: [], displayMode: .dedicatedBoard))])
+        let renderedBoard = try XCTUnwrap(coordinator.boardPanelForTesting)
+        XCTAssertTrue(renderedBoard.cardViewsForTesting.isEmpty)
+    }
 }

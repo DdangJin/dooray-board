@@ -407,8 +407,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             case .requestAttachmentEnrichment(let notification, let channelId):
                 attachmentEnricher.enrich(notification: notification, channelId: channelId) { [weak self] notifId, att in
                     DispatchQueue.main.async {
-                        guard let self, let att else { return }
-                        let (_, applyAttEffects) = self.engine.applyAttachment(notificationId: notifId, attachment: att)
+                        guard let self else { return }
+                        let resolvedAtt = att ?? NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil)
+                        let (_, applyAttEffects) = self.engine.applyAttachment(notificationId: notifId, attachment: resolvedAtt)
                         self.applyEffects(applyAttEffects)
                     }
                 }
@@ -688,8 +689,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func handleScreenUnlocked() {
-        overlayCoordinator.setScreenLocked(false)
-        applyEffects(engine.setScreenLocked(false))
+        let effects = engine.setScreenLocked(false)
+        let hasRenderBoard = effects.contains {
+            if case .renderBoard = $0 { return true }
+            return false
+        }
+        overlayCoordinator.setScreenLocked(false, renderIfEligible: !hasRenderBoard)
+        applyEffects(effects)
         if settingsStore.load().syncWithMacOSFocus {
             focusWatcher.checkNow()
         }
@@ -783,7 +789,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 if self.autoExpireTickCount >= 60 {
                     self.autoExpireTickCount = 0
                     let logPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.appLogFileRelativePath)
-                    AppLogRotator.rotateIfNeeded(path: logPath, logger: self.logger)
+                    let logger = self.logger
+                    DispatchQueue.global(qos: .utility).async {
+                        AppLogRotator.rotateIfNeeded(path: logPath, logger: logger)
+                    }
                 }
             }
         }
@@ -1638,6 +1647,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     @objc private func selectDuration(_ sender: NSMenuItem) {
         guard let sec = sender.representedObject as? Double else { return }
         settingsStore.update { $0.toastDuration = sec }
+        overlayCoordinator.refreshAppearance()
         logger.log("[app] toastDuration = \(sec)s")
     }
 
@@ -1645,7 +1655,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         guard let raw = sender.representedObject as? String,
               let pos = BannerPosition(rawValue: raw) else { return }
         settingsStore.update { $0.bannerPosition = pos }
-        overlayCoordinator.relayoutIfNeeded()
+        overlayCoordinator.refreshAppearance()
         logger.log("[app] toastPosition = \(pos.rawValue)")
     }
 
