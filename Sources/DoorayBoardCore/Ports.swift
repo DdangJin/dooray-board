@@ -50,6 +50,7 @@ public enum NotificationFeedEvent: Equatable, Sendable {
 
 public protocol NotificationWatcherPort: AnyObject {
     var currentStatus: WatcherStatus { get }
+    var latestNotification: DoorayNotification? { get }
     var onEvent: ((NotificationFeedEvent) -> Void)? { get set }
 
     func start()

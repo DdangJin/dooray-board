@@ -1,0 +1,631 @@
+import AppKit
+import DoorayBoardCore
+import DoorayBoardUI
+import XCTest
+
+@MainActor
+final class AppSessionCoordinatorTests: XCTestCase {
+    private final class FixedClock: @unchecked Sendable, ClockPort {
+        var current: Date
+        init(_ date: Date) { self.current = date }
+        func now() -> Date { current }
+    }
+
+    private struct FixedCalendar: CalendarPort {
+        let calendar: Calendar = {
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = TimeZone(identifier: "Asia/Seoul")!
+            return cal
+        }()
+    }
+
+    private final class InlineScheduler: @unchecked Sendable, SchedulerPort {
+        private final class Token: @unchecked Sendable, SchedulerToken {
+            func cancel() {}
+        }
+
+        func scheduleOnce(after delay: TimeInterval, action: @escaping @Sendable () -> Void) -> any SchedulerToken {
+            _ = (delay, action)
+            return Token()
+        }
+
+        func scheduleRepeating(interval: TimeInterval, action: @escaping @Sendable () -> Void) -> any SchedulerToken {
+            _ = (interval, action)
+            return Token()
+        }
+    }
+
+    private final class MemorySettings: @unchecked Sendable, SettingsStorePort {
+        var current: SettingsSnapshot
+        init(_ initial: SettingsSnapshot) { self.current = initial }
+        func load() -> SettingsSnapshot { current }
+        func save(_ snapshot: SettingsSnapshot) { current = snapshot }
+        @discardableResult
+        func update(_ mutate: (inout SettingsSnapshot) -> Void) -> SettingsSnapshot {
+            mutate(&current)
+            return current
+        }
+    }
+
+    private final class FakeNotificationWatcher: @unchecked Sendable, NotificationWatcherPort {
+        var currentStatus: WatcherStatus = .watching(appId: 59, lastRecId: 1)
+        var latestNotification: DoorayNotification?
+        var onEvent: ((NotificationFeedEvent) -> Void)?
+        var isDisplaySleeping = false
+        var isLowPowerMode = false
+        func start() {}
+        func stop() {}
+        func setDisplaySleeping(_ sleeping: Bool) { isDisplaySleeping = sleeping }
+        func setLowPowerMode(_ enabled: Bool) { isLowPowerMode = enabled }
+    }
+
+    private final class FakeReadSyncWatcher: @unchecked Sendable, ReadSyncWatcherPort {
+        var activeChannelId: String?
+        var onEvent: ((ReadSyncEvent) -> Void)?
+        var titleToChannelId: [String: String] = [:]
+        var recordedSimulatedReads: [String?] = []
+        func start() {}
+        func stop() {}
+        func setDisplaySleeping(_ sleeping: Bool) { _ = sleeping }
+        func setLowPowerMode(_ enabled: Bool) { _ = enabled }
+        func lookupChannelId(forTitle title: String) -> String? { titleToChannelId[title] }
+        func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date) -> Bool {
+            _ = (channelId, title, deliveredDate)
+            return false
+        }
+        func recordSimulatedRead(channelId: String?) { recordedSimulatedReads.append(channelId) }
+    }
+
+    private final class FakeFocusWatcher: @unchecked Sendable, FocusModeWatcherPort {
+        var isFocusActive = false
+        var onFocusStateChanged: ((Bool) -> Void)?
+        var checkNowCount = 0
+        func start() {}
+        func stop() {}
+        func checkNow() { checkNowCount += 1 }
+    }
+
+    private final class FakeAttachmentEnricher: @unchecked Sendable, AttachmentEnricherPort {
+        var nextResult: NotificationAttachment?
+        var enrichCalls: [(UUID, String)] = []
+        var purgeCalls: [Bool] = []
+
+        func shouldEnrich(_ notification: DoorayNotification) -> Bool {
+            NotificationClassifier.shouldEnrich(notification)
+        }
+
+        func enrich(
+            notification: DoorayNotification,
+            channelId: String,
+            completion: @escaping @Sendable (UUID, NotificationAttachment?) -> Void
+        ) {
+            enrichCalls.append((notification.id, channelId))
+            completion(notification.id, nextResult)
+        }
+
+        func probeLatestAttachment(channelId: String) -> (summary: String, attachment: NotificationAttachment)? {
+            _ = channelId
+            return nil
+        }
+
+        func purgeCachesOnMemoryPressure(critical: Bool) {
+            purgeCalls.append(critical)
+        }
+    }
+
+    private final class FakeHotKeyManager: @unchecked Sendable, HotKeyPort {
+        var onAction: ((HotKeyAction) -> Void)?
+        var registerCount = 0
+        var unregisterCount = 0
+        func registerAll() { registerCount += 1 }
+        func unregisterAll() { unregisterCount += 1 }
+    }
+
+    private final class FakeWorkspace: @unchecked Sendable, WorkspacePort {
+        var doorayRunning = true
+        var openedURLs: [URL] = []
+        var activateCount = 0
+        var soundCount = 0
+        var motionInput = AccessibilityMotionInput()
+
+        func isDoorayMessengerRunning() -> Bool { doorayRunning }
+        func activateDoorayMessenger() { activateCount += 1 }
+        func openURL(_ url: URL) -> Bool {
+            openedURLs.append(url)
+            return true
+        }
+        func accessibilityMotionInput() -> AccessibilityMotionInput { motionInput }
+        func playHighPrioritySound() { soundCount += 1 }
+    }
+
+    private struct FakeDeepLinkResolver: DeepLinkResolverPort {
+        var apiHost: String? { "example.dooray.com" }
+        func buildChannelURL(channelId: String?, memberId: String?) -> URL? {
+            guard let channelId else { return nil }
+            let member = memberId ?? "1"
+            return URL(string: "dooray-messenger-pubo://example.dooray.com/messenger/channel/\(channelId)?memberId=\(member)")
+        }
+    }
+
+    private struct Harness {
+        let clock: FixedClock
+        let calendar: FixedCalendar
+        let settings: MemorySettings
+        let watcher: FakeNotificationWatcher
+        let readSyncWatcher: FakeReadSyncWatcher
+        let focusWatcher: FakeFocusWatcher
+        let enricher: FakeAttachmentEnricher
+        let hotKeys: FakeHotKeyManager
+        let workspace: FakeWorkspace
+        let engine: BoardEngine
+        let overlay: OverlayCoordinator
+        let coordinator: AppSessionCoordinator
+    }
+
+    private func makeHarness(
+        now: Date = Date(timeIntervalSince1970: 1_796_173_200),
+        initialSettings: SettingsSnapshot? = nil
+    ) -> Harness {
+        let clock = FixedClock(now)
+        let cal = FixedCalendar()
+        let screenRect = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let display = DisplayDescriptor(
+            displayId: 1,
+            name: "Offscreen Display",
+            frame: screenRect,
+            visibleFrame: screenRect,
+            isPrimary: true
+        )
+        let defaultSettings = initialSettings ?? SettingsSnapshot(
+            displayMode: .dedicatedBoard,
+            filterMode: .priorityAll,
+            mentionKeywords: ["@김개발"],
+            targetDisplayName: "Offscreen Display",
+            targetDisplayId: 1,
+            toastDuration: 6.0
+        )
+        let settings = MemorySettings(defaultSettings)
+        let watcher = FakeNotificationWatcher()
+        let readSync = FakeReadSyncWatcher()
+        let focus = FakeFocusWatcher()
+        let enricher = FakeAttachmentEnricher()
+        let hotKeys = FakeHotKeyManager()
+        let workspace = FakeWorkspace()
+        let engine = BoardEngine(
+            clock: clock,
+            calendar: cal,
+            settingsStore: settings,
+            scheduler: InlineScheduler(),
+            deepLinkResolver: FakeDeepLinkResolver(),
+            workspace: workspace,
+            readSyncWatcher: readSync
+        )
+        let overlay = OverlayCoordinator(
+            displaysProvider: { [display] },
+            settingsProvider: { settings.load() },
+            motionInputProvider: { workspace.accessibilityMotionInput() },
+            mentionMatcher: MentionHighlighter(),
+            snoozeOptionsProvider: { ContextualSnoozeHelper.options(now: clock.now(), calendar: cal.calendar) },
+            nowProvider: { clock.now() },
+            calendar: cal.calendar,
+            onActivationAction: { action in
+                switch action {
+                case .openDeepLink(let url), .openExternalURL(let url):
+                    _ = workspace.openURL(url)
+                case .activateMessenger:
+                    workspace.activateDoorayMessenger()
+                }
+            },
+            onPlayHighPrioritySound: {
+                workspace.playHighPrioritySound()
+            }
+        )
+        let coordinator = AppSessionCoordinator(
+            settingsStore: settings,
+            clock: clock,
+            calendar: cal,
+            logger: nil,
+            workspace: workspace,
+            watcher: watcher,
+            doorayLogWatcher: readSync,
+            focusWatcher: focus,
+            attachmentEnricher: enricher,
+            hotKeyManager: hotKeys,
+            engine: engine,
+            overlayCoordinator: overlay
+        )
+        coordinator.wire()
+        return Harness(
+            clock: clock,
+            calendar: cal,
+            settings: settings,
+            watcher: watcher,
+            readSyncWatcher: readSync,
+            focusWatcher: focus,
+            enricher: enricher,
+            hotKeys: hotKeys,
+            workspace: workspace,
+            engine: engine,
+            overlay: overlay,
+            coordinator: coordinator
+        )
+    }
+
+    override func setUp() async throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+    }
+
+    func testStatusIconPresenterMatrix() {
+        let cal = FixedCalendar().calendar
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 10, minute: 0))!
+
+        // 1. Active idle
+        let idle = StatusIconPresenter.build(
+            settings: SettingsSnapshot(displayMode: .dedicatedBoard),
+            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            visibleCount: 0,
+            visibleHighPriorityCount: 0,
+            now: now,
+            calendar: cal
+        )
+        XCTAssertEqual(idle.symbolName, "bell.badge")
+        XCTAssertEqual(idle.countTitle, "")
+        XCTAssertEqual(idle.tooltip, "DoorayBoard (감시 중)")
+
+        // 2. Active rooms + P1 in dedicatedBoard vs banner
+        let boardActive = StatusIconPresenter.build(
+            settings: SettingsSnapshot(displayMode: .dedicatedBoard),
+            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            visibleCount: 3,
+            visibleHighPriorityCount: 1,
+            now: now,
+            calendar: cal
+        )
+        XCTAssertEqual(boardActive.symbolName, "bell.badge")
+        XCTAssertEqual(boardActive.countTitle, " 3")
+        XCTAssertEqual(boardActive.tooltip, "DoorayBoard (대화방 3개 · 중요 1건)")
+
+        let bannerActive = StatusIconPresenter.build(
+            settings: SettingsSnapshot(displayMode: .banner),
+            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            visibleCount: 2,
+            visibleHighPriorityCount: 0,
+            now: now,
+            calendar: cal
+        )
+        XCTAssertEqual(bannerActive.tooltip, "DoorayBoard (미확인 2건)")
+
+        // 3. Hidden board with and without rooms
+        let hiddenEmpty = StatusIconPresenter.build(
+            settings: SettingsSnapshot(displayMode: .dedicatedBoard, isBoardHidden: true),
+            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            visibleCount: 0,
+            visibleHighPriorityCount: 0,
+            now: now,
+            calendar: cal
+        )
+        XCTAssertEqual(hiddenEmpty.symbolName, "eye.slash")
+        XCTAssertEqual(hiddenEmpty.countTitle, "")
+        XCTAssertEqual(hiddenEmpty.tooltip, "DoorayBoard (보드 숨김)")
+
+        let hiddenWithRooms = StatusIconPresenter.build(
+            settings: SettingsSnapshot(displayMode: .dedicatedBoard, isBoardHidden: true),
+            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            visibleCount: 2,
+            visibleHighPriorityCount: 1,
+            now: now,
+            calendar: cal
+        )
+        XCTAssertEqual(hiddenWithRooms.symbolName, "eye.slash")
+        XCTAssertEqual(hiddenWithRooms.countTitle, " 2")
+        XCTAssertEqual(hiddenWithRooms.tooltip, "DoorayBoard (보드 숨김 · 대기 중 대화방 2개)")
+
+        // 4. Permission denied
+        let denied = StatusIconPresenter.build(
+            settings: SettingsSnapshot(displayMode: .dedicatedBoard),
+            watcherStatus: .permissionDenied(rc: 14),
+            visibleCount: 0,
+            visibleHighPriorityCount: 0,
+            now: now,
+            calendar: cal
+        )
+        XCTAssertEqual(denied.symbolName, "exclamationmark.triangle")
+        XCTAssertEqual(denied.tooltip, "DoorayBoard (전체 디스크 접근 권한 필요)")
+
+        // 5. Manual pause -> bell.slash
+        let manualPause = StatusIconPresenter.build(
+            settings: SettingsSnapshot(displayMode: .dedicatedBoard, isPaused: true),
+            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            visibleCount: 1,
+            visibleHighPriorityCount: 0,
+            now: now,
+            calendar: cal
+        )
+        XCTAssertEqual(manualPause.symbolName, "bell.slash")
+        XCTAssertEqual(manualPause.countTitle, " 1")
+        XCTAssertTrue(manualPause.tooltip.contains("대화방 1개"))
+
+        // 6. Focus sync / quiet hours -> moon.zzz
+        let focusPause = StatusIconPresenter.build(
+            settings: SettingsSnapshot(displayMode: .dedicatedBoard, syncWithMacOSFocus: true, isMacOSFocusActive: true),
+            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            visibleCount: 0,
+            visibleHighPriorityCount: 0,
+            now: now,
+            calendar: cal
+        )
+        XCTAssertEqual(focusPause.symbolName, "moon.zzz")
+    }
+
+    func testScreenLockAndUnlockSinglePassAndBannerModeGuard() throws {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+
+        let dm = NotificationClassifier.makeNotification(
+            recId: 1,
+            title: "이디자인",
+            subtitle: nil,
+            body: "확인 부탁해요",
+            deliveredDate: h.clock.now(),
+            isTest: false,
+            channelId: "1001",
+            rule: h.settings.load().mentionRule
+        )
+        h.coordinator.applyEffects(h.engine.showBatch([dm], bypassFilter: false))
+        XCTAssertNotNil(h.overlay.boardPanelForTesting)
+        XCTAssertEqual(try XCTUnwrap(h.overlay.boardPanelForTesting).cardViewsForTesting.count, 1)
+
+        // Snooze card before lock, advance clock past wakeAt, then unlock
+        let cardId = try XCTUnwrap(h.engine.snapshot.cards.first?.id)
+        h.coordinator.applyEffects(h.engine.snoozeCard(cardId: cardId, duration: 120))
+        XCTAssertEqual(try XCTUnwrap(h.overlay.boardPanelForTesting).cardViewsForTesting.count, 0)
+
+        h.coordinator.handleScreenLocked()
+        XCTAssertNil(h.overlay.boardPanelForTesting)
+        XCTAssertTrue(h.engine.snapshot.isScreenLocked)
+
+        h.clock.current = h.clock.now().addingTimeInterval(300)
+        h.coordinator.handleScreenUnlocked()
+
+        // Unlock wakes due snooze + renders once with woken card present
+        XCTAssertFalse(h.engine.snapshot.isScreenLocked)
+        let board = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        XCTAssertEqual(board.cardViewsForTesting.count, 1)
+
+        // Switching to banner mode, locking, and unlocking must NOT create a board panel
+        h.coordinator.selectDisplayMode(.banner)
+        XCTAssertNil(h.overlay.boardPanelForTesting)
+        h.coordinator.handleScreenLocked()
+        h.coordinator.handleScreenUnlocked()
+        XCTAssertNil(h.overlay.boardPanelForTesting)
+    }
+
+    func testNilEnrichmentCleansUpPendingFilteredEntry() {
+        let settings = SettingsSnapshot(
+            displayMode: .dedicatedBoard,
+            filterMode: .dmAndMentionOnly,
+            mentionKeywords: ["@김개발"],
+            targetDisplayName: "Offscreen Display",
+            targetDisplayId: 1
+        )
+        let h = makeHarness(initialSettings: settings)
+        defer { h.overlay.stop() }
+
+        h.enricher.nextResult = nil
+        let bot = NotificationClassifier.makeNotification(
+            recId: 10,
+            title: "Dooray! News",
+            subtitle: nil,
+            body: "Comment",
+            deliveredDate: h.clock.now(),
+            isTest: false,
+            channelId: "2002",
+            rule: settings.mentionRule
+        )
+        h.coordinator.handleWatcherEvent(.notifications([bot]))
+        XCTAssertEqual(h.enricher.enrichCalls.count, 1)
+
+        // Flush DispatchQueue.main.async from enrich completion
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        XCTAssertEqual(h.engine.visibleCount, 0)
+        // Because nil completion routed an empty attachment to engine.applyAttachment,
+        // pendingFilteredForEnrichment was cleaned up so a subsequent call does not promote it.
+        let (appliedLater, _) = h.engine.applyAttachment(
+            notificationId: bot.id,
+            attachment: NotificationAttachment(
+                title: "늦은 첨부",
+                text: "@김개발 멘션",
+                titleLink: nil,
+                colorHex: nil
+            )
+        )
+        XCTAssertFalse(appliedLater)
+        XCTAssertEqual(h.engine.visibleCount, 0)
+    }
+
+    func testHotKeyGatingAcrossScreenLockAndDisplayModes() throws {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+
+        let dm = NotificationClassifier.makeNotification(
+            recId: 1,
+            title: "이디자인",
+            subtitle: nil,
+            body: "DM 메시지",
+            deliveredDate: h.clock.now(),
+            isTest: false,
+            channelId: "1001",
+            rule: h.settings.load().mentionRule
+        )
+        h.coordinator.handleWatcherEvent(.notifications([dm]))
+        XCTAssertEqual(h.engine.visibleCount, 1)
+
+        // While screen-locked, all hotkeys are ignored
+        h.coordinator.handleScreenLocked()
+        h.coordinator.handleHotKeyAction(.togglePause)
+        XCTAssertFalse(h.settings.load().isPaused)
+        h.coordinator.handleHotKeyAction(.openTopPriorityRoom)
+        XCTAssertTrue(h.workspace.openedURLs.isEmpty)
+
+        h.coordinator.handleScreenUnlocked()
+
+        // In dedicatedBoard mode: toggleHideBoard and undoDismissed work
+        h.coordinator.handleHotKeyAction(.toggleHideBoard)
+        XCTAssertTrue(h.settings.load().isBoardHidden)
+        h.coordinator.handleHotKeyAction(.toggleHideBoard)
+        XCTAssertFalse(h.settings.load().isBoardHidden)
+
+        let cardId = try XCTUnwrap(h.engine.snapshot.cards.first?.id)
+        h.coordinator.applyEffects(h.engine.dismissCard(cardId: cardId))
+        XCTAssertEqual(h.engine.visibleCount, 0)
+        h.coordinator.handleHotKeyAction(.undoDismissed)
+        XCTAssertEqual(h.engine.visibleCount, 1)
+
+        // togglePause and openTopPriorityRoom work
+        h.coordinator.handleHotKeyAction(.togglePause)
+        XCTAssertTrue(h.settings.load().isPaused)
+        h.coordinator.handleHotKeyAction(.togglePause)
+        XCTAssertFalse(h.settings.load().isPaused)
+
+        h.coordinator.handleHotKeyAction(.openTopPriorityRoom)
+        XCTAssertEqual(h.workspace.openedURLs.count, 1)
+
+        // In banner mode: toggleHideBoard and undoDismissed are ignored, togglePause & openTopPriorityRoom work
+        h.coordinator.selectDisplayMode(.banner)
+        let bannerItem = NotificationClassifier.makeNotification(
+            recId: 2,
+            title: "박리드",
+            subtitle: nil,
+            body: "@김개발 확인",
+            deliveredDate: h.clock.now().addingTimeInterval(1),
+            isTest: false,
+            channelId: "1002",
+            rule: h.settings.load().mentionRule
+        )
+        h.coordinator.handleWatcherEvent(.notifications([bannerItem]))
+        XCTAssertEqual(h.engine.visibleCount, 1)
+
+        h.coordinator.handleHotKeyAction(.toggleHideBoard)
+        XCTAssertFalse(h.settings.load().isBoardHidden)
+
+        h.coordinator.handleHotKeyAction(.undoDismissed)
+        XCTAssertEqual(h.engine.visibleCount, 1)
+
+        h.coordinator.handleHotKeyAction(.togglePause)
+        XCTAssertTrue(h.settings.load().isPaused)
+        h.coordinator.handleHotKeyAction(.togglePause)
+
+        h.coordinator.handleHotKeyAction(.openTopPriorityRoom)
+        XCTAssertEqual(h.workspace.openedURLs.count, 2)
+    }
+
+    func testReplayLatestFallsBackToWatcherAndUnhidesBoard() throws {
+        let initial = SettingsSnapshot(
+            displayMode: .dedicatedBoard,
+            targetDisplayName: "Offscreen Display",
+            targetDisplayId: 1,
+            isBoardHidden: true
+        )
+        let h = makeHarness(initialSettings: initial)
+        defer { h.overlay.stop() }
+
+        let fallback = NotificationClassifier.makeNotification(
+            recId: 99,
+            title: "박리드",
+            subtitle: nil,
+            body: "최근 놓친 알림",
+            deliveredDate: h.clock.now(),
+            isTest: false,
+            channelId: "3003",
+            rule: initial.mentionRule
+        )
+        h.watcher.latestNotification = fallback
+        XCTAssertFalse(h.engine.hasLatestNotification)
+
+        h.coordinator.replayLatest()
+        XCTAssertFalse(h.settings.load().isBoardHidden)
+        XCTAssertEqual(h.engine.visibleCount, 1)
+        let board = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        XCTAssertEqual(board.cardViewsForTesting.count, 1)
+    }
+
+    func testBannerDurationAndPositionUpdatesRefreshActiveBanners() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .banner,
+            targetDisplayName: "Offscreen Display",
+            targetDisplayId: 1,
+            toastDuration: 6.0,
+            bannerPosition: .topRight
+        ))
+        h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+        defer { h.overlay.stop() }
+
+        let item = NotificationClassifier.makeNotification(
+            recId: 5,
+            title: "이디자인",
+            subtitle: nil,
+            body: "배너 위치 테스트",
+            deliveredDate: h.clock.now(),
+            isTest: false,
+            channelId: "4004",
+            rule: h.settings.load().mentionRule
+        )
+        h.coordinator.handleWatcherEvent(.notifications([item]))
+        let banner = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        let initialFrame = banner.frame
+
+        h.coordinator.selectDuration(10.0)
+        h.coordinator.selectPosition(.bottomRight)
+
+        XCTAssertEqual(h.settings.load().toastDuration, 10.0)
+        XCTAssertEqual(h.settings.load().bannerPosition, .bottomRight)
+        XCTAssertNotEqual(banner.frame.origin.y, initialFrame.origin.y)
+    }
+
+    func testApplyDisplaySelectionClearsCLIOverride() {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            targetDisplayName: "Old Display",
+            targetDisplayId: 1,
+            cliDisplayOverride: "CLI Override"
+        ))
+        defer { h.overlay.stop() }
+
+        h.coordinator.applyDisplaySelection("Offscreen Display", displayId: 42)
+        let updated = h.settings.load()
+        XCTAssertEqual(updated.targetDisplayName, "Offscreen Display")
+        XCTAssertEqual(updated.targetDisplayId, 42)
+        XCTAssertNil(updated.cliDisplayOverride)
+    }
+
+    func testFocusStateAndPauseStateTransitionClearsOverridesAndNotifiesHooks() {
+        let baseNow = Date(timeIntervalSince1970: 1_796_173_200)
+        let h = makeHarness(
+            now: baseNow,
+            initialSettings: SettingsSnapshot(
+                pausedUntil: baseNow.addingTimeInterval(-10),
+                quietHoursOverrideUntil: baseNow.addingTimeInterval(-5),
+                focusSyncOverrideUntil: baseNow.addingTimeInterval(300),
+                syncWithMacOSFocus: true,
+                isMacOSFocusActive: true
+            )
+        )
+        defer { h.overlay.stop() }
+
+        var statusUpdateCount = 0
+        var rescheduleCount = 0
+        h.coordinator.onStatusIconNeedsUpdate = { statusUpdateCount += 1 }
+        h.coordinator.onRescheduleSnoozeTimer = { rescheduleCount += 1 }
+
+        // Focus turning off clears focusSyncOverrideUntil, and expired timers are cleared
+        h.coordinator.handleFocusStateChanged(false)
+        let updated = h.settings.load()
+        XCTAssertFalse(updated.isMacOSFocusActive)
+        XCTAssertNil(updated.pausedUntil)
+        XCTAssertNil(updated.quietHoursOverrideUntil)
+        XCTAssertNil(updated.focusSyncOverrideUntil)
+        XCTAssertFalse(h.coordinator.lastEffectivePauseState)
+        XCTAssertGreaterThanOrEqual(statusUpdateCount, 1)
+        XCTAssertGreaterThanOrEqual(rescheduleCount, 1)
+    }
+}

@@ -1,0 +1,91 @@
+import DoorayBoardCore
+import Foundation
+
+public struct StatusIconViewState: Equatable, Sendable {
+    public let symbolName: String
+    public let countTitle: String
+    public let tooltip: String
+
+    public init(symbolName: String, countTitle: String, tooltip: String) {
+        self.symbolName = symbolName
+        self.countTitle = countTitle
+        self.tooltip = tooltip
+    }
+}
+
+public enum StatusIconPresenter {
+    public static func build(
+        settings: SettingsSnapshot,
+        watcherStatus: WatcherStatus,
+        visibleCount: Int,
+        visibleHighPriorityCount: Int,
+        now: Date,
+        calendar: Calendar
+    ) -> StatusIconViewState {
+        let isBoardMode = settings.displayMode == .dedicatedBoard
+
+        if settings.isEffectivelyPaused(at: now, calendar: calendar) {
+            let onlyQuietOrFocus = !settings.isPaused
+                && (settings.pausedUntil.map { $0 <= now } ?? true)
+                && (settings.isQuietHoursActive(at: now, calendar: calendar) || settings.isFocusSyncPauseActive(at: now))
+            let symbolName = onlyQuietOrFocus ? "moon.zzz" : "bell.slash"
+            let baseText = settings.pauseStatusText(at: now, calendar: calendar) ?? "일시정지됨"
+            if visibleCount > 0 {
+                let countTitle = " \(visibleCount)"
+                let countDesc = isBoardMode ? "대화방 \(visibleCount)개" : "미확인 \(visibleCount)건"
+                return StatusIconViewState(
+                    symbolName: symbolName,
+                    countTitle: countTitle,
+                    tooltip: "DoorayBoard (\(baseText) · \(countDesc))"
+                )
+            }
+            return StatusIconViewState(
+                symbolName: symbolName,
+                countTitle: "",
+                tooltip: "DoorayBoard (\(baseText))"
+            )
+        }
+
+        if watcherStatus.isPermissionDenied {
+            return StatusIconViewState(
+                symbolName: "exclamationmark.triangle",
+                countTitle: "",
+                tooltip: "DoorayBoard (전체 디스크 접근 권한 필요)"
+            )
+        }
+
+        if isBoardMode && settings.isBoardHidden {
+            if visibleCount > 0 {
+                return StatusIconViewState(
+                    symbolName: "eye.slash",
+                    countTitle: " \(visibleCount)",
+                    tooltip: "DoorayBoard (보드 숨김 · 대기 중 대화방 \(visibleCount)개)"
+                )
+            }
+            return StatusIconViewState(
+                symbolName: "eye.slash",
+                countTitle: "",
+                tooltip: "DoorayBoard (보드 숨김)"
+            )
+        }
+
+        if visibleCount > 0 {
+            let countTitle = " \(visibleCount)"
+            let countDesc = isBoardMode ? "대화방 \(visibleCount)개" : "미확인 \(visibleCount)건"
+            let tooltip = visibleHighPriorityCount > 0
+                ? "DoorayBoard (\(countDesc) · 중요 \(visibleHighPriorityCount)건)"
+                : "DoorayBoard (\(countDesc))"
+            return StatusIconViewState(
+                symbolName: "bell.badge",
+                countTitle: countTitle,
+                tooltip: tooltip
+            )
+        }
+
+        return StatusIconViewState(
+            symbolName: "bell.badge",
+            countTitle: "",
+            tooltip: "DoorayBoard (감시 중)"
+        )
+    }
+}

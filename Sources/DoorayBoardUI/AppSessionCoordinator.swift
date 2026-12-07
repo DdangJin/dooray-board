@@ -1,0 +1,707 @@
+import AppKit
+import DoorayBoardCore
+import Foundation
+
+@MainActor
+public final class AppSessionCoordinator {
+    public let settingsStore: any SettingsStorePort
+    public let clock: any ClockPort
+    public let calendar: any CalendarPort
+    public let logger: (any LoggerPort)?
+    public let workspace: any WorkspacePort
+    public let watcher: any NotificationWatcherPort
+    public let doorayLogWatcher: any ReadSyncWatcherPort
+    public let focusWatcher: any FocusModeWatcherPort
+    public let attachmentEnricher: any AttachmentEnricherPort
+    public let hotKeyManager: any HotKeyPort
+    public let engine: BoardEngine
+    public let overlayCoordinator: OverlayCoordinator
+
+    public var onStatusIconNeedsUpdate: (() -> Void)?
+    public var onRescheduleSnoozeTimer: (() -> Void)?
+    public var onOpenSettingsMenu: ((NSView) -> Void)?
+    public var onPromptCustomDisplay: (() -> Void)?
+
+    public private(set) var lastEffectivePauseState: Bool = false
+    private var lastFocusActiveLogState: Bool = false
+
+    public init(
+        settingsStore: any SettingsStorePort,
+        clock: any ClockPort,
+        calendar: any CalendarPort,
+        logger: (any LoggerPort)?,
+        workspace: any WorkspacePort,
+        watcher: any NotificationWatcherPort,
+        doorayLogWatcher: any ReadSyncWatcherPort,
+        focusWatcher: any FocusModeWatcherPort,
+        attachmentEnricher: any AttachmentEnricherPort,
+        hotKeyManager: any HotKeyPort,
+        engine: BoardEngine,
+        overlayCoordinator: OverlayCoordinator
+    ) {
+        self.settingsStore = settingsStore
+        self.clock = clock
+        self.calendar = calendar
+        self.logger = logger
+        self.workspace = workspace
+        self.watcher = watcher
+        self.doorayLogWatcher = doorayLogWatcher
+        self.focusWatcher = focusWatcher
+        self.attachmentEnricher = attachmentEnricher
+        self.hotKeyManager = hotKeyManager
+        self.engine = engine
+        self.overlayCoordinator = overlayCoordinator
+    }
+
+    public func wire() {
+        engine.onScheduledEffects = { [weak self] effects in
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.applyEffects(effects)
+                }
+            }
+        }
+
+        overlayCoordinator.onBannerDismissed = { [weak self] notif in
+            guard let self else { return }
+            self.applyEffects(self.engine.dismissBanner(notificationId: notif.id))
+        }
+        overlayCoordinator.onBannerActivated = { [weak self] notif, optionPressed in
+            guard let self else { return }
+            self.applyEffects(self.engine.activateCard(cardId: notif.id, optionPressed: optionPressed))
+        }
+        overlayCoordinator.onCardActivate = { [weak self] id, optionPressed in
+            guard let self else { return }
+            self.applyEffects(self.engine.activateCard(cardId: id, optionPressed: optionPressed))
+        }
+        overlayCoordinator.onCardDismiss = { [weak self] id in
+            guard let self else { return }
+            self.applyEffects(self.engine.dismissCard(cardId: id))
+        }
+        overlayCoordinator.onChannelMute = { [weak self] title in
+            guard let self else { return }
+            self.applyEffects(self.engine.hideChannel(title: title))
+        }
+        overlayCoordinator.onCardTogglePin = { [weak self] id in
+            guard let self else { return }
+            self.applyEffects(self.engine.togglePin(cardId: id))
+        }
+        overlayCoordinator.onCardSnooze = { [weak self] id, duration in
+            guard let self else { return }
+            self.applyEffects(self.engine.snoozeCard(cardId: id, duration: duration))
+        }
+        overlayCoordinator.onWakeSnoozedCard = { [weak self] id in
+            guard let self else { return }
+            self.applyEffects(self.engine.wakeSnoozedCard(cardId: id))
+        }
+        overlayCoordinator.onWakeAllSnoozed = { [weak self] in
+            guard let self else { return }
+            self.applyEffects(self.engine.wakeAllSnoozedCards())
+        }
+        overlayCoordinator.onCardOpenLink = { [weak self] id, url in
+            guard let self else { return }
+            self.applyEffects(self.engine.openAttachmentLink(cardId: id, url: url))
+        }
+        overlayCoordinator.onDismissBotCards = { [weak self] in
+            guard let self else { return }
+            self.applyEffects(self.engine.dismissBotCards())
+        }
+        overlayCoordinator.onHideBoard = { [weak self] in
+            self?.toggleHideBoard()
+        }
+        overlayCoordinator.onSelectDisplay = { [weak self] name, dispId in
+            self?.applyDisplaySelection(name, displayId: dispId)
+        }
+        overlayCoordinator.onPromptCustomDisplay = { [weak self] in
+            self?.onPromptCustomDisplay?()
+        }
+        overlayCoordinator.onOpenSettingsMenu = { [weak self] anchor in
+            self?.onOpenSettingsMenu?(anchor)
+        }
+        overlayCoordinator.onOpenFullDiskAccess = { [weak self] in
+            self?.openFullDiskAccessSettings()
+        }
+        overlayCoordinator.onTogglePause = { [weak self] in
+            self?.togglePause()
+        }
+        overlayCoordinator.onResetFilterToAll = { [weak self] in
+            self?.resetFilterToAll()
+        }
+        overlayCoordinator.onPauseStateTransition = { [weak self] in
+            self?.handlePauseStateTransition()
+        }
+        overlayCoordinator.onUndoDismissed = { [weak self] in
+            self?.restoreLastDismissed()
+        }
+        overlayCoordinator.onClearAll = { [weak self] in
+            self?.dismissVisible()
+        }
+
+        watcher.onEvent = { [weak self] event in
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.handleWatcherEvent(event)
+                }
+            }
+        }
+
+        doorayLogWatcher.onEvent = { [weak self] event in
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.handleReadSyncEvent(event)
+                }
+            }
+        }
+
+        focusWatcher.onFocusStateChanged = { [weak self] isActive in
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.handleFocusStateChanged(isActive)
+                }
+            }
+        }
+
+        hotKeyManager.onAction = { [weak self] action in
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.handleHotKeyAction(action)
+                }
+            }
+        }
+    }
+
+    public func initializeFocusState() {
+        let initialFocus = focusWatcher.isFocusActive
+        settingsStore.update { $0.isMacOSFocusActive = initialFocus }
+        lastFocusActiveLogState = initialFocus
+        lastEffectivePauseState = settingsStore.load().isEffectivelyPaused(at: clock.now(), calendar: calendar.calendar)
+    }
+
+    public func applyEffects(_ effects: [BoardEffect]) {
+        guard !effects.isEmpty else { return }
+        overlayCoordinator.apply(effects)
+        for effect in effects {
+            switch effect {
+            case .requestAttachmentEnrichment(let notification, let channelId):
+                attachmentEnricher.enrich(notification: notification, channelId: channelId) { [weak self] notifId, att in
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            let resolvedAtt = att ?? NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil)
+                            let (_, applyAttEffects) = self.engine.applyAttachment(notificationId: notifId, attachment: resolvedAtt)
+                            self.applyEffects(applyAttEffects)
+                        }
+                    }
+                }
+            case .notifyActiveCountChanged, .notifyPromotedToMention:
+                onStatusIconNeedsUpdate?()
+            case .renderBoard, .showBanner, .dismissBanner, .dismissAllBanners, .executeActivation, .playHighPrioritySound, .scheduleNextSnoozeWake:
+                break
+            }
+        }
+    }
+
+    // MARK: - Event Handlers
+
+    public func handleWatcherEvent(_ event: NotificationFeedEvent) {
+        switch event {
+        case .statusChanged(let status):
+            applyEffects(engine.updateWatcherStatus(status))
+            onStatusIconNeedsUpdate?()
+        case .notifications(let items):
+            applyEffects(engine.showBatch(items, bypassFilter: false))
+        }
+    }
+
+    public func handleReadSyncEvent(_ event: ReadSyncEvent) {
+        switch event {
+        case .channelMappingDiscovered(let title, let channelId):
+            let (_, effects) = engine.backfillChannelId(title: title, channelId: channelId)
+            applyEffects(effects)
+        case .channelRead(let channelId, let knownTitles):
+            applyEffects(engine.markChannelRead(channelId: channelId, knownTitles: knownTitles))
+        case .allRead:
+            applyEffects(engine.markAllRead(includeTest: false))
+        }
+    }
+
+    public func handleFocusStateChanged(_ isActive: Bool) {
+        settingsStore.update { settings in
+            settings.isMacOSFocusActive = isActive
+            if !isActive {
+                settings.focusSyncOverrideUntil = nil
+            }
+        }
+        if lastFocusActiveLogState != isActive {
+            lastFocusActiveLogState = isActive
+            let syncEnabled = settingsStore.load().syncWithMacOSFocus
+            logger?.log("[app] macOS Focus active=\(isActive) (sync=\(syncEnabled))")
+        }
+        handlePauseStateTransition()
+    }
+
+    public func handleHotKeyAction(_ action: HotKeyAction) {
+        guard !engine.snapshot.isScreenLocked else { return }
+        let mode = settingsStore.load().displayMode
+        switch action {
+        case .toggleHideBoard:
+            guard mode == .dedicatedBoard else { return }
+            toggleHideBoard()
+        case .togglePause:
+            togglePause()
+        case .clearBoard:
+            dismissVisible()
+        case .undoDismissed:
+            guard mode == .dedicatedBoard else { return }
+            restoreLastDismissed()
+        case .openTopPriorityRoom:
+            let (activated, effects) = engine.openTopPriorityCard(optionPressed: false)
+            if activated {
+                applyEffects(effects)
+                onStatusIconNeedsUpdate?()
+            }
+        }
+    }
+
+    // MARK: - System Lifecycle Handlers
+
+    public func handleScreenLocked() {
+        overlayCoordinator.setScreenLocked(true)
+        applyEffects(engine.setScreenLocked(true))
+    }
+
+    public func handleScreenUnlocked() {
+        let effects = engine.setScreenLocked(false)
+        let hasRenderBoard = effects.contains {
+            if case .renderBoard = $0 { return true }
+            return false
+        }
+        overlayCoordinator.setScreenLocked(false, renderIfEligible: !hasRenderBoard)
+        applyEffects(effects)
+        if settingsStore.load().syncWithMacOSFocus {
+            focusWatcher.checkNow()
+        }
+        handlePauseStateTransition()
+        overlayCoordinator.refreshClock()
+    }
+
+    public func handleDisplaySleeping() {
+        watcher.setDisplaySleeping(true)
+        doorayLogWatcher.setDisplaySleeping(true)
+        applyEffects(engine.setDisplaySleeping(true))
+        overlayCoordinator.setDisplaySleeping(true)
+    }
+
+    public func handleDisplayOrSystemWake() {
+        watcher.setDisplaySleeping(false)
+        doorayLogWatcher.setDisplaySleeping(false)
+        overlayCoordinator.setDisplaySleeping(false)
+        applyEffects(engine.setDisplaySleeping(false))
+        if settingsStore.load().syncWithMacOSFocus {
+            focusWatcher.checkNow()
+        }
+        handlePauseStateTransition()
+        applyEffects(engine.pruneExpiredNotifications())
+        applyEffects(engine.wakeDueSnoozedCards())
+        overlayCoordinator.relayoutIfNeeded()
+        overlayCoordinator.refreshClock()
+    }
+
+    public func handleClockChanged() {
+        handlePauseStateTransition()
+        applyEffects(engine.wakeDueSnoozedCards())
+        overlayCoordinator.refreshClock()
+    }
+
+    public func handleTimeZoneChanged() {
+        handlePauseStateTransition()
+        overlayCoordinator.refreshClock()
+    }
+
+    public func handleLowPowerModeChanged(_ isLowPower: Bool) {
+        watcher.setLowPowerMode(isLowPower)
+        doorayLogWatcher.setLowPowerMode(isLowPower)
+        overlayCoordinator.refreshAppearance()
+        logger?.log("[app] low power mode = \(isLowPower)")
+    }
+
+    public func handleMemoryPressure(critical: Bool) {
+        attachmentEnricher.purgeCachesOnMemoryPressure(critical: critical)
+        engine.purgeCachesOnMemoryPressure(critical: critical)
+        logger?.log("[app] memory pressure handled (critical=\(critical))")
+    }
+
+    public func handleAutoExpireTick() {
+        applyEffects(engine.pruneExpiredNotifications())
+        applyEffects(engine.wakeDueSnoozedCards())
+        let settings = settingsStore.load()
+        if settings.syncWithMacOSFocus {
+            focusWatcher.checkNow()
+        }
+        let now = clock.now()
+        let cal = calendar.calendar
+        if settings.hasExpiredPauseTimer(at: now)
+            || settings.isEffectivelyPaused(at: now, calendar: cal) != lastEffectivePauseState {
+            handlePauseStateTransition()
+        }
+    }
+
+    public func handlePauseStateTransition() {
+        let now = clock.now()
+        let cal = calendar.calendar
+        var expiredAny = false
+        let updated = settingsStore.update { settings in
+            if !settings.isPaused {
+                if let until = settings.pausedUntil, until <= now {
+                    settings.pausedUntil = nil
+                    expiredAny = true
+                }
+                if let ov = settings.quietHoursOverrideUntil, ov <= now {
+                    settings.quietHoursOverrideUntil = nil
+                    expiredAny = true
+                }
+                if let fov = settings.focusSyncOverrideUntil, fov <= now {
+                    settings.focusSyncOverrideUntil = nil
+                    expiredAny = true
+                }
+            }
+        }
+        let effectivePaused = updated.isEffectivelyPaused(at: now, calendar: cal)
+        lastEffectivePauseState = effectivePaused
+        onRescheduleSnoozeTimer?()
+        onStatusIconNeedsUpdate?()
+        overlayCoordinator.refreshPauseState()
+        if expiredAny {
+            logger?.log("[app] pause/snooze timer transitioned (paused=\(effectivePaused))")
+        }
+    }
+
+    // MARK: - Actions & CLI Commands
+
+    public func openFullDiskAccessSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+            _ = workspace.openURL(url)
+        }
+    }
+
+    public func unhideBoardIfNeeded() {
+        let settings = settingsStore.load()
+        if settings.displayMode == .dedicatedBoard && settings.isBoardHidden {
+            applyEffects(engine.setBoardHidden(false))
+            onStatusIconNeedsUpdate?()
+        }
+    }
+
+    public func sendTestToast() {
+        unhideBoardIfNeeded()
+        let settings = settingsStore.load()
+        let item = NotificationClassifier.makeNotification(
+            recId: 0,
+            title: "Dooray 테스트 알림",
+            subtitle: "Dooray Messenger",
+            body: "지정한 모니터에서 두레이 신규 알림이 정상 표시됩니다.",
+            deliveredDate: clock.now(),
+            isTest: true,
+            rule: settings.mentionRule
+        )
+        applyEffects(engine.show(item, bypassFilter: true))
+    }
+
+    public func replayLatest() {
+        let effects = engine.replayLatest()
+        if !effects.isEmpty {
+            applyEffects(effects)
+            return
+        }
+        if let fallback = watcher.latestNotification {
+            let current = settingsStore.load()
+            if current.displayMode == .dedicatedBoard && current.isBoardHidden {
+                applyEffects(engine.setBoardHidden(false))
+            }
+            applyEffects(engine.show(fallback, bypassFilter: true))
+        }
+    }
+
+    public func dismissVisible() {
+        applyEffects(engine.dismissVisible())
+    }
+
+    public func toggleHideBoard() {
+        let current = settingsStore.load()
+        guard current.displayMode == .dedicatedBoard else { return }
+        let nextHidden = !current.isBoardHidden
+        applyEffects(engine.setBoardHidden(nextHidden))
+        onStatusIconNeedsUpdate?()
+        logger?.log("[app] isBoardHidden = \(nextHidden)")
+    }
+
+    public func toggleDimStandbyMode() {
+        let updated = settingsStore.update { $0.dimStandbyMode.toggle() }
+        overlayCoordinator.refreshAppearance()
+        logger?.log("[app] dimStandbyMode = \(updated.dimStandbyMode)")
+    }
+
+    public func toggleSyncWithMacOSFocus() {
+        let updated = settingsStore.update { settings in
+            settings.syncWithMacOSFocus.toggle()
+            if !settings.syncWithMacOSFocus {
+                settings.focusSyncOverrideUntil = nil
+            }
+        }
+        if updated.syncWithMacOSFocus {
+            focusWatcher.checkNow()
+        }
+        handlePauseStateTransition()
+        logger?.log("[app] syncWithMacOSFocus = \(updated.syncWithMacOSFocus)")
+    }
+
+    public func toggleHideFromScreenSharing() {
+        let updated = settingsStore.update { $0.hideFromScreenSharing.toggle() }
+        overlayCoordinator.refreshSharingType()
+        logger?.log("[app] hideFromScreenSharing = \(updated.hideFromScreenSharing)")
+    }
+
+    public func toggleEnableGlobalHotKeys() {
+        let updated = settingsStore.update { $0.enableGlobalHotKeys.toggle() }
+        if updated.enableGlobalHotKeys {
+            hotKeyManager.registerAll()
+        } else {
+            hotKeyManager.unregisterAll()
+        }
+        logger?.log("[app] enableGlobalHotKeys = \(updated.enableGlobalHotKeys)")
+    }
+
+    public func toggleUseDeepLinkOnCardClick() {
+        let updated = settingsStore.update { $0.useDeepLinkOnCardClick.toggle() }
+        overlayCoordinator.refreshAppearance()
+        logger?.log("[app] useDeepLinkOnCardClick = \(updated.useDeepLinkOnCardClick)")
+    }
+
+    public func restoreLastDismissed() {
+        guard !engine.snapshot.dismissedHistory.isEmpty else { return }
+        unhideBoardIfNeeded()
+        let (title, effects) = engine.restoreLastDismissed()
+        applyEffects(effects)
+        if let title {
+            onStatusIconNeedsUpdate?()
+            logger?.log("[app] restored last dismissed card '\(title)'")
+        }
+    }
+
+    public func restoreDismissed(cardId: UUID) {
+        unhideBoardIfNeeded()
+        let (title, effects) = engine.restoreDismissed(cardId: cardId)
+        applyEffects(effects)
+        if let title {
+            onStatusIconNeedsUpdate?()
+            logger?.log("[app] restored dismissed card '\(title)'")
+        }
+    }
+
+    public func wakeSnoozed(cardId: UUID) {
+        unhideBoardIfNeeded()
+        applyEffects(engine.wakeSnoozedCard(cardId: cardId))
+    }
+
+    public func wakeAllSnoozed() {
+        unhideBoardIfNeeded()
+        applyEffects(engine.wakeAllSnoozedCards())
+    }
+
+    public func activateCardFromMenu(cardId: UUID, optionPressed: Bool) {
+        applyEffects(engine.activateCard(cardId: cardId, optionPressed: optionPressed))
+        onStatusIconNeedsUpdate?()
+    }
+
+    public func selectQuietHours(_ opt: QuietHoursOption) {
+        settingsStore.update { settings in
+            settings.quietHoursOption = opt
+            settings.quietHoursOverrideUntil = nil
+        }
+        handlePauseStateTransition()
+        logger?.log("[app] quietHours = \(opt.rawValue)")
+    }
+
+    public func togglePause() {
+        let now = clock.now()
+        let cal = calendar.calendar
+        let updated = settingsStore.update { settings in
+            if settings.isEffectivelyPaused(at: now, calendar: cal) {
+                settings.resumeFromPause(at: now, calendar: cal)
+            } else {
+                settings.isPaused = true
+                settings.pausedUntil = nil
+            }
+        }
+        handlePauseStateTransition()
+        logger?.log("[app] isPaused = \(updated.isEffectivelyPaused(at: now, calendar: cal))")
+    }
+
+    public func resumePause() {
+        let now = clock.now()
+        let cal = calendar.calendar
+        settingsStore.update { settings in
+            settings.resumeFromPause(at: now, calendar: cal)
+        }
+        handlePauseStateTransition()
+        logger?.log("[app] resumed from pause")
+    }
+
+    public func toggleManualPause() {
+        let updated = settingsStore.update { settings in
+            if settings.isPaused {
+                settings.isPaused = false
+            } else {
+                settings.isPaused = true
+                settings.pausedUntil = nil
+            }
+        }
+        handlePauseStateTransition()
+        logger?.log("[app] manual pause toggled (isPaused=\(updated.isPaused))")
+    }
+
+    public func snooze(minutes: Int) {
+        guard minutes > 0 else { return }
+        let now = clock.now()
+        settingsStore.update { settings in
+            settings.isPaused = false
+            settings.pausedUntil = now.addingTimeInterval(TimeInterval(minutes * 60))
+        }
+        handlePauseStateTransition()
+        logger?.log("[app] snoozed for \(minutes) minute(s)")
+    }
+
+    public func togglePlaySoundOnHighPriority() {
+        let updated = settingsStore.update { $0.playSoundOnHighPriority.toggle() }
+        logger?.log("[app] playSoundOnHighPriority = \(updated.playSoundOnHighPriority)")
+    }
+
+    public func selectAutoExpire(_ opt: AutoExpireOption) {
+        settingsStore.update { $0.autoExpireOption = opt }
+        applyEffects(engine.pruneExpiredNotifications())
+        logger?.log("[app] autoExpireMinutes = \(opt.rawValue)")
+    }
+
+    public func toggleKeepHighPriorityOnAutoExpire() {
+        let updated = settingsStore.update { $0.keepHighPriorityOnAutoExpire.toggle() }
+        applyEffects(engine.pruneExpiredNotifications())
+        logger?.log("[app] keepHighPriorityOnAutoExpire = \(updated.keepHighPriorityOnAutoExpire)")
+    }
+
+    public func selectFontScale(_ opt: FontScaleOption) {
+        settingsStore.update { $0.fontScale = opt }
+        overlayCoordinator.refreshAppearance()
+        logger?.log("[app] fontScale = \(opt.rawValue)")
+    }
+
+    public func selectBackdropOpacity(_ opt: BackdropOpacityOption) {
+        settingsStore.update { $0.backdropOpacity = opt }
+        overlayCoordinator.refreshAppearance()
+        logger?.log("[app] backdropOpacity = \(opt.rawValue)")
+    }
+
+    public func selectFilterMode(_ mode: FilterMode) {
+        settingsStore.update { $0.filterMode = mode }
+        applyEffects(engine.applyFilterChanges())
+        logger?.log("[app] filterMode = \(mode.rawValue)")
+    }
+
+    public func resetFilterToAll() {
+        settingsStore.update { $0.filterMode = .priorityAll }
+        applyEffects(engine.applyFilterChanges())
+        logger?.log("[app] filterMode = priorityAll (via board pill)")
+    }
+
+    public func toggleChannelMention() {
+        let updated = settingsStore.update { $0.includeChannelMention.toggle() }
+        applyEffects(engine.reclassifyAll())
+        logger?.log("[app] includeChannelMention = \(updated.includeChannelMention)")
+    }
+
+    public func updateMentionKeywords(_ keywords: [String]) {
+        settingsStore.update { $0.mentionKeywords = keywords }
+        applyEffects(engine.reclassifyAll())
+        logger?.log("[app] updated mentionKeywords count=\(keywords.count)")
+    }
+
+    public func muteRoom(title: String) {
+        applyEffects(engine.hideChannel(title: title))
+        overlayCoordinator.relayoutIfNeeded()
+    }
+
+    public func unmuteRoom(title: String) {
+        settingsStore.update { _ = $0.hiddenChannelTitles.remove(title) }
+        overlayCoordinator.relayoutIfNeeded()
+        logger?.log("[app] unmuted room '\(title)'")
+    }
+
+    public func selectDisplayMode(_ mode: DisplayMode) {
+        applyEffects(engine.setDisplayMode(mode))
+        onStatusIconNeedsUpdate?()
+        logger?.log("[app] displayStyle = \(mode.rawValue)")
+    }
+
+    public func selectDuration(_ sec: Double) {
+        settingsStore.update { $0.toastDuration = sec }
+        overlayCoordinator.refreshAppearance()
+        logger?.log("[app] toastDuration = \(sec)s")
+    }
+
+    public func selectPosition(_ pos: BannerPosition) {
+        settingsStore.update { $0.bannerPosition = pos }
+        overlayCoordinator.refreshAppearance()
+        logger?.log("[app] toastPosition = \(pos.rawValue)")
+    }
+
+    public func applyDisplaySelection(_ name: String, displayId: UInt32? = nil) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        settingsStore.update { settings in
+            settings.targetDisplayName = trimmed
+            settings.targetDisplayId = displayId
+            settings.cliDisplayOverride = nil
+        }
+        overlayCoordinator.relayoutIfNeeded()
+        logger?.log("[app] targetDisplayName = \(trimmed) (id=\(displayId.map(String.init) ?? "none"))")
+    }
+
+    public func handleTestNotification(
+        title: String,
+        body: String,
+        subtitle: String?,
+        channelId: String?,
+        attachment: NotificationAttachment?
+    ) {
+        let settings = settingsStore.load()
+        let testItem = NotificationClassifier.makeNotification(
+            recId: 0,
+            title: title,
+            subtitle: subtitle,
+            body: body,
+            deliveredDate: clock.now(),
+            isTest: true,
+            channelId: channelId,
+            attachment: attachment,
+            rule: settings.mentionRule
+        )
+        logger?.log("[cli] received test notification title='\(title)' channelId=\(channelId ?? "nil") prio=\(testItem.priority.logLabel)")
+        applyEffects(engine.show(testItem, bypassFilter: true))
+    }
+
+    public func handleClearCommand() {
+        logger?.log("[cli] received clear command; dismissing all cards")
+        applyEffects(engine.dismissAll())
+    }
+
+    public func handleSimulateRead(all: Bool, channelId: String?) {
+        if all {
+            logger?.log("[cli] simulate-read-all received")
+            doorayLogWatcher.recordSimulatedRead(channelId: nil)
+            applyEffects(engine.markAllRead(includeTest: true))
+        } else if let channelId, !channelId.isEmpty {
+            logger?.log("[cli] simulate-read-channel received channelId=\(channelId)")
+            doorayLogWatcher.recordSimulatedRead(channelId: channelId)
+            applyEffects(engine.markChannelRead(channelId: channelId, knownTitles: []))
+        }
+    }
+}

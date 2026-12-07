@@ -1,0 +1,164 @@
+import Foundation
+
+// MARK: - Snooze & Wake
+
+extension BoardEngine {
+    @discardableResult
+    public func snoozeCard(cardId: UUID, duration: TimeInterval) -> [BoardEffect] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let idx = _snapshot.cards.firstIndex(where: { $0.id == cardId }) else { return [] }
+        var card = _snapshot.cards.remove(at: idx)
+        let wakeAt = clock.now().addingTimeInterval(max(60, duration))
+
+        if let existingIdx = _snapshot.snoozedCards.firstIndex(where: { entry in
+            if entry.card.id == card.id { return true }
+            if let chId = card.channelId, !chId.isEmpty,
+               let entryChId = entry.card.channelId, !entryChId.isEmpty {
+                return entryChId == chId
+            }
+            return (entry.card.channelId == nil || entry.card.channelId?.isEmpty == true
+                    || card.channelId == nil || card.channelId?.isEmpty == true)
+                && ChannelTitleMatcher.titlesMatch(entry.card.title, card.title)
+        }) {
+            let existing = _snapshot.snoozedCards.remove(at: existingIdx).card
+            mergeCardData(into: &card, from: existing, updateTitleFromLatest: false)
+        }
+
+        _snapshot.snoozedCards.append(SnoozedCard(card: card, wakeAt: wakeAt))
+        _snapshot.snoozedCards.sort { $0.wakeAt < $1.wakeAt }
+        let nextWake = rescheduleSnoozeWakeLocked()
+        _snapshot.highlightedCardId = nil
+        _snapshot.pulseHighPriority = false
+        return [
+            .notifyActiveCountChanged(visibleCountLocked),
+            .scheduleNextSnoozeWake(at: nextWake),
+            .renderBoard(_snapshot),
+        ]
+    }
+
+    @discardableResult
+    public func wakeSnoozedCard(cardId: UUID) -> [BoardEffect] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard let idx = _snapshot.snoozedCards.firstIndex(where: { $0.id == cardId || $0.card.id == cardId }) else {
+            return []
+        }
+        let entry = _snapshot.snoozedCards.remove(at: idx)
+        let targetId = mergeRestoredOrWokenCardLocked(entry.card)
+        let nextWake = rescheduleSnoozeWakeLocked()
+        sortAndCapCardsLocked()
+
+        let settings = settingsStore.load()
+        _snapshot.displayMode = settings.displayMode
+        var effects: [BoardEffect] = [.scheduleNextSnoozeWake(at: nextWake)]
+
+        if settings.displayMode == .dedicatedBoard {
+            _snapshot.highlightedCardId = targetId
+            _snapshot.pulseHighPriority = entry.card.highestPriority.isHighPriority
+            effects.append(.notifyActiveCountChanged(visibleCountLocked))
+            effects.append(.renderBoard(_snapshot))
+        } else {
+            if !_snapshot.isScreenLocked, let latestMsg = entry.card.messages.first {
+                upsertBannerLocked(latestMsg)
+                effects.append(.showBanner(latestMsg))
+            }
+            effects.append(.notifyActiveCountChanged(visibleCountLocked))
+        }
+        return effects
+    }
+
+    @discardableResult
+    public func wakeAllSnoozedCards() -> [BoardEffect] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard !_snapshot.snoozedCards.isEmpty else { return [] }
+        let all = _snapshot.snoozedCards
+        _snapshot.snoozedCards.removeAll()
+        let nextWake = rescheduleSnoozeWakeLocked()
+        for entry in all {
+            _ = mergeRestoredOrWokenCardLocked(entry.card)
+        }
+        sortAndCapCardsLocked()
+        _snapshot.highlightedCardId = nil
+        _snapshot.pulseHighPriority = false
+
+        let settings = settingsStore.load()
+        _snapshot.displayMode = settings.displayMode
+        var effects: [BoardEffect] = [.scheduleNextSnoozeWake(at: nextWake)]
+
+        if settings.displayMode == .dedicatedBoard {
+            effects.append(.notifyActiveCountChanged(visibleCountLocked))
+            effects.append(.renderBoard(_snapshot))
+        } else {
+            if !_snapshot.isScreenLocked {
+                for entry in all {
+                    if let latestMsg = entry.card.messages.first {
+                        upsertBannerLocked(latestMsg)
+                        effects.append(.showBanner(latestMsg))
+                    }
+                }
+            }
+            effects.append(.notifyActiveCountChanged(visibleCountLocked))
+        }
+        return effects
+    }
+
+    @discardableResult
+    public func wakeDueSnoozedCards() -> [BoardEffect] {
+        lock.lock()
+        defer { lock.unlock() }
+        return wakeDueSnoozedCardsLocked()
+    }
+
+    func wakeDueSnoozedCardsLocked() -> [BoardEffect] {
+        guard !_snapshot.isScreenLocked else { return [] }
+        let now = clock.now()
+        guard !_snapshot.snoozedCards.isEmpty else {
+            _ = rescheduleSnoozeWakeLocked()
+            return []
+        }
+        let due = _snapshot.snoozedCards.filter { $0.wakeAt <= now }
+        guard !due.isEmpty else {
+            _ = rescheduleSnoozeWakeLocked()
+            return []
+        }
+        _snapshot.snoozedCards.removeAll { $0.wakeAt <= now }
+        let nextWake = rescheduleSnoozeWakeLocked()
+
+        var lastId: UUID?
+        var anyHighPriority = false
+        for entry in due {
+            lastId = mergeRestoredOrWokenCardLocked(entry.card)
+            if entry.card.highestPriority.isHighPriority {
+                anyHighPriority = true
+            }
+        }
+        sortAndCapCardsLocked()
+
+        let settings = settingsStore.load()
+        _snapshot.displayMode = settings.displayMode
+        var effects: [BoardEffect] = [.scheduleNextSnoozeWake(at: nextWake)]
+
+        if settings.displayMode == .dedicatedBoard {
+            _snapshot.highlightedCardId = lastId
+            _snapshot.pulseHighPriority = anyHighPriority
+            effects.append(.notifyActiveCountChanged(visibleCountLocked))
+            effects.append(.renderBoard(_snapshot))
+        } else {
+            if !_snapshot.isScreenLocked {
+                for entry in due {
+                    if let latestMsg = entry.card.messages.first {
+                        upsertBannerLocked(latestMsg)
+                        effects.append(.showBanner(latestMsg))
+                    }
+                }
+            }
+            effects.append(.notifyActiveCountChanged(visibleCountLocked))
+        }
+        return effects
+    }
+}

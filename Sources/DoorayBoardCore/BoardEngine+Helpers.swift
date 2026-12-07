@@ -1,0 +1,359 @@
+import Foundation
+
+// MARK: - Internal State Helpers
+
+extension BoardEngine {
+    var visibleCountLocked: Int {
+        _snapshot.displayMode == .dedicatedBoard ? _snapshot.cards.count : bannerNotifications.count
+    }
+
+    func resolveChannelIdIfMissingLocked(_ notification: DoorayNotification, settings: SettingsSnapshot) -> DoorayNotification {
+        var copy = notification
+        if copy.channelId == nil {
+            copy.channelId = lookupChannelIdForTitleLocked(copy.title, settings: settings)
+        }
+        return copy
+    }
+
+    func lookupChannelIdForTitleLocked(_ title: String, settings: SettingsSnapshot) -> String? {
+        readSyncWatcher?.lookupChannelId(forTitle: title)
+            ?? ChannelTitleMatcher.lookupChannelId(forTitle: title, in: settings.cachedTitleToChannelId)
+    }
+
+    func canQueueForMentionPromotionLocked(_ item: DoorayNotification, settings: SettingsSnapshot) -> Bool {
+        (!settings.mentionKeywords.isEmpty || settings.includeChannelMention)
+            && NotificationClassifier.shouldEnrich(item)
+    }
+
+    func enqueuePendingEnrichmentLocked(_ item: DoorayNotification) {
+        if pendingFilteredForEnrichment[item.id] != nil {
+            pendingFilteredForEnrichment[item.id] = item
+            return
+        }
+        while pendingFilteredForEnrichment.count >= maxPendingFiltered, !pendingFilteredOrder.isEmpty {
+            let oldestKey = pendingFilteredOrder.removeFirst()
+            pendingFilteredForEnrichment.removeValue(forKey: oldestKey)
+        }
+        pendingFilteredForEnrichment[item.id] = item
+        pendingFilteredOrder.append(item.id)
+    }
+
+    func cacheAttachmentLocked(_ attachment: NotificationAttachment, for notificationId: UUID) {
+        if attachmentCache[notificationId] != nil {
+            attachmentCache[notificationId] = attachment
+            attachmentCacheOrder.removeAll { $0 == notificationId }
+            attachmentCacheOrder.append(notificationId)
+            return
+        }
+        while attachmentCache.count >= maxAttachmentCache, !attachmentCacheOrder.isEmpty {
+            let oldestId = attachmentCacheOrder.removeFirst()
+            attachmentCache.removeValue(forKey: oldestId)
+        }
+        attachmentCache[notificationId] = attachment
+        attachmentCacheOrder.append(notificationId)
+    }
+
+    func updateAttachmentInDismissedHistoryLocked(
+        notificationId: UUID,
+        attachment: NotificationAttachment,
+        mentionsUser: Bool
+    ) {
+        for hIdx in _snapshot.dismissedHistory.indices {
+            if let mIdx = _snapshot.dismissedHistory[hIdx].messages.firstIndex(where: { $0.id == notificationId }) {
+                _ = attachAndPromoteLocked(
+                    &_snapshot.dismissedHistory[hIdx].messages[mIdx],
+                    attachment: attachment,
+                    mentionsUser: mentionsUser
+                )
+            }
+        }
+    }
+
+    func recordRecentTitleLocked(_ title: String) {
+        _recentTitles.removeAll { $0 == title }
+        _recentTitles.insert(title, at: 0)
+        if _recentTitles.count > maxRecentTitles {
+            _recentTitles = Array(_recentTitles.prefix(maxRecentTitles))
+        }
+    }
+
+    @discardableResult
+    func rolloverDailyCountIfNeededLocked(now: Date) -> Bool {
+        let comps = calendar.calendar.dateComponents([.year, .month, .day], from: now)
+        let today = String(format: "%04d-%02d-%02d", comps.year ?? 0, comps.month ?? 0, comps.day ?? 0)
+        guard dailyCountDayKey != today else { return false }
+        let hadPriorDay = !dailyCountDayKey.isEmpty || _snapshot.dailyHandledCount > 0 || _snapshot.lastHandledAt != nil
+        dailyCountDayKey = today
+        guard hadPriorDay else { return false }
+        _snapshot.dailyHandledCount = 0
+        _snapshot.lastHandledAt = nil
+        countedHandledMessageIds.removeAll(keepingCapacity: false)
+        countedHandledMessageOrder.removeAll(keepingCapacity: false)
+        return true
+    }
+
+    func recordHandledMessagesLocked(_ messages: [DoorayNotification]) {
+        let now = clock.now()
+        _ = rolloverDailyCountIfNeededLocked(now: now)
+
+        var added = 0
+        for msg in messages where !msg.isTest {
+            if countedHandledMessageIds.insert(msg.id).inserted {
+                countedHandledMessageOrder.append(msg.id)
+                added += 1
+            }
+        }
+        if countedHandledMessageOrder.count > maxHandledOrder {
+            let excess = countedHandledMessageOrder.count - maxHandledOrder
+            for oldId in countedHandledMessageOrder.prefix(excess) {
+                countedHandledMessageIds.remove(oldId)
+            }
+            countedHandledMessageOrder.removeFirst(excess)
+        }
+        guard added > 0 else { return }
+        _snapshot.dailyHandledCount += added
+        _snapshot.lastHandledAt = now
+    }
+
+    func archiveDismissedLocked(_ card: ChannelCard) {
+        guard !card.messages.isEmpty else { return }
+        var copy = card
+        copy.isPinned = false
+        _snapshot.dismissedHistory.removeAll { $0.id == copy.id }
+        _snapshot.dismissedHistory.insert(copy, at: 0)
+        if _snapshot.dismissedHistory.count > maxDismissedHistory {
+            _snapshot.dismissedHistory = Array(_snapshot.dismissedHistory.prefix(maxDismissedHistory))
+        }
+    }
+
+    func findCardIndexLocked(channelId: String?, title: String) -> Int? {
+        if let chId = channelId, !chId.isEmpty {
+            if let idx = _snapshot.cards.firstIndex(where: { $0.channelId == chId }) {
+                return idx
+            }
+        }
+        return _snapshot.cards.firstIndex(where: {
+            ChannelTitleMatcher.titlesMatch($0.title, title)
+                && ($0.channelId == nil || $0.channelId?.isEmpty == true
+                    || channelId == nil || channelId?.isEmpty == true
+                    || $0.channelId == channelId)
+        })
+    }
+
+    func upsertBoardNotificationLocked(_ notification: DoorayNotification, rule: MentionRule) -> (UUID, Int) {
+        if let existingIdx = findCardIndexLocked(channelId: notification.channelId, title: notification.title) {
+            var incoming = notification
+            if let dupIdx = _snapshot.cards[existingIdx].messages.firstIndex(where: { $0.id == incoming.id }) {
+                let prev = _snapshot.cards[existingIdx].messages[dupIdx]
+                if incoming.attachment == nil { incoming.attachment = prev.attachment }
+                if incoming.channelId == nil { incoming.channelId = prev.channelId }
+                if incoming.priority != .mention, let att = incoming.attachment {
+                    let combined = [att.title ?? "", att.text ?? ""].joined(separator: "\n")
+                    if NotificationClassifier.containsMentionKeyword(in: combined, rule: rule) {
+                        incoming.priority = .mention
+                    }
+                }
+                _snapshot.cards[existingIdx].messages[dupIdx] = incoming
+            } else {
+                _snapshot.cards[existingIdx].messages.append(incoming)
+            }
+            _snapshot.cards[existingIdx].messages.sort { $0.deliveredDate > $1.deliveredDate }
+            if _snapshot.cards[existingIdx].messages.count > maxMessagesPerCard {
+                _snapshot.cards[existingIdx].messages = Array(_snapshot.cards[existingIdx].messages.prefix(maxMessagesPerCard))
+            }
+            if _snapshot.cards[existingIdx].messages.first?.id == incoming.id {
+                _snapshot.cards[existingIdx].title = incoming.title
+            }
+            if _snapshot.cards[existingIdx].channelId == nil, let chId = incoming.channelId {
+                _snapshot.cards[existingIdx].channelId = chId
+                for j in _snapshot.cards[existingIdx].messages.indices where _snapshot.cards[existingIdx].messages[j].channelId == nil {
+                    _snapshot.cards[existingIdx].messages[j].channelId = chId
+                }
+            }
+            return (_snapshot.cards[existingIdx].id, _snapshot.cards[existingIdx].messages.count)
+        } else {
+            let newCard = ChannelCard(
+                channelId: notification.channelId,
+                title: notification.title,
+                messages: [notification],
+                isPinned: false
+            )
+            _snapshot.cards.insert(newCard, at: 0)
+            return (newCard.id, 1)
+        }
+    }
+
+    func upsertBannerLocked(_ notification: DoorayNotification) {
+        if let idx = bannerNotifications.firstIndex(where: { $0.id == notification.id }) {
+            bannerNotifications[idx] = notification
+            return
+        }
+        while bannerNotifications.count >= maxVisibleBanners {
+            bannerNotifications.removeFirst()
+        }
+        bannerNotifications.append(notification)
+    }
+
+    func wakeMatchingSnoozedCardIfNeededLocked(channelId: String?, title: String) -> Bool {
+        var wokeAny = false
+        while let idx = _snapshot.snoozedCards.firstIndex(where: { entry in
+            if let chId = channelId, !chId.isEmpty,
+               let entryChId = entry.card.channelId, !entryChId.isEmpty {
+                return entryChId == chId
+            }
+            return (entry.card.channelId == nil || entry.card.channelId?.isEmpty == true
+                    || channelId == nil || channelId?.isEmpty == true)
+                && ChannelTitleMatcher.titlesMatch(entry.card.title, title)
+        }) {
+            let entry = _snapshot.snoozedCards.remove(at: idx)
+            _ = mergeRestoredOrWokenCardLocked(entry.card)
+            wokeAny = true
+            logger?.log("[board] auto-woke snoozed room '\(entry.card.title)' on new message")
+        }
+        return wokeAny
+    }
+
+    func mergeCardData(
+        into target: inout ChannelCard,
+        from source: ChannelCard,
+        updateTitleFromLatest: Bool
+    ) {
+        target.isPinned = target.isPinned || source.isPinned
+        for var msg in source.messages {
+            if let existingIdx = target.messages.firstIndex(where: { $0.id == msg.id }) {
+                if target.messages[existingIdx].attachment == nil, let att = msg.attachment {
+                    target.messages[existingIdx].attachment = att
+                }
+                if target.messages[existingIdx].channelId == nil, let chId = msg.channelId, !chId.isEmpty {
+                    target.messages[existingIdx].channelId = chId
+                }
+                if target.messages[existingIdx].priority != .mention && msg.priority == .mention {
+                    target.messages[existingIdx].priority = .mention
+                }
+            } else {
+                if msg.channelId == nil, let chId = target.channelId, !chId.isEmpty {
+                    msg.channelId = chId
+                }
+                target.messages.append(msg)
+            }
+        }
+        target.messages.sort { $0.deliveredDate > $1.deliveredDate }
+        if target.messages.count > maxMessagesPerCard {
+            target.messages = Array(target.messages.prefix(maxMessagesPerCard))
+        }
+        if (target.channelId == nil || target.channelId?.isEmpty == true), let chId = source.channelId, !chId.isEmpty {
+            target.channelId = chId
+            for j in target.messages.indices where target.messages[j].channelId == nil {
+                target.messages[j].channelId = chId
+            }
+        }
+        if updateTitleFromLatest, let newestTitle = target.messages.first?.title {
+            target.title = newestTitle
+        }
+    }
+
+    func attachAndPromoteLocked(
+        _ notification: inout DoorayNotification,
+        attachment: NotificationAttachment,
+        mentionsUser: Bool
+    ) -> Bool {
+        notification.attachment = attachment
+        if notification.priority != .mention && mentionsUser {
+            notification.priority = .mention
+            return true
+        }
+        return false
+    }
+
+    func appendHighPrioritySoundIfNeededLocked(
+        isTest: Bool,
+        settings: SettingsSnapshot,
+        now: Date,
+        to effects: inout [BoardEffect]
+    ) {
+        guard !isTest,
+              settings.playSoundOnHighPriority,
+              now.timeIntervalSince(lastSoundDate) >= 2.0 else {
+            return
+        }
+        lastSoundDate = now
+        effects.append(.playHighPrioritySound)
+    }
+
+    func mergeRestoredOrWokenCardLocked(_ card: ChannelCard) -> UUID {
+        let now = clock.now()
+        let resultId: UUID
+        if let existingIdx = findCardIndexLocked(channelId: card.channelId, title: card.title) {
+            mergeCardData(into: &_snapshot.cards[existingIdx], from: card, updateTitleFromLatest: false)
+            resultId = _snapshot.cards[existingIdx].id
+        } else {
+            _snapshot.cards.insert(card, at: 0)
+            resultId = card.id
+        }
+        autoExpireGraceByCardId[resultId] = now
+        return resultId
+    }
+
+    func mergeCardsWithSameChannelIdLocked() {
+        var merged: [ChannelCard] = []
+        for card in _snapshot.cards {
+            if let chId = card.channelId, !chId.isEmpty,
+               let existingIdx = merged.firstIndex(where: { $0.channelId == chId }) {
+                mergeCardData(into: &merged[existingIdx], from: card, updateTitleFromLatest: true)
+            } else {
+                merged.append(card)
+            }
+        }
+        _snapshot.cards = merged
+    }
+
+    func sortAndCapCardsLocked() {
+        _snapshot.cards.sort { a, b in
+            if a.isPinned != b.isPinned {
+                return a.isPinned
+            }
+            if a.highestPriority != b.highestPriority {
+                return a.highestPriority < b.highestPriority
+            }
+            return (a.latestDate ?? .distantPast) > (b.latestDate ?? .distantPast)
+        }
+        if _snapshot.cards.count > maxBoardCards {
+            _snapshot.cards = Array(_snapshot.cards.prefix(maxBoardCards))
+        }
+    }
+
+    func reclassifyNotification(_ msg: DoorayNotification, rule: MentionRule) -> DoorayNotification {
+        var updated = msg
+        var prio = NotificationClassifier.classify(
+            title: updated.title,
+            rawBody: updated.cleanBody,
+            parsedSender: updated.sender,
+            rule: rule
+        )
+        if let att = updated.attachment, prio != .mention {
+            let combined = [att.title ?? "", att.text ?? ""].joined(separator: "\n")
+            if NotificationClassifier.containsMentionKeyword(in: combined, rule: rule) {
+                prio = .mention
+            }
+        }
+        updated.priority = prio
+        return updated
+    }
+
+    func rescheduleSnoozeWakeLocked() -> Date? {
+        snoozeWakeToken?.cancel()
+        snoozeWakeToken = nil
+        guard let earliest = _snapshot.snoozedCards.map(\.wakeAt).min() else {
+            return nil
+        }
+        let delay = max(0.5, earliest.timeIntervalSince(clock.now()))
+        snoozeWakeToken = scheduler.scheduleOnce(after: delay) { [weak self] in
+            guard let self else { return }
+            let effects = self.wakeDueSnoozedCards()
+            if !effects.isEmpty {
+                self.onScheduledEffects?(effects)
+            }
+        }
+        return earliest
+    }
+}

@@ -1,0 +1,231 @@
+import Foundation
+
+// MARK: - Channel Backfill & Attachment Enrichment
+
+extension BoardEngine {
+    public func cachedAttachment(forNotificationId id: UUID) -> NotificationAttachment? {
+        lock.lock()
+        defer { lock.unlock() }
+
+        for card in _snapshot.cards {
+            if let att = card.messages.first(where: { $0.id == id })?.attachment {
+                return att
+            }
+        }
+        for entry in _snapshot.snoozedCards {
+            if let att = entry.card.messages.first(where: { $0.id == id })?.attachment {
+                return att
+            }
+        }
+        if let att = bannerNotifications.first(where: { $0.id == id })?.attachment {
+            return att
+        }
+        for card in _snapshot.dismissedHistory {
+            if let att = card.messages.first(where: { $0.id == id })?.attachment {
+                return att
+            }
+        }
+        return attachmentCache[id]
+    }
+
+    @discardableResult
+    public func backfillChannelId(title: String, channelId: String) -> (backfilled: [DoorayNotification], effects: [BoardEffect]) {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard !channelId.isEmpty else { return ([], []) }
+
+        var backfilled: [DoorayNotification] = []
+        var boardUpdated = false
+
+        for i in _snapshot.cards.indices where !_snapshot.cards[i].containsOnlyTest {
+            if _snapshot.cards[i].channelId == nil && ChannelTitleMatcher.titlesMatch(_snapshot.cards[i].title, title) {
+                _snapshot.cards[i].channelId = channelId
+                for j in _snapshot.cards[i].messages.indices where _snapshot.cards[i].messages[j].channelId == nil {
+                    _snapshot.cards[i].messages[j].channelId = channelId
+                    backfilled.append(_snapshot.cards[i].messages[j])
+                }
+                boardUpdated = true
+            }
+        }
+
+        for i in _snapshot.snoozedCards.indices where !_snapshot.snoozedCards[i].card.containsOnlyTest {
+            if _snapshot.snoozedCards[i].card.channelId == nil && ChannelTitleMatcher.titlesMatch(_snapshot.snoozedCards[i].card.title, title) {
+                _snapshot.snoozedCards[i].card.channelId = channelId
+                for j in _snapshot.snoozedCards[i].card.messages.indices where _snapshot.snoozedCards[i].card.messages[j].channelId == nil {
+                    _snapshot.snoozedCards[i].card.messages[j].channelId = channelId
+                    backfilled.append(_snapshot.snoozedCards[i].card.messages[j])
+                }
+            }
+        }
+
+        for i in bannerNotifications.indices where !bannerNotifications[i].isTest {
+            if bannerNotifications[i].channelId == nil && ChannelTitleMatcher.titlesMatch(bannerNotifications[i].title, title) {
+                bannerNotifications[i].channelId = channelId
+                backfilled.append(bannerNotifications[i])
+            }
+        }
+
+        if var latest = latestNotification, !latest.isTest, latest.channelId == nil, ChannelTitleMatcher.titlesMatch(latest.title, title) {
+            latest.channelId = channelId
+            latestNotification = latest
+        }
+
+        var effects: [BoardEffect] = []
+        if boardUpdated {
+            mergeCardsWithSameChannelIdLocked()
+            sortAndCapCardsLocked()
+            _snapshot.highlightedCardId = nil
+            _snapshot.pulseHighPriority = false
+            effects.append(.notifyActiveCountChanged(visibleCountLocked))
+            if settingsStore.load().displayMode == .dedicatedBoard && !_snapshot.isScreenLocked {
+                effects.append(.renderBoard(_snapshot))
+            }
+        }
+
+        for item in backfilled where NotificationClassifier.shouldEnrich(item) {
+            effects.append(.requestAttachmentEnrichment(notification: item, channelId: channelId))
+        }
+        return (backfilled, effects)
+    }
+
+    @discardableResult
+    public func applyAttachment(
+        notificationId: UUID,
+        attachment: NotificationAttachment
+    ) -> (applied: Bool, effects: [BoardEffect]) {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard attachment.hasContent else {
+            pendingFilteredForEnrichment.removeValue(forKey: notificationId)
+            pendingFilteredOrder.removeAll { $0 == notificationId }
+            return (false, [])
+        }
+
+        let settings = settingsStore.load()
+        let now = clock.now()
+        let combined = [attachment.title ?? "", attachment.text ?? ""].joined(separator: "\n")
+        let mentionsUser = NotificationClassifier.containsMentionKeyword(in: combined, rule: settings.mentionRule)
+
+        if latestNotification?.id == notificationId {
+            latestNotification?.attachment = attachment
+            if latestNotification?.priority != .mention && mentionsUser {
+                latestNotification?.priority = .mention
+            }
+        }
+        updateAttachmentInDismissedHistoryLocked(notificationId: notificationId, attachment: attachment, mentionsUser: mentionsUser)
+
+        // 1. Active board cards
+        for cIdx in _snapshot.cards.indices {
+            if let mIdx = _snapshot.cards[cIdx].messages.firstIndex(where: { $0.id == notificationId }) {
+                cacheAttachmentLocked(attachment, for: notificationId)
+                let upgradedToMention = attachAndPromoteLocked(
+                    &_snapshot.cards[cIdx].messages[mIdx],
+                    attachment: attachment,
+                    mentionsUser: mentionsUser
+                )
+                let updatedMsg = _snapshot.cards[cIdx].messages[mIdx]
+                if let bIdx = bannerNotifications.firstIndex(where: { $0.id == notificationId }) {
+                    bannerNotifications[bIdx] = updatedMsg
+                }
+                let isTest = updatedMsg.isTest
+                let cardId = _snapshot.cards[cIdx].id
+                sortAndCapCardsLocked()
+                _snapshot.highlightedCardId = upgradedToMention ? cardId : nil
+                _snapshot.pulseHighPriority = upgradedToMention
+
+                var effects: [BoardEffect] = []
+                if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked {
+                    effects.append(.renderBoard(_snapshot))
+                } else if settings.displayMode != .dedicatedBoard, !_snapshot.isScreenLocked,
+                          bannerNotifications.contains(where: { $0.id == notificationId }) {
+                    effects.append(.showBanner(updatedMsg))
+                }
+                if upgradedToMention {
+                    effects.append(.notifyPromotedToMention)
+                    appendHighPrioritySoundIfNeededLocked(isTest: isTest, settings: settings, now: now, to: &effects)
+                }
+                return (true, effects)
+            }
+        }
+
+        // 2. Snoozed cards
+        for sIdx in _snapshot.snoozedCards.indices {
+            if let mIdx = _snapshot.snoozedCards[sIdx].card.messages.firstIndex(where: { $0.id == notificationId }) {
+                cacheAttachmentLocked(attachment, for: notificationId)
+                let upgradedToMention = attachAndPromoteLocked(
+                    &_snapshot.snoozedCards[sIdx].card.messages[mIdx],
+                    attachment: attachment,
+                    mentionsUser: mentionsUser
+                )
+                let promotedMsg = _snapshot.snoozedCards[sIdx].card.messages[mIdx]
+                let isTest = promotedMsg.isTest
+
+                var effects: [BoardEffect] = []
+                if upgradedToMention {
+                    let entry = _snapshot.snoozedCards.remove(at: sIdx)
+                    let nextWake = rescheduleSnoozeWakeLocked()
+                    let wokenId = mergeRestoredOrWokenCardLocked(entry.card)
+                    sortAndCapCardsLocked()
+                    effects.append(.scheduleNextSnoozeWake(at: nextWake))
+                    if settings.displayMode == .dedicatedBoard {
+                        _snapshot.highlightedCardId = wokenId
+                        _snapshot.pulseHighPriority = true
+                        if !_snapshot.isScreenLocked {
+                            effects.append(.renderBoard(_snapshot))
+                        }
+                    } else if !_snapshot.isScreenLocked {
+                        upsertBannerLocked(promotedMsg)
+                        effects.append(.showBanner(promotedMsg))
+                    }
+                    effects.append(.notifyActiveCountChanged(visibleCountLocked))
+                    effects.append(.notifyPromotedToMention)
+                    appendHighPrioritySoundIfNeededLocked(isTest: isTest, settings: settings, now: now, to: &effects)
+                }
+                return (true, effects)
+            }
+        }
+
+        // 3. Active banner notifications
+        if let bIdx = bannerNotifications.firstIndex(where: { $0.id == notificationId }) {
+            cacheAttachmentLocked(attachment, for: notificationId)
+            let upgradedToMention = attachAndPromoteLocked(
+                &bannerNotifications[bIdx],
+                attachment: attachment,
+                mentionsUser: mentionsUser
+            )
+            let updated = bannerNotifications[bIdx]
+            var effects: [BoardEffect] = []
+            if !_snapshot.isScreenLocked {
+                effects.append(.showBanner(updated))
+            }
+            if upgradedToMention {
+                effects.append(.notifyPromotedToMention)
+                appendHighPrioritySoundIfNeededLocked(isTest: updated.isTest, settings: settings, now: now, to: &effects)
+            }
+            return (true, effects)
+        }
+
+        // 4. Filtered dmAndMentionOnly pending enrichment promotion
+        if var pending = pendingFilteredForEnrichment.removeValue(forKey: notificationId) {
+            pendingFilteredOrder.removeAll { $0 == notificationId }
+            cacheAttachmentLocked(attachment, for: notificationId)
+            if mentionsUser {
+                pending.attachment = attachment
+                pending.priority = .mention
+                var effects = showBatch([pending], bypassFilter: false)
+                let accepted = _snapshot.cards.contains(where: { card in
+                    card.messages.contains(where: { $0.id == pending.id })
+                }) || bannerNotifications.contains(where: { $0.id == pending.id })
+                if accepted {
+                    effects.append(.notifyPromotedToMention)
+                }
+                return (accepted, effects)
+            }
+            return (false, [])
+        }
+
+        return (false, [])
+    }
+}
