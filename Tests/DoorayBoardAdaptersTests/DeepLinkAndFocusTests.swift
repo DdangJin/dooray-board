@@ -288,4 +288,16 @@ struct DeepLinkAndFocusTests {
         ))
         _ = adapter.isDoorayMessengerRunning()
     }
+
+    @Test("ConsoleLogger extracts bracketed OSLog categories and redacts SESSION tokens")
+    func consoleLoggerCategoryAndRedaction() {
+        #expect(ConsoleLogger.extractCategory(from: "[watcher] DB access OK") == "watcher")
+        #expect(ConsoleLogger.extractCategory(from: "  [Dooray-Log] line read") == "dooray-log")
+        #expect(ConsoleLogger.extractCategory(from: "untagged message") == "general")
+
+        let redacted = ConsoleLogger.redactSensitiveTokens("Cookie: SESSION=super-secret-value; Path=/")
+        #expect(!redacted.contains("super-secret-value"))
+        #expect(redacted.contains("SESSION=[REDACTED]"))
+        #expect(ConsoleLogger.redactSensitiveTokens("normal log line") == "normal log line")
+    }
 }

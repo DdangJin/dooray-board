@@ -116,7 +116,12 @@ public final class BoardStandbyView: NSView {
             statusColor = BoardColors.textWhite(alpha: 0.55)
         } else if !snoozedCards.isEmpty, let earliest = snoozedCards.map(\.wakeAt).min() {
             let wakeText = BoardFormatters.formatWakeTime(earliest, relativeTo: now, calendar: calendar)
-            statusMsg = "임시 보류 중인 알림 \(snoozedCards.count)건 (\(wakeText) 복귀)"
+            let mins = max(1, Int(ceil(earliest.timeIntervalSince(now) / 60.0)))
+            if mins <= 180 {
+                statusMsg = "임시 보류 중인 알림 \(snoozedCards.count)건 (약 \(mins)분 뒤 · \(wakeText) 복귀)"
+            } else {
+                statusMsg = "임시 보류 중인 알림 \(snoozedCards.count)건 (\(wakeText) 복귀)"
+            }
             statusColor = NSColor.systemIndigo.blended(withFraction: 0.45, of: .white) ?? BoardColors.textPrimary
         } else if settings.filterMode == .dmAndMentionOnly {
             statusMsg = "1:1 DM · @멘션 알림 대기 중"

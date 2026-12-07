@@ -1125,4 +1125,67 @@ final class BannerAndBoardUITests: XCTestCase {
         cardView.simulateSwipeForTesting(deltaX: 95, deltaY: 5)
         XCTAssertEqual(dismissedCount, 1)
     }
+
+    func testAmbientP1PresenceAndStandbySnoozeCountdown() throws {
+        final class MotionFlagBox: @unchecked Sendable {
+            var reduceMotion = false
+        }
+        let now = Date(timeIntervalSince1970: 1_796_173_200)
+        let motionBox = MotionFlagBox()
+        let board = DedicatedBoardPanel(
+            frame: NSRect(x: -5000, y: -5000, width: 1000, height: 600),
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: motionBox.reduceMotion) },
+            nowProvider: { now }
+        )
+        defer { board.close() }
+
+        let groupCard = ChannelCard(
+            channelId: "1",
+            title: "일반방",
+            messages: [
+                DoorayNotification(recId: 1, title: "일반방", subtitle: nil, body: "김개발: 안녕하세요", sender: "김개발", cleanBody: "안녕하세요", priority: .group, deliveredDate: now, isTest: true, channelId: "1"),
+            ]
+        )
+        board.update(snapshot: BoardSnapshot(cards: [groupCard]), settings: SettingsSnapshot())
+        XCTAssertFalse(board.isAmbientP1EdgeVisibleForTesting)
+
+        let dmCard = ChannelCard(
+            channelId: "2",
+            title: "이디자인",
+            messages: [
+                DoorayNotification(recId: 2, title: "이디자인", subtitle: nil, body: "DM", priority: .dm, deliveredDate: now, isTest: true, channelId: "2"),
+            ]
+        )
+        board.update(snapshot: BoardSnapshot(cards: [dmCard]), settings: SettingsSnapshot())
+        XCTAssertTrue(board.isAmbientP1EdgeVisibleForTesting)
+        let blueEdge = try XCTUnwrap(board.ambientP1EdgeColorForTesting?.usingColorSpace(.sRGB))
+        XCTAssertGreaterThan(blueEdge.blueComponent, blueEdge.redComponent)
+
+        let mentionCard = ChannelCard(
+            channelId: "3",
+            title: "배포방",
+            messages: [
+                DoorayNotification(recId: 3, title: "배포방", subtitle: nil, body: "@김개발 확인", priority: .mention, deliveredDate: now, isTest: true, channelId: "3"),
+            ]
+        )
+        board.update(snapshot: BoardSnapshot(cards: [dmCard, mentionCard]), settings: SettingsSnapshot())
+        XCTAssertTrue(board.isAmbientP1EdgeVisibleForTesting)
+        let orangeEdge = try XCTUnwrap(board.ambientP1EdgeColorForTesting?.usingColorSpace(.sRGB))
+        XCTAssertGreaterThan(orangeEdge.redComponent, orangeEdge.blueComponent)
+
+        // Display sleep or Reduce Motion disables breathing animation
+        board.setDisplaySleeping(true)
+        XCTAssertFalse(board.isAmbientP1BreathingForTesting)
+        board.setDisplaySleeping(false)
+        motionBox.reduceMotion = true
+        board.refreshAppearance()
+        XCTAssertFalse(board.isAmbientP1BreathingForTesting)
+
+        // Standby snooze countdown shows remaining minutes when <= 180m
+        let snoozed = SnoozedCard(card: groupCard, wakeAt: now.addingTimeInterval(25 * 60))
+        board.update(snapshot: BoardSnapshot(cards: [], snoozedCards: [snoozed]), settings: SettingsSnapshot())
+        let standby = try XCTUnwrap(board.standbyViewForTesting)
+        let standbyTexts = collectSubviews(ofType: NSTextField.self, in: standby).map(\.stringValue)
+        XCTAssertTrue(standbyTexts.contains(where: { $0.contains("약 25분 뒤") }))
+    }
 }

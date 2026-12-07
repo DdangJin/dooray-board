@@ -26,6 +26,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     private var isHeaderHovered = false
 
     private let backdropTintView = NSView()
+    private let ambientP1EdgeView = NSView()
     private let headerView: BoardHeaderView
     private let canvasContainer = NSView()
 
@@ -113,6 +114,11 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var botTickerFrameForTesting: NSRect? { botTickerView?.frame }
     public var cardViewsForTesting: [BoardCardView] { cardViews }
     public var standbyViewForTesting: BoardStandbyView? { standbyView }
+    public var isAmbientP1EdgeVisibleForTesting: Bool { !ambientP1EdgeView.isHidden }
+    public var isAmbientP1BreathingForTesting: Bool { ambientP1EdgeView.layer?.animation(forKey: "ambientBreathing") != nil }
+    public var ambientP1EdgeColorForTesting: NSColor? {
+        ambientP1EdgeView.layer?.backgroundColor.flatMap { NSColor(cgColor: $0) }
+    }
 
     public func botTickerMenuForTesting(for botCards: [ChannelCard]) -> NSMenu {
         buildBotTickerMenu(for: botCards)
@@ -129,10 +135,12 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         guard isDisplaySleeping != sleeping else { return }
         isDisplaySleeping = sleeping
         syncClockTimerState()
+        updateAmbientP1Edge()
     }
 
     public func windowDidChangeOcclusionState(_ notification: Notification) {
         syncClockTimerState()
+        updateAmbientP1Edge()
     }
 
     public func updateBoardFrame(_ frame: NSRect) {
@@ -201,6 +209,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         }
         updateBackdropForCurrentState()
         rebuildCanvas(highlightedCardId: nil, pulseHighPriority: false)
+        updateAmbientP1Edge()
     }
 
     public func syncHeaderHoverFromCursor() {
@@ -321,6 +330,11 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         canvasContainer.translatesAutoresizingMaskIntoConstraints = false
         backdropTintView.addSubview(canvasContainer)
 
+        ambientP1EdgeView.translatesAutoresizingMaskIntoConstraints = false
+        ambientP1EdgeView.wantsLayer = true
+        ambientP1EdgeView.isHidden = true
+        backdropTintView.addSubview(ambientP1EdgeView)
+
         NSLayoutConstraint.activate([
             headerView.leadingAnchor.constraint(equalTo: backdropTintView.leadingAnchor),
             headerView.trailingAnchor.constraint(equalTo: backdropTintView.trailingAnchor),
@@ -330,9 +344,48 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             canvasContainer.trailingAnchor.constraint(equalTo: backdropTintView.trailingAnchor),
             canvasContainer.topAnchor.constraint(equalTo: headerView.bottomAnchor),
             canvasContainer.bottomAnchor.constraint(equalTo: backdropTintView.bottomAnchor),
+
+            ambientP1EdgeView.leadingAnchor.constraint(equalTo: backdropTintView.leadingAnchor),
+            ambientP1EdgeView.trailingAnchor.constraint(equalTo: backdropTintView.trailingAnchor),
+            ambientP1EdgeView.topAnchor.constraint(equalTo: backdropTintView.topAnchor),
+            ambientP1EdgeView.heightAnchor.constraint(equalToConstant: 3),
         ])
 
         self.contentView = effectView
+    }
+
+    private func updateAmbientP1Edge() {
+        let hasMention = snapshot.cards.contains { $0.highestPriority == .mention }
+        let hasDM = !hasMention && snapshot.cards.contains { $0.highestPriority == .dm }
+        guard hasMention || hasDM else {
+            ambientP1EdgeView.layer?.removeAnimation(forKey: "ambientBreathing")
+            ambientP1EdgeView.isHidden = true
+            return
+        }
+        let edgeColor: NSColor = hasMention ? .systemOrange : .systemBlue
+        ambientP1EdgeView.layer?.backgroundColor = edgeColor.cgColor
+        ambientP1EdgeView.isHidden = false
+
+        let motionInput = motionInputProvider()
+        let shouldAnimate = !MotionPolicy.shouldReduceMotion(input: motionInput)
+            && !isDisplaySleeping
+            && occlusionState.contains(.visible)
+        if shouldAnimate {
+            ambientP1EdgeView.alphaValue = 1.0
+            if ambientP1EdgeView.layer?.animation(forKey: "ambientBreathing") == nil {
+                let anim = CABasicAnimation(keyPath: "opacity")
+                anim.fromValue = 0.45
+                anim.toValue = 0.92
+                anim.duration = 2.4
+                anim.autoreverses = true
+                anim.repeatCount = .infinity
+                anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                ambientP1EdgeView.layer?.add(anim, forKey: "ambientBreathing")
+            }
+        } else {
+            ambientP1EdgeView.layer?.removeAnimation(forKey: "ambientBreathing")
+            ambientP1EdgeView.alphaValue = motionInput.increaseContrast ? 1.0 : 0.85
+        }
     }
 
     private func wireHeaderCallbacks() {
@@ -406,6 +459,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         expandedCardIds.formIntersection(liveCardIds)
         refreshHeaderControls()
         rebuildCanvas(highlightedCardId: highlightedCardId, pulseHighPriority: pulseHighPriority)
+        updateAmbientP1Edge()
     }
 
     private func updateBackdropForCurrentState() {
