@@ -20,6 +20,33 @@ public enum StatusIconPresenter {
         visibleCount: Int,
         visibleHighPriorityCount: Int,
         now: Date,
+        calendar: Calendar,
+        availableUpdateVersion: String? = nil
+    ) -> StatusIconViewState {
+        let base = buildCore(
+            settings: settings,
+            watcherStatus: watcherStatus,
+            visibleCount: visibleCount,
+            visibleHighPriorityCount: visibleHighPriorityCount,
+            now: now,
+            calendar: calendar
+        )
+        guard let updateVer = availableUpdateVersion, !updateVer.isEmpty else {
+            return base
+        }
+        return StatusIconViewState(
+            symbolName: base.symbolName,
+            countTitle: base.countTitle,
+            tooltip: "\(base.tooltip)\n새 버전 v\(updateVer) 사용 가능"
+        )
+    }
+
+    private static func buildCore(
+        settings: SettingsSnapshot,
+        watcherStatus: WatcherStatus,
+        visibleCount: Int,
+        visibleHighPriorityCount: Int,
+        now: Date,
         calendar: Calendar
     ) -> StatusIconViewState {
         let isBoardMode = settings.displayMode == .dedicatedBoard

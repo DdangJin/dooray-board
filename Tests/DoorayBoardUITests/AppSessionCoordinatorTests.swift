@@ -439,6 +439,18 @@ final class AppSessionCoordinatorTests: XCTestCase {
             calendar: cal
         )
         XCTAssertEqual(focusPause.symbolName, "moon.zzz")
+
+        // 7. Update availability tooltip badge
+        let withUpdate = StatusIconPresenter.build(
+            settings: SettingsSnapshot(displayMode: .dedicatedBoard),
+            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            visibleCount: 0,
+            visibleHighPriorityCount: 0,
+            now: now,
+            calendar: cal,
+            availableUpdateVersion: "1.12.0"
+        )
+        XCTAssertTrue(withUpdate.tooltip.contains("새 버전 v1.12.0 사용 가능"))
     }
 
     func testScreenLockAndUnlockSinglePassAndBannerModeGuard() throws {

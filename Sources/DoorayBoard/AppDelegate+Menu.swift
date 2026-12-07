@@ -8,13 +8,20 @@ import Foundation
 extension AppDelegate {
     func updateStatusIcon() {
         guard let button = statusItem?.button else { return }
+        let availableUpdateVersion: String?
+        if case .updateAvailable(let release) = sessionCoordinator.updateStatus {
+            availableUpdateVersion = release.version
+        } else {
+            availableUpdateVersion = nil
+        }
         let viewState = StatusIconPresenter.build(
             settings: settingsStore.load(),
             watcherStatus: engine.snapshot.watcherStatus,
             visibleCount: engine.visibleCount,
             visibleHighPriorityCount: engine.visibleHighPriorityCount,
             now: clock.now(),
-            calendar: calendar.calendar
+            calendar: calendar.calendar,
+            availableUpdateVersion: availableUpdateVersion
         )
 
         if let image = NSImage(systemSymbolName: viewState.symbolName, accessibilityDescription: viewState.tooltip) {

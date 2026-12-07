@@ -2,9 +2,42 @@ import CryptoKit
 import DoorayBoardCore
 import Foundation
 
+private final class TrustedGitHubRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    private let allowedHosts: Set<String>
+
+    init(allowedHosts: Set<String>) {
+        self.allowedHosts = allowedHosts
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        if GitHubReleaseUpdater.shouldFollowRedirect(to: request.url, allowedHosts: allowedHosts) {
+            completionHandler(request)
+        } else {
+            completionHandler(nil)
+        }
+    }
+}
+
 /// Checks GitHub Releases (Mode A) and optionally performs SHA-256 verified
 /// in-place DMG installation into `/Applications` on explicit user request (Mode B).
 public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
+    public static let maxChecksumsBytes = 64 * 1024
+    public static let maxDMGBytes = 50 * 1024 * 1024
+
+    public static func shouldFollowRedirect(
+        to url: URL?,
+        allowedHosts: Set<String> = AppUpdatePolicy.defaultTrustedHosts
+    ) -> Bool {
+        guard let url else { return false }
+        return AppUpdatePolicy.isTrustedGitHubURL(url, allowedHosts: allowedHosts)
+    }
+
     private let owner: String
     private let repo: String
     private let apiBaseURL: URL
@@ -43,7 +76,11 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
             config.timeoutIntervalForRequest = 10
             config.timeoutIntervalForResource = 180
             config.httpShouldSetCookies = false
-            self.session = URLSession(configuration: config)
+            self.session = URLSession(
+                configuration: config,
+                delegate: TrustedGitHubRedirectDelegate(allowedHosts: allowedHosts),
+                delegateQueue: nil
+            )
         }
         self.logger = logger
     }
@@ -140,7 +177,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
 
         // 1. Download SHA256SUMS.txt
         let sumsData: Data
-        switch fetchDataSync(url: sumsURL, timeout: 15) {
+        switch fetchDataSync(url: sumsURL, timeout: 15, maxBytes: Self.maxChecksumsBytes) {
         case .success(let data):
             sumsData = data
         case .failure(let err):
@@ -153,7 +190,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
 
         // 2. Download DMG & verify SHA-256 digest
         let dmgData: Data
-        switch fetchDataSync(url: dmgURL, timeout: 180) {
+        switch fetchDataSync(url: dmgURL, timeout: 180, maxBytes: Self.maxDMGBytes) {
         case .success(let data):
             dmgData = data
         case .failure(let err):
@@ -249,7 +286,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         ))
     }
 
-    private func fetchDataSync(url: URL, timeout: TimeInterval) -> Result<Data, AppUpdateError> {
+    private func fetchDataSync(url: URL, timeout: TimeInterval, maxBytes: Int) -> Result<Data, AppUpdateError> {
         final class FetchBox: @unchecked Sendable {
             var data: Data?
             var response: URLResponse?
@@ -278,6 +315,10 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         }
         guard http.statusCode == 200, let data = box.data else {
             return .failure(.network("HTTP \(http.statusCode)"))
+        }
+        guard data.count <= maxBytes else {
+            logger?.log("[updater] payload too large (\(data.count) bytes > \(maxBytes))")
+            return .failure(.invalidResponse)
         }
         return .success(data)
     }

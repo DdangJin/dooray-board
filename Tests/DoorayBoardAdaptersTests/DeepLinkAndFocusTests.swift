@@ -458,6 +458,39 @@ struct DeepLinkAndFocusTests {
             }
         }
         #expect(mismatchInstall == .failure(.checksumMismatch))
+
+        // Redirect safety & oversized SHA256SUMS cap
+        #expect(GitHubReleaseUpdater.shouldFollowRedirect(to: URL(string: "https://objects.githubusercontent.com/artifact")))
+        #expect(!GitHubReleaseUpdater.shouldFollowRedirect(to: URL(string: "http://github.com/downgrade")))
+        #expect(!GitHubReleaseUpdater.shouldFollowRedirect(to: URL(string: "https://untrusted.example.invalid/evil")))
+
+        let oversizedSumsHost = "oversize.example.com"
+        StubURLProtocol.register(host: oversizedSumsHost) { request in
+            let big = Data(repeating: 0x61, count: GitHubReleaseUpdater.maxChecksumsBytes + 1)
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (resp, big)
+        }
+        defer { StubURLProtocol.unregister(host: oversizedSumsHost) }
+        let oversizedRelease = AppReleaseInfo(
+            tagName: "v1.12.0",
+            version: "1.12.0",
+            releasePageURL: URL(string: "https://oversize.example.com/releases/tag/v1.12.0")!,
+            dmgDownloadURL: URL(string: "https://oversize.example.com/app.dmg")!,
+            dmgFilename: "app.dmg",
+            sha256SumsURL: URL(string: "https://oversize.example.com/SHA256SUMS.txt")!
+        )
+        let oversizeUpdater = GitHubReleaseUpdater(
+            apiBaseURL: URL(string: "https://oversize.example.com")!,
+            allowedHosts: [oversizedSumsHost],
+            currentVersion: "1.11.0",
+            bundlePath: "/Applications/DoorayBoard.app",
+            homeDirectory: "/Users/tester",
+            session: session
+        )
+        let oversizeResult: Result<AppUpdateInstallResult, AppUpdateError> = await withCheckedContinuation { cont in
+            oversizeUpdater.installUpdate(release: oversizedRelease) { cont.resume(returning: $0) }
+        }
+        #expect(oversizeResult == .failure(.invalidResponse))
     }
 
     @Test("GitHubReleaseUpdater caches ETag across HTTP 304 Not Modified and surfaces friendly rate-limit errors on HTTP 403")

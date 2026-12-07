@@ -224,6 +224,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         sessionCoordinator.onPromptCustomDisplay = { [weak self] in
             self?.promptCustomDisplayName()
         }
+        sessionCoordinator.onUpdateStatusChanged = { [weak self] _ in
+            self?.updateStatusIcon()
+        }
         sessionCoordinator.wire()
 
         if updatedSettings.displayMode == .dedicatedBoard {
