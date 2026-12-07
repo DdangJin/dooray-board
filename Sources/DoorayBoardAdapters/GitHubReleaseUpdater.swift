@@ -14,6 +14,9 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
     private let homeDirectory: String
     private let session: URLSession
     private let logger: (any LoggerPort)?
+    private let cacheLock = NSLock()
+    private var lastETag: String?
+    private var lastCachedRelease: AppReleaseInfo?
 
     public init(
         owner: String = "DdangJin",
@@ -63,10 +66,15 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("DoorayBoard/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
+        let cachedETag = cacheLock.withLock { lastETag }
+        if let cachedETag, !cachedETag.isEmpty {
+            request.setValue(cachedETag, forHTTPHeaderField: "If-None-Match")
+        }
+
         let currentVer = currentVersion
         let hosts = allowedHosts
         let logger = self.logger
-        session.dataTask(with: request) { data, response, error in
+        session.dataTask(with: request) { [self] data, response, error in
             if let error {
                 logger?.log("[updater] check failed: \(error.localizedDescription)")
                 completion(.failure(.network(error.localizedDescription)))
@@ -74,6 +82,17 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
             }
             guard let http = response as? HTTPURLResponse else {
                 completion(.failure(.invalidResponse))
+                return
+            }
+            if http.statusCode == 304 {
+                let cached = self.cacheLock.withLock { self.lastCachedRelease }
+                completion(.success(cached))
+                return
+            }
+            if http.statusCode == 403,
+               http.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0" {
+                logger?.log("[updater] rate limit exceeded (HTTP 403)")
+                completion(.failure(.network("GitHub API 요청 한도 초과 — 잠시 후 다시 시도해 주세요.")))
                 return
             }
             guard http.statusCode == 200, let data else {
@@ -86,6 +105,13 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
                 currentVersion: currentVer,
                 allowedHosts: hosts
             )
+            let newETag = http.value(forHTTPHeaderField: "ETag")
+            self.cacheLock.withLock {
+                if let newETag, !newETag.isEmpty {
+                    self.lastETag = newETag
+                }
+                self.lastCachedRelease = release
+            }
             completion(.success(release))
         }.resume()
     }

@@ -459,4 +459,93 @@ struct DeepLinkAndFocusTests {
         }
         #expect(mismatchInstall == .failure(.checksumMismatch))
     }
+
+    @Test("GitHubReleaseUpdater caches ETag across HTTP 304 Not Modified and surfaces friendly rate-limit errors on HTTP 403")
+    func gitHubReleaseUpdaterETag304AndRateLimit() async {
+        final class CounterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var callCount = 0
+            func next() -> Int {
+                lock.withLock {
+                    callCount += 1
+                    return callCount
+                }
+            }
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let host = "etag.example.com"
+        let box = CounterBox()
+
+        StubURLProtocol.register(host: host) { request in
+            let step = box.next()
+            if step == 1 {
+                let json = """
+                {
+                  "tag_name": "v1.12.0",
+                  "html_url": "https://etag.example.com/releases/tag/v1.12.0",
+                  "draft": false,
+                  "prerelease": false,
+                  "assets": []
+                }
+                """
+                let resp = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["ETag": "\"v1.12.0-etag\""]
+                )!
+                return (resp, Data(json.utf8))
+            }
+            if step == 2 {
+                #expect(request.value(forHTTPHeaderField: "If-None-Match") == "\"v1.12.0-etag\"")
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 304, httpVersion: nil, headerFields: nil)!
+                return (resp, Data())
+            }
+            let resp = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 403,
+                httpVersion: nil,
+                headerFields: ["X-RateLimit-Remaining": "0"]
+            )!
+            return (resp, Data())
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let updater = GitHubReleaseUpdater(
+            apiBaseURL: URL(string: "https://etag.example.com")!,
+            allowedHosts: [host],
+            currentVersion: "1.11.0",
+            session: session
+        )
+
+        let first: Result<AppReleaseInfo?, AppUpdateError> = await withCheckedContinuation { cont in
+            updater.checkLatestRelease { cont.resume(returning: $0) }
+        }
+        guard case .success(let rel1?) = first else {
+            Issue.record("Expected release on initial 200")
+            return
+        }
+        #expect(rel1.version == "1.12.0")
+
+        let second: Result<AppReleaseInfo?, AppUpdateError> = await withCheckedContinuation { cont in
+            updater.checkLatestRelease { cont.resume(returning: $0) }
+        }
+        guard case .success(let rel2?) = second else {
+            Issue.record("Expected cached release on 304")
+            return
+        }
+        #expect(rel2 == rel1)
+
+        let third: Result<AppReleaseInfo?, AppUpdateError> = await withCheckedContinuation { cont in
+            updater.checkLatestRelease { cont.resume(returning: $0) }
+        }
+        guard case .failure(.network(let msg)) = third else {
+            Issue.record("Expected network error on rate limit, got \(third)")
+            return
+        }
+        #expect(msg.contains("한도 초과"))
+    }
 }
