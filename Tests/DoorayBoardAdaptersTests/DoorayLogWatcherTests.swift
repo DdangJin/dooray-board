@@ -33,7 +33,7 @@ struct DoorayLogWatcherTests {
                 callbackQueue: nil
             )
 
-            var discovered: [(String, String)] = []
+            let discovered = LockedArray<(String, String)>()
             watcher.onEvent = { event in
                 if case .channelMappingDiscovered(let title, let chId) = event {
                     discovered.append((title, chId))
@@ -55,7 +55,7 @@ struct DoorayLogWatcherTests {
             watcher.readIncrementalForTesting(emitEvents: true)
             // PARITY_MATRIX §1.8 L670-671
             #expect(watcher.lookupChannelId(forTitle: "코어플랫폼") == "55501")
-            #expect(discovered.contains(where: { $0.0 == "코어플랫폼" && $0.1 == "55501" }))
+            #expect(discovered.elements.contains(where: { $0.0 == "코어플랫폼" && $0.1 == "55501" }))
         }
     }
 
@@ -75,7 +75,7 @@ struct DoorayLogWatcherTests {
                 callbackQueue: nil
             )
 
-            var readChannels: [String] = []
+            let readChannels = LockedArray<String>()
             watcher.onEvent = { event in
                 if case .channelRead(let chId, _) = event {
                     readChannels.append(chId)
@@ -138,8 +138,8 @@ struct DoorayLogWatcherTests {
                 callbackQueue: nil
             )
 
-            var readChannels: [String] = []
-            var allReadCount = 0
+            let readChannels = LockedArray<String>()
+            let allReadCount = LockedBox(0)
             watcher.onEvent = { event in
                 switch event {
                 case .channelMappingDiscovered:
@@ -147,7 +147,7 @@ struct DoorayLogWatcherTests {
                 case .channelRead(let chId, _):
                     readChannels.append(chId)
                 case .allRead:
-                    allReadCount += 1
+                    allReadCount.withLock { $0 += 1 }
                 }
             }
             watcher.seedForTesting()
@@ -163,35 +163,35 @@ struct DoorayLogWatcherTests {
             #expect(readChannels.last == "55501")
 
             // Transient 107 -> 0 -> 107 in same read chunk must cancel allRead
-            let allReadBeforeTransient = allReadCount
+            let allReadBeforeTransient = allReadCount.value
             try append("[info] CountStore.data :: Set\n107 -> 0\n[info] CountStore.data :: Set\n0 -> 107\n", to: logPath)
             watcher.readIncrementalForTesting(emitEvents: true)
             scheduler.advance(by: 3.5)
             // PARITY_MATRIX §1.8 L711-712
-            #expect(allReadCount == allReadBeforeTransient)
+            #expect(allReadCount.value == allReadBeforeTransient)
             #expect(!watcher.isAlreadyRead(channelId: "55599", title: "안읽은방", deliveredDate: clock.now()))
 
             // Genuine 3 -> 0 without reload marker confirms allRead after 1.2s
             try append("[info] CountStore.data :: Set\n3 -> 0\n", to: logPath)
             watcher.readIncrementalForTesting(emitEvents: true)
             // PARITY_MATRIX §1.8 L716
-            #expect(allReadCount == allReadBeforeTransient)
+            #expect(allReadCount.value == allReadBeforeTransient)
             scheduler.advance(by: 1.2)
             // PARITY_MATRIX §1.8 L718
-            #expect(allReadCount >= allReadBeforeTransient + 1)
+            #expect(allReadCount.value >= allReadBeforeTransient + 1)
 
             // Reload-guarded delayed drop: DEEP LINK marker extends delay to 3.0s; recovery before 3.0s cancels allRead
-            let allReadBeforeReloadGuard = allReadCount
+            let allReadBeforeReloadGuard = allReadCount.value
             try append("[info] DEEP LINK :: 특정 경로로 URL 로드 중: https://example.dooray.com/messenger/channel/55501?memberId=1\n[info] CountStore.data :: Set\n107 -> 0\n", to: logPath)
             watcher.readIncrementalForTesting(emitEvents: true)
             scheduler.advance(by: 1.5)
             // PARITY_MATRIX §1.8 L724
-            #expect(allReadCount == allReadBeforeReloadGuard)
+            #expect(allReadCount.value == allReadBeforeReloadGuard)
             try append("[info] CountStore.data :: Set\n0 -> 107\n", to: logPath)
             watcher.readIncrementalForTesting(emitEvents: true)
             scheduler.advance(by: 3.5)
             // PARITY_MATRIX §1.8 L727
-            #expect(allReadCount == allReadBeforeReloadGuard)
+            #expect(allReadCount.value == allReadBeforeReloadGuard)
 
             // Post-reload TenantDataStore hydration must wait for actual CountStore decrease before emitting channelRead
             let readsBeforeHydration = readChannels.count

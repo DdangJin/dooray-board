@@ -27,7 +27,7 @@ private final class StubWorkspace: @unchecked Sendable, WorkspacePort {
 
 private final class StubReadSyncWatcher: ReadSyncWatcherPort {
     var activeChannelId: String?
-    var onEvent: ((ReadSyncEvent) -> Void)?
+    var onEvent: (@Sendable (ReadSyncEvent) -> Void)?
     var titleToChannelId: [String: String] = [:]
     var alreadyReadHandler: ((String?, String, Date) -> Bool)?
 

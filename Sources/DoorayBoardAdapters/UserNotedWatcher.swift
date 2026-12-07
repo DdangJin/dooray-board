@@ -63,7 +63,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
 
     private let statusLock = NSLock()
     private var _status: WatcherStatus = .initializing
-    private var _onEvent: ((NotificationFeedEvent) -> Void)?
+    private var _onEvent: (@Sendable (NotificationFeedEvent) -> Void)?
     private var _latestNotification: DoorayNotification?
 
     public var currentStatus: WatcherStatus {
@@ -78,7 +78,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         return _latestNotification
     }
 
-    public var onEvent: ((NotificationFeedEvent) -> Void)? {
+    public var onEvent: (@Sendable (NotificationFeedEvent) -> Void)? {
         get {
             statusLock.lock()
             defer { statusLock.unlock() }
@@ -228,7 +228,8 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         guard isRunning else { return }
         let interval: TimeInterval = isDisplaySleeping ? 3.0 : (isLowPowerMode ? 2.0 : 0.5)
         pollToken = scheduler.scheduleRepeating(interval: interval) { [weak self] in
-            self?.watchQueue.async {
+            guard let self else { return }
+            self.watchQueue.async { [weak self] in
                 self?.timerTick()
             }
         }

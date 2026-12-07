@@ -53,7 +53,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private var pendingAllReadToken: (any SchedulerToken)?
     private var lastViewReloadAt: Date?
     private var isAwaitingPostReloadChannelSync = false
-    private var _onEvent: ((ReadSyncEvent) -> Void)?
+    private var _onEvent: (@Sendable (ReadSyncEvent) -> Void)?
 
     public var activeChannelId: String? {
         mapLock.lock()
@@ -61,7 +61,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         return currentActiveChannelId
     }
 
-    public var onEvent: ((ReadSyncEvent) -> Void)? {
+    public var onEvent: (@Sendable (ReadSyncEvent) -> Void)? {
         get {
             mapLock.lock()
             defer { mapLock.unlock() }
@@ -397,7 +397,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         guard isRunning else { return }
         let interval: TimeInterval = isDisplaySleeping ? 3.0 : (isLowPowerMode ? 2.0 : 0.5)
         pollToken = scheduler.scheduleRepeating(interval: interval) { [weak self] in
-            self?.watchQueue.async {
+            guard let self else { return }
+            self.watchQueue.async { [weak self] in
                 self?.readNewBytes(emitEvents: true)
             }
         }

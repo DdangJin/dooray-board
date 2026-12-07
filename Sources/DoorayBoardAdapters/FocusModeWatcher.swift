@@ -26,7 +26,7 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
 
     private let stateLock = NSLock()
     private var _isFocusActive = false
-    private var _onFocusStateChanged: ((Bool) -> Void)?
+    private var _onFocusStateChanged: (@Sendable (Bool) -> Void)?
 
     public var isFocusActive: Bool {
         stateLock.lock()
@@ -34,7 +34,7 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
         return _isFocusActive
     }
 
-    public var onFocusStateChanged: ((Bool) -> Void)? {
+    public var onFocusStateChanged: (@Sendable (Bool) -> Void)? {
         get {
             stateLock.lock()
             defer { stateLock.unlock() }
@@ -169,7 +169,8 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
         guard isRunning, let endDate else { return }
         let delay = max(0.2, endDate.timeIntervalSince(clock.now()) + 0.5)
         expiryToken = scheduler.scheduleOnce(after: delay) { [weak self] in
-            self?.focusQueue.async {
+            guard let self else { return }
+            self.focusQueue.async { [weak self] in
                 self?.checkNowLocked()
             }
         }
@@ -204,7 +205,8 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
         case .transientParseError:
             if allowRetry && parseRetryToken == nil {
                 parseRetryToken = scheduler.scheduleOnce(after: 0.25) { [weak self] in
-                    self?.focusQueue.async {
+                    guard let self else { return }
+                    self.focusQueue.async { [weak self] in
                         guard let self, self.isRunning else { return }
                         self.parseRetryToken = nil
                         self.checkNowLocked(allowRetry: false)

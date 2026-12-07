@@ -12,14 +12,14 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private let motionInputProvider: @MainActor () -> AccessibilityMotionInput
     private let presenter: any BannerPresenterProtocol
 
-    private var dismissTimer: Timer?
+    private let dismissTimer = MainActorTimerBox()
     private weak var copyButton: PillActionButton?
-    private var copyFeedbackWorkItem: DispatchWorkItem?
+    private let copyFeedbackWorkItem = WorkItemBox()
     private var isHovered = false
     private var isClosing = false
 
-    public var isCopyFeedbackPendingForTesting: Bool { copyFeedbackWorkItem != nil }
-    public var hasDismissTimerForTesting: Bool { dismissTimer != nil }
+    public var isCopyFeedbackPendingForTesting: Bool { copyFeedbackWorkItem.isPending }
+    public var hasDismissTimerForTesting: Bool { dismissTimer.isRunning }
     public func triggerCopyForTesting() { copyNotificationPayload() }
     public func setHoveredForTesting(_ hovered: Bool) { handleHoverChanged(hovered) }
 
@@ -59,8 +59,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     deinit {
-        dismissTimer?.invalidate()
-        copyFeedbackWorkItem?.cancel()
+        dismissTimer.invalidate()
+        copyFeedbackWorkItem.cancel()
     }
 
     public func updateSharingType(hideFromScreenSharing: Bool) {
@@ -80,8 +80,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             self.settings = settings
             self.sharingType = settings.hideFromScreenSharing ? .none : .readOnly
         }
-        copyFeedbackWorkItem?.cancel()
-        copyFeedbackWorkItem = nil
+        copyFeedbackWorkItem.cancel()
         self.notification = notification
         let newHeight = BannerPanel.measureHeight(for: notification)
         let oldFrame = self.frame
@@ -106,26 +105,24 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     public func scheduleDismiss(after duration: Double) {
-        dismissTimer?.invalidate()
-        dismissTimer = nil
+        dismissTimer.invalidate()
         guard duration > 0, !isHovered, !isClosing else { return }
-        dismissTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.onDismissRequested?(self)
             }
         }
+        dismissTimer.set(timer)
     }
 
     public func cancelDismissTimer() {
-        dismissTimer?.invalidate()
-        dismissTimer = nil
+        dismissTimer.invalidate()
     }
 
     public func cancelTimer() {
         cancelDismissTimer()
-        copyFeedbackWorkItem?.cancel()
-        copyFeedbackWorkItem = nil
+        copyFeedbackWorkItem.cancel()
     }
 
     public func markClosing() {
@@ -537,12 +534,14 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         pb.clearContents()
         pb.setString(payload, forType: .string)
         NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
-        copyFeedbackWorkItem?.cancel()
+        copyFeedbackWorkItem.cancel()
         copyButton?.setLeadingSymbol("checkmark")
         let restore = DispatchWorkItem { [weak self] in
-            self?.copyButton?.setLeadingSymbol("doc.on.doc")
+            MainActor.assumeIsolated {
+                self?.copyButton?.setLeadingSymbol("doc.on.doc")
+            }
         }
-        copyFeedbackWorkItem = restore
+        copyFeedbackWorkItem.replace(with: restore)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.3, execute: restore)
     }
 

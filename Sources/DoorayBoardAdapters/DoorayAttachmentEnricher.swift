@@ -174,7 +174,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 return
             }
 
-            self.fetchChannelLogsAsync(channelId: channelId, limit: 10) { [weak self] logs, didSucceed in
+            self.fetchChannelLogsAsync(channelId: channelId, limit: 10) { [weak self] data, didSucceed in
                 guard let self else {
                     completion(notification.id, nil)
                     return
@@ -184,7 +184,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                         completion(notification.id, nil)
                         return
                     }
-                    if let logs, let matched = self.matchAttachment(in: logs, for: notification) {
+                    if let logs = Self.decodeLogsArray(from: data),
+                       let matched = self.matchAttachment(in: logs, for: notification) {
                         self.inFlightIds.remove(notification.id)
                         self.markAttemptedLocked(notification.id)
                         self.deliverCompletion(completion, id: notification.id, attachment: matched)
@@ -223,7 +224,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         guard DoorayDeepLinkResolver.isStrictAsciiDigits(channelId) else { return nil }
         final class ProbeBox: @unchecked Sendable {
             let lock = NSLock()
-            var fetchedLogs: [[String: Any]]?
+            var fetchedData: Data?
         }
         let semaphore = DispatchSemaphore(value: 0)
         let box = ProbeBox()
@@ -233,9 +234,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 semaphore.signal()
                 return
             }
-            self.fetchChannelLogsAsync(channelId: channelId, limit: 5) { logs, _ in
+            self.fetchChannelLogsAsync(channelId: channelId, limit: 5) { data, _ in
                 box.lock.lock()
-                box.fetchedLogs = logs
+                box.fetchedData = data
                 box.lock.unlock()
                 semaphore.signal()
             }
@@ -245,10 +246,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             return nil
         }
         box.lock.lock()
-        let logs = box.fetchedLogs
+        let fetchedData = box.fetchedData
         box.lock.unlock()
 
-        guard let logs else { return nil }
+        guard let logs = Self.decodeLogsArray(from: fetchedData) else { return nil }
         for log in logs.reversed() {
             if let att = extractAttachment(from: log) {
                 let rawText = log["text"] as? String
@@ -556,10 +557,21 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         cookieLock.unlock()
     }
 
+    private static func decodeLogsArray(from data: Data?) -> [[String: Any]]? {
+        guard let data,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let result = json["result"] as? [String: Any],
+              let content = result["content"] as? [String: Any],
+              let logs = content["logs"] as? [[String: Any]] else {
+            return nil
+        }
+        return logs
+    }
+
     private func fetchChannelLogsAsync(
         channelId: String,
         limit: Int,
-        completion: @escaping @Sendable (_ logs: [[String: Any]]?, _ didSucceed: Bool) -> Void
+        completion: @escaping @Sendable (_ data: Data?, _ didSucceed: Bool) -> Void
     ) {
         let host = deepLinkResolver.apiHost
         guard let initialCookie = readSessionCookie(forHost: host) else {
@@ -567,7 +579,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             return
         }
 
-        performLogsRequestAsync(host: host, channelId: channelId, limit: limit, cookie: initialCookie) { [weak self] logs, statusCode, didSucceed in
+        performLogsRequestAsync(host: host, channelId: channelId, limit: limit, cookie: initialCookie) { [weak self] data, statusCode, didSucceed in
             guard let self else {
                 completion(nil, false)
                 return
@@ -581,11 +593,11 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                     }
                     let retryHost = self.deepLinkResolver.apiHost
                     if let freshCookie = self.readSessionCookie(forHost: retryHost), freshCookie != initialCookie {
-                        self.performLogsRequestAsync(host: retryHost, channelId: channelId, limit: limit, cookie: freshCookie) { [weak self] retryLogs, retryCode, retrySucceed in
+                        self.performLogsRequestAsync(host: retryHost, channelId: channelId, limit: limit, cookie: freshCookie) { [weak self] retryData, retryCode, retrySucceed in
                             if Self.authFailureStatusCodes.contains(retryCode) {
                                 self?.invalidateCachedCookie(matching: freshCookie)
                             }
-                            completion(retryLogs, retrySucceed)
+                            completion(retryData, retrySucceed)
                         }
                     } else {
                         self.invalidateCachedCookie(matching: initialCookie)
@@ -594,7 +606,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 }
                 return
             }
-            completion(logs, didSucceed)
+            completion(data, didSucceed)
         }
     }
 
@@ -603,7 +615,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         channelId: String,
         limit: Int,
         cookie: String,
-        completion: @escaping @Sendable (_ logs: [[String: Any]]?, _ statusCode: Int, _ didSucceed: Bool) -> Void
+        completion: @escaping @Sendable (_ data: Data?, _ statusCode: Int, _ didSucceed: Bool) -> Void
     ) {
         guard let host, !host.isEmpty,
               let url = URL(string: "https://\(host)/messenger/v1/api/channel/\(channelId)/logs?limit=\(limit)") else {
@@ -628,7 +640,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
         let state = RequestState()
 
-        let finishOnce: @Sendable ([[String: Any]]?, Int, Bool) -> Void = { logs, statusCode, didSucceed in
+        let finishOnce: @Sendable (Data?, Int, Bool) -> Void = { data, statusCode, didSucceed in
             state.lock.lock()
             if state.finished {
                 state.lock.unlock()
@@ -639,7 +651,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             state.timeoutToken = nil
             state.lock.unlock()
             token?.cancel()
-            completion(logs, statusCode, didSucceed)
+            completion(data, statusCode, didSucceed)
         }
 
         let dataTask = session.dataTask(with: request) { [weak self] data, response, error in
@@ -664,11 +676,11 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let result = json["result"] as? [String: Any],
                       let content = result["content"] as? [String: Any],
-                      let logs = content["logs"] as? [[String: Any]] else {
+                      content["logs"] is [[String: Any]] else {
                     finishOnce(nil, statusCode, false)
                     return
                 }
-                finishOnce(logs, statusCode, true)
+                finishOnce(data, statusCode, true)
             } catch {
                 self?.logger?.log("[enrich] WAPI JSON parse failed for channel \(channelId): \(error)")
                 finishOnce(nil, statusCode, false)

@@ -120,3 +120,60 @@ public protocol OverlayCoordinatorProtocol: AnyObject {
     func setDisplaySleeping(_ sleeping: Bool)
     func stop()
 }
+
+// MARK: - Swift 6 Nonisolated-Deinit Cleanup Boxes
+
+final class MainActorTimerBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var timer: Timer?
+
+    var isRunning: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return timer != nil
+    }
+
+    func set(_ newTimer: Timer?) {
+        lock.lock()
+        let old = timer
+        timer = newTimer
+        lock.unlock()
+        if let old {
+            if Thread.isMainThread {
+                old.invalidate()
+            } else {
+                nonisolated(unsafe) let timerToInvalidate = old
+                DispatchQueue.main.async {
+                    timerToInvalidate.invalidate()
+                }
+            }
+        }
+    }
+
+    func invalidate() {
+        set(nil)
+    }
+}
+
+final class WorkItemBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var workItem: DispatchWorkItem?
+
+    var isPending: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return workItem != nil
+    }
+
+    func replace(with newItem: DispatchWorkItem?) {
+        lock.lock()
+        let old = workItem
+        workItem = newItem
+        lock.unlock()
+        old?.cancel()
+    }
+
+    func cancel() {
+        replace(with: nil)
+    }
+}

@@ -124,7 +124,7 @@ struct DeepLinkAndFocusTests {
             """
             try json.write(to: assertionsURL, atomically: true, encoding: .utf8)
 
-            var states: [Bool] = []
+            let states = LockedArray<Bool>()
             let watcher = FocusModeWatcher(
                 dndDirPath: dir.path,
                 assertionsPath: assertionsURL.path,
@@ -137,7 +137,7 @@ struct DeepLinkAndFocusTests {
             watcher.startForTesting()
 
             #expect(watcher.isFocusActive == true)
-            #expect(states == [true])
+            #expect(states.elements == [true])
             // One expiry timer scheduled for endDate + 0.5s
             #expect(scheduler.pendingCount == 1)
 
@@ -147,13 +147,13 @@ struct DeepLinkAndFocusTests {
 
             watcher.checkNowForTesting()
             #expect(watcher.isFocusActive == false)
-            #expect(states == [true, false])
+            #expect(states.elements == [true, false])
             #expect(scheduler.pendingCount == 0)
 
             // Repeated checkNow under .noAccess stays false without scheduling retry timers
             watcher.checkNowForTesting()
             #expect(watcher.isFocusActive == false)
-            #expect(states == [true, false])
+            #expect(states.elements == [true, false])
             #expect(scheduler.pendingCount == 0)
             watcher.stop()
         }
@@ -168,7 +168,7 @@ struct DeepLinkAndFocusTests {
 
             try Data("{malformed".utf8).write(to: assertionsURL)
 
-            var states: [Bool] = []
+            let states = LockedArray<Bool>()
             let watcher = FocusModeWatcher(
                 dndDirPath: dir.path,
                 assertionsPath: assertionsURL.path,
@@ -194,12 +194,12 @@ struct DeepLinkAndFocusTests {
             try activeJSON.write(to: assertionsURL, atomically: true, encoding: .utf8)
             watcher.checkNowForTesting()
             #expect(watcher.isFocusActive == true)
-            #expect(states == [true])
+            #expect(states.elements == [true])
 
             scheduler.advance(by: 10.6)
             watcher.syncForTesting()
             #expect(watcher.isFocusActive == false)
-            #expect(states == [true, false])
+            #expect(states.elements == [true, false])
             watcher.stop()
         }
     }
@@ -256,7 +256,7 @@ struct DeepLinkAndFocusTests {
             isScreenLocked: { lockBox.isLocked }
         )
 
-        var received: [HotKeyAction] = []
+        let received = LockedArray<HotKeyAction>()
         manager.onAction = { received.append($0) }
 
         manager.dispatchHotKeyForTesting(id: 1)
@@ -264,7 +264,7 @@ struct DeepLinkAndFocusTests {
         manager.dispatchHotKeyForTesting(id: 3)
         manager.dispatchHotKeyForTesting(id: 4)
         manager.dispatchHotKeyForTesting(id: 5)
-        #expect(received == [.toggleHideBoard, .togglePause, .clearBoard, .undoDismissed, .openTopPriorityRoom])
+        #expect(received.elements == [.toggleHideBoard, .togglePause, .clearBoard, .undoDismissed, .openTopPriorityRoom])
 
         lockBox.isLocked = true
         manager.dispatchHotKeyForTesting(id: 1)

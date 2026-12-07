@@ -17,7 +17,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     private let nowProvider: () -> Date
     private let calendar: Calendar
 
-    private var clockTimer: Timer?
+    private let clockTimer = MainActorTimerBox()
     private var cardViews: [BoardCardView] = []
     private weak var activeScrollView: NSScrollView?
     private var savedScrollY: CGFloat = 0
@@ -95,13 +95,12 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
 
     deinit {
-        clockTimer?.invalidate()
+        clockTimer.invalidate()
     }
 
     override public func close() {
         delegate = nil
-        clockTimer?.invalidate()
-        clockTimer = nil
+        clockTimer.invalidate()
         super.close()
     }
 
@@ -109,7 +108,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
 
     public var headerLeftFrameForTesting: NSRect { headerView.headerLeftFrame }
     public var headerRightFrameForTesting: NSRect { headerView.headerRightFrame }
-    public var isClockTimerRunningForTesting: Bool { clockTimer != nil }
+    public var isClockTimerRunningForTesting: Bool { clockTimer.isRunning }
     public var botTickerFrameForTesting: NSRect? { botTickerView?.frame }
     public var cardViewsForTesting: [BoardCardView] { cardViews }
     public var standbyViewForTesting: BoardStandbyView? { standbyView }
@@ -221,19 +220,18 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     private func syncClockTimerState() {
         let shouldRun = !isDisplaySleeping && occlusionState.contains(.visible)
         if shouldRun {
-            if clockTimer == nil {
+            if !clockTimer.isRunning {
                 startClockTimer()
             } else {
                 updateClocks()
             }
         } else {
-            clockTimer?.invalidate()
-            clockTimer = nil
+            clockTimer.invalidate()
         }
     }
 
     private func startClockTimer() {
-        clockTimer?.invalidate()
+        clockTimer.invalidate()
         let timer = Timer(timeInterval: 5.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.updateClocks()
@@ -241,7 +239,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         }
         timer.tolerance = 0.5
         RunLoop.main.add(timer, forMode: .common)
-        clockTimer = timer
+        clockTimer.set(timer)
         updateClockLabelsOnly()
     }
 

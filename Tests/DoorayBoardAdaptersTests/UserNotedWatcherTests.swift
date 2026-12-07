@@ -33,7 +33,7 @@ struct UserNotedWatcherTests {
                 scheduler: scheduler,
                 callbackQueue: nil
             )
-            var emittedBatches: [[DoorayNotification]] = []
+            let emittedBatches = LockedArray<[DoorayNotification]>()
             watcher.onEvent = { event in
                 if case .notifications(let batch) = event {
                     emittedBatches.append(batch)
@@ -51,7 +51,7 @@ struct UserNotedWatcherTests {
                 insertTestRecord(db, recId: 3, appId: 1, deliveredDate: now, data: makeNotifPlist(title: "실시간방", subtitle: "", body: "김개발: 새 알림"))
             }
             watcher.pollOnceForTesting(force: true)
-            let firstEmitted = emittedBatches.flatMap { $0 }
+            let firstEmitted = emittedBatches.elements.flatMap { $0 }
             // PARITY_MATRIX §1.9 L809-811
             #expect(firstEmitted.count == 1)
             #expect(firstEmitted.first?.title == "실시간방")
@@ -74,7 +74,7 @@ struct UserNotedWatcherTests {
                 insertTestRecord(db, recId: 2, appId: 1, deliveredDate: now, data: makeNotifPlist(title: "복구방", subtitle: "", body: "컴팩션 후 메시지"))
             }
             watcher.pollOnceForTesting(force: true)
-            let postCompact = emittedBatches.flatMap { $0 }
+            let postCompact = emittedBatches.elements.flatMap { $0 }
             // PARITY_MATRIX §1.9 L832
             #expect(postCompact.first?.title == "복구방")
 
@@ -91,7 +91,7 @@ struct UserNotedWatcherTests {
             #expect(rename(dbNext, dbPath) == 0)
 
             watcher.pollOnceForTesting(force: true)
-            let postInode = emittedBatches.flatMap { $0 }
+            let postInode = emittedBatches.elements.flatMap { $0 }
             // PARITY_MATRIX §1.9 L848
             #expect(postInode.first?.title == "재생성DB방")
         }
@@ -112,7 +112,7 @@ struct UserNotedWatcherTests {
                 scheduler: scheduler,
                 callbackQueue: nil
             )
-            var recovered: [DoorayNotification] = []
+            let recovered = LockedArray<DoorayNotification>()
             recoveryWatcher.onEvent = { event in
                 if case .notifications(let batch) = event {
                     recovered.append(contentsOf: batch)
@@ -130,7 +130,7 @@ struct UserNotedWatcherTests {
             recoveryWatcher.pollOnceForTesting(force: true)
             // PARITY_MATRIX §1.9 L873-874
             #expect(recoveryWatcher.currentStatus.isHealthy)
-            #expect(recovered.first?.title == "복구첫알림")
+            #expect(recovered.elements.first?.title == "복구첫알림")
         }
     }
 
@@ -166,8 +166,8 @@ struct UserNotedWatcherTests {
                     )
                 }
             )
-            var emittedBatches: [[DoorayNotification]] = []
-            var statuses: [WatcherStatus] = []
+            let emittedBatches = LockedArray<[DoorayNotification]>()
+            let statuses = LockedArray<WatcherStatus>()
             watcher.onEvent = { event in
                 switch event {
                 case .notifications(let batch):
@@ -181,7 +181,7 @@ struct UserNotedWatcherTests {
             #expect(chmod(dbPath, 0o000) == 0)
             watcher.pollOnceForTesting(force: true)
             #expect(watcher.currentStatus == .permissionDenied(rc: SQLITE_CANTOPEN))
-            #expect(statuses.contains(.permissionDenied(rc: SQLITE_CANTOPEN)))
+            #expect(statuses.elements.contains(.permissionDenied(rc: SQLITE_CANTOPEN)))
 
             // Restore read access and verify recovery + 20-item burst cap
             #expect(chmod(dbPath, 0o600) == 0)
@@ -274,7 +274,7 @@ struct UserNotedWatcherTests {
             }
 
             let watcher = UserNotedWatcher(dbDirPath: dir.path, clock: clock, scheduler: scheduler, callbackQueue: nil)
-            var statuses: [WatcherStatus] = []
+            let statuses = LockedArray<WatcherStatus>()
             watcher.onEvent = { event in
                 if case .statusChanged(let s) = event {
                     statuses.append(s)

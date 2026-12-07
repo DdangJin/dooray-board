@@ -126,15 +126,15 @@ struct AdaptersEndToEndTests {
             try fh.write(contentsOf: Data(mappingLine.utf8))
             try fh.close()
 
-            var discovered: (String, String)?
+            let discovered = LockedBox<(String, String)?>(nil)
             logWatcher.onEvent = { event in
                 if case .channelMappingDiscovered(let title, let channelId) = event {
-                    discovered = (title, channelId)
+                    discovered.value = (title, channelId)
                 }
             }
             logWatcher.readIncrementalForTesting(emitEvents: true)
-            #expect(discovered?.0 == "Dooray! News")
-            #expect(discovered?.1 == "55501")
+            #expect(discovered.value?.0 == "Dooray! News")
+            #expect(discovered.value?.1 == "55501")
 
             let (backfilled, backfillEffects) = engine.backfillChannelId(title: "Dooray! News", channelId: "55501")
             #expect(backfilled.count == 1)
@@ -173,14 +173,14 @@ struct AdaptersEndToEndTests {
             try fh2.write(contentsOf: Data(readLog.utf8))
             try fh2.close()
 
-            var readChannelEvent: (String, Set<String>)?
+            let readChannelEvent = LockedBox<(String, Set<String>)?>(nil)
             logWatcher.onEvent = { event in
                 if case .channelRead(let chId, let titles) = event {
-                    readChannelEvent = (chId, titles)
+                    readChannelEvent.value = (chId, titles)
                 }
             }
             logWatcher.readIncrementalForTesting(emitEvents: true)
-            let readInfo = try #require(readChannelEvent)
+            let readInfo = try #require(readChannelEvent.value)
             #expect(readInfo.0 == "55501")
             _ = engine.markChannelRead(channelId: readInfo.0, knownTitles: readInfo.1)
             #expect(engine.snapshot.cards.isEmpty)

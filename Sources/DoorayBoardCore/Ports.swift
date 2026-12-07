@@ -51,7 +51,7 @@ public enum NotificationFeedEvent: Equatable, Sendable {
 public protocol NotificationWatcherPort: AnyObject {
     var currentStatus: WatcherStatus { get }
     var latestNotification: DoorayNotification? { get }
-    var onEvent: ((NotificationFeedEvent) -> Void)? { get set }
+    var onEvent: (@Sendable (NotificationFeedEvent) -> Void)? { get set }
 
     func start()
     func stop()
@@ -67,7 +67,7 @@ public enum ReadSyncEvent: Equatable, Sendable {
 
 public protocol ReadSyncWatcherPort: AnyObject {
     var activeChannelId: String? { get }
-    var onEvent: ((ReadSyncEvent) -> Void)? { get set }
+    var onEvent: (@Sendable (ReadSyncEvent) -> Void)? { get set }
 
     func start()
     func stop()
@@ -80,7 +80,7 @@ public protocol ReadSyncWatcherPort: AnyObject {
 
 public protocol FocusModeWatcherPort: AnyObject {
     var isFocusActive: Bool { get }
-    var onFocusStateChanged: ((Bool) -> Void)? { get set }
+    var onFocusStateChanged: (@Sendable (Bool) -> Void)? { get set }
 
     func start()
     func stop()
@@ -104,7 +104,7 @@ public protocol AttachmentEnricherPort: AnyObject {
 }
 
 public protocol HotKeyPort: AnyObject {
-    var onAction: ((HotKeyAction) -> Void)? { get set }
+    var onAction: (@Sendable (HotKeyAction) -> Void)? { get set }
 
     func registerAll()
     func unregisterAll()

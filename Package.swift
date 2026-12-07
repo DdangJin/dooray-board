@@ -27,7 +27,7 @@ let package = Package(
             name: "DoorayBoardAdapters",
             dependencies: ["DoorayBoardCore"],
             swiftSettings: [
-                .swiftLanguageMode(.v5),
+                .swiftLanguageMode(.v6),
             ],
             linkerSettings: [
                 .linkedFramework("AppKit"),
@@ -39,7 +39,7 @@ let package = Package(
             name: "DoorayBoardUI",
             dependencies: ["DoorayBoardCore"],
             swiftSettings: [
-                .swiftLanguageMode(.v5),
+                .swiftLanguageMode(.v6),
             ],
             linkerSettings: [
                 .linkedFramework("AppKit"),
@@ -53,7 +53,7 @@ let package = Package(
                 "DoorayBoardUI",
             ],
             swiftSettings: [
-                .swiftLanguageMode(.v5),
+                .swiftLanguageMode(.v6),
             ]
         ),
         .executableTarget(
@@ -63,7 +63,7 @@ let package = Package(
                 "DoorayBoardUI",
             ],
             swiftSettings: [
-                .swiftLanguageMode(.v5),
+                .swiftLanguageMode(.v6),
             ]
         ),
         .testTarget(
@@ -77,14 +77,14 @@ let package = Package(
             name: "DoorayBoardAdaptersTests",
             dependencies: ["DoorayBoardAdapters", "DoorayBoardCore"],
             swiftSettings: [
-                .swiftLanguageMode(.v5),
+                .swiftLanguageMode(.v6),
             ]
         ),
         .testTarget(
             name: "DoorayBoardUITests",
             dependencies: ["DoorayBoardUI", "DoorayBoardCore"],
             swiftSettings: [
-                .swiftLanguageMode(.v5),
+                .swiftLanguageMode(.v6),
             ]
         ),
     ]

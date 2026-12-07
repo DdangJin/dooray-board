@@ -12,9 +12,9 @@ public final class GlobalHotKeyManager: @unchecked Sendable, HotKeyPort {
     private let lock = NSLock()
     private var hotKeyRefs: [EventHotKeyRef] = []
     private var eventHandler: EventHandlerRef?
-    private var _onAction: ((HotKeyAction) -> Void)?
+    private var _onAction: (@Sendable (HotKeyAction) -> Void)?
 
-    public var onAction: ((HotKeyAction) -> Void)? {
+    public var onAction: (@Sendable (HotKeyAction) -> Void)? {
         get {
             lock.lock()
             defer { lock.unlock() }

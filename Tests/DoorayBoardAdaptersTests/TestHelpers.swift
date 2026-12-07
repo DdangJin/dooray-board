@@ -319,6 +319,57 @@ final class StubURLProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
+final class LockedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Value
+
+    init(_ initial: Value) {
+        self.storage = initial
+    }
+
+    var value: Value {
+        get { lock.withLock { storage } }
+        set { lock.withLock { storage = newValue } }
+    }
+
+    func withLock<R>(_ body: (inout Value) -> R) -> R {
+        lock.withLock { body(&storage) }
+    }
+}
+
+final class LockedArray<Element>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [Element] = []
+
+    var elements: [Element] {
+        lock.withLock { storage }
+    }
+
+    var count: Int {
+        lock.withLock { storage.count }
+    }
+
+    var isEmpty: Bool {
+        lock.withLock { storage.isEmpty }
+    }
+
+    var last: Element? {
+        lock.withLock { storage.last }
+    }
+
+    func append(_ element: Element) {
+        lock.withLock { storage.append(element) }
+    }
+
+    func append(contentsOf newElements: [Element]) {
+        lock.withLock { storage.append(contentsOf: newElements) }
+    }
+
+    func removeAll() {
+        lock.withLock { storage.removeAll() }
+    }
+}
+
 final class NoRedirectTestDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(
         _ session: URLSession,

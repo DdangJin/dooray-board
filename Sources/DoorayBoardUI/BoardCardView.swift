@@ -29,7 +29,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     private var pinButton: PillActionButton!
     private var closeButton: PillActionButton!
     private var muteButton: PillActionButton!
-    private var copyFeedbackWorkItem: DispatchWorkItem?
+    private let copyFeedbackWorkItem = WorkItemBox()
     private var mainStackView: NSStackView?
     private var actionRowView: NSStackView?
     private var clickableAttachmentBoxes: [ClickableAttachmentBox] = []
@@ -102,7 +102,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     deinit {
-        copyFeedbackWorkItem?.cancel()
+        copyFeedbackWorkItem.cancel()
     }
 
     public func updateRelativeTime(now: Date? = nil, calendar: Calendar? = nil) {
@@ -223,16 +223,18 @@ public final class BoardCardView: AccessibleCardContainerView {
         pb.setString(payload, forType: .string)
         NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
 
-        copyFeedbackWorkItem?.cancel()
+        copyFeedbackWorkItem.cancel()
         let isCompactCopy = (scale == .compact || isDense || bounds.width < 480)
         copyButton.setLeadingSymbol("checkmark")
         copyButton.setTitle(isCompactCopy ? nil : (copiedLink ? "링크 복사됨" : "복사됨"))
         let restore = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.copyButton.setLeadingSymbol("doc.on.doc")
-            self.copyButton.setTitle(nil)
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.copyButton.setLeadingSymbol("doc.on.doc")
+                self.copyButton.setTitle(nil)
+            }
         }
-        copyFeedbackWorkItem = restore
+        copyFeedbackWorkItem.replace(with: restore)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.3, execute: restore)
     }
 

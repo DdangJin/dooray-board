@@ -50,7 +50,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
     private final class FakeNotificationWatcher: @unchecked Sendable, NotificationWatcherPort {
         var currentStatus: WatcherStatus = .watching(appId: 59, lastRecId: 1)
         var latestNotification: DoorayNotification?
-        var onEvent: ((NotificationFeedEvent) -> Void)?
+        var onEvent: (@Sendable (NotificationFeedEvent) -> Void)?
         var isDisplaySleeping = false
         var isLowPowerMode = false
         func start() {}
@@ -61,7 +61,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
     private final class FakeReadSyncWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         var activeChannelId: String?
-        var onEvent: ((ReadSyncEvent) -> Void)?
+        var onEvent: (@Sendable (ReadSyncEvent) -> Void)?
         var titleToChannelId: [String: String] = [:]
         var recordedSimulatedReads: [String?] = []
         func start() {}
@@ -78,7 +78,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
     private final class FakeFocusWatcher: @unchecked Sendable, FocusModeWatcherPort {
         var isFocusActive = false
-        var onFocusStateChanged: ((Bool) -> Void)?
+        var onFocusStateChanged: (@Sendable (Bool) -> Void)?
         var checkNowCount = 0
         func start() {}
         func stop() {}
@@ -114,7 +114,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
     }
 
     private final class FakeHotKeyManager: @unchecked Sendable, HotKeyPort {
-        var onAction: ((HotKeyAction) -> Void)?
+        var onAction: (@Sendable (HotKeyAction) -> Void)?
         var registerCount = 0
         var unregisterCount = 0
         func registerAll() { registerCount += 1 }
