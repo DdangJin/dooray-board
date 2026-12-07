@@ -7,9 +7,9 @@
 | Metric | Count / Scope | Status |
 |---|---|---|
 | Legacy Runtime Assertions (`Tests/DoorayBoardTests.swift` `L124–993`) | **172/172** assertions (167 active sites; 5 assertions execute ×2 in 2-size loop at `L541–563`, plus 3 `else`-branch guards at `L258/267/273`) | **172/172 `[x] Migrated`** (100% parity verified) |
-| SwiftPM Test Suite (`Core` / `Adapters` / `UI`) | **85** tests total: **34** `DoorayBoardCoreTests` (3 suites) · **30** `DoorayBoardAdaptersTests` (7 suites) · **21** `DoorayBoardUITests` (**13** XCTest + **8** Swift Testing) | Passing (`swift test -Xswiftc -warnings-as-errors`, 0 failures, 0 warnings) |
+| SwiftPM Test Suite (`Core` / `Adapters` / `UI`) | Wave 3 완료 시점 **85** tests → 현행 (`v1.10.0`, 전 타깃 Swift 6 엄격 동시성) **113** tests: **41** `DoorayBoardCoreTests` (3 suites) · **35** `DoorayBoardAdaptersTests` (7 suites) · **37** `DoorayBoardUITests` (**28** XCTest + **9** Swift Testing) | Passing (`swift test -Xswiftc -warnings-as-errors`, 0 failures, 0 warnings) |
 | `UserDefaults` Key Contract (`ADR-0005`) | **27/27** keys (`SettingsKey.allCases`) | **27/27 `[x] Migrated`** (`AdaptersHarnessTests.legacy27KeysRoundTrip`) |
-| Static & Architectural Invariants (`test.sh` stage 4/4) | **10** automated checks (9 Stage 2 checks + zero legacy root `Sources/*.swift` check) | Active & Passing |
+| Static & Architectural Invariants (`test.sh` stage 4/4) | **11** automated checks (zero legacy root `Sources/*.swift`, read-only SQLite, no focus steal, zero PII/internal domains, placeholder-only HTTP(S) hosts, Korean counters, zero external deps, module boundaries, CoreTests determinism) | Active & Passing |
 
 ### Stage 3 Worker Ownership & Strangler Legend
 - **Worker 1 (`domain-tdd`)**: `Sources/DoorayBoardCore/*`, `Tests/DoorayBoardCoreTests/*`

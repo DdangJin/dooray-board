@@ -136,7 +136,7 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
   --send-test \
   --title "Dooray! News" \
   --body "Comment @김개발" \
-  --attachment-title "플랫폼개발팀/412: macOS 알림 보드 v1.9.1 릴리즈 체크리스트" \
+  --attachment-title "플랫폼개발팀/412: macOS 알림 보드 v1.10.0 릴리즈 체크리스트" \
   --attachment-text "@김개발 테스트 시나리오 확인했습니다." \
   --attachment-color "#6a7dd0" \
   --attachment-link "https://example.dooray.com/project/tasks/412" \
