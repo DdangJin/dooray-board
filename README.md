@@ -91,13 +91,24 @@ DoorayBoard는 Dooray Messenger의 로컬 세션을 안전하게(메모리 전�
 
 ## 요구 사항
 
-- macOS 14.0 이상
-- Swift 6 툴체인 (`swift` / SwiftPM, Xcode Command Line Tools)
+- macOS 14.0 이상 (Apple Silicon & Intel Universal 바이너리 지원)
 - `/Applications/Dooray Messenger.app`
+- *(소스 직접 빌드 시만 필요)* Swift 6 툴체인 (`swift` / SwiftPM, Xcode Command Line Tools)
 
 ---
 
 ## 빠른 시작
+
+### 방법 1: `.dmg` 다운로드 설치 (일반 사용자 권장 — Xcode 불필요)
+
+1. [GitHub Releases](https://github.com/DdangJin/dooray-board/releases)에서 최신 `DoorayBoard-*-universal.dmg`를 내려받아 엽니다.
+2. **`DoorayBoard.app`을 `Applications`(응용 프로그램) 폴더로 드래그**합니다.
+3. Apple 공증 없는 무료 배포판이므로 **최초 1회 보안 경고**를 해제합니다:
+   - **클릭으로 해제**: 실행 시 경고 창에서 **완료** 클릭 → **시스템 설정 → 개인정보 보호 및 보안** 하단의 **`그래도 열기`** 클릭
+   - **또는 터미널 1줄**: `xattr -d com.apple.quarantine /Applications/DoorayBoard.app`
+4. 실행 후 메뉴 막대(🔔)에서 **`로그인 시 자동 시작`**을 켜면 Mac 로그인 시 자동으로 실행됩니다.
+
+### 방법 2: 소스에서 직접 빌드 (개발자 권장 — 업데이트해도 권한 유지)
 
 ```bash
 git clone https://github.com/DdangJin/dooray-board.git
@@ -129,10 +140,12 @@ cd dooray-board
 |---|---|
 | [`Package.swift`](Package.swift) | 외부 의존성 0개(`dependencies: []`) SwiftPM 매니페스트 (전 타깃 Swift 6 엄격 동시성 적용) |
 | [`Sources/`](Sources) | 포트/어댑터 5개 타깃 (`DoorayBoardCore`, `DoorayBoardAdapters`, `DoorayBoardUI`, `DoorayBoard`, `DoorayBoardScreenshots`) |
-| [`Tests/`](Tests) | 3개 SwiftPM Full TDD 스위트 (`DoorayBoardCoreTests`, `DoorayBoardAdaptersTests`, `DoorayBoardUITests` — 총 113개 테스트, Swift Testing + 오프스크린 AppKit XCTest) |
+| [`Tests/`](Tests) | 3개 SwiftPM Full TDD 스위트 (`DoorayBoardCoreTests`, `DoorayBoardAdaptersTests`, `DoorayBoardUITests` — 총 124개 테스트, Swift Testing + 오프스크린 AppKit XCTest) |
 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | macOS SwiftPM 빌드·테스트·정적 불변 검증 GitHub Actions CI 워크플로 |
+| [`.github/workflows/release.yml`](.github/workflows/release.yml) | 태그(`v*`) 푸시 시 Universal `.dmg` 자동 패키징 및 GitHub Release 업로드 워크플로 |
 | [`test.sh`](test.sh) | 셸 문법 검사, `-warnings-as-errors` SwiftPM 빌드, Full TDD 스위트 실행 & 11개 정적·아키텍처 불변 검증 |
 | [`build.sh`](build.sh) | `swift build -c release -Xswiftc -warnings-as-errors` 컴파일, 번들 생성, 코드 서명, LaunchServices 갱신 |
+| [`package-dmg.sh`](package-dmg.sh) | Universal(`arm64`+`x86_64`) 앱 번들 + 오리지널 앱 아이콘 + 설치 안내가 포함된 `.dmg` 및 `SHA256SUMS.txt` 생성 |
 | [`setup-signing-cert.sh`](setup-signing-cert.sh) | 로컬 서명 인증서(`DoorayBoard Local Signer`) 1회 생성 |
 | [`install-launchagent.sh`](install-launchagent.sh) | `LaunchAgents` 등록 및 시작/재시작 |
 | [`uninstall.sh`](uninstall.sh) | LaunchAgent 및 앱 번들 제거 |

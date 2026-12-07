@@ -1,0 +1,60 @@
+name: Release DMG
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v1.11.0)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-dmg:
+    name: Build & Publish Universal DMG
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run full test suite and invariants
+        run: ./test.sh
+
+      - name: Package universal DMG
+        run: DMG_UNIVERSAL=1 SIGN_IDENTITY="-" ./package-dmg.sh
+
+      - name: Upload GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG_NAME="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          DMG_FILE="$(ls dist/DoorayBoard-*-universal.dmg | head -n 1)"
+          NOTES_FILE="$(mktemp)"
+          cat > "$NOTES_FILE" <<'NOTES'
+          ## DoorayBoard 설치 안내 (macOS 14+ Universal)
+
+          > 별도 Xcode·개발 도구 없이 `.dmg` 파일만으로 설치할 수 있습니다. (Apple 공증 없는 무료 배포판)
+
+          1. **`Applications` 폴더로 이동**: `DoorayBoard-*-universal.dmg`를 열고 `DoorayBoard.app`을 `Applications` 폴더로 드래그하세요.
+          2. **최초 1회 보안 경고 해제**:
+             - **클릭 방식**: 처음 실행 시 차단 창에서 **완료** 클릭 → **시스템 설정 → 개인정보 보호 및 보안** 하단의 **`그래도 열기`** 클릭
+             - **터미널 1줄**: `xattr -d com.apple.quarantine /Applications/DoorayBoard.app`
+          3. **초기 필수 설정**:
+             - 보드의 **`전체 디스크 접근 권한 설정 열기`** 버튼으로 권한 허용 (업데이트 후 권한 오류가 나면 목록에서 `-` 제거 후 `+` 재추가)
+             - 상단 메뉴 막대(🔔) → **`로그인 시 자동 시작`** 켜기
+             - **`⚙ 설정 → 알림 필터 → 멘션 키워드 설정...`**에서 본인 멘션 키워드 등록
+          NOTES
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" "$DMG_FILE" dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG_NAME" "$DMG_FILE" dist/SHA256SUMS.txt \
+              --title "DoorayBoard ${TAG_NAME}" \
+              --notes-file "$NOTES_FILE"
+          fi

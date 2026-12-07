@@ -9,8 +9,17 @@ struct DoorayBoardScreenshotsMain {
     static func main() {
         let args = Array(CommandLine.arguments.dropFirst())
         if args.contains("-h") || args.contains("--help") {
-            print("Usage: DoorayBoardScreenshots --output <directory>")
+            print("Usage: DoorayBoardScreenshots [--output <directory> | --generate-icon <output.iconset>]")
             return
+        }
+
+        if let iconIdx = args.firstIndex(of: "--generate-icon") {
+            guard iconIdx + 1 < args.count else {
+                fputs("Error: Missing <output.iconset> for --generate-icon\n", stderr)
+                exit(2)
+            }
+            let exitCode = generateIconset(to: args[iconIdx + 1])
+            exit(exitCode)
         }
 
         let outputDir: String
@@ -420,5 +429,113 @@ struct DoorayBoardScreenshotsMain {
             try? pngData.write(to: URL(fileURLWithPath: outputPath))
         }
         board.close()
+    }
+
+    private static func generateIconset(to iconsetDir: String) -> Int32 {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+
+        let fm = FileManager.default
+        try? fm.createDirectory(atPath: iconsetDir, withIntermediateDirectories: true)
+
+        let specs: [(filename: String, pixels: Int)] = [
+            ("icon_16x16.png", 16),
+            ("icon_16x16@2x.png", 32),
+            ("icon_32x32.png", 32),
+            ("icon_32x32@2x.png", 64),
+            ("icon_128x128.png", 128),
+            ("icon_128x128@2x.png", 256),
+            ("icon_256x256.png", 256),
+            ("icon_256x256@2x.png", 512),
+            ("icon_512x512.png", 512),
+            ("icon_512x512@2x.png", 1024),
+        ]
+
+        for spec in specs {
+            guard let pngData = renderIconPNG(pixels: spec.pixels) else {
+                fputs("Error: Failed to render \(spec.filename)\n", stderr)
+                return 1
+            }
+            let dest = (iconsetDir as NSString).appendingPathComponent(spec.filename)
+            do {
+                try pngData.write(to: URL(fileURLWithPath: dest))
+            } catch {
+                fputs("Error: Failed to write \(dest): \(error)\n", stderr)
+                return 1
+            }
+        }
+        return 0
+    }
+
+    private static func renderIconPNG(pixels: Int) -> Data? {
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixels,
+            pixelsHigh: pixels,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            return nil
+        }
+        let side = CGFloat(pixels)
+        rep.size = NSSize(width: side, height: side)
+
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+        NSGraphicsContext.current = ctx
+        ctx.imageInterpolation = .high
+
+        let margin = side * 0.085
+        let cardRect = NSRect(x: margin, y: margin, width: side - margin * 2, height: side - margin * 2)
+        let corner = cardRect.width * 0.225
+        let cardPath = NSBezierPath(roundedRect: cardRect, xRadius: corner, yRadius: corner)
+
+        let bgGrad = NSGradient(colors: [
+            NSColor(calibratedRed: 0.09, green: 0.14, blue: 0.28, alpha: 1.0),
+            NSColor(calibratedRed: 0.13, green: 0.22, blue: 0.44, alpha: 1.0),
+            NSColor(calibratedRed: 0.17, green: 0.32, blue: 0.58, alpha: 1.0),
+        ])
+        bgGrad?.draw(in: cardPath, angle: 65)
+
+        // Subtle glass top sheen & crisp border
+        NSGraphicsContext.saveGraphicsState()
+        cardPath.addClip()
+        let sheenRect = NSRect(x: cardRect.minX, y: cardRect.midY, width: cardRect.width, height: cardRect.height * 0.55)
+        let sheenGrad = NSGradient(colors: [
+            NSColor.white.withAlphaComponent(0.0),
+            NSColor.white.withAlphaComponent(0.18),
+        ])
+        sheenGrad?.draw(in: sheenRect, angle: 90)
+        NSGraphicsContext.restoreGraphicsState()
+
+        NSColor.white.withAlphaComponent(0.24).setStroke()
+        cardPath.lineWidth = max(1.0, side * 0.014)
+        cardPath.stroke()
+
+        // Palette SF Symbol bell.badge.fill (orange P1 badge + white bell)
+        let symbolPointSize = max(9.0, side * 0.44)
+        let baseConfig = NSImage.SymbolConfiguration(pointSize: symbolPointSize, weight: .semibold)
+        let paletteConfig = NSImage.SymbolConfiguration(paletteColors: [
+            NSColor(calibratedRed: 1.0, green: 0.58, blue: 0.08, alpha: 1.0),
+            NSColor.white,
+        ])
+        if let rawSym = NSImage(systemSymbolName: "bell.badge.fill", accessibilityDescription: nil),
+           let sym = rawSym.withSymbolConfiguration(baseConfig.applying(paletteConfig)) {
+            let symSize = sym.size
+            let targetRect = NSRect(
+                x: (side - symSize.width) / 2.0,
+                y: (side - symSize.height) / 2.0,
+                width: symSize.width,
+                height: symSize.height
+            )
+            sym.draw(in: targetRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+        }
+
+        return rep.representation(using: .png, properties: [:])
     }
 }

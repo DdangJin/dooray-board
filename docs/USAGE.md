@@ -8,6 +8,22 @@
 
 ## 1. 설치 및 자동 실행 등록
 
+### 방법 A: `.dmg` 파일로 설치 (비개발자 권장 — Xcode 불필요)
+- **요구 사항**: **macOS 14.0** 이상 (Apple Silicon & Intel 공용 Universal 바이너리), **Dooray Messenger** (`/Applications/Dooray Messenger.app`)
+
+1. [GitHub Releases](https://github.com/DdangJin/dooray-board/releases)에서 최신 `DoorayBoard-*-universal.dmg`를 다운로드해 엽니다.
+2. **`DoorayBoard.app`을 `Applications`(응용 프로그램) 폴더로 드래그**합니다. *(DMG 안에서 직접 열면 `로그인 시 자동 시작`이 등록되지 않습니다.)*
+3. 무료 배포판(Apple 미공증)이므로 **최초 1회 macOS 보안 경고**를 해제합니다:
+   - **클릭 방식**: 처음 실행 시 차단 팝업의 **완료** 클릭 → **시스템 설정 → 개인정보 보호 및 보안** 하단의 **`그래도 열기`** 클릭
+   - **터미널 방식**: `xattr -d com.apple.quarantine /Applications/DoorayBoard.app`
+4. 앱이 실행되면 상단 메뉴 막대(🔔)에서 **`로그인 시 자동 시작`**을 켜 Mac 재부팅 후에도 자동 실행되도록 설정합니다.
+
+> **DMG 버전 업데이트 팁**: ad-hoc 서명 DMG를 새 버전으로 덮어쓰면 바이너리 서명 해시가 바뀌어 macOS **전체 디스크 접근 권한** 재등록이 필요할 수 있습니다. 업데이트 후 `⚠️ 권한 필요`가 표시되면 목록에서 기존 항목을 **`-`로 제거 후 `+`로 다시 추가**하세요.
+
+---
+
+### 방법 B: 소스에서 직접 빌드 및 LaunchAgent 등록 (개발자 권장)
+
 ### 요구 사항
 - **macOS 14.0** 이상
 - **Xcode Command Line Tools** (`swift` / SwiftPM 포함 — 미설치 시 `xcode-select --install`)
@@ -30,6 +46,7 @@ cd dooray-board
 ```
 
 > **주의**: `setup-signing-cert.sh`, `install-launchagent.sh`, `uninstall.sh`는 현재 로그인한 사용자의 키체인과 `LaunchAgents` 경로를 사용하므로 `sudo`로 실행하지 마세요.
+> **참고**: `LaunchAgent`와 메뉴 막대의 **`로그인 시 자동 시작`(`SMAppService.mainApp`)**을 동시에 켜 두면 중복 관리되므로 둘 중 하나만 사용하세요.
 
 ---
 

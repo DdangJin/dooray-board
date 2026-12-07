@@ -16,7 +16,7 @@ strip_swift_comments() {
 }
 
 echo "1/4 Linting shell scripts..."
-bash -n build.sh install-launchagent.sh setup-signing-cert.sh uninstall.sh test.sh
+bash -n build.sh install-launchagent.sh setup-signing-cert.sh uninstall.sh test.sh package-dmg.sh
 
 echo "2/4 Building SwiftPM targets with -warnings-as-errors..."
 swift build -Xswiftc -warnings-as-errors
@@ -38,7 +38,7 @@ if strip_swift_comments Sources | grep -n "makeKeyAndOrderFront" >/dev/null 2>&1
     echo "FAIL: Forbidden makeKeyAndOrderFront found in Sources/" >&2
     exit 1
 fi
-if grep -rnE "홍동진|nhnent|nhn\.com|payco|toast\.com" Sources Tests Package.swift README.md docs AGENTS.md GLOSSARY.md build.sh install-launchagent.sh setup-signing-cert.sh uninstall.sh >/dev/null 2>&1; then
+if grep -rnE "홍동진|nhnent|nhn\.com|payco|toast\.com" Sources Tests Package.swift README.md docs AGENTS.md GLOSSARY.md build.sh install-launchagent.sh setup-signing-cert.sh uninstall.sh package-dmg.sh >/dev/null 2>&1; then
     echo "FAIL: Potential PII or internal domain leaked" >&2
     exit 1
 fi
@@ -48,7 +48,7 @@ if [[ -n "$bad_urls" ]]; then
     echo "$bad_urls" >&2
     exit 1
 fi
-if grep -rnE "[0-9]+방|누적 방" Sources Tests Package.swift README.md docs AGENTS.md GLOSSARY.md build.sh install-launchagent.sh setup-signing-cert.sh uninstall.sh >/dev/null 2>&1; then
+if grep -rnE "[0-9]+방|누적 방" Sources Tests Package.swift README.md docs AGENTS.md GLOSSARY.md build.sh install-launchagent.sh setup-signing-cert.sh uninstall.sh package-dmg.sh >/dev/null 2>&1; then
     echo "FAIL: Awkward Korean counter copy detected" >&2
     exit 1
 fi
