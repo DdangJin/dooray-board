@@ -15,6 +15,7 @@ public final class AppSessionCoordinator {
     public let attachmentEnricher: any AttachmentEnricherPort
     public let summarizer: (any MessageSummarizerPort)?
     public let loginItemManager: (any LoginItemPort)?
+    public let updater: (any AppUpdaterPort)?
     public let hotKeyManager: any HotKeyPort
     public let engine: BoardEngine
     public let overlayCoordinator: OverlayCoordinator
@@ -23,8 +24,10 @@ public final class AppSessionCoordinator {
     public var onRescheduleSnoozeTimer: (() -> Void)?
     public var onOpenSettingsMenu: ((NSView) -> Void)?
     public var onPromptCustomDisplay: (() -> Void)?
+    public var onUpdateStatusChanged: ((AppUpdateStatus) -> Void)?
 
     public private(set) var lastEffectivePauseState: Bool = false
+    public private(set) var updateStatus: AppUpdateStatus = .idle
     private var lastFocusActiveLogState: Bool = false
 
     public init(
@@ -39,6 +42,7 @@ public final class AppSessionCoordinator {
         attachmentEnricher: any AttachmentEnricherPort,
         summarizer: (any MessageSummarizerPort)? = nil,
         loginItemManager: (any LoginItemPort)? = nil,
+        updater: (any AppUpdaterPort)? = nil,
         hotKeyManager: any HotKeyPort,
         engine: BoardEngine,
         overlayCoordinator: OverlayCoordinator
@@ -54,6 +58,7 @@ public final class AppSessionCoordinator {
         self.attachmentEnricher = attachmentEnricher
         self.summarizer = summarizer
         self.loginItemManager = loginItemManager
+        self.updater = updater
         self.hotKeyManager = hotKeyManager
         self.engine = engine
         self.overlayCoordinator = overlayCoordinator
@@ -741,6 +746,96 @@ public final class AppSessionCoordinator {
         }
         overlayCoordinator.relayoutIfNeeded()
         logger?.log("[app] targetDisplayName = \(trimmed) (id=\(displayId.map(String.init) ?? "none"))")
+    }
+
+    // MARK: - Hybrid Updater (Default A: Notification + Link / Optional B: In-App Replace)
+
+    private func setUpdateStatus(_ status: AppUpdateStatus) {
+        updateStatus = status
+        onUpdateStatusChanged?(status)
+    }
+
+    public func checkForUpdates(
+        userInitiated: Bool = false,
+        completion: (@MainActor (AppUpdateStatus) -> Void)? = nil
+    ) {
+        guard let updater else {
+            let status = AppUpdateStatus.failed("업데이트 확인기를 사용할 수 없습니다.")
+            setUpdateStatus(status)
+            completion?(status)
+            return
+        }
+        switch updateStatus {
+        case .checking, .installing:
+            if userInitiated {
+                completion?(updateStatus)
+            }
+            return
+        case .idle, .upToDate, .updateAvailable, .failed:
+            break
+        }
+
+        let currentVer = updater.currentVersion
+        setUpdateStatus(.checking)
+        updater.checkLatestRelease { [weak self] result in
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    let nextStatus: AppUpdateStatus
+                    switch result {
+                    case .success(let release?):
+                        nextStatus = .updateAvailable(release)
+                        self.logger?.log("[updater] new release available: v\(release.version)")
+                    case .success(nil):
+                        nextStatus = .upToDate(checkedVersion: currentVer)
+                        if userInitiated {
+                            self.logger?.log("[updater] already up to date (v\(currentVer))")
+                        }
+                    case .failure(let error):
+                        nextStatus = .failed(error.userMessage)
+                        if userInitiated {
+                            self.logger?.log("[updater] check error: \(error.userMessage)")
+                        }
+                    }
+                    self.setUpdateStatus(nextStatus)
+                    completion?(nextStatus)
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    public func openReleasePage(for release: AppReleaseInfo) -> Bool {
+        logger?.log("[updater] opening release page (Mode A) for v\(release.version)")
+        return workspace.openURL(release.releasePageURL)
+    }
+
+    public func installUpdateInApp(
+        _ release: AppReleaseInfo,
+        completion: @escaping @MainActor (Result<AppUpdateInstallResult, AppUpdateError>) -> Void
+    ) {
+        guard let updater else {
+            let err = AppUpdateError.installFailed("업데이트 설치기를 사용할 수 없습니다.")
+            completion(.failure(err))
+            return
+        }
+        setUpdateStatus(.installing(version: release.version))
+        logger?.log("[updater] starting verified in-app install (Mode B) for v\(release.version)")
+        updater.installUpdate(release: release) { [weak self] result in
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    switch result {
+                    case .success(let installed):
+                        self.setUpdateStatus(.upToDate(checkedVersion: installed.installedVersion))
+                    case .failure:
+                        // Restore .updateAvailable so user can still use Mode A (release page)
+                        self.setUpdateStatus(.updateAvailable(release))
+                    }
+                    completion(result)
+                }
+            }
+        }
     }
 
     public func handleTestNotification(

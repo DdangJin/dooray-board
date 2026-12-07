@@ -42,7 +42,7 @@ if grep -rnE "홍동진|nhnent|nhn\.com|payco|toast\.com" Sources Tests Package.
     echo "FAIL: Potential PII or internal domain leaked" >&2
     exit 1
 fi
-bad_urls="$(grep -rohE "https?://[A-Za-z0-9._-]+" Sources Tests | grep -viE "^https?://([a-z0-9-]+\.)*(example\.dooray\.com|example\.com|example\.invalid|localhost)$" || true)"
+bad_urls="$(grep -rohE "https?://[A-Za-z0-9._-]+" Sources Tests | grep -viE "^https?://([a-z0-9-]+\.)*(example\.dooray\.com|example\.com|example\.invalid|localhost|github\.com|api\.github\.com|objects\.githubusercontent\.com|release-assets\.githubusercontent\.com)$" || true)"
 if [[ -n "$bad_urls" ]]; then
     echo "FAIL: Non-placeholder URL host found in Sources/ or Tests/:" >&2
     echo "$bad_urls" >&2

@@ -1,0 +1,273 @@
+import Foundation
+
+// MARK: - Hybrid GitHub Releases Update Policy (Default A + Optional In-App B)
+
+public struct SemanticVersion: Comparable, Equatable, Sendable {
+    public let major: Int
+    public let minor: Int
+    public let patch: Int
+
+    public init(major: Int, minor: Int, patch: Int) {
+        self.major = max(0, major)
+        self.minor = max(0, minor)
+        self.patch = max(0, patch)
+    }
+
+    public init?(parsing raw: String) {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("v") || cleaned.hasPrefix("V") {
+            cleaned.removeFirst()
+        }
+        if let dashIdx = cleaned.firstIndex(of: "-") {
+            cleaned = String(cleaned[..<dashIdx])
+        }
+        if let plusIdx = cleaned.firstIndex(of: "+") {
+            cleaned = String(cleaned[..<plusIdx])
+        }
+        let parts = cleaned.split(separator: ".", omittingEmptySubsequences: false)
+        guard !parts.isEmpty, parts.count <= 3 else { return nil }
+        var nums: [Int] = []
+        for part in parts {
+            guard !part.isEmpty, let n = Int(part), n >= 0 else { return nil }
+            nums.append(n)
+        }
+        self.major = nums[0]
+        self.minor = nums.count > 1 ? nums[1] : 0
+        self.patch = nums.count > 2 ? nums[2] : 0
+    }
+
+    public static func < (lhs: SemanticVersion, rhs: SemanticVersion) -> Bool {
+        if lhs.major != rhs.major { return lhs.major < rhs.major }
+        if lhs.minor != rhs.minor { return lhs.minor < rhs.minor }
+        return lhs.patch < rhs.patch
+    }
+}
+
+public struct AppReleaseInfo: Equatable, Sendable {
+    public let tagName: String
+    public let version: String
+    public let releasePageURL: URL
+    public let dmgDownloadURL: URL?
+    public let dmgFilename: String?
+    public let sha256SumsURL: URL?
+    public let releaseNotes: String
+
+    public init(
+        tagName: String,
+        version: String,
+        releasePageURL: URL,
+        dmgDownloadURL: URL? = nil,
+        dmgFilename: String? = nil,
+        sha256SumsURL: URL? = nil,
+        releaseNotes: String = ""
+    ) {
+        self.tagName = tagName
+        self.version = version
+        self.releasePageURL = releasePageURL
+        self.dmgDownloadURL = dmgDownloadURL
+        self.dmgFilename = dmgFilename
+        self.sha256SumsURL = sha256SumsURL
+        self.releaseNotes = releaseNotes
+    }
+}
+
+public struct AppUpdateInstallResult: Equatable, Sendable {
+    public let installedVersion: String
+    public let bundlePath: String
+    public let requiresRelaunch: Bool
+    public let mayNeedTCCRegrant: Bool
+
+    public init(
+        installedVersion: String,
+        bundlePath: String,
+        requiresRelaunch: Bool = true,
+        mayNeedTCCRegrant: Bool = true
+    ) {
+        self.installedVersion = installedVersion
+        self.bundlePath = bundlePath
+        self.requiresRelaunch = requiresRelaunch
+        self.mayNeedTCCRegrant = mayNeedTCCRegrant
+    }
+}
+
+public enum AppUpdateError: Error, Equatable, Sendable {
+    case network(String)
+    case invalidResponse
+    case missingAsset
+    case checksumMismatch
+    case invalidSignature
+    case notEligibleBundlePath
+    case installFailed(String)
+
+    public var userMessage: String {
+        switch self {
+        case .network(let detail):
+            return "네트워크 오류: \(detail)"
+        case .invalidResponse:
+            return "릴리즈 메타데이터 또는 체크섬 형식이 올바르지 않습니다."
+        case .missingAsset:
+            return "DMG 또는 SHA256SUMS.txt 에셋을 찾을 수 없습니다."
+        case .checksumMismatch:
+            return "SHA-256 무결성 검증에 실패해 설치를 중단했습니다."
+        case .invalidSignature:
+            return "업데이트 앱 번들의 코드 서명 검증에 실패했습니다."
+        case .notEligibleBundlePath:
+            return "/Applications 폴더로 설치된 앱만 인앱 교체를 지원합니다."
+        case .installFailed(let detail):
+            return "앱 교체에 실패했습니다: \(detail)"
+        }
+    }
+}
+
+public enum AppUpdateStatus: Equatable, Sendable {
+    case idle
+    case checking
+    case upToDate(checkedVersion: String)
+    case updateAvailable(AppReleaseInfo)
+    case installing(version: String)
+    case failed(String)
+}
+
+public enum AppUpdatePolicy {
+    public static let defaultTrustedHosts: Set<String> = [
+        "github.com",
+        "api.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    ]
+
+    public static func isNewer(remoteVersion: String, currentVersion: String) -> Bool {
+        guard let remote = SemanticVersion(parsing: remoteVersion),
+              let current = SemanticVersion(parsing: currentVersion) else {
+            return false
+        }
+        return remote > current
+    }
+
+    public static func isTrustedGitHubURL(
+        _ url: URL,
+        allowedHosts: Set<String> = defaultTrustedHosts
+    ) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return false
+        }
+        return allowedHosts.contains(host)
+    }
+
+    private struct GitHubReleasePayload: Decodable {
+        struct Asset: Decodable {
+            let name: String
+            let browserDownloadUrl: String
+
+            enum CodingKeys: String, CodingKey {
+                case name
+                case browserDownloadUrl = "browser_download_url"
+            }
+        }
+
+        let tagName: String
+        let htmlUrl: String
+        let body: String?
+        let draft: Bool?
+        let prerelease: Bool?
+        let assets: [Asset]?
+
+        enum CodingKeys: String, CodingKey {
+            case tagName = "tag_name"
+            case htmlUrl = "html_url"
+            case body
+            case draft
+            case prerelease
+            case assets
+        }
+    }
+
+    public static func parseLatestReleaseJSON(
+        _ data: Data,
+        currentVersion: String,
+        allowedHosts: Set<String> = defaultTrustedHosts
+    ) -> AppReleaseInfo? {
+        guard let payload = try? JSONDecoder().decode(GitHubReleasePayload.self, from: data) else {
+            return nil
+        }
+        guard payload.draft != true, payload.prerelease != true else {
+            return nil
+        }
+        guard let remoteSemver = SemanticVersion(parsing: payload.tagName),
+              let currentSemver = SemanticVersion(parsing: currentVersion),
+              remoteSemver > currentSemver else {
+            return nil
+        }
+        guard let pageURL = URL(string: payload.htmlUrl),
+              isTrustedGitHubURL(pageURL, allowedHosts: allowedHosts) else {
+            return nil
+        }
+
+        let assets = payload.assets ?? []
+        let universalAsset = assets.first(where: { $0.name.lowercased().hasSuffix("-universal.dmg") })
+        let fallbackDmgAsset = assets.first(where: { $0.name.lowercased().hasSuffix(".dmg") })
+        let chosenDmg = universalAsset ?? fallbackDmgAsset
+
+        let dmgURL: URL?
+        let dmgFilename: String?
+        if let chosenDmg,
+           let url = URL(string: chosenDmg.browserDownloadUrl),
+           isTrustedGitHubURL(url, allowedHosts: allowedHosts) {
+            dmgURL = url
+            dmgFilename = chosenDmg.name
+        } else {
+            dmgURL = nil
+            dmgFilename = nil
+        }
+
+        let sumsURL: URL? = assets.first(where: { $0.name == "SHA256SUMS.txt" }).flatMap { asset in
+            guard let url = URL(string: asset.browserDownloadUrl),
+                  isTrustedGitHubURL(url, allowedHosts: allowedHosts) else {
+                return nil
+            }
+            return url
+        }
+
+        return AppReleaseInfo(
+            tagName: payload.tagName,
+            version: "\(remoteSemver.major).\(remoteSemver.minor).\(remoteSemver.patch)",
+            releasePageURL: pageURL,
+            dmgDownloadURL: dmgURL,
+            dmgFilename: dmgFilename,
+            sha256SumsURL: sumsURL,
+            releaseNotes: payload.body ?? ""
+        )
+    }
+
+    public static func parseExpectedSHA256(from sumsText: String, filename: String) -> String? {
+        let lines = sumsText.components(separatedBy: .newlines)
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let parts = trimmed.split(maxSplits: 1, omittingEmptySubsequences: true) { $0 == " " || $0 == "\t" }
+            guard parts.count == 2 else { continue }
+            let hash = String(parts[0]).lowercased()
+            var listedFile = String(parts[1]).trimmingCharacters(in: .whitespaces)
+            if listedFile.hasPrefix("*") {
+                listedFile.removeFirst()
+            }
+            guard listedFile == filename else { continue }
+            guard hash.count == 64,
+                  hash.unicodeScalars.allSatisfy({ ("0"..."9").contains($0) || ("a"..."f").contains($0) }) else {
+                continue
+            }
+            return hash
+        }
+        return nil
+    }
+
+    public static func canInstallInPlace(bundlePath: String, homeDirectory: String) -> Bool {
+        LoginItemPolicy.validateBundlePath(bundlePath, homeDirectory: homeDirectory).isEligible
+    }
+
+    public static func isAdHocSignature(codesignOutput: String) -> Bool {
+        codesignOutput.contains("Signature=adhoc")
+    }
+}

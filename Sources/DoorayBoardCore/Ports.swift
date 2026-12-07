@@ -122,6 +122,18 @@ public protocol LoginItemPort: Sendable {
     func openSystemSettingsLoginItems()
 }
 
+public protocol AppUpdaterPort: Sendable {
+    var currentVersion: String { get }
+    var canInstallInPlace: Bool { get }
+    func checkLatestRelease(
+        completion: @escaping @Sendable (Result<AppReleaseInfo?, AppUpdateError>) -> Void
+    )
+    func installUpdate(
+        release: AppReleaseInfo,
+        completion: @escaping @Sendable (Result<AppUpdateInstallResult, AppUpdateError>) -> Void
+    )
+}
+
 public protocol HotKeyPort: AnyObject {
     var onAction: (@Sendable (HotKeyAction) -> Void)? { get set }
 

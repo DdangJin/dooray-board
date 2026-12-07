@@ -369,4 +369,94 @@ struct DeepLinkAndFocusTests {
             #expect(dmgMgr.locationState == .mountedVolume)
         }
     }
+
+    @Test("GitHubReleaseUpdater checks latest releases offline via StubURLProtocol and rejects checksum mismatches and non-/Applications paths")
+    func gitHubReleaseUpdaterOfflineFlows() async {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubURLProtocol.self]
+        let session = URLSession(configuration: config)
+
+        let host = "updater.example.com"
+        let sumsURL = "https://updater.example.com/downloads/SHA256SUMS.txt"
+        let dmgURL = "https://updater.example.com/downloads/DoorayBoard-1.12.0-universal.dmg"
+        let latestURL = "https://updater.example.com/repos/DdangJin/dooray-board/releases/latest"
+
+        StubURLProtocol.register(host: host) { request in
+            let urlStr = request.url?.absoluteString ?? ""
+            if urlStr == latestURL {
+                let json = """
+                {
+                  "tag_name": "v1.12.0",
+                  "html_url": "https://updater.example.com/releases/tag/v1.12.0",
+                  "body": "v1.12.0",
+                  "draft": false,
+                  "prerelease": false,
+                  "assets": [
+                    { "name": "DoorayBoard-1.12.0-universal.dmg", "browser_download_url": "\(dmgURL)" },
+                    { "name": "SHA256SUMS.txt", "browser_download_url": "\(sumsURL)" }
+                  ]
+                }
+                """
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(json.utf8))
+            }
+            if urlStr == sumsURL {
+                let sums = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  DoorayBoard-1.12.0-universal.dmg\n"
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(sums.utf8))
+            }
+            if urlStr == dmgURL {
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data("corrupted-dmg-bytes".utf8))
+            }
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
+            return (resp, Data())
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let ineligibleUpdater = GitHubReleaseUpdater(
+            apiBaseURL: URL(string: "https://updater.example.com")!,
+            allowedHosts: [host],
+            currentVersion: "1.11.0",
+            bundlePath: "/Volumes/DoorayBoard/DoorayBoard.app",
+            homeDirectory: "/Users/tester",
+            session: session
+        )
+        #expect(!ineligibleUpdater.canInstallInPlace)
+
+        let checked: Result<AppReleaseInfo?, AppUpdateError> = await withCheckedContinuation { cont in
+            ineligibleUpdater.checkLatestRelease { result in
+                cont.resume(returning: result)
+            }
+        }
+        guard case .success(let release?) = checked else {
+            Issue.record("Expected release from offline check, got \(checked)")
+            return
+        }
+        #expect(release.version == "1.12.0")
+
+        let blockedInstall: Result<AppUpdateInstallResult, AppUpdateError> = await withCheckedContinuation { cont in
+            ineligibleUpdater.installUpdate(release: release) { result in
+                cont.resume(returning: result)
+            }
+        }
+        #expect(blockedInstall == .failure(.notEligibleBundlePath))
+
+        let eligibleUpdater = GitHubReleaseUpdater(
+            apiBaseURL: URL(string: "https://updater.example.com")!,
+            allowedHosts: [host],
+            currentVersion: "1.11.0",
+            bundlePath: "/Applications/DoorayBoard.app",
+            homeDirectory: "/Users/tester",
+            session: session
+        )
+        #expect(eligibleUpdater.canInstallInPlace)
+
+        let mismatchInstall: Result<AppUpdateInstallResult, AppUpdateError> = await withCheckedContinuation { cont in
+            eligibleUpdater.installUpdate(release: release) { result in
+                cont.resume(returning: result)
+            }
+        }
+        #expect(mismatchInstall == .failure(.checksumMismatch))
+    }
 }

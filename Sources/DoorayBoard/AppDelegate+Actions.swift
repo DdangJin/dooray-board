@@ -262,6 +262,113 @@ extension AppDelegate {
         }
     }
 
+    @objc func checkForUpdatesManually() {
+        sessionCoordinator.checkForUpdates(userInitiated: true) { [weak self] status in
+            guard let self else { return }
+            switch status {
+            case .updateAvailable(let release):
+                self.presentUpdateChoiceAlert(for: release)
+            case .upToDate(let version):
+                NSApp.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                alert.messageText = "최신 버전입니다"
+                alert.informativeText = "현재 DoorayBoard v\(version) 최신 버전을 사용 중입니다."
+                alert.alertStyle = .informational
+                alert.addButton(withTitle: "확인")
+                alert.window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
+                alert.runModal()
+            case .failed(let message):
+                NSApp.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                alert.messageText = "업데이트 확인 실패"
+                alert.informativeText = message
+                alert.alertStyle = .warning
+                alert.addButton(withTitle: "GitHub 릴리즈 열기")
+                alert.addButton(withTitle: "닫기")
+                alert.window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
+                if alert.runModal() == .alertFirstButtonReturn,
+                   let fallbackURL = URL(string: "https://github.com/DdangJin/dooray-board/releases/latest") {
+                    _ = self.workspace.openURL(fallbackURL)
+                }
+            case .idle, .checking, .installing:
+                break
+            }
+        }
+    }
+
+    @objc func presentAvailableUpdatePrompt() {
+        if case .updateAvailable(let release) = sessionCoordinator.updateStatus {
+            presentUpdateChoiceAlert(for: release)
+        }
+    }
+
+    private func presentUpdateChoiceAlert(for release: AppReleaseInfo) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "새 버전 DoorayBoard v\(release.version) 사용 가능"
+        let current = updater.currentVersion
+        let inAppSupported = updater.canInstallInPlace && release.dmgDownloadURL != nil && release.sha256SumsURL != nil
+        if inAppSupported {
+            alert.informativeText = "현재 버전: v\(current) → 새 버전: v\(release.version)\n\n• 기본(권장): GitHub 릴리즈 페이지를 열어 직접 .dmg로 업데이트합니다.\n• 앱 내 업데이트: SHA-256 검증 후 /Applications/DoorayBoard.app을 바로 교체·재실행합니다. (무료 배포본은 교체 후 전체 디스크 접근 권한 재허용이 필요할 수 있음)"
+        } else {
+            alert.informativeText = "현재 버전: v\(current) → 새 버전: v\(release.version)\n\nGitHub 릴리즈 페이지에서 최신 .dmg를 내려받아 응용 프로그램 폴더로 덮어써 주세요."
+        }
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "릴리즈 페이지 열기 (권장)")
+        if inAppSupported {
+            alert.addButton(withTitle: "앱에서 바로 업데이트")
+        }
+        alert.addButton(withTitle: "나중에")
+        alert.window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
+
+        let response = alert.runModal()
+        if response == .alertFirstButtonReturn {
+            _ = sessionCoordinator.openReleasePage(for: release)
+            return
+        }
+        guard inAppSupported, response == .alertSecondButtonReturn else { return }
+
+        sessionCoordinator.installUpdateInApp(release) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let installed):
+                NSApp.activate(ignoringOtherApps: true)
+                let done = NSAlert()
+                done.messageText = "DoorayBoard v\(installed.installedVersion) 설치 완료"
+                done.informativeText = installed.mayNeedTCCRegrant
+                    ? "확인을 누르면 새 버전으로 재시작합니다.\n(무료 배포본 특성상 재시작 후 ⚠️ 권한 필요가 보이면 전체 디스크 접근 권한에서 '-' 제거 후 '+'로 다시 추가해 주세요.)"
+                    : "확인을 누르면 새 버전으로 바로 재시작합니다."
+                done.alertStyle = .informational
+                done.addButton(withTitle: "지금 재시작")
+                done.window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
+                done.runModal()
+                self.relaunchAfterInAppUpdate(bundlePath: installed.bundlePath)
+            case .failure(let err):
+                NSApp.activate(ignoringOtherApps: true)
+                let fail = NSAlert()
+                fail.messageText = "앱 내 업데이트 실패"
+                fail.informativeText = "\(err.userMessage)\n\n대신 GitHub 릴리즈 페이지에서 .dmg를 직접 내려받아 설치할 수 있습니다."
+                fail.alertStyle = .warning
+                fail.addButton(withTitle: "릴리즈 페이지 열기")
+                fail.addButton(withTitle: "닫기")
+                fail.window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
+                if fail.runModal() == .alertFirstButtonReturn {
+                    _ = self.sessionCoordinator.openReleasePage(for: release)
+                }
+            }
+        }
+    }
+
+    private func relaunchAfterInAppUpdate(bundlePath: String) {
+        if loginItemManager.legacyLaunchAgentPath == nil {
+            let helper = Process()
+            helper.executableURL = URL(fileURLWithPath: "/bin/sh")
+            helper.arguments = ["-c", "sleep 1; open \"$1\"", "_", bundlePath]
+            try? helper.run()
+        }
+        NSApp.terminate(nil)
+    }
+
     @objc func quitApp() {
         NSApp.terminate(nil)
     }

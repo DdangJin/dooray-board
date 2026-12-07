@@ -19,6 +19,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     let attachmentEnricher: DoorayAttachmentEnricher
     let summarizer: AppleIntelligenceSummarizer
     let loginItemManager: ServiceManagementLoginItemManager
+    let updater: GitHubReleaseUpdater
     let hotKeyManager: GlobalHotKeyManager
     let engine: BoardEngine
     let overlayCoordinator: OverlayCoordinator
@@ -43,6 +44,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var simulateReadObserver: NSObjectProtocol?
     private var snoozeTimer: Timer?
     private var autoExpireTimer: Timer?
+    private var updateCheckTimer: Timer?
     private var autoExpireTickCount = 0
 
     public init(
@@ -74,6 +76,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         )
         let summarizer = AppleIntelligenceSummarizer(logger: logger)
         let loginItemManager = ServiceManagementLoginItemManager()
+        let updater = GitHubReleaseUpdater(logger: logger)
         let engine = BoardEngine(
             clock: clock,
             calendar: calendar,
@@ -119,6 +122,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             attachmentEnricher: attachmentEnricher,
             summarizer: summarizer,
             loginItemManager: loginItemManager,
+            updater: updater,
             hotKeyManager: hotKeyManager,
             engine: engine,
             overlayCoordinator: overlayCoordinator
@@ -137,6 +141,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         self.attachmentEnricher = attachmentEnricher
         self.summarizer = summarizer
         self.loginItemManager = loginItemManager
+        self.updater = updater
         self.hotKeyManager = hotKeyManager
         self.engine = engine
         self.overlayCoordinator = overlayCoordinator
@@ -241,6 +246,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
 
         installSystemObservers()
+        startPassiveUpdateChecks()
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
@@ -248,6 +254,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         snoozeTimer = nil
         autoExpireTimer?.invalidate()
         autoExpireTimer = nil
+        updateCheckTimer?.invalidate()
+        updateCheckTimer = nil
         memoryPressureSource?.cancel()
         memoryPressureSource = nil
 
@@ -510,6 +518,23 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         timer.tolerance = 5.0
         RunLoop.main.add(timer, forMode: .common)
         autoExpireTimer = timer
+    }
+
+    private func startPassiveUpdateChecks() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15.0) { [weak self] in
+            MainActor.assumeIsolated {
+                self?.sessionCoordinator.checkForUpdates(userInitiated: false)
+            }
+        }
+        updateCheckTimer?.invalidate()
+        let timer = Timer(timeInterval: 24 * 60 * 60, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.sessionCoordinator.checkForUpdates(userInitiated: false)
+            }
+        }
+        timer.tolerance = 60.0
+        RunLoop.main.add(timer, forMode: .common)
+        updateCheckTimer = timer
     }
 
     private func rescheduleSnoozeTimerIfNeeded() {

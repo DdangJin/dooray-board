@@ -159,6 +159,32 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    private final class FakeAppUpdater: @unchecked Sendable, AppUpdaterPort {
+        var currentVersion: String = "1.11.0"
+        var canInstallInPlace: Bool = true
+        var checkResult: Result<AppReleaseInfo?, AppUpdateError> = .success(nil)
+        var installResult: Result<AppUpdateInstallResult, AppUpdateError> = .success(
+            AppUpdateInstallResult(installedVersion: "1.12.0", bundlePath: "/Applications/DoorayBoard.app")
+        )
+        var checkCalls = 0
+        var installCalls = 0
+
+        func checkLatestRelease(
+            completion: @escaping @Sendable (Result<AppReleaseInfo?, AppUpdateError>) -> Void
+        ) {
+            checkCalls += 1
+            completion(checkResult)
+        }
+
+        func installUpdate(
+            release: AppReleaseInfo,
+            completion: @escaping @Sendable (Result<AppUpdateInstallResult, AppUpdateError>) -> Void
+        ) {
+            installCalls += 1
+            completion(installResult)
+        }
+    }
+
     private final class FakeHotKeyManager: @unchecked Sendable, HotKeyPort {
         var onAction: (@Sendable (HotKeyAction) -> Void)?
         var registerCount = 0
@@ -203,6 +229,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let enricher: FakeAttachmentEnricher
         let summarizer: FakeMessageSummarizer
         let loginItem: FakeLoginItemManager
+        let updater: FakeAppUpdater
         let hotKeys: FakeHotKeyManager
         let workspace: FakeWorkspace
         let engine: BoardEngine
@@ -239,6 +266,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let enricher = FakeAttachmentEnricher()
         let summarizer = FakeMessageSummarizer()
         let loginItem = FakeLoginItemManager()
+        let updater = FakeAppUpdater()
         let hotKeys = FakeHotKeyManager()
         let workspace = FakeWorkspace()
         let engine = BoardEngine(
@@ -282,6 +310,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             attachmentEnricher: enricher,
             summarizer: summarizer,
             loginItemManager: loginItem,
+            updater: updater,
             hotKeyManager: hotKeys,
             engine: engine,
             overlayCoordinator: overlay
@@ -297,6 +326,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             enricher: enricher,
             summarizer: summarizer,
             loginItem: loginItem,
+            updater: updater,
             hotKeys: hotKeys,
             workspace: workspace,
             engine: engine,
@@ -769,5 +799,59 @@ final class AppSessionCoordinatorTests: XCTestCase {
             .legacyLaunchAgentActive(plistPath: "/Users/tester/Library/LaunchAgents/io.github.ddangjin.dooray-board.plist")
         )
         XCTAssertEqual(h.loginItem.registerCount, 2)
+    }
+
+    func testAppUpdaterHybridModeAAndModeBWiring() {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+
+        let release = AppReleaseInfo(
+            tagName: "v1.12.0",
+            version: "1.12.0",
+            releasePageURL: URL(string: "https://github.com/DdangJin/dooray-board/releases/tag/v1.12.0")!,
+            dmgDownloadURL: URL(string: "https://github.com/DdangJin/dooray-board/releases/download/v1.12.0/DoorayBoard-1.12.0-universal.dmg")!,
+            dmgFilename: "DoorayBoard-1.12.0-universal.dmg",
+            sha256SumsURL: URL(string: "https://github.com/DdangJin/dooray-board/releases/download/v1.12.0/SHA256SUMS.txt")!
+        )
+        h.updater.checkResult = .success(release)
+
+        let checkExp = expectation(description: "update check finishes")
+        h.coordinator.checkForUpdates(userInitiated: true) { _ in
+            checkExp.fulfill()
+        }
+        wait(for: [checkExp], timeout: 2.0)
+
+        XCTAssertEqual(h.updater.checkCalls, 1)
+        XCTAssertEqual(h.coordinator.updateStatus, .updateAvailable(release))
+
+        // Mode A: open release page
+        XCTAssertTrue(h.coordinator.openReleasePage(for: release))
+        XCTAssertEqual(h.workspace.openedURLs, [release.releasePageURL])
+
+        // Mode B failure restores .updateAvailable so Mode A fallback remains available
+        h.updater.installResult = .failure(.checksumMismatch)
+        let failExp = expectation(description: "mode B fails safely")
+        var failResult: Result<AppUpdateInstallResult, AppUpdateError>?
+        h.coordinator.installUpdateInApp(release) { res in
+            failResult = res
+            failExp.fulfill()
+        }
+        wait(for: [failExp], timeout: 2.0)
+        XCTAssertEqual(failResult, .failure(.checksumMismatch))
+        XCTAssertEqual(h.coordinator.updateStatus, .updateAvailable(release))
+
+        // Mode B success transitions to .upToDate
+        let installed = AppUpdateInstallResult(installedVersion: "1.12.0", bundlePath: "/Applications/DoorayBoard.app")
+        h.updater.installResult = .success(installed)
+        let okExp = expectation(description: "mode B succeeds")
+        var okResult: Result<AppUpdateInstallResult, AppUpdateError>?
+        h.coordinator.installUpdateInApp(release) { res in
+            okResult = res
+            okExp.fulfill()
+        }
+        wait(for: [okExp], timeout: 2.0)
+        XCTAssertEqual(okResult, .success(installed))
+        XCTAssertEqual(h.coordinator.updateStatus, .upToDate(checkedVersion: "1.12.0"))
+        XCTAssertEqual(h.updater.installCalls, 2)
     }
 }

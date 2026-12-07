@@ -184,4 +184,62 @@ struct CoreBaselineTests {
         #expect(!offState.isMixed)
         #expect(offState.title == "로그인 시 자동 시작")
     }
+
+    @Test("AppUpdatePolicy parses SemVer, validates GitHub Releases JSON/SHA-256, and enforces /Applications eligibility")
+    func appUpdatePolicyParsingAndValidation() {
+        #expect(SemanticVersion(parsing: "v1.12.0") == SemanticVersion(major: 1, minor: 12, patch: 0))
+        #expect(SemanticVersion(parsing: "1.12") == SemanticVersion(major: 1, minor: 12, patch: 0))
+        #expect(SemanticVersion(parsing: "v1.12.0-beta.1")! > SemanticVersion(parsing: "1.11.9")!)
+        #expect(AppUpdatePolicy.isNewer(remoteVersion: "v1.12.0", currentVersion: "1.11.0"))
+        #expect(!AppUpdatePolicy.isNewer(remoteVersion: "v1.11.0", currentVersion: "1.11.0"))
+        #expect(!AppUpdatePolicy.isNewer(remoteVersion: "v1.10.9", currentVersion: "1.11.0"))
+
+        let newerJSON = """
+        {
+          "tag_name": "v1.12.0",
+          "html_url": "https://github.com/DdangJin/dooray-board/releases/tag/v1.12.0",
+          "body": "릴리즈 노트",
+          "draft": false,
+          "prerelease": false,
+          "assets": [
+            {
+              "name": "DoorayBoard-1.12.0-arm64.dmg",
+              "browser_download_url": "https://github.com/DdangJin/dooray-board/releases/download/v1.12.0/DoorayBoard-1.12.0-arm64.dmg"
+            },
+            {
+              "name": "DoorayBoard-1.12.0-universal.dmg",
+              "browser_download_url": "https://github.com/DdangJin/dooray-board/releases/download/v1.12.0/DoorayBoard-1.12.0-universal.dmg"
+            },
+            {
+              "name": "SHA256SUMS.txt",
+              "browser_download_url": "https://github.com/DdangJin/dooray-board/releases/download/v1.12.0/SHA256SUMS.txt"
+            }
+          ]
+        }
+        """
+        let parsed = AppUpdatePolicy.parseLatestReleaseJSON(Data(newerJSON.utf8), currentVersion: "1.11.0")
+        #expect(parsed?.version == "1.12.0")
+        #expect(parsed?.dmgFilename == "DoorayBoard-1.12.0-universal.dmg")
+        #expect(parsed?.sha256SumsURL?.lastPathComponent == "SHA256SUMS.txt")
+
+        // Equal or prerelease or untrusted host -> nil
+        #expect(AppUpdatePolicy.parseLatestReleaseJSON(Data(newerJSON.utf8), currentVersion: "1.12.0") == nil)
+        let untrustedJSON = newerJSON.replacingOccurrences(of: "https://github.com", with: "https://evil.example.invalid")
+        #expect(AppUpdatePolicy.parseLatestReleaseJSON(Data(untrustedJSON.utf8), currentVersion: "1.11.0") == nil)
+
+        let sums = """
+        aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  DoorayBoard-1.12.0-arm64.dmg
+        0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF  DoorayBoard-1.12.0-universal.dmg
+        """
+        #expect(
+            AppUpdatePolicy.parseExpectedSHA256(from: sums, filename: "DoorayBoard-1.12.0-universal.dmg")
+                == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        )
+        #expect(AppUpdatePolicy.parseExpectedSHA256(from: "not-a-hash  DoorayBoard-1.12.0-universal.dmg", filename: "DoorayBoard-1.12.0-universal.dmg") == nil)
+
+        #expect(AppUpdatePolicy.canInstallInPlace(bundlePath: "/Applications/DoorayBoard.app", homeDirectory: "/Users/tester"))
+        #expect(!AppUpdatePolicy.canInstallInPlace(bundlePath: "/Volumes/DoorayBoard/DoorayBoard.app", homeDirectory: "/Users/tester"))
+        #expect(AppUpdatePolicy.isAdHocSignature(codesignOutput: "Signature=adhoc\nCDHash=..."))
+        #expect(!AppUpdatePolicy.isAdHocSignature(codesignOutput: "Authority=Developer ID Application"))
+    }
 }

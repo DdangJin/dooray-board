@@ -1,0 +1,282 @@
+import CryptoKit
+import DoorayBoardCore
+import Foundation
+
+/// Checks GitHub Releases (Mode A) and optionally performs SHA-256 verified
+/// in-place DMG installation into `/Applications` on explicit user request (Mode B).
+public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
+    private let owner: String
+    private let repo: String
+    private let apiBaseURL: URL
+    private let allowedHosts: Set<String>
+    public let currentVersion: String
+    private let bundlePath: String
+    private let homeDirectory: String
+    private let session: URLSession
+    private let logger: (any LoggerPort)?
+
+    public init(
+        owner: String = "DdangJin",
+        repo: String = "dooray-board",
+        apiBaseURL: URL = URL(string: "https://api.github.com")!,
+        allowedHosts: Set<String> = AppUpdatePolicy.defaultTrustedHosts,
+        currentVersion: String = AppConstants.appVersion,
+        bundlePath: String = Bundle.main.bundlePath,
+        homeDirectory: String = NSHomeDirectory(),
+        session: URLSession? = nil,
+        logger: (any LoggerPort)? = nil
+    ) {
+        self.owner = owner
+        self.repo = repo
+        self.apiBaseURL = apiBaseURL
+        self.allowedHosts = allowedHosts
+        self.currentVersion = currentVersion
+        self.bundlePath = bundlePath
+        self.homeDirectory = homeDirectory
+        if let session {
+            self.session = session
+        } else {
+            let config = URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForRequest = 10
+            config.timeoutIntervalForResource = 180
+            config.httpShouldSetCookies = false
+            self.session = URLSession(configuration: config)
+        }
+        self.logger = logger
+    }
+
+    public var canInstallInPlace: Bool {
+        AppUpdatePolicy.canInstallInPlace(bundlePath: bundlePath, homeDirectory: homeDirectory)
+    }
+
+    public func checkLatestRelease(
+        completion: @escaping @Sendable (Result<AppReleaseInfo?, AppUpdateError>) -> Void
+    ) {
+        let endpoint = apiBaseURL
+            .appendingPathComponent("repos")
+            .appendingPathComponent(owner)
+            .appendingPathComponent(repo)
+            .appendingPathComponent("releases")
+            .appendingPathComponent("latest")
+        var request = URLRequest(url: endpoint)
+        request.timeoutInterval = 10
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("DoorayBoard/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+
+        let currentVer = currentVersion
+        let hosts = allowedHosts
+        let logger = self.logger
+        session.dataTask(with: request) { data, response, error in
+            if let error {
+                logger?.log("[updater] check failed: \(error.localizedDescription)")
+                completion(.failure(.network(error.localizedDescription)))
+                return
+            }
+            guard let http = response as? HTTPURLResponse else {
+                completion(.failure(.invalidResponse))
+                return
+            }
+            guard http.statusCode == 200, let data else {
+                logger?.log("[updater] check HTTP \(http.statusCode)")
+                completion(.failure(.network("HTTP \(http.statusCode)")))
+                return
+            }
+            let release = AppUpdatePolicy.parseLatestReleaseJSON(
+                data,
+                currentVersion: currentVer,
+                allowedHosts: hosts
+            )
+            completion(.success(release))
+        }.resume()
+    }
+
+    public func installUpdate(
+        release: AppReleaseInfo,
+        completion: @escaping @Sendable (Result<AppUpdateInstallResult, AppUpdateError>) -> Void
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            let result = self.performInstallSync(release: release)
+            completion(result)
+        }
+    }
+
+    private func performInstallSync(release: AppReleaseInfo) -> Result<AppUpdateInstallResult, AppUpdateError> {
+        guard canInstallInPlace else {
+            return .failure(.notEligibleBundlePath)
+        }
+        guard let dmgURL = release.dmgDownloadURL,
+              let sumsURL = release.sha256SumsURL,
+              let dmgFilename = release.dmgFilename,
+              AppUpdatePolicy.isTrustedGitHubURL(dmgURL, allowedHosts: allowedHosts),
+              AppUpdatePolicy.isTrustedGitHubURL(sumsURL, allowedHosts: allowedHosts) else {
+            return .failure(.missingAsset)
+        }
+
+        // 1. Download SHA256SUMS.txt
+        let sumsData: Data
+        switch fetchDataSync(url: sumsURL, timeout: 15) {
+        case .success(let data):
+            sumsData = data
+        case .failure(let err):
+            return .failure(err)
+        }
+        guard let sumsText = String(data: sumsData, encoding: .utf8),
+              let expectedHash = AppUpdatePolicy.parseExpectedSHA256(from: sumsText, filename: dmgFilename) else {
+            return .failure(.invalidResponse)
+        }
+
+        // 2. Download DMG & verify SHA-256 digest
+        let dmgData: Data
+        switch fetchDataSync(url: dmgURL, timeout: 180) {
+        case .success(let data):
+            dmgData = data
+        case .failure(let err):
+            return .failure(err)
+        }
+
+        let actualDigest = SHA256.hash(data: dmgData).map { String(format: "%02x", $0) }.joined()
+        guard actualDigest == expectedHash else {
+            logger?.log("[updater] SHA-256 mismatch for \(dmgFilename)")
+            return .failure(.checksumMismatch)
+        }
+
+        // 3. Write temp DMG, attach read-only, verify codesign, copy, and swap atomically
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("dooray-board-update-\(UUID().uuidString)")
+        let mountDir = tempDir.appendingPathComponent("mnt")
+        let localDMG = tempDir.appendingPathComponent(dmgFilename)
+        var didAttach = false
+
+        defer {
+            if didAttach {
+                _ = runProcess("/usr/bin/hdiutil", arguments: ["detach", mountDir.path, "-force"])
+            }
+            try? fm.removeItem(at: tempDir)
+        }
+
+        do {
+            try fm.createDirectory(at: mountDir, withIntermediateDirectories: true)
+            try dmgData.write(to: localDMG, options: .atomic)
+        } catch {
+            return .failure(.installFailed(error.localizedDescription))
+        }
+
+        let attachRes = runProcess("/usr/bin/hdiutil", arguments: [
+            "attach", "-nobrowse", "-readonly", "-mountpoint", mountDir.path, localDMG.path,
+        ])
+        guard attachRes.exitCode == 0 else {
+            return .failure(.installFailed("DMG 마운트 실패 (\(attachRes.stderr))"))
+        }
+        didAttach = true
+
+        let mountedApp = mountDir.appendingPathComponent("DoorayBoard.app")
+        guard fm.fileExists(atPath: mountedApp.path) else {
+            return .failure(.missingAsset)
+        }
+
+        let verifyRes = runProcess("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", mountedApp.path])
+        guard verifyRes.exitCode == 0 else {
+            return .failure(.invalidSignature)
+        }
+        let infoRes = runProcess("/usr/bin/codesign", arguments: ["-dv", mountedApp.path])
+        let mayNeedTCCRegrant = AppUpdatePolicy.isAdHocSignature(codesignOutput: infoRes.stderr)
+
+        // 4. Copy to sibling staging path inside parent directory (atomic rename on same volume)
+        let targetURL = URL(fileURLWithPath: bundlePath)
+        let parentURL = targetURL.deletingLastPathComponent()
+        let pidSuffix = ProcessInfo.processInfo.processIdentifier
+        let stagedAppURL = parentURL.appendingPathComponent(".DoorayBoard.app.new.\(pidSuffix)")
+        let backupAppURL = parentURL.appendingPathComponent(".DoorayBoard.app.old.\(pidSuffix)")
+
+        try? fm.removeItem(at: stagedAppURL)
+        try? fm.removeItem(at: backupAppURL)
+
+        let copyRes = runProcess("/usr/bin/ditto", arguments: [mountedApp.path, stagedAppURL.path])
+        guard copyRes.exitCode == 0 else {
+            try? fm.removeItem(at: stagedAppURL)
+            return .failure(.installFailed("앱 복사 실패 (\(copyRes.stderr))"))
+        }
+        _ = runProcess("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", stagedAppURL.path])
+
+        do {
+            if fm.fileExists(atPath: targetURL.path) {
+                try fm.moveItem(at: targetURL, to: backupAppURL)
+            }
+            try fm.moveItem(at: stagedAppURL, to: targetURL)
+            if fm.fileExists(atPath: backupAppURL.path) {
+                try? fm.removeItem(at: backupAppURL)
+            }
+        } catch {
+            try? fm.removeItem(at: stagedAppURL)
+            if !fm.fileExists(atPath: targetURL.path), fm.fileExists(atPath: backupAppURL.path) {
+                try? fm.moveItem(at: backupAppURL, to: targetURL)
+            }
+            return .failure(.installFailed(error.localizedDescription))
+        }
+
+        logger?.log("[updater] installed v\(release.version) to \(bundlePath) (adhoc=\(mayNeedTCCRegrant))")
+        return .success(AppUpdateInstallResult(
+            installedVersion: release.version,
+            bundlePath: bundlePath,
+            requiresRelaunch: true,
+            mayNeedTCCRegrant: mayNeedTCCRegrant
+        ))
+    }
+
+    private func fetchDataSync(url: URL, timeout: TimeInterval) -> Result<Data, AppUpdateError> {
+        final class FetchBox: @unchecked Sendable {
+            var data: Data?
+            var response: URLResponse?
+            var error: Error?
+        }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = timeout
+        req.setValue("DoorayBoard/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+
+        let box = FetchBox()
+        let sem = DispatchSemaphore(value: 0)
+        session.dataTask(with: req) { data, response, error in
+            box.data = data
+            box.response = response
+            box.error = error
+            sem.signal()
+        }.resume()
+        sem.wait()
+
+        if let error = box.error {
+            return .failure(.network(error.localizedDescription))
+        }
+        guard let http = box.response as? HTTPURLResponse else {
+            return .failure(.invalidResponse)
+        }
+        guard http.statusCode == 200, let data = box.data else {
+            return .failure(.network("HTTP \(http.statusCode)"))
+        }
+        return .success(data)
+    }
+
+    private func runProcess(_ executablePath: String, arguments: [String]) -> (exitCode: Int32, stdout: String, stderr: String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executablePath)
+        proc.arguments = arguments
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        do {
+            try proc.run()
+        } catch {
+            return (-1, "", error.localizedDescription)
+        }
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        return (
+            proc.terminationStatus,
+            String(decoding: outData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines),
+            String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+}

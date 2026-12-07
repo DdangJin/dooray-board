@@ -513,6 +513,39 @@ extension AppDelegate {
 
         menu.addItem(.separator())
 
+        let updateMenuItem: NSMenuItem
+        switch sessionCoordinator.updateStatus {
+        case .updateAvailable(let release):
+            updateMenuItem = NSMenuItem(
+                title: "🆕 새 버전 v\(release.version) 업데이트…",
+                action: #selector(presentAvailableUpdatePrompt),
+                keyEquivalent: ""
+            )
+            updateMenuItem.target = self
+        case .installing(let version):
+            updateMenuItem = NSMenuItem(
+                title: "업데이트 설치 중 (v\(version))…",
+                action: nil,
+                keyEquivalent: ""
+            )
+            updateMenuItem.isEnabled = false
+        case .checking:
+            updateMenuItem = NSMenuItem(
+                title: "업데이트 확인 중…",
+                action: nil,
+                keyEquivalent: ""
+            )
+            updateMenuItem.isEnabled = false
+        case .idle, .upToDate, .failed:
+            updateMenuItem = NSMenuItem(
+                title: "업데이트 확인…",
+                action: #selector(checkForUpdatesManually),
+                keyEquivalent: ""
+            )
+            updateMenuItem.target = self
+        }
+        menu.addItem(updateMenuItem)
+
         if let loginState = sessionCoordinator.loginItemMenuState() {
             let loginItem = NSMenuItem(
                 title: loginState.title,
@@ -524,8 +557,8 @@ extension AppDelegate {
             loginItem.isEnabled = loginState.isEnabled
             loginItem.toolTip = loginState.toolTip
             menu.addItem(loginItem)
-            menu.addItem(.separator())
         }
+        menu.addItem(.separator())
 
         let quitItem = NSMenuItem(title: "종료", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
