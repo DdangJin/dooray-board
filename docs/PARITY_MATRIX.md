@@ -7,8 +7,8 @@
 | Metric | Count / Scope | Status |
 |---|---|---|
 | Legacy Runtime Assertions (`Tests/DoorayBoardTests.swift` `L124–993`) | **172/172** assertions (167 active sites; 5 assertions execute ×2 in 2-size loop at `L541–563`, plus 3 `else`-branch guards at `L258/267/273`) | **172/172 `[x] Migrated`** (100% parity verified) |
-| SwiftPM Test Suite (`Core` / `Adapters` / `UI`) | Wave 3 완료 시점 **85** tests → 현행 (`v1.10.0`, 전 타깃 Swift 6 엄격 동시성) **113** tests: **41** `DoorayBoardCoreTests` (3 suites) · **35** `DoorayBoardAdaptersTests` (7 suites) · **37** `DoorayBoardUITests` (**28** XCTest + **9** Swift Testing) | Passing (`swift test -Xswiftc -warnings-as-errors`, 0 failures, 0 warnings) |
-| `UserDefaults` Key Contract (`ADR-0005`) | **27/27** keys (`SettingsKey.allCases`) | **27/27 `[x] Migrated`** (`AdaptersHarnessTests.legacy27KeysRoundTrip`) |
+| SwiftPM Test Suite (`Core` / `Adapters` / `UI`) | Wave 3 완료 시점 **85** tests → 현행 (`v1.11.0`, 전 타깃 Swift 6 엄격 동시성) **124** tests: **44** `DoorayBoardCoreTests` (3 suites) · **38** `DoorayBoardAdaptersTests` (7 suites) · **42** `DoorayBoardUITests` (**33** XCTest + **9** Swift Testing) | Passing (`swift test -Xswiftc -warnings-as-errors`, 0 failures, 0 warnings) |
+| `UserDefaults` Key Contract (`ADR-0005`) | **27/27** 레거시 호환 + **1** `enableOnDeviceSummary` (**28/28** `SettingsKey.allCases`) | **28/28 `[x] Migrated`** (`AdaptersHarnessTests.legacy28KeysRoundTrip`) |
 | Static & Architectural Invariants (`test.sh` stage 4/4) | **11** automated checks (zero legacy root `Sources/*.swift`, read-only SQLite, no focus steal, zero PII/internal domains, placeholder-only HTTP(S) hosts, Korean counters, zero external deps, module boundaries, CoreTests determinism) | Active & Passing |
 
 ### Stage 3 Worker Ownership & Strangler Legend
@@ -160,7 +160,7 @@
 ### 2.3 Operational Compatibility & Runtime Verification (`DEVELOPMENT.md §3–§4` & `ADR-0005`)
 | Contract Area | Invariant to Preserve | Verification Suite / Mechanism | Owner | Status |
 |---|---|---|---|---|
-| 27 `UserDefaults` Keys | Exact key names & value formats (`mutedTitles` ↔ `hiddenChannelTitles`, `"fullScreen"` → `.dedicatedBoard`, etc.) | `CoreBaselineTests.settingsKeyCount`, `AdaptersHarnessTests.legacy27KeysRoundTrip` | `watchers-tdd` | `[x] Migrated` |
+| 28 `UserDefaults` Keys | Exact legacy 27 key names & value formats (`mutedTitles` ↔ `hiddenChannelTitles`, `"fullScreen"` → `.dedicatedBoard`, etc.) + `enableOnDeviceSummary` | `CoreBaselineTests.settingsKeyCount`, `AdaptersHarnessTests.legacy28KeysRoundTrip` | `watchers-tdd` | `[x] Migrated` |
 | CLI Interface & Exit Codes | `--send-test` (`--title/--body/--channel-id/--attachment-*`), `--clear`, `--simulate-read-channel`, `--simulate-read-all`, `--probe-enrich`, `--status`, `--display`, `-v/--version`, `-h/--help`, ignore `-psn_*`, unknown flag exits `2` | `CLIAndLockIntegrationTests.cliFlagsAndExitCodes` + Wave 3 real-machine E2E | `ui-shell-tdd` / `parity-verifier` | `[x] Migrated` |
 | Single-Instance Lock & Signals | `/tmp/dooray-board-<uid>.lock` (`O_CREAT\|O_RDWR\|O_CLOEXEC\|O_NOFOLLOW\|O_NONBLOCK`, `S_IFREG` + UID check, `fchmod 0o600`, `flock LOCK_EX\|LOCK_NB`); clean `SIGTERM`/`SIGINT` shutdown | `CLIAndLockIntegrationTests.posixSingleInstanceLockInvariants` + Wave 3 LaunchAgent verification | `ui-shell-tdd` / `parity-verifier` | `[x] Migrated` |
 | Build, Signing, TCC & LaunchAgent | `build.sh` wraps `.build/release/DoorayBoard` into `/Applications/DoorayBoard.app` (`io.github.ddangjin.dooray-board`), signs with `DoorayBoard Local Signer`, preserves TCC (`--status`), `install-launchagent.sh` runs cleanly | Wave 3 real-machine deploy, codesign, TCC, and LaunchAgent verification | `parity-verifier` | `[x] Migrated` |

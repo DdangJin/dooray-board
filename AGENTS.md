@@ -1,7 +1,7 @@
 # DoorayBoard — AGENTS.md
 
 ## Overview
-- Native macOS menu-bar utility (`LSUIElement = true`, `v1.10.0`): turns a chosen display into an always-on Dooray Messenger (`com.dooray.messenger`) notification board without stealing keyboard focus.
+- Native macOS menu-bar utility (`LSUIElement = true`, `v1.11.0`): turns a chosen display into an always-on Dooray Messenger (`com.dooray.messenger`) notification board without stealing keyboard focus.
 - Zero external dependencies (`Package.swift` forbids `.package(`): modular SwiftPM architecture (`AppKit` + `Foundation` + `Carbon` + `SQLite3`) split across `DoorayBoardCore`, `DoorayBoardAdapters`, `DoorayBoardUI`, `DoorayBoard`, and `DoorayBoardScreenshots`, with Full TDD suites (`Tests/DoorayBoardCoreTests`, `Tests/DoorayBoardAdaptersTests`, `Tests/DoorayBoardUITests`) + `./test.sh`.
 
 ## Non-Negotiable Rules
@@ -19,8 +19,8 @@
 - Rebuilding with ad-hoc signing invalidates TCC: run `./setup-signing-cert.sh` once.
 
 ## Modules (`Sources/`)
-- `DoorayBoardCore`: `DomainModels`, `SettingsSchema`, `Ports`, `ParsingAndClassification`, `BoardEngineContract`, `BoardEngine` (`+Snooze`, `+Enrichment`, `+ReadSyncAndFilter`, `+Lifecycle`, `+Helpers`)
-- `DoorayBoardAdapters`: `SystemClock`, `StatSnapshot`, `ReadOnlySQLiteProbe`, `UserDefaultsSettingsStore`, `UserNotedWatcher`, `DoorayLogWatcher`, `DoorayDeepLinkResolver`, `FocusModeWatcher`, `GlobalHotKeyManager`, `DoorayAttachmentEnricher`, `MacWorkspaceAdapter`
+- `DoorayBoardCore`: `DomainModels`, `SettingsSchema`, `Ports`, `ParsingAndClassification`, `TriageAndSummary`, `LoginItemPolicy`, `BoardEngineContract`, `BoardEngine` (`+Snooze`, `+Enrichment`, `+ReadSyncAndFilter`, `+Lifecycle`, `+Helpers`)
+- `DoorayBoardAdapters`: `SystemClock`, `StatSnapshot`, `ReadOnlySQLiteProbe`, `UserDefaultsSettingsStore`, `UserNotedWatcher`, `DoorayLogWatcher`, `DoorayDeepLinkResolver`, `FocusModeWatcher`, `GlobalHotKeyManager`, `DoorayAttachmentEnricher`, `AppleIntelligenceSummarizer`, `ServiceManagementLoginItemManager`, `MacWorkspaceAdapter`
 - `DoorayBoardUI`: `DesignTokens`, `AppKitBridge`, `BoardPresenterContract`, `Presenters`, `StatusIconPresenter`, `InteractiveControls`, `BannerCardView`, `BannerPanel`, `BoardCardView`, `BoardHeaderView`, `BoardStandbyView`, `BotTickerBarView`, `DedicatedBoardPanel`, `OverlayCoordinator`, `AppSessionCoordinator`
 - `DoorayBoard` (executable): `CLIOptions`, `SingleInstanceLock`, `AppDelegate` (`+Menu`, `+Actions`), `main`
 - `DoorayBoardScreenshots` (executable): standalone PNG generator (`main.swift`)

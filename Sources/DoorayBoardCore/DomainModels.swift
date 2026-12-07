@@ -4,7 +4,7 @@ import Foundation
 
 public enum AppConstants {
     public static let bundleID = "io.github.ddangjin.dooray-board"
-    public static let appVersion = "1.10.0"
+    public static let appVersion = "1.11.0"
     public static let doorayBundleID = "com.dooray.messenger"
     public static let doorayAppPath = "/Applications/Dooray Messenger.app"
 
