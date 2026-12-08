@@ -268,30 +268,6 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     private func rebuildAndPosition(state: QuickControlState) {
         let motion = motionInputProvider()
         let width = QuickControlLayout.defaultPanelWidth
-        let shell = NSView(frame: NSRect(x: 0, y: 0, width: width, height: 100))
-        shell.wantsLayer = true
-
-        let (surface, contentHost) = GlassSurfaceFactory.makeSurface(
-            frame: shell.bounds,
-            cornerRadius: 14,
-            tintColor: NSColor(calibratedWhite: 0.08, alpha: 0.72),
-            reduceTransparency: motion.reduceTransparency,
-            fallbackMaterial: .popover
-        )
-        shell.addSubview(surface)
-
-        let bgTint = NSView(frame: contentHost.bounds)
-        bgTint.autoresizingMask = [.width, .height]
-        bgTint.wantsLayer = true
-        bgTint.layer?.cornerRadius = 14
-        bgTint.layer?.masksToBounds = true
-        bgTint.layer?.backgroundColor = NSColor(
-            calibratedWhite: 0.07,
-            alpha: motion.reduceTransparency ? 0.96 : 0.76
-        ).cgColor
-        bgTint.layer?.borderWidth = 1.0
-        bgTint.layer?.borderColor = NSColor.white.withAlphaComponent(motion.increaseContrast ? 0.30 : 0.16).cgColor
-        contentHost.addSubview(bgTint)
 
         toggleTiles.removeAll()
         segmentedRowLabels.removeAll()
@@ -331,22 +307,64 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         rootStack.addArrangedSubview(makeSeparator())
         rootStack.addArrangedSubview(buildFooterRow(state: state))
 
+        for sub in rootStack.arrangedSubviews {
+            sub.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
+        }
+
+        let measureHost = NSView(frame: NSRect(x: 0, y: 0, width: width - 28, height: 1000))
+        measureHost.addSubview(rootStack)
+        let wConstraint = rootStack.widthAnchor.constraint(equalToConstant: width - 28)
+        wConstraint.isActive = true
+        measureHost.layoutSubtreeIfNeeded()
+        let fittingHeight = max(240, ceil(rootStack.fittingSize.height + 24))
+        wConstraint.isActive = false
+        rootStack.removeFromSuperview()
+
+        let panelSize = NSSize(width: width, height: fittingHeight)
+        let shell = NSView(frame: NSRect(origin: .zero, size: panelSize))
+        shell.wantsLayer = true
+
+        let (surface, contentHost) = GlassSurfaceFactory.makeSurface(
+            frame: NSRect(origin: .zero, size: panelSize),
+            cornerRadius: 14,
+            tintColor: NSColor(calibratedWhite: 0.08, alpha: 0.72),
+            reduceTransparency: motion.reduceTransparency,
+            fallbackMaterial: .popover
+        )
+        surface.translatesAutoresizingMaskIntoConstraints = false
+        shell.addSubview(surface)
+
+        let bgTint = NSView(frame: NSRect(origin: .zero, size: panelSize))
+        bgTint.translatesAutoresizingMaskIntoConstraints = false
+        bgTint.wantsLayer = true
+        bgTint.layer?.cornerRadius = 14
+        bgTint.layer?.masksToBounds = true
+        bgTint.layer?.backgroundColor = NSColor(
+            calibratedWhite: 0.07,
+            alpha: motion.reduceTransparency ? 0.96 : 0.76
+        ).cgColor
+        bgTint.layer?.borderWidth = 1.0
+        bgTint.layer?.borderColor = NSColor.white.withAlphaComponent(motion.increaseContrast ? 0.30 : 0.16).cgColor
+        contentHost.addSubview(bgTint)
         bgTint.addSubview(rootStack)
+
         NSLayoutConstraint.activate([
+            surface.leadingAnchor.constraint(equalTo: shell.leadingAnchor),
+            surface.trailingAnchor.constraint(equalTo: shell.trailingAnchor),
+            surface.topAnchor.constraint(equalTo: shell.topAnchor),
+            surface.bottomAnchor.constraint(equalTo: shell.bottomAnchor),
+
+            bgTint.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
+            bgTint.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
+            bgTint.topAnchor.constraint(equalTo: contentHost.topAnchor),
+            bgTint.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor),
+
             rootStack.leadingAnchor.constraint(equalTo: bgTint.leadingAnchor, constant: 14),
             rootStack.trailingAnchor.constraint(equalTo: bgTint.trailingAnchor, constant: -14),
             rootStack.topAnchor.constraint(equalTo: bgTint.topAnchor, constant: 12),
             rootStack.bottomAnchor.constraint(equalTo: bgTint.bottomAnchor, constant: -12),
         ])
 
-        for sub in rootStack.arrangedSubviews {
-            sub.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
-        }
-
-        shell.layoutSubtreeIfNeeded()
-        let fittingHeight = max(240, ceil(rootStack.fittingSize.height + 24))
-        let panelSize = NSSize(width: width, height: fittingHeight)
-        shell.frame = NSRect(origin: .zero, size: panelSize)
         contentView = shell
 
         let targetVisible = resolvedVisibleFrame(for: currentAnchorRect)
@@ -356,6 +374,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             visibleFrame: targetVisible
         )
         setFrame(targetFrame, display: true)
+        layoutIfNeeded()
     }
 
     private func resolvedVisibleFrame(for anchor: NSRect) -> NSRect {
@@ -456,13 +475,16 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         )
         monitorBtn.widthAnchor.constraint(lessThanOrEqualToConstant: 148).isActive = true
 
-        let row = NSStackView(views: [leftView, monitorBtn])
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let row = NSStackView(views: [leftView, spacer, monitorBtn])
         row.translatesAutoresizingMaskIntoConstraints = false
         row.orientation = .horizontal
         row.alignment = .centerY
         row.distribution = .fill
         row.spacing = 8
-        leftView.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        leftView.setContentHuggingPriority(.required, for: .horizontal)
         monitorBtn.setContentHuggingPriority(.required, for: .horizontal)
         return row
     }
@@ -967,10 +989,14 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         label.setContentHuggingPriority(.required, for: .horizontal)
         label.widthAnchor.constraint(equalToConstant: 64).isActive = true
 
+        control.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        control.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
         let row = NSStackView(views: [label, control])
         row.translatesAutoresizingMaskIntoConstraints = false
         row.orientation = .horizontal
         row.alignment = .centerY
+        row.distribution = .fill
         row.spacing = 8
         return row
     }

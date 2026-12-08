@@ -135,19 +135,36 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         // Dedicated board shows displayMode + fontScale (no banner duration)
         XCTAssertEqual(panel.segmentedRowLabelsForTesting, ["표시 방식", "글자 크기"])
 
-        // Accessibility & acceptsFirstMouse on QuickControlTile and SegmentedPillControl
+        // Accessibility, acceptsFirstMouse & layout geometry on surface, tiles, and SegmentedPillControl
+        panel.layoutIfNeeded()
         let contentView = try XCTUnwrap(panel.contentView)
+        XCTAssertEqual(contentView.bounds.width, panel.frame.width, accuracy: 1.0)
+        XCTAssertEqual(contentView.bounds.height, panel.frame.height, accuracy: 1.0)
+        for surface in contentView.subviews {
+            XCTAssertEqual(surface.frame.size.width, contentView.bounds.width, accuracy: 1.0)
+            XCTAssertEqual(surface.frame.size.height, contentView.bounds.height, accuracy: 1.0)
+        }
         let tiles = collectSubviews(ofType: QuickControlTile.self, in: contentView)
         XCTAssertEqual(tiles.count, 4)
         for tile in tiles {
             XCTAssertTrue(tile.acceptsFirstMouse(for: nil))
             XCTAssertTrue(tile.isAccessibilityElement())
             XCTAssertFalse((tile.accessibilityLabel() ?? "").isEmpty)
+            let rectInContent = tile.convert(tile.bounds, to: contentView)
+            XCTAssertGreaterThanOrEqual(rectInContent.minY, -0.5)
+            XCTAssertLessThanOrEqual(rectInContent.maxY, contentView.bounds.height + 0.5)
+            XCTAssertGreaterThanOrEqual(rectInContent.minX, -0.5)
+            XCTAssertLessThanOrEqual(rectInContent.maxX, contentView.bounds.width + 0.5)
+            XCTAssertGreaterThanOrEqual(rectInContent.height, 50)
+            XCTAssertGreaterThanOrEqual(rectInContent.width, 140)
         }
         let segControls = collectSubviews(ofType: SegmentedPillControl.self, in: contentView)
         XCTAssertEqual(segControls.count, 2)
         for seg in segControls {
             XCTAssertTrue(seg.acceptsFirstMouse(for: nil))
+            let segInContent = seg.convert(seg.bounds, to: contentView)
+            XCTAssertGreaterThanOrEqual(segInContent.width, 200)
+            XCTAssertEqual(segInContent.maxX, contentView.bounds.width - 14, accuracy: 2.0)
         }
 
         // Clicking toggles and recall keeps panel OPEN
@@ -176,7 +193,17 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         panel.simulateRecentDrawerToggleForTesting()
         XCTAssertTrue(panel.isRecentDrawerExpandedForTesting)
         XCTAssertTrue(panel.isPanelVisibleForTesting)
+        panel.layoutIfNeeded()
         let expandedContent = try XCTUnwrap(panel.contentView)
+        if let expandedSurface = expandedContent.subviews.first {
+            XCTAssertEqual(expandedSurface.frame.size.width, expandedContent.bounds.width, accuracy: 1.0)
+            XCTAssertEqual(expandedSurface.frame.size.height, expandedContent.bounds.height, accuracy: 1.0)
+        }
+        for tile in collectSubviews(ofType: QuickControlTile.self, in: expandedContent) {
+            let rectInExpanded = tile.convert(tile.bounds, to: expandedContent)
+            XCTAssertGreaterThanOrEqual(rectInExpanded.minY, -0.5)
+            XCTAssertLessThanOrEqual(rectInExpanded.maxY, expandedContent.bounds.height + 0.5)
+        }
         let drawerTexts = collectSubviews(ofType: NSTextField.self, in: expandedContent).map(\.stringValue)
         XCTAssertTrue(drawerTexts.contains(where: { $0.contains("방 A") }))
         let drawerButtons = collectSubviews(ofType: PillActionButton.self, in: expandedContent)
