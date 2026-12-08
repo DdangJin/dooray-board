@@ -124,6 +124,93 @@ extension BoardEngine {
                 )
             }
         }
+        for rIdx in _snapshot.recentNotifications.indices where _snapshot.recentNotifications[rIdx].id == notificationId {
+            _ = attachAndPromoteLocked(
+                &_snapshot.recentNotifications[rIdx],
+                attachment: attachment,
+                mentionsUser: mentionsUser
+            )
+        }
+    }
+
+    func recordRecentNotificationLocked(_ notification: DoorayNotification, insertAtFront: Bool) {
+        var copy = notification
+        if copy.attachment == nil, let cachedAtt = attachmentCache[copy.id] {
+            copy.attachment = cachedAtt
+        }
+        if let idx = _snapshot.recentNotifications.firstIndex(where: { existing in
+            existing.id == copy.id || (copy.recId > 0 && existing.recId == copy.recId)
+        }) {
+            let existing = _snapshot.recentNotifications[idx]
+            if copy.attachment == nil { copy.attachment = existing.attachment }
+            if copy.channelId == nil { copy.channelId = existing.channelId }
+            if insertAtFront {
+                _snapshot.recentNotifications.remove(at: idx)
+                _snapshot.recentNotifications.insert(copy, at: 0)
+                bannerReplayCursor = 0
+            } else {
+                _snapshot.recentNotifications[idx] = copy
+            }
+        } else if insertAtFront {
+            _snapshot.recentNotifications.insert(copy, at: 0)
+            bannerReplayCursor = 0
+        } else {
+            _snapshot.recentNotifications.append(copy)
+        }
+        if _snapshot.recentNotifications.count > maxRecentNotifications {
+            _snapshot.recentNotifications = Array(_snapshot.recentNotifications.prefix(maxRecentNotifications))
+        }
+    }
+
+    func mergedRecentCandidatesLocked(
+        fallbackCandidates: [DoorayNotification],
+        settings: SettingsSnapshot
+    ) -> [DoorayNotification] {
+        for raw in fallbackCandidates {
+            var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
+            item = applyLearnedNonDMClassificationLocked(item)
+            if item.attachment == nil, let cachedAtt = attachmentCache[item.id] {
+                item.attachment = cachedAtt
+            }
+            item = reclassifyNotification(item, rule: settings.mentionRule)
+            if settings.hiddenChannelTitles.contains(item.title) { continue }
+            if settings.filterMode == .dmAndMentionOnly && !item.priority.isHighPriority { continue }
+
+            let alreadyExists = _snapshot.recentNotifications.contains { existing in
+                existing.id == item.id || (item.recId > 0 && existing.recId == item.recId)
+            }
+            if !alreadyExists && _snapshot.recentNotifications.count < maxRecentNotifications {
+                _snapshot.recentNotifications.append(item)
+            }
+        }
+        return _snapshot.recentNotifications
+    }
+
+    func isRecentNotificationVisibleLocked(_ item: DoorayNotification, displayMode: DisplayMode) -> Bool {
+        if displayMode == .dedicatedBoard {
+            return _snapshot.isNotificationVisible(item)
+        }
+        return bannerNotifications.contains { banner in
+            banner.id == item.id || (item.recId > 0 && banner.recId == item.recId)
+        }
+    }
+
+    func prepareForReplayLocked(_ raw: DoorayNotification, settings: SettingsSnapshot) -> DoorayNotification {
+        var replayed = resolveChannelIdIfMissingLocked(raw, settings: settings)
+        if replayed.attachment == nil {
+            replayed.attachment = attachmentCache[replayed.id]
+        }
+        replayed = reclassifyNotification(replayed, rule: settings.mentionRule)
+        return replayed
+    }
+
+    func grantReplayGraceLocked(for notifications: [DoorayNotification]) {
+        let now = clock.now()
+        for item in notifications {
+            if let idx = findCardIndexLocked(channelId: item.channelId, title: item.title) {
+                autoExpireGraceByCardId[_snapshot.cards[idx].id] = now
+            }
+        }
     }
 
     func recordRecentTitleLocked(_ title: String) {

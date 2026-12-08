@@ -171,12 +171,59 @@ extension BoardEngine {
         return effects
     }
 
-    @discardableResult
-    public func replayLatest() -> [BoardEffect] {
+    public func recentHistory(fallbackCandidates: [DoorayNotification] = []) -> [RecentNotificationMenuItem] {
         lock.lock()
         defer { lock.unlock() }
 
-        guard var replayed = latestNotification else { return [] }
+        let settings = settingsStore.load()
+        let candidates = mergedRecentCandidatesLocked(fallbackCandidates: fallbackCandidates, settings: settings)
+        return candidates.map { item in
+            let attTitle = item.attachment?.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let bodyText = item.cleanBody.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            let snippet = !bodyText.isEmpty ? bodyText : (attTitle ?? "")
+            return RecentNotificationMenuItem(
+                id: item.id,
+                title: item.title,
+                sender: item.sender,
+                snippet: snippet,
+                priority: item.priority,
+                deliveredDate: item.deliveredDate,
+                isCurrentlyVisible: isRecentNotificationVisibleLocked(item, displayMode: settings.displayMode)
+            )
+        }
+    }
+
+    public func nextDisappearedReplayCandidate(fallbackCandidates: [DoorayNotification] = []) -> DoorayNotification? {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let settings = settingsStore.load()
+        let candidates = mergedRecentCandidatesLocked(fallbackCandidates: fallbackCandidates, settings: settings)
+        guard !candidates.isEmpty else { return nil }
+        if settings.displayMode == .dedicatedBoard {
+            return _snapshot.nextReplayableNotification
+        }
+        return candidates[bannerReplayCursor % candidates.count]
+    }
+
+    @discardableResult
+    public func replayLatest(fallbackCandidates: [DoorayNotification] = []) -> [BoardEffect] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let initialSettings = settingsStore.load()
+        let candidates = mergedRecentCandidatesLocked(fallbackCandidates: fallbackCandidates, settings: initialSettings)
+        guard !candidates.isEmpty else { return [] }
+
+        let target: DoorayNotification
+        if initialSettings.displayMode == .dedicatedBoard {
+            target = _snapshot.nextReplayableNotification ?? candidates[0]
+        } else {
+            let idx = bannerReplayCursor % candidates.count
+            target = candidates[idx]
+            bannerReplayCursor = (idx + 1) % candidates.count
+        }
+
         let settings = settingsStore.update { current in
             if current.displayMode == .dedicatedBoard && current.isBoardHidden {
                 current.isBoardHidden = false
@@ -185,12 +232,76 @@ extension BoardEngine {
         _snapshot.displayMode = settings.displayMode
         _snapshot.isBoardHidden = settings.isBoardHidden
 
-        replayed = resolveChannelIdIfMissingLocked(replayed, settings: settings)
-        if replayed.attachment == nil {
-            replayed.attachment = attachmentCache[replayed.id]
+        let replayed = prepareForReplayLocked(target, settings: settings)
+        let effects = showBatchLocked([replayed], bypassFilter: true, recordInRecentHistory: false)
+        if settings.displayMode == .dedicatedBoard {
+            grantReplayGraceLocked(for: [replayed])
         }
-        replayed = reclassifyNotification(replayed, rule: settings.mentionRule)
-        return showBatch([replayed], bypassFilter: true)
+        return effects
+    }
+
+    @discardableResult
+    public func replayNotification(id: UUID, fallbackCandidates: [DoorayNotification] = []) -> [BoardEffect] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let initialSettings = settingsStore.load()
+        let candidates = mergedRecentCandidatesLocked(fallbackCandidates: fallbackCandidates, settings: initialSettings)
+        guard let target = candidates.first(where: { $0.id == id }) else { return [] }
+
+        let settings = settingsStore.update { current in
+            if current.displayMode == .dedicatedBoard && current.isBoardHidden {
+                current.isBoardHidden = false
+            }
+        }
+        _snapshot.displayMode = settings.displayMode
+        _snapshot.isBoardHidden = settings.isBoardHidden
+
+        let replayed = prepareForReplayLocked(target, settings: settings)
+        let effects = showBatchLocked([replayed], bypassFilter: true, recordInRecentHistory: false)
+        if settings.displayMode == .dedicatedBoard {
+            grantReplayGraceLocked(for: [replayed])
+        }
+        return effects
+    }
+
+    @discardableResult
+    public func replayAllDisappeared(maxCount: Int = 5, fallbackCandidates: [DoorayNotification] = []) -> [BoardEffect] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard maxCount > 0 else { return [] }
+        let initialSettings = settingsStore.load()
+        let candidates = mergedRecentCandidatesLocked(fallbackCandidates: fallbackCandidates, settings: initialSettings)
+        guard !candidates.isEmpty else { return [] }
+
+        let missing: [DoorayNotification]
+        if initialSettings.displayMode == .dedicatedBoard {
+            let missingRooms = candidates.filter { !_snapshot.isRoomVisible(for: $0) }
+            if !missingRooms.isEmpty {
+                missing = Array(missingRooms.prefix(maxCount))
+            } else {
+                missing = Array(candidates.filter { !_snapshot.isNotificationVisible($0) }.prefix(maxCount))
+            }
+        } else {
+            missing = Array(candidates.filter { !isRecentNotificationVisibleLocked($0, displayMode: initialSettings.displayMode) }.prefix(maxCount))
+        }
+        guard !missing.isEmpty else { return [] }
+
+        let settings = settingsStore.update { current in
+            if current.displayMode == .dedicatedBoard && current.isBoardHidden {
+                current.isBoardHidden = false
+            }
+        }
+        _snapshot.displayMode = settings.displayMode
+        _snapshot.isBoardHidden = settings.isBoardHidden
+
+        let prepared = missing.map { prepareForReplayLocked($0, settings: settings) }
+        let effects = showBatchLocked(Array(prepared.reversed()), bypassFilter: true, recordInRecentHistory: false)
+        if settings.displayMode == .dedicatedBoard {
+            grantReplayGraceLocked(for: prepared)
+        }
+        return effects
     }
 
     @discardableResult
@@ -273,6 +384,13 @@ extension BoardEngine {
         if _snapshot.dismissedHistory.count > maxHistory {
             _snapshot.dismissedHistory = Array(_snapshot.dismissedHistory.prefix(maxHistory))
         }
+        let maxRecent = critical ? 5 : 10
+        if _snapshot.recentNotifications.count > maxRecent {
+            _snapshot.recentNotifications = Array(_snapshot.recentNotifications.prefix(maxRecent))
+            if bannerReplayCursor >= _snapshot.recentNotifications.count {
+                bannerReplayCursor = 0
+            }
+        }
         let maxHandledIds = critical ? 500 : 1000
         if countedHandledMessageOrder.count > maxHandledIds {
             let excess = countedHandledMessageOrder.count - maxHandledIds
@@ -298,8 +416,8 @@ extension BoardEngine {
             for card in _snapshot.cards { liveIds.formUnion(card.messages.map(\.id)) }
             for entry in _snapshot.snoozedCards { liveIds.formUnion(entry.card.messages.map(\.id)) }
             for card in _snapshot.dismissedHistory { liveIds.formUnion(card.messages.map(\.id)) }
+            for msg in _snapshot.recentNotifications { liveIds.insert(msg.id) }
             for msg in bannerNotifications { liveIds.insert(msg.id) }
-            if let latestId = latestNotification?.id { liveIds.insert(latestId) }
             attachmentCache = attachmentCache.filter { liveIds.contains($0.key) }
             attachmentCacheOrder.removeAll { attachmentCache[$0] == nil }
             pendingFilteredForEnrichment.removeAll()

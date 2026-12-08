@@ -66,9 +66,11 @@ extension BoardEngine {
             }
         }
 
-        if var latest = latestNotification, !latest.isTest, latest.channelId == nil, ChannelTitleMatcher.titlesMatch(latest.title, title) {
-            latest.channelId = channelId
-            latestNotification = latest
+        for rIdx in _snapshot.recentNotifications.indices where !_snapshot.recentNotifications[rIdx].isTest {
+            if _snapshot.recentNotifications[rIdx].channelId == nil
+                && ChannelTitleMatcher.titlesMatch(_snapshot.recentNotifications[rIdx].title, title) {
+                _snapshot.recentNotifications[rIdx].channelId = channelId
+            }
         }
 
         var effects: [BoardEffect] = []
@@ -110,14 +112,6 @@ extension BoardEngine {
         let combined = [attachment.title ?? "", attachment.text ?? ""].joined(separator: "\n")
         let mentionsUser = NotificationClassifier.containsMentionKeyword(in: combined, rule: settings.mentionRule)
 
-        if latestNotification?.id == notificationId {
-            latestNotification?.attachment = attachment
-            if latestNotification?.priority != .mention && mentionsUser {
-                latestNotification?.priority = .mention
-            } else if latestNotification?.priority == .dm {
-                latestNotification?.priority = .bot
-            }
-        }
         updateAttachmentInDismissedHistoryLocked(notificationId: notificationId, attachment: attachment, mentionsUser: mentionsUser)
 
         // 1. Active board cards
@@ -220,7 +214,7 @@ extension BoardEngine {
             if mentionsUser {
                 pending.attachment = attachment
                 pending.priority = .mention
-                var effects = showBatch([pending], bypassFilter: false)
+                var effects = showBatchLocked([pending], bypassFilter: false, recordInRecentHistory: true)
                 let accepted = _snapshot.cards.contains(where: { card in
                     card.messages.contains(where: { $0.id == pending.id })
                 }) || bannerNotifications.contains(where: { $0.id == pending.id })

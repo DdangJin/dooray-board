@@ -142,7 +142,7 @@ public final class AppSessionCoordinator {
             self?.handlePauseStateTransition()
         }
         overlayCoordinator.onUndoDismissed = { [weak self] in
-            self?.restoreLastDismissed()
+            self?.undoOrRecallLastDisappeared()
         }
         overlayCoordinator.onClearAll = { [weak self] in
             self?.dismissVisible()
@@ -274,7 +274,7 @@ public final class AppSessionCoordinator {
             dismissVisible()
         case .undoDismissed:
             guard mode == .dedicatedBoard else { return }
-            restoreLastDismissed()
+            undoOrRecallLastDisappeared()
         case .openTopPriorityRoom:
             let (activated, effects) = engine.openTopPriorityCard(optionPressed: false)
             if activated {
@@ -429,18 +429,52 @@ public final class AppSessionCoordinator {
         applyEffects(engine.show(item, bypassFilter: true))
     }
 
+    private var watcherFallbackCandidates: [DoorayNotification] {
+        var items = watcher.recentNotifications
+        if let latest = watcher.latestNotification,
+           !items.contains(where: { $0.id == latest.id || (latest.recId > 0 && $0.recId == latest.recId) }) {
+            items.insert(latest, at: 0)
+        }
+        return items
+    }
+
     public func replayLatest() {
-        let effects = engine.replayLatest()
+        let effects = engine.replayLatest(fallbackCandidates: watcherFallbackCandidates)
         if !effects.isEmpty {
             applyEffects(effects)
-            return
+            onStatusIconNeedsUpdate?()
         }
-        if let fallback = watcher.latestNotification {
-            let current = settingsStore.load()
-            if current.displayMode == .dedicatedBoard && current.isBoardHidden {
-                applyEffects(engine.setBoardHidden(false))
-            }
-            applyEffects(engine.show(fallback, bypassFilter: true))
+    }
+
+    public func replayNotification(id: UUID) {
+        let effects = engine.replayNotification(id: id, fallbackCandidates: watcherFallbackCandidates)
+        if !effects.isEmpty {
+            applyEffects(effects)
+            onStatusIconNeedsUpdate?()
+        }
+    }
+
+    public func replayAllDisappeared(maxCount: Int = 5) {
+        let effects = engine.replayAllDisappeared(maxCount: maxCount, fallbackCandidates: watcherFallbackCandidates)
+        if !effects.isEmpty {
+            applyEffects(effects)
+            onStatusIconNeedsUpdate?()
+        }
+    }
+
+    public func recentNotificationMenuItems() -> [RecentNotificationMenuItem] {
+        engine.recentHistory(fallbackCandidates: watcherFallbackCandidates)
+    }
+
+    public func nextReplayableTitle() -> String? {
+        engine.nextDisappearedReplayCandidate(fallbackCandidates: watcherFallbackCandidates)?.title
+    }
+
+    public func undoOrRecallLastDisappeared() {
+        if !engine.snapshot.dismissedHistory.isEmpty {
+            restoreLastDismissed()
+        } else {
+            replayLatest()
         }
     }
 

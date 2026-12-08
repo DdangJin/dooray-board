@@ -6,6 +6,7 @@ public struct BoardSnapshot: Equatable, Sendable {
     public var cards: [ChannelCard]
     public var snoozedCards: [SnoozedCard]
     public var dismissedHistory: [ChannelCard]
+    public var recentNotifications: [DoorayNotification]
     public var watcherStatus: WatcherStatus
     public var highlightedCardId: UUID?
     public var pulseHighPriority: Bool
@@ -20,6 +21,7 @@ public struct BoardSnapshot: Equatable, Sendable {
         cards: [ChannelCard] = [],
         snoozedCards: [SnoozedCard] = [],
         dismissedHistory: [ChannelCard] = [],
+        recentNotifications: [DoorayNotification] = [],
         watcherStatus: WatcherStatus = .initializing,
         highlightedCardId: UUID? = nil,
         pulseHighPriority: Bool = false,
@@ -33,6 +35,7 @@ public struct BoardSnapshot: Equatable, Sendable {
         self.cards = cards
         self.snoozedCards = snoozedCards
         self.dismissedHistory = dismissedHistory
+        self.recentNotifications = recentNotifications
         self.watcherStatus = watcherStatus
         self.highlightedCardId = highlightedCardId
         self.pulseHighPriority = pulseHighPriority
@@ -42,6 +45,31 @@ public struct BoardSnapshot: Equatable, Sendable {
         self.isBoardHidden = isBoardHidden
         self.isScreenLocked = isScreenLocked
         self.isDisplaySleeping = isDisplaySleeping
+    }
+
+    public func isRoomVisible(for notification: DoorayNotification) -> Bool {
+        cards.contains { card in
+            if let chId = notification.channelId, !chId.isEmpty,
+               let cardChId = card.channelId, !cardChId.isEmpty {
+                return cardChId == chId
+            }
+            return ChannelTitleMatcher.titlesMatch(card.title, notification.title)
+        }
+    }
+
+    public func isNotificationVisible(_ notification: DoorayNotification) -> Bool {
+        cards.contains { card in
+            card.messages.contains { msg in
+                msg.id == notification.id || (notification.recId > 0 && msg.recId == notification.recId)
+            }
+        }
+    }
+
+    public var nextReplayableNotification: DoorayNotification? {
+        if let missingRoom = recentNotifications.first(where: { !isRoomVisible(for: $0) }) {
+            return missingRoom
+        }
+        return recentNotifications.first(where: { !isNotificationVisible($0) })
     }
 }
 

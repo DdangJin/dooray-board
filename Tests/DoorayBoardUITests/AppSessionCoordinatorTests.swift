@@ -50,6 +50,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
     private final class FakeNotificationWatcher: @unchecked Sendable, NotificationWatcherPort {
         var currentStatus: WatcherStatus = .watching(appId: 59, lastRecId: 1)
         var latestNotification: DoorayNotification?
+        var recentNotifications: [DoorayNotification] = []
         var onEvent: (@Sendable (NotificationFeedEvent) -> Void)?
         var isDisplaySleeping = false
         var isLowPowerMode = false
@@ -865,5 +866,84 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(okResult, .success(installed))
         XCTAssertEqual(h.coordinator.updateStatus, .upToDate(checkedVersion: "1.12.0"))
         XCTAssertEqual(h.updater.installCalls, 2)
+    }
+
+    func testRepeatedReplayHistoryMenuAndUndoFallbackInCoordinator() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .dedicatedBoard,
+            targetDisplayName: "Offscreen Display",
+            targetDisplayId: 1
+        ))
+        defer { h.overlay.stop() }
+
+        let t0 = h.clock.now()
+        let n1 = NotificationClassifier.makeNotification(
+            recId: 101,
+            title: "방 1",
+            subtitle: nil,
+            body: "김개발: 첫 번째",
+            deliveredDate: t0,
+            isTest: false,
+            channelId: "ch1",
+            rule: h.settings.load().mentionRule
+        )
+        let n2 = NotificationClassifier.makeNotification(
+            recId: 102,
+            title: "방 2",
+            subtitle: nil,
+            body: "박리드: 두 번째",
+            deliveredDate: t0.addingTimeInterval(1),
+            isTest: false,
+            channelId: "ch2",
+            rule: h.settings.load().mentionRule
+        )
+        let n3 = NotificationClassifier.makeNotification(
+            recId: 103,
+            title: "방 3",
+            subtitle: nil,
+            body: "이디자인",
+            deliveredDate: t0.addingTimeInterval(2),
+            isTest: false,
+            channelId: "ch3",
+            rule: h.settings.load().mentionRule
+        )
+
+        // 1. Cold-start fallback stepping
+        h.watcher.recentNotifications = [n3, n2]
+        h.watcher.latestNotification = n3
+        h.coordinator.replayLatest()
+        XCTAssertEqual(h.engine.snapshot.cards.map(\.channelId), ["ch3"])
+        h.coordinator.replayLatest()
+        XCTAssertEqual(Set(h.engine.snapshot.cards.compactMap(\.channelId)), ["ch3", "ch2"])
+
+        // 2. Runtime read-synced notifications -> menu items & repeated replay + undo fallback
+        h.coordinator.handleWatcherEvent(.notifications([n1]))
+        h.coordinator.handleReadSyncEvent(.allRead)
+        XCTAssertEqual(h.engine.visibleCount, 0)
+
+        let menuItems = h.coordinator.recentNotificationMenuItems()
+        XCTAssertEqual(menuItems.count, 3)
+        XCTAssertTrue(menuItems.allSatisfy { !$0.isCurrentlyVisible })
+
+        // Undo hotkey when dismissedHistory is empty recalls the latest disappeared alert in board mode
+        h.coordinator.handleHotKeyAction(.undoDismissed)
+        XCTAssertEqual(h.engine.visibleCount, 1)
+
+        // Replay remaining disappeared alerts one by one, then selective replayNotification and replayAllDisappeared
+        h.coordinator.replayLatest()
+        XCTAssertEqual(h.engine.visibleCount, 2)
+        h.coordinator.replayAllDisappeared()
+        XCTAssertEqual(h.engine.visibleCount, 3)
+
+        h.coordinator.handleReadSyncEvent(.allRead)
+        XCTAssertEqual(h.engine.visibleCount, 0)
+        h.coordinator.replayNotification(id: n2.id)
+        XCTAssertEqual(h.engine.snapshot.cards.map(\.channelId), ["ch2"])
+
+        // Banner mode still ignores undoDismissed hotkey
+        h.coordinator.selectDisplayMode(.banner)
+        h.coordinator.handleReadSyncEvent(.allRead)
+        h.coordinator.handleHotKeyAction(.undoDismissed)
+        XCTAssertEqual(h.engine.visibleCount, 0)
     }
 }

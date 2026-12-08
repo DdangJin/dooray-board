@@ -175,11 +175,14 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public func refreshHeaderControls() {
         let now = nowProvider()
         let title = Self.resolvedDisplayTitle(settings: settings, displays: displaysProvider())
+        let undoTitle = snapshot.dismissedHistory.first?.title
+        let recallTitle = undoTitle == nil ? snapshot.nextReplayableNotification?.title : nil
         headerView.update(
             cards: snapshot.cards,
             snoozedCards: snapshot.snoozedCards,
             watcherStatus: snapshot.watcherStatus,
-            undoTitle: snapshot.dismissedHistory.first?.title,
+            undoTitle: undoTitle,
+            recallTitle: recallTitle,
             settings: settings,
             targetDisplayTitle: title,
             boardWidth: frame.width,

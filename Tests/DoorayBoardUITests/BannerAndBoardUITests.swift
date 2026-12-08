@@ -1187,5 +1187,39 @@ final class BannerAndBoardUITests: XCTestCase {
         let standby = try XCTUnwrap(board.standbyViewForTesting)
         let standbyTexts = collectSubviews(ofType: NSTextField.self, in: standby).map(\.stringValue)
         XCTAssertTrue(standbyTexts.contains(where: { $0.contains("약 25분 뒤") }))
+
+        // Header undo/recall button stays visible for disappeared recentNotifications even when dismissedHistory is empty
+        let disappeared = DoorayNotification(
+            recId: 55,
+            title: "사라진 방",
+            subtitle: nil,
+            body: "김개발: 놓친 알림",
+            sender: "김개발",
+            cleanBody: "놓친 알림",
+            priority: .group,
+            deliveredDate: now,
+            isTest: true,
+            channelId: "55"
+        )
+        for size in [NSSize(width: 960, height: 540), NSSize(width: 720, height: 1280)] {
+            let recallBoard = DedicatedBoardPanel(
+                frame: NSRect(origin: NSPoint(x: -5000, y: -5000), size: size),
+                settings: SettingsSnapshot()
+            )
+            defer { recallBoard.close() }
+            recallBoard.update(
+                snapshot: BoardSnapshot(cards: [], recentNotifications: [disappeared]),
+                settings: SettingsSnapshot()
+            )
+            recallBoard.contentView?.layoutSubtreeIfNeeded()
+            let leftRect = recallBoard.headerLeftFrameForTesting
+            let rightRect = recallBoard.headerRightFrameForTesting
+            XCTAssertLessThanOrEqual(leftRect.maxX, rightRect.minX + 0.5)
+            let recallButton = collectSubviews(ofType: PillActionButton.self, in: recallBoard.contentView!).first {
+                ($0.toolTip ?? "").contains("사라진 최근 알림 다시 보기")
+            }
+            let btn = try XCTUnwrap(recallButton)
+            XCTAssertFalse(btn.isHidden)
+        }
     }
 }

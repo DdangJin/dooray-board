@@ -18,6 +18,16 @@ extension AppDelegate {
         sessionCoordinator.replayLatest()
     }
 
+    @objc func replayRecentNotificationMenu(_ sender: NSMenuItem) {
+        guard let uuidStr = sender.representedObject as? String,
+              let id = UUID(uuidString: uuidStr) else { return }
+        sessionCoordinator.replayNotification(id: id)
+    }
+
+    @objc func replayAllDisappearedMenu() {
+        sessionCoordinator.replayAllDisappeared()
+    }
+
     @objc func dismissAllToasts() {
         sessionCoordinator.dismissVisible()
     }

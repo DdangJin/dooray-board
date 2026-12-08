@@ -919,4 +919,128 @@ struct BoardEngineTests {
         #expect(applied)
         #expect(h.engine.snapshot.cards.first(where: { $0.channelId == "9400" })?.highestPriority == .bot)
     }
+
+    @Test("Repeated replayLatest cycles disappeared alerts, supports banner cursor, fallback candidates, read-skipped capture, and selective replay")
+    func repeatedReplayAndRecentHistory() {
+        // 1. Dedicated board: Room A (A1), Room B (B1, B2), Room C (C1)
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, autoExpireOption: .minutes30))
+        let t0 = h.clock.now()
+        let a1 = makeNotif(recId: 1, title: "방 A", body: "김개발: A1", deliveredDate: t0, channelId: "chA")
+        let b1 = makeNotif(recId: 2, title: "방 B", body: "김개발: B1", deliveredDate: t0.addingTimeInterval(10), channelId: "chB")
+        let b2 = makeNotif(recId: 3, title: "방 B", body: "박리드: B2", deliveredDate: t0.addingTimeInterval(20), channelId: "chB")
+        let c1 = makeNotif(recId: 4, title: "방 C", body: "이디자인", deliveredDate: t0.addingTimeInterval(30), channelId: "chC")
+        h.engine.showBatch([a1, b1, b2, c1], bypassFilter: false)
+        h.engine.markAllRead(includeTest: false)
+        #expect(h.engine.snapshot.cards.isEmpty)
+
+        // Call 1 -> C1 (Room C)
+        h.engine.replayLatest()
+        #expect(h.engine.snapshot.cards.map(\.channelId) == ["chC"])
+
+        // Call 2 -> B2 (disappeared Room B prioritized before older B1)
+        h.engine.replayLatest()
+        #expect(Set(h.engine.snapshot.cards.compactMap(\.channelId)) == ["chC", "chB"])
+        #expect(h.engine.snapshot.cards.first(where: { $0.channelId == "chB" })?.messages.map(\.id) == [b2.id])
+
+        // Call 3 -> A1 (disappeared Room A prioritized before already-visible Room B's older B1)
+        h.engine.replayLatest()
+        #expect(Set(h.engine.snapshot.cards.compactMap(\.channelId)) == ["chC", "chB", "chA"])
+
+        // Call 4 -> B1 (disappeared older message in already-visible Room B)
+        h.engine.replayLatest()
+        #expect(h.engine.snapshot.cards.first(where: { $0.channelId == "chB" })?.messages.map(\.id) == [b2.id, b1.id])
+
+        // Call 5 -> all visible; safely replays latest without duplicating messages
+        h.engine.replayLatest()
+        #expect(h.engine.snapshot.cards.count == 3)
+        #expect(h.engine.snapshot.cards.first(where: { $0.channelId == "chC" })?.messages.count == 1)
+        #expect(h.engine.snapshot.recentNotifications.first?.id == c1.id)
+
+        // 2. Banner mode cursor steps sequentially through [C1, B1, A1] and resets on new arrival
+        let hb = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let ba = makeNotif(recId: 11, title: "배너 A", body: "김개발: 1", deliveredDate: t0, channelId: "bA")
+        let bb = makeNotif(recId: 12, title: "배너 B", body: "김개발: 2", deliveredDate: t0.addingTimeInterval(1), channelId: "bB")
+        let bc = makeNotif(recId: 13, title: "배너 C", body: "김개발: 3", deliveredDate: t0.addingTimeInterval(2), channelId: "bC")
+        hb.engine.showBatch([ba, bb, bc], bypassFilter: false)
+        hb.engine.dismissVisible()
+
+        let r1 = hb.engine.replayLatest()
+        #expect(r1.contains(.showBanner(bc)))
+        hb.engine.dismissVisible()
+
+        let r2 = hb.engine.replayLatest()
+        #expect(r2.contains(.showBanner(bb)))
+        hb.engine.dismissVisible()
+
+        let r3 = hb.engine.replayLatest()
+        #expect(r3.contains(.showBanner(ba)))
+        hb.engine.dismissVisible()
+
+        let bd = makeNotif(recId: 14, title: "배너 D", body: "김개발: 4", deliveredDate: t0.addingTimeInterval(3), channelId: "bD")
+        hb.engine.show(bd)
+        hb.engine.dismissVisible()
+        let r4 = hb.engine.replayLatest()
+        #expect(r4.contains(.showBanner(bd)))
+
+        // 3. Cold-start fallback candidates step sequentially and deduplicate
+        let hCold = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let n1 = makeNotif(recId: 21, title: "콜드 1", body: "김개발: 1", deliveredDate: t0, channelId: "c1")
+        let n2 = makeNotif(recId: 22, title: "콜드 2", body: "김개발: 2", deliveredDate: t0.addingTimeInterval(1), channelId: "c2")
+        let n3 = makeNotif(recId: 23, title: "콜드 3", body: "김개발: 3", deliveredDate: t0.addingTimeInterval(2), channelId: "c3")
+        hCold.engine.replayLatest(fallbackCandidates: [n3, n2, n1])
+        #expect(hCold.engine.snapshot.cards.map(\.channelId) == ["c3"])
+        hCold.engine.replayLatest(fallbackCandidates: [n3, n2, n1])
+        #expect(Set(hCold.engine.snapshot.cards.compactMap(\.channelId)) == ["c3", "c2"])
+        hCold.engine.replayLatest(fallbackCandidates: [n3, n2, n1])
+        #expect(Set(hCold.engine.snapshot.cards.compactMap(\.channelId)) == ["c3", "c2", "c1"])
+
+        // 4. Delayed alert skipped by isAlreadyRead is still captured in recentNotifications, whereas muted rooms are excluded
+        let readSyncStub = StubReadSyncWatcher()
+        readSyncStub.alreadyReadHandler = { chId, _, _ in chId == "skip-ch" }
+        let hReadSkip = makeHarness(
+            settings: SettingsSnapshot(displayMode: .dedicatedBoard, hiddenChannelTitles: ["숨긴방"]),
+            readSyncWatcher: readSyncStub
+        )
+        let skippedRead = makeNotif(recId: 31, title: "스킵된방", body: "박리드: 놓친 메시지", deliveredDate: t0, channelId: "skip-ch")
+        let mutedNotif = makeNotif(recId: 32, title: "숨긴방", body: "박리드: 숨김", deliveredDate: t0.addingTimeInterval(1), channelId: "mute-ch")
+        hReadSkip.engine.showBatch([skippedRead, mutedNotif], bypassFilter: false)
+        #expect(hReadSkip.engine.snapshot.cards.isEmpty)
+        #expect(hReadSkip.engine.snapshot.recentNotifications.map(\.id) == [skippedRead.id])
+        hReadSkip.engine.replayLatest()
+        #expect(hReadSkip.engine.snapshot.cards.first?.channelId == "skip-ch")
+
+        // hideChannel purges from recentNotifications
+        hReadSkip.engine.hideChannel(title: "스킵된방")
+        #expect(hReadSkip.engine.snapshot.recentNotifications.isEmpty)
+
+        // 5. replayNotification(id:) preserves attachment/mention, unhides board, and resists immediate auto-expire
+        let hSel = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, mentionKeywords: ["@김개발"], autoExpireOption: .minutes30, isBoardHidden: true))
+        let oldDelivered = hSel.clock.now().addingTimeInterval(-3600)
+        let att = NotificationAttachment(title: "이슈 #1", text: "@김개발 확인", titleLink: "https://example.dooray.com/1", colorHex: "#6a7dd0")
+        let botOld = makeNotif(recId: 41, title: "Dooray! News", body: "Comment", deliveredDate: oldDelivered, channelId: "8888")
+        hSel.engine.show(botOld)
+        _ = hSel.engine.applyAttachment(notificationId: botOld.id, attachment: att)
+        hSel.engine.markChannelRead(channelId: "8888", knownTitles: [])
+        #expect(hSel.engine.snapshot.cards.isEmpty)
+
+        hSel.engine.replayNotification(id: botOld.id)
+        #expect(!hSel.engine.snapshot.isBoardHidden)
+        #expect(hSel.engine.snapshot.cards.first?.highestPriority == .mention)
+        #expect(hSel.engine.snapshot.cards.first?.messages.first?.attachment == att)
+        hSel.engine.pruneExpiredNotifications()
+        #expect(hSel.engine.snapshot.cards.count == 1)
+
+        // 6. replayAllDisappeared restores up to maxCount disappeared rooms at once, and critical memory pressure trims to 5
+        let hAll = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        for i in 1...7 {
+            let item = makeNotif(recId: Int64(100 + i), title: "방-\(i)", body: "김개발: \(i)", deliveredDate: t0.addingTimeInterval(Double(i)), channelId: "all-\(i)")
+            hAll.engine.show(item)
+        }
+        hAll.engine.markAllRead(includeTest: false)
+        #expect(hAll.engine.snapshot.cards.isEmpty)
+        hAll.engine.replayAllDisappeared(maxCount: 5)
+        #expect(hAll.engine.snapshot.cards.count == 5)
+        hAll.engine.purgeCachesOnMemoryPressure(critical: true)
+        #expect(hAll.engine.snapshot.recentNotifications.count == 5)
+    }
 }

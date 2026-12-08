@@ -292,4 +292,69 @@ struct UserNotedWatcherTests {
             #expect(watcher.currentStatus == .watching(appId: 1, lastRecId: 2))
         }
     }
+
+    @Test("Cold start seeds recentNotifications up to 20 newest-first without emitting and prepends new arrivals")
+    func recentNotificationsSeedAndPrepend() throws {
+        try withTempDirectory { dir in
+            let dbPath = dir.appendingPathComponent("db").path
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let now = clock.now()
+
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, schemaSQL)
+                execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (1, 'com.dooray.messenger');")
+                for recId in Int64(1)...25 {
+                    insertTestRecord(
+                        db,
+                        recId: recId,
+                        appId: 1,
+                        deliveredDate: now.addingTimeInterval(Double(recId)),
+                        data: makeNotifPlist(title: "방-\(recId)", subtitle: "", body: "김개발: 메시지 \(recId)")
+                    )
+                }
+            }
+
+            let watcher = UserNotedWatcher(dbDirPath: dir.path, clock: clock, scheduler: scheduler, callbackQueue: nil)
+            let emitted = LockedArray<DoorayNotification>()
+            watcher.onEvent = { event in
+                if case .notifications(let batch) = event {
+                    emitted.append(contentsOf: batch)
+                }
+            }
+
+            watcher.pollOnceForTesting(force: true)
+            #expect(emitted.isEmpty)
+            #expect(watcher.recentNotifications.count == 20)
+            #expect(watcher.recentNotifications.first?.recId == 25)
+            #expect(watcher.recentNotifications.last?.recId == 6)
+            #expect(watcher.latestNotification?.recId == 25)
+
+            withTempSQLiteDB(at: dbPath) { db in
+                insertTestRecord(
+                    db,
+                    recId: 26,
+                    appId: 1,
+                    deliveredDate: now.addingTimeInterval(26),
+                    data: makeNotifPlist(title: "방-26", subtitle: "", body: "박리드: 실시간 26")
+                )
+                insertTestRecord(
+                    db,
+                    recId: 27,
+                    appId: 1,
+                    deliveredDate: now.addingTimeInterval(27),
+                    data: makeNotifPlist(title: "방-27", subtitle: "", body: "이디자인: 실시간 27")
+                )
+            }
+
+            watcher.pollOnceForTesting(force: true)
+            #expect(emitted.count == 2)
+            #expect(watcher.recentNotifications.count == 20)
+            #expect(watcher.recentNotifications[0].recId == 27)
+            #expect(watcher.recentNotifications[1].recId == 26)
+            #expect(watcher.recentNotifications[2].recId == 25)
+            #expect(watcher.recentNotifications.last?.recId == 8)
+            #expect(watcher.latestNotification?.recId == 27)
+        }
+    }
 }

@@ -150,6 +150,10 @@ extension BoardEngine {
 
         let removedBanners = bannerNotifications.filter { $0.title == title }
         bannerNotifications.removeAll { $0.title == title }
+        _snapshot.recentNotifications.removeAll { $0.title == title }
+        if bannerReplayCursor >= max(1, _snapshot.recentNotifications.count) {
+            bannerReplayCursor = 0
+        }
         pendingFilteredForEnrichment = pendingFilteredForEnrichment.filter { $0.value.title != title }
         pendingFilteredOrder.removeAll { pendingFilteredForEnrichment[$0] == nil }
 
@@ -275,6 +279,12 @@ extension BoardEngine {
                     rule: rule
                 )
             }
+        }
+        for rIdx in _snapshot.recentNotifications.indices {
+            _snapshot.recentNotifications[rIdx] = reclassifyNotification(
+                _snapshot.recentNotifications[rIdx],
+                rule: rule
+            )
         }
         var effects = applyFilterChangesLocked()
         if !_snapshot.isScreenLocked {

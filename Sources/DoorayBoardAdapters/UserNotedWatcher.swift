@@ -61,10 +61,12 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
     private var appId: Int64?
     private var lastSeenRecId: Int64 = 0
 
+    private let maxRecentNotifications = 20
     private let statusLock = NSLock()
     private var _status: WatcherStatus = .initializing
     private var _onEvent: (@Sendable (NotificationFeedEvent) -> Void)?
     private var _latestNotification: DoorayNotification?
+    private var _recentNotifications: [DoorayNotification] = []
 
     public var currentStatus: WatcherStatus {
         statusLock.lock()
@@ -76,6 +78,12 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         statusLock.lock()
         defer { statusLock.unlock() }
         return _latestNotification
+    }
+
+    public var recentNotifications: [DoorayNotification] {
+        statusLock.lock()
+        defer { statusLock.unlock() }
+        return _recentNotifications
     }
 
     public var onEvent: (@Sendable (NotificationFeedEvent) -> Void)? {
@@ -330,11 +338,11 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
                 switch queryMaxRecId(db: db, appId: resolvedAppId) {
                 case .success(let maxId):
                     lastSeenRecId = maxId
-                    if let latest = queryLatestNotification(db: db, appId: resolvedAppId) {
-                        statusLock.lock()
-                        _latestNotification = latest
-                        statusLock.unlock()
-                    }
+                    let recent = queryRecentNotifications(db: db, appId: resolvedAppId, limit: maxRecentNotifications)
+                    statusLock.lock()
+                    _recentNotifications = recent
+                    _latestNotification = recent.first
+                    statusLock.unlock()
                     initialized = true
                     lastSignature = sig
                     if !dirMonitor.isWatching {
@@ -380,11 +388,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
 
             let capped = items.count > 20 ? Array(items.suffix(20)) : items
             logger?.log("[watcher] detected \(items.count) new Dooray notification(s), emitting \(capped.count)")
-            if let last = capped.last {
-                statusLock.lock()
-                _latestNotification = last
-                statusLock.unlock()
-            }
+            recordRecentNotifications(capped)
             emit(.notifications(capped))
         case .failure(let err):
             handleSQLiteError(err)
@@ -446,16 +450,38 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         }
     }
 
-    private func queryLatestNotification(db: OpaquePointer, appId: Int64) -> DoorayNotification? {
-        let sql = "SELECT rec_id, delivered_date, data FROM record WHERE app_id = ? ORDER BY rec_id DESC LIMIT 1"
+    private func recordRecentNotifications(_ newItems: [DoorayNotification]) {
+        guard !newItems.isEmpty else { return }
+        statusLock.lock()
+        for item in newItems {
+            _recentNotifications.removeAll { existing in
+                existing.id == item.id || (item.recId > 0 && existing.recId == item.recId)
+            }
+            _recentNotifications.insert(item, at: 0)
+        }
+        if _recentNotifications.count > maxRecentNotifications {
+            _recentNotifications = Array(_recentNotifications.prefix(maxRecentNotifications))
+        }
+        _latestNotification = _recentNotifications.first
+        statusLock.unlock()
+    }
+
+    private func queryRecentNotifications(db: OpaquePointer, appId: Int64, limit: Int) -> [DoorayNotification] {
+        let sql = "SELECT rec_id, delivered_date, data FROM record WHERE app_id = ? ORDER BY rec_id DESC LIMIT ?"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            return nil
+            return []
         }
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_int64(stmt, 1, appId)
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        return parseNotificationRow(stmt: stmt)
+        sqlite3_bind_int64(stmt, 2, Int64(limit))
+        var results: [DoorayNotification] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let item = parseNotificationRow(stmt: stmt) {
+                results.append(item)
+            }
+        }
+        return results
     }
 
     private func queryNewNotifications(

@@ -115,10 +115,47 @@ extension AppDelegate {
         testItem.target = self
         menu.addItem(testItem)
 
-        let replayItem = NSMenuItem(title: "최근 알림 다시 보기", action: #selector(replayLatest), keyEquivalent: "")
+        let recentItems = sessionCoordinator.recentNotificationMenuItems()
+        let disappearedItems = recentItems.filter { !$0.isCurrentlyVisible }
+        let replayTitle = disappearedItems.isEmpty
+            ? "최근 알림 다시 보기"
+            : "최근 알림 다시 보기 (사라진 \(disappearedItems.count)건)"
+        let replayItem = NSMenuItem(title: replayTitle, action: #selector(replayLatest), keyEquivalent: "")
         replayItem.target = self
-        replayItem.isEnabled = (engine.hasLatestNotification || watcher.latestNotification != nil)
+        replayItem.isEnabled = !recentItems.isEmpty
         menu.addItem(replayItem)
+
+        if !recentItems.isEmpty {
+            let recentMenu = NSMenu()
+            for entry in recentItems.prefix(15) {
+                let badge = entry.priority.badgeText ?? "일반"
+                let snippetText = entry.snippet.isEmpty ? "" : " — \(String(entry.snippet.prefix(26)))"
+                let timeText = BoardFormatters.formatTime(entry.deliveredDate, calendar: cal)
+                let item = NSMenuItem(
+                    title: "[\(badge)] \(entry.title)\(snippetText) (\(timeText))",
+                    action: #selector(replayRecentNotificationMenu(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = entry.id.uuidString
+                item.state = entry.isCurrentlyVisible ? .on : .off
+                recentMenu.addItem(item)
+            }
+            if disappearedItems.count >= 2 {
+                recentMenu.addItem(.separator())
+                let recallAllCount = min(disappearedItems.count, 5)
+                let recallAllItem = NSMenuItem(
+                    title: "사라진 최근 알림 모두 다시 보기 (\(recallAllCount)건)",
+                    action: #selector(replayAllDisappearedMenu),
+                    keyEquivalent: ""
+                )
+                recallAllItem.target = self
+                recentMenu.addItem(recallAllItem)
+            }
+            let recentRoot = NSMenuItem(title: "최근 알림 기록 (\(recentItems.count))", action: nil, keyEquivalent: "")
+            recentRoot.submenu = recentMenu
+            menu.addItem(recentRoot)
+        }
 
         let dismissed = snapshot.dismissedHistory
         if settings.displayMode == .dedicatedBoard, let latestDismissed = dismissed.first {

@@ -273,6 +273,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         snoozedCards: [SnoozedCard],
         watcherStatus: WatcherStatus,
         undoTitle: String?,
+        recallTitle: String? = nil,
         settings: SettingsSnapshot,
         targetDisplayTitle: String,
         boardWidth: CGFloat,
@@ -314,6 +315,9 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         if let undoTitle, !undoTitle.isEmpty {
             undoButton.isHidden = false
             undoButton.toolTip = "↩ '\(undoTitle)' 되돌리기"
+        } else if let recallTitle, !recallTitle.isEmpty {
+            undoButton.isHidden = false
+            undoButton.toolTip = "사라진 최근 알림 다시 보기: '\(recallTitle)' (계속 눌러 이전 알림 불러오기)"
         } else {
             undoButton.isHidden = true
         }

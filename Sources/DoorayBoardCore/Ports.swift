@@ -51,12 +51,19 @@ public enum NotificationFeedEvent: Equatable, Sendable {
 public protocol NotificationWatcherPort: AnyObject {
     var currentStatus: WatcherStatus { get }
     var latestNotification: DoorayNotification? { get }
+    var recentNotifications: [DoorayNotification] { get }
     var onEvent: (@Sendable (NotificationFeedEvent) -> Void)? { get set }
 
     func start()
     func stop()
     func setDisplaySleeping(_ sleeping: Bool)
     func setLowPowerMode(_ enabled: Bool)
+}
+
+public extension NotificationWatcherPort {
+    var recentNotifications: [DoorayNotification] {
+        latestNotification.map { [$0] } ?? []
+    }
 }
 
 public enum ReadSyncEvent: Equatable, Sendable {

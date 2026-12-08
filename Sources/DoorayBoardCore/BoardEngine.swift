@@ -9,11 +9,22 @@ public struct HighPriorityMenuItem: Equatable, Sendable {
     public let snippet: String
 }
 
+public struct RecentNotificationMenuItem: Equatable, Sendable, Identifiable {
+    public let id: UUID
+    public let title: String
+    public let sender: String?
+    public let snippet: String
+    public let priority: PriorityTier
+    public let deliveredDate: Date
+    public let isCurrentlyVisible: Bool
+}
+
 public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     let maxVisibleBanners = 4
     let maxBoardCards = 30
     let maxMessagesPerCard = 8
     let maxDismissedHistory = 15
+    let maxRecentNotifications = 20
     let maxHandledOrder = 2000
     let maxRecentTitles = 15
     let maxPendingFiltered = 100
@@ -48,9 +59,13 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var knownNonDMChannelTitles: Set<String> = []
     var observedSendersByChannelKey: [String: Set<String>] = [:]
     var _recentTitles: [String] = []
-    var latestNotification: DoorayNotification?
+    var bannerReplayCursor: Int = 0
     var lastSoundDate: Date = .distantPast
     var snoozeWakeToken: (any SchedulerToken)?
+
+    var latestNotification: DoorayNotification? {
+        _snapshot.recentNotifications.first
+    }
 
     private var _onScheduledEffects: (@Sendable ([BoardEffect]) -> Void)?
     public var onScheduledEffects: (@Sendable ([BoardEffect]) -> Void)? {
@@ -105,7 +120,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     public var hasLatestNotification: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return latestNotification != nil
+        return !_snapshot.recentNotifications.isEmpty
     }
 
     public var activeHighPriorityItems: [HighPriorityMenuItem] {
@@ -180,7 +195,14 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     public func showBatch(_ notifications: [DoorayNotification], bypassFilter: Bool = false) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
+        return showBatchLocked(notifications, bypassFilter: bypassFilter, recordInRecentHistory: true)
+    }
 
+    func showBatchLocked(
+        _ notifications: [DoorayNotification],
+        bypassFilter: Bool,
+        recordInRecentHistory: Bool
+    ) -> [BoardEffect] {
         guard !notifications.isEmpty else { return [] }
 
         let settings = settingsStore.load()
@@ -194,7 +216,13 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         }
 
         if settings.displayMode != .dedicatedBoard {
-            return showBannerBatchLocked(notifications, settings: settings, now: now, bypassFilter: bypassFilter)
+            return showBannerBatchLocked(
+                notifications,
+                settings: settings,
+                now: now,
+                bypassFilter: bypassFilter,
+                recordInRecentHistory: recordInRecentHistory
+            )
         }
 
         var acceptedCount = 0
@@ -210,12 +238,13 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             recordChannelTypeObservationLocked(item)
             item = applyLearnedNonDMClassificationLocked(item)
 
+            if item.attachment == nil, let cachedAtt = attachmentCache[item.id] {
+                item.attachment = cachedAtt
+            } else if let att = item.attachment {
+                cacheAttachmentLocked(att, for: item.id)
+            }
+
             if !bypassFilter {
-                if let readSyncWatcher,
-                   readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate) {
-                    logger?.log("[app] skipped already-read delayed alert title='\(item.title)'")
-                    continue
-                }
                 if settings.hiddenChannelTitles.contains(item.title) {
                     logger?.log("[board] muted title='\(item.title)'; skipping")
                     continue
@@ -230,14 +259,19 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     }
                     continue
                 }
+                if let readSyncWatcher,
+                   readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate) {
+                    if recordInRecentHistory {
+                        recordRecentNotificationLocked(item, insertAtFront: true)
+                    }
+                    logger?.log("[app] skipped already-read delayed alert title='\(item.title)'")
+                    continue
+                }
             }
 
-            if item.attachment == nil, let cachedAtt = attachmentCache[item.id] {
-                item.attachment = cachedAtt
-            } else if let att = item.attachment {
-                cacheAttachmentLocked(att, for: item.id)
+            if recordInRecentHistory {
+                recordRecentNotificationLocked(item, insertAtFront: true)
             }
-            latestNotification = item
 
             if wakeMatchingSnoozedCardIfNeededLocked(channelId: item.channelId, title: item.title) {
                 wokeSnoozed = true
@@ -289,9 +323,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         _ notifications: [DoorayNotification],
         settings: SettingsSnapshot,
         now: Date,
-        bypassFilter: Bool
+        bypassFilter: Bool,
+        recordInRecentHistory: Bool
     ) -> [BoardEffect] {
-        guard !_snapshot.isScreenLocked else { return [] }
         var effects: [BoardEffect] = []
         var acceptedCount = 0
         var wokeSnoozed = false
@@ -305,11 +339,13 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             recordChannelTypeObservationLocked(item)
             item = applyLearnedNonDMClassificationLocked(item)
 
+            if item.attachment == nil, let cachedAtt = attachmentCache[item.id] {
+                item.attachment = cachedAtt
+            } else if let att = item.attachment {
+                cacheAttachmentLocked(att, for: item.id)
+            }
+
             if !bypassFilter {
-                if let readSyncWatcher,
-                   readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate) {
-                    continue
-                }
                 if settings.hiddenChannelTitles.contains(item.title) {
                     logger?.log("[toast] muted title='\(item.title)'; skipping")
                     continue
@@ -324,14 +360,20 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     }
                     continue
                 }
+                if let readSyncWatcher,
+                   readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate) {
+                    if recordInRecentHistory {
+                        recordRecentNotificationLocked(item, insertAtFront: true)
+                    }
+                    continue
+                }
             }
 
-            if item.attachment == nil, let cachedAtt = attachmentCache[item.id] {
-                item.attachment = cachedAtt
-            } else if let att = item.attachment {
-                cacheAttachmentLocked(att, for: item.id)
+            if recordInRecentHistory {
+                recordRecentNotificationLocked(item, insertAtFront: true)
             }
-            latestNotification = item
+
+            guard !_snapshot.isScreenLocked else { continue }
 
             if wakeMatchingSnoozedCardIfNeededLocked(channelId: item.channelId, title: item.title) {
                 wokeSnoozed = true
@@ -348,6 +390,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             upsertBannerLocked(item)
             bannerItems.append(item)
         }
+
+        guard !_snapshot.isScreenLocked else { return [] }
 
         if wokeSnoozed {
             let nextWake = rescheduleSnoozeWakeLocked()
