@@ -12,8 +12,9 @@ MACOS_DIR="$APP_DIR/Contents/MacOS"
 RES_DIR="$APP_DIR/Contents/Resources"
 BIN_PATH="$MACOS_DIR/DoorayBoard"
 TMP_BIN_PATH="$MACOS_DIR/DoorayBoard.tmp"
-TMP_ICONSET_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dooray-board-icon.XXXXXX")"
-trap 'rm -f "$TMP_BIN_PATH"; rm -rf "$TMP_ICONSET_DIR"' EXIT
+TMP_ICONSET_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/dooray-board-icon.XXXXXX")"
+TMP_ICONSET_DIR="$TMP_ICONSET_PARENT/AppIcon.iconset"
+trap 'rm -f "$TMP_BIN_PATH"; rm -rf "$TMP_ICONSET_PARENT"' EXIT
 SIGN_IDENTITY="${SIGN_IDENTITY:-DoorayBoard Local Signer}"
 
 mkdir -p "$MACOS_DIR" "$RES_DIR"
