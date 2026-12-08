@@ -42,7 +42,8 @@ public enum SwipeTriagePolicy {
 
 public enum CardSummaryPolicy {
     public static let minMessageCount = 3
-    public static let minCombinedLength = 180
+    public static let minMultiMessageCombinedLength = 60
+    public static let minCombinedLength = 120
     public static let maxSummaryLength = 110
 
     public static func shouldSummarize(_ card: ChannelCard) -> Bool {
@@ -55,6 +56,9 @@ public enum CardSummaryPolicy {
             let attTitleCount = msg.attachment?.title?.count ?? 0
             let attTextCount = msg.attachment?.text?.count ?? 0
             return acc + bodyCount + attTitleCount + attTextCount
+        }
+        if card.messages.count >= 2 && totalLength >= minMultiMessageCombinedLength {
+            return true
         }
         return totalLength >= minCombinedLength
     }

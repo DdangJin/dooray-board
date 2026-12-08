@@ -201,6 +201,7 @@ public struct ChannelCard: Equatable, Sendable, Identifiable {
     public var messages: [DoorayNotification]
     public var isPinned: Bool
     public var summaryText: String?
+    public var isSummarizing: Bool
 
     public var latestDate: Date? {
         messages.first?.deliveredDate
@@ -220,7 +221,8 @@ public struct ChannelCard: Equatable, Sendable, Identifiable {
         title: String,
         messages: [DoorayNotification],
         isPinned: Bool = false,
-        summaryText: String? = nil
+        summaryText: String? = nil,
+        isSummarizing: Bool = false
     ) {
         self.id = id
         self.channelId = channelId
@@ -228,6 +230,7 @@ public struct ChannelCard: Equatable, Sendable, Identifiable {
         self.messages = messages
         self.isPinned = isPinned
         self.summaryText = summaryText
+        self.isSummarizing = isSummarizing
     }
 }
 

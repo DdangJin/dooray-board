@@ -303,7 +303,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
         hideFromScreenSharing: Bool = false,
         enableGlobalHotKeys: Bool = true,
         useDeepLinkOnCardClick: Bool = true,
-        enableOnDeviceSummary: Bool = false,
+        enableOnDeviceSummary: Bool = true,
         cliDisplayOverride: String? = nil,
         isMacOSFocusActive: Bool = false
     ) {

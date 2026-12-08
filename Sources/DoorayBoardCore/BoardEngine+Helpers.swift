@@ -75,25 +75,30 @@ extension BoardEngine {
     ) -> Bool {
         var changedAny = false
         guard settings.enableOnDeviceSummary else {
-            for i in _snapshot.cards.indices where _snapshot.cards[i].summaryText != nil {
-                _snapshot.cards[i].summaryText = nil
-                changedAny = true
+            for i in _snapshot.cards.indices {
+                if _snapshot.cards[i].summaryText != nil || _snapshot.cards[i].isSummarizing {
+                    _snapshot.cards[i].summaryText = nil
+                    _snapshot.cards[i].isSummarizing = false
+                    changedAny = true
+                }
             }
             return changedAny
         }
 
         for i in _snapshot.cards.indices {
             guard CardSummaryPolicy.shouldSummarize(_snapshot.cards[i]) else {
-                if _snapshot.cards[i].summaryText != nil {
+                if _snapshot.cards[i].summaryText != nil || _snapshot.cards[i].isSummarizing {
                     _snapshot.cards[i].summaryText = nil
+                    _snapshot.cards[i].isSummarizing = false
                     changedAny = true
                 }
                 continue
             }
             let fp = CardSummaryPolicy.fingerprint(for: _snapshot.cards[i])
             if let cached = summaryCache[fp] {
-                if _snapshot.cards[i].summaryText != cached {
+                if _snapshot.cards[i].summaryText != cached || _snapshot.cards[i].isSummarizing {
                     _snapshot.cards[i].summaryText = cached
+                    _snapshot.cards[i].isSummarizing = false
                     changedAny = true
                 }
             } else {
@@ -315,6 +320,7 @@ extension BoardEngine {
                 }
             }
             _snapshot.cards[existingIdx].summaryText = nil
+            _snapshot.cards[existingIdx].isSummarizing = false
             return (_snapshot.cards[existingIdx].id, _snapshot.cards[existingIdx].messages.count)
         } else {
             let newCard = ChannelCard(
@@ -396,6 +402,7 @@ extension BoardEngine {
             target.title = newestTitle
         }
         target.summaryText = nil
+        target.isSummarizing = false
     }
 
     func attachAndPromoteLocked(

@@ -38,7 +38,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
                     .filter { !$0.isEmpty }
                     .joined(separator: " / ")
                 if !attParts.isEmpty {
-                    let clippedAtt = attParts.count > 120 ? String(attParts.prefix(119)) + "…" : attParts
+                    let clippedAtt = attParts.count > 180 ? String(attParts.prefix(179)) + "…" : attParts
                     entry += " [첨부: \(clippedAtt)]"
                 }
             }
@@ -65,9 +65,9 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
                     var result: String?
                     do {
                         let session = LanguageModelSession(
-                            instructions: "두레이 메신저 대화 내용을 한국어 한 줄(최대 90자)로 핵심만 간결히 요약하세요. 마크다운이나 머리말 없이 요약 문장만 출력하세요."
+                            instructions: "사내 업무 메신저 대화 알림의 핵심 업무 내용을 한국어 1~2문장(최대 90자)으로 객관적이고 간결하게 요약하세요. 마크다운이나 머리말 없이 요약 문장만 출력하세요."
                         )
-                        let options = GenerationOptions(temperature: 0.2, maximumResponseTokens: 80)
+                        let options = GenerationOptions(temperature: 0.2, maximumResponseTokens: 120)
                         let response = try await session.respond(to: prompt, options: options)
                         if !Task.isCancelled {
                             result = CardSummaryPolicy.sanitizeSummary(response.content)

@@ -12,6 +12,7 @@ struct AdaptersHarnessTests {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let store = UserDefaultsSettingsStore(defaults: defaults)
+        #expect(store.load().enableOnDeviceSummary == true)
         let wakeDate = Date(timeIntervalSince1970: 1_800_000_000)
         let overrideDate = Date(timeIntervalSince1970: 1_800_003_600)
         let focusOverrideDate = Date(timeIntervalSince1970: 1_800_007_200)
@@ -56,6 +57,9 @@ struct AdaptersHarnessTests {
 
         let loaded = store.load()
         #expect(loaded == input)
+
+        store.update { $0.enableOnDeviceSummary = false }
+        #expect(store.load().enableOnDeviceSummary == false)
 
         // Legacy "fullScreen" raw value compatibility
         defaults.set("fullScreen", forKey: SettingsKey.displayStyle.rawValue)

@@ -230,6 +230,30 @@ extension BoardEngine {
     }
 
     @discardableResult
+    public func markCardSummarizing(
+        cardId: UUID,
+        fingerprint: String
+    ) -> [BoardEffect] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let settings = settingsStore.load()
+        guard settings.enableOnDeviceSummary,
+              let idx = _snapshot.cards.firstIndex(where: { $0.id == cardId }),
+              CardSummaryPolicy.fingerprint(for: _snapshot.cards[idx]) == fingerprint,
+              _snapshot.cards[idx].summaryText == nil,
+              !_snapshot.cards[idx].isSummarizing else {
+            return []
+        }
+
+        _snapshot.cards[idx].isSummarizing = true
+        guard settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden else {
+            return []
+        }
+        return [.renderBoard(_snapshot)]
+    }
+
+    @discardableResult
     public func applyCardSummary(
         cardId: UUID,
         fingerprint: String,
@@ -239,25 +263,35 @@ extension BoardEngine {
         defer { lock.unlock() }
 
         inFlightSummaryFingerprints.remove(fingerprint)
-        guard let rawSummary = summary,
-              let clean = CardSummaryPolicy.sanitizeSummary(rawSummary) else {
-            return []
-        }
-        cacheSummaryLocked(clean, for: fingerprint)
-
         let settings = settingsStore.load()
-        guard settings.enableOnDeviceSummary,
-              let idx = _snapshot.cards.firstIndex(where: { $0.id == cardId }),
-              CardSummaryPolicy.fingerprint(for: _snapshot.cards[idx]) == fingerprint,
-              _snapshot.cards[idx].summaryText != clean else {
-            return []
+        let idx = _snapshot.cards.firstIndex(where: { $0.id == cardId })
+        let matchesFingerprint = idx.map { CardSummaryPolicy.fingerprint(for: _snapshot.cards[$0]) == fingerprint } ?? false
+
+        if let rawSummary = summary,
+           let clean = CardSummaryPolicy.sanitizeSummary(rawSummary) {
+            cacheSummaryLocked(clean, for: fingerprint)
+            guard settings.enableOnDeviceSummary,
+                  let idx,
+                  matchesFingerprint else {
+                return []
+            }
+            let changed = (_snapshot.cards[idx].summaryText != clean) || _snapshot.cards[idx].isSummarizing
+            _snapshot.cards[idx].summaryText = clean
+            _snapshot.cards[idx].isSummarizing = false
+            guard changed,
+                  settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden else {
+                return []
+            }
+            return [.renderBoard(_snapshot)]
         }
 
-        _snapshot.cards[idx].summaryText = clean
-        guard settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked else {
-            return []
+        if let idx, matchesFingerprint, _snapshot.cards[idx].isSummarizing {
+            _snapshot.cards[idx].isSummarizing = false
+            if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
+                return [.renderBoard(_snapshot)]
+            }
         }
-        return [.renderBoard(_snapshot)]
+        return []
     }
 
     @discardableResult
