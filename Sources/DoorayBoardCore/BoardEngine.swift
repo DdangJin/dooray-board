@@ -7,6 +7,13 @@ public struct HighPriorityMenuItem: Equatable, Sendable {
     public let title: String
     public let priority: PriorityTier
     public let snippet: String
+
+    public init(id: UUID, title: String, priority: PriorityTier, snippet: String) {
+        self.id = id
+        self.title = title
+        self.priority = priority
+        self.snippet = snippet
+    }
 }
 
 public struct RecentNotificationMenuItem: Equatable, Sendable, Identifiable {
@@ -17,6 +24,24 @@ public struct RecentNotificationMenuItem: Equatable, Sendable, Identifiable {
     public let priority: PriorityTier
     public let deliveredDate: Date
     public let isCurrentlyVisible: Bool
+
+    public init(
+        id: UUID,
+        title: String,
+        sender: String?,
+        snippet: String,
+        priority: PriorityTier,
+        deliveredDate: Date,
+        isCurrentlyVisible: Bool
+    ) {
+        self.id = id
+        self.title = title
+        self.sender = sender
+        self.snippet = snippet
+        self.priority = priority
+        self.deliveredDate = deliveredDate
+        self.isCurrentlyVisible = isCurrentlyVisible
+    }
 }
 
 public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {

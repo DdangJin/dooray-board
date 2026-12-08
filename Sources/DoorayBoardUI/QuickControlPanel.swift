@@ -1,0 +1,1337 @@
+import AppKit
+import DoorayBoardCore
+import Foundation
+
+// MARK: - Positioning & View-Model State
+
+public enum QuickControlLayout {
+    public static let defaultPanelWidth: CGFloat = 352
+
+    public static func panelFrame(
+        anchorRect: NSRect,
+        panelSize: NSSize,
+        visibleFrame: NSRect
+    ) -> NSRect {
+        let inset = visibleFrame.insetBy(dx: 8, dy: 8)
+        let safe = (inset.width > 40 && inset.height > 40) ? inset : visibleFrame
+
+        let rawX = anchorRect.maxX - panelSize.width
+        let minX = safe.minX
+        let maxX = max(minX, safe.maxX - panelSize.width)
+        let clampedX = min(maxX, max(minX, rawX))
+
+        let belowY = anchorRect.minY - panelSize.height - 6
+        let aboveY = anchorRect.maxY + 6
+        let resolvedY: CGFloat
+        if belowY >= safe.minY {
+            resolvedY = belowY
+        } else if aboveY + panelSize.height <= safe.maxY {
+            resolvedY = aboveY
+        } else {
+            let maxY = max(safe.minY, safe.maxY - panelSize.height)
+            resolvedY = min(maxY, max(safe.minY, belowY))
+        }
+
+        return NSRect(x: clampedX, y: resolvedY, width: panelSize.width, height: panelSize.height)
+    }
+}
+
+public struct QuickControlState: Sendable {
+    public var settings: SettingsSnapshot
+    public var watcherStatus: WatcherStatus
+    public var displays: [DisplayDescriptor]
+    public var resolvedDisplay: DisplayDescriptor?
+    public var targetDisplayName: String
+    public var highPriorityItems: [HighPriorityMenuItem]
+    public var recentItems: [RecentNotificationMenuItem]
+    public var dismissedHistory: [ChannelCard]
+    public var snoozedCards: [SnoozedCard]
+    public var recentTitles: [String]
+    public var visibleCount: Int
+    public var hasPinnedCards: Bool
+    public var hasUnpinnedCards: Bool
+    public var isSummarizerAvailable: Bool
+    public var updateStatus: AppUpdateStatus
+    public var loginItemState: LoginItemMenuState?
+    public var appVersion: String
+    public var now: Date
+    public var calendar: Calendar
+
+    public init(
+        settings: SettingsSnapshot,
+        watcherStatus: WatcherStatus,
+        displays: [DisplayDescriptor],
+        resolvedDisplay: DisplayDescriptor?,
+        targetDisplayName: String,
+        highPriorityItems: [HighPriorityMenuItem],
+        recentItems: [RecentNotificationMenuItem],
+        dismissedHistory: [ChannelCard],
+        snoozedCards: [SnoozedCard],
+        recentTitles: [String],
+        visibleCount: Int,
+        hasPinnedCards: Bool,
+        hasUnpinnedCards: Bool,
+        isSummarizerAvailable: Bool,
+        updateStatus: AppUpdateStatus,
+        loginItemState: LoginItemMenuState?,
+        appVersion: String,
+        now: Date,
+        calendar: Calendar
+    ) {
+        self.settings = settings
+        self.watcherStatus = watcherStatus
+        self.displays = displays
+        self.resolvedDisplay = resolvedDisplay
+        self.targetDisplayName = targetDisplayName
+        self.highPriorityItems = highPriorityItems
+        self.recentItems = recentItems
+        self.dismissedHistory = dismissedHistory
+        self.snoozedCards = snoozedCards
+        self.recentTitles = recentTitles
+        self.visibleCount = visibleCount
+        self.hasPinnedCards = hasPinnedCards
+        self.hasUnpinnedCards = hasUnpinnedCards
+        self.isSummarizerAvailable = isSummarizerAvailable
+        self.updateStatus = updateStatus
+        self.loginItemState = loginItemState
+        self.appVersion = appVersion
+        self.now = now
+        self.calendar = calendar
+    }
+}
+
+@MainActor
+public struct QuickControlCallbacks {
+    public var onTogglePause: () -> Void = {}
+    public var onResumePause: () -> Void = {}
+    public var onSnoozeMinutes: (Int) -> Void = { _ in }
+    public var onToggleHideBoard: () -> Void = {}
+    public var onSelectFilterMode: (FilterMode) -> Void = { _ in }
+    public var onToggleOnDeviceSummary: () -> Void = {}
+    public var onActivateHighPriority: (UUID, Bool) -> Void = { _, _ in }
+    public var onReplayLatest: () -> Void = {}
+    public var onReplayNotification: (UUID) -> Void = { _ in }
+    public var onReplayAllDisappeared: () -> Void = {}
+    public var onDismissVisible: () -> Void = {}
+    public var onRestoreLastDismissed: () -> Void = {}
+    public var onWakeSnoozedCard: (UUID) -> Void = { _ in }
+    public var onWakeAllSnoozed: () -> Void = {}
+    public var onSelectDisplayMode: (DisplayMode) -> Void = { _ in }
+    public var onSelectFontScale: (FontScaleOption) -> Void = { _ in }
+    public var onSelectDuration: (Double) -> Void = { _ in }
+    public var onSelectDisplay: (String, UInt32?) -> Void = { _, _ in }
+    public var onPromptCustomDisplay: () -> Void = {}
+    public var onOpenFullDiskAccess: () -> Void = {}
+    public var onOpenSettingsWindow: () -> Void = {}
+    public var onPresentUpdate: () -> Void = {}
+    public var onQuit: () -> Void = {}
+
+    public init() {}
+}
+
+// MARK: - Non-Activating Quick Control Popover Panel
+
+private final class EventMonitorBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var monitors: [Any] = []
+
+    func set(_ newMonitors: [Any]) {
+        lock.lock()
+        let old = monitors
+        monitors = newMonitors
+        lock.unlock()
+        removeMonitors(old)
+    }
+
+    func clear() {
+        set([])
+    }
+
+    private func removeMonitors(_ items: [Any]) {
+        guard !items.isEmpty else { return }
+        if Thread.isMainThread {
+            for item in items {
+                NSEvent.removeMonitor(item)
+            }
+        } else {
+            nonisolated(unsafe) let toRemove = items
+            DispatchQueue.main.async {
+                for item in toRemove {
+                    NSEvent.removeMonitor(item)
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+public final class QuickControlPanel: NonActivatingOverlayPanel {
+    private var callbacks: QuickControlCallbacks
+    private let motionInputProvider: @MainActor () -> AccessibilityMotionInput
+    private let onDismissCallback: (() -> Void)?
+
+    private var currentState: QuickControlState?
+    private var currentAnchorRect: NSRect = .zero
+    private var currentVisibleFrameOverride: NSRect?
+    private var isRecentDrawerExpanded = false
+    private var isPopupMenuOpen = false
+    private var isShown = false
+
+    private let monitorBox = EventMonitorBox()
+
+    private var toggleTiles: [QuickControlTile] = []
+    private var segmentedRowLabels: [String] = []
+    private var recallButton: PillActionButton?
+    private var recentDrawerButton: PillActionButton?
+    private var openSettingsButton: PillActionButton?
+    private var highPriorityRows: [ClickableActionRow] = []
+
+    public var isPanelVisibleForTesting: Bool { isShown }
+    public var isRecentDrawerExpandedForTesting: Bool { isRecentDrawerExpanded }
+    public var toggleTileTitlesForTesting: [String] { toggleTiles.map(\.tileTitleText) }
+    public var segmentedRowLabelsForTesting: [String] { segmentedRowLabels }
+
+    public func simulateTileTapForTesting(index: Int) {
+        guard toggleTiles.indices.contains(index) else { return }
+        toggleTiles[index].triggerTapForTesting()
+    }
+
+    public func simulateRecallTapForTesting() {
+        _ = recallButton?.accessibilityPerformPress()
+    }
+
+    public func simulateRecentDrawerToggleForTesting() {
+        _ = recentDrawerButton?.accessibilityPerformPress()
+    }
+
+    public func simulateOpenSettingsTapForTesting() {
+        _ = openSettingsButton?.accessibilityPerformPress()
+    }
+
+    public func simulateHighPriorityTapForTesting(index: Int) {
+        guard highPriorityRows.indices.contains(index) else { return }
+        _ = highPriorityRows[index].accessibilityPerformPress()
+    }
+
+    public init(
+        callbacks: QuickControlCallbacks,
+        motionInputProvider: (@MainActor () -> AccessibilityMotionInput)? = nil,
+        onDismiss: (() -> Void)? = nil
+    ) {
+        self.callbacks = callbacks
+        self.motionInputProvider = motionInputProvider ?? { SystemAccessibilityMotionReader.current() }
+        self.onDismissCallback = onDismiss
+        super.init(contentRect: NSRect(x: 0, y: 0, width: QuickControlLayout.defaultPanelWidth, height: 320))
+        self.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
+        self.hasShadow = true
+        self.collectionBehavior = [.moveToActiveSpace, .ignoresCycle, .fullScreenAuxiliary]
+    }
+
+    deinit {
+        monitorBox.clear()
+    }
+
+    public func updateCallbacks(_ callbacks: QuickControlCallbacks) {
+        self.callbacks = callbacks
+    }
+
+    public func show(
+        anchoredTo anchorRectOnScreen: NSRect,
+        state: QuickControlState,
+        visibleFrameOverride: NSRect? = nil
+    ) {
+        currentAnchorRect = anchorRectOnScreen
+        currentVisibleFrameOverride = visibleFrameOverride
+        currentState = state
+        rebuildAndPosition(state: state)
+        installDismissMonitors()
+        isShown = true
+        showWithoutActivating()
+    }
+
+    public func update(state: QuickControlState) {
+        currentState = state
+        guard isShown else { return }
+        rebuildAndPosition(state: state)
+    }
+
+    public func dismiss() {
+        removeDismissMonitors()
+        guard isShown else { return }
+        isShown = false
+        orderOut(nil)
+        onDismissCallback?()
+    }
+
+    // MARK: - Layout & Rendering
+
+    private func rebuildAndPosition(state: QuickControlState) {
+        let motion = motionInputProvider()
+        let width = QuickControlLayout.defaultPanelWidth
+        let shell = NSView(frame: NSRect(x: 0, y: 0, width: width, height: 100))
+        shell.wantsLayer = true
+
+        let (surface, contentHost) = GlassSurfaceFactory.makeSurface(
+            frame: shell.bounds,
+            cornerRadius: 14,
+            tintColor: NSColor(calibratedWhite: 0.08, alpha: 0.72),
+            reduceTransparency: motion.reduceTransparency,
+            fallbackMaterial: .popover
+        )
+        shell.addSubview(surface)
+
+        let bgTint = NSView(frame: contentHost.bounds)
+        bgTint.autoresizingMask = [.width, .height]
+        bgTint.wantsLayer = true
+        bgTint.layer?.cornerRadius = 14
+        bgTint.layer?.masksToBounds = true
+        bgTint.layer?.backgroundColor = NSColor(
+            calibratedWhite: 0.07,
+            alpha: motion.reduceTransparency ? 0.96 : 0.76
+        ).cgColor
+        bgTint.layer?.borderWidth = 1.0
+        bgTint.layer?.borderColor = NSColor.white.withAlphaComponent(motion.increaseContrast ? 0.30 : 0.16).cgColor
+        contentHost.addSubview(bgTint)
+
+        toggleTiles.removeAll()
+        segmentedRowLabels.removeAll()
+        highPriorityRows.removeAll()
+        recallButton = nil
+        recentDrawerButton = nil
+        openSettingsButton = nil
+
+        let rootStack = NSStackView()
+        rootStack.translatesAutoresizingMaskIntoConstraints = false
+        rootStack.orientation = .vertical
+        rootStack.alignment = .leading
+        rootStack.spacing = 10
+
+        rootStack.addArrangedSubview(buildHeaderRow(state: state, increaseContrast: motion.increaseContrast))
+
+        if !state.highPriorityItems.isEmpty {
+            rootStack.addArrangedSubview(makeSeparator())
+            rootStack.addArrangedSubview(buildHighPrioritySection(state: state, increaseContrast: motion.increaseContrast))
+        }
+
+        rootStack.addArrangedSubview(makeSeparator())
+        rootStack.addArrangedSubview(buildToggleGrid(state: state, increaseContrast: motion.increaseContrast))
+        rootStack.addArrangedSubview(buildQuickPauseRow(state: state))
+        rootStack.addArrangedSubview(buildRecoveryRow(state: state))
+
+        if isRecentDrawerExpanded && !state.recentItems.isEmpty {
+            rootStack.addArrangedSubview(buildRecentDrawer(state: state, increaseContrast: motion.increaseContrast))
+        }
+
+        if !state.dismissedHistory.isEmpty || !state.snoozedCards.isEmpty {
+            rootStack.addArrangedSubview(buildSecondaryRecoveryRow(state: state))
+        }
+
+        rootStack.addArrangedSubview(makeSeparator())
+        rootStack.addArrangedSubview(buildAdaptiveControls(state: state, increaseContrast: motion.increaseContrast))
+        rootStack.addArrangedSubview(makeSeparator())
+        rootStack.addArrangedSubview(buildFooterRow(state: state))
+
+        bgTint.addSubview(rootStack)
+        NSLayoutConstraint.activate([
+            rootStack.leadingAnchor.constraint(equalTo: bgTint.leadingAnchor, constant: 14),
+            rootStack.trailingAnchor.constraint(equalTo: bgTint.trailingAnchor, constant: -14),
+            rootStack.topAnchor.constraint(equalTo: bgTint.topAnchor, constant: 12),
+            rootStack.bottomAnchor.constraint(equalTo: bgTint.bottomAnchor, constant: -12),
+        ])
+
+        for sub in rootStack.arrangedSubviews {
+            sub.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
+        }
+
+        shell.layoutSubtreeIfNeeded()
+        let fittingHeight = max(240, ceil(rootStack.fittingSize.height + 24))
+        let panelSize = NSSize(width: width, height: fittingHeight)
+        shell.frame = NSRect(origin: .zero, size: panelSize)
+        contentView = shell
+
+        let targetVisible = resolvedVisibleFrame(for: currentAnchorRect)
+        let targetFrame = QuickControlLayout.panelFrame(
+            anchorRect: currentAnchorRect,
+            panelSize: panelSize,
+            visibleFrame: targetVisible
+        )
+        setFrame(targetFrame, display: true)
+    }
+
+    private func resolvedVisibleFrame(for anchor: NSRect) -> NSRect {
+        if let override = currentVisibleFrameOverride {
+            return override
+        }
+        let center = NSPoint(x: anchor.midX, y: anchor.midY)
+        if let match = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
+            return match.visibleFrame
+        }
+        return NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 875)
+    }
+
+    // MARK: - Sections
+
+    private func buildHeaderRow(state: QuickControlState, increaseContrast: Bool) -> NSView {
+        let dot = NSView()
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = 4
+
+        let statusText: String
+        let dotColor: NSColor
+        if state.watcherStatus.isPermissionDenied {
+            dotColor = .systemYellow
+            statusText = "권한 필요"
+        } else if case .error = state.watcherStatus {
+            dotColor = .systemRed
+            statusText = "감시 오류"
+        } else if state.settings.isEffectivelyPaused(at: state.now, calendar: state.calendar) {
+            dotColor = .systemOrange
+            statusText = state.settings.pauseStatusText(at: state.now, calendar: state.calendar) ?? "일시정지됨"
+        } else if state.watcherStatus == .appNotFound {
+            dotColor = .systemGray
+            statusText = "두레이 대기 중"
+        } else {
+            dotColor = .systemGreen
+            statusText = state.visibleCount > 0 ? "감시 중 · 대화방 \(state.visibleCount)개" : "알림 감시 중"
+        }
+        dot.layer?.backgroundColor = dotColor.cgColor
+        NSLayoutConstraint.activate([
+            dot.widthAnchor.constraint(equalToConstant: 8),
+            dot.heightAnchor.constraint(equalToConstant: 8),
+        ])
+
+        let statusLabel = NSTextField(labelWithString: statusText)
+        statusLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        statusLabel.textColor = state.watcherStatus.isPermissionDenied
+            ? NSColor.systemYellow
+            : BoardColors.textWhite(alpha: increaseContrast ? 0.98 : 0.90)
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let leftView: NSView
+        if state.watcherStatus.isPermissionDenied {
+            let fdaBtn = PillActionButton(
+                title: "⚠️ 권한 허용",
+                fontSize: 11.5,
+                height: 24,
+                horizontalPadding: 8,
+                cornerRadius: 8,
+                baseAlpha: 0.20,
+                hoverAlpha: 0.32,
+                borderAlpha: 0.40,
+                toolTip: "클릭하여 전체 디스크 접근 권한 설정 열기",
+                onTap: { [weak self] in
+                    self?.dismiss()
+                    self?.callbacks.onOpenFullDiskAccess()
+                }
+            )
+            leftView = fdaBtn
+        } else {
+            let stack = NSStackView(views: [dot, statusLabel])
+            stack.orientation = .horizontal
+            stack.alignment = .centerY
+            stack.spacing = 6
+            leftView = stack
+        }
+
+        let monitorLabel = state.resolvedDisplay?.name ?? state.targetDisplayName
+        let monitorBtn = PillActionButton(
+            title: monitorLabel,
+            leadingSymbol: "display",
+            trailingSymbol: "chevron.down",
+            fontSize: 11,
+            iconSize: 11,
+            height: 24,
+            horizontalPadding: 8,
+            cornerRadius: 8,
+            baseAlpha: 0.12,
+            hoverAlpha: 0.24,
+            borderAlpha: 0.20,
+            toolTip: "알림 보드를 표시할 모니터 변경",
+            onTap: { [weak self] in
+                guard let self, let current = self.currentState else { return }
+                self.showDisplayMenu(state: current)
+            }
+        )
+        monitorBtn.widthAnchor.constraint(lessThanOrEqualToConstant: 148).isActive = true
+
+        let row = NSStackView(views: [leftView, monitorBtn])
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.distribution = .fill
+        row.spacing = 8
+        leftView.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        monitorBtn.setContentHuggingPriority(.required, for: .horizontal)
+        return row
+    }
+
+    private func buildHighPrioritySection(state: QuickControlState, increaseContrast: Bool) -> NSView {
+        let box = NSStackView()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.orientation = .vertical
+        box.alignment = .leading
+        box.spacing = 4
+
+        let shortcutHint = state.settings.enableGlobalHotKeys ? " (⌃⌥⌘O)" : ""
+        let header = NSTextField(labelWithString: "⚡ 중요 알림 바로 이동 · \(state.highPriorityItems.count)건\(shortcutHint)")
+        header.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        header.textColor = BoardColors.textWhite(alpha: increaseContrast ? 0.85 : 0.64)
+        box.addArrangedSubview(header)
+
+        for item in state.highPriorityItems.prefix(3) {
+            let badgeText = item.priority == .mention ? "@멘션" : "DM"
+            let badgeColor: NSColor = item.priority == .mention ? .systemOrange : .systemBlue
+            let snippet = item.snippet.isEmpty ? "" : " — \(item.snippet)"
+            let row = ClickableActionRow(
+                badgeText: badgeText,
+                badgeColor: badgeColor,
+                title: "\(item.title)\(snippet)",
+                trailingText: nil,
+                isActiveDot: false,
+                increaseContrast: increaseContrast,
+                onTap: { [weak self] optionPressed in
+                    self?.dismiss()
+                    self?.callbacks.onActivateHighPriority(item.id, optionPressed)
+                }
+            )
+            highPriorityRows.append(row)
+            box.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: box.widthAnchor).isActive = true
+        }
+        return box
+    }
+
+    private func buildToggleGrid(state: QuickControlState, increaseContrast: Bool) -> NSView {
+        let isPaused = state.settings.isEffectivelyPaused(at: state.now, calendar: state.calendar)
+        let pauseTile = QuickControlTile(
+            title: isPaused ? "알림 정지 중" : "일시정지",
+            subtitle: isPaused ? "클릭하여 재개" : "클릭하여 멈춤",
+            symbolName: isPaused ? "play.fill" : "pause.fill",
+            isActive: isPaused,
+            accentColor: .systemOrange,
+            increaseContrast: increaseContrast,
+            toolTip: state.settings.enableGlobalHotKeys ? "알림 일시정지/재개 (⌃⌥⌘P)" : "알림 일시정지/재개",
+            onTap: { [weak self] in
+                self?.callbacks.onTogglePause()
+            }
+        )
+
+        let isBoardMode = (state.settings.displayMode == .dedicatedBoard)
+        let isHidden = state.settings.isBoardHidden
+        let boardTile = QuickControlTile(
+            title: isBoardMode ? (isHidden ? "보드 숨김" : "보드 표시 중") : "배너 모드",
+            subtitle: isBoardMode ? (isHidden ? "클릭하여 다시 보이기" : "클릭하여 일시 숨김") : "클릭하여 보드로 전환",
+            symbolName: isBoardMode ? (isHidden ? "eye.slash.fill" : "macwindow") : "rectangle.topthird.inset.filled",
+            isActive: isBoardMode ? !isHidden : true,
+            accentColor: .systemBlue,
+            increaseContrast: increaseContrast,
+            toolTip: isBoardMode ? "전용 보드 일시 숨기기/보이기 (⌃⌥⌘B)" : "전용 보드 모드로 전환",
+            onTap: { [weak self] in
+                if isBoardMode {
+                    self?.callbacks.onToggleHideBoard()
+                } else {
+                    self?.callbacks.onSelectDisplayMode(.dedicatedBoard)
+                }
+            }
+        )
+
+        let isFocusFilter = (state.settings.filterMode == .dmAndMentionOnly)
+        let filterTile = QuickControlTile(
+            title: "DM·멘션 집중",
+            subtitle: isFocusFilter ? "켜짐 · P1만 표시" : "전체 알림 표시",
+            symbolName: "line.3.horizontal.decrease.circle.fill",
+            isActive: isFocusFilter,
+            accentColor: .systemIndigo,
+            increaseContrast: increaseContrast,
+            toolTip: "1:1 DM과 @멘션만 보드에 표시합니다",
+            onTap: { [weak self] in
+                self?.callbacks.onSelectFilterMode(isFocusFilter ? .priorityAll : .dmAndMentionOnly)
+            }
+        )
+
+        let aiOn = state.isSummarizerAvailable && state.settings.enableOnDeviceSummary
+        let aiTile = QuickControlTile(
+            title: "AI 요약",
+            subtitle: state.isSummarizerAvailable
+                ? (aiOn ? "Apple Intelligence 켜짐" : "끔")
+                : "Apple Intelligence 필요",
+            symbolName: "sparkles",
+            isActive: aiOn,
+            isEnabled: state.isSummarizerAvailable,
+            accentColor: .systemPurple,
+            increaseContrast: increaseContrast,
+            toolTip: "온디바이스 Apple Intelligence 카드 요약 켜기/끄기",
+            onTap: { [weak self] in
+                self?.callbacks.onToggleOnDeviceSummary()
+            }
+        )
+
+        toggleTiles = [pauseTile, boardTile, filterTile, aiTile]
+
+        let topRow = NSStackView(views: [pauseTile, boardTile])
+        topRow.orientation = .horizontal
+        topRow.distribution = .fillEqually
+        topRow.spacing = 8
+
+        let bottomRow = NSStackView(views: [filterTile, aiTile])
+        bottomRow.orientation = .horizontal
+        bottomRow.distribution = .fillEqually
+        bottomRow.spacing = 8
+
+        let grid = NSStackView(views: [topRow, bottomRow])
+        grid.translatesAutoresizingMaskIntoConstraints = false
+        grid.orientation = .vertical
+        grid.spacing = 8
+        topRow.widthAnchor.constraint(equalTo: grid.widthAnchor).isActive = true
+        bottomRow.widthAnchor.constraint(equalTo: grid.widthAnchor).isActive = true
+        return grid
+    }
+
+    private func buildQuickPauseRow(state: QuickControlState) -> NSView {
+        let isPaused = state.settings.isEffectivelyPaused(at: state.now, calendar: state.calendar)
+        let isQuietOrFocus = state.settings.isQuietHoursActive(at: state.now, calendar: state.calendar)
+            || state.settings.isFocusSyncPauseActive(at: state.now)
+
+        var views: [NSView] = []
+        if isPaused {
+            let resumeBtn = PillActionButton(
+                title: isQuietOrFocus ? "1시간 재개" : "지금 재개",
+                leadingSymbol: "play.fill",
+                fontSize: 11,
+                iconSize: 10,
+                height: 26,
+                horizontalPadding: 9,
+                cornerRadius: 8,
+                baseAlpha: 0.22,
+                hoverAlpha: 0.34,
+                borderAlpha: 0.36,
+                toolTip: "알림 감시 즉시 재개",
+                onTap: { [weak self] in
+                    self?.callbacks.onResumePause()
+                }
+            )
+            views.append(resumeBtn)
+        } else {
+            let lbl = NSTextField(labelWithString: "빠른 정지")
+            lbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+            lbl.textColor = BoardColors.textWhite(alpha: 0.65)
+            lbl.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            views.append(lbl)
+        }
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        views.append(spacer)
+
+        for (title, mins) in [("15분", 15), ("30분", 30), ("1시간", 60)] {
+            let btn = PillActionButton(
+                title: title,
+                fontSize: 11,
+                height: 26,
+                horizontalPadding: 10,
+                cornerRadius: 8,
+                baseAlpha: 0.12,
+                hoverAlpha: 0.24,
+                borderAlpha: 0.20,
+                toolTip: "\(title) 동안 알림 일시정지",
+                onTap: { [weak self] in
+                    self?.callbacks.onSnoozeMinutes(mins)
+                }
+            )
+            views.append(btn)
+        }
+
+        let row = NSStackView(views: views)
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 6
+        return row
+    }
+
+    private func buildRecoveryRow(state: QuickControlState) -> NSView {
+        let disappearedCount = state.recentItems.filter { !$0.isCurrentlyVisible }.count
+        let hasRecent = !state.recentItems.isEmpty
+        let recallTitle = disappearedCount > 0 ? "다시 보기 · \(disappearedCount)" : "다시 보기"
+
+        let recallBtn = PillActionButton(
+            title: recallTitle,
+            leadingSymbol: "arrow.counterclockwise",
+            fontSize: 11.5,
+            iconSize: 11,
+            height: 28,
+            horizontalPadding: 10,
+            cornerRadius: 8,
+            baseAlpha: hasRecent ? 0.16 : 0.06,
+            hoverAlpha: hasRecent ? 0.28 : 0.06,
+            borderAlpha: hasRecent ? 0.28 : 0.10,
+            toolTip: hasRecent ? "누를 때마다 사라진 최근 알림을 차례대로 다시 띄웁니다" : "다시 볼 최근 알림이 없습니다",
+            onTap: hasRecent ? { [weak self] in
+                self?.callbacks.onReplayLatest()
+            } : nil
+        )
+        if !hasRecent { recallBtn.alphaValue = 0.45 }
+        self.recallButton = recallBtn
+
+        let drawerBtn = PillActionButton(
+            title: "기록 (\(state.recentItems.count))",
+            trailingSymbol: isRecentDrawerExpanded ? "chevron.up" : "chevron.down",
+            fontSize: 11.5,
+            iconSize: 10,
+            height: 28,
+            horizontalPadding: 10,
+            cornerRadius: 8,
+            baseAlpha: hasRecent ? (isRecentDrawerExpanded ? 0.28 : 0.14) : 0.06,
+            hoverAlpha: hasRecent ? 0.30 : 0.06,
+            borderAlpha: hasRecent ? 0.26 : 0.10,
+            toolTip: "최근 알림 20건 목록 펼치기/접기",
+            onTap: hasRecent ? { [weak self] in
+                guard let self, let current = self.currentState else { return }
+                self.isRecentDrawerExpanded.toggle()
+                self.rebuildAndPosition(state: current)
+            } : nil
+        )
+        if !hasRecent { drawerBtn.alphaValue = 0.45 }
+        self.recentDrawerButton = drawerBtn
+
+        let canClear = state.visibleCount > 0
+        let clearTitle: String
+        if state.settings.displayMode == .dedicatedBoard && state.hasPinnedCards && state.hasUnpinnedCards {
+            clearTitle = "고정 제외"
+        } else {
+            clearTitle = "비우기"
+        }
+        let clearBtn = PillActionButton(
+            title: clearTitle,
+            leadingSymbol: "trash",
+            fontSize: 11.5,
+            iconSize: 11,
+            height: 28,
+            horizontalPadding: 10,
+            cornerRadius: 8,
+            baseAlpha: canClear ? 0.14 : 0.06,
+            hoverAlpha: canClear ? 0.26 : 0.06,
+            borderAlpha: canClear ? 0.22 : 0.10,
+            toolTip: canClear ? "표시 중인 알림 지우기 (⌃⌥⌘C)" : "표시 중인 알림이 없습니다",
+            onTap: canClear ? { [weak self] in
+                self?.callbacks.onDismissVisible()
+            } : nil
+        )
+        if !canClear { clearBtn.alphaValue = 0.45 }
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let row = NSStackView(views: [recallBtn, drawerBtn, spacer, clearBtn])
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 6
+        return row
+    }
+
+    private func buildRecentDrawer(state: QuickControlState, increaseContrast: Bool) -> NSView {
+        let container = NSView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.wantsLayer = true
+        container.layer?.cornerRadius = 10
+        container.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
+        container.layer?.borderWidth = 1.0
+        container.layer?.borderColor = NSColor.white.withAlphaComponent(0.12).cgColor
+
+        let listStack = NSStackView()
+        listStack.translatesAutoresizingMaskIntoConstraints = false
+        listStack.orientation = .vertical
+        listStack.alignment = .leading
+        listStack.spacing = 4
+
+        let entries = Array(state.recentItems.prefix(15))
+        for entry in entries {
+            let badge = entry.priority.badgeText ?? "일반"
+            let badgeColor: NSColor
+            switch entry.priority {
+            case .mention: badgeColor = .systemOrange
+            case .dm: badgeColor = .systemBlue
+            case .group: badgeColor = .systemGray
+            case .bot: badgeColor = .systemTeal
+            }
+            let snippet = entry.snippet.isEmpty ? "" : " — \(String(entry.snippet.prefix(24)))"
+            let timeText = BoardFormatters.formatTime(entry.deliveredDate, calendar: state.calendar)
+            let row = ClickableActionRow(
+                badgeText: badge,
+                badgeColor: badgeColor,
+                title: "\(entry.title)\(snippet)",
+                trailingText: timeText,
+                isActiveDot: entry.isCurrentlyVisible,
+                increaseContrast: increaseContrast,
+                onTap: { [weak self] _ in
+                    self?.callbacks.onReplayNotification(entry.id)
+                }
+            )
+            listStack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: listStack.widthAnchor).isActive = true
+        }
+
+        let scroll = NSScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = entries.count > 5
+        scroll.autohidesScrollers = true
+        scroll.borderType = .noBorder
+
+        let docView = FlippedView(frame: NSRect(x: 0, y: 0, width: QuickControlLayout.defaultPanelWidth - 44, height: 100))
+        docView.translatesAutoresizingMaskIntoConstraints = false
+        docView.addSubview(listStack)
+        scroll.documentView = docView
+        NSLayoutConstraint.activate([
+            listStack.leadingAnchor.constraint(equalTo: docView.leadingAnchor),
+            listStack.trailingAnchor.constraint(equalTo: docView.trailingAnchor),
+            listStack.topAnchor.constraint(equalTo: docView.topAnchor),
+            listStack.bottomAnchor.constraint(equalTo: docView.bottomAnchor),
+            docView.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+        ])
+        docView.layoutSubtreeIfNeeded()
+        let contentHeight = min(168, max(32, listStack.fittingSize.height))
+
+        let outer = NSStackView()
+        outer.translatesAutoresizingMaskIntoConstraints = false
+        outer.orientation = .vertical
+        outer.alignment = .leading
+        outer.spacing = 6
+        outer.addArrangedSubview(scroll)
+        scroll.widthAnchor.constraint(equalTo: outer.widthAnchor).isActive = true
+        scroll.heightAnchor.constraint(equalToConstant: contentHeight).isActive = true
+
+        let disappearedCount = state.recentItems.filter { !$0.isCurrentlyVisible }.count
+        if disappearedCount >= 2 {
+            let recallAllCount = min(disappearedCount, 5)
+            let allBtn = PillActionButton(
+                title: "사라진 최근 알림 모두 다시 보기 (\(recallAllCount)건)",
+                leadingSymbol: "tray.and.arrow.up",
+                fontSize: 11,
+                iconSize: 11,
+                height: 24,
+                horizontalPadding: 10,
+                cornerRadius: 7,
+                baseAlpha: 0.16,
+                hoverAlpha: 0.28,
+                borderAlpha: 0.24,
+                toolTip: "사라진 최근 알림 최대 \(recallAllCount)건을 한 번에 복원합니다",
+                onTap: { [weak self] in
+                    self?.callbacks.onReplayAllDisappeared()
+                }
+            )
+            outer.addArrangedSubview(allBtn)
+        }
+
+        container.addSubview(outer)
+        NSLayoutConstraint.activate([
+            outer.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 8),
+            outer.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -8),
+            outer.topAnchor.constraint(equalTo: container.topAnchor, constant: 8),
+            outer.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -8),
+        ])
+        return container
+    }
+
+    private func buildSecondaryRecoveryRow(state: QuickControlState) -> NSView {
+        var views: [NSView] = []
+        if state.settings.displayMode == .dedicatedBoard, let latest = state.dismissedHistory.first {
+            let undoBtn = PillActionButton(
+                title: "↩ \(String(latest.title.prefix(14)))",
+                fontSize: 11,
+                height: 24,
+                horizontalPadding: 8,
+                cornerRadius: 7,
+                baseAlpha: 0.12,
+                hoverAlpha: 0.24,
+                borderAlpha: 0.20,
+                toolTip: "방금 닫은 카드 되돌리기 (⌃⌥⌘Z)",
+                onTap: { [weak self] in
+                    self?.callbacks.onRestoreLastDismissed()
+                }
+            )
+            views.append(undoBtn)
+        }
+        if !state.snoozedCards.isEmpty {
+            let snoozeBtn = PillActionButton(
+                title: "⏰ 보류 \(state.snoozedCards.count)건",
+                trailingSymbol: "chevron.down",
+                fontSize: 11,
+                iconSize: 10,
+                height: 24,
+                horizontalPadding: 8,
+                cornerRadius: 7,
+                baseAlpha: 0.14,
+                hoverAlpha: 0.26,
+                borderAlpha: 0.22,
+                toolTip: "보류 중인 카드 목록 열기",
+                onTap: { [weak self] in
+                    guard let self, let current = self.currentState else { return }
+                    self.showSnoozedMenu(state: current)
+                }
+            )
+            views.append(snoozeBtn)
+        }
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        views.append(spacer)
+
+        let row = NSStackView(views: views)
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 6
+        return row
+    }
+
+    private func buildAdaptiveControls(state: QuickControlState, increaseContrast: Bool) -> NSView {
+        let stack = NSStackView()
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+
+        let modeSeg = SegmentedPillControl(
+            segments: [
+                SegmentedPillControl.Segment(
+                    title: "전용 보드",
+                    isSelected: state.settings.displayMode == .dedicatedBoard,
+                    toolTip: "지정 모니터에 항상 보드 표시",
+                    onSelect: { [weak self] in self?.callbacks.onSelectDisplayMode(.dedicatedBoard) }
+                ),
+                SegmentedPillControl.Segment(
+                    title: "배너",
+                    isSelected: state.settings.displayMode == .banner,
+                    toolTip: "알림 도착 시 토스트 배너 표시",
+                    onSelect: { [weak self] in self?.callbacks.onSelectDisplayMode(.banner) }
+                ),
+            ],
+            increaseContrast: increaseContrast
+        )
+        let modeRow = labeledControlRow(title: "표시 방식", control: modeSeg, increaseContrast: increaseContrast)
+        segmentedRowLabels.append("표시 방식")
+        stack.addArrangedSubview(modeRow)
+        modeRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        if state.settings.displayMode == .dedicatedBoard {
+            let fontSeg = SegmentedPillControl(
+                segments: [
+                    ("85%", FontScaleOption.compact),
+                    ("100%", FontScaleOption.normal),
+                    ("115%", FontScaleOption.large),
+                    ("130%", FontScaleOption.extraLarge),
+                ].map { label, opt in
+                    SegmentedPillControl.Segment(
+                        title: label,
+                        isSelected: state.settings.fontScale == opt,
+                        onSelect: { [weak self] in self?.callbacks.onSelectFontScale(opt) }
+                    )
+                },
+                increaseContrast: increaseContrast
+            )
+            let fontRow = labeledControlRow(title: "글자 크기", control: fontSeg, increaseContrast: increaseContrast)
+            segmentedRowLabels.append("글자 크기")
+            stack.addArrangedSubview(fontRow)
+            fontRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        } else {
+            let durSeg = SegmentedPillControl(
+                segments: [
+                    ("4초", 4.0),
+                    ("6초", 6.0),
+                    ("10초", 10.0),
+                    ("유지", 0.0),
+                ].map { label, sec in
+                    SegmentedPillControl.Segment(
+                        title: label,
+                        isSelected: state.settings.toastDuration == sec,
+                        onSelect: { [weak self] in self?.callbacks.onSelectDuration(sec) }
+                    )
+                },
+                increaseContrast: increaseContrast
+            )
+            let durRow = labeledControlRow(title: "표시 시간", control: durSeg, increaseContrast: increaseContrast)
+            segmentedRowLabels.append("표시 시간")
+            stack.addArrangedSubview(durRow)
+            durRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+        return stack
+    }
+
+    private func labeledControlRow(title: String, control: NSView, increaseContrast: Bool) -> NSView {
+        let label = NSTextField(labelWithString: title)
+        label.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        label.textColor = BoardColors.textWhite(alpha: increaseContrast ? 0.88 : 0.72)
+        label.setContentHuggingPriority(.required, for: .horizontal)
+        label.widthAnchor.constraint(equalToConstant: 64).isActive = true
+
+        let row = NSStackView(views: [label, control])
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        return row
+    }
+
+    private func buildFooterRow(state: QuickControlState) -> NSView {
+        let settingsBtn = PillActionButton(
+            title: "세부 설정…",
+            leadingSymbol: "gearshape.fill",
+            fontSize: 11.5,
+            iconSize: 11,
+            height: 26,
+            horizontalPadding: 10,
+            cornerRadius: 8,
+            baseAlpha: 0.14,
+            hoverAlpha: 0.26,
+            borderAlpha: 0.22,
+            toolTip: "필터 · 숨긴 대화방 · 단축키 · 로그인 항목 세부 설정 (⌘,)",
+            onTap: { [weak self] in
+                self?.dismiss()
+                self?.callbacks.onOpenSettingsWindow()
+            }
+        )
+        self.openSettingsButton = settingsBtn
+
+        var views: [NSView] = [settingsBtn]
+
+        if case .updateAvailable(let release) = state.updateStatus {
+            let updBtn = PillActionButton(
+                title: "🆕 v\(release.version)",
+                fontSize: 11,
+                height: 26,
+                horizontalPadding: 8,
+                cornerRadius: 8,
+                baseAlpha: 0.22,
+                hoverAlpha: 0.34,
+                borderAlpha: 0.36,
+                toolTip: "새 버전 DoorayBoard v\(release.version) 업데이트",
+                onTap: { [weak self] in
+                    self?.dismiss()
+                    self?.callbacks.onPresentUpdate()
+                }
+            )
+            views.append(updBtn)
+        }
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        views.append(spacer)
+
+        let quitBtn = PillActionButton(
+            title: "종료",
+            leadingSymbol: "power",
+            fontSize: 11.5,
+            iconSize: 11,
+            height: 26,
+            horizontalPadding: 10,
+            cornerRadius: 8,
+            baseAlpha: 0.10,
+            hoverAlpha: 0.22,
+            borderAlpha: 0.16,
+            toolTip: "DoorayBoard 종료 (⌘Q)",
+            onTap: { [weak self] in
+                self?.dismiss()
+                self?.callbacks.onQuit()
+            }
+        )
+        views.append(quitBtn)
+
+        let row = NSStackView(views: views)
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 6
+        return row
+    }
+
+    private func makeSeparator() -> NSView {
+        let sep = NSView()
+        sep.translatesAutoresizingMaskIntoConstraints = false
+        sep.wantsLayer = true
+        sep.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        sep.heightAnchor.constraint(equalToConstant: 1).isActive = true
+        return sep
+    }
+
+    // MARK: - Child Pop-Up Menus (Guarded against self-dismiss)
+
+    private func showDisplayMenu(state: QuickControlState) {
+        let menu = NSMenu()
+        let resolvedId = state.resolvedDisplay?.displayId
+        for display in state.displays {
+            let mainTag = display.isPrimary ? " · 주 모니터" : ""
+            let item = NSMenuItem(
+                title: "\(display.name) (\(Int(display.frame.width))×\(Int(display.frame.height))\(mainTag))",
+                action: #selector(displayMenuItemSelected(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = ["name": display.name, "id": display.displayId] as [String: Any]
+            let isMatched = resolvedId.map { $0 == display.displayId } ?? (display.name == state.resolvedDisplay?.name)
+            item.state = isMatched ? .on : .off
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let customItem = NSMenuItem(title: "모니터 이름 직접 입력…", action: #selector(customDisplaySelected), keyEquivalent: "")
+        customItem.target = self
+        menu.addItem(customItem)
+
+        isPopupMenuOpen = true
+        let anchorPt = NSPoint(x: frame.width - 148, y: frame.height - 38)
+        if let contentView {
+            menu.popUp(positioning: nil, at: anchorPt, in: contentView)
+        }
+        isPopupMenuOpen = false
+    }
+
+    private func showSnoozedMenu(state: QuickControlState) {
+        let menu = NSMenu()
+        let sorted = state.snoozedCards.sorted { $0.wakeAt < $1.wakeAt }
+        for entry in sorted {
+            let timeStr = ContextualSnoozeHelper.formatWakeTime(entry.wakeAt, relativeTo: state.now, calendar: state.calendar)
+            let item = NSMenuItem(
+                title: "\(entry.card.title) (\(timeStr) 복귀 · 지금 보기)",
+                action: #selector(wakeSnoozedMenuItemSelected(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = entry.card.id.uuidString
+            menu.addItem(item)
+        }
+        if sorted.count > 1 {
+            menu.addItem(.separator())
+            let allItem = NSMenuItem(title: "모든 보류 알림 지금 보기", action: #selector(wakeAllSnoozedSelected), keyEquivalent: "")
+            allItem.target = self
+            menu.addItem(allItem)
+        }
+        isPopupMenuOpen = true
+        if let contentView {
+            menu.popUp(positioning: nil, at: NSPoint(x: 16, y: 120), in: contentView)
+        }
+        isPopupMenuOpen = false
+    }
+
+    @objc private func displayMenuItemSelected(_ sender: NSMenuItem) {
+        guard let info = sender.representedObject as? [String: Any],
+              let name = info["name"] as? String else { return }
+        callbacks.onSelectDisplay(name, info["id"] as? UInt32)
+    }
+
+    @objc private func customDisplaySelected() {
+        dismiss()
+        callbacks.onPromptCustomDisplay()
+    }
+
+    @objc private func wakeSnoozedMenuItemSelected(_ sender: NSMenuItem) {
+        guard let str = sender.representedObject as? String,
+              let id = UUID(uuidString: str) else { return }
+        callbacks.onWakeSnoozedCard(id)
+    }
+
+    @objc private func wakeAllSnoozedSelected() {
+        callbacks.onWakeAllSnoozed()
+    }
+
+    // MARK: - Click-Outside & ESC Dismissal Monitors
+
+    private func installDismissMonitors() {
+        var newMonitors: [Any] = []
+
+        let globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isShown, !self.isPopupMenuOpen else { return }
+                let pt = NSEvent.mouseLocation
+                if !self.frame.contains(pt) && !self.currentAnchorRect.contains(pt) {
+                    self.dismiss()
+                }
+            }
+        }
+        if let globalClickMonitor {
+            newMonitors.append(globalClickMonitor)
+        }
+
+        let localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self, self.isShown, !self.isPopupMenuOpen else { return event }
+            let screenPt = NSEvent.mouseLocation
+            if !self.frame.contains(screenPt) && !self.currentAnchorRect.contains(screenPt) {
+                self.dismiss()
+            }
+            return event
+        }
+        if let localClickMonitor {
+            newMonitors.append(localClickMonitor)
+        }
+
+        let localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.isShown else { return event }
+            if event.keyCode == 53 { // Escape
+                self.dismiss()
+                return nil
+            }
+            return event
+        }
+        if let localKeyMonitor {
+            newMonitors.append(localKeyMonitor)
+        }
+
+        monitorBox.set(newMonitors)
+    }
+
+    private func removeDismissMonitors() {
+        monitorBox.clear()
+    }
+}
+
+// MARK: - Clickable Action Row (for P1 Jump & Inline Recent History)
+
+@MainActor
+private final class ClickableActionRow: NSView {
+    private let onTap: (Bool) -> Void
+    private var trackingArea: NSTrackingArea?
+    private let increaseContrast: Bool
+    private var isHovered = false { didSet { updateAppearance() } }
+    private var isPressed = false { didSet { updateAppearance() } }
+    private let titleLabel = NSTextField(labelWithString: "")
+
+    init(
+        badgeText: String,
+        badgeColor: NSColor,
+        title: String,
+        trailingText: String?,
+        isActiveDot: Bool,
+        increaseContrast: Bool,
+        onTap: @escaping (Bool) -> Void
+    ) {
+        self.increaseContrast = increaseContrast
+        self.onTap = onTap
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = 7
+        layer?.masksToBounds = true
+
+        let badgeView = NSView()
+        badgeView.translatesAutoresizingMaskIntoConstraints = false
+        badgeView.wantsLayer = true
+        badgeView.layer?.cornerRadius = 4
+        badgeView.layer?.backgroundColor = badgeColor.withAlphaComponent(0.28).cgColor
+        badgeView.setContentHuggingPriority(.required, for: .horizontal)
+        badgeView.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let badgeLbl = NSTextField(labelWithString: badgeText)
+        badgeLbl.translatesAutoresizingMaskIntoConstraints = false
+        badgeLbl.font = NSFont.systemFont(ofSize: 9.5, weight: .bold)
+        badgeLbl.textColor = badgeColor.blended(withFraction: 0.40, of: .white) ?? .white
+        badgeLbl.setContentHuggingPriority(.required, for: .horizontal)
+        badgeLbl.setContentCompressionResistancePriority(.required, for: .horizontal)
+        badgeView.addSubview(badgeLbl)
+        NSLayoutConstraint.activate([
+            badgeLbl.leadingAnchor.constraint(equalTo: badgeView.leadingAnchor, constant: 5),
+            badgeLbl.trailingAnchor.constraint(equalTo: badgeView.trailingAnchor, constant: -5),
+            badgeLbl.topAnchor.constraint(equalTo: badgeView.topAnchor, constant: 1.5),
+            badgeLbl.bottomAnchor.constraint(equalTo: badgeView.bottomAnchor, constant: -1.5),
+        ])
+
+        titleLabel.stringValue = title
+        titleLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        titleLabel.textColor = BoardColors.textWhite(alpha: increaseContrast ? 0.98 : 0.90)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.maximumNumberOfLines = 1
+        titleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        var rowViews: [NSView] = [badgeView, titleLabel]
+        if isActiveDot {
+            let activeDot = NSView()
+            activeDot.translatesAutoresizingMaskIntoConstraints = false
+            activeDot.wantsLayer = true
+            activeDot.layer?.cornerRadius = 3
+            activeDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
+            NSLayoutConstraint.activate([
+                activeDot.widthAnchor.constraint(equalToConstant: 6),
+                activeDot.heightAnchor.constraint(equalToConstant: 6),
+            ])
+            rowViews.append(activeDot)
+        }
+        if let trailingText, !trailingText.isEmpty {
+            let timeLbl = NSTextField(labelWithString: trailingText)
+            timeLbl.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+            timeLbl.textColor = BoardColors.textWhite(alpha: 0.52)
+            timeLbl.setContentHuggingPriority(.required, for: .horizontal)
+            timeLbl.setContentCompressionResistancePriority(.required, for: .horizontal)
+            rowViews.append(timeLbl)
+        }
+
+        let stack = NSStackView(views: rowViews)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.distribution = .fill
+        stack.spacing = 6
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 24),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+        updateAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func updateAppearance() {
+        if isPressed {
+            layer?.backgroundColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        } else if isHovered {
+            layer?.backgroundColor = NSColor.white.withAlphaComponent(0.11).cgColor
+        } else {
+            layer?.backgroundColor = NSColor.clear.cgColor
+        }
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        let inside = reinstallHoverTrackingArea(&trackingArea)
+        if isHovered != inside { isHovered = inside }
+    }
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        isHovered = true
+    }
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        isHovered = false
+    }
+    override func viewDidHide() {
+        super.viewDidHide()
+        isHovered = false
+        isPressed = false
+    }
+    override func mouseDown(with event: NSEvent) { isPressed = true }
+    override func mouseUp(with event: NSEvent) {
+        isPressed = false
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onTap(event.modifierFlags.contains(.option))
+        }
+    }
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override func accessibilityLabel() -> String? { titleLabel.stringValue }
+    override func accessibilityPerformPress() -> Bool {
+        onTap(false)
+        return true
+    }
+}

@@ -519,3 +519,341 @@ public class HoverTrackingHeaderView: NSView {
 public final class FlippedView: NSView {
     override public var isFlipped: Bool { true }
 }
+
+// MARK: - Control Center-Style Toggle Tile & Segmented Pill Control
+
+@MainActor
+public final class QuickControlTile: NSView {
+    private let iconBadge = NSView()
+    private let iconView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let subtitleLabel = NSTextField(labelWithString: "")
+    private var trackingArea: NSTrackingArea?
+
+    private var isActive: Bool
+    private var isEnabled: Bool
+    private var accentColor: NSColor
+    private var increaseContrast: Bool
+    private var isHovered = false { didSet { updateAppearance() } }
+    private var isPressed = false { didSet { updateAppearance() } }
+
+    public var tileTitleText: String { titleLabel.stringValue }
+    public var onTap: (() -> Void)?
+
+    public init(
+        title: String,
+        subtitle: String,
+        symbolName: String,
+        isActive: Bool,
+        isEnabled: Bool = true,
+        accentColor: NSColor = .systemBlue,
+        increaseContrast: Bool = false,
+        toolTip: String? = nil,
+        onTap: (() -> Void)? = nil
+    ) {
+        self.isActive = isActive
+        self.isEnabled = isEnabled
+        self.accentColor = accentColor
+        self.increaseContrast = increaseContrast
+        self.onTap = onTap
+        super.init(frame: .zero)
+
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = 11
+        layer?.borderWidth = 1.0
+        layer?.masksToBounds = true
+        self.toolTip = toolTip
+
+        iconBadge.translatesAutoresizingMaskIntoConstraints = false
+        iconBadge.wantsLayer = true
+        iconBadge.layer?.cornerRadius = 14
+        iconBadge.layer?.masksToBounds = true
+
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: title) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+            iconView.image = img.withSymbolConfiguration(cfg) ?? img
+        }
+        iconBadge.addSubview(iconView)
+
+        titleLabel.stringValue = title
+        titleLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.maximumNumberOfLines = 1
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        subtitleLabel.stringValue = subtitle
+        subtitleLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
+        subtitleLabel.lineBreakMode = .byTruncatingTail
+        subtitleLabel.maximumNumberOfLines = 1
+        subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let textStack = NSStackView(views: [titleLabel, subtitleLabel])
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 1
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+        textStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        addSubview(iconBadge)
+        addSubview(textStack)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 54),
+
+            iconBadge.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            iconBadge.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconBadge.widthAnchor.constraint(equalToConstant: 28),
+            iconBadge.heightAnchor.constraint(equalToConstant: 28),
+
+            iconView.centerXAnchor.constraint(equalTo: iconBadge.centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: iconBadge.centerYAnchor),
+
+            textStack.leadingAnchor.constraint(equalTo: iconBadge.trailingAnchor, constant: 8),
+            textStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            textStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+
+        updateAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    public func triggerTapForTesting() {
+        guard isEnabled else { return }
+        onTap?()
+    }
+
+    private func updateAppearance() {
+        alphaValue = isEnabled ? 1.0 : 0.48
+        let contrastBoost: CGFloat = increaseContrast ? 0.12 : 0
+        if isActive {
+            let bgAlpha: CGFloat = isPressed ? 0.42 : (isHovered ? 0.34 : 0.26)
+            layer?.backgroundColor = accentColor.withAlphaComponent(min(1.0, bgAlpha + contrastBoost)).cgColor
+            layer?.borderColor = accentColor.withAlphaComponent(min(1.0, (isHovered ? 0.85 : 0.62) + contrastBoost)).cgColor
+            iconBadge.layer?.backgroundColor = accentColor.withAlphaComponent(0.90).cgColor
+            iconView.contentTintColor = NSColor.white
+            titleLabel.textColor = NSColor.white
+            subtitleLabel.textColor = NSColor.white.withAlphaComponent(increaseContrast ? 0.90 : 0.78)
+        } else {
+            let bgAlpha: CGFloat = isPressed ? 0.20 : (isHovered ? 0.15 : 0.09)
+            layer?.backgroundColor = NSColor.white.withAlphaComponent(bgAlpha).cgColor
+            layer?.borderColor = NSColor.white.withAlphaComponent(
+                min(1.0, (isHovered ? 0.28 : 0.14) + contrastBoost)
+            ).cgColor
+            iconBadge.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
+            iconView.contentTintColor = NSColor.white.withAlphaComponent(0.90)
+            titleLabel.textColor = NSColor.white.withAlphaComponent(0.92)
+            subtitleLabel.textColor = NSColor.white.withAlphaComponent(increaseContrast ? 0.76 : 0.56)
+        }
+    }
+
+    override public func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override public func resetCursorRects() {
+        super.resetCursorRects()
+        if isEnabled {
+            addCursorRect(bounds, cursor: .pointingHand)
+        }
+    }
+
+    override public func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        let inside = reinstallHoverTrackingArea(&trackingArea, active: isEnabled)
+        if isHovered != inside { isHovered = inside }
+    }
+
+    override public func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        if isEnabled { isHovered = true }
+    }
+
+    override public func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        isHovered = false
+    }
+
+    override public func viewDidHide() {
+        super.viewDidHide()
+        isHovered = false
+        isPressed = false
+    }
+
+    override public func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        isPressed = true
+    }
+
+    override public func mouseUp(with event: NSEvent) {
+        isPressed = false
+        guard isEnabled else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onTap?()
+        }
+    }
+
+    override public func isAccessibilityElement() -> Bool { true }
+    override public func accessibilityRole() -> NSAccessibility.Role? { .checkBox }
+    override public func accessibilityValue() -> Any? { isActive ? 1 : 0 }
+    override public func accessibilityLabel() -> String? {
+        let sub = subtitleLabel.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        return sub.isEmpty ? titleLabel.stringValue : "\(titleLabel.stringValue), \(sub)"
+    }
+    override public func accessibilityHelp() -> String? { toolTip }
+    override public func accessibilityPerformPress() -> Bool {
+        guard isEnabled, let onTap else { return false }
+        onTap()
+        return true
+    }
+}
+
+@MainActor
+public final class SegmentedPillControl: NSView {
+    public struct Segment {
+        public let title: String
+        public let isSelected: Bool
+        public let toolTip: String?
+        public let onSelect: () -> Void
+
+        public init(title: String, isSelected: Bool, toolTip: String? = nil, onSelect: @escaping () -> Void) {
+            self.title = title
+            self.isSelected = isSelected
+            self.toolTip = toolTip
+            self.onSelect = onSelect
+        }
+    }
+
+    private final class SegmentItemView: NSView {
+        private let label = NSTextField(labelWithString: "")
+        private var trackingArea: NSTrackingArea?
+        private let isSelected: Bool
+        private let increaseContrast: Bool
+        private let onSelect: () -> Void
+        private var isHovered = false { didSet { updateAppearance() } }
+        private var isPressed = false { didSet { updateAppearance() } }
+
+        init(segment: Segment, increaseContrast: Bool) {
+            self.isSelected = segment.isSelected
+            self.increaseContrast = increaseContrast
+            self.onSelect = segment.onSelect
+            super.init(frame: .zero)
+            translatesAutoresizingMaskIntoConstraints = false
+            wantsLayer = true
+            layer?.cornerRadius = 6
+            layer?.masksToBounds = true
+            self.toolTip = segment.toolTip
+
+            label.stringValue = segment.title
+            label.font = NSFont.systemFont(ofSize: 11, weight: segment.isSelected ? .semibold : .medium)
+            label.alignment = .center
+            label.lineBreakMode = .byTruncatingTail
+            label.maximumNumberOfLines = 1
+            label.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(label)
+            NSLayoutConstraint.activate([
+                label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+                label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+                label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            ])
+            updateAppearance()
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        private func updateAppearance() {
+            if isSelected {
+                layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(increaseContrast ? 0.85 : 0.70).cgColor
+                label.textColor = NSColor.white
+            } else if isPressed {
+                layer?.backgroundColor = NSColor.white.withAlphaComponent(0.18).cgColor
+                label.textColor = NSColor.white.withAlphaComponent(0.95)
+            } else if isHovered {
+                layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
+                label.textColor = NSColor.white.withAlphaComponent(0.90)
+            } else {
+                layer?.backgroundColor = NSColor.clear.cgColor
+                label.textColor = NSColor.white.withAlphaComponent(increaseContrast ? 0.82 : 0.66)
+            }
+        }
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func resetCursorRects() {
+            super.resetCursorRects()
+            addCursorRect(bounds, cursor: .pointingHand)
+        }
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            let inside = reinstallHoverTrackingArea(&trackingArea)
+            if isHovered != inside { isHovered = inside }
+        }
+        override func mouseEntered(with event: NSEvent) {
+            super.mouseEntered(with: event)
+            isHovered = true
+        }
+        override func mouseExited(with event: NSEvent) {
+            super.mouseExited(with: event)
+            isHovered = false
+        }
+        override func viewDidHide() {
+            super.viewDidHide()
+            isHovered = false
+            isPressed = false
+        }
+        override func mouseDown(with event: NSEvent) { isPressed = true }
+        override func mouseUp(with event: NSEvent) {
+            isPressed = false
+            let pt = convert(event.locationInWindow, from: nil)
+            if bounds.contains(pt) { onSelect() }
+        }
+        override func isAccessibilityElement() -> Bool { true }
+        override func accessibilityRole() -> NSAccessibility.Role? { .radioButton }
+        override func accessibilityValue() -> Any? { isSelected ? 1 : 0 }
+        override func accessibilityLabel() -> String? { label.stringValue }
+        override func accessibilityPerformPress() -> Bool {
+            onSelect()
+            return true
+        }
+    }
+
+    public init(segments: [Segment], increaseContrast: Bool = false) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.backgroundColor = NSColor.white.withAlphaComponent(increaseContrast ? 0.14 : 0.08).cgColor
+        layer?.borderWidth = 1.0
+        layer?.borderColor = NSColor.white.withAlphaComponent(increaseContrast ? 0.24 : 0.12).cgColor
+
+        let stack = NSStackView()
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .horizontal
+        stack.distribution = .fillEqually
+        stack.spacing = 2
+        for seg in segments {
+            stack.addArrangedSubview(SegmentItemView(segment: seg, increaseContrast: increaseContrast))
+        }
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 26),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override public func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
