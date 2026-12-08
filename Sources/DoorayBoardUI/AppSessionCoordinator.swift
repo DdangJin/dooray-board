@@ -205,14 +205,19 @@ public final class AppSessionCoordinator {
                     }
                 }
             case .requestCardSummary(let card, let fingerprint):
-                summarizer?.summarize(card: card, fingerprint: fingerprint) { [weak self] cardId, fp, summary in
-                    DispatchQueue.main.async { [weak self] in
-                        MainActor.assumeIsolated {
-                            guard let self else { return }
-                            let summaryEffects = self.engine.applyCardSummary(cardId: cardId, fingerprint: fp, summary: summary)
-                            self.applyEffects(summaryEffects)
+                if let summarizer, summarizer.isAvailable {
+                    applyEffects(engine.markCardSummarizing(cardId: card.id, fingerprint: fingerprint))
+                    summarizer.summarize(card: card, fingerprint: fingerprint) { [weak self] cardId, fp, summary in
+                        DispatchQueue.main.async { [weak self] in
+                            MainActor.assumeIsolated {
+                                guard let self else { return }
+                                let summaryEffects = self.engine.applyCardSummary(cardId: cardId, fingerprint: fp, summary: summary)
+                                self.applyEffects(summaryEffects)
+                            }
                         }
                     }
+                } else {
+                    applyEffects(engine.applyCardSummary(cardId: card.id, fingerprint: fingerprint, summary: nil))
                 }
             case .notifyActiveCountChanged, .notifyPromotedToMention:
                 onStatusIconNeedsUpdate?()

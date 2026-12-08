@@ -289,6 +289,28 @@ extension AppDelegate {
         pauseRoot.submenu = pauseMenu
         menu.addItem(pauseRoot)
 
+        // On-device AI Summary top-level toggle (1-click access)
+        if summarizer.isAvailable {
+            let summaryItem = NSMenuItem(
+                title: "✨ AI 요약 (Apple Intelligence)",
+                action: #selector(toggleEnableOnDeviceSummary),
+                keyEquivalent: ""
+            )
+            summaryItem.target = self
+            summaryItem.state = settings.enableOnDeviceSummary ? .on : .off
+            summaryItem.toolTip = "메시지가 2건 이상이거나 긴 대화방·첨부 카드 상단에 온디바이스 AI 요약을 자동 표시합니다"
+            menu.addItem(summaryItem)
+        } else {
+            let unavailableItem = NSMenuItem(
+                title: "✨ AI 요약 (Apple Intelligence 필요)",
+                action: nil,
+                keyEquivalent: ""
+            )
+            unavailableItem.isEnabled = false
+            unavailableItem.toolTip = "macOS 26 이상 및 Apple Intelligence 활성화 기기에서 사용할 수 있습니다"
+            menu.addItem(unavailableItem)
+        }
+
         // Filter submenu
         let filterMenu = NSMenu()
         for mode in FilterMode.allCases {
@@ -327,26 +349,6 @@ extension AppDelegate {
         soundItem.target = self
         soundItem.state = settings.playSoundOnHighPriority ? .on : .off
         filterMenu.addItem(soundItem)
-
-        filterMenu.addItem(.separator())
-        if summarizer.isAvailable {
-            let summaryItem = NSMenuItem(
-                title: "온디바이스 AI 요약 (Apple Intelligence)",
-                action: #selector(toggleEnableOnDeviceSummary),
-                keyEquivalent: ""
-            )
-            summaryItem.target = self
-            summaryItem.state = settings.enableOnDeviceSummary ? .on : .off
-            filterMenu.addItem(summaryItem)
-        } else {
-            let unavailableItem = NSMenuItem(
-                title: "온디바이스 AI 요약 (Apple Intelligence 필요)",
-                action: nil,
-                keyEquivalent: ""
-            )
-            unavailableItem.isEnabled = false
-            filterMenu.addItem(unavailableItem)
-        }
 
         let filterRoot = NSMenuItem(title: "알림 필터", action: nil, keyEquivalent: "")
         filterRoot.submenu = filterMenu

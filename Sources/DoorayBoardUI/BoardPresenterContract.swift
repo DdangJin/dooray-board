@@ -47,6 +47,7 @@ public struct BoardCardViewState: Equatable, Sendable, Identifiable {
     public let unreadCount: Int
     public let accessibilityLabel: String
     public let summaryText: String?
+    public let isSummarizing: Bool
 
     public init(
         id: UUID,
@@ -60,7 +61,8 @@ public struct BoardCardViewState: Equatable, Sendable, Identifiable {
         visualDecayAlpha: Double,
         unreadCount: Int,
         accessibilityLabel: String,
-        summaryText: String? = nil
+        summaryText: String? = nil,
+        isSummarizing: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -74,6 +76,7 @@ public struct BoardCardViewState: Equatable, Sendable, Identifiable {
         self.unreadCount = unreadCount
         self.accessibilityLabel = accessibilityLabel
         self.summaryText = summaryText
+        self.isSummarizing = isSummarizing
     }
 }
 

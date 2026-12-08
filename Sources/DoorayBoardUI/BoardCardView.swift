@@ -35,6 +35,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     private let copyFeedbackWorkItem = WorkItemBox()
     private var mainStackView: NSStackView?
     private var actionRowView: NSStackView?
+    private var summaryBadgeLabel: NSTextField?
     private var summaryLabel: NSTextField?
     private var clickableAttachmentBoxes: [ClickableAttachmentBox] = []
     private let accentStripeView = NSView()
@@ -46,7 +47,9 @@ public final class BoardCardView: AccessibleCardContainerView {
     public var actionButtonsForTesting: [PillActionButton] {
         [copyButton, snoozeButton, pinButton, muteButton, closeButton].compactMap { $0 }
     }
+    public var summaryBadgeTextForTesting: String? { summaryBadgeLabel?.stringValue }
     public var summaryLabelTextForTesting: String? { summaryLabel?.stringValue }
+    public var summaryLabelMaxLinesForTesting: Int? { summaryLabel?.maximumNumberOfLines }
     public var isExpandedForTesting: Bool { isExpanded }
     public var expandButtonForTesting: PillActionButton? { expandButton }
     public func toggleExpandForTesting() { toggleExpanded() }
@@ -457,7 +460,10 @@ public final class BoardCardView: AccessibleCardContainerView {
         var verticalViews: [NSView] = [topRow]
 
         if let summary = card.summaryText, !summary.isEmpty {
-            let summaryBox = makeSummaryStripView(summary: summary)
+            let summaryBox = makeSummaryStripView(summary: summary, isSummarizing: false)
+            verticalViews.append(summaryBox)
+        } else if card.isSummarizing {
+            let summaryBox = makeSummaryStripView(summary: nil, isSummarizing: true)
             verticalViews.append(summaryBox)
         }
 
@@ -746,35 +752,90 @@ public final class BoardCardView: AccessibleCardContainerView {
         }
     }
 
-    private func makeSummaryStripView(summary: String) -> NSView {
+    private func makeSummaryStripView(summary: String?, isSummarizing: Bool) -> NSView {
         let container = NSView()
         container.translatesAutoresizingMaskIntoConstraints = false
         container.wantsLayer = true
-        container.layer?.cornerRadius = 7
+        container.layer?.cornerRadius = 8
         container.layer?.masksToBounds = true
         let highContrast = motionInputProvider().increaseContrast
-        container.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(highContrast ? 0.22 : 0.14).cgColor
-        container.layer?.borderWidth = highContrast ? 1.0 : 0.75
-        container.layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(highContrast ? 0.55 : 0.30).cgColor
+        container.layer?.backgroundColor = NSColor.systemIndigo.withAlphaComponent(highContrast ? 0.30 : 0.20).cgColor
+        container.layer?.borderWidth = highContrast ? 1.2 : 0.9
+        container.layer?.borderColor = NSColor.systemPurple.withAlphaComponent(highContrast ? 0.68 : 0.42).cgColor
 
-        let fontSize = max(10.5, scale.timeFontSize(multiplier: fontMultiplier, isDense: isDense))
-        let label = NSTextField(labelWithString: "✨ \(summary)")
+        let accentBar = NSView()
+        accentBar.translatesAutoresizingMaskIntoConstraints = false
+        accentBar.wantsLayer = true
+        accentBar.layer?.backgroundColor = NSColor.systemPurple.withAlphaComponent(highContrast ? 0.95 : 0.85).cgColor
+        container.addSubview(accentBar)
+
+        let badgePill = NSView()
+        badgePill.translatesAutoresizingMaskIntoConstraints = false
+        badgePill.wantsLayer = true
+        badgePill.layer?.cornerRadius = 5
+        badgePill.layer?.backgroundColor = NSColor.systemPurple.withAlphaComponent(highContrast ? 0.45 : 0.30).cgColor
+        badgePill.setContentHuggingPriority(.required, for: .horizontal)
+        badgePill.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let badgeLabel = NSTextField(labelWithString: "✨ AI 요약")
+        badgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        badgeLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .bold)
+        badgeLabel.textColor = BoardColors.textWhite(alpha: highContrast ? 1.0 : 0.95)
+        badgeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        badgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        self.summaryBadgeLabel = badgeLabel
+        badgePill.addSubview(badgeLabel)
+        NSLayoutConstraint.activate([
+            badgeLabel.leadingAnchor.constraint(equalTo: badgePill.leadingAnchor, constant: 6),
+            badgeLabel.trailingAnchor.constraint(equalTo: badgePill.trailingAnchor, constant: -6),
+            badgeLabel.topAnchor.constraint(equalTo: badgePill.topAnchor, constant: 2),
+            badgeLabel.bottomAnchor.constraint(equalTo: badgePill.bottomAnchor, constant: -2),
+        ])
+
+        let bodyFontSize = scale.bodyFontSize(multiplier: fontMultiplier, isDense: isDense)
+        let label: NSTextField
+        if let summary, !summary.isEmpty {
+            label = NSTextField(wrappingLabelWithString: summary)
+            label.font = NSFont.systemFont(ofSize: max(12.0, bodyFontSize - 2.0), weight: .medium)
+            label.textColor = BoardColors.textWhite(alpha: highContrast ? 1.0 : 0.94)
+            label.maximumNumberOfLines = 2
+            label.usesSingleLineMode = false
+            label.lineBreakMode = .byTruncatingTail
+            label.toolTip = "✨ AI 요약: \(summary)"
+            label.setAccessibilityLabel("AI 요약: \(summary)")
+        } else {
+            let loadingText = isSummarizing ? "요약 생성 중…" : ""
+            label = NSTextField(labelWithString: loadingText)
+            label.font = NSFont.systemFont(ofSize: max(11.5, bodyFontSize - 2.5), weight: .medium)
+            label.textColor = BoardColors.textWhite(alpha: highContrast ? 0.85 : 0.65)
+            label.maximumNumberOfLines = 1
+            label.usesSingleLineMode = true
+            label.lineBreakMode = .byTruncatingTail
+            label.setAccessibilityLabel("AI 요약 생성 중")
+        }
         label.translatesAutoresizingMaskIntoConstraints = false
-        label.font = NSFont.systemFont(ofSize: fontSize, weight: .medium)
-        label.textColor = BoardColors.textWhite(alpha: highContrast ? 0.98 : 0.90)
-        label.lineBreakMode = .byTruncatingTail
-        label.maximumNumberOfLines = 1
-        label.usesSingleLineMode = true
+        label.isSelectable = false
+        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        label.setAccessibilityLabel("요약: \(summary)")
         self.summaryLabel = label
 
-        container.addSubview(label)
+        let row = NSStackView(views: [badgePill, label])
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .top
+        row.spacing = 8
+        container.addSubview(row)
+
         NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 8),
-            label.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -8),
-            label.topAnchor.constraint(equalTo: container.topAnchor, constant: 4),
-            label.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -4),
+            accentBar.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            accentBar.topAnchor.constraint(equalTo: container.topAnchor),
+            accentBar.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            accentBar.widthAnchor.constraint(equalToConstant: 3),
+
+            row.leadingAnchor.constraint(equalTo: accentBar.trailingAnchor, constant: 8),
+            row.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
+            row.topAnchor.constraint(equalTo: container.topAnchor, constant: 6),
+            row.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
         ])
         return container
     }

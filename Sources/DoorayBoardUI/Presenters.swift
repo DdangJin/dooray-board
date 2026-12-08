@@ -58,7 +58,8 @@ public struct DefaultBoardPresenter: BoardPresenterProtocol {
                 visualDecayAlpha: decayAlpha,
                 unreadCount: card.messages.count,
                 accessibilityLabel: Self.cardAccessibilitySummary(for: card),
-                summaryText: card.summaryText
+                summaryText: card.summaryText,
+                isSummarizing: card.isSummarizing
             )
             if hasNonBotOrPinned && !card.isPinned && card.highestPriority == .bot {
                 botTickerCards.append(cardState)

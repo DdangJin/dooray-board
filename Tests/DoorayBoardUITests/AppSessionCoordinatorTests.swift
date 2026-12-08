@@ -726,7 +726,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(rescheduleCount, 1)
     }
 
-    func testOnDeviceSummaryCoordinatorAndCardStripWiring() {
+    func testOnDeviceSummaryCoordinatorAndCardStripWiring() throws {
         let baseNow = Date(timeIntervalSince1970: 1_796_173_200)
         let h = makeHarness(
             now: baseNow,
@@ -748,11 +748,29 @@ final class AppSessionCoordinatorTests: XCTestCase {
         ]
         h.coordinator.handleWatcherEvent(.notifications(msgs))
         XCTAssertEqual(h.summarizer.calls.count, 1)
+        XCTAssertEqual(h.engine.snapshot.cards.first?.isSummarizing, true)
+
+        let loadingCard = try XCTUnwrap(h.engine.snapshot.cards.first)
+        let loadingCardView = BoardCardView(
+            frame: NSRect(x: 0, y: 0, width: 480, height: 220),
+            card: loadingCard,
+            isHighlighted: false,
+            scale: .medium,
+            motionInputProvider: { AccessibilityMotionInput() },
+            onActivate: { _ in },
+            onDismiss: {},
+            onMute: {},
+            onTogglePin: {},
+            onOpenAttachmentLink: { _ in }
+        )
+        XCTAssertEqual(loadingCardView.summaryBadgeTextForTesting, "✨ AI 요약")
+        XCTAssertEqual(loadingCardView.summaryLabelTextForTesting, "요약 생성 중…")
 
         let exp = expectation(description: "DispatchQueue.main applies card summary")
         DispatchQueue.main.async { exp.fulfill() }
         wait(for: [exp], timeout: 2.0)
 
+        XCTAssertEqual(h.engine.snapshot.cards.first?.isSummarizing, false)
         XCTAssertEqual(h.engine.snapshot.cards.first?.summaryText, "배포 PR 리뷰 및 승인 요청")
 
         let card = h.engine.snapshot.cards.first!
@@ -768,11 +786,20 @@ final class AppSessionCoordinatorTests: XCTestCase {
             onTogglePin: {},
             onOpenAttachmentLink: { _ in }
         )
-        XCTAssertEqual(cardView.summaryLabelTextForTesting, "✨ 배포 PR 리뷰 및 승인 요청")
+        XCTAssertEqual(cardView.summaryBadgeTextForTesting, "✨ AI 요약")
+        XCTAssertEqual(cardView.summaryLabelTextForTesting, "배포 PR 리뷰 및 승인 요청")
+        XCTAssertEqual(cardView.summaryLabelMaxLinesForTesting, 2)
 
         h.coordinator.toggleEnableOnDeviceSummary()
         XCTAssertFalse(h.settings.load().enableOnDeviceSummary)
         XCTAssertNil(h.engine.snapshot.cards.first?.summaryText)
+        XCTAssertEqual(h.engine.snapshot.cards.first?.isSummarizing, false)
+
+        // When summarizer is unavailable, toggling on must NOT leave card stuck in loading state
+        h.summarizer.isAvailable = false
+        h.coordinator.toggleEnableOnDeviceSummary()
+        XCTAssertTrue(h.settings.load().enableOnDeviceSummary)
+        XCTAssertEqual(h.engine.snapshot.cards.first?.isSummarizing, false)
 
         h.coordinator.handleMemoryPressure(critical: true)
         XCTAssertEqual(h.summarizer.purgeCalls, [true])

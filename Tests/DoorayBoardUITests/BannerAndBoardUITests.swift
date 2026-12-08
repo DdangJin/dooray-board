@@ -1221,5 +1221,43 @@ final class BannerAndBoardUITests: XCTestCase {
             let btn = try XCTUnwrap(recallButton)
             XCTAssertFalse(btn.isHidden)
         }
+
+        // AI summary strip lays out cleanly across .medium and .compact scales and respects increaseContrast
+        let summarizedCard = ChannelCard(
+            channelId: "sum-ui",
+            title: "플랫폼 배포방",
+            messages: [
+                DoorayNotification(recId: 70, title: "플랫폼 배포방", subtitle: nil, body: "김개발: 빌드 확인", sender: "김개발", cleanBody: "빌드 확인", priority: .group, deliveredDate: now, isTest: false, channelId: "sum-ui"),
+                DoorayNotification(recId: 71, title: "플랫폼 배포방", subtitle: nil, body: "박리드: 승인 요청", sender: "박리드", cleanBody: "승인 요청", priority: .group, deliveredDate: now.addingTimeInterval(1), isTest: false, channelId: "sum-ui"),
+            ],
+            summaryText: "배포 전 통합 테스트가 통과되어 최종 승인 및 머지 진행이 필요합니다."
+        )
+        for (scale, size, highContrast) in [
+            (CardScale.medium, NSSize(width: 520, height: 260), false),
+            (CardScale.compact, NSSize(width: 440, height: 220), true),
+        ] {
+            let host = NonActivatingOverlayPanel(contentRect: NSRect(x: -5000, y: -5000, width: size.width, height: size.height))
+            defer { host.close() }
+            let cardView = BoardCardView(
+                frame: NSRect(origin: .zero, size: size),
+                card: summarizedCard,
+                isHighlighted: false,
+                scale: scale,
+                motionInputProvider: { AccessibilityMotionInput(increaseContrast: highContrast) },
+                onActivate: { _ in },
+                onDismiss: {},
+                onMute: {},
+                onTogglePin: {},
+                onOpenAttachmentLink: { _ in }
+            )
+            host.contentView = cardView
+            cardView.layoutSubtreeIfNeeded()
+            XCTAssertEqual(cardView.summaryBadgeTextForTesting, "✨ AI 요약")
+            XCTAssertEqual(cardView.summaryLabelMaxLinesForTesting, 2)
+            for btn in cardView.actionButtonsForTesting {
+                XCTAssertGreaterThan(btn.frame.width, 16)
+                XCTAssertLessThanOrEqual(btn.frame.width, 110)
+            }
+        }
     }
 }
