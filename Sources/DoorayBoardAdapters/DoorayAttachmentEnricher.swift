@@ -20,7 +20,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     }
 
     public static let defaultIsBotLike: @Sendable (DoorayNotification) -> Bool = { notification in
-        NotificationClassifier.isBotLike(title: notification.title, parsedSender: notification.sender)
+        NotificationClassifier.isBotLike(title: notification.title, parsedSender: notification.sender, rawBody: notification.cleanBody)
     }
 
     private static let publicMultiPartSuffixes: Set<String> = [
@@ -317,6 +317,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     public func extractAttachment(from log: [String: Any]) -> NotificationAttachment? {
         guard let attachments = log["attachments"] as? [[String: Any]] else { return nil }
         var firstValid: NotificationAttachment?
+        var fallbackBodyText: String?
         var validCount = 0
 
         for item in attachments {
@@ -358,6 +359,13 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 validCount += 1
                 if firstValid == nil {
                     firstValid = candidate
+                } else if (firstValid?.text ?? "").isEmpty, fallbackBodyText == nil {
+                    let parts = [candidate.title, candidate.text]
+                        .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                    if !parts.isEmpty {
+                        fallbackBodyText = parts.joined(separator: "\n")
+                    }
                 }
             }
         }
@@ -365,7 +373,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let extra = max(0, validCount - 1)
         return NotificationAttachment(
             title: firstValid.title,
-            text: firstValid.text,
+            text: (firstValid.text?.isEmpty == false) ? firstValid.text : fallbackBodyText,
             titleLink: firstValid.titleLink,
             colorHex: firstValid.colorHex,
             extraCount: extra

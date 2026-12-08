@@ -877,4 +877,46 @@ struct BoardEngineTests {
             return false
         }))
     }
+
+    @Test("Learned non-DM channel memory downgrades custom bots in multi-sender/bot rooms without poisoning 1:1 DMs")
+    func learnedNonDMChannelMemoryAndAttachmentBotPromotion() {
+        let h = makeHarness()
+        let now = h.clock.now()
+
+        // 1. Generically-named room learns group identity once 2 distinct senders appear
+        let m1 = makeNotif(recId: 301, title: "프로젝트 알파", body: "김개발: 안녕하세요", deliveredDate: now, channelId: "9100")
+        let m2 = makeNotif(recId: 302, title: "프로젝트 알파", body: "박리드: 확인", deliveredDate: now.addingTimeInterval(1), channelId: "9100")
+        h.engine.showBatch([m1, m2], bypassFilter: false)
+
+        let customBotNoKeyword = makeNotif(recId: 303, title: "프로젝트 알파", body: "Release Helper", deliveredDate: now.addingTimeInterval(2), channelId: "9100")
+        h.engine.show(customBotNoKeyword)
+        let alphaCard = h.engine.snapshot.cards.first(where: { $0.channelId == "9100" })
+        #expect(alphaCard?.messages.first(where: { $0.id == customBotNoKeyword.id })?.priority == .group)
+
+        // 2. 1:1 DM with a single quoted sender prefix is NOT poisoned into a group room
+        let dmQuote = makeNotif(recId: 304, title: "이디자인", body: "박리드: 이렇게?", deliveredDate: now.addingTimeInterval(3), channelId: "9200")
+        h.engine.show(dmQuote)
+        let dmFollowup = makeNotif(recId: 305, title: "이디자인", body: "네 맞아요", deliveredDate: now.addingTimeInterval(4), channelId: "9200")
+        h.engine.show(dmFollowup)
+        let dmCard = h.engine.snapshot.cards.first(where: { $0.channelId == "9200" })
+        #expect(dmCard?.messages.first(where: { $0.id == dmFollowup.id })?.priority == .dm)
+
+        // 3. Room that received a .bot notification downgrades subsequent no-colon non-keyword message to .group
+        let botFirst = makeNotif(recId: 306, title: "운영 현황", body: "Alert Monitor", deliveredDate: now.addingTimeInterval(5), channelId: "9300")
+        h.engine.show(botFirst)
+        #expect(h.engine.snapshot.cards.first(where: { $0.channelId == "9300" })?.highestPriority == .bot)
+        let customAfterBot = makeNotif(recId: 307, title: "운영 현황", body: "Custom Reporter", deliveredDate: now.addingTimeInterval(6), channelId: "9300")
+        h.engine.show(customAfterBot)
+        let opsCard = h.engine.snapshot.cards.first(where: { $0.channelId == "9300" })
+        #expect(opsCard?.messages.first(where: { $0.id == customAfterBot.id })?.priority == .group)
+
+        // 4. applyAttachment on a .dm notification without mention promotes/demotes it to .bot
+        let misclassifiedDM = makeNotif(recId: 308, title: "신규 룸", body: "Custom Reporter", deliveredDate: now.addingTimeInterval(7), channelId: "9400")
+        h.engine.show(misclassifiedDM)
+        #expect(h.engine.snapshot.cards.first(where: { $0.channelId == "9400" })?.highestPriority == .dm)
+        let richAtt = NotificationAttachment(title: "리포트 요약", text: "상태 정상", titleLink: "https://example.dooray.com/report/1", colorHex: "#6a7dd0")
+        let (applied, _) = h.engine.applyAttachment(notificationId: misclassifiedDM.id, attachment: richAtt)
+        #expect(applied)
+        #expect(h.engine.snapshot.cards.first(where: { $0.channelId == "9400" })?.highestPriority == .bot)
+    }
 }

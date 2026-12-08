@@ -321,6 +321,9 @@ extension BoardEngine {
             notification.priority = .mention
             return true
         }
+        if notification.priority == .dm {
+            notification.priority = .bot
+        }
         return false
     }
 
@@ -396,7 +399,55 @@ extension BoardEngine {
             }
         }
         updated.priority = prio
-        return updated
+        return applyLearnedNonDMClassificationLocked(updated)
+    }
+
+    func recordChannelTypeObservationLocked(_ item: DoorayNotification) {
+        guard !item.isTest else { return }
+        let normTitle = ChannelTitleMatcher.normalize(item.title)
+        let chId = (item.channelId?.isEmpty == false) ? item.channelId : nil
+
+        func markKnownNonDM() {
+            if let chId {
+                if knownNonDMChannelIds.count >= 500 {
+                    knownNonDMChannelIds.removeAll()
+                }
+                knownNonDMChannelIds.insert(chId)
+            }
+            if !normTitle.isEmpty {
+                if knownNonDMChannelTitles.count >= 500 {
+                    knownNonDMChannelTitles.removeAll()
+                }
+                knownNonDMChannelTitles.insert(normTitle)
+            }
+        }
+
+        if item.priority == .bot || NotificationClassifier.isGroupSystemMessage(item.cleanBody) {
+            markKnownNonDM()
+            return
+        }
+
+        if let sender = item.sender?.trimmingCharacters(in: .whitespacesAndNewlines), !sender.isEmpty {
+            let key = chId.map { "id:\($0)" } ?? "title:\(normTitle)"
+            if observedSendersByChannelKey[key] == nil && observedSendersByChannelKey.count >= 500 {
+                observedSendersByChannelKey.removeAll()
+            }
+            observedSendersByChannelKey[key, default: []].insert(sender)
+            if (observedSendersByChannelKey[key]?.count ?? 0) >= 2 {
+                markKnownNonDM()
+            }
+        }
+    }
+
+    func applyLearnedNonDMClassificationLocked(_ item: DoorayNotification) -> DoorayNotification {
+        guard !item.isTest, item.priority == .dm else { return item }
+        let normTitle = ChannelTitleMatcher.normalize(item.title)
+        let isKnownById = item.channelId.map { !$0.isEmpty && knownNonDMChannelIds.contains($0) } ?? false
+        let isKnownByTitle = !normTitle.isEmpty && knownNonDMChannelTitles.contains(normTitle)
+        guard isKnownById || isKnownByTitle else { return item }
+        var copy = item
+        copy.priority = .group
+        return copy
     }
 
     func rescheduleSnoozeWakeLocked() -> Date? {

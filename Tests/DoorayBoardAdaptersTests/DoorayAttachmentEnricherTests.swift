@@ -564,4 +564,39 @@ struct DoorayAttachmentEnricherTests {
             #expect(result.att == nil)
         }
     }
+
+    @Test("shouldEnrich accepts standalone bot-sender body and extractAttachment fills preview text from secondary attachments")
+    func standaloneBotEnrichAndSecondaryAttachmentPreview() {
+        let enricher = DoorayAttachmentEnricher()
+        let standaloneBot = NotificationClassifier.makeNotification(
+            recId: 501,
+            title: "운영 현황 (플랫폼실)",
+            subtitle: nil,
+            body: "Alert Monitor",
+            deliveredDate: Date(timeIntervalSince1970: 1_800_000_000),
+            isTest: false,
+            channelId: "55501",
+            rule: MentionRule()
+        )
+        #expect(standaloneBot.priority == .bot)
+        #expect(enricher.shouldEnrich(standaloneBot))
+
+        let multiLog: [String: Any] = [
+            "attachments": [
+                [
+                    "title": "분석 요약 | 16:30 KST ~ 16:40 KST | 1건",
+                    "color": "#4757C4",
+                ],
+                [
+                    "title": "[긴급] 이슈 제목",
+                    "text": "이슈 본문",
+                ],
+            ],
+        ]
+        let extracted = enricher.extractAttachment(from: multiLog)
+        #expect(extracted?.title == "분석 요약 | 16:30 KST ~ 16:40 KST | 1건")
+        #expect(extracted?.colorHex == "#4757C4")
+        #expect(extracted?.extraCount == 1)
+        #expect(extracted?.text == "[긴급] 이슈 제목\n이슈 본문")
+    }
 }

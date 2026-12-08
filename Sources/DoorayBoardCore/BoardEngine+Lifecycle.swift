@@ -304,6 +304,7 @@ extension BoardEngine {
             attachmentCacheOrder.removeAll { attachmentCache[$0] == nil }
             pendingFilteredForEnrichment.removeAll()
             pendingFilteredOrder.removeAll()
+            observedSendersByChannelKey.removeAll()
         }
     }
 }

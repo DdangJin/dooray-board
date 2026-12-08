@@ -204,13 +204,38 @@ public enum NotificationClassifier {
         "pagerduty",
         "prometheus",
         "alertmanager",
+        "monitor",
+        "monitoring",
+        "notifier",
+        "argocd",
+        "kibana",
+        "zabbix",
+        "opsgenie",
+        "sonarqube",
+    ]
+
+    private static let standaloneBotTokens: Set<String> = [
+        "bot", "monitor", "monitoring", "watchdog", "webhook", "hook",
+        "alert", "alarm", "notify", "notifier",
+        "github", "gitlab", "jenkins", "grafana", "sentry", "datadog",
+        "pagerduty", "prometheus", "alertmanager", "argocd", "kibana",
+        "zabbix", "opsgenie", "sonarqube",
+    ]
+
+    private static let nonBotSuffixWords: Set<String> = [
+        "robot", "reboot", "about",
+    ]
+
+    private static let koreanConversationalEndings: [String] = [
+        "ㅋㅋ", "ㅎㅎ", "ㅠㅠ",
+        "요", "다", "까", "죠", "네", "지", "야", "어", "아", "해", "줘", "함", "됨", "임", "음",
     ]
 
     public static func containsMentionKeyword(in text: String, rule: MentionRule) -> Bool {
         !MentionHighlighter.matchRanges(in: text, rule: rule).isEmpty
     }
 
-    public static func isBotLike(title: String, parsedSender: String?) -> Bool {
+    public static func isBotLike(title: String, parsedSender: String?, rawBody: String? = nil) -> Bool {
         let strippedTitle = ChannelTitleMatcher.strippingMultiTenantPrefix(title)
         if pureBotTitles.contains(title) || pureBotTitles.contains(strippedTitle)
             || title.lowercased().hasPrefix("dooray!")
@@ -222,13 +247,76 @@ public enum NotificationClassifier {
             if botSenderKeywords.contains(where: { lowerSender == $0 || lowerSender.contains($0) }) {
                 return true
             }
-            if lowerSender.contains("bot") || lowerSender.contains("alarm") || lowerSender.contains("alert") || lowerSender.contains("notify") || lowerSender.contains("hook") {
+            if lowerSender.contains("bot") || lowerSender.contains("봇") || lowerSender.contains("알리미")
+                || lowerSender.contains("alarm") || lowerSender.contains("alert")
+                || lowerSender.contains("notify") || lowerSender.contains("hook") {
                 return true
             }
             return false
         }
+        if let rawBody, isStandaloneBotSenderBody(rawBody) {
+            return true
+        }
         let lowerTitle = strippedTitle.lowercased()
-        return lowerTitle.contains("alert") || lowerTitle.contains("alarm") || lowerTitle.contains("watchdog") || lowerTitle.contains("monitoring") || lowerTitle.hasSuffix(" bot")
+        if lowerTitle.contains("alert") || lowerTitle.contains("alarm") || lowerTitle.contains("watchdog")
+            || lowerTitle.contains("monitoring") || lowerTitle.contains("webhook")
+            || lowerTitle.contains("모니터링") || lowerTitle.contains("알림봇") || lowerTitle.contains("알람봇")
+            || lowerTitle.hasSuffix(" bot") {
+            return true
+        }
+        let titleTokens = lowerTitle
+            .components(separatedBy: CharacterSet(charactersIn: " \t-_/[]( )"))
+            .filter { !$0.isEmpty }
+        return titleTokens.contains { $0 == "monitor" || $0 == "bot" || $0 == "봇" }
+    }
+
+    private static func isStandaloneBotSenderBody(_ rawBody: String) -> Bool {
+        let trimmed = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("\n"),
+              !trimmed.contains("\r"),
+              trimmed.count <= 36 else {
+            return false
+        }
+
+        let words = trimmed.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+        guard (1...4).contains(words.count) else { return false }
+
+        let lower = trimmed.lowercased()
+        let conversationalPunctuation = CharacterSet(charactersIn: "?~,;\"'…。")
+        if trimmed.unicodeScalars.contains(where: { conversationalPunctuation.contains($0) }) {
+            return false
+        }
+        if trimmed.contains("!") && !lower.hasPrefix("dooray!") {
+            return false
+        }
+        if koreanConversationalEndings.contains(where: { lower.hasSuffix($0) }) {
+            return false
+        }
+        if lower.hasPrefix("dooray!") {
+            return true
+        }
+
+        // Single all-lowercase pure ASCII word (e.g. "monitor", "github", "alert") is usually casual DM text.
+        if words.count == 1 && trimmed.unicodeScalars.allSatisfy({ $0.value >= 97 && $0.value <= 122 }) {
+            return false
+        }
+
+        let tokens = lower
+            .components(separatedBy: CharacterSet(charactersIn: " \t-_/( )"))
+            .filter { !$0.isEmpty }
+        return tokens.contains { token in
+            if standaloneBotTokens.contains(token) {
+                return true
+            }
+            if token.hasSuffix("봇") || token.hasSuffix("알리미") {
+                return true
+            }
+            if token.count >= 4 && token.hasSuffix("bot") && !nonBotSuffixWords.contains(token) {
+                return true
+            }
+            return false
+        }
     }
 
     public static func classify(
@@ -242,27 +330,59 @@ public enum NotificationClassifier {
             return .mention
         }
 
-        // 2. Pure bot feeds or bot senders
-        if isBotLike(title: title, parsedSender: parsedSender) {
+        // 2. Pure bot feeds, bot senders, or attachment-only standalone bot sender bodies
+        if isBotLike(title: title, parsedSender: parsedSender, rawBody: rawBody) {
             return .bot
         }
 
-        // 3. Human messages: sender prefix or group system event -> group room, else -> 1:1 DM
-        if parsedSender != nil || isGroupSystemMessage(rawBody) {
+        // 3. Human messages: sender prefix, group system event, or group/thread room title -> group room, else -> 1:1 DM
+        if parsedSender != nil || isGroupSystemMessage(rawBody) || isGroupRoomTitle(title) {
             return .group
         }
         return .dm
     }
 
-    private static func isGroupSystemMessage(_ body: String) -> Bool {
+    public static func isGroupSystemMessage(_ body: String) -> Bool {
         let markers = [
             "님이 대화방에 ",
             "님이 대화방에서 ",
             "님을 초대했습니다",
             "님이 초대되었습니다",
             "대화방 이름을 변경",
+            "님이 나갔습니다",
+            "님이 퇴장했습니다",
+            "님이 입장했습니다",
+            "대화방 공지를 등록",
+            "공지를 등록했습니다",
+            "투표를 생성했습니다",
+            "투표가 종료되었습니다",
+            "대화방 설명을 변경",
         ]
         return markers.contains { body.contains($0) }
+    }
+
+    private static func isGroupRoomTitle(_ title: String) -> Bool {
+        let stripped = ChannelTitleMatcher.strippingMultiTenantPrefix(title)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !stripped.isEmpty else { return false }
+
+        if ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: stripped) != nil {
+            return true
+        }
+        if stripped.hasPrefix("[") && stripped.contains("]") {
+            return true
+        }
+        let roomMarkers = [
+            "대화방", "알림방", "알람방", "공지방", "배포방", "대응방",
+            "운영방", "개발방", "작업방", "단체방", "단톡방", "프로젝트방",
+        ]
+        if roomMarkers.contains(where: { stripped.contains($0) }) {
+            return true
+        }
+        if stripped.count > 2 && (stripped.hasSuffix("채널") || stripped.contains(" 채널")) {
+            return true
+        }
+        return false
     }
 
     public static func makeNotification(
@@ -312,7 +432,7 @@ public enum NotificationClassifier {
               DeepLinkValidator.isStrictAsciiDigits(notification.channelId) else {
             return false
         }
-        return notification.priority == .bot || isBotLike(title: notification.title, parsedSender: notification.sender)
+        return notification.priority == .bot || isBotLike(title: notification.title, parsedSender: notification.sender, rawBody: notification.cleanBody)
     }
 }
 

@@ -355,4 +355,100 @@ struct ParsingAndClassificationTests {
         #expect(SwipeTriagePolicy.clampedVisualOffset(for: 200, maxOffset: 24) == 24)
         #expect(SwipeTriagePolicy.clampedVisualOffset(for: -200, maxOffset: 24) == -24)
     }
+
+    @Test("Standalone bot-sender bodies, group room/thread titles, and expanded group system events avoid false DM")
+    func standaloneBotBodyGroupRoomTitleAndSystemEvents() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        // 1. Attachment-only bot body with no ": " -> .bot and shouldEnrich == true
+        for botBody in ["Alert Monitor", "Deploy Bot", "GitHub Actions", "Grafana", "장애 알림봇", "일정 알리미"] {
+            let notif = NotificationClassifier.makeNotification(
+                recId: 10,
+                title: "운영 현황 (플랫폼실)",
+                subtitle: nil,
+                body: botBody,
+                deliveredDate: now,
+                isTest: false,
+                channelId: "9001",
+                rule: MentionRule()
+            )
+            #expect(notif.priority == .bot, "Expected .bot for body '\(botBody)'")
+            #expect(NotificationClassifier.shouldEnrich(notif), "Expected shouldEnrich == true for body '\(botBody)'")
+        }
+
+        // 2. False-positive guards: real 1:1 DMs stay .dm
+        let realDMs: [(String, String)] = [
+            ("이디자인", "잠시 통화 가능하신가요?"),
+            ("김개발", "monitor 확인해주세요"),
+            ("김개발", "github 링크 보냈어요"),
+            ("김개발", "alert 떴는데 확인해줘"),
+            ("김개발", "monitor"),
+            ("김개발", "github"),
+            ("김개발", "alert"),
+            ("김개발", "robot"),
+            ("[ACME] 이디자인", "확인 부탁드려요"),
+            ("김개발 (플랫폼팀)", "점심 같이 드실래요?"),
+        ]
+        for (title, body) in realDMs {
+            let notif = NotificationClassifier.makeNotification(
+                recId: 11,
+                title: title,
+                subtitle: nil,
+                body: body,
+                deliveredDate: now,
+                isTest: false,
+                channelId: "9002",
+                rule: MentionRule()
+            )
+            #expect(notif.priority == .dm, "Expected .dm for title='\(title)' body='\(body)'")
+        }
+
+        // 3. Group room / thread titles without sender prefix -> .group (not .dm)
+        let groupTitles: [(String, String)] = [
+            ("[팀] 백엔드 운영", "공유드립니다"),
+            ("배포방 | 릴리즈 스레드", "확인 완료"),
+            ("플랫폼 운영 대화방", "공지 확인"),
+            ("백엔드 채널", "공유"),
+        ]
+        for (title, body) in groupTitles {
+            let notif = NotificationClassifier.makeNotification(
+                recId: 12,
+                title: title,
+                subtitle: nil,
+                body: body,
+                deliveredDate: now,
+                isTest: false,
+                channelId: "9003",
+                rule: MentionRule()
+            )
+            #expect(notif.priority == .group, "Expected .group for title='\(title)' body='\(body)'")
+        }
+
+        // 4. Expanded Korean group system events without sender prefix -> .group
+        for sysBody in ["김개발님이 나갔습니다", "공지를 등록했습니다", "투표가 종료되었습니다"] {
+            let notif = NotificationClassifier.makeNotification(
+                recId: 13,
+                title: "프로젝트 알파",
+                subtitle: nil,
+                body: sysBody,
+                deliveredDate: now,
+                isTest: false,
+                channelId: "9004",
+                rule: MentionRule()
+            )
+            #expect(notif.priority == .group, "Expected .group for system body='\(sysBody)'")
+        }
+
+        // 5. Bot sender prefixes with monitor / 봇 / 알리미 -> .bot
+        for botMsg in ["API Monitor: 헬스체크 실패", "배포 알림봇: 완료"] {
+            let parsed = MessageParser.parse(body: botMsg)
+            #expect(
+                NotificationClassifier.classify(
+                    title: "서비스 알람",
+                    rawBody: parsed.cleanBody,
+                    parsedSender: parsed.sender,
+                    rule: MentionRule()
+                ) == .bot
+            )
+        }
+    }
 }

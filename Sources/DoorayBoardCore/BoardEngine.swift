@@ -44,6 +44,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var pendingFilteredForEnrichment: [UUID: DoorayNotification] = [:]
     var pendingFilteredOrder: [UUID] = []
     var autoExpireGraceByCardId: [UUID: Date] = [:]
+    var knownNonDMChannelIds: Set<String> = []
+    var knownNonDMChannelTitles: Set<String> = []
+    var observedSendersByChannelKey: [String: Set<String>] = [:]
     var _recentTitles: [String] = []
     var latestNotification: DoorayNotification?
     var lastSoundDate: Date = .distantPast
@@ -204,6 +207,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         for raw in notifications {
             recordRecentTitleLocked(raw.title)
             var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
+            recordChannelTypeObservationLocked(item)
+            item = applyLearnedNonDMClassificationLocked(item)
 
             if !bypassFilter {
                 if let readSyncWatcher,
@@ -297,6 +302,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         for raw in notifications {
             recordRecentTitleLocked(raw.title)
             var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
+            recordChannelTypeObservationLocked(item)
+            item = applyLearnedNonDMClassificationLocked(item)
 
             if !bypassFilter {
                 if let readSyncWatcher,

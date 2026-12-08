@@ -114,6 +114,8 @@ extension BoardEngine {
             latestNotification?.attachment = attachment
             if latestNotification?.priority != .mention && mentionsUser {
                 latestNotification?.priority = .mention
+            } else if latestNotification?.priority == .dm {
+                latestNotification?.priority = .bot
             }
         }
         updateAttachmentInDismissedHistoryLocked(notificationId: notificationId, attachment: attachment, mentionsUser: mentionsUser)
