@@ -210,6 +210,120 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         _ = selectedModes
     }
 
+    func testSettingsWindowControllerFourTabsInlineKeywordsAndLiveCallbacks() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let cal = Calendar(identifier: .gregorian)
+        let display = DisplayDescriptor(
+            displayId: 22,
+            name: "Main Display",
+            frame: DisplayRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: DisplayRect(x: 0, y: 0, width: 1440, height: 875),
+            isPrimary: true
+        )
+
+        var savedKeywords: [[String]] = []
+        var muted: [String] = []
+        var unmuted: [String] = []
+        var toggledHotkeys = 0
+        var toggledDeepLink = 0
+        var sentTestToast = 0
+        var checkedUpdates = 0
+        var toggledSummary = 0
+        var toggledSound = 0
+
+        var callbacks = SettingsWindowCallbacks()
+        callbacks.onUpdateMentionKeywords = { savedKeywords.append($0) }
+        callbacks.onMuteRoom = { muted.append($0) }
+        callbacks.onUnmuteRoom = { unmuted.append($0) }
+        callbacks.onToggleGlobalHotKeys = { toggledHotkeys += 1 }
+        callbacks.onToggleDeepLinkOnCardClick = { toggledDeepLink += 1 }
+        callbacks.onSendTestToast = { sentTestToast += 1 }
+        callbacks.onCheckForUpdates = { checkedUpdates += 1 }
+        callbacks.onToggleOnDeviceSummary = { toggledSummary += 1 }
+        callbacks.onTogglePlaySound = { toggledSound += 1 }
+
+        let state = QuickControlState(
+            settings: SettingsSnapshot(
+                displayMode: .dedicatedBoard,
+                mentionKeywords: ["@김개발"],
+                hiddenChannelTitles: ["숨겨진방"],
+                enableOnDeviceSummary: true
+            ),
+            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            displays: [display],
+            resolvedDisplay: display,
+            targetDisplayName: display.name,
+            highPriorityItems: [],
+            recentItems: [],
+            dismissedHistory: [],
+            snoozedCards: [],
+            recentTitles: ["최근방", "숨겨진방"],
+            visibleCount: 0,
+            hasPinnedCards: false,
+            hasUnpinnedCards: false,
+            isSummarizerAvailable: true,
+            updateStatus: .idle,
+            loginItemState: LoginItemMenuState(
+                title: "로그인 시 자동 시작",
+                isChecked: false,
+                isMixed: false,
+                isEnabled: true,
+                toolTip: ""
+            ),
+            appVersion: "1.11.0",
+            now: now,
+            calendar: cal
+        )
+
+        let controller = SettingsWindowController(state: state, callbacks: callbacks)
+        defer { controller.close() }
+
+        let window = try XCTUnwrap(controller.window)
+        XCTAssertFalse(window.isReleasedWhenClosed)
+        XCTAssertEqual(controller.tabTitlesForTesting, ["알림 · 필터", "화면 · 보드", "숨긴 대화방", "동작 · 시스템"])
+
+        // Tab 0: Inline mention keywords edit & save + summary/sound toggles
+        controller.setMentionKeywordsTextAndSaveForTesting(" @김개발 , 긴급 , @이디자인 ")
+        XCTAssertEqual(savedKeywords, [["@김개발", "긴급", "@이디자인"]])
+
+        let tab0Root = try XCTUnwrap(controller.tabViewForTesting.tabViewItem(at: 0).view)
+        let tab0Buttons = collectSubviews(ofType: NSButton.self, in: tab0Root)
+        let soundBtn = try XCTUnwrap(tab0Buttons.first(where: { $0.title.contains("중요 알림") }))
+        soundBtn.performClick(nil)
+        XCTAssertEqual(toggledSound, 1)
+        let summaryBtn = try XCTUnwrap(tab0Buttons.first(where: { $0.title.contains("AI 요약") }))
+        summaryBtn.performClick(nil)
+        XCTAssertEqual(toggledSummary, 1)
+
+        // Tab 2: Hidden rooms unmute & recent room mute
+        let tab2Root = try XCTUnwrap(controller.tabViewForTesting.tabViewItem(at: 2).view)
+        let tab2Buttons = collectSubviews(ofType: NSButton.self, in: tab2Root)
+        let unmuteBtn = try XCTUnwrap(tab2Buttons.first(where: { $0.title == "해제" }))
+        unmuteBtn.performClick(nil)
+        XCTAssertEqual(unmuted, ["숨겨진방"])
+        let muteBtn = try XCTUnwrap(tab2Buttons.first(where: { $0.title == "숨기기" }))
+        muteBtn.performClick(nil)
+        XCTAssertEqual(muted, ["최근방"])
+
+        // Tab 3: Hotkeys, DeepLink, Update check, Test toast
+        let tab3Root = try XCTUnwrap(controller.tabViewForTesting.tabViewItem(at: 3).view)
+        let tab3Buttons = collectSubviews(ofType: NSButton.self, in: tab3Root)
+        try XCTUnwrap(tab3Buttons.first(where: { $0.title.contains("글로벌 단축키") })).performClick(nil)
+        try XCTUnwrap(tab3Buttons.first(where: { $0.title.contains("딥링크") })).performClick(nil)
+        try XCTUnwrap(tab3Buttons.first(where: { $0.title.contains("업데이트 확인") })).performClick(nil)
+        try XCTUnwrap(tab3Buttons.first(where: { $0.title.contains("테스트 알림") })).performClick(nil)
+        XCTAssertEqual(toggledHotkeys, 1)
+        XCTAssertEqual(toggledDeepLink, 1)
+        XCTAssertEqual(checkedUpdates, 1)
+        XCTAssertEqual(sentTestToast, 1)
+
+        // Live refresh updates state cleanly
+        var updated = state
+        updated.settings.mentionKeywords = ["@새키워드"]
+        controller.refresh(state: updated)
+        XCTAssertEqual(controller.mentionKeywordsFieldValueForTesting, "@새키워드")
+    }
+
     private func collectSubviews<T: NSView>(ofType type: T.Type, in root: NSView) -> [T] {
         var result: [T] = []
         for sub in root.subviews {

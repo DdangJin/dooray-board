@@ -1,0 +1,841 @@
+import AppKit
+import DoorayBoardCore
+import Foundation
+
+@MainActor
+public struct SettingsWindowCallbacks {
+    public var onSelectFilterMode: (FilterMode) -> Void = { _ in }
+    public var onToggleChannelMention: () -> Void = {}
+    public var onUpdateMentionKeywords: ([String]) -> Void = { _ in }
+    public var onTogglePlaySound: () -> Void = {}
+    public var onToggleOnDeviceSummary: () -> Void = {}
+    public var onSelectAutoExpire: (AutoExpireOption) -> Void = { _ in }
+    public var onToggleKeepP1AutoExpire: () -> Void = {}
+    public var onSelectQuietHours: (QuietHoursOption) -> Void = { _ in }
+    public var onToggleFocusSync: () -> Void = {}
+
+    public var onSelectDisplayMode: (DisplayMode) -> Void = { _ in }
+    public var onSelectDisplay: (String, UInt32?) -> Void = { _, _ in }
+    public var onPromptCustomDisplay: () -> Void = {}
+    public var onSelectFontScale: (FontScaleOption) -> Void = { _ in }
+    public var onSelectBackdropOpacity: (BackdropOpacityOption) -> Void = { _ in }
+    public var onToggleDimStandby: () -> Void = {}
+    public var onSelectDuration: (Double) -> Void = { _ in }
+    public var onSelectBannerPosition: (BannerPosition) -> Void = { _ in }
+    public var onToggleHideFromScreenSharing: () -> Void = {}
+
+    public var onMuteRoom: (String) -> Void = { _ in }
+    public var onUnmuteRoom: (String) -> Void = { _ in }
+
+    public var onToggleGlobalHotKeys: () -> Void = {}
+    public var onToggleDeepLinkOnCardClick: () -> Void = {}
+    public var onToggleLaunchAtLogin: () -> Void = {}
+    public var onCheckForUpdates: () -> Void = {}
+    public var onSendTestToast: () -> Void = {}
+
+    public init() {}
+}
+
+@MainActor
+public final class SettingsWindowController: NSWindowController {
+    private var state: QuickControlState
+    private let callbacks: SettingsWindowCallbacks
+
+    private let tabView = NSTabView()
+    private let durationValues: [Double] = [4.0, 6.0, 8.0, 12.0]
+
+    // Tab 0 controls ("알림 · 필터")
+    private let filterModePopup = NSPopUpButton()
+    private let channelMentionCheckbox = NSButton(checkboxWithTitle: "@channel / @all 전체 멘션 포함", target: nil, action: nil)
+    private let mentionKeywordsField = NSTextField()
+    private let mentionKeywordsSaveButton = NSButton(title: "저장", target: nil, action: nil)
+    private let aiSummaryCheckbox = NSButton(checkboxWithTitle: "AI 요약 (Apple Intelligence)", target: nil, action: nil)
+    private let aiSummaryStatusLabel = NSTextField(labelWithString: "")
+    private let soundCheckbox = NSButton(checkboxWithTitle: "중요 알림(P1) 수신 시 사운드 재생", target: nil, action: nil)
+    private let autoExpirePopup = NSPopUpButton()
+    private let keepP1AutoExpireCheckbox = NSButton(checkboxWithTitle: "자동 정리 시 중요 알림(P1)은 보드에 유지", target: nil, action: nil)
+    private let quietHoursPopup = NSPopUpButton()
+    private let focusSyncCheckbox = NSButton(checkboxWithTitle: "macOS 집중 모드 연동 (방해 금지 시 보드 일시 중지)", target: nil, action: nil)
+
+    // Tab 1 controls ("화면 · 보드")
+    private let displayModePopup = NSPopUpButton()
+    private let targetDisplayPopup = NSPopUpButton()
+    private let fontScalePopup = NSPopUpButton()
+    private let backdropOpacityPopup = NSPopUpButton()
+    private let dimStandbyCheckbox = NSButton(checkboxWithTitle: "대기 화면 어둡게 (눈부심 방지)", target: nil, action: nil)
+    private let durationPopup = NSPopUpButton()
+    private let bannerPositionPopup = NSPopUpButton()
+    private let hideFromScreenSharingCheckbox = NSButton(checkboxWithTitle: "화면 공유·녹화에서 보드 숨기기", target: nil, action: nil)
+
+    // Tab 2 controls ("숨긴 대화방")
+    private let roomsScrollView = NSScrollView()
+    private let roomsDocumentView = FlippedView()
+    private let roomsStackView = NSStackView()
+    private var unmuteTitleByButtonId: [ObjectIdentifier: String] = [:]
+    private var muteTitleByButtonId: [ObjectIdentifier: String] = [:]
+
+    // Tab 3 controls ("동작 · 시스템")
+    private let globalHotKeysCheckbox = NSButton(checkboxWithTitle: "글로벌 단축키 사용 (⌃⌥⌘B/P/C/Z/O)", target: nil, action: nil)
+    private let deepLinkCheckbox = NSButton(checkboxWithTitle: "카드 클릭 시 대화방 딥링크 이동 (재로딩 발생)", target: nil, action: nil)
+    private let launchAtLoginCheckbox = NSButton(checkboxWithTitle: "로그인 시 자동 시작", target: nil, action: nil)
+    private let updateCheckButton = NSButton(title: "업데이트 확인…", target: nil, action: nil)
+    private let testToastButton = NSButton(title: "테스트 알림 보내기", target: nil, action: nil)
+    private let footerStatusLabel = NSTextField(labelWithString: "")
+
+    private var displayActionsByItemIndex: [DisplayPopupAction] = []
+
+    private enum DisplayPopupAction {
+        case display(name: String, id: UInt32?)
+        case customPrompt
+        case none
+    }
+
+    public init(state: QuickControlState, callbacks: SettingsWindowCallbacks) {
+        self.state = state
+        self.callbacks = callbacks
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 490),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "DoorayBoard 세부 설정"
+        window.isReleasedWhenClosed = false
+        window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
+        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        window.center()
+
+        super.init(window: window)
+        buildUI(in: window)
+        refresh(state: state)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    public func refresh(state: QuickControlState) {
+        self.state = state
+        let s = state.settings
+
+        // Tab 0: 알림 · 필터
+        if let filterIdx = FilterMode.allCases.firstIndex(of: s.filterMode) {
+            filterModePopup.selectItem(at: filterIdx)
+        }
+        channelMentionCheckbox.state = s.includeChannelMention ? .on : .off
+        let keywordsJoined = s.mentionKeywords.joined(separator: ", ")
+        if window?.firstResponder !== mentionKeywordsField.currentEditor() {
+            mentionKeywordsField.stringValue = keywordsJoined
+        }
+
+        aiSummaryCheckbox.state = s.enableOnDeviceSummary ? .on : .off
+        if state.isSummarizerAvailable {
+            aiSummaryStatusLabel.stringValue = "대화 3건 이상 또는 긴 메시지에 1줄 요약 제공"
+            aiSummaryStatusLabel.textColor = .secondaryLabelColor
+        } else {
+            aiSummaryStatusLabel.stringValue = "현재 기기에서 Apple Intelligence를 사용할 수 없습니다 (지원 기기·설정 필요)"
+            aiSummaryStatusLabel.textColor = .systemOrange
+        }
+
+        soundCheckbox.state = s.playSoundOnHighPriority ? .on : .off
+
+        if let expireIdx = AutoExpireOption.allCases.firstIndex(of: s.autoExpireOption) {
+            autoExpirePopup.selectItem(at: expireIdx)
+        }
+        keepP1AutoExpireCheckbox.state = s.keepHighPriorityOnAutoExpire ? .on : .off
+        keepP1AutoExpireCheckbox.isEnabled = s.autoExpireOption != .off
+
+        if let quietIdx = QuietHoursOption.allCases.firstIndex(of: s.quietHoursOption) {
+            quietHoursPopup.selectItem(at: quietIdx)
+        }
+        focusSyncCheckbox.state = s.syncWithMacOSFocus ? .on : .off
+
+        // Tab 1: 화면 · 보드
+        if let modeIdx = DisplayMode.allCases.firstIndex(of: s.displayMode) {
+            displayModePopup.selectItem(at: modeIdx)
+        }
+        rebuildTargetDisplayPopup()
+
+        if let fontIdx = FontScaleOption.allCases.firstIndex(of: s.fontScale) {
+            fontScalePopup.selectItem(at: fontIdx)
+        }
+        if let opacityIdx = BackdropOpacityOption.allCases.firstIndex(of: s.backdropOpacity) {
+            backdropOpacityPopup.selectItem(at: opacityIdx)
+        }
+        dimStandbyCheckbox.state = s.dimStandbyMode ? .on : .off
+        dimStandbyCheckbox.isEnabled = s.displayMode == .dedicatedBoard
+
+        let closestDurationIdx = durationValues.enumerated().min(by: {
+            abs($0.element - s.toastDuration) < abs($1.element - s.toastDuration)
+        })?.offset ?? 1
+        durationPopup.selectItem(at: closestDurationIdx)
+        durationPopup.isEnabled = s.displayMode == .banner
+
+        if let posIdx = BannerPosition.allCases.firstIndex(of: s.bannerPosition) {
+            bannerPositionPopup.selectItem(at: posIdx)
+        }
+        bannerPositionPopup.isEnabled = s.displayMode == .banner
+        hideFromScreenSharingCheckbox.state = s.hideFromScreenSharing ? .on : .off
+
+        // Tab 2: 숨긴 대화방
+        rebuildRoomsList()
+
+        // Tab 3: 동작 · 시스템
+        globalHotKeysCheckbox.state = s.enableGlobalHotKeys ? .on : .off
+        deepLinkCheckbox.state = s.useDeepLinkOnCardClick ? .on : .off
+
+        if let loginState = state.loginItemState {
+            launchAtLoginCheckbox.title = loginState.title
+            launchAtLoginCheckbox.allowsMixedState = loginState.isMixed
+            if loginState.isMixed {
+                launchAtLoginCheckbox.state = .mixed
+            } else {
+                launchAtLoginCheckbox.state = loginState.isChecked ? .on : .off
+            }
+            launchAtLoginCheckbox.isEnabled = loginState.isEnabled
+            launchAtLoginCheckbox.toolTip = loginState.toolTip
+        } else {
+            launchAtLoginCheckbox.title = "로그인 시 자동 시작"
+            launchAtLoginCheckbox.allowsMixedState = false
+            launchAtLoginCheckbox.state = .off
+            launchAtLoginCheckbox.isEnabled = false
+        }
+
+        switch state.updateStatus {
+        case .checking:
+            updateCheckButton.title = "업데이트 확인 중…"
+            updateCheckButton.isEnabled = false
+        case .updateAvailable(let release):
+            updateCheckButton.title = "업데이트 확인 (v\(release.version) 가능)"
+            updateCheckButton.isEnabled = true
+        case .installing(let version):
+            updateCheckButton.title = "업데이트 설치 중 (v\(version))…"
+            updateCheckButton.isEnabled = false
+        case .idle, .upToDate, .failed:
+            updateCheckButton.title = "업데이트 확인…"
+            updateCheckButton.isEnabled = true
+        }
+
+        let watcherText = state.watcherStatus.menuDescription
+        footerStatusLabel.stringValue = "DoorayBoard v\(state.appVersion) · \(watcherText) · 대상: \(state.targetDisplayName)"
+    }
+
+    // MARK: - Testing Hooks
+
+    public var tabViewForTesting: NSTabView { tabView }
+
+    public var tabTitlesForTesting: [String] {
+        tabView.tabViewItems.map { $0.label }
+    }
+
+    public var mentionKeywordsFieldValueForTesting: String {
+        mentionKeywordsField.stringValue
+    }
+
+    public func setMentionKeywordsTextAndSaveForTesting(_ raw: String) {
+        mentionKeywordsField.stringValue = raw
+        saveMentionKeywords()
+    }
+
+    // MARK: - UI Construction
+
+    private func buildUI(in window: NSWindow) {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 560, height: 490))
+        window.contentView = root
+
+        tabView.frame = NSRect(x: 16, y: 14, width: 528, height: 462)
+        tabView.translatesAutoresizingMaskIntoConstraints = false
+        tabView.tabViewType = .topTabsBezelBorder
+        root.addSubview(tabView)
+
+        NSLayoutConstraint.activate([
+            tabView.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
+            tabView.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            tabView.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+            tabView.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
+        ])
+        root.layoutSubtreeIfNeeded()
+
+        let tab0 = NSTabViewItem(identifier: "notifications")
+        tab0.label = "알림 · 필터"
+        tab0.view = buildNotificationsTab()
+
+        let tab1 = NSTabViewItem(identifier: "display")
+        tab1.label = "화면 · 보드"
+        tab1.view = buildDisplayTab()
+
+        let tab2 = NSTabViewItem(identifier: "rooms")
+        tab2.label = "숨긴 대화방"
+        tab2.view = buildHiddenRoomsTab()
+
+        let tab3 = NSTabViewItem(identifier: "system")
+        tab3.label = "동작 · 시스템"
+        tab3.view = buildSystemTab()
+
+        tabView.addTabViewItem(tab0)
+        tabView.addTabViewItem(tab1)
+        tabView.addTabViewItem(tab2)
+        tabView.addTabViewItem(tab3)
+    }
+
+    private func makeTabContainerStack() -> (container: NSView, stack: NSStackView) {
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 520, height: 420))
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 12
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 16),
+            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 18),
+            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -18),
+        ])
+        return (container, stack)
+    }
+
+    private func makeSectionHeader(_ title: String) -> NSTextField {
+        let label = NSTextField(labelWithString: title)
+        label.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        label.textColor = .labelColor
+        return label
+    }
+
+    private func makeLabeledRow(label title: String, control: NSView) -> NSStackView {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 12
+
+        let lbl = NSTextField(labelWithString: title)
+        lbl.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+        lbl.textColor = .labelColor
+        lbl.alignment = .right
+        lbl.translatesAutoresizingMaskIntoConstraints = false
+        lbl.widthAnchor.constraint(equalToConstant: 148).isActive = true
+
+        control.translatesAutoresizingMaskIntoConstraints = false
+        if let popup = control as? NSPopUpButton {
+            popup.widthAnchor.constraint(greaterThanOrEqualToConstant: 260).isActive = true
+        }
+
+        row.addArrangedSubview(lbl)
+        row.addArrangedSubview(control)
+        return row
+    }
+
+    private func makeDivider() -> NSBox {
+        let box = NSBox()
+        box.boxType = .separator
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.widthAnchor.constraint(equalToConstant: 486).isActive = true
+        return box
+    }
+
+    private func buildNotificationsTab() -> NSView {
+        let (container, stack) = makeTabContainerStack()
+
+        stack.addArrangedSubview(makeSectionHeader("알림 필터 & 멘션"))
+
+        filterModePopup.removeAllItems()
+        for mode in FilterMode.allCases {
+            filterModePopup.addItem(withTitle: mode.displayTitle)
+        }
+        filterModePopup.target = self
+        filterModePopup.action = #selector(filterModeChanged(_:))
+        stack.addArrangedSubview(makeLabeledRow(label: "표시 필터", control: filterModePopup))
+
+        channelMentionCheckbox.target = self
+        channelMentionCheckbox.action = #selector(channelMentionToggled)
+        stack.addArrangedSubview(channelMentionCheckbox)
+
+        let keywordRow = NSStackView()
+        keywordRow.orientation = .horizontal
+        keywordRow.alignment = .centerY
+        keywordRow.spacing = 8
+
+        let kwLabel = NSTextField(labelWithString: "멘션 키워드")
+        kwLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+        kwLabel.alignment = .right
+        kwLabel.translatesAutoresizingMaskIntoConstraints = false
+        kwLabel.widthAnchor.constraint(equalToConstant: 148).isActive = true
+
+        mentionKeywordsField.placeholderString = "예: @이름, 장애, 긴급 (쉼표 구분)"
+        mentionKeywordsField.translatesAutoresizingMaskIntoConstraints = false
+        mentionKeywordsField.widthAnchor.constraint(equalToConstant: 250).isActive = true
+        mentionKeywordsField.target = self
+        mentionKeywordsField.action = #selector(saveMentionKeywordsAction)
+
+        mentionKeywordsSaveButton.bezelStyle = .rounded
+        mentionKeywordsSaveButton.target = self
+        mentionKeywordsSaveButton.action = #selector(saveMentionKeywordsAction)
+
+        keywordRow.addArrangedSubview(kwLabel)
+        keywordRow.addArrangedSubview(mentionKeywordsField)
+        keywordRow.addArrangedSubview(mentionKeywordsSaveButton)
+        stack.addArrangedSubview(keywordRow)
+
+        stack.addArrangedSubview(makeDivider())
+        stack.addArrangedSubview(makeSectionHeader("AI 요약 & 중요 알림"))
+
+        aiSummaryCheckbox.target = self
+        aiSummaryCheckbox.action = #selector(onDeviceSummaryToggled)
+        stack.addArrangedSubview(aiSummaryCheckbox)
+
+        aiSummaryStatusLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        aiSummaryStatusLabel.textColor = .secondaryLabelColor
+        aiSummaryStatusLabel.lineBreakMode = .byWordWrapping
+        stack.addArrangedSubview(aiSummaryStatusLabel)
+
+        soundCheckbox.target = self
+        soundCheckbox.action = #selector(playSoundToggled)
+        stack.addArrangedSubview(soundCheckbox)
+
+        stack.addArrangedSubview(makeDivider())
+        stack.addArrangedSubview(makeSectionHeader("자동 정리 & 방해 금지"))
+
+        autoExpirePopup.removeAllItems()
+        for option in AutoExpireOption.allCases {
+            autoExpirePopup.addItem(withTitle: option.displayTitle)
+        }
+        autoExpirePopup.target = self
+        autoExpirePopup.action = #selector(autoExpireChanged(_:))
+        stack.addArrangedSubview(makeLabeledRow(label: "오래된 알림 자동 정리", control: autoExpirePopup))
+
+        keepP1AutoExpireCheckbox.target = self
+        keepP1AutoExpireCheckbox.action = #selector(keepP1AutoExpireToggled)
+        stack.addArrangedSubview(keepP1AutoExpireCheckbox)
+
+        quietHoursPopup.removeAllItems()
+        for option in QuietHoursOption.allCases {
+            quietHoursPopup.addItem(withTitle: option.displayTitle)
+        }
+        quietHoursPopup.target = self
+        quietHoursPopup.action = #selector(quietHoursChanged(_:))
+        stack.addArrangedSubview(makeLabeledRow(label: "자동 방해 금지", control: quietHoursPopup))
+
+        focusSyncCheckbox.target = self
+        focusSyncCheckbox.action = #selector(focusSyncToggled)
+        stack.addArrangedSubview(focusSyncCheckbox)
+
+        return container
+    }
+
+    private func buildDisplayTab() -> NSView {
+        let (container, stack) = makeTabContainerStack()
+
+        stack.addArrangedSubview(makeSectionHeader("표시 방식 & 모니터"))
+
+        displayModePopup.removeAllItems()
+        for mode in DisplayMode.allCases {
+            displayModePopup.addItem(withTitle: mode.displayTitle)
+        }
+        displayModePopup.target = self
+        displayModePopup.action = #selector(displayModeChanged(_:))
+        stack.addArrangedSubview(makeLabeledRow(label: "표시 방식", control: displayModePopup))
+
+        targetDisplayPopup.target = self
+        targetDisplayPopup.action = #selector(targetDisplayChanged(_:))
+        stack.addArrangedSubview(makeLabeledRow(label: "대상 모니터", control: targetDisplayPopup))
+
+        stack.addArrangedSubview(makeDivider())
+        stack.addArrangedSubview(makeSectionHeader("보드 외관"))
+
+        fontScalePopup.removeAllItems()
+        for scale in FontScaleOption.allCases {
+            fontScalePopup.addItem(withTitle: scale.displayTitle)
+        }
+        fontScalePopup.target = self
+        fontScalePopup.action = #selector(fontScaleChanged(_:))
+        stack.addArrangedSubview(makeLabeledRow(label: "보드 글자 크기", control: fontScalePopup))
+
+        backdropOpacityPopup.removeAllItems()
+        for option in BackdropOpacityOption.allCases {
+            backdropOpacityPopup.addItem(withTitle: option.displayTitle)
+        }
+        backdropOpacityPopup.target = self
+        backdropOpacityPopup.action = #selector(backdropOpacityChanged(_:))
+        stack.addArrangedSubview(makeLabeledRow(label: "보드 배경 투명도", control: backdropOpacityPopup))
+
+        dimStandbyCheckbox.target = self
+        dimStandbyCheckbox.action = #selector(dimStandbyToggled)
+        stack.addArrangedSubview(dimStandbyCheckbox)
+
+        stack.addArrangedSubview(makeDivider())
+        stack.addArrangedSubview(makeSectionHeader("배너 옵션 & 화면 보안"))
+
+        durationPopup.removeAllItems()
+        for sec in durationValues {
+            durationPopup.addItem(withTitle: "\(Int(sec))초")
+        }
+        durationPopup.target = self
+        durationPopup.action = #selector(durationChanged(_:))
+        stack.addArrangedSubview(makeLabeledRow(label: "표시 시간 (배너 전용)", control: durationPopup))
+
+        bannerPositionPopup.removeAllItems()
+        for pos in BannerPosition.allCases {
+            bannerPositionPopup.addItem(withTitle: pos.displayTitle)
+        }
+        bannerPositionPopup.target = self
+        bannerPositionPopup.action = #selector(bannerPositionChanged(_:))
+        stack.addArrangedSubview(makeLabeledRow(label: "배너 표시 위치", control: bannerPositionPopup))
+
+        hideFromScreenSharingCheckbox.target = self
+        hideFromScreenSharingCheckbox.action = #selector(hideFromScreenSharingToggled)
+        stack.addArrangedSubview(hideFromScreenSharingCheckbox)
+
+        return container
+    }
+
+    private func buildHiddenRoomsTab() -> NSView {
+        let container = NSView()
+
+        let intro = NSTextField(wrappingLabelWithString: "숨긴 대화방은 알림 보드에서 카드로 표시되지 않습니다. 아래 목록에서 숨김을 해제하거나 최근 대화방을 바로 숨길 수 있습니다.")
+        intro.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+        intro.textColor = .secondaryLabelColor
+        intro.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(intro)
+
+        roomsScrollView.hasVerticalScroller = true
+        roomsScrollView.drawsBackground = true
+        roomsScrollView.backgroundColor = NSColor.controlBackgroundColor
+        roomsScrollView.borderType = .bezelBorder
+        roomsScrollView.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(roomsScrollView)
+
+        roomsDocumentView.translatesAutoresizingMaskIntoConstraints = false
+        roomsScrollView.documentView = roomsDocumentView
+
+        roomsStackView.orientation = .vertical
+        roomsStackView.alignment = .leading
+        roomsStackView.spacing = 8
+        roomsStackView.translatesAutoresizingMaskIntoConstraints = false
+        roomsDocumentView.addSubview(roomsStackView)
+
+        NSLayoutConstraint.activate([
+            intro.topAnchor.constraint(equalTo: container.topAnchor, constant: 16),
+            intro.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 18),
+            intro.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -18),
+
+            roomsScrollView.topAnchor.constraint(equalTo: intro.bottomAnchor, constant: 12),
+            roomsScrollView.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 18),
+            roomsScrollView.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -18),
+            roomsScrollView.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -16),
+
+            roomsDocumentView.widthAnchor.constraint(equalTo: roomsScrollView.contentView.widthAnchor),
+
+            roomsStackView.topAnchor.constraint(equalTo: roomsDocumentView.topAnchor, constant: 10),
+            roomsStackView.leadingAnchor.constraint(equalTo: roomsDocumentView.leadingAnchor, constant: 12),
+            roomsStackView.trailingAnchor.constraint(equalTo: roomsDocumentView.trailingAnchor, constant: -12),
+            roomsStackView.bottomAnchor.constraint(equalTo: roomsDocumentView.bottomAnchor, constant: -10),
+        ])
+
+        return container
+    }
+
+    private func buildSystemTab() -> NSView {
+        let (container, stack) = makeTabContainerStack()
+
+        stack.addArrangedSubview(makeSectionHeader("단축키 & 카드 동작"))
+
+        globalHotKeysCheckbox.target = self
+        globalHotKeysCheckbox.action = #selector(globalHotKeysToggled)
+        stack.addArrangedSubview(globalHotKeysCheckbox)
+
+        let hotkeyHelp = NSTextField(wrappingLabelWithString: "⌃⌥⌘B 보드 숨김 · ⌃⌥⌘P 일시정지 · ⌃⌥⌘C 알림 지우기 · ⌃⌥⌘Z 다시 보기 · ⌃⌥⌘O 중요 이동")
+        hotkeyHelp.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        hotkeyHelp.textColor = .secondaryLabelColor
+        stack.addArrangedSubview(hotkeyHelp)
+
+        deepLinkCheckbox.target = self
+        deepLinkCheckbox.action = #selector(deepLinkToggled)
+        stack.addArrangedSubview(deepLinkCheckbox)
+
+        stack.addArrangedSubview(makeDivider())
+        stack.addArrangedSubview(makeSectionHeader("실행 & 진단"))
+
+        launchAtLoginCheckbox.target = self
+        launchAtLoginCheckbox.action = #selector(launchAtLoginToggled)
+        stack.addArrangedSubview(launchAtLoginCheckbox)
+
+        let buttonRow = NSStackView()
+        buttonRow.orientation = .horizontal
+        buttonRow.spacing = 10
+
+        updateCheckButton.bezelStyle = .rounded
+        updateCheckButton.target = self
+        updateCheckButton.action = #selector(checkForUpdatesClicked)
+
+        testToastButton.bezelStyle = .rounded
+        testToastButton.target = self
+        testToastButton.action = #selector(sendTestToastClicked)
+
+        buttonRow.addArrangedSubview(updateCheckButton)
+        buttonRow.addArrangedSubview(testToastButton)
+        stack.addArrangedSubview(buttonRow)
+
+        stack.addArrangedSubview(makeDivider())
+
+        footerStatusLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        footerStatusLabel.textColor = .secondaryLabelColor
+        footerStatusLabel.lineBreakMode = .byTruncatingMiddle
+        stack.addArrangedSubview(footerStatusLabel)
+
+        return container
+    }
+
+    private func rebuildTargetDisplayPopup() {
+        targetDisplayPopup.removeAllItems()
+        displayActionsByItemIndex.removeAll()
+
+        let matchedDisplay = ScreenMatcher.resolveTargetDisplay(
+            named: state.targetDisplayName,
+            preferredDisplayId: state.settings.effectiveTargetDisplayId,
+            in: state.displays
+        )
+
+        var selectedIdx: Int?
+        for display in state.displays {
+            let roleTag = display.isPrimary ? " [주 모니터]" : ""
+            let sizeTag = "\(Int(display.frame.width))×\(Int(display.frame.height))"
+            let title = "\(display.name)\(roleTag) (\(sizeTag))"
+            targetDisplayPopup.addItem(withTitle: title)
+            displayActionsByItemIndex.append(.display(name: display.name, id: display.displayId))
+            if matchedDisplay?.displayId == display.displayId {
+                selectedIdx = displayActionsByItemIndex.count - 1
+            }
+        }
+
+        if state.displays.isEmpty {
+            targetDisplayPopup.addItem(withTitle: "연결된 모니터 없음 (\(state.targetDisplayName))")
+            displayActionsByItemIndex.append(.none)
+            selectedIdx = 0
+        }
+
+        targetDisplayPopup.menu?.addItem(.separator())
+        displayActionsByItemIndex.append(.none)
+
+        targetDisplayPopup.addItem(withTitle: "직접 좌표·이름 입력…")
+        displayActionsByItemIndex.append(.customPrompt)
+
+        if let selectedIdx {
+            targetDisplayPopup.selectItem(at: selectedIdx)
+        }
+    }
+
+    private func rebuildRoomsList() {
+        for arranged in roomsStackView.arrangedSubviews {
+            roomsStackView.removeArrangedSubview(arranged)
+            arranged.removeFromSuperview()
+        }
+        unmuteTitleByButtonId.removeAll()
+        muteTitleByButtonId.removeAll()
+
+        let hiddenTitles = state.settings.hiddenChannelTitles
+        let hiddenHeader = makeSectionHeader("숨겨진 대화방 (\(hiddenTitles.count)개)")
+        roomsStackView.addArrangedSubview(hiddenHeader)
+
+        if hiddenTitles.isEmpty {
+            let emptyLabel = NSTextField(labelWithString: "숨겨진 대화방이 없습니다.")
+            emptyLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+            emptyLabel.textColor = .secondaryLabelColor
+            roomsStackView.addArrangedSubview(emptyLabel)
+        } else {
+            for title in hiddenTitles {
+                let row = makeRoomRow(title: title, buttonTitle: "해제", action: #selector(unmuteRoomClicked(_:)))
+                if let btn = row.arrangedSubviews.last as? NSButton {
+                    unmuteTitleByButtonId[ObjectIdentifier(btn)] = title
+                }
+                roomsStackView.addArrangedSubview(row)
+                row.widthAnchor.constraint(equalTo: roomsStackView.widthAnchor).isActive = true
+            }
+        }
+
+        let sep = NSBox()
+        sep.boxType = .separator
+        roomsStackView.addArrangedSubview(sep)
+        sep.widthAnchor.constraint(equalTo: roomsStackView.widthAnchor).isActive = true
+
+        let hiddenSet = Set(hiddenTitles)
+        let recentCandidates = state.recentTitles.filter { !hiddenSet.contains($0) }
+        let recentHeader = makeSectionHeader("최근 대화방 바로 숨기기")
+        roomsStackView.addArrangedSubview(recentHeader)
+
+        if recentCandidates.isEmpty {
+            let emptyLabel = NSTextField(labelWithString: "숨길 수 있는 최근 대화방이 없습니다.")
+            emptyLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+            emptyLabel.textColor = .secondaryLabelColor
+            roomsStackView.addArrangedSubview(emptyLabel)
+        } else {
+            for title in recentCandidates.prefix(12) {
+                let row = makeRoomRow(title: title, buttonTitle: "숨기기", action: #selector(muteRoomClicked(_:)))
+                if let btn = row.arrangedSubviews.last as? NSButton {
+                    muteTitleByButtonId[ObjectIdentifier(btn)] = title
+                }
+                roomsStackView.addArrangedSubview(row)
+                row.widthAnchor.constraint(equalTo: roomsStackView.widthAnchor).isActive = true
+            }
+        }
+    }
+
+    private func makeRoomRow(title: String, buttonTitle: String, action: Selector) -> NSStackView {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        row.translatesAutoresizingMaskIntoConstraints = false
+
+        let label = NSTextField(labelWithString: title)
+        label.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+        label.lineBreakMode = .byTruncatingMiddle
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        let button = NSButton(title: buttonTitle, target: self, action: action)
+        button.bezelStyle = .rounded
+        button.controlSize = .small
+
+        row.addArrangedSubview(label)
+        row.addArrangedSubview(spacer)
+        row.addArrangedSubview(button)
+        return row
+    }
+
+    private func saveMentionKeywords() {
+        let parsed = mentionKeywordsField.stringValue
+            .split(whereSeparator: { $0 == "," || $0 == "\n" })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        callbacks.onUpdateMentionKeywords(parsed)
+    }
+
+    // MARK: - Actions
+
+    @objc private func filterModeChanged(_ sender: NSPopUpButton) {
+        let idx = sender.indexOfSelectedItem
+        guard FilterMode.allCases.indices.contains(idx) else { return }
+        callbacks.onSelectFilterMode(FilterMode.allCases[idx])
+    }
+
+    @objc private func channelMentionToggled() {
+        callbacks.onToggleChannelMention()
+    }
+
+    @objc private func saveMentionKeywordsAction() {
+        saveMentionKeywords()
+    }
+
+    @objc private func onDeviceSummaryToggled() {
+        callbacks.onToggleOnDeviceSummary()
+    }
+
+    @objc private func playSoundToggled() {
+        callbacks.onTogglePlaySound()
+    }
+
+    @objc private func autoExpireChanged(_ sender: NSPopUpButton) {
+        let idx = sender.indexOfSelectedItem
+        guard AutoExpireOption.allCases.indices.contains(idx) else { return }
+        callbacks.onSelectAutoExpire(AutoExpireOption.allCases[idx])
+    }
+
+    @objc private func keepP1AutoExpireToggled() {
+        callbacks.onToggleKeepP1AutoExpire()
+    }
+
+    @objc private func quietHoursChanged(_ sender: NSPopUpButton) {
+        let idx = sender.indexOfSelectedItem
+        guard QuietHoursOption.allCases.indices.contains(idx) else { return }
+        callbacks.onSelectQuietHours(QuietHoursOption.allCases[idx])
+    }
+
+    @objc private func focusSyncToggled() {
+        callbacks.onToggleFocusSync()
+    }
+
+    @objc private func displayModeChanged(_ sender: NSPopUpButton) {
+        let idx = sender.indexOfSelectedItem
+        guard DisplayMode.allCases.indices.contains(idx) else { return }
+        callbacks.onSelectDisplayMode(DisplayMode.allCases[idx])
+    }
+
+    @objc private func targetDisplayChanged(_ sender: NSPopUpButton) {
+        let idx = sender.indexOfSelectedItem
+        guard displayActionsByItemIndex.indices.contains(idx) else { return }
+        switch displayActionsByItemIndex[idx] {
+        case .display(let name, let id):
+            callbacks.onSelectDisplay(name, id)
+        case .customPrompt:
+            callbacks.onPromptCustomDisplay()
+            rebuildTargetDisplayPopup()
+        case .none:
+            break
+        }
+    }
+
+    @objc private func fontScaleChanged(_ sender: NSPopUpButton) {
+        let idx = sender.indexOfSelectedItem
+        guard FontScaleOption.allCases.indices.contains(idx) else { return }
+        callbacks.onSelectFontScale(FontScaleOption.allCases[idx])
+    }
+
+    @objc private func backdropOpacityChanged(_ sender: NSPopUpButton) {
+        let idx = sender.indexOfSelectedItem
+        guard BackdropOpacityOption.allCases.indices.contains(idx) else { return }
+        callbacks.onSelectBackdropOpacity(BackdropOpacityOption.allCases[idx])
+    }
+
+    @objc private func dimStandbyToggled() {
+        callbacks.onToggleDimStandby()
+    }
+
+    @objc private func durationChanged(_ sender: NSPopUpButton) {
+        let idx = sender.indexOfSelectedItem
+        guard durationValues.indices.contains(idx) else { return }
+        callbacks.onSelectDuration(durationValues[idx])
+    }
+
+    @objc private func bannerPositionChanged(_ sender: NSPopUpButton) {
+        let idx = sender.indexOfSelectedItem
+        guard BannerPosition.allCases.indices.contains(idx) else { return }
+        callbacks.onSelectBannerPosition(BannerPosition.allCases[idx])
+    }
+
+    @objc private func hideFromScreenSharingToggled() {
+        callbacks.onToggleHideFromScreenSharing()
+    }
+
+    @objc private func unmuteRoomClicked(_ sender: NSButton) {
+        guard let title = unmuteTitleByButtonId[ObjectIdentifier(sender)] else { return }
+        callbacks.onUnmuteRoom(title)
+    }
+
+    @objc private func muteRoomClicked(_ sender: NSButton) {
+        guard let title = muteTitleByButtonId[ObjectIdentifier(sender)] else { return }
+        callbacks.onMuteRoom(title)
+    }
+
+    @objc private func globalHotKeysToggled() {
+        callbacks.onToggleGlobalHotKeys()
+    }
+
+    @objc private func deepLinkToggled() {
+        callbacks.onToggleDeepLinkOnCardClick()
+    }
+
+    @objc private func launchAtLoginToggled() {
+        callbacks.onToggleLaunchAtLogin()
+    }
+
+    @objc private func checkForUpdatesClicked() {
+        callbacks.onCheckForUpdates()
+    }
+
+    @objc private func sendTestToastClicked() {
+        callbacks.onSendTestToast()
+    }
+}

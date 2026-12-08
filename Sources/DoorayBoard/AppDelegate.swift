@@ -26,6 +26,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     let sessionCoordinator: AppSessionCoordinator
 
     var statusItem: NSStatusItem?
+    var quickControlPanel: QuickControlPanel?
+    var settingsWindowController: SettingsWindowController?
     private var screenObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
     private var sleepDisplayObserver: NSObjectProtocol?
@@ -73,7 +75,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             clock: clock,
             logger: logger,
             mentionNormalizer: { DoorayTextNormalizer.normalizeMentions($0) },
-            isBotLike: { NotificationClassifier.isBotLike(title: $0.title, parsedSender: $0.sender) }
+            isBotLike: { NotificationClassifier.isBotLike(title: $0.title, parsedSender: $0.sender, rawBody: $0.cleanBody) }
         )
         let summarizer = AppleIntelligenceSummarizer(logger: logger)
         let loginItemManager = ServiceManagementLoginItemManager()
@@ -154,6 +156,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let mainMenu = NSMenu()
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "세부 설정…", action: #selector(openSettingsWindow), keyEquivalent: ",")
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "종료", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
@@ -177,9 +181,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         installMainMenu()
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        let menu = NSMenu()
-        menu.delegate = self
-        item.menu = menu
+        if let button = item.button {
+            button.target = self
+            button.action = #selector(statusItemClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
         statusItem = item
         updateStatusIcon()
 
@@ -281,6 +287,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if let clearObserver { DistributedNotificationCenter.default().removeObserver(clearObserver) }
         if let simulateReadObserver { DistributedNotificationCenter.default().removeObserver(simulateReadObserver) }
 
+        quickControlPanel?.dismiss()
+        settingsWindowController?.close()
         watcher.stop()
         doorayLogWatcher.stop()
         focusWatcher.stop()

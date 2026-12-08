@@ -6,6 +6,21 @@ import Foundation
 // MARK: - Menu Actions & Modal Prompts
 
 extension AppDelegate {
+    @objc func openSettingsWindow() {
+        quickControlPanel?.dismiss()
+        if settingsWindowController == nil {
+            settingsWindowController = SettingsWindowController(
+                state: buildQuickControlState(),
+                callbacks: buildSettingsWindowCallbacks()
+            )
+        } else {
+            settingsWindowController?.refresh(state: buildQuickControlState())
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindowController?.showWindow(nil)
+        settingsWindowController?.window?.orderFrontRegardless()
+    }
+
     @objc func openFullDiskAccessSettings() {
         sessionCoordinator.openFullDiskAccessSettings()
     }
