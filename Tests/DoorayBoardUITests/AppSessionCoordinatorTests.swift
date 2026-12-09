@@ -114,6 +114,42 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    private final class FakeThreadReplyWatcher: @unchecked Sendable, ThreadReplyWatcherPort {
+        var onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
+        var transitions: [ChannelTransitionRecord] = []
+        var unreadIncreaseCalls = 0
+        var deliveredOSNotifications: [(String?, String, String, Date)] = []
+        var readChannelIds: [String] = []
+        var sleepingStates: [Bool] = []
+        var lowPowerStates: [Bool] = []
+        var purgeCalls: [Bool] = []
+
+        func start() {}
+        func stop() {}
+        func setDisplaySleeping(_ sleeping: Bool) { sleepingStates.append(sleeping) }
+        func setLowPowerMode(_ enabled: Bool) { lowPowerStates.append(enabled) }
+        func seedRecentTransitions(_ transitions: [ChannelTransitionRecord], activeChannelId: String?) {
+            _ = (transitions, activeChannelId)
+        }
+        func recordChannelTransition(_ transition: ChannelTransitionRecord, activeChannelId: String?) {
+            _ = activeChannelId
+            transitions.append(transition)
+        }
+        func recordUnreadCountIncreased(activeChannelId: String?) {
+            _ = activeChannelId
+            unreadIncreaseCalls += 1
+        }
+        func recordOSNotificationDelivered(channelId: String?, title: String, cleanBody: String, deliveredDate: Date) {
+            deliveredOSNotifications.append((channelId, title, cleanBody, deliveredDate))
+        }
+        func recordChannelRead(channelId: String) {
+            readChannelIds.append(channelId)
+        }
+        func purgeCachesOnMemoryPressure(critical: Bool) {
+            purgeCalls.append(critical)
+        }
+    }
+
     private final class FakeMessageSummarizer: @unchecked Sendable, MessageSummarizerPort {
         var isAvailable: Bool = true
         var nextSummary: String? = "배포 PR 리뷰 및 승인 요청"
@@ -228,6 +264,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let readSyncWatcher: FakeReadSyncWatcher
         let focusWatcher: FakeFocusWatcher
         let enricher: FakeAttachmentEnricher
+        let threadReplyWatcher: FakeThreadReplyWatcher
         let summarizer: FakeMessageSummarizer
         let loginItem: FakeLoginItemManager
         let updater: FakeAppUpdater
@@ -265,6 +302,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let readSync = FakeReadSyncWatcher()
         let focus = FakeFocusWatcher()
         let enricher = FakeAttachmentEnricher()
+        let threadReplyWatcher = FakeThreadReplyWatcher()
         let summarizer = FakeMessageSummarizer()
         let loginItem = FakeLoginItemManager()
         let updater = FakeAppUpdater()
@@ -309,6 +347,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             doorayLogWatcher: readSync,
             focusWatcher: focus,
             attachmentEnricher: enricher,
+            threadReplyWatcher: threadReplyWatcher,
             summarizer: summarizer,
             loginItemManager: loginItem,
             updater: updater,
@@ -325,6 +364,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             readSyncWatcher: readSync,
             focusWatcher: focus,
             enricher: enricher,
+            threadReplyWatcher: threadReplyWatcher,
             summarizer: summarizer,
             loginItem: loginItem,
             updater: updater,
@@ -973,5 +1013,69 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.coordinator.handleReadSyncEvent(.allRead)
         h.coordinator.handleHotKeyAction(.undoDismissed)
         XCTAssertEqual(h.engine.visibleCount, 0)
+    }
+
+    func testThreadReplyWatcherWiringForwardsEventsAndIngestsReplies() {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .dedicatedBoard,
+            targetDisplayName: "Offscreen Display",
+            targetDisplayId: 1
+        ))
+        defer { h.overlay.stop() }
+        h.coordinator.wire()
+
+        let transition = ChannelTransitionRecord(
+            fromChannelId: "32520001",
+            toChannelId: "44830001",
+            fromTitle: "Monitor Alerts",
+            toKnownTitles: []
+        )
+        h.coordinator.handleReadSyncEvent(.channelTransition(transition))
+        h.coordinator.handleReadSyncEvent(.unreadCountIncreased(oldCount: 10, newCount: 11))
+        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "44830001", knownTitles: []))
+        h.coordinator.handleDisplaySleeping()
+        h.coordinator.handleDisplayOrSystemWake()
+        h.coordinator.handleLowPowerModeChanged(true)
+        h.coordinator.handleMemoryPressure(critical: false)
+
+        XCTAssertEqual(h.threadReplyWatcher.transitions, [transition])
+        XCTAssertEqual(h.threadReplyWatcher.unreadIncreaseCalls, 1)
+        XCTAssertEqual(h.threadReplyWatcher.readChannelIds, ["44830001"])
+        XCTAssertEqual(h.threadReplyWatcher.sleepingStates, [true, false])
+        XCTAssertEqual(h.threadReplyWatcher.lowPowerStates, [true])
+        XCTAssertEqual(h.threadReplyWatcher.purgeCalls, [false])
+
+        let osNotif = NotificationClassifier.makeNotification(
+            recId: 500,
+            title: "이디자인",
+            subtitle: nil,
+            body: "일반 DM",
+            deliveredDate: h.clock.now(),
+            isTest: false,
+            channelId: "ch-dm",
+            rule: h.settings.load().mentionRule
+        )
+        h.coordinator.handleWatcherEvent(.notifications([osNotif]))
+        XCTAssertEqual(h.threadReplyWatcher.deliveredOSNotifications.count, 1)
+
+        let threadReply = NotificationClassifier.makeNotification(
+            recId: 0,
+            title: "Monitor Alerts | 메모리 오류",
+            subtitle: nil,
+            body: "박리드: RE: 정상 확인되었습니다",
+            deliveredDate: h.clock.now().addingTimeInterval(2),
+            isTest: false,
+            channelId: "44830001",
+            rule: h.settings.load().mentionRule
+        )
+        h.threadReplyWatcher.onNotifications?([threadReply])
+
+        let mainRunLoopDrain = expectation(description: "thread reply dispatched to main actor")
+        DispatchQueue.main.async {
+            mainRunLoopDrain.fulfill()
+        }
+        wait(for: [mainRunLoopDrain], timeout: 1.0)
+
+        XCTAssertTrue(h.engine.snapshot.cards.contains(where: { $0.channelId == "44830001" && $0.highestPriority == .group }))
     }
 }

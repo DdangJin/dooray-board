@@ -13,6 +13,7 @@ public final class AppSessionCoordinator {
     public let doorayLogWatcher: any ReadSyncWatcherPort
     public let focusWatcher: any FocusModeWatcherPort
     public let attachmentEnricher: any AttachmentEnricherPort
+    public let threadReplyWatcher: (any ThreadReplyWatcherPort)?
     public let summarizer: (any MessageSummarizerPort)?
     public let loginItemManager: (any LoginItemPort)?
     public let updater: (any AppUpdaterPort)?
@@ -40,6 +41,7 @@ public final class AppSessionCoordinator {
         doorayLogWatcher: any ReadSyncWatcherPort,
         focusWatcher: any FocusModeWatcherPort,
         attachmentEnricher: any AttachmentEnricherPort,
+        threadReplyWatcher: (any ThreadReplyWatcherPort)? = nil,
         summarizer: (any MessageSummarizerPort)? = nil,
         loginItemManager: (any LoginItemPort)? = nil,
         updater: (any AppUpdaterPort)? = nil,
@@ -56,6 +58,7 @@ public final class AppSessionCoordinator {
         self.doorayLogWatcher = doorayLogWatcher
         self.focusWatcher = focusWatcher
         self.attachmentEnricher = attachmentEnricher
+        self.threadReplyWatcher = threadReplyWatcher
         self.summarizer = summarizer
         self.loginItemManager = loginItemManager
         self.updater = updater
@@ -179,6 +182,15 @@ public final class AppSessionCoordinator {
                 }
             }
         }
+
+        threadReplyWatcher?.onNotifications = { [weak self] items in
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.applyEffects(self.engine.showBatch(items, bypassFilter: false))
+                }
+            }
+        }
     }
 
     public func initializeFocusState() {
@@ -237,6 +249,15 @@ public final class AppSessionCoordinator {
             applyEffects(engine.updateWatcherStatus(status))
             onStatusIconNeedsUpdate?()
         case .notifications(let items):
+            for item in items {
+                let resolvedId = item.channelId ?? doorayLogWatcher.lookupChannelId(forTitle: item.title)
+                threadReplyWatcher?.recordOSNotificationDelivered(
+                    channelId: resolvedId,
+                    title: item.title,
+                    cleanBody: item.cleanBody,
+                    deliveredDate: item.deliveredDate
+                )
+            }
             applyEffects(engine.showBatch(items, bypassFilter: false))
         }
     }
@@ -244,12 +265,23 @@ public final class AppSessionCoordinator {
     public func handleReadSyncEvent(_ event: ReadSyncEvent) {
         switch event {
         case .channelMappingDiscovered(let title, let channelId):
+            threadReplyWatcher?.recordOSNotificationDelivered(
+                channelId: channelId,
+                title: title,
+                cleanBody: "",
+                deliveredDate: clock.now()
+            )
             let (_, effects) = engine.backfillChannelId(title: title, channelId: channelId)
             applyEffects(effects)
         case .channelRead(let channelId, let knownTitles):
+            threadReplyWatcher?.recordChannelRead(channelId: channelId)
             applyEffects(engine.markChannelRead(channelId: channelId, knownTitles: knownTitles))
         case .allRead:
             applyEffects(engine.markAllRead(includeTest: false))
+        case .channelTransition(let transition):
+            threadReplyWatcher?.recordChannelTransition(transition, activeChannelId: doorayLogWatcher.activeChannelId)
+        case .unreadCountIncreased:
+            threadReplyWatcher?.recordUnreadCountIncreased(activeChannelId: doorayLogWatcher.activeChannelId)
         }
     }
 
@@ -316,6 +348,7 @@ public final class AppSessionCoordinator {
     public func handleDisplaySleeping() {
         watcher.setDisplaySleeping(true)
         doorayLogWatcher.setDisplaySleeping(true)
+        threadReplyWatcher?.setDisplaySleeping(true)
         applyEffects(engine.setDisplaySleeping(true))
         overlayCoordinator.setDisplaySleeping(true)
     }
@@ -323,6 +356,7 @@ public final class AppSessionCoordinator {
     public func handleDisplayOrSystemWake() {
         watcher.setDisplaySleeping(false)
         doorayLogWatcher.setDisplaySleeping(false)
+        threadReplyWatcher?.setDisplaySleeping(false)
         overlayCoordinator.setDisplaySleeping(false)
         applyEffects(engine.setDisplaySleeping(false))
         if settingsStore.load().syncWithMacOSFocus {
@@ -349,12 +383,14 @@ public final class AppSessionCoordinator {
     public func handleLowPowerModeChanged(_ isLowPower: Bool) {
         watcher.setLowPowerMode(isLowPower)
         doorayLogWatcher.setLowPowerMode(isLowPower)
+        threadReplyWatcher?.setLowPowerMode(isLowPower)
         overlayCoordinator.refreshAppearance()
         logger?.log("[app] low power mode = \(isLowPower)")
     }
 
     public func handleMemoryPressure(critical: Bool) {
         attachmentEnricher.purgeCachesOnMemoryPressure(critical: critical)
+        threadReplyWatcher?.purgeCachesOnMemoryPressure(critical: critical)
         summarizer?.purgeCachesOnMemoryPressure(critical: critical)
         engine.purgeCachesOnMemoryPressure(critical: critical)
         logger?.log("[app] memory pressure handled (critical=\(critical))")

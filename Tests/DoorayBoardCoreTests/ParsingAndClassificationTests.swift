@@ -538,4 +538,57 @@ struct ParsingAndClassificationTests {
             #expect(!NotificationClassifier.shouldEnrich(dmNotif))
         }
     }
+
+    @Test("Thread replies inside monitoring/alert rooms classify as .group/.mention unless bot-authored")
+    func threadRepliesInsideAlertRoomClassifyAsHumanGroup() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+        let parentRoomAlert = NotificationClassifier.makeNotification(
+            recId: 20,
+            title: "Monitor Alerts",
+            subtitle: nil,
+            body: "CPU threshold exceeded",
+            deliveredDate: now,
+            isTest: false,
+            channelId: "9100",
+            rule: MentionRule()
+        )
+        #expect(parentRoomAlert.priority == .bot)
+
+        let threadHumanReply = NotificationClassifier.makeNotification(
+            recId: 21,
+            title: "Monitor Alerts | CPU check error",
+            subtitle: nil,
+            body: "RE: 정정된 메모리 읽기 에러 1건",
+            deliveredDate: now,
+            isTest: false,
+            channelId: "9101",
+            rule: MentionRule()
+        )
+        #expect(threadHumanReply.priority == .group)
+
+        let threadMentionReply = NotificationClassifier.makeNotification(
+            recId: 22,
+            title: "Monitor Alerts | CPU check error",
+            subtitle: nil,
+            body: "@김개발 확인 부탁드립니다",
+            deliveredDate: now,
+            isTest: false,
+            channelId: "9101",
+            rule: MentionRule(keywords: ["@김개발"])
+        )
+        #expect(threadMentionReply.priority == .mention)
+
+        let threadBotReply = NotificationClassifier.makeNotification(
+            recId: 23,
+            title: "Monitor Alerts | CPU check error",
+            subtitle: nil,
+            body: "GitHub Bot: failed",
+            deliveredDate: now,
+            isTest: false,
+            channelId: "9101",
+            rule: MentionRule()
+        )
+        #expect(threadBotReply.priority == .bot)
+    }
 }

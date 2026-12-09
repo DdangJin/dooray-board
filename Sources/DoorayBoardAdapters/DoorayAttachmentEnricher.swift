@@ -2,6 +2,62 @@ import DoorayBoardCore
 import Foundation
 import SQLite3
 
+public struct DoorayChannelLogEntry: Equatable, Sendable {
+    public let id: String
+    public let channelId: String
+    public let seq: Int64
+    public let type: Int
+    public let senderId: String?
+    public let senderName: String?
+    public let sentAt: Date
+    public let text: String
+    public let isBotMessage: Bool
+    public let attachment: NotificationAttachment?
+
+    public init(
+        id: String,
+        channelId: String,
+        seq: Int64,
+        type: Int,
+        senderId: String?,
+        senderName: String?,
+        sentAt: Date,
+        text: String,
+        isBotMessage: Bool,
+        attachment: NotificationAttachment?
+    ) {
+        self.id = id
+        self.channelId = channelId
+        self.seq = seq
+        self.type = type
+        self.senderId = senderId
+        self.senderName = senderName
+        self.sentAt = sentAt
+        self.text = text
+        self.isBotMessage = isBotMessage
+        self.attachment = attachment
+    }
+}
+
+public struct DoorayChannelLogsPage: Equatable, Sendable {
+    public let entries: [DoorayChannelLogEntry]
+    public let hasPrev: Bool
+
+    public init(entries: [DoorayChannelLogEntry], hasPrev: Bool) {
+        self.entries = entries
+        self.hasPrev = hasPrev
+    }
+}
+
+public protocol ChannelLogsFetching: AnyObject, Sendable {
+    func fetchRecentChannelLogs(
+        channelId: String,
+        limit: Int,
+        bypassLogCache: Bool,
+        completion: @escaping @Sendable (DoorayChannelLogsPage?) -> Void
+    )
+}
+
 private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate {
     func urlSession(
         _ session: URLSession,
@@ -14,7 +70,7 @@ private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate 
     }
 }
 
-public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnricherPort {
+public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnricherPort, ChannelLogsFetching {
     public static let defaultMentionNormalizer: @Sendable (String) -> String = { raw in
         DoorayTextNormalizer.normalizeMentions(raw)
     }
@@ -66,8 +122,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private let cookieMissCacheTTL: TimeInterval = 30.0
     private let channelLogsCacheTTL: TimeInterval = 2.5
     private var inFlightIds: Set<UUID> = []
-    private var inFlightByChannel: [String: [(_ logs: [[String: Any]]?, _ didSucceed: Bool) -> Void]] = [:]
-    private var channelLogsCache: [String: (logs: [[String: Any]], fetchedAt: Date)] = [:]
+    private var inFlightByChannel: [String: [(_ logs: [[String: Any]]?, _ hasPrev: Bool, _ didSucceed: Bool) -> Void]] = [:]
+    private var channelLogsCache: [String: (logs: [[String: Any]], hasPrev: Bool, fetchedAt: Date)] = [:]
     private var attemptedIds: [UUID] = []
     private var attemptedIdSet: Set<UUID> = []
     private var pendingRetryIds: Set<UUID> = []
@@ -679,7 +735,106 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         cookieLock.unlock()
     }
 
-    private static func decodeLogsArray(from data: Data?) -> [[String: Any]]? {
+    public func fetchRecentChannelLogs(
+        channelId: String,
+        limit: Int = 10,
+        bypassLogCache: Bool = true,
+        completion: @escaping @Sendable (DoorayChannelLogsPage?) -> Void
+    ) {
+        let cbQueue = callbackQueue
+        guard DoorayDeepLinkResolver.isStrictAsciiDigits(channelId) else {
+            if let cbQueue {
+                cbQueue.async { completion(nil) }
+            } else {
+                completion(nil)
+            }
+            return
+        }
+        enrichQueue.async { [weak self] in
+            guard let self else {
+                if let cbQueue {
+                    cbQueue.async { completion(nil) }
+                } else {
+                    completion(nil)
+                }
+                return
+            }
+            self.fetchChannelLogsPayloadOnQueue(channelId: channelId, limit: limit, bypassLogCache: bypassLogCache) { [weak self] logs, hasPrev, didSucceed in
+                guard let self, didSucceed, let logs else {
+                    if let cbQueue {
+                        cbQueue.async { completion(nil) }
+                    } else {
+                        completion(nil)
+                    }
+                    return
+                }
+                let entries = logs.compactMap { self.parseChannelLogEntry($0, fallbackChannelId: channelId) }
+                let page = DoorayChannelLogsPage(entries: entries, hasPrev: hasPrev)
+                if let cbQueue {
+                    cbQueue.async { completion(page) }
+                } else {
+                    completion(page)
+                }
+            }
+        }
+    }
+
+    private func parseChannelLogEntry(_ log: [String: Any], fallbackChannelId: String) -> DoorayChannelLogEntry? {
+        let sentMs: Double
+        if let d = log["sentAt"] as? Double {
+            sentMs = d
+        } else if let n = log["sentAt"] as? Int64 {
+            sentMs = Double(n)
+        } else if let n = log["sentAt"] as? Int {
+            sentMs = Double(n)
+        } else {
+            return nil
+        }
+        let seq: Int64
+        if let s = log["seq"] as? Int64 {
+            seq = s
+        } else if let s = log["seq"] as? Int {
+            seq = Int64(s)
+        } else {
+            seq = 0
+        }
+        let type = log["type"] as? Int ?? 0
+        let senderDict = log["sender"] as? [String: Any]
+        let senderMember = senderDict?["member"] as? [String: Any]
+        let senderBot = senderDict?["bot"] as? [String: Any]
+        let botDict = log["bot"] as? [String: Any]
+
+        let rawSenderId = (log["senderId"] as? String)
+            ?? (senderMember?["id"] as? String)
+        let senderId = rawSenderId?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let senderName = cleanAttachmentText(log["senderName"] as? String)
+            ?? cleanAttachmentText(log["customName"] as? String)
+            ?? cleanAttachmentText(botDict?["name"] as? String)
+            ?? cleanAttachmentText(senderBot?["name"] as? String)
+            ?? cleanAttachmentText(senderMember?["name"] as? String)
+
+        let isBotMessage = (type == 2 || botDict != nil || senderBot != nil)
+        let text = cleanAttachmentText(log["text"] as? String) ?? ""
+        let id = (log["id"] as? String) ?? "\(fallbackChannelId):\(seq)"
+        let chId = (log["channelId"] as? String) ?? fallbackChannelId
+        let attachment = extractAttachment(from: log)
+
+        return DoorayChannelLogEntry(
+            id: id,
+            channelId: chId,
+            seq: seq,
+            type: type,
+            senderId: senderId?.isEmpty == false ? senderId : nil,
+            senderName: senderName,
+            sentAt: Date(timeIntervalSince1970: sentMs / 1000.0),
+            text: text,
+            isBotMessage: isBotMessage,
+            attachment: attachment
+        )
+    }
+
+    private static func decodeLogsPayload(from data: Data?) -> (logs: [[String: Any]], hasPrev: Bool)? {
         guard let data,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let result = json["result"] as? [String: Any],
@@ -687,7 +842,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
               let logs = content["logs"] as? [[String: Any]] else {
             return nil
         }
-        return logs
+        let hasPrev = content["hasPrev"] as? Bool ?? false
+        return (logs: logs, hasPrev: hasPrev)
     }
 
     private func fetchChannelLogsOnQueue(
@@ -696,11 +852,22 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         bypassLogCache: Bool,
         completion: @escaping (_ logs: [[String: Any]]?, _ didSucceed: Bool) -> Void
     ) {
+        fetchChannelLogsPayloadOnQueue(channelId: channelId, limit: limit, bypassLogCache: bypassLogCache) { logs, _, didSucceed in
+            completion(logs, didSucceed)
+        }
+    }
+
+    private func fetchChannelLogsPayloadOnQueue(
+        channelId: String,
+        limit: Int,
+        bypassLogCache: Bool,
+        completion: @escaping (_ logs: [[String: Any]]?, _ hasPrev: Bool, _ didSucceed: Bool) -> Void
+    ) {
         let now = clock.now()
         if !bypassLogCache,
            let cached = channelLogsCache[channelId],
            now.timeIntervalSince(cached.fetchedAt) < channelLogsCacheTTL {
-            completion(cached.logs, true)
+            completion(cached.logs, cached.hasPrev, true)
             return
         }
 
@@ -716,19 +883,21 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             self.enrichQueue.async { [weak self] in
                 guard let self else { return }
                 let waiters = self.inFlightByChannel.removeValue(forKey: coalesceKey) ?? []
-                let parsedLogs = didSucceed ? Self.decodeLogsArray(from: data) : nil
+                let decoded = didSucceed ? Self.decodeLogsPayload(from: data) : nil
+                let parsedLogs = decoded?.logs
+                let hasPrev = decoded?.hasPrev ?? false
                 let resolvedSuccess = didSucceed && (parsedLogs != nil)
                 if let parsedLogs {
                     if self.channelLogsCache.count > 40 {
                         let cutoff = self.clock.now().addingTimeInterval(-self.channelLogsCacheTTL)
                         self.channelLogsCache = self.channelLogsCache.filter { $0.value.fetchedAt >= cutoff }
                     }
-                    self.channelLogsCache[channelId] = (logs: parsedLogs, fetchedAt: self.clock.now())
+                    self.channelLogsCache[channelId] = (logs: parsedLogs, hasPrev: hasPrev, fetchedAt: self.clock.now())
                 } else if didSucceed && data != nil {
                     self.logger?.log("[enrich] WAPI JSON missing result.content.logs for channel \(channelId)")
                 }
                 for waiter in waiters {
-                    waiter(parsedLogs, resolvedSuccess)
+                    waiter(parsedLogs, hasPrev, resolvedSuccess)
                 }
             }
         }

@@ -66,10 +66,46 @@ public extension NotificationWatcherPort {
     }
 }
 
+public struct ChannelTransitionRecord: Equatable, Sendable {
+    public let fromChannelId: String?
+    public let toChannelId: String
+    public let fromTitle: String?
+    public let toKnownTitles: Set<String>
+
+    public init(
+        fromChannelId: String?,
+        toChannelId: String,
+        fromTitle: String?,
+        toKnownTitles: Set<String>
+    ) {
+        self.fromChannelId = fromChannelId
+        self.toChannelId = toChannelId
+        self.fromTitle = fromTitle
+        self.toKnownTitles = toKnownTitles
+    }
+}
+
 public enum ReadSyncEvent: Equatable, Sendable {
     case channelMappingDiscovered(title: String, channelId: String)
     case channelRead(channelId: String, knownTitles: Set<String>)
     case allRead
+    case channelTransition(ChannelTransitionRecord)
+    case unreadCountIncreased(oldCount: Int, newCount: Int)
+}
+
+public protocol ThreadReplyWatcherPort: AnyObject {
+    var onNotifications: (@Sendable ([DoorayNotification]) -> Void)? { get set }
+
+    func start()
+    func stop()
+    func setDisplaySleeping(_ sleeping: Bool)
+    func setLowPowerMode(_ enabled: Bool)
+    func seedRecentTransitions(_ transitions: [ChannelTransitionRecord], activeChannelId: String?)
+    func recordChannelTransition(_ transition: ChannelTransitionRecord, activeChannelId: String?)
+    func recordUnreadCountIncreased(activeChannelId: String?)
+    func recordOSNotificationDelivered(channelId: String?, title: String, cleanBody: String, deliveredDate: Date)
+    func recordChannelRead(channelId: String)
+    func purgeCachesOnMemoryPressure(critical: Bool)
 }
 
 public protocol ReadSyncWatcherPort: AnyObject {

@@ -13,6 +13,7 @@ public enum AppConstants {
     public static let simulateReadNotificationName = "io.github.ddangjin.dooray-board.simulate-read"
 
     public static let readSuppressionWindowSeconds: TimeInterval = 1.5
+    public static let doorayThreadsOverviewChannelId = "1000000000000000001"
 
     // Relative paths inside the user's home directory (resolved by Adapters).
     public static let doorayConfigRelativePath = "Library/Application Support/Dooray Messenger/config.json"

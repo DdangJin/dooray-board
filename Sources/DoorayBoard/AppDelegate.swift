@@ -17,6 +17,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     let doorayLogWatcher: DoorayLogWatcher
     let focusWatcher: FocusModeWatcher
     let attachmentEnricher: DoorayAttachmentEnricher
+    let threadReplyWatcher: DoorayThreadReplyWatcher
     let summarizer: AppleIntelligenceSummarizer
     let loginItemManager: ServiceManagementLoginItemManager
     let updater: GitHubReleaseUpdater
@@ -77,6 +78,24 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             mentionNormalizer: { DoorayTextNormalizer.normalizeMentions($0) },
             isBotLike: { NotificationClassifier.isBotLike(title: $0.title, parsedSender: $0.sender, rawBody: $0.cleanBody) }
         )
+        let threadReplyWatcher = DoorayThreadReplyWatcher(
+            logsFetcher: attachmentEnricher,
+            settingsStore: settingsStore,
+            memberIdProvider: {
+                let configured = settingsStore.load().doorayMemberId
+                if let configured, !configured.isEmpty {
+                    return configured
+                }
+                return doorayLogWatcher.lookupChannelId(forTitle: "Dooray! News")
+            },
+            activeChannelIdProvider: { doorayLogWatcher.activeChannelId },
+            clock: clock,
+            calendar: calendar,
+            logger: logger
+        )
+        doorayLogWatcher.onSeededTransitions = { [weak threadReplyWatcher] transitions, activeChannelId in
+            threadReplyWatcher?.seedRecentTransitions(transitions, activeChannelId: activeChannelId)
+        }
         let summarizer = AppleIntelligenceSummarizer(logger: logger)
         let loginItemManager = ServiceManagementLoginItemManager()
         let updater = GitHubReleaseUpdater(logger: logger)
@@ -123,6 +142,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             doorayLogWatcher: doorayLogWatcher,
             focusWatcher: focusWatcher,
             attachmentEnricher: attachmentEnricher,
+            threadReplyWatcher: threadReplyWatcher,
             summarizer: summarizer,
             loginItemManager: loginItemManager,
             updater: updater,
@@ -142,6 +162,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         self.doorayLogWatcher = doorayLogWatcher
         self.focusWatcher = focusWatcher
         self.attachmentEnricher = attachmentEnricher
+        self.threadReplyWatcher = threadReplyWatcher
         self.summarizer = summarizer
         self.loginItemManager = loginItemManager
         self.updater = updater
@@ -246,8 +267,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let initialLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         watcher.setLowPowerMode(initialLowPower)
         doorayLogWatcher.setLowPowerMode(initialLowPower)
+        threadReplyWatcher.setLowPowerMode(initialLowPower)
         watcher.start()
         doorayLogWatcher.start()
+        threadReplyWatcher.start()
 
         focusWatcher.start()
         sessionCoordinator.initializeFocusState()
@@ -292,6 +315,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         settingsWindowController?.close()
         watcher.stop()
         doorayLogWatcher.stop()
+        threadReplyWatcher.stop()
         focusWatcher.stop()
         overlayCoordinator.stop()
         hotKeyManager.unregisterAll()

@@ -367,6 +367,10 @@ public enum NotificationClassifier {
         if let rawBody, isStandaloneBotSenderBody(rawBody) {
             return true
         }
+        // Thread replies inside alert/monitoring rooms ("Monitor Alerts | ...") should classify as .group/.mention unless bot-authored above.
+        if ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: strippedTitle) != nil {
+            return false
+        }
         let lowerTitle = strippedTitle.lowercased()
         if lowerTitle.contains("alert") || lowerTitle.contains("alarm") || lowerTitle.contains("watchdog")
             || lowerTitle.contains("monitoring") || lowerTitle.contains("webhook")

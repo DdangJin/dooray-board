@@ -148,6 +148,8 @@ struct DoorayLogWatcherTests {
                     readChannels.append(chId)
                 case .allRead:
                     allReadCount.withLock { $0 += 1 }
+                case .channelTransition, .unreadCountIncreased:
+                    break
                 }
             }
             watcher.seedForTesting()
@@ -406,6 +408,66 @@ struct DoorayLogWatcherTests {
             try append("[info] CountStore.data :: Set\n[info] 노티 :: {\"channelId\":\"55577\",\"title\":\"끼어든방 -> 테스트\"}\n", to: logPath)
             watcher.readIncrementalForTesting(emitEvents: true)
             #expect(watcher.lookupChannelId(forTitle: "끼어든방 -> 테스트") == "55577")
+        }
+    }
+
+    @Test("Emits channelTransition and unreadCountIncreased, while skipping channelRead for Dooray threads overview")
+    func emitsTransitionsUnreadIncreasesAndSkipsOverviewRead() throws {
+        try withTempDirectory { dir in
+            let logPath = dir.appendingPathComponent("log.log").path
+            FileManager.default.createFile(atPath: logPath, contents: Data())
+
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path,
+                logFilePath: logPath,
+                clock: clock,
+                scheduler: scheduler,
+                callbackQueue: nil
+            )
+
+            let readChannels = LockedArray<String>()
+            let transitions = LockedArray<ChannelTransitionRecord>()
+            let unreadIncreases = LockedArray<(Int, Int)>()
+            watcher.onEvent = { event in
+                switch event {
+                case .channelMappingDiscovered, .allRead:
+                    break
+                case .channelRead(let chId, _):
+                    readChannels.append(chId)
+                case .channelTransition(let tr):
+                    transitions.append(tr)
+                case .unreadCountIncreased(let oldCount, let newCount):
+                    unreadIncreases.append((oldCount, newCount))
+                }
+            }
+            watcher.seedForTesting()
+
+            try append("[info] 노티 :: {\"channelId\":\"32520001\",\"title\":\"Monitor Alerts\"}\n", to: logPath)
+            try append("[info] TenantDataStore.data :: Set\n\"32520001\" -> \"44830001\"\n", to: logPath)
+            try append("[info] TenantDataStore.data :: Set\n\"44830001\" -> \"\(AppConstants.doorayThreadsOverviewChannelId)\"\n", to: logPath)
+            try append("[info] CountStore.data :: Set\n10 -> 11\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+
+            #expect(transitions.elements.count == 2)
+            #expect(transitions.elements[0] == ChannelTransitionRecord(
+                fromChannelId: "32520001",
+                toChannelId: "44830001",
+                fromTitle: "Monitor Alerts",
+                toKnownTitles: []
+            ))
+            #expect(transitions.elements[1] == ChannelTransitionRecord(
+                fromChannelId: "44830001",
+                toChannelId: AppConstants.doorayThreadsOverviewChannelId,
+                fromTitle: nil,
+                toKnownTitles: []
+            ))
+            #expect(readChannels.elements == ["44830001"])
+            #expect(!readChannels.elements.contains(AppConstants.doorayThreadsOverviewChannelId))
+            #expect(unreadIncreases.elements.count == 1)
+            #expect(unreadIncreases.elements[0].0 == 10)
+            #expect(unreadIncreases.elements[0].1 == 11)
         }
     }
 }
