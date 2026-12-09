@@ -64,11 +64,12 @@ public enum CardSummaryPolicy {
     }
 
     public static func fingerprint(for card: ChannelCard) -> String {
-        var parts: [String] = [card.id.uuidString]
-        parts.reserveCapacity(card.messages.count + 1)
+        var parts: [String] = []
+        parts.reserveCapacity(card.messages.count)
         for msg in card.messages {
-            let attCount = msg.attachment?.text?.count ?? 0
-            parts.append("\(msg.id.uuidString):\(msg.cleanBody.count):\(attCount)")
+            let attTitleCount = msg.attachment?.title?.count ?? 0
+            let attTextCount = msg.attachment?.text?.count ?? 0
+            parts.append("\(msg.id.uuidString):\(msg.cleanBody.count):\(attTitleCount):\(attTextCount)")
         }
         return parts.joined(separator: "|")
     }

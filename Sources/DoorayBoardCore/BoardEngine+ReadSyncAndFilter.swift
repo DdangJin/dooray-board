@@ -79,10 +79,18 @@ extension BoardEngine {
             recordHandledMessagesLocked(toRemove)
             let beforeMsgs = _snapshot.cards[idx].messages.count
             _snapshot.cards[idx].messages.removeAll { includeTest || !$0.isTest }
-            removedMessages += (beforeMsgs - _snapshot.cards[idx].messages.count)
+            let delta = beforeMsgs - _snapshot.cards[idx].messages.count
+            removedMessages += delta
+            if delta > 0 {
+                _snapshot.cards[idx].summaryText = nil
+                _snapshot.cards[idx].isSummarizing = false
+                _snapshot.cards[idx].overflowMessageCount = 0
+            }
         }
         _snapshot.cards.removeAll { $0.messages.isEmpty }
         let removedBoard = beforeBoard - _snapshot.cards.count
+        let liveIds = Set(_snapshot.cards.map(\.id))
+        autoExpireGraceByCardId = autoExpireGraceByCardId.filter { liveIds.contains($0.key) }
 
         let beforeSnoozed = _snapshot.snoozedCards.count
         for idx in _snapshot.snoozedCards.indices {
@@ -118,7 +126,8 @@ extension BoardEngine {
             sortAndCapCardsLocked()
             _snapshot.highlightedCardId = nil
             _snapshot.pulseHighPriority = false
-            let mode = settingsStore.load().displayMode
+            let settings = settingsStore.load()
+            let mode = settings.displayMode
             if mode != .dedicatedBoard || !matchingBanners.isEmpty {
                 if bannerNotifications.isEmpty {
                     effects.append(.dismissAllBanners)
@@ -130,6 +139,9 @@ extension BoardEngine {
             }
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
             if mode == .dedicatedBoard {
+                if !_snapshot.isScreenLocked && !settings.isBoardHidden {
+                    syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
+                }
                 effects.append(.renderBoard(_snapshot))
             }
         }
@@ -142,19 +154,23 @@ extension BoardEngine {
         defer { lock.unlock() }
 
         _ = settingsStore.update { $0.hiddenChannelTitles.insert(title) }
-        _snapshot.cards.removeAll { $0.title == title }
+        _snapshot.cards.removeAll { ChannelTitleMatcher.titlesMatch($0.title, title) }
+        let liveIds = Set(_snapshot.cards.map(\.id))
+        autoExpireGraceByCardId = autoExpireGraceByCardId.filter { liveIds.contains($0.key) }
 
         let beforeSnoozed = _snapshot.snoozedCards.count
-        _snapshot.snoozedCards.removeAll { $0.card.title == title }
+        _snapshot.snoozedCards.removeAll { ChannelTitleMatcher.titlesMatch($0.card.title, title) }
         let snoozedChanged = _snapshot.snoozedCards.count != beforeSnoozed
 
-        let removedBanners = bannerNotifications.filter { $0.title == title }
-        bannerNotifications.removeAll { $0.title == title }
-        _snapshot.recentNotifications.removeAll { $0.title == title }
+        let removedBanners = bannerNotifications.filter { ChannelTitleMatcher.titlesMatch($0.title, title) }
+        bannerNotifications.removeAll { ChannelTitleMatcher.titlesMatch($0.title, title) }
+        _snapshot.recentNotifications.removeAll { ChannelTitleMatcher.titlesMatch($0.title, title) }
         if bannerReplayCursor >= max(1, _snapshot.recentNotifications.count) {
             bannerReplayCursor = 0
         }
-        pendingFilteredForEnrichment = pendingFilteredForEnrichment.filter { $0.value.title != title }
+        pendingFilteredForEnrichment = pendingFilteredForEnrichment.filter {
+            !ChannelTitleMatcher.titlesMatch($0.value.title, title)
+        }
         pendingFilteredOrder.removeAll { pendingFilteredForEnrichment[$0] == nil }
 
         _snapshot.highlightedCardId = nil
@@ -193,7 +209,13 @@ extension BoardEngine {
                     continue
                 }
                 let original = card
+                let beforeCount = card.messages.count
                 card.messages.removeAll { !$0.priority.isHighPriority && !$0.isTest }
+                if card.messages.count != beforeCount {
+                    card.summaryText = nil
+                    card.isSummarizing = false
+                    card.overflowMessageCount = 0
+                }
                 if card.messages.isEmpty {
                     removedOriginals.append(original)
                 } else {
@@ -239,6 +261,9 @@ extension BoardEngine {
         sortAndCapCardsLocked()
         _snapshot.highlightedCardId = nil
         _snapshot.pulseHighPriority = false
+        if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
+            syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
+        }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         effects.append(.renderBoard(_snapshot))
         return effects
@@ -327,7 +352,13 @@ extension BoardEngine {
                 if keepP1 && msg.priority.isHighPriority { return false }
                 return max(msg.deliveredDate, grace) < cutoff
             }
-            removedMessages += (beforeCount - _snapshot.cards[idx].messages.count)
+            let delta = beforeCount - _snapshot.cards[idx].messages.count
+            removedMessages += delta
+            if delta > 0 {
+                _snapshot.cards[idx].summaryText = nil
+                _snapshot.cards[idx].isSummarizing = false
+                _snapshot.cards[idx].overflowMessageCount = 0
+            }
         }
         let beforeCards = _snapshot.cards.count
         _snapshot.cards.removeAll { $0.messages.isEmpty }
@@ -344,6 +375,11 @@ extension BoardEngine {
         sortAndCapCardsLocked()
         _snapshot.highlightedCardId = nil
         _snapshot.pulseHighPriority = false
-        return [.notifyActiveCountChanged(visibleCountLocked), .renderBoard(_snapshot)]
+        var effects: [BoardEffect] = [.notifyActiveCountChanged(visibleCountLocked)]
+        if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
+            syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
+        }
+        effects.append(.renderBoard(_snapshot))
+        return effects
     }
 }

@@ -161,4 +161,25 @@ struct AdaptersHarnessTests {
             #expect(store.load().isMacOSFocusActive == true)
         }
     }
+
+    @Test("Step 1: UserDefaultsSettingsStore diff-save preserves untouched keys and invalidates cache on external change")
+    func settingsStoreDiffSaveAndCacheInvalidation() throws {
+        let (suiteName, defaults) = makeIsolatedUserDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = UserDefaultsSettingsStore(defaults: defaults)
+        store.save(SettingsSnapshot(targetDisplayName: "External 27", fontScale: .normal))
+        #expect(store.load().targetDisplayName == "External 27")
+
+        // Remove an unrelated key from backing store; diff-updating only fontScale must not rewrite targetDisplayName.
+        defaults.removeObject(forKey: SettingsKey.targetDisplayName.rawValue)
+        _ = store.update { $0.fontScale = .large }
+        #expect(defaults.string(forKey: SettingsKey.targetDisplayName.rawValue) == nil)
+        #expect(defaults.string(forKey: SettingsKey.fontScale.rawValue) == FontScaleOption.large.rawValue)
+
+        // External write triggers UserDefaults.didChangeNotification -> invalidates cache cleanly.
+        defaults.set("External 32", forKey: SettingsKey.targetDisplayName.rawValue)
+        NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: defaults)
+        #expect(store.load().targetDisplayName == "External 32")
+    }
 }

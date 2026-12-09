@@ -450,5 +450,77 @@ struct ParsingAndClassificationTests {
                 ) == .bot
             )
         }
+
+        // 6. Step 1: Human names containing "bot"/"hook" (Abbot, Talbot) and Korean [팀명] 홍길동 1:1 DM stay non-bot / DM
+        #expect(!NotificationClassifier.isBotLike(title: "플랫폼방", parsedSender: "Abbot", rawBody: "확인했습니다"))
+        #expect(!NotificationClassifier.isBotLike(title: "플랫폼방", parsedSender: "Talbot", rawBody: "확인했습니다"))
+        #expect(
+            NotificationClassifier.classify(
+                title: "[플랫폼팀] 홍길동",
+                rawBody: "점심 같이 드실래요?",
+                parsedSender: nil,
+                rule: MentionRule()
+            ) == .dm
+        )
+
+        // 7. Step 1: Structured cadence/webhook bodies & multi-word topic/tech group titles avoid false DM
+        for webhookBody in ["Daily-리포트", "Weekly_Summary", "Deploy-Prod", "Release-Alert"] {
+            let webhookNotif = NotificationClassifier.makeNotification(
+                recId: 14,
+                title: "AI 업무 공유",
+                subtitle: nil,
+                body: webhookBody,
+                deliveredDate: now,
+                isTest: false,
+                channelId: "9005",
+                rule: MentionRule()
+            )
+            #expect(webhookNotif.priority == .bot, "Expected .bot for webhook body '\(webhookBody)'")
+            #expect(NotificationClassifier.shouldEnrich(webhookNotif), "Expected shouldEnrich == true for webhook body '\(webhookBody)'")
+        }
+
+        // Speculative attachment enrichment on unknown hyphenated/CamelCase webhook candidates
+        let customWebhook = NotificationClassifier.makeNotification(
+            recId: 15,
+            title: "플랫폼운영센터 AI 운영환...",
+            subtitle: nil,
+            body: "커스텀-웹훅",
+            deliveredDate: now,
+            isTest: false,
+            channelId: "9006",
+            rule: MentionRule()
+        )
+        #expect(customWebhook.priority == .group)
+        #expect(NotificationClassifier.shouldEnrich(customWebhook))
+
+        for groupRoom in ["플랫폼운영센터 AI 운영환...", "클라우드 인프라 운영 현황", "AI 업무 공유"] {
+            let groupNotif = NotificationClassifier.makeNotification(
+                recId: 16,
+                title: groupRoom,
+                subtitle: nil,
+                body: "짧은 안내",
+                deliveredDate: now,
+                isTest: false,
+                channelId: "9007",
+                rule: MentionRule()
+            )
+            #expect(groupNotif.priority == .group, "Expected .group for title '\(groupRoom)'")
+        }
+
+        // Real 2-word English/Korean 1:1 DMs stay .dm and non-webhook short acks do not speculatively enrich
+        for (dmTitle, dmBody) in [("Alice Park", "확인"), ("김개발 (플랫폼팀)", "넵"), ("[플랫폼팀] 홍길동", "잠시 통화 가능할까요?")] {
+            let dmNotif = NotificationClassifier.makeNotification(
+                recId: 17,
+                title: dmTitle,
+                subtitle: nil,
+                body: dmBody,
+                deliveredDate: now,
+                isTest: false,
+                channelId: "9008",
+                rule: MentionRule()
+            )
+            #expect(dmNotif.priority == .dm, "Expected .dm for '\(dmTitle)' / '\(dmBody)'")
+            #expect(!NotificationClassifier.shouldEnrich(dmNotif))
+        }
     }
 }

@@ -6,11 +6,13 @@ public struct SemanticVersion: Comparable, Equatable, Sendable {
     public let major: Int
     public let minor: Int
     public let patch: Int
+    public let prerelease: String?
 
-    public init(major: Int, minor: Int, patch: Int) {
+    public init(major: Int, minor: Int, patch: Int, prerelease: String? = nil) {
         self.major = max(0, major)
         self.minor = max(0, minor)
         self.patch = max(0, patch)
+        self.prerelease = prerelease
     }
 
     public init?(parsing raw: String) {
@@ -18,11 +20,16 @@ public struct SemanticVersion: Comparable, Equatable, Sendable {
         if cleaned.hasPrefix("v") || cleaned.hasPrefix("V") {
             cleaned.removeFirst()
         }
-        if let dashIdx = cleaned.firstIndex(of: "-") {
-            cleaned = String(cleaned[..<dashIdx])
-        }
         if let plusIdx = cleaned.firstIndex(of: "+") {
             cleaned = String(cleaned[..<plusIdx])
+        }
+        var prereleaseTag: String?
+        if let dashIdx = cleaned.firstIndex(of: "-") {
+            let tag = String(cleaned[cleaned.index(after: dashIdx)...]).trimmingCharacters(in: .whitespaces)
+            if !tag.isEmpty {
+                prereleaseTag = tag
+            }
+            cleaned = String(cleaned[..<dashIdx])
         }
         let parts = cleaned.split(separator: ".", omittingEmptySubsequences: false)
         guard !parts.isEmpty, parts.count <= 3 else { return nil }
@@ -34,12 +41,23 @@ public struct SemanticVersion: Comparable, Equatable, Sendable {
         self.major = nums[0]
         self.minor = nums.count > 1 ? nums[1] : 0
         self.patch = nums.count > 2 ? nums[2] : 0
+        self.prerelease = prereleaseTag
     }
 
     public static func < (lhs: SemanticVersion, rhs: SemanticVersion) -> Bool {
         if lhs.major != rhs.major { return lhs.major < rhs.major }
         if lhs.minor != rhs.minor { return lhs.minor < rhs.minor }
-        return lhs.patch < rhs.patch
+        if lhs.patch != rhs.patch { return lhs.patch < rhs.patch }
+        switch (lhs.prerelease, rhs.prerelease) {
+        case (.some, .none):
+            return true
+        case (.none, .some):
+            return false
+        case (.some(let lPre), .some(let rPre)):
+            return lPre.localizedStandardCompare(rPre) == .orderedAscending
+        case (.none, .none):
+            return false
+        }
     }
 }
 
@@ -252,6 +270,9 @@ public enum AppUpdatePolicy {
             var listedFile = String(parts[1]).trimmingCharacters(in: .whitespaces)
             if listedFile.hasPrefix("*") {
                 listedFile.removeFirst()
+            }
+            if listedFile.hasPrefix("./") {
+                listedFile.removeFirst(2)
             }
             guard listedFile == filename else { continue }
             guard hash.count == 64,

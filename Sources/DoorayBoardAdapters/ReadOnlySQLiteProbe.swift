@@ -44,6 +44,7 @@ public enum ReadOnlySQLiteProbe {
             return nil
         }
         defer { sqlite3_close(sourceDB) }
+        sqlite3_busy_timeout(sourceDB, 500)
 
         var memoryDB: OpaquePointer?
         guard sqlite3_open(":memory:", &memoryDB) == SQLITE_OK, let memoryDB else {

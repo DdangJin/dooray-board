@@ -38,6 +38,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
     private let notificationFactory: NotificationFactory
 
     private let watchQueue = DispatchQueue(label: "io.github.ddangjin.dooray-board.watcher", qos: .utility)
+    private let watchQueueKey = DispatchSpecificKey<Bool>()
     private lazy var dirMonitor = DirectoryEventMonitor(
         path: dbDirPath,
         queue: watchQueue,
@@ -46,6 +47,13 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         },
         onOpenFailure: { [weak self] err in
             self?.logger?.log("[watcher] unable to open db2 dir for kqueue watch (errno=\(err)); relying on timer polling")
+        }
+    )
+    private lazy var walMonitor = FileEventMonitor(
+        path: walPath,
+        queue: watchQueue,
+        onEvent: { [weak self] in
+            self?.handleDirectoryEvent()
         }
     )
 
@@ -60,6 +68,8 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
     private var shouldEmitOnFirstInit = false
     private var appId: Int64?
     private var lastSeenRecId: Int64 = 0
+    private let settingsStore: (any SettingsStorePort)?
+    private var currentBatchMentionRule: MentionRule?
 
     private let maxRecentNotifications = 20
     private let statusLock = NSLock()
@@ -114,20 +124,29 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         self.clock = clock
         self.logger = logger
         self.callbackQueue = callbackQueue
-        self.notificationFactory = notificationFactory ?? { recId, title, subtitle, body, deliveredDate in
-            let rule = settingsStore?.load().mentionRule ?? MentionRule()
-            return NotificationClassifier.makeNotification(
-                recId: recId,
-                title: title,
-                subtitle: subtitle,
-                body: body,
-                deliveredDate: deliveredDate,
-                isTest: false,
-                rule: rule
-            )
+        self.settingsStore = settingsStore
+        self.watchQueue.setSpecific(key: watchQueueKey, value: true)
+        if let notificationFactory {
+            self.notificationFactory = notificationFactory
+        } else {
+            self.notificationFactory = { recId, title, subtitle, body, deliveredDate in
+                let rule = settingsStore?.load().mentionRule ?? MentionRule()
+                return NotificationClassifier.makeNotification(
+                    recId: recId,
+                    title: title,
+                    subtitle: subtitle,
+                    body: body,
+                    deliveredDate: deliveredDate,
+                    isTest: false,
+                    rule: rule
+                )
+            }
         }
+        self.usesCustomFactory = (notificationFactory != nil)
         self.scheduler = scheduler ?? DispatchScheduler(queue: watchQueue)
     }
+
+    private let usesCustomFactory: Bool
 
     deinit {
         stopLocked()
@@ -150,6 +169,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             self.lastRetryDate = self.clock.now()
             self.checkNow(force: true)
             self.dirMonitor.start()
+            self.walMonitor.start()
             self.schedulePollTimerLocked()
         }
     }
@@ -164,6 +184,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         isRunning = false
         pollToken?.cancel()
         pollToken = nil
+        walMonitor.stop()
         dirMonitor.stop()
     }
 
@@ -234,11 +255,15 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         pollToken?.cancel()
         pollToken = nil
         guard isRunning else { return }
-        let interval: TimeInterval = isDisplaySleeping ? 3.0 : (isLowPowerMode ? 2.0 : 0.5)
+        let interval: TimeInterval = isDisplaySleeping ? 6.0 : (isLowPowerMode ? 4.0 : 2.0)
         pollToken = scheduler.scheduleRepeating(interval: interval) { [weak self] in
             guard let self else { return }
-            self.watchQueue.async { [weak self] in
-                self?.timerTick()
+            if DispatchQueue.getSpecific(key: self.watchQueueKey) == true {
+                self.timerTick()
+            } else {
+                self.watchQueue.async { [weak self] in
+                    self?.timerTick()
+                }
             }
         }
     }
@@ -256,6 +281,9 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         if !dirMonitor.isWatching {
             dirMonitor.ensureWatching()
         }
+        if !walMonitor.isWatching {
+            walMonitor.ensureWatching()
+        }
         checkNow(force: false)
     }
 
@@ -267,6 +295,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
                 initialized = false
                 shouldEmitOnFirstInit = true
                 lastSeenRecId = 0
+                walMonitor.reset()
                 logger?.log("[watcher] DB inode changed (\(lastDbInode) -> \(sig.db.inode)); re-resolving app_id")
             }
             lastDbInode = sig.db.inode
@@ -475,6 +504,8 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_int64(stmt, 1, appId)
         sqlite3_bind_int64(stmt, 2, Int64(limit))
+        currentBatchMentionRule = usesCustomFactory ? nil : (settingsStore?.load().mentionRule ?? MentionRule())
+        defer { currentBatchMentionRule = nil }
         var results: [DoorayNotification] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
             if let item = parseNotificationRow(stmt: stmt) {
@@ -489,7 +520,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         appId: Int64,
         afterRecId: Int64
     ) -> Result<(items: [DoorayNotification], highestRecId: Int64), SQLiteQueryError> {
-        let sql = "SELECT rec_id, delivered_date, data FROM record WHERE app_id = ? AND rec_id > ? ORDER BY rec_id ASC"
+        let sql = "SELECT rec_id, delivered_date, data FROM record WHERE app_id = ? AND rec_id > ? ORDER BY rec_id DESC LIMIT 20"
         var stmt: OpaquePointer?
         let prepRC = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
         guard prepRC == SQLITE_OK, let stmt else {
@@ -499,6 +530,9 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
 
         sqlite3_bind_int64(stmt, 1, appId)
         sqlite3_bind_int64(stmt, 2, afterRecId)
+
+        currentBatchMentionRule = usesCustomFactory ? nil : (settingsStore?.load().mentionRule ?? MentionRule())
+        defer { currentBatchMentionRule = nil }
 
         var results: [DoorayNotification] = []
         var highestRecId = afterRecId
@@ -516,6 +550,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
                 return .failure(.code(stepRC, String(cString: sqlite3_errmsg(db))))
             }
         }
+        results.reverse()
         return .success((items: results, highestRecId: highestRecId))
     }
 
@@ -529,7 +564,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         }
         let blobLen = Int(sqlite3_column_bytes(stmt, 2))
         guard blobLen > 0 else { return nil }
-        let data = Data(bytes: blobPtr, count: blobLen)
+        let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: blobPtr), count: blobLen, deallocator: .none)
 
         do {
             guard let plist = try PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
@@ -542,6 +577,17 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             let subtitle = (rawSubtitle?.isEmpty == false) ? rawSubtitle : nil
             let body = (req["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
+            if !usesCustomFactory, let rule = currentBatchMentionRule {
+                return NotificationClassifier.makeNotification(
+                    recId: recId,
+                    title: title,
+                    subtitle: subtitle,
+                    body: body,
+                    deliveredDate: deliveredDate,
+                    isTest: false,
+                    rule: rule
+                )
+            }
             return notificationFactory(recId, title, subtitle, body, deliveredDate)
         } catch {
             logger?.log("[watcher] plist parse failed for rec_id=\(recId): \(error)")

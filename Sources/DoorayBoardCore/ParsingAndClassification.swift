@@ -23,6 +23,8 @@ public enum MessageParser {
 
     private static let disallowedSenderChars = CharacterSet(charactersIn: "?!,;\"'\t[]")
     private static let disallowedDoorayBotSenderChars = CharacterSet(charactersIn: "?,;\"'\t[]")
+    private static let leadingDisallowedSenderChars = CharacterSet.decimalDigits.union(CharacterSet(charactersIn: "-•@#*[>/"))
+    private static let digitsAndColonsChars = CharacterSet(charactersIn: "0123456789:")
 
     public static func parse(body: String) -> (sender: String?, cleanBody: String) {
         let normalizedBody = DoorayTextNormalizer.normalizeMentions(body)
@@ -74,8 +76,7 @@ public enum MessageParser {
         let candidate = String(firstLine[..<colonRange.lowerBound]).trimmingCharacters(in: .whitespaces)
         guard !candidate.isEmpty, candidate.count <= 30 else { return nil }
         if let firstScalar = candidate.unicodeScalars.first {
-            let leadingDisallowed = CharacterSet.decimalDigits.union(CharacterSet(charactersIn: "-•@#*[>/"))
-            if leadingDisallowed.contains(firstScalar) {
+            if leadingDisallowedSenderChars.contains(firstScalar) {
                 return nil
             }
         }
@@ -88,8 +89,7 @@ public enum MessageParser {
             return nil
         }
         // Avoid clock timestamps like "14:00: ..."
-        let digitsAndColons = CharacterSet(charactersIn: "0123456789:")
-        if candidate.unicodeScalars.allSatisfy({ digitsAndColons.contains($0) }) {
+        if candidate.unicodeScalars.allSatisfy({ digitsAndColonsChars.contains($0) }) {
             return nil
         }
         let remainder = String(firstLine[colonRange.upperBound...])
@@ -136,7 +136,55 @@ public struct MentionHighlighter: MentionRangeMatching, Sendable {
             }
         }
 
-        return ranges
+        guard ranges.count > 1 else { return ranges }
+        ranges.sort { lhs, rhs in
+            if lhs.utf16Location != rhs.utf16Location {
+                return lhs.utf16Location < rhs.utf16Location
+            }
+            return lhs.utf16Length > rhs.utf16Length
+        }
+        var merged: [TextRange] = []
+        merged.reserveCapacity(ranges.count)
+        for current in ranges {
+            if let last = merged.last {
+                let lastEnd = last.utf16Location + last.utf16Length
+                let currentEnd = current.utf16Location + current.utf16Length
+                if current.utf16Location <= lastEnd {
+                    let combinedEnd = max(lastEnd, currentEnd)
+                    merged[merged.count - 1] = TextRange(
+                        utf16Location: last.utf16Location,
+                        utf16Length: combinedEnd - last.utf16Location
+                    )
+                    continue
+                }
+            }
+            merged.append(current)
+        }
+        return merged
+    }
+
+    public static func containsMatch(in text: String, rule: MentionRule) -> Bool {
+        guard !text.isEmpty else { return false }
+        for kw in rule.keywords {
+            let trimmed = kw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if text.range(of: trimmed, options: [.caseInsensitive]) != nil {
+                return true
+            }
+        }
+        if rule.includeChannelMention {
+            for token in ["@channel", "@all"] {
+                var searchStart = text.startIndex
+                while searchStart < text.endIndex,
+                      let found = text.range(of: token, options: [.caseInsensitive], range: searchStart..<text.endIndex) {
+                    if isTokenBoundary(text, range: found) {
+                        return true
+                    }
+                    searchStart = found.upperBound
+                }
+            }
+        }
+        return false
     }
 
     private static func isEmailOrWordScalar(_ scalar: UnicodeScalar) -> Bool {
@@ -223,7 +271,58 @@ public enum NotificationClassifier {
     ]
 
     private static let nonBotSuffixWords: Set<String> = [
-        "robot", "reboot", "about",
+        "robot", "reboot", "about", "abbot", "talbot",
+    ]
+
+    private static let webhookPrefixTokens: Set<String> = [
+        "daily", "weekly", "monthly", "hourly", "cron", "batch", "digest",
+        "scheduler", "deploy", "release", "pipeline", "healthcheck",
+        "ci", "cd", "sync", "auto", "report", "status", "summary",
+    ]
+
+    private static let webhookSuffixTokens: Set<String> = [
+        "report", "digest", "summary", "check", "sync", "cron", "job", "pipeline",
+        "리포트", "요약", "체크", "알림", "알람", "배치",
+    ]
+
+    private static let webhookDelimiterChars = CharacterSet(charactersIn: "-_ \t")
+    private static let titleTokenDelimiters = CharacterSet(charactersIn: " \t-_/[]( )")
+    private static let standaloneBotTokenDelimiters = CharacterSet(charactersIn: " \t-_/( )")
+    private static let conversationalPunctuation = CharacterSet(charactersIn: "?~,;\"'…。")
+
+    private static let groupRoomTopicMarkers: [String] = [
+        "센터", "운영환경", "운영", "본부", "스터디", "프로젝트",
+        "위원회", "협의체", "현황", "리포트", "브리핑", "점검", "장애", "공지",
+    ]
+
+    private static let groupRoomTechTokens: Set<String> = [
+        "ai", "qa", "sre", "devops", "tf", "tft",
+    ]
+
+    private static let dmShortAckWords: Set<String> = [
+        "확인", "넵", "네", "예", "ㅇㅋ", "ok", "okay", "yes", "no",
+        "감사", "고맙", "알겠", "안녕", "점심", "수고", "죄송", "잠시만",
+    ]
+
+    private static let groupSystemMarkers: [String] = [
+        "님이 대화방에 ",
+        "님이 대화방에서 ",
+        "님을 초대했습니다",
+        "님이 초대되었습니다",
+        "대화방 이름을 변경",
+        "님이 나갔습니다",
+        "님이 퇴장했습니다",
+        "님이 입장했습니다",
+        "대화방 공지를 등록",
+        "공지를 등록했습니다",
+        "투표를 생성했습니다",
+        "투표가 종료되었습니다",
+        "대화방 설명을 변경",
+    ]
+
+    private static let groupRoomMarkers: [String] = [
+        "대화방", "알림방", "알람방", "공지방", "배포방", "대응방",
+        "운영방", "개발방", "작업방", "단체방", "단톡방", "프로젝트방",
     ]
 
     private static let koreanConversationalEndings: [String] = [
@@ -232,7 +331,7 @@ public enum NotificationClassifier {
     ]
 
     public static func containsMentionKeyword(in text: String, rule: MentionRule) -> Bool {
-        !MentionHighlighter.matchRanges(in: text, rule: rule).isEmpty
+        MentionHighlighter.containsMatch(in: text, rule: rule)
     }
 
     public static func isBotLike(title: String, parsedSender: String?, rawBody: String? = nil) -> Bool {
@@ -247,12 +346,23 @@ public enum NotificationClassifier {
             if botSenderKeywords.contains(where: { lowerSender == $0 || lowerSender.contains($0) }) {
                 return true
             }
-            if lowerSender.contains("bot") || lowerSender.contains("봇") || lowerSender.contains("알리미")
+            if lowerSender.contains("봇") || lowerSender.contains("알리미")
                 || lowerSender.contains("alarm") || lowerSender.contains("alert")
-                || lowerSender.contains("notify") || lowerSender.contains("hook") {
+                || lowerSender.contains("notify") {
                 return true
             }
-            return false
+            let senderTokens = lowerSender
+                .components(separatedBy: standaloneBotTokenDelimiters)
+                .filter { !$0.isEmpty }
+            return senderTokens.contains { token in
+                if token == "bot" || token == "hook" || token == "webhook" {
+                    return true
+                }
+                if token.count >= 4 && token.hasSuffix("bot") && !nonBotSuffixWords.contains(token) {
+                    return true
+                }
+                return false
+            }
         }
         if let rawBody, isStandaloneBotSenderBody(rawBody) {
             return true
@@ -265,7 +375,7 @@ public enum NotificationClassifier {
             return true
         }
         let titleTokens = lowerTitle
-            .components(separatedBy: CharacterSet(charactersIn: " \t-_/[]( )"))
+            .components(separatedBy: titleTokenDelimiters)
             .filter { !$0.isEmpty }
         return titleTokens.contains { $0 == "monitor" || $0 == "bot" || $0 == "봇" }
     }
@@ -283,7 +393,6 @@ public enum NotificationClassifier {
         guard (1...4).contains(words.count) else { return false }
 
         let lower = trimmed.lowercased()
-        let conversationalPunctuation = CharacterSet(charactersIn: "?~,;\"'…。")
         if trimmed.unicodeScalars.contains(where: { conversationalPunctuation.contains($0) }) {
             return false
         }
@@ -297,13 +406,25 @@ public enum NotificationClassifier {
             return true
         }
 
+        if trimmed.contains("-") || trimmed.contains("_") {
+            let delimTokens = lower
+                .components(separatedBy: webhookDelimiterChars)
+                .filter { !$0.isEmpty }
+            if let first = delimTokens.first, webhookPrefixTokens.contains(first) {
+                return true
+            }
+            if let last = delimTokens.last, webhookSuffixTokens.contains(last) {
+                return true
+            }
+        }
+
         // Single all-lowercase pure ASCII word (e.g. "monitor", "github", "alert") is usually casual DM text.
         if words.count == 1 && trimmed.unicodeScalars.allSatisfy({ $0.value >= 97 && $0.value <= 122 }) {
             return false
         }
 
         let tokens = lower
-            .components(separatedBy: CharacterSet(charactersIn: " \t-_/( )"))
+            .components(separatedBy: standaloneBotTokenDelimiters)
             .filter { !$0.isEmpty }
         return tokens.contains { token in
             if standaloneBotTokens.contains(token) {
@@ -343,22 +464,7 @@ public enum NotificationClassifier {
     }
 
     public static func isGroupSystemMessage(_ body: String) -> Bool {
-        let markers = [
-            "님이 대화방에 ",
-            "님이 대화방에서 ",
-            "님을 초대했습니다",
-            "님이 초대되었습니다",
-            "대화방 이름을 변경",
-            "님이 나갔습니다",
-            "님이 퇴장했습니다",
-            "님이 입장했습니다",
-            "대화방 공지를 등록",
-            "공지를 등록했습니다",
-            "투표를 생성했습니다",
-            "투표가 종료되었습니다",
-            "대화방 설명을 변경",
-        ]
-        return markers.contains { body.contains($0) }
+        groupSystemMarkers.contains { body.contains($0) }
     }
 
     private static func isGroupRoomTitle(_ title: String) -> Bool {
@@ -369,18 +475,105 @@ public enum NotificationClassifier {
         if ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: stripped) != nil {
             return true
         }
-        if stripped.hasPrefix("[") && stripped.contains("]") {
+        var analysisTitle = stripped
+        if stripped.hasPrefix("["), let closeIdx = stripped.range(of: "] ") {
+            let afterBracket = stripped[closeIdx.upperBound...].trimmingCharacters(in: .whitespaces)
+            // Treat "[팀] 백엔드 운영" as a group room while keeping "[플랫폼팀] 홍길동" 1:1 DMs as DM.
+            if afterBracket.contains(" ") || afterBracket.count > 5 {
+                return true
+            }
+            analysisTitle = String(afterBracket)
+        }
+        if let parenRange = analysisTitle.range(of: " (", options: .backwards), analysisTitle.hasSuffix(")") {
+            analysisTitle = String(analysisTitle[..<parenRange.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let words = analysisTitle.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+        if words.count >= 3 {
             return true
         }
-        let roomMarkers = [
-            "대화방", "알림방", "알람방", "공지방", "배포방", "대응방",
-            "운영방", "개발방", "작업방", "단체방", "단톡방", "프로젝트방",
-        ]
-        if roomMarkers.contains(where: { stripped.contains($0) }) {
+        if words.count >= 2 {
+            let lowerAnalysis = analysisTitle.lowercased()
+            if groupRoomTopicMarkers.contains(where: { lowerAnalysis.contains($0) }) {
+                return true
+            }
+            if words.contains(where: { groupRoomTechTokens.contains($0.lowercased()) }) {
+                return true
+            }
+        }
+        if groupRoomMarkers.contains(where: { stripped.contains($0) }) {
             return true
         }
         if stripped.count > 2 && (stripped.hasSuffix("채널") || stripped.contains(" 채널")) {
             return true
+        }
+        return false
+    }
+
+    private static func hasNonConversationalSingleLineShape(_ trimmed: String, maxLength: Int) -> Bool {
+        guard trimmed.count >= 2,
+              trimmed.count <= maxLength,
+              !trimmed.contains("\n"),
+              !trimmed.contains("\r") else {
+            return false
+        }
+        let words = trimmed.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+        guard (1...4).contains(words.count) else { return false }
+        if trimmed.unicodeScalars.contains(where: { conversationalPunctuation.contains($0) }) {
+            return false
+        }
+        if trimmed.hasSuffix(".") {
+            return false
+        }
+        let lower = trimmed.lowercased()
+        if trimmed.contains("!") && !lower.hasPrefix("dooray!") {
+            return false
+        }
+        if koreanConversationalEndings.contains(where: { lower.hasSuffix($0) }) {
+            return false
+        }
+        if dmShortAckWords.contains(lower) {
+            return false
+        }
+        return true
+    }
+
+    public static func isStandaloneWebhookBroadcastCandidate(_ rawBody: String) -> Bool {
+        let trimmed = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 3,
+              hasNonConversationalSingleLineShape(trimmed, maxLength: 40) else {
+            return false
+        }
+        return true
+    }
+
+    public static func looksLikeAttachmentOnlyWebhookCandidate(_ rawBody: String) -> Bool {
+        let trimmed = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard hasNonConversationalSingleLineShape(trimmed, maxLength: 40) else {
+            return false
+        }
+        let words = trimmed.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+        if trimmed.contains("-") || trimmed.contains("_") || trimmed.contains("/") || trimmed.contains("[") || trimmed.contains("]") {
+            return true
+        }
+        let hasAsciiLetter = trimmed.unicodeScalars.contains {
+            ($0.value >= 65 && $0.value <= 90) || ($0.value >= 97 && $0.value <= 122)
+        }
+        let hasKoreanHangul = trimmed.unicodeScalars.contains {
+            ($0.value >= 0xAC00 && $0.value <= 0xD7AF) || ($0.value >= 0x3131 && $0.value <= 0x318E)
+        }
+        if hasAsciiLetter && hasKoreanHangul && words.count <= 2 {
+            return true
+        }
+        if trimmed.count >= 5 {
+            let scalars = Array(trimmed.unicodeScalars)
+            for idx in 1..<scalars.count {
+                let prev = scalars[idx - 1].value
+                let curr = scalars[idx].value
+                if prev >= 97 && prev <= 122 && curr >= 65 && curr <= 90 {
+                    return true
+                }
+            }
         }
         return false
     }
@@ -432,7 +625,11 @@ public enum NotificationClassifier {
               DeepLinkValidator.isStrictAsciiDigits(notification.channelId) else {
             return false
         }
-        return notification.priority == .bot || isBotLike(title: notification.title, parsedSender: notification.sender, rawBody: notification.cleanBody)
+        if notification.priority == .bot
+            || isBotLike(title: notification.title, parsedSender: notification.sender, rawBody: notification.cleanBody) {
+            return true
+        }
+        return notification.sender == nil && looksLikeAttachmentOnlyWebhookCandidate(notification.cleanBody)
     }
 }
 
@@ -589,11 +786,21 @@ public enum ChannelTitleMatcher {
         if let exact = titleToChannelId[title] {
             return exact
         }
-        let normMatches = titleToChannelId.keys.filter { isExactNormalizedMatch(title, $0) }
+        let normTitle = normalize(title)
+        guard !normTitle.isEmpty else { return nil }
+        let titleInfo = stripTenantInfo(from: normTitle)
+        let titleUTF16Count = title.utf16.count
+
+        let normMatches = titleToChannelId.keys.filter { key in
+            isExactNormalizedMatch(normA: normTitle, infoA: titleInfo, rhs: key)
+        }
         if let best = bestKey(from: normMatches, lastSeenAt: lastSeenAt) {
             return titleToChannelId[best]
         }
-        let prefixMatches = titleToChannelId.keys.filter { isTruncatedPrefixMatch(title, $0) }
+        let prefixMatches = titleToChannelId.keys.filter { key in
+            guard max(titleUTF16Count, key.utf16.count) > 120 else { return false }
+            return isTruncatedPrefixMatch(rawA: title, normA: normTitle, infoA: titleInfo, rhs: key)
+        }
         if let best = bestKey(from: prefixMatches, lastSeenAt: lastSeenAt) {
             return titleToChannelId[best]
         }
@@ -602,10 +809,19 @@ public enum ChannelTitleMatcher {
 
     private static func isExactNormalizedMatch(_ lhs: String, _ rhs: String) -> Bool {
         let normA = normalize(lhs)
-        let normB = normalize(rhs)
-        guard !normA.isEmpty, !normB.isEmpty else { return false }
-        if normA == normB { return true }
+        guard !normA.isEmpty else { return false }
         let infoA = stripTenantInfo(from: normA)
+        return isExactNormalizedMatch(normA: normA, infoA: infoA, rhs: rhs)
+    }
+
+    private static func isExactNormalizedMatch(
+        normA: String,
+        infoA: (stripped: String, hadPrefix: Bool),
+        rhs: String
+    ) -> Bool {
+        let normB = normalize(rhs)
+        guard !normB.isEmpty else { return false }
+        if normA == normB { return true }
         let infoB = stripTenantInfo(from: normB)
         // Prevent cross-tenant collisions when both sides carry distinct [TENANT] prefixes.
         guard !(infoA.hadPrefix && infoB.hadPrefix) else { return false }
@@ -613,12 +829,25 @@ public enum ChannelTitleMatcher {
     }
 
     private static func isTruncatedPrefixMatch(_ lhs: String, _ rhs: String) -> Bool {
+        guard max(lhs.utf16.count, rhs.utf16.count) > 120 else { return false }
         let normA = normalize(lhs)
+        guard !normA.isEmpty else { return false }
+        let infoA = stripTenantInfo(from: normA)
+        return isTruncatedPrefixMatch(rawA: lhs, normA: normA, infoA: infoA, rhs: rhs)
+    }
+
+    private static func isTruncatedPrefixMatch(
+        rawA: String,
+        normA: String,
+        infoA: (stripped: String, hadPrefix: Bool),
+        rhs: String
+    ) -> Bool {
+        let maxOriginalRawLen = max(rawA.utf16.count, rhs.utf16.count)
+        guard maxOriginalRawLen > 120 else { return false }
         let normB = normalize(rhs)
-        guard !normA.isEmpty, !normB.isEmpty else { return false }
-        let maxOriginalRawLen = max(lhs.utf16.count, rhs.utf16.count)
+        guard !normB.isEmpty else { return false }
         if isPairTruncatedPrefix(
-            rawA: lhs,
+            rawA: rawA,
             normA: normA,
             rawB: rhs,
             normB: normB,
@@ -626,10 +855,9 @@ public enum ChannelTitleMatcher {
         ) {
             return true
         }
-        let infoA = stripTenantInfo(from: normA)
         let infoB = stripTenantInfo(from: normB)
         guard !(infoA.hadPrefix && infoB.hadPrefix) else { return false }
-        let strippedRawA = stripTenantInfo(from: lhs).stripped
+        let strippedRawA = stripTenantInfo(from: rawA).stripped
         let strippedRawB = stripTenantInfo(from: rhs).stripped
         return isPairTruncatedPrefix(
             rawA: strippedRawA,

@@ -7,6 +7,22 @@ extension BoardEngine {
         _snapshot.displayMode == .dedicatedBoard ? _snapshot.cards.count : bannerNotifications.count
     }
 
+    func isTitleHiddenLocked(_ title: String, in hiddenTitles: Set<String>) -> Bool {
+        guard !hiddenTitles.isEmpty else { return false }
+        if hiddenTitles.contains(title) { return true }
+        return hiddenTitles.contains { ChannelTitleMatcher.titlesMatch($0, title) }
+    }
+
+    func recordFailedSummaryLocked(_ fingerprint: String) {
+        guard !failedSummaryFingerprints.contains(fingerprint) else { return }
+        if failedSummaryFingerprints.count >= 100, !failedSummaryFingerprintOrder.isEmpty {
+            let oldest = failedSummaryFingerprintOrder.removeFirst()
+            failedSummaryFingerprints.remove(oldest)
+        }
+        failedSummaryFingerprints.insert(fingerprint)
+        failedSummaryFingerprintOrder.append(fingerprint)
+    }
+
     func resolveChannelIdIfMissingLocked(_ notification: DoorayNotification, settings: SettingsSnapshot) -> DoorayNotification {
         var copy = notification
         if copy.channelId == nil {
@@ -106,7 +122,11 @@ extension BoardEngine {
                     _snapshot.cards[i].summaryText = nil
                     changedAny = true
                 }
-                if !inFlightSummaryFingerprints.contains(fp) {
+                if !inFlightSummaryFingerprints.contains(fp) && !failedSummaryFingerprints.contains(fp) {
+                    if _snapshot.cards[i].isSummarizing {
+                        _snapshot.cards[i].isSummarizing = false
+                        changedAny = true
+                    }
                     inFlightSummaryFingerprints.insert(fp)
                     effects.append(.requestCardSummary(card: _snapshot.cards[i], fingerprint: fp))
                 }
@@ -178,7 +198,7 @@ extension BoardEngine {
                 item.attachment = cachedAtt
             }
             item = reclassifyNotification(item, rule: settings.mentionRule)
-            if settings.hiddenChannelTitles.contains(item.title) { continue }
+            if isTitleHiddenLocked(item.title, in: settings.hiddenChannelTitles) { continue }
             if settings.filterMode == .dmAndMentionOnly && !item.priority.isHighPriority { continue }
 
             let alreadyExists = _snapshot.recentNotifications.contains { existing in
@@ -308,6 +328,8 @@ extension BoardEngine {
             }
             _snapshot.cards[existingIdx].messages.sort { $0.deliveredDate > $1.deliveredDate }
             if _snapshot.cards[existingIdx].messages.count > maxMessagesPerCard {
+                let overflow = _snapshot.cards[existingIdx].messages.count - maxMessagesPerCard
+                _snapshot.cards[existingIdx].overflowMessageCount += overflow
                 _snapshot.cards[existingIdx].messages = Array(_snapshot.cards[existingIdx].messages.prefix(maxMessagesPerCard))
             }
             if _snapshot.cards[existingIdx].messages.first?.id == incoming.id {
@@ -389,7 +411,10 @@ extension BoardEngine {
             }
         }
         target.messages.sort { $0.deliveredDate > $1.deliveredDate }
+        target.overflowMessageCount += source.overflowMessageCount
         if target.messages.count > maxMessagesPerCard {
+            let overflow = target.messages.count - maxMessagesPerCard
+            target.overflowMessageCount += overflow
             target.messages = Array(target.messages.prefix(maxMessagesPerCard))
         }
         if (target.channelId == nil || target.channelId?.isEmpty == true), let chId = source.channelId, !chId.isEmpty {
@@ -417,6 +442,7 @@ extension BoardEngine {
         }
         if notification.priority == .dm {
             notification.priority = .bot
+            recordChannelTypeObservationLocked(notification)
         }
         return false
     }
@@ -490,10 +516,29 @@ extension BoardEngine {
             let combined = [att.title ?? "", att.text ?? ""].joined(separator: "\n")
             if NotificationClassifier.containsMentionKeyword(in: combined, rule: rule) {
                 prio = .mention
+            } else if prio == .dm {
+                prio = .bot
             }
         }
         updated.priority = prio
         return applyLearnedNonDMClassificationLocked(updated)
+    }
+
+    func markKnownNonDMLocked(channelId: String?, title: String) {
+        let normTitle = ChannelTitleMatcher.normalize(title)
+        let chId = (channelId?.isEmpty == false) ? channelId : nil
+        if let chId {
+            if knownNonDMChannelIds.count >= 500 {
+                knownNonDMChannelIds.removeAll()
+            }
+            knownNonDMChannelIds.insert(chId)
+        }
+        if !normTitle.isEmpty {
+            if knownNonDMChannelTitles.count >= 500 {
+                knownNonDMChannelTitles.removeAll()
+            }
+            knownNonDMChannelTitles.insert(normTitle)
+        }
     }
 
     func recordChannelTypeObservationLocked(_ item: DoorayNotification) {
@@ -501,34 +546,154 @@ extension BoardEngine {
         let normTitle = ChannelTitleMatcher.normalize(item.title)
         let chId = (item.channelId?.isEmpty == false) ? item.channelId : nil
 
-        func markKnownNonDM() {
-            if let chId {
-                if knownNonDMChannelIds.count >= 500 {
-                    knownNonDMChannelIds.removeAll()
-                }
-                knownNonDMChannelIds.insert(chId)
-            }
-            if !normTitle.isEmpty {
-                if knownNonDMChannelTitles.count >= 500 {
-                    knownNonDMChannelTitles.removeAll()
-                }
-                knownNonDMChannelTitles.insert(normTitle)
-            }
-        }
-
         if item.priority == .bot || NotificationClassifier.isGroupSystemMessage(item.cleanBody) {
-            markKnownNonDM()
+            markKnownNonDMLocked(channelId: chId, title: item.title)
             return
         }
 
         if let sender = item.sender?.trimmingCharacters(in: .whitespacesAndNewlines), !sender.isEmpty {
+            let alreadyKnownById = chId.map { knownNonDMChannelIds.contains($0) } ?? false
+            let alreadyKnownByTitle = !normTitle.isEmpty && knownNonDMChannelTitles.contains(normTitle)
+            if alreadyKnownById || alreadyKnownByTitle {
+                return
+            }
             let key = chId.map { "id:\($0)" } ?? "title:\(normTitle)"
             if observedSendersByChannelKey[key] == nil && observedSendersByChannelKey.count >= 500 {
                 observedSendersByChannelKey.removeAll()
             }
             observedSendersByChannelKey[key, default: []].insert(sender)
             if (observedSendersByChannelKey[key]?.count ?? 0) >= 2 {
-                markKnownNonDM()
+                markKnownNonDMLocked(channelId: chId, title: item.title)
+                observedSendersByChannelKey.removeValue(forKey: key)
+            }
+        }
+    }
+
+    func detectAndLearnBroadcastBotLocked(
+        _ item: inout DoorayNotification,
+        now: Date,
+        enrichmentRequests: inout [(DoorayNotification, String)],
+        updatedBannerNotifications: inout [DoorayNotification],
+        boardDirty: inout Bool
+    ) {
+        guard !item.isTest,
+              item.sender == nil,
+              NotificationClassifier.isStandaloneWebhookBroadcastCandidate(item.cleanBody) else {
+            return
+        }
+        let body = item.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normTitle = ChannelTitleMatcher.normalize(item.title)
+        let chId = (item.channelId?.isEmpty == false) ? item.channelId : nil
+        let channelKey = chId.map { "id:\($0)" } ?? "title:\(normTitle)"
+
+        recentStandaloneBodies.removeAll { now.timeIntervalSince($0.date) > 300.0 }
+
+        let matchingPrior = recentStandaloneBodies.filter { obs in
+            obs.body == body && obs.channelKey != channelKey
+        }
+        if !matchingPrior.isEmpty {
+            if item.priority == .dm || item.priority == .group {
+                item.priority = .bot
+            }
+            markKnownNonDMLocked(channelId: chId, title: item.title)
+
+            let priorIds = Set(matchingPrior.map(\.notificationId))
+            for obs in matchingPrior {
+                markKnownNonDMLocked(channelId: obs.channelId, title: obs.title)
+            }
+            downgradeBroadcastNotificationsLocked(
+                matchingIds: priorIds,
+                enrichmentRequests: &enrichmentRequests,
+                updatedBannerNotifications: &updatedBannerNotifications,
+                boardDirty: &boardDirty
+            )
+        }
+
+        if !recentStandaloneBodies.contains(where: { $0.body == body && $0.channelKey == channelKey && $0.notificationId == item.id }) {
+            if recentStandaloneBodies.count >= 40 {
+                recentStandaloneBodies.removeFirst()
+            }
+            recentStandaloneBodies.append(
+                StandaloneBodyObservation(
+                    body: body,
+                    channelKey: channelKey,
+                    channelId: chId,
+                    title: item.title,
+                    date: now,
+                    notificationId: item.id
+                )
+            )
+        }
+    }
+
+    private func downgradeBroadcastNotificationsLocked(
+        matchingIds: Set<UUID>,
+        enrichmentRequests: inout [(DoorayNotification, String)],
+        updatedBannerNotifications: inout [DoorayNotification],
+        boardDirty: inout Bool
+    ) {
+        for cIdx in _snapshot.cards.indices {
+            var cardChanged = false
+            for mIdx in _snapshot.cards[cIdx].messages.indices
+            where matchingIds.contains(_snapshot.cards[cIdx].messages[mIdx].id) {
+                let prio = _snapshot.cards[cIdx].messages[mIdx].priority
+                if prio == .dm || prio == .group {
+                    _snapshot.cards[cIdx].messages[mIdx].priority = .bot
+                    cardChanged = true
+                    let upgradedMsg = _snapshot.cards[cIdx].messages[mIdx]
+                    if upgradedMsg.attachment == nil,
+                       let resolvedChId = upgradedMsg.channelId ?? _snapshot.cards[cIdx].channelId,
+                       DeepLinkValidator.isStrictAsciiDigits(resolvedChId),
+                       !enrichmentRequests.contains(where: { $0.0.id == upgradedMsg.id }) {
+                        enrichmentRequests.append((upgradedMsg, resolvedChId))
+                    }
+                }
+            }
+            if cardChanged {
+                _snapshot.cards[cIdx].summaryText = nil
+                _snapshot.cards[cIdx].isSummarizing = false
+                boardDirty = true
+            }
+        }
+
+        for bIdx in bannerNotifications.indices
+        where matchingIds.contains(bannerNotifications[bIdx].id) {
+            let prio = bannerNotifications[bIdx].priority
+            if prio == .dm || prio == .group {
+                bannerNotifications[bIdx].priority = .bot
+                let updated = bannerNotifications[bIdx]
+                updatedBannerNotifications.append(updated)
+                if updated.attachment == nil,
+                   let chId = updated.channelId,
+                   DeepLinkValidator.isStrictAsciiDigits(chId),
+                   !enrichmentRequests.contains(where: { $0.0.id == updated.id }) {
+                    enrichmentRequests.append((updated, chId))
+                }
+            }
+        }
+
+        for sIdx in _snapshot.snoozedCards.indices {
+            for mIdx in _snapshot.snoozedCards[sIdx].card.messages.indices
+            where matchingIds.contains(_snapshot.snoozedCards[sIdx].card.messages[mIdx].id) {
+                let prio = _snapshot.snoozedCards[sIdx].card.messages[mIdx].priority
+                if prio == .dm || prio == .group {
+                    _snapshot.snoozedCards[sIdx].card.messages[mIdx].priority = .bot
+                }
+            }
+        }
+
+        for rIdx in _snapshot.recentNotifications.indices
+        where matchingIds.contains(_snapshot.recentNotifications[rIdx].id) {
+            let prio = _snapshot.recentNotifications[rIdx].priority
+            if prio == .dm || prio == .group {
+                _snapshot.recentNotifications[rIdx].priority = .bot
+            }
+        }
+
+        for (id, var pending) in pendingFilteredForEnrichment where matchingIds.contains(id) {
+            if pending.priority == .dm || pending.priority == .group {
+                pending.priority = .bot
+                pendingFilteredForEnrichment[id] = pending
             }
         }
     }

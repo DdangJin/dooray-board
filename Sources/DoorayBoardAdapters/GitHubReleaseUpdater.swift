@@ -216,22 +216,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
             return .failure(.invalidResponse)
         }
 
-        // 2. Download DMG & verify SHA-256 digest
-        let dmgData: Data
-        switch fetchDataSync(url: dmgURL, timeout: 180, maxBytes: Self.maxDMGBytes) {
-        case .success(let data):
-            dmgData = data
-        case .failure(let err):
-            return .failure(err)
-        }
-
-        let actualDigest = SHA256.hash(data: dmgData).map { String(format: "%02x", $0) }.joined()
-        guard actualDigest == expectedHash else {
-            logger?.log("[updater] SHA-256 mismatch for \(dmgFilename)")
-            return .failure(.checksumMismatch)
-        }
-
-        // 3. Write temp DMG, attach read-only, verify codesign, copy, and swap atomically
+        // 2. Stream DMG download directly to temp file & verify incremental SHA-256 digest
         let fm = FileManager.default
         let tempDir = fm.temporaryDirectory.appendingPathComponent("dooray-board-update-\(UUID().uuidString)")
         let mountDir = tempDir.appendingPathComponent("mnt")
@@ -247,10 +232,21 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
 
         do {
             try fm.createDirectory(at: mountDir, withIntermediateDirectories: true)
-            try dmgData.write(to: localDMG, options: .atomic)
         } catch {
             return .failure(.installFailed(error.localizedDescription))
         }
+
+        switch downloadFileSync(url: dmgURL, destinationURL: localDMG, timeout: 180, maxBytes: Self.maxDMGBytes) {
+        case .success(let actualDigest):
+            guard actualDigest == expectedHash else {
+                logger?.log("[updater] SHA-256 mismatch for \(dmgFilename)")
+                return .failure(.checksumMismatch)
+            }
+        case .failure(let err):
+            return .failure(err)
+        }
+
+        // 3. Attach read-only, verify codesign, copy, and swap atomically
 
         let attachRes = runProcess("/usr/bin/hdiutil", arguments: [
             "attach", "-nobrowse", "-readonly", "-mountpoint", mountDir.path, localDMG.path,
@@ -327,13 +323,17 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
 
         let box = FetchBox()
         let sem = DispatchSemaphore(value: 0)
-        session.dataTask(with: req) { data, response, error in
+        let task = session.dataTask(with: req) { data, response, error in
             box.data = data
             box.response = response
             box.error = error
             sem.signal()
-        }.resume()
-        sem.wait()
+        }
+        task.resume()
+        if sem.wait(timeout: .now() + timeout + 5.0) == .timedOut {
+            task.cancel()
+            return .failure(.network("요청 시간 초과"))
+        }
 
         if let error = box.error {
             return .failure(.network(error.localizedDescription))
@@ -351,7 +351,88 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         return .success(data)
     }
 
-    private func runProcess(_ executablePath: String, arguments: [String]) -> (exitCode: Int32, stdout: String, stderr: String) {
+    private func downloadFileSync(
+        url: URL,
+        destinationURL: URL,
+        timeout: TimeInterval,
+        maxBytes: Int
+    ) -> Result<String, AppUpdateError> {
+        final class DownloadBox: @unchecked Sendable {
+            var tempURL: URL?
+            var response: URLResponse?
+            var error: Error?
+        }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = timeout
+        req.setValue("DoorayBoard/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+
+        let box = DownloadBox()
+        let sem = DispatchSemaphore(value: 0)
+        let task = session.downloadTask(with: req) { tempURL, response, error in
+            if let tempURL {
+                let fm = FileManager.default
+                try? fm.removeItem(at: destinationURL)
+                do {
+                    try fm.moveItem(at: tempURL, to: destinationURL)
+                    box.tempURL = destinationURL
+                } catch {
+                    box.error = error
+                }
+            }
+            box.response = response
+            if box.error == nil {
+                box.error = error
+            }
+            sem.signal()
+        }
+        task.resume()
+        if sem.wait(timeout: .now() + timeout + 5.0) == .timedOut {
+            task.cancel()
+            return .failure(.network("다운로드 시간 초과"))
+        }
+
+        if let error = box.error {
+            return .failure(.network(error.localizedDescription))
+        }
+        guard let http = box.response as? HTTPURLResponse else {
+            return .failure(.invalidResponse)
+        }
+        guard http.statusCode == 200, box.tempURL != nil else {
+            return .failure(.network("HTTP \(http.statusCode)"))
+        }
+
+        // Incremental SHA-256 & byte cap verification without loading the entire DMG into memory.
+        guard let fh = try? FileHandle(forReadingFrom: destinationURL) else {
+            return .failure(.installFailed("다운로드된 파일 열기 실패"))
+        }
+        defer { try? fh.close() }
+        var hasher = SHA256()
+        var totalBytes = 0
+        while true {
+            let chunk: Data
+            do {
+                chunk = try fh.read(upToCount: 65_536) ?? Data()
+            } catch {
+                return .failure(.installFailed(error.localizedDescription))
+            }
+            if chunk.isEmpty { break }
+            totalBytes += chunk.count
+            if totalBytes > maxBytes {
+                logger?.log("[updater] downloaded DMG too large (\(totalBytes) bytes > \(maxBytes))")
+                return .failure(.invalidResponse)
+            }
+            hasher.update(data: chunk)
+        }
+        let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return .success(digest)
+    }
+
+    private func runProcess(
+        _ executablePath: String,
+        arguments: [String],
+        timeout: TimeInterval = 60.0
+    ) -> (exitCode: Int32, stdout: String, stderr: String) {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executablePath)
         proc.arguments = arguments
@@ -360,18 +441,45 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         proc.standardOutput = outPipe
         proc.standardError = errPipe
 
+        final class OutputBox: @unchecked Sendable {
+            var outData = Data()
+            var errData = Data()
+        }
+        let box = OutputBox()
+        let ioGroup = DispatchGroup()
+        let exitSem = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in
+            exitSem.signal()
+        }
+
         do {
             try proc.run()
         } catch {
             return (-1, "", error.localizedDescription)
         }
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
+
+        ioGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            box.outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            ioGroup.leave()
+        }
+        ioGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            box.errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            ioGroup.leave()
+        }
+
+        if exitSem.wait(timeout: .now() + timeout) == .timedOut {
+            proc.terminate()
+            _ = exitSem.wait(timeout: .now() + 2.0)
+            _ = ioGroup.wait(timeout: .now() + 2.0)
+            return (-1, "", "프로세스 실행 시간 초과 (\(Int(timeout))초)")
+        }
+        _ = ioGroup.wait(timeout: .now() + 5.0)
         return (
             proc.terminationStatus,
-            String(decoding: outData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines),
-            String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            String(decoding: box.outData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines),
+            String(decoding: box.errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         )
     }
 }

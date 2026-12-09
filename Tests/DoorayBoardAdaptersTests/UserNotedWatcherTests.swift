@@ -208,7 +208,7 @@ struct UserNotedWatcherTests {
         }
     }
 
-    @Test("Polling intervals adapt for Low Power (2.0s) and Display Sleep (3.0s) and throttle unhealthy retries to 3s")
+    @Test("Polling intervals adapt for Low Power (4.0s) and Display Sleep (6.0s) and throttle unhealthy retries to 3s")
     func pollingIntervalsAndRetryThrottle() throws {
         try withTempDirectory { dir in
             let dbPath = dir.appendingPathComponent("db").path
@@ -231,20 +231,16 @@ struct UserNotedWatcherTests {
             #expect(watcher.currentStatus == .appNotFound)
 
             // Unhealthy retry throttled until 3.0s elapses
-            scheduler.advance(by: 1.0)
-            watcher.syncForTesting()
-            #expect(watcher.currentStatus == .appNotFound)
-
             withTempSQLiteDB(at: dbPath) { db in
                 execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (1, 'com.dooray.messenger');")
             }
             // At t+2.0s, still < 3.0s throttle -> stays .appNotFound
-            scheduler.advance(by: 1.0)
+            scheduler.advance(by: 2.0)
             watcher.syncForTesting()
             #expect(watcher.currentStatus == .appNotFound)
 
-            // At t+3.0s, throttle allows retry -> transitions to .watching
-            scheduler.advance(by: 1.0)
+            // At t+4.0s, throttle allows retry -> transitions to .watching
+            scheduler.advance(by: 2.0)
             watcher.syncForTesting()
             #expect(watcher.currentStatus.isHealthy)
 
@@ -252,9 +248,9 @@ struct UserNotedWatcherTests {
             watcher.syncForTesting()
             watcher.setDisplaySleeping(true)
             watcher.syncForTesting()
-            #expect(scheduler.repeatingIntervals.contains(0.5))
             #expect(scheduler.repeatingIntervals.contains(2.0))
-            #expect(scheduler.repeatingIntervals.contains(3.0))
+            #expect(scheduler.repeatingIntervals.contains(4.0))
+            #expect(scheduler.repeatingIntervals.contains(6.0))
             watcher.stop()
         }
     }

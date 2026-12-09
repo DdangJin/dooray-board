@@ -1,42 +1,87 @@
 import DoorayBoardCore
 import Foundation
 
-/// Preserves 100% round-trip compatibility with the legacy 27 UserDefaults keys (ADR-0005).
+/// Preserves 100% round-trip compatibility with the legacy 28 UserDefaults keys (ADR-0005).
 public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStorePort {
     private let defaults: UserDefaults
-    private let lock = NSLock()
+    private let lock = NSRecursiveLock()
+    private var cachedSnapshot: SettingsSnapshot?
+    private var changeObserver: NSObjectProtocol?
+    private var isApplyingInternalWrite = false
     private var cliDisplayOverride: String?
     private var isMacOSFocusActive: Bool = false
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        self.changeObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: defaults,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            if !self.isApplyingInternalWrite {
+                self.cachedSnapshot = nil
+            }
+            self.lock.unlock()
+        }
+    }
+
+    deinit {
+        if let changeObserver {
+            NotificationCenter.default.removeObserver(changeObserver)
+        }
     }
 
     public func load() -> SettingsSnapshot {
         lock.lock()
         defer { lock.unlock() }
-        return loadLocked()
+        if var cached = cachedSnapshot {
+            cached.cliDisplayOverride = cliDisplayOverride
+            cached.isMacOSFocusActive = isMacOSFocusActive
+            return cached
+        }
+        let loaded = loadLocked()
+        cachedSnapshot = loaded
+        return loaded
     }
 
     public func save(_ snapshot: SettingsSnapshot) {
         lock.lock()
         defer { lock.unlock() }
-        saveLocked(snapshot)
+        saveLocked(snapshot, previous: nil)
+        var normalized = snapshot
+        normalized.mentionKeywords = snapshot.mentionKeywords
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        cachedSnapshot = normalized
     }
 
     @discardableResult
     public func update(_ mutate: (inout SettingsSnapshot) -> Void) -> SettingsSnapshot {
         lock.lock()
         defer { lock.unlock() }
-        let previous = loadLocked()
+        var previous: SettingsSnapshot
+        if var cached = cachedSnapshot {
+            cached.cliDisplayOverride = cliDisplayOverride
+            cached.isMacOSFocusActive = isMacOSFocusActive
+            previous = cached
+        } else {
+            previous = loadLocked()
+        }
         var snapshot = previous
         mutate(&snapshot)
         cliDisplayOverride = snapshot.cliDisplayOverride
         isMacOSFocusActive = snapshot.isMacOSFocusActive
         if hasPersistentChanges(from: previous, to: snapshot) {
-            saveLocked(snapshot)
+            saveLocked(snapshot, previous: previous)
         }
-        return snapshot
+        var normalized = snapshot
+        normalized.mentionKeywords = snapshot.mentionKeywords
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        cachedSnapshot = normalized
+        return normalized
     }
 
     private func hasPersistentChanges(from old: SettingsSnapshot, to new: SettingsSnapshot) -> Bool {
@@ -137,44 +182,101 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         )
     }
 
-    private func saveLocked(_ snapshot: SettingsSnapshot) {
-        defaults.set(snapshot.displayMode.rawValue, forKey: SettingsKey.displayStyle.rawValue)
-        defaults.set(snapshot.filterMode.rawValue, forKey: SettingsKey.filterMode.rawValue)
-        defaults.set(snapshot.includeChannelMention, forKey: SettingsKey.includeChannelMention.rawValue)
+    private func saveLocked(_ snapshot: SettingsSnapshot, previous: SettingsSnapshot?) {
+        isApplyingInternalWrite = true
+        defer { isApplyingInternalWrite = false }
+
+        if previous == nil || previous?.displayMode != snapshot.displayMode {
+            defaults.set(snapshot.displayMode.rawValue, forKey: SettingsKey.displayStyle.rawValue)
+        }
+        if previous == nil || previous?.filterMode != snapshot.filterMode {
+            defaults.set(snapshot.filterMode.rawValue, forKey: SettingsKey.filterMode.rawValue)
+        }
+        if previous == nil || previous?.includeChannelMention != snapshot.includeChannelMention {
+            defaults.set(snapshot.includeChannelMention, forKey: SettingsKey.includeChannelMention.rawValue)
+        }
         let cleanedKeywords = snapshot.mentionKeywords
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-        defaults.set(cleanedKeywords, forKey: SettingsKey.mentionKeywords.rawValue)
-        defaults.set(Array(snapshot.hiddenChannelTitles).sorted(), forKey: SettingsKey.mutedTitles.rawValue)
-        defaults.set(snapshot.cachedTitleToChannelId, forKey: SettingsKey.cachedTitleToChannelId.rawValue)
-        writeOptionalString(snapshot.doorayMemberId, forKey: SettingsKey.doorayMemberId.rawValue)
-        writeOptionalString(snapshot.targetDisplayName, forKey: SettingsKey.targetDisplayName.rawValue)
-
-        if let targetId = snapshot.targetDisplayId, targetId > 0 {
-            defaults.set(Int(targetId), forKey: SettingsKey.targetDisplayId.rawValue)
-        } else {
-            defaults.removeObject(forKey: SettingsKey.targetDisplayId.rawValue)
+        if previous == nil || previous?.mentionKeywords != cleanedKeywords {
+            defaults.set(cleanedKeywords, forKey: SettingsKey.mentionKeywords.rawValue)
         }
-
-        defaults.set(snapshot.toastDuration, forKey: SettingsKey.toastDuration.rawValue)
-        defaults.set(snapshot.bannerPosition.rawValue, forKey: SettingsKey.toastPosition.rawValue)
-        defaults.set(snapshot.isPaused, forKey: SettingsKey.isPaused.rawValue)
-        writeOptionalDate(snapshot.pausedUntil, forKey: SettingsKey.pausedUntil.rawValue)
-        defaults.set(snapshot.quietHoursOption.rawValue, forKey: SettingsKey.quietHoursOption.rawValue)
-        writeOptionalDate(snapshot.quietHoursOverrideUntil, forKey: SettingsKey.quietHoursOverrideUntil.rawValue)
-        writeOptionalDate(snapshot.focusSyncOverrideUntil, forKey: SettingsKey.focusSyncOverrideUntil.rawValue)
-        defaults.set(snapshot.syncWithMacOSFocus, forKey: SettingsKey.syncWithMacOSFocus.rawValue)
-        defaults.set(snapshot.fontScale.rawValue, forKey: SettingsKey.fontScale.rawValue)
-        defaults.set(snapshot.backdropOpacity.rawValue, forKey: SettingsKey.backdropOpacity.rawValue)
-        defaults.set(snapshot.autoExpireOption.rawValue, forKey: SettingsKey.autoExpireMinutes.rawValue)
-        defaults.set(snapshot.keepHighPriorityOnAutoExpire, forKey: SettingsKey.keepHighPriorityOnAutoExpire.rawValue)
-        defaults.set(snapshot.playSoundOnHighPriority, forKey: SettingsKey.playSoundOnHighPriority.rawValue)
-        defaults.set(snapshot.isBoardHidden, forKey: SettingsKey.isBoardHidden.rawValue)
-        defaults.set(snapshot.dimStandbyMode, forKey: SettingsKey.dimStandbyMode.rawValue)
-        defaults.set(snapshot.hideFromScreenSharing, forKey: SettingsKey.hideFromScreenSharing.rawValue)
-        defaults.set(snapshot.enableGlobalHotKeys, forKey: SettingsKey.enableGlobalHotKeys.rawValue)
-        defaults.set(snapshot.useDeepLinkOnCardClick, forKey: SettingsKey.useDeepLinkOnCardClick.rawValue)
-        defaults.set(snapshot.enableOnDeviceSummary, forKey: SettingsKey.enableOnDeviceSummary.rawValue)
+        if previous == nil || previous?.hiddenChannelTitles != snapshot.hiddenChannelTitles {
+            defaults.set(Array(snapshot.hiddenChannelTitles).sorted(), forKey: SettingsKey.mutedTitles.rawValue)
+        }
+        if previous == nil || previous?.cachedTitleToChannelId != snapshot.cachedTitleToChannelId {
+            defaults.set(snapshot.cachedTitleToChannelId, forKey: SettingsKey.cachedTitleToChannelId.rawValue)
+        }
+        if previous == nil || previous?.doorayMemberId != snapshot.doorayMemberId {
+            writeOptionalString(snapshot.doorayMemberId, forKey: SettingsKey.doorayMemberId.rawValue)
+        }
+        if previous == nil || previous?.targetDisplayName != snapshot.targetDisplayName {
+            writeOptionalString(snapshot.targetDisplayName, forKey: SettingsKey.targetDisplayName.rawValue)
+        }
+        if previous == nil || previous?.targetDisplayId != snapshot.targetDisplayId {
+            if let targetId = snapshot.targetDisplayId, targetId > 0 {
+                defaults.set(Int(targetId), forKey: SettingsKey.targetDisplayId.rawValue)
+            } else {
+                defaults.removeObject(forKey: SettingsKey.targetDisplayId.rawValue)
+            }
+        }
+        if previous == nil || previous?.toastDuration != snapshot.toastDuration {
+            defaults.set(snapshot.toastDuration, forKey: SettingsKey.toastDuration.rawValue)
+        }
+        if previous == nil || previous?.bannerPosition != snapshot.bannerPosition {
+            defaults.set(snapshot.bannerPosition.rawValue, forKey: SettingsKey.toastPosition.rawValue)
+        }
+        if previous == nil || previous?.isPaused != snapshot.isPaused {
+            defaults.set(snapshot.isPaused, forKey: SettingsKey.isPaused.rawValue)
+        }
+        if previous == nil || previous?.pausedUntil != snapshot.pausedUntil {
+            writeOptionalDate(snapshot.pausedUntil, forKey: SettingsKey.pausedUntil.rawValue)
+        }
+        if previous == nil || previous?.quietHoursOption != snapshot.quietHoursOption {
+            defaults.set(snapshot.quietHoursOption.rawValue, forKey: SettingsKey.quietHoursOption.rawValue)
+        }
+        if previous == nil || previous?.quietHoursOverrideUntil != snapshot.quietHoursOverrideUntil {
+            writeOptionalDate(snapshot.quietHoursOverrideUntil, forKey: SettingsKey.quietHoursOverrideUntil.rawValue)
+        }
+        if previous == nil || previous?.focusSyncOverrideUntil != snapshot.focusSyncOverrideUntil {
+            writeOptionalDate(snapshot.focusSyncOverrideUntil, forKey: SettingsKey.focusSyncOverrideUntil.rawValue)
+        }
+        if previous == nil || previous?.syncWithMacOSFocus != snapshot.syncWithMacOSFocus {
+            defaults.set(snapshot.syncWithMacOSFocus, forKey: SettingsKey.syncWithMacOSFocus.rawValue)
+        }
+        if previous == nil || previous?.fontScale != snapshot.fontScale {
+            defaults.set(snapshot.fontScale.rawValue, forKey: SettingsKey.fontScale.rawValue)
+        }
+        if previous == nil || previous?.backdropOpacity != snapshot.backdropOpacity {
+            defaults.set(snapshot.backdropOpacity.rawValue, forKey: SettingsKey.backdropOpacity.rawValue)
+        }
+        if previous == nil || previous?.autoExpireOption != snapshot.autoExpireOption {
+            defaults.set(snapshot.autoExpireOption.rawValue, forKey: SettingsKey.autoExpireMinutes.rawValue)
+        }
+        if previous == nil || previous?.keepHighPriorityOnAutoExpire != snapshot.keepHighPriorityOnAutoExpire {
+            defaults.set(snapshot.keepHighPriorityOnAutoExpire, forKey: SettingsKey.keepHighPriorityOnAutoExpire.rawValue)
+        }
+        if previous == nil || previous?.playSoundOnHighPriority != snapshot.playSoundOnHighPriority {
+            defaults.set(snapshot.playSoundOnHighPriority, forKey: SettingsKey.playSoundOnHighPriority.rawValue)
+        }
+        if previous == nil || previous?.isBoardHidden != snapshot.isBoardHidden {
+            defaults.set(snapshot.isBoardHidden, forKey: SettingsKey.isBoardHidden.rawValue)
+        }
+        if previous == nil || previous?.dimStandbyMode != snapshot.dimStandbyMode {
+            defaults.set(snapshot.dimStandbyMode, forKey: SettingsKey.dimStandbyMode.rawValue)
+        }
+        if previous == nil || previous?.hideFromScreenSharing != snapshot.hideFromScreenSharing {
+            defaults.set(snapshot.hideFromScreenSharing, forKey: SettingsKey.hideFromScreenSharing.rawValue)
+        }
+        if previous == nil || previous?.enableGlobalHotKeys != snapshot.enableGlobalHotKeys {
+            defaults.set(snapshot.enableGlobalHotKeys, forKey: SettingsKey.enableGlobalHotKeys.rawValue)
+        }
+        if previous == nil || previous?.useDeepLinkOnCardClick != snapshot.useDeepLinkOnCardClick {
+            defaults.set(snapshot.useDeepLinkOnCardClick, forKey: SettingsKey.useDeepLinkOnCardClick.rawValue)
+        }
+        if previous == nil || previous?.enableOnDeviceSummary != snapshot.enableOnDeviceSummary {
+            defaults.set(snapshot.enableOnDeviceSummary, forKey: SettingsKey.enableOnDeviceSummary.rawValue)
+        }
 
         cliDisplayOverride = snapshot.cliDisplayOverride
         isMacOSFocusActive = snapshot.isMacOSFocusActive

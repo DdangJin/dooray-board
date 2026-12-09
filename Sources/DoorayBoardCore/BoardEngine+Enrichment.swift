@@ -7,6 +7,9 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
 
+        if let cached = attachmentCache[id] {
+            return cached
+        }
         for card in _snapshot.cards {
             if let att = card.messages.first(where: { $0.id == id })?.attachment {
                 return att
@@ -25,7 +28,7 @@ extension BoardEngine {
                 return att
             }
         }
-        return attachmentCache[id]
+        return nil
     }
 
     @discardableResult
@@ -81,7 +84,7 @@ extension BoardEngine {
             _snapshot.pulseHighPriority = false
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
             let settings = settingsStore.load()
-            if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked {
+            if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
                 syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
                 effects.append(.renderBoard(_snapshot))
             }
@@ -134,7 +137,7 @@ extension BoardEngine {
                 _snapshot.pulseHighPriority = upgradedToMention
 
                 var effects: [BoardEffect] = []
-                if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked {
+                if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
                     syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
                     effects.append(.renderBoard(_snapshot))
                 } else if settings.displayMode != .dedicatedBoard, !_snapshot.isScreenLocked,
@@ -171,7 +174,7 @@ extension BoardEngine {
                     if settings.displayMode == .dedicatedBoard {
                         _snapshot.highlightedCardId = wokenId
                         _snapshot.pulseHighPriority = true
-                        if !_snapshot.isScreenLocked {
+                        if !_snapshot.isScreenLocked && !settings.isBoardHidden {
                             syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
                             effects.append(.renderBoard(_snapshot))
                         }
@@ -285,6 +288,7 @@ extension BoardEngine {
             return [.renderBoard(_snapshot)]
         }
 
+        recordFailedSummaryLocked(fingerprint)
         if let idx, matchesFingerprint, _snapshot.cards[idx].isSummarizing {
             _snapshot.cards[idx].isSummarizing = false
             if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
@@ -299,10 +303,18 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
 
+        failedSummaryFingerprints.removeAll()
+        failedSummaryFingerprintOrder.removeAll()
         let settings = settingsStore.load()
         var effects: [BoardEffect] = []
+        guard settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden else {
+            if !settings.enableOnDeviceSummary {
+                _ = syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
+            }
+            return []
+        }
         let changed = syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
-        if changed && settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked {
+        if changed {
             effects.insert(.renderBoard(_snapshot), at: 0)
         }
         return effects

@@ -11,6 +11,7 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
     private let callbackQueue: DispatchQueue?
 
     private let focusQueue = DispatchQueue(label: "io.github.ddangjin.dooray-board.focus", qos: .utility)
+    private let focusQueueKey = DispatchSpecificKey<Bool>()
     private lazy var dirMonitor = DirectoryEventMonitor(
         path: dndDirPath,
         queue: focusQueue,
@@ -21,6 +22,7 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
 
     private var expiryToken: (any SchedulerToken)?
     private var parseRetryToken: (any SchedulerToken)?
+    private var lastAssertionsStat: StatSnapshot?
     private var isRunning = false
     private var hasConfirmedInitialState = false
 
@@ -60,6 +62,7 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
         self.clock = clock
         self.callbackQueue = callbackQueue
         self.logger = logger
+        self.focusQueue.setSpecific(key: focusQueueKey, value: true)
         self.scheduler = scheduler ?? DispatchScheduler(queue: focusQueue)
     }
 
@@ -149,13 +152,13 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
 
     public func checkNow() {
         focusQueue.async { [weak self] in
-            self?.checkNowLocked()
+            self?.checkNowLocked(forceRead: true)
         }
     }
 
     public func checkNowForTesting() {
         focusQueue.sync {
-            self.checkNowLocked()
+            self.checkNowLocked(forceRead: true)
         }
     }
 
@@ -170,46 +173,68 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
         let delay = max(0.2, endDate.timeIntervalSince(clock.now()) + 0.5)
         expiryToken = scheduler.scheduleOnce(after: delay) { [weak self] in
             guard let self else { return }
-            self.focusQueue.async { [weak self] in
-                self?.checkNowLocked()
+            if DispatchQueue.getSpecific(key: self.focusQueueKey) == true {
+                self.checkNowLocked(forceRead: true)
+            } else {
+                self.focusQueue.async { [weak self] in
+                    self?.checkNowLocked(forceRead: true)
+                }
             }
         }
     }
 
-    private func checkNowLocked(allowRetry: Bool = true) {
+    private func checkNowLocked(allowRetry: Bool = true, forceRead: Bool = false) {
         guard isRunning else { return }
         if !dirMonitor.isWatching {
             dirMonitor.ensureWatching()
+        }
+        let currentStat = StatSnapshot.capture(path: assertionsPath)
+        if !forceRead,
+           hasConfirmedInitialState,
+           let lastAssertionsStat,
+           lastAssertionsStat == currentStat,
+           parseRetryToken == nil {
+            return
         }
         let state = Self.readFocusState(at: assertionsPath, now: clock.now())
         let active: Bool
         var confirmedRead = false
         switch state {
         case .active(let endDate):
+            lastAssertionsStat = currentStat
             parseRetryToken?.cancel()
             parseRetryToken = nil
             scheduleExpiryTimerLocked(for: endDate)
             active = true
             confirmedRead = true
         case .inactive:
+            lastAssertionsStat = currentStat
             parseRetryToken?.cancel()
             parseRetryToken = nil
             scheduleExpiryTimerLocked(for: nil)
             active = false
             confirmedRead = true
         case .noAccess:
+            lastAssertionsStat = nil
             parseRetryToken?.cancel()
             parseRetryToken = nil
             scheduleExpiryTimerLocked(for: nil)
             active = false
         case .transientParseError:
+            lastAssertionsStat = nil
             if allowRetry && parseRetryToken == nil {
                 parseRetryToken = scheduler.scheduleOnce(after: 0.25) { [weak self] in
                     guard let self else { return }
-                    self.focusQueue.async { [weak self] in
-                        guard let self, self.isRunning else { return }
+                    if DispatchQueue.getSpecific(key: self.focusQueueKey) == true {
+                        guard self.isRunning else { return }
                         self.parseRetryToken = nil
-                        self.checkNowLocked(allowRetry: false)
+                        self.checkNowLocked(allowRetry: false, forceRead: true)
+                    } else {
+                        self.focusQueue.async { [weak self] in
+                            guard let self, self.isRunning else { return }
+                            self.parseRetryToken = nil
+                            self.checkNowLocked(allowRetry: false, forceRead: true)
+                        }
                     }
                 }
             }

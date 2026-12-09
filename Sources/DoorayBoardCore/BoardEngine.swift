@@ -76,13 +76,25 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var summaryCache: [String: String] = [:]
     var summaryCacheOrder: [String] = []
     var inFlightSummaryFingerprints: Set<String> = []
+    var failedSummaryFingerprints: Set<String> = []
+    var failedSummaryFingerprintOrder: [String] = []
     var bannerNotifications: [DoorayNotification] = []
     var pendingFilteredForEnrichment: [UUID: DoorayNotification] = [:]
     var pendingFilteredOrder: [UUID] = []
     var autoExpireGraceByCardId: [UUID: Date] = [:]
+    struct StandaloneBodyObservation {
+        let body: String
+        let channelKey: String
+        let channelId: String?
+        let title: String
+        let date: Date
+        let notificationId: UUID
+    }
+
     var knownNonDMChannelIds: Set<String> = []
     var knownNonDMChannelTitles: Set<String> = []
     var observedSendersByChannelKey: [String: Set<String>] = [:]
+    var recentStandaloneBodies: [StandaloneBodyObservation] = []
     var _recentTitles: [String] = []
     var bannerReplayCursor: Int = 0
     var lastSoundDate: Date = .distantPast
@@ -232,6 +244,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
         let settings = settingsStore.load()
         let now = clock.now()
+        _ = rolloverDailyCountIfNeededLocked(now: now)
         _snapshot.displayMode = settings.displayMode
         _snapshot.isBoardHidden = settings.isBoardHidden
 
@@ -255,13 +268,22 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         var anyHighPriority = false
         var hasNonTestHighPriority = false
         var wokeSnoozed = false
+        var boardDirty = false
         var enrichmentRequests: [(DoorayNotification, String)] = []
+        var updatedBannerNotifications: [DoorayNotification] = []
 
         for raw in notifications {
             recordRecentTitleLocked(raw.title)
             var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
             recordChannelTypeObservationLocked(item)
             item = applyLearnedNonDMClassificationLocked(item)
+            detectAndLearnBroadcastBotLocked(
+                &item,
+                now: now,
+                enrichmentRequests: &enrichmentRequests,
+                updatedBannerNotifications: &updatedBannerNotifications,
+                boardDirty: &boardDirty
+            )
 
             if item.attachment == nil, let cachedAtt = attachmentCache[item.id] {
                 item.attachment = cachedAtt
@@ -270,7 +292,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             }
 
             if !bypassFilter {
-                if settings.hiddenChannelTitles.contains(item.title) {
+                if isTitleHiddenLocked(item.title, in: settings.hiddenChannelTitles) {
                     logger?.log("[board] muted title='\(item.title)'; skipping")
                     continue
                 }
@@ -325,10 +347,28 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             effects.append(.requestAttachmentEnrichment(notification: reqItem, channelId: chId))
         }
 
-        guard acceptedCount > 0 else { return effects }
+        guard acceptedCount > 0 else {
+            if boardDirty {
+                if settings.filterMode == .dmAndMentionOnly {
+                    effects.append(contentsOf: applyFilterChangesLocked())
+                } else {
+                    sortAndCapCardsLocked()
+                    effects.append(.notifyActiveCountChanged(visibleCountLocked))
+                    if !_snapshot.isScreenLocked && !settings.isBoardHidden {
+                        syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
+                        effects.append(.renderBoard(_snapshot))
+                    }
+                }
+            }
+            return effects
+        }
 
         bannerNotifications.removeAll()
-        sortAndCapCardsLocked()
+        if boardDirty && settings.filterMode == .dmAndMentionOnly {
+            _ = applyFilterChangesLocked()
+        } else {
+            sortAndCapCardsLocked()
+        }
         _snapshot.highlightedCardId = lastTargetCardId
         _snapshot.pulseHighPriority = anyHighPriority
 
@@ -355,14 +395,23 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         var acceptedCount = 0
         var wokeSnoozed = false
         var hasNonTestHighPriority = false
+        var boardDirty = false
         var enrichmentRequests: [(DoorayNotification, String)] = []
         var bannerItems: [DoorayNotification] = []
+        var updatedBannerNotifications: [DoorayNotification] = []
 
         for raw in notifications {
             recordRecentTitleLocked(raw.title)
             var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
             recordChannelTypeObservationLocked(item)
             item = applyLearnedNonDMClassificationLocked(item)
+            detectAndLearnBroadcastBotLocked(
+                &item,
+                now: now,
+                enrichmentRequests: &enrichmentRequests,
+                updatedBannerNotifications: &updatedBannerNotifications,
+                boardDirty: &boardDirty
+            )
 
             if item.attachment == nil, let cachedAtt = attachmentCache[item.id] {
                 item.attachment = cachedAtt
@@ -371,7 +420,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             }
 
             if !bypassFilter {
-                if settings.hiddenChannelTitles.contains(item.title) {
+                if isTitleHiddenLocked(item.title, in: settings.hiddenChannelTitles) {
                     logger?.log("[toast] muted title='\(item.title)'; skipping")
                     continue
                 }
@@ -426,6 +475,23 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         for (reqItem, chId) in enrichmentRequests {
             effects.append(.requestAttachmentEnrichment(notification: reqItem, channelId: chId))
         }
+        if !updatedBannerNotifications.isEmpty {
+            if settings.filterMode == .dmAndMentionOnly {
+                let updatedIds = Set(updatedBannerNotifications.map(\.id))
+                let removed = bannerNotifications.filter { updatedIds.contains($0.id) && !$0.priority.isHighPriority && !$0.isTest }
+                bannerNotifications.removeAll { updatedIds.contains($0.id) && !$0.priority.isHighPriority && !$0.isTest }
+                for r in removed {
+                    effects.append(.dismissBanner(r.id))
+                }
+                if !removed.isEmpty {
+                    effects.append(.notifyActiveCountChanged(visibleCountLocked))
+                }
+            } else {
+                for updatedBanner in updatedBannerNotifications {
+                    effects.append(.showBanner(updatedBanner))
+                }
+            }
+        }
         guard acceptedCount > 0 else { return effects }
 
         for banner in bannerItems {
@@ -460,6 +526,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
         guard let idx = _snapshot.cards.firstIndex(where: { $0.id == cardId }) else { return [] }
         let removed = _snapshot.cards.remove(at: idx)
+        autoExpireGraceByCardId.removeValue(forKey: cardId)
         recordHandledMessagesLocked(removed.messages)
         archiveDismissedLocked(removed)
         _snapshot.highlightedCardId = nil
@@ -502,6 +569,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         let hasUnpinned = _snapshot.cards.contains { !$0.isPinned }
         if !includePinned && hasUnpinned {
             for card in _snapshot.cards where !card.isPinned {
+                autoExpireGraceByCardId.removeValue(forKey: card.id)
                 recordHandledMessagesLocked(card.messages)
             }
             for card in _snapshot.cards.reversed() where !card.isPinned {
@@ -510,6 +578,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             _snapshot.cards.removeAll { !$0.isPinned }
         } else {
             for card in _snapshot.cards {
+                autoExpireGraceByCardId.removeValue(forKey: card.id)
                 recordHandledMessagesLocked(card.messages)
             }
             for card in _snapshot.cards.reversed() {
@@ -552,6 +621,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         let targets = _snapshot.cards.filter { !$0.isPinned && $0.highestPriority == .bot }
         guard !targets.isEmpty else { return [] }
         for card in targets {
+            autoExpireGraceByCardId.removeValue(forKey: card.id)
             recordHandledMessagesLocked(card.messages)
         }
         for card in targets.reversed() {

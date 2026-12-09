@@ -65,7 +65,12 @@ public final class DispatchScheduler: @unchecked Sendable, SchedulerPort {
     ) -> any SchedulerToken {
         let timer = DispatchSource.makeTimerSource(queue: queue)
         let clamped = max(0.01, interval)
-        timer.schedule(deadline: .now() + clamped, repeating: clamped)
+        let leewayMs = min(2000, max(50, Int((clamped * 0.2 * 1000.0).rounded())))
+        timer.schedule(
+            deadline: .now() + clamped,
+            repeating: clamped,
+            leeway: .milliseconds(leewayMs)
+        )
         timer.setEventHandler(handler: action)
         timer.resume()
         return DispatchSchedulerToken(timer: timer)
@@ -73,6 +78,10 @@ public final class DispatchScheduler: @unchecked Sendable, SchedulerPort {
 }
 
 public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
+    private static let sessionRedactRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: "(?i)SESSION=[^\\s;\"']+"
+    )
+
     private let lock = NSLock()
     private let formatter: DateFormatter = {
         let df = DateFormatter()
@@ -98,9 +107,8 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
     }
 
     public static func redactSensitiveTokens(_ message: String) -> String {
-        guard let regex = try? NSRegularExpression(
-            pattern: "(?i)SESSION=[^\\s;\"']+"
-        ) else {
+        guard message.range(of: "SESSION=", options: [.caseInsensitive]) != nil,
+              let regex = sessionRedactRegex else {
             return message
         }
         let range = NSRange(message.startIndex..., in: message)

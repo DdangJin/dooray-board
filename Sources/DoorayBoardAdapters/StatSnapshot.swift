@@ -157,3 +157,88 @@ final class DirectoryEventMonitor {
         }
     }
 }
+
+/// Shared read-only kqueue file-vnode monitor used by OS watchers to detect in-place writes/extends immediately.
+/// All methods must be invoked on the owning serial `queue`.
+final class FileEventMonitor {
+    private let path: String
+    private let queue: DispatchQueue
+    private let onEvent: () -> Void
+
+    private var source: DispatchSourceFileSystemObject?
+    private var fd: Int32 = -1
+    private var isActive = false
+
+    var isWatching: Bool { source != nil }
+
+    init(
+        path: String,
+        queue: DispatchQueue,
+        onEvent: @escaping () -> Void
+    ) {
+        self.path = path
+        self.queue = queue
+        self.onEvent = onEvent
+    }
+
+    func start() {
+        isActive = true
+        ensureWatching()
+    }
+
+    func ensureWatching() {
+        guard isActive, source == nil else { return }
+        let openedFD = open(path, O_EVTONLY)
+        guard openedFD >= 0 else { return }
+        fd = openedFD
+        let newSource = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: openedFD,
+            eventMask: [.write, .extend, .attrib, .delete, .rename, .revoke],
+            queue: queue
+        )
+        newSource.setEventHandler { [weak self, weak newSource] in
+            guard let self, self.isActive else { return }
+            if let newSource {
+                let flags = newSource.data
+                if flags.contains(.delete) || flags.contains(.revoke) || flags.contains(.rename) {
+                    self.source = nil
+                    self.fd = -1
+                    newSource.cancel()
+                    self.ensureWatching()
+                }
+            }
+            self.onEvent()
+        }
+        newSource.setCancelHandler {
+            close(openedFD)
+        }
+        source = newSource
+        newSource.resume()
+    }
+
+    func reset() {
+        if let activeSource = source {
+            source = nil
+            fd = -1
+            activeSource.cancel()
+        } else if fd >= 0 {
+            close(fd)
+            fd = -1
+        }
+        if isActive {
+            ensureWatching()
+        }
+    }
+
+    func stop() {
+        isActive = false
+        if let activeSource = source {
+            source = nil
+            fd = -1
+            activeSource.cancel()
+        } else if fd >= 0 {
+            close(fd)
+            fd = -1
+        }
+    }
+}

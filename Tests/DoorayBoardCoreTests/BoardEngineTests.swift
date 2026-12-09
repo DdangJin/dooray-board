@@ -939,8 +939,8 @@ struct BoardEngineTests {
         let opsCard = h.engine.snapshot.cards.first(where: { $0.channelId == "9300" })
         #expect(opsCard?.messages.first(where: { $0.id == customAfterBot.id })?.priority == .group)
 
-        // 4. applyAttachment on a .dm notification without mention promotes/demotes it to .bot
-        let misclassifiedDM = makeNotif(recId: 308, title: "신규 룸", body: "Custom Reporter", deliveredDate: now.addingTimeInterval(7), channelId: "9400")
+        // 4. applyAttachment on a single-room .dm notification without mention promotes/demotes it to .bot
+        let misclassifiedDM = makeNotif(recId: 308, title: "신규 룸", body: "Custom Feed", deliveredDate: now.addingTimeInterval(7), channelId: "9400")
         h.engine.show(misclassifiedDM)
         #expect(h.engine.snapshot.cards.first(where: { $0.channelId == "9400" })?.highestPriority == .dm)
         let richAtt = NotificationAttachment(title: "리포트 요약", text: "상태 정상", titleLink: "https://example.dooray.com/report/1", colorHex: "#6a7dd0")
@@ -1071,5 +1071,73 @@ struct BoardEngineTests {
         #expect(hAll.engine.snapshot.cards.count == 5)
         hAll.engine.purgeCachesOnMemoryPressure(critical: true)
         #expect(hAll.engine.snapshot.recentNotifications.count == 5)
+    }
+
+    @Test("Step 1: attachment.title invalidates summary fingerprint, unhide triggers summary, failure backs off, and activateCard merge renders")
+    func step1SummaryAndStateInvariants() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        // 1. Fingerprint changes when title-only attachment is added
+        let baseMsg = makeNotif(recId: 501, title: "Dooray! News", body: String(repeating: "가", count: 130), deliveredDate: now, channelId: "fp-ch")
+        let cardWithoutAtt = ChannelCard(channelId: "fp-ch", title: "Dooray! News", messages: [baseMsg])
+        var msgWithTitleAtt = baseMsg
+        msgWithTitleAtt.attachment = NotificationAttachment(title: "업무 제목 #1", text: nil, titleLink: nil, colorHex: nil)
+        let cardWithTitleAtt = ChannelCard(channelId: "fp-ch", title: "Dooray! News", messages: [msgWithTitleAtt])
+        #expect(CardSummaryPolicy.fingerprint(for: cardWithoutAtt) != CardSummaryPolicy.fingerprint(for: cardWithTitleAtt))
+
+        // 2. Hidden board suppresses summary request until setBoardHidden(false)
+        let hHidden = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, isBoardHidden: true, enableOnDeviceSummary: true))
+        let hiddenEffects = hHidden.engine.showBatch([baseMsg], bypassFilter: false)
+        #expect(!hiddenEffects.contains(where: { if case .requestCardSummary = $0 { return true }; return false }))
+        let unhideEffects = hHidden.engine.setBoardHidden(false)
+        #expect(unhideEffects.contains(where: { if case .requestCardSummary = $0 { return true }; return false }))
+
+        // 3. Failed summary backs off instead of retrying on every unrelated arrival
+        if case .requestCardSummary(let card, let fp) = unhideEffects.first(where: { if case .requestCardSummary = $0 { return true }; return false }) {
+            _ = hHidden.engine.applyCardSummary(cardId: card.id, fingerprint: fp, summary: nil)
+        }
+        let unrelated = makeNotif(recId: 502, title: "이디자인", body: "짧은 인사", deliveredDate: now.addingTimeInterval(1), channelId: "other-ch")
+        let nextEffects = hHidden.engine.show(unrelated)
+        #expect(!nextEffects.contains(where: { if case .requestCardSummary = $0 { return true }; return false }))
+
+        // 4. activateCard merging backfilled nil-channelId card emits .renderBoard
+        let readSync = StubReadSyncWatcher()
+        let hMerge = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard), readSyncWatcher: readSync)
+        let c1 = makeNotif(recId: 510, title: "머지 테스트방", body: "김개발: 첫 메시지", deliveredDate: now, channelId: "7001")
+        let c2 = makeNotif(recId: 511, title: "머지 테스트방 (별칭)", body: "박리드: 둘째 메시지", deliveredDate: now.addingTimeInterval(1), channelId: nil)
+        hMerge.engine.showBatch([c1, c2], bypassFilter: false)
+        #expect(hMerge.engine.snapshot.cards.count == 2)
+        let unmappedId = hMerge.engine.snapshot.cards.first(where: { $0.channelId == nil })!.id
+        readSync.titleToChannelId["머지 테스트방 (별칭)"] = "7001"
+        let actEffects = hMerge.engine.activateCard(cardId: unmappedId, optionPressed: false)
+        #expect(hMerge.engine.snapshot.cards.count == 1)
+        #expect(actEffects.contains(where: { if case .renderBoard = $0 { return true }; return false }))
+
+        // 5. hideChannel uses ChannelTitleMatcher across multi-tenant prefix
+        let hMute = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let tenantRoom = makeNotif(recId: 520, title: "[CORP] 공지방", body: "김개발: 공지", deliveredDate: now, channelId: "8001")
+        hMute.engine.show(tenantRoom)
+        #expect(hMute.engine.snapshot.cards.count == 1)
+        hMute.engine.hideChannel(title: "공지방")
+        #expect(hMute.engine.snapshot.cards.isEmpty)
+
+        // 6. Cross-room broadcast custom webhook downgrades first card from .dm -> .bot and learns non-DM
+        let hBroadcast = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let hook1 = makeNotif(recId: 530, title: "일반채널A", body: "커스텀알람", deliveredDate: now, channelId: "9101")
+        _ = hBroadcast.engine.show(hook1)
+        #expect(hBroadcast.engine.snapshot.cards.first?.highestPriority == .dm)
+
+        let hook2 = makeNotif(recId: 531, title: "일반채널B", body: "커스텀알람", deliveredDate: now.addingTimeInterval(2), channelId: "9102")
+        let broadcastEffects = hBroadcast.engine.show(hook2)
+        #expect(hBroadcast.engine.snapshot.cards.count == 2)
+        #expect(hBroadcast.engine.snapshot.cards.allSatisfy { $0.highestPriority == .bot })
+        #expect(broadcastEffects.contains(where: {
+            if case .requestAttachmentEnrichment(let n, _) = $0 { return n.id == hook1.id }
+            return false
+        }))
+        // Learned non-DM ensures follow-up message in 일반채널A without sender stays .group (not .dm)
+        let followUp = makeNotif(recId: 532, title: "일반채널A", body: "다들 확인 부탁", deliveredDate: now.addingTimeInterval(10), channelId: "9101")
+        _ = hBroadcast.engine.show(followUp)
+        let cardA = hBroadcast.engine.snapshot.cards.first { $0.channelId == "9101" }
+        #expect(cardA?.highestPriority == .group)
     }
 }

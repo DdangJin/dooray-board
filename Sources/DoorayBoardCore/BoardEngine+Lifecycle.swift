@@ -34,6 +34,7 @@ extension BoardEngine {
         var channelId: String?
         let cardTitle: String
         var dismissedBanner = false
+        var boardCardsMutated = false
 
         if let cardIdx = _snapshot.cards.firstIndex(where: { $0.id == cardId }) {
             cardTitle = _snapshot.cards[cardIdx].title
@@ -42,6 +43,8 @@ extension BoardEngine {
                !_snapshot.cards[cardIdx].containsOnlyTest,
                let resolved = lookupChannelIdForTitleLocked(cardTitle, settings: settings),
                !resolved.isEmpty {
+                let beforeCount = _snapshot.cards.count
+                let beforeIds = _snapshot.cards.map(\.id)
                 channelId = resolved
                 _snapshot.cards[cardIdx].channelId = resolved
                 for j in _snapshot.cards[cardIdx].messages.indices where _snapshot.cards[cardIdx].messages[j].channelId == nil {
@@ -49,6 +52,7 @@ extension BoardEngine {
                 }
                 mergeCardsWithSameChannelIdLocked()
                 sortAndCapCardsLocked()
+                boardCardsMutated = (_snapshot.cards.count != beforeCount) || (_snapshot.cards.map(\.id) != beforeIds)
             }
         } else if let bIdx = bannerNotifications.firstIndex(where: { $0.id == cardId }) {
             let banner = bannerNotifications.remove(at: bIdx)
@@ -93,6 +97,12 @@ extension BoardEngine {
         }
 
         var effects: [BoardEffect] = [.executeActivation(action)]
+        if boardCardsMutated {
+            effects.append(.notifyActiveCountChanged(visibleCountLocked))
+            if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
+                effects.append(.renderBoard(_snapshot))
+            }
+        }
         if dismissedBanner {
             effects.append(.dismissBanner(cardId))
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
@@ -165,6 +175,9 @@ extension BoardEngine {
         if updatedSettings.displayMode == .dedicatedBoard {
             bannerNotifications.removeAll()
             effects.append(.dismissAllBanners)
+            if !_snapshot.isScreenLocked && !updatedSettings.isBoardHidden {
+                syncSummaryAndAppendRequestsLocked(settings: updatedSettings, to: &effects)
+            }
         }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         effects.append(.renderBoard(_snapshot))
@@ -315,7 +328,12 @@ extension BoardEngine {
         guard updated.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked else {
             return []
         }
-        return [.renderBoard(_snapshot)]
+        var effects: [BoardEffect] = []
+        if !hidden {
+            syncSummaryAndAppendRequestsLocked(settings: updated, to: &effects)
+        }
+        effects.append(.renderBoard(_snapshot))
+        return effects
     }
 
     @discardableResult
@@ -337,11 +355,19 @@ extension BoardEngine {
             return effects
         }
 
-        var effects: [BoardEffect] = []
+        var rawEffects: [BoardEffect] = []
         _ = rolloverDailyCountIfNeededLocked(now: clock.now())
-        effects.append(contentsOf: pruneExpiredNotificationsLocked())
-        effects.append(contentsOf: wakeDueSnoozedCardsLocked())
-        if settingsStore.load().displayMode == .dedicatedBoard {
+        rawEffects.append(contentsOf: pruneExpiredNotificationsLocked())
+        rawEffects.append(contentsOf: wakeDueSnoozedCardsLocked())
+        let settings = settingsStore.load()
+        if settings.displayMode == .dedicatedBoard && !settings.isBoardHidden {
+            syncSummaryAndAppendRequestsLocked(settings: settings, to: &rawEffects)
+        }
+        var effects: [BoardEffect] = rawEffects.filter {
+            if case .renderBoard = $0 { return false }
+            return true
+        }
+        if settings.displayMode == .dedicatedBoard {
             effects.append(.renderBoard(_snapshot))
         }
         return effects
@@ -412,6 +438,8 @@ extension BoardEngine {
         }
         if critical {
             inFlightSummaryFingerprints.removeAll()
+            failedSummaryFingerprints.removeAll()
+            failedSummaryFingerprintOrder.removeAll()
             var liveIds: Set<UUID> = []
             for card in _snapshot.cards { liveIds.formUnion(card.messages.map(\.id)) }
             for entry in _snapshot.snoozedCards { liveIds.formUnion(entry.card.messages.map(\.id)) }
@@ -420,6 +448,8 @@ extension BoardEngine {
             for msg in bannerNotifications { liveIds.insert(msg.id) }
             attachmentCache = attachmentCache.filter { liveIds.contains($0.key) }
             attachmentCacheOrder.removeAll { attachmentCache[$0] == nil }
+            let liveCardIds = Set(_snapshot.cards.map(\.id))
+            autoExpireGraceByCardId = autoExpireGraceByCardId.filter { liveCardIds.contains($0.key) }
             pendingFilteredForEnrichment.removeAll()
             pendingFilteredOrder.removeAll()
             observedSendersByChannelKey.removeAll()

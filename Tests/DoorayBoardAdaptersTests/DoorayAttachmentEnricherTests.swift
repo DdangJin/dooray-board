@@ -599,4 +599,155 @@ struct DoorayAttachmentEnricherTests {
         #expect(extracted?.extraCount == 1)
         #expect(extracted?.text == "[긴급] 이슈 제목\n이슈 본문")
     }
+
+    @Test("Step 1: DoorayAttachmentEnricher coalesces concurrent channel requests and negative-caches cookie misses")
+    func perChannelCoalescingAndNegativeCookieCache() async throws {
+        try await withTempDirectoryAsync { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            let host = "coalesce-\(UUID().uuidString.lowercased()).example.dooray.com"
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies (host_key, name, value, last_access_utc, creation_utc) VALUES ('.example.dooray.com', 'SESSION', 'tok-coalesce', 200, 100);")
+            }
+
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let httpCalls = LockedBox(0)
+            let nowMs = Int64(clock.now().timeIntervalSince1970 * 1000)
+
+            StubURLProtocol.register(host: host) { request in
+                httpCalls.withLock { $0 += 1 }
+                let payload: [String: Any] = [
+                    "result": [
+                        "content": [
+                            "logs": [
+                                [
+                                    "sentAt": nowMs,
+                                    "text": "Msg 1",
+                                    "attachments": [["title": "제목 1", "text": "본문 1"]],
+                                ],
+                                [
+                                    "sentAt": nowMs + 100,
+                                    "text": "Msg 2",
+                                    "attachments": [["title": "제목 2", "text": "본문 2"]],
+                                ],
+                            ],
+                        ],
+                    ],
+                ]
+                let data = try! JSONSerialization.data(withJSONObject: payload)
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (resp, data)
+            }
+            defer { StubURLProtocol.unregister(host: host) }
+
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: cfg)
+            defer { session.invalidateAndCancel() }
+
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB,
+                deepLinkResolver: StubDeepLinkResolver(apiHost: host),
+                session: session,
+                clock: clock,
+                scheduler: scheduler,
+                callbackQueue: nil
+            )
+
+            let n1 = DoorayNotification(recId: 1, title: "Dooray! News", subtitle: nil, body: "Msg 1", cleanBody: "Msg 1", priority: .bot, deliveredDate: clock.now(), isTest: false, channelId: "7701")
+            let n2 = DoorayNotification(recId: 2, title: "Dooray! News", subtitle: nil, body: "Msg 2", cleanBody: "Msg 2", priority: .bot, deliveredDate: clock.now().addingTimeInterval(0.1), isTest: false, channelId: "7701")
+
+            let results = LockedArray<(UUID, String?)>()
+            enricher.enrich(notification: n1, channelId: "7701") { id, att in results.append((id, att?.title)) }
+            enricher.enrich(notification: n2, channelId: "7701") { id, att in results.append((id, att?.title)) }
+
+            for _ in 0..<80 where results.count < 2 {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            #expect(results.count == 2)
+            #expect(httpCalls.value == 1)
+
+            // Negative cookie cache: missing cookie DB skips repeated SQLite probes cleanly
+            let missingEnricher = DoorayAttachmentEnricher(
+                cookieDBPath: dir.appendingPathComponent("MissingCookies").path,
+                deepLinkResolver: StubDeepLinkResolver(apiHost: host),
+                session: session,
+                clock: clock,
+                scheduler: scheduler,
+                callbackQueue: nil
+            )
+            #expect(missingEnricher.readSessionCookieForTesting(host: host) == nil)
+            #expect(missingEnricher.readSessionCookieForTesting(host: host) == nil)
+
+            // Cache miss within 2.5s TTL still fetches fresh WAPI logs & matches log["bot"]["name"]
+            let delayedHost = "cache-miss-\(UUID().uuidString.lowercased()).example.dooray.com"
+            let delayedCalls = LockedBox(0)
+            StubURLProtocol.register(host: delayedHost) { request in
+                let callIdx = delayedCalls.withLock {
+                    $0 += 1
+                    return $0
+                }
+                let logsPayload: [[String: Any]]
+                if callIdx == 1 {
+                    logsPayload = [
+                        [
+                            "sentAt": nowMs,
+                            "text": "첫 메시지",
+                            "attachments": [["title": "첫 첨부", "text": "내용"]],
+                        ],
+                    ]
+                } else {
+                    logsPayload = [
+                        [
+                            "sentAt": nowMs - 25_000,
+                            "text": "",
+                            "bot": ["name": "Daily-리포트"],
+                            "attachments": [["title": "데일리 요약", "text": "처리 3건"]],
+                        ],
+                    ]
+                }
+                let payload: [String: Any] = ["result": ["content": ["logs": logsPayload]]]
+                let data = try! JSONSerialization.data(withJSONObject: payload)
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (resp, data)
+            }
+            defer { StubURLProtocol.unregister(host: delayedHost) }
+
+            let delayedEnricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB,
+                deepLinkResolver: StubDeepLinkResolver(apiHost: delayedHost),
+                session: session,
+                clock: clock,
+                scheduler: scheduler,
+                callbackQueue: nil
+            )
+            let d1 = DoorayNotification(recId: 10, title: "AI 업무 공유", subtitle: nil, body: "첫 메시지", cleanBody: "첫 메시지", priority: .bot, deliveredDate: clock.now(), isTest: false, channelId: "7702")
+            let d2 = DoorayNotification(recId: 11, title: "AI 업무 공유", subtitle: nil, body: "Daily-리포트", cleanBody: "Daily-리포트", priority: .bot, deliveredDate: clock.now().addingTimeInterval(0.2), isTest: false, channelId: "7702")
+
+            let delayedBox1 = LockedBox<NotificationAttachment?>(nil)
+            let done1 = LockedBox(false)
+            delayedEnricher.enrich(notification: d1, channelId: "7702") { _, att in
+                delayedBox1.withLock { $0 = att }
+                done1.withLock { $0 = true }
+            }
+            for _ in 0..<80 where !done1.value {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            #expect(delayedBox1.value?.title == "첫 첨부")
+
+            clock.advance(by: 0.2)
+            let delayedBox2 = LockedBox<NotificationAttachment?>(nil)
+            let done2 = LockedBox(false)
+            delayedEnricher.enrich(notification: d2, channelId: "7702") { _, att in
+                delayedBox2.withLock { $0 = att }
+                done2.withLock { $0 = true }
+            }
+            for _ in 0..<80 where !done2.value {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            #expect(delayedBox2.value?.title == "데일리 요약")
+            #expect(delayedCalls.value == 2)
+        }
+    }
 }

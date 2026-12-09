@@ -241,5 +241,20 @@ struct CoreBaselineTests {
         #expect(!AppUpdatePolicy.canInstallInPlace(bundlePath: "/Volumes/DoorayBoard/DoorayBoard.app", homeDirectory: "/Users/tester"))
         #expect(AppUpdatePolicy.isAdHocSignature(codesignOutput: "Signature=adhoc\nCDHash=..."))
         #expect(!AppUpdatePolicy.isAdHocSignature(codesignOutput: "Authority=Developer ID Application"))
+
+        // Step 1: Prerelease ordering & ./ checksum prefix
+        #expect(SemanticVersion(parsing: "1.11.0-rc1")! < SemanticVersion(parsing: "1.11.0")!)
+        let dotSlashSums = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF  ./DoorayBoard-1.12.0-universal.dmg"
+        #expect(
+            AppUpdatePolicy.parseExpectedSHA256(from: dotSlashSums, filename: "DoorayBoard-1.12.0-universal.dmg")
+                == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        )
+
+        // Step 1: ScreenMatcher resolves renamed duplicate monitor by preferredDisplayId
+        let renamedMonitors = [
+            DisplayDescriptor(displayId: 10, name: "DELL U2723QE", frame: DisplayRect(x: 0, y: 0, width: 1920, height: 1080), visibleFrame: DisplayRect(x: 0, y: 0, width: 1920, height: 1055), isPrimary: true),
+            DisplayDescriptor(displayId: 20, name: "DELL U2723QE (1)", frame: DisplayRect(x: 1920, y: 0, width: 1920, height: 1080), visibleFrame: DisplayRect(x: 1920, y: 0, width: 1920, height: 1055), isPrimary: false),
+        ]
+        #expect(ScreenMatcher.resolveTargetDisplay(named: "DELL U2723QE", preferredDisplayId: 20, in: renamedMonitors)?.displayId == 20)
     }
 }

@@ -202,13 +202,22 @@ public struct ChannelCard: Equatable, Sendable, Identifiable {
     public var isPinned: Bool
     public var summaryText: String?
     public var isSummarizing: Bool
+    public var overflowMessageCount: Int
+
+    public var totalMessageCount: Int {
+        messages.count + overflowMessageCount
+    }
 
     public var latestDate: Date? {
         messages.first?.deliveredDate
     }
 
     public var highestPriority: PriorityTier {
-        messages.map(\.priority).min() ?? .group
+        guard var best = messages.first?.priority else { return .group }
+        for msg in messages.dropFirst() where msg.priority < best {
+            best = msg.priority
+        }
+        return best
     }
 
     public var containsOnlyTest: Bool {
@@ -222,7 +231,8 @@ public struct ChannelCard: Equatable, Sendable, Identifiable {
         messages: [DoorayNotification],
         isPinned: Bool = false,
         summaryText: String? = nil,
-        isSummarizing: Bool = false
+        isSummarizing: Bool = false,
+        overflowMessageCount: Int = 0
     ) {
         self.id = id
         self.channelId = channelId
@@ -231,6 +241,7 @@ public struct ChannelCard: Equatable, Sendable, Identifiable {
         self.isPinned = isPinned
         self.summaryText = summaryText
         self.isSummarizing = isSummarizing
+        self.overflowMessageCount = max(0, overflowMessageCount)
     }
 }
 
@@ -332,6 +343,13 @@ public enum ScreenMatcher {
         if let preferredDisplayId,
            let idMatch = displays.first(where: { $0.displayId == preferredDisplayId && $0.name == targetName }) {
             return idMatch
+        }
+        if let preferredDisplayId,
+           let renamedIdMatch = displays.first(where: {
+               $0.displayId == preferredDisplayId
+                   && ($0.name.hasPrefix(targetName) || targetName.hasPrefix($0.name))
+           }) {
+            return renamedIdMatch
         }
         if let exact = displays.first(where: { $0.name == targetName }) {
             return exact

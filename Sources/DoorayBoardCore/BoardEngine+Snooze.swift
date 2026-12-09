@@ -10,6 +10,7 @@ extension BoardEngine {
 
         guard let idx = _snapshot.cards.firstIndex(where: { $0.id == cardId }) else { return [] }
         var card = _snapshot.cards.remove(at: idx)
+        autoExpireGraceByCardId.removeValue(forKey: cardId)
         let wakeAt = clock.now().addingTimeInterval(max(60, duration))
 
         if let existingIdx = _snapshot.snoozedCards.firstIndex(where: { entry in
@@ -58,7 +59,7 @@ extension BoardEngine {
         if settings.displayMode == .dedicatedBoard {
             _snapshot.highlightedCardId = targetId
             _snapshot.pulseHighPriority = entry.card.highestPriority.isHighPriority
-            if !_snapshot.isScreenLocked {
+            if !_snapshot.isScreenLocked && !settings.isBoardHidden {
                 syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
             }
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
@@ -94,7 +95,7 @@ extension BoardEngine {
         var effects: [BoardEffect] = [.scheduleNextSnoozeWake(at: nextWake)]
 
         if settings.displayMode == .dedicatedBoard {
-            if !_snapshot.isScreenLocked {
+            if !_snapshot.isScreenLocked && !settings.isBoardHidden {
                 syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
             }
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
@@ -123,6 +124,10 @@ extension BoardEngine {
     func wakeDueSnoozedCardsLocked() -> [BoardEffect] {
         guard !_snapshot.isScreenLocked else { return [] }
         let now = clock.now()
+        let settings = settingsStore.load()
+        guard !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) else {
+            return []
+        }
         guard !_snapshot.snoozedCards.isEmpty else {
             _ = rescheduleSnoozeWakeLocked()
             return []
@@ -145,14 +150,13 @@ extension BoardEngine {
         }
         sortAndCapCardsLocked()
 
-        let settings = settingsStore.load()
         _snapshot.displayMode = settings.displayMode
         var effects: [BoardEffect] = [.scheduleNextSnoozeWake(at: nextWake)]
 
         if settings.displayMode == .dedicatedBoard {
             _snapshot.highlightedCardId = lastId
             _snapshot.pulseHighPriority = anyHighPriority
-            if !_snapshot.isScreenLocked {
+            if !_snapshot.isScreenLocked && !settings.isBoardHidden {
                 syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
             }
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
