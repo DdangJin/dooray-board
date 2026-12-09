@@ -19,6 +19,10 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
 
     private let clockTimer = MainActorTimerBox()
     private var cardViews: [BoardCardView] = []
+    private var cardViewsById: [UUID: BoardCardView] = [:]
+    private weak var backgroundEffectView: NSVisualEffectView?
+    private weak var flatCanvasView: FlippedView?
+    private weak var gridDocView: FlippedView?
     private weak var activeScrollView: NSScrollView?
     private var savedScrollY: CGFloat = 0
     private var expandedCardIds: Set<UUID> = []
@@ -29,6 +33,11 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     private let ambientP1EdgeView = NSView()
     private let headerView: BoardHeaderView
     private let canvasContainer = NSView()
+
+    private let undoToastBar = NSView()
+    private let undoToastLabel = NSTextField(labelWithString: "")
+    private let undoToastButton: PillActionButton
+    private let undoToastWorkItem = WorkItemBox()
 
     private weak var standbyView: BoardStandbyView?
     private weak var botTickerView: BotTickerBarView?
@@ -79,6 +88,19 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
 
         let targetDisplayTitle = Self.resolvedDisplayTitle(settings: settings, displays: resolvedDisplaysProvider())
         self.headerView = BoardHeaderView(boardWidth: frame.width, targetDisplayTitle: targetDisplayTitle)
+        self.undoToastButton = PillActionButton(
+            title: "실행 취소",
+            leadingSymbol: "arrow.uturn.backward",
+            fontSize: 11.5,
+            iconSize: 11,
+            height: 24,
+            horizontalPadding: 10,
+            cornerRadius: 8,
+            baseAlpha: 0.22,
+            hoverAlpha: 0.36,
+            borderAlpha: 0.34,
+            toolTip: "방금 확인 처리한 카드 복원"
+        )
 
         super.init(contentRect: frame)
 
@@ -98,11 +120,13 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
 
     deinit {
         clockTimer.invalidate()
+        undoToastWorkItem.cancel()
     }
 
     override public func close() {
         delegate = nil
         clockTimer.invalidate()
+        undoToastWorkItem.cancel()
         super.close()
     }
 
@@ -114,10 +138,20 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var botTickerFrameForTesting: NSRect? { botTickerView?.frame }
     public var cardViewsForTesting: [BoardCardView] { cardViews }
     public var standbyViewForTesting: BoardStandbyView? { standbyView }
+    public var backdropEffectStateForTesting: NSVisualEffectView.State? { backgroundEffectView?.state }
+    public var isUndoToastVisibleForTesting: Bool { !undoToastBar.isHidden && undoToastBar.alphaValue > 0.01 }
     public var isAmbientP1EdgeVisibleForTesting: Bool { !ambientP1EdgeView.isHidden }
     public var isAmbientP1BreathingForTesting: Bool { ambientP1EdgeView.layer?.animation(forKey: "ambientBreathing") != nil }
     public var ambientP1EdgeColorForTesting: NSColor? {
         ambientP1EdgeView.layer?.backgroundColor.flatMap { NSColor(cgColor: $0) }
+    }
+
+    public func showUndoToastForTesting(message: String = "카드를 확인 처리했습니다") {
+        showUndoToast(message: message)
+    }
+
+    public func triggerUndoToastTapForTesting() {
+        handleUndoToastTap()
     }
 
     public func botTickerMenuForTesting(for botCards: [ChannelCard]) -> NSMenu {
@@ -162,6 +196,42 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         self.highlightedCardId = highlightedCardId
         self.pulseHighPriority = pulseHighPriority
         refreshAll(highlightedCardId: highlightedCardId, pulseHighPriority: pulseHighPriority)
+    }
+
+    public func update(
+        frame: NSRect,
+        snapshot: BoardSnapshot,
+        settings: SettingsSnapshot,
+        highlightedCardId: UUID? = nil,
+        pulseHighPriority: Bool = false
+    ) {
+        if self.frame != frame {
+            setFrame(frame, display: true)
+        }
+        update(
+            snapshot: snapshot,
+            settings: settings,
+            highlightedCardId: highlightedCardId,
+            pulseHighPriority: pulseHighPriority
+        )
+    }
+
+    public func jumpToFirstHighPriorityCard() {
+        guard let targetIdx = snapshot.cards.firstIndex(where: { $0.highestPriority.isHighPriority }) else {
+            return
+        }
+        let targetId = snapshot.cards[targetIdx].id
+        if let sv = activeScrollView,
+           let targetView = cardViewsById[targetId] {
+            let docH = sv.documentView?.bounds.height ?? 0
+            let visH = sv.contentView.bounds.height
+            let maxY = max(0, docH - visH)
+            let targetY = min(maxY, max(0, targetView.frame.minY - 12))
+            sv.contentView.scroll(to: NSPoint(x: 0, y: targetY))
+            sv.reflectScrolledClipView(sv.contentView)
+            savedScrollY = targetY
+        }
+        cardViewsById[targetId]?.triggerBorderPulse()
     }
 
     public func updateWatcherStatus(_ status: WatcherStatus) {
@@ -245,12 +315,12 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
 
     private func startClockTimer() {
         clockTimer.invalidate()
-        let timer = Timer(timeInterval: 5.0, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 15.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.updateClocks()
             }
         }
-        timer.tolerance = 0.5
+        timer.tolerance = 1.5
         RunLoop.main.add(timer, forMode: .common)
         clockTimer.set(timer)
         updateClockLabelsOnly()
@@ -258,24 +328,26 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
 
     private func updateClockLabelsOnly() {
         let now = nowProvider()
-        let motionInput = motionInputProvider()
-        let viewState = presenter.buildViewState(
-            snapshot: snapshot,
-            settings: settings,
-            boardWidth: Double(frame.width),
-            now: now,
-            calendar: calendar,
-            motionInput: motionInput
-        )
         headerView.updateClock(now: now, calendar: calendar)
-        standbyView?.updateClock(
-            now: now,
-            calendar: calendar,
-            dailySummary: viewState.standbyDailySummary,
-            isDimStandby: viewState.isDimStandby,
-            pixelShiftOffset: viewState.pixelShiftOffset,
-            motionInput: motionInput
-        )
+        if let standbyView {
+            let motionInput = motionInputProvider()
+            let viewState = presenter.buildViewState(
+                snapshot: snapshot,
+                settings: settings,
+                boardWidth: Double(frame.width),
+                now: now,
+                calendar: calendar,
+                motionInput: motionInput
+            )
+            standbyView.updateClock(
+                now: now,
+                calendar: calendar,
+                dailySummary: viewState.standbyDailySummary,
+                isDimStandby: viewState.isDimStandby,
+                pixelShiftOffset: viewState.pixelShiftOffset,
+                motionInput: motionInput
+            )
+        }
         for cardView in cardViews {
             cardView.updateRelativeTime(now: now, calendar: calendar)
         }
@@ -300,6 +372,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         effectView.material = .hudWindow
         effectView.blendingMode = .behindWindow
         effectView.state = .active
+        self.backgroundEffectView = effectView
 
         let motionInput = motionInputProvider()
         backdropTintView.frame = rootRect
@@ -323,8 +396,11 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             let keepHeaderBright = !self.snapshot.snoozedCards.isEmpty || self.snapshot.watcherStatus.isPermissionDenied
             if dimStandby && !keepHeaderBright {
                 let dimAlpha: CGFloat = self.motionInputProvider().increaseContrast ? 0.78 : 0.38
-                self.headerView.alphaValue = inside ? 1.0 : dimAlpha
-            } else {
+                let targetAlpha: CGFloat = inside ? 1.0 : dimAlpha
+                if abs(self.headerView.alphaValue - targetAlpha) >= 0.001 {
+                    self.headerView.alphaValue = targetAlpha
+                }
+            } else if abs(self.headerView.alphaValue - 1.0) >= 0.001 {
                 self.headerView.alphaValue = 1.0
             }
         }
@@ -337,6 +413,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         ambientP1EdgeView.wantsLayer = true
         ambientP1EdgeView.isHidden = true
         backdropTintView.addSubview(ambientP1EdgeView)
+
+        configureUndoToastBar()
+        backdropTintView.addSubview(undoToastBar)
 
         NSLayoutConstraint.activate([
             headerView.leadingAnchor.constraint(equalTo: backdropTintView.leadingAnchor),
@@ -352,9 +431,97 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             ambientP1EdgeView.trailingAnchor.constraint(equalTo: backdropTintView.trailingAnchor),
             ambientP1EdgeView.topAnchor.constraint(equalTo: backdropTintView.topAnchor),
             ambientP1EdgeView.heightAnchor.constraint(equalToConstant: 3),
+
+            undoToastBar.centerXAnchor.constraint(equalTo: backdropTintView.centerXAnchor),
+            undoToastBar.bottomAnchor.constraint(equalTo: backdropTintView.bottomAnchor, constant: -24),
         ])
 
         self.contentView = effectView
+    }
+
+    private func configureUndoToastBar() {
+        undoToastBar.translatesAutoresizingMaskIntoConstraints = false
+        undoToastBar.wantsLayer = true
+        undoToastBar.layer?.cornerRadius = 12
+        undoToastBar.layer?.cornerCurve = .continuous
+        undoToastBar.layer?.backgroundColor = NSColor(calibratedWhite: 0.14, alpha: 0.94).cgColor
+        undoToastBar.layer?.borderWidth = 1
+        undoToastBar.layer?.borderColor = BoardColors.textWhite(alpha: 0.24).cgColor
+        undoToastBar.isHidden = true
+        undoToastBar.alphaValue = 0
+
+        undoToastLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        undoToastLabel.textColor = BoardColors.textPrimary
+        undoToastLabel.lineBreakMode = .byTruncatingTail
+        undoToastLabel.maximumNumberOfLines = 1
+        undoToastLabel.isSelectable = false
+
+        undoToastButton.onTap = { [weak self] in
+            self?.handleUndoToastTap()
+        }
+
+        let stack = NSStackView(views: [undoToastLabel, undoToastButton])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 12
+        undoToastBar.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: undoToastBar.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: undoToastBar.trailingAnchor, constant: -10),
+            stack.topAnchor.constraint(equalTo: undoToastBar.topAnchor, constant: 7),
+            stack.bottomAnchor.constraint(equalTo: undoToastBar.bottomAnchor, constant: -7),
+        ])
+    }
+
+    private func showUndoToast(message: String) {
+        undoToastWorkItem.cancel()
+        undoToastLabel.stringValue = message
+        undoToastBar.isHidden = false
+        if MotionPolicy.shouldReduceMotion(input: motionInputProvider()) || !isVisible {
+            undoToastBar.alphaValue = 1.0
+        } else {
+            undoToastBar.alphaValue = 0.0
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.16
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                undoToastBar.animator().alphaValue = 1.0
+            }
+        }
+        let dismissItem = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.hideUndoToast(animated: true)
+            }
+        }
+        undoToastWorkItem.replace(with: dismissItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: dismissItem)
+    }
+
+    private func hideUndoToast(animated: Bool) {
+        undoToastWorkItem.cancel()
+        guard !undoToastBar.isHidden else { return }
+        if !animated || MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
+            undoToastBar.alphaValue = 0
+            undoToastBar.isHidden = true
+            return
+        }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.16
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            undoToastBar.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                if self?.undoToastBar.alphaValue == 0 {
+                    self?.undoToastBar.isHidden = true
+                }
+            }
+        })
+    }
+
+    private func handleUndoToastTap() {
+        hideUndoToast(animated: false)
+        onUndoDismissed?()
     }
 
     private func updateAmbientP1Edge() {
@@ -399,7 +566,10 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         headerView.onTogglePause = { [weak self] in self?.onTogglePause?() }
         headerView.onResetFilterToAll = { [weak self] in self?.onResetFilterToAll?() }
         headerView.onUndoDismissed = { [weak self] in self?.onUndoDismissed?() }
-        headerView.onClearAll = { [weak self] in self?.onClearAll?() }
+        headerView.onClearAll = { [weak self] in
+            self?.showUndoToast(message: "모든 카드를 확인 처리했습니다")
+            self?.onClearAll?()
+        }
         headerView.onWakeSnoozedCard = { [weak self] id in self?.onWakeSnoozedCard?(id) }
         headerView.onWakeAllSnoozed = { [weak self] in self?.onWakeAllSnoozed?() }
     }
@@ -473,17 +643,35 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 || settings.isQuietHoursActive(at: now, calendar: calendar)
                 || settings.isFocusSyncPauseActive(at: now)
         )
+        let targetState: NSVisualEffectView.State = (dimStandby || settings.backdropOpacity == .solid || motionInput.reduceTransparency)
+            ? .inactive
+            : .active
+        if backgroundEffectView?.state != targetState {
+            backgroundEffectView?.state = targetState
+        }
+
         if dimStandby {
-            backdropTintView.layer?.backgroundColor = BoardColors.oledBlack.cgColor
+            let oledCG = BoardColors.oledBlack.cgColor
+            if backdropTintView.layer?.backgroundColor != oledCG {
+                backdropTintView.layer?.backgroundColor = oledCG
+            }
             let keepHeaderBright = !snapshot.snoozedCards.isEmpty || snapshot.watcherStatus.isPermissionDenied
             let dimAlpha: CGFloat = motionInput.increaseContrast ? 0.78 : 0.38
-            headerView.alphaValue = (isHeaderHovered || keepHeaderBright) ? 1.0 : dimAlpha
+            let targetAlpha: CGFloat = (isHeaderHovered || keepHeaderBright) ? 1.0 : dimAlpha
+            if abs(headerView.alphaValue - targetAlpha) >= 0.001 {
+                headerView.alphaValue = targetAlpha
+            }
         } else {
-            backdropTintView.layer?.backgroundColor = BoardColors.backdrop(
+            let targetColor = BoardColors.backdrop(
                 opacity: settings.backdropOpacity,
                 reduceTransparency: motionInput.reduceTransparency
             ).cgColor
-            headerView.alphaValue = 1.0
+            if backdropTintView.layer?.backgroundColor != targetColor {
+                backdropTintView.layer?.backgroundColor = targetColor
+            }
+            if abs(headerView.alphaValue - 1.0) >= 0.001 {
+                headerView.alphaValue = 1.0
+            }
         }
     }
 
@@ -491,13 +679,6 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         if let sv = activeScrollView {
             savedScrollY = sv.contentView.bounds.origin.y
         }
-        activeScrollView = nil
-        for sub in canvasContainer.subviews {
-            sub.removeFromSuperview()
-        }
-        cardViews.removeAll()
-        botTickerView = nil
-        standbyView = nil
 
         let totalSize = frame.size
         let pad = Self.outerPadding
@@ -518,6 +699,17 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
 
         if viewState.isStandby {
             savedScrollY = 0
+            activeScrollView = nil
+            flatCanvasView = nil
+            gridDocView = nil
+            botTickerView = nil
+            standbyView = nil
+            cardViewsById.removeAll()
+            cardViews.removeAll()
+            for sub in canvasContainer.subviews {
+                sub.removeFromSuperview()
+            }
+
             let standby = BoardStandbyView(
                 watcherStatus: snapshot.watcherStatus,
                 snoozedCards: snapshot.snoozedCards,
@@ -543,6 +735,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             updateBackdropForCurrentState()
             return
         }
+
+        standbyView?.removeFromSuperview()
+        standbyView = nil
         updateBackdropForCurrentState()
 
         let mainCards = snapshot.cards.filter { $0.isPinned || $0.highestPriority != .bot }
@@ -556,15 +751,17 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             let tickerH: CGFloat = ceil(38 * CGFloat(settings.fontScale.multiplier))
             let tickerGap: CGFloat = 10
             let tickerFrame = NSRect(x: pad, y: pad, width: canvasW, height: tickerH)
+            botTickerView?.removeFromSuperview()
             let ticker = BotTickerBarView(
                 frame: tickerFrame,
                 botCards: botCards,
                 fontMultiplier: settings.fontScale.multiplier,
-                motionInput: motionInputProvider(),
+                motionInput: motionInput,
                 onActivate: { [weak self] anchor in
                     self?.showBotTickerMenu(from: anchor, botCards: botCards)
                 },
                 onDismissAll: { [weak self] in
+                    self?.showUndoToast(message: "봇 알림을 확인 처리했습니다")
                     self?.onDismissBotCards?()
                 }
             )
@@ -575,6 +772,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             upperCanvasY = pad + tickerH + tickerGap
             upperCanvasH = max(140, canvasH - tickerH - tickerGap)
         } else {
+            botTickerView?.removeFromSuperview()
+            botTickerView = nil
             displayCards = snapshot.cards
             upperCanvasY = pad
             upperCanvasH = canvasH
@@ -582,6 +781,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
 
         let count = displayCards.count
         if count >= 7 {
+            flatCanvasView?.removeFromSuperview()
+            flatCanvasView = nil
             buildScrollableGrid(
                 displayCards: displayCards,
                 canvasX: pad,
@@ -594,31 +795,34 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             )
             return
         }
-        savedScrollY = 0
 
-        let flippedCanvas = FlippedView(frame: NSRect(x: pad, y: upperCanvasY, width: canvasW, height: upperCanvasH))
-        canvasContainer.addSubview(flippedCanvas)
+        savedScrollY = 0
+        activeScrollView?.removeFromSuperview()
+        activeScrollView = nil
+        gridDocView = nil
+
+        let flatRect = NSRect(x: pad, y: upperCanvasY, width: canvasW, height: upperCanvasH)
+        let flippedCanvas: FlippedView
+        if let existingFlat = flatCanvasView {
+            existingFlat.frame = flatRect
+            flippedCanvas = existingFlat
+        } else {
+            let created = FlippedView(frame: flatRect)
+            canvasContainer.addSubview(created)
+            flatCanvasView = created
+            flippedCanvas = created
+        }
 
         let specs = computeCardSpecs(count: count, width: canvasW, height: upperCanvasH, gap: gap)
-        for (idx, card) in displayCards.enumerated() where idx < specs.count {
-            let (rect, scale) = specs[idx]
-            let isTarget = (highlightedCardId == card.id)
-            let cardView = makeCardView(
-                frame: rect,
-                card: card,
-                isHighlighted: isTarget || idx == 0,
-                scale: scale,
-                isDense: false
-            )
-            flippedCanvas.addSubview(cardView)
-            cardViews.append(cardView)
-            if isTarget {
-                animateCardEntrance(cardView)
-                if pulseHighPriority {
-                    cardView.triggerBorderPulse()
-                }
-            }
+        let items: [(card: ChannelCard, rect: NSRect, scale: CardScale, isDense: Bool)] = zip(displayCards, specs).map { card, spec in
+            (card: card, rect: spec.0, scale: spec.1, isDense: false)
         }
+        reconcileCardViews(
+            items: items,
+            in: flippedCanvas,
+            highlightedCardId: highlightedCardId,
+            pulseHighPriority: pulseHighPriority
+        )
     }
 
     private func buildScrollableGrid(
@@ -631,52 +835,75 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         highlightedCardId: UUID?,
         pulseHighPriority: Bool
     ) {
-        let scrollView = NSScrollView(frame: NSRect(x: canvasX, y: canvasY, width: canvasW, height: canvasH))
-        scrollView.drawsBackground = false
-        scrollView.hasVerticalScroller = true
-        scrollView.hasHorizontalScroller = false
-        scrollView.autohidesScrollers = true
-        scrollView.borderType = .noBorder
+        let scrollRect = NSRect(x: canvasX, y: canvasY, width: canvasW, height: canvasH)
+        let scrollView: NSScrollView
+        let docView: FlippedView
+        if let existingSV = activeScrollView, let existingDoc = gridDocView {
+            existingSV.frame = scrollRect
+            scrollView = existingSV
+            docView = existingDoc
+        } else {
+            let sv = NSScrollView(frame: scrollRect)
+            sv.drawsBackground = false
+            sv.hasVerticalScroller = true
+            sv.hasHorizontalScroller = false
+            sv.autohidesScrollers = true
+            sv.borderType = .noBorder
+            let dv = FlippedView(frame: NSRect(x: 0, y: 0, width: canvasW, height: canvasH))
+            sv.documentView = dv
+            canvasContainer.addSubview(sv)
+            activeScrollView = sv
+            gridDocView = dv
+            scrollView = sv
+            docView = dv
+        }
 
         let contentW = scrollView.contentSize.width > 0 ? scrollView.contentSize.width : canvasW
-        let cols = contentW < 840 ? 2 : 3
+        let cols = contentW >= 2200 ? 4 : (contentW < 840 ? 2 : 3)
         let cardW = floor((contentW - gap * CGFloat(cols - 1)) / CGFloat(cols))
-        let cardH: CGFloat = ceil(186 * CGFloat(settings.fontScale.multiplier))
+        let baseCardH: CGFloat = ceil(186 * CGFloat(settings.fontScale.multiplier))
+        let expandedCardH: CGFloat = ceil(300 * CGFloat(settings.fontScale.multiplier))
         let rows = Int(ceil(Double(displayCards.count) / Double(cols)))
-        let docH = max(canvasH, CGFloat(rows) * cardH + CGFloat(max(0, rows - 1)) * gap)
 
-        let docView = FlippedView(frame: NSRect(x: 0, y: 0, width: contentW, height: docH))
+        var rowHeights: [CGFloat] = []
+        rowHeights.reserveCapacity(rows)
+        var rowYOffsets: [CGFloat] = []
+        rowYOffsets.reserveCapacity(rows)
+        var cursorY: CGFloat = 0
+        for r in 0..<rows {
+            rowYOffsets.append(cursorY)
+            let startIdx = r * cols
+            let endIdx = min(displayCards.count, startIdx + cols)
+            let hasExpanded = displayCards[startIdx..<endIdx].contains { expandedCardIds.contains($0.id) }
+            let rH = hasExpanded ? expandedCardH : baseCardH
+            rowHeights.append(rH)
+            cursorY += rH + gap
+        }
+        let docH = max(canvasH, rows > 0 ? cursorY - gap : canvasH)
+        docView.frame = NSRect(x: 0, y: 0, width: contentW, height: docH)
+
+        var items: [(card: ChannelCard, rect: NSRect, scale: CardScale, isDense: Bool)] = []
+        items.reserveCapacity(displayCards.count)
         var highlightedRect: NSRect?
         for (idx, card) in displayCards.enumerated() {
             let row = idx / cols
             let col = idx % cols
             let x = CGFloat(col) * (cardW + gap)
-            let y = CGFloat(row) * (cardH + gap)
-            let rect = NSRect(x: x, y: y, width: cardW, height: cardH)
-            let isTarget = (highlightedCardId == card.id)
-            if isTarget {
+            let y = rowYOffsets[row]
+            let rect = NSRect(x: x, y: y, width: cardW, height: rowHeights[row])
+            if highlightedCardId == card.id {
                 highlightedRect = rect
             }
-            let cardView = makeCardView(
-                frame: rect,
-                card: card,
-                isHighlighted: isTarget || idx == 0,
-                scale: .compact,
-                isDense: true
-            )
-            docView.addSubview(cardView)
-            cardViews.append(cardView)
-            if isTarget {
-                animateCardEntrance(cardView)
-                if pulseHighPriority {
-                    cardView.triggerBorderPulse()
-                }
-            }
+            items.append((card: card, rect: rect, scale: .compact, isDense: true))
         }
 
-        scrollView.documentView = docView
-        canvasContainer.addSubview(scrollView)
-        activeScrollView = scrollView
+        reconcileCardViews(
+            items: items,
+            in: docView,
+            highlightedCardId: highlightedCardId,
+            pulseHighPriority: pulseHighPriority
+        )
+
         let maxScrollY = max(0, docH - canvasH)
         let clampedY = max(0, min(savedScrollY, maxScrollY))
         var targetY = clampedY
@@ -689,6 +916,82 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         }
         scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
         scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+
+    private func reconcileCardViews(
+        items: [(card: ChannelCard, rect: NSRect, scale: CardScale, isDense: Bool)],
+        in container: NSView,
+        highlightedCardId: UUID?,
+        pulseHighPriority: Bool
+    ) {
+        let nextIds = Set(items.map(\.card.id))
+        for (id, existing) in cardViewsById where !nextIds.contains(id) {
+            existing.removeFromSuperview()
+            cardViewsById.removeValue(forKey: id)
+        }
+
+        let mentionRule = MentionRule(
+            keywords: settings.mentionKeywords,
+            includeChannelMention: settings.includeChannelMention
+        )
+        var orderedViews: [BoardCardView] = []
+        orderedViews.reserveCapacity(items.count)
+
+        for (idx, item) in items.enumerated() {
+            let card = item.card
+            let cardId = card.id
+            let isTarget = (highlightedCardId == cardId)
+            let toggleExpandHandler: () -> Void = { [weak self] in
+                guard let self else { return }
+                if self.expandedCardIds.contains(cardId) {
+                    self.expandedCardIds.remove(cardId)
+                } else {
+                    self.expandedCardIds.insert(cardId)
+                }
+                self.rebuildCanvas(highlightedCardId: nil, pulseHighPriority: false)
+            }
+
+            let cardView: BoardCardView
+            if let existing = cardViewsById[cardId] {
+                if existing.superview !== container {
+                    container.addSubview(existing)
+                }
+                existing.configure(
+                    frame: item.rect,
+                    card: card,
+                    isHighlighted: isTarget || idx == 0,
+                    scale: item.scale,
+                    isDense: item.isDense,
+                    isExpanded: expandedCardIds.contains(cardId),
+                    fontMultiplier: settings.fontScale.multiplier,
+                    useDeepLinkOnCardClick: settings.useDeepLinkOnCardClick,
+                    mentionMatcher: mentionMatcher,
+                    mentionRule: mentionRule,
+                    onToggleExpand: toggleExpandHandler
+                )
+                cardView = existing
+            } else {
+                cardView = makeCardView(
+                    frame: item.rect,
+                    card: card,
+                    isHighlighted: isTarget || idx == 0,
+                    scale: item.scale,
+                    isDense: item.isDense,
+                    onToggleExpand: toggleExpandHandler
+                )
+                cardViewsById[cardId] = cardView
+                container.addSubview(cardView)
+            }
+
+            orderedViews.append(cardView)
+            if isTarget {
+                animateCardEntrance(cardView)
+                if pulseHighPriority {
+                    cardView.triggerBorderPulse()
+                }
+            }
+        }
+        cardViews = orderedViews
     }
 
     // MARK: - Bot Ticker Menu
@@ -787,10 +1090,12 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
 
     @objc private func botTickerDismissCard(_ sender: NSMenuItem) {
         guard let str = sender.representedObject as? String, let id = UUID(uuidString: str) else { return }
+        showUndoToast(message: "봇 알림을 확인 처리했습니다")
         onCardDismiss?(id)
     }
 
     @objc private func botTickerDismissAll() {
+        showUndoToast(message: "봇/뉴스 알림을 모두 비웠습니다")
         onDismissBotCards?()
     }
 
@@ -929,7 +1234,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         card: ChannelCard,
         isHighlighted: Bool,
         scale: CardScale,
-        isDense: Bool
+        isDense: Bool,
+        onToggleExpand: @escaping () -> Void
     ) -> BoardCardView {
         let cardId = card.id
         let roomTitle = card.title
@@ -956,6 +1262,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 self?.onCardActivate?(cardId, optionPressed)
             },
             onDismiss: { [weak self] in
+                self?.showUndoToast(message: "카드를 확인 처리했습니다")
                 self?.onCardDismiss?(cardId)
             },
             onMute: { [weak self] in
@@ -970,15 +1277,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             onOpenAttachmentLink: { [weak self] url in
                 self?.onCardOpenLink?(cardId, url)
             },
-            onToggleExpand: { [weak self] in
-                guard let self else { return }
-                if self.expandedCardIds.contains(cardId) {
-                    self.expandedCardIds.remove(cardId)
-                } else {
-                    self.expandedCardIds.insert(cardId)
-                }
-                self.rebuildCanvas(highlightedCardId: nil, pulseHighPriority: false)
-            }
+            onToggleExpand: onToggleExpand
         )
     }
 

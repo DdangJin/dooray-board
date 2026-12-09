@@ -1260,4 +1260,112 @@ final class BannerAndBoardUITests: XCTestCase {
             }
         }
     }
+
+    func testStep3CardDiffingReuseUltrawide4ColPowerGlassUndoToastAndAccessibilityActions() throws {
+        let now = Date()
+        func makeCard(idx: Int, overflow: Int = 0) -> ChannelCard {
+            let msg1 = DoorayNotification(
+                recId: Int64(idx * 10 + 1),
+                title: "방 \(idx)",
+                subtitle: nil,
+                body: "김개발: 메시지 \(idx)-1",
+                sender: "김개발",
+                cleanBody: "메시지 \(idx)-1",
+                priority: idx == 0 ? .mention : .group,
+                deliveredDate: now.addingTimeInterval(Double(idx)),
+                isTest: false,
+                channelId: "ch-\(idx)"
+            )
+            let msg2 = DoorayNotification(
+                recId: Int64(idx * 10 + 2),
+                title: "방 \(idx)",
+                subtitle: nil,
+                body: "박리드: 메시지 \(idx)-2",
+                sender: "박리드",
+                cleanBody: "메시지 \(idx)-2",
+                priority: .group,
+                deliveredDate: now.addingTimeInterval(Double(idx) + 0.5),
+                isTest: false,
+                channelId: "ch-\(idx)"
+            )
+            return ChannelCard(channelId: "ch-\(idx)", title: "방 \(idx)", messages: [msg2, msg1], overflowMessageCount: overflow)
+        }
+
+        final class MotionStateBox: @unchecked Sendable {
+            var value = AccessibilityMotionInput()
+        }
+        let motionBox = MotionStateBox()
+        let cards = (0..<8).map { makeCard(idx: $0, overflow: $0 == 0 ? 3 : 0) }
+        let board = DedicatedBoardPanel(
+            frame: NSRect(x: -5000, y: -5000, width: 2560, height: 1080),
+            settings: SettingsSnapshot(displayMode: .dedicatedBoard, backdropOpacity: .normal, dimStandbyMode: true),
+            motionInputProvider: { motionBox.value }
+        )
+        defer { board.close() }
+
+        // 1. Dim standby sets backdropEffectView.state == .inactive
+        board.update(snapshot: BoardSnapshot(cards: []), settings: SettingsSnapshot(displayMode: .dedicatedBoard, dimStandbyMode: true))
+        XCTAssertEqual(board.backdropEffectStateForTesting, .inactive)
+
+        // 2. Active translucent cards on ultrawide (width=2560) use .active glass & 4-column grid + overflow message count (2 + 3 = 5건)
+        board.update(snapshot: BoardSnapshot(cards: cards), settings: SettingsSnapshot(displayMode: .dedicatedBoard, backdropOpacity: .normal))
+        board.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertEqual(board.backdropEffectStateForTesting, .active)
+
+        let firstViews = board.cardViewsForTesting
+        XCTAssertEqual(firstViews.count, 8)
+        let rowY0 = firstViews.prefix(4).map { $0.frame.minY }
+        XCTAssertEqual(Set(rowY0).count, 1, "Expected 4 cards in first ultrawide row at width=2560")
+
+        let firstCardLabels = collectSubviews(ofType: NSTextField.self, in: firstViews[0]).map(\.stringValue)
+        XCTAssertTrue(firstCardLabels.contains("5건"), "Expected totalMessageCount badge '5건'")
+
+        // 3. In-place card view diffing reuses existing BoardCardView object identity when cards update
+        let droppedLastCards = Array(cards.dropLast())
+        board.update(
+            frame: NSRect(x: -5000, y: -5000, width: 2560, height: 1080),
+            snapshot: BoardSnapshot(cards: droppedLastCards),
+            settings: SettingsSnapshot(displayMode: .dedicatedBoard, backdropOpacity: .normal)
+        )
+        let updatedViews = board.cardViewsForTesting
+        XCTAssertEqual(updatedViews.count, 7)
+        for idx in 0..<7 {
+            XCTAssertTrue(updatedViews[idx] === firstViews[idx], "Card \(idx) view should be reused in place")
+        }
+
+        // 4. Solid backdrop & Reduce Transparency both set backdropEffectView.state == .inactive
+        board.update(snapshot: BoardSnapshot(cards: droppedLastCards), settings: SettingsSnapshot(displayMode: .dedicatedBoard, backdropOpacity: .solid))
+        XCTAssertEqual(board.backdropEffectStateForTesting, .inactive)
+        motionBox.value = AccessibilityMotionInput(reduceTransparency: true)
+        board.refreshAppearance(settings: SettingsSnapshot(displayMode: .dedicatedBoard, backdropOpacity: .translucent))
+        XCTAssertEqual(board.backdropEffectStateForTesting, .inactive)
+
+        // 5. Ephemeral Undo toast bar visibility & tap callback
+        var undoCalled = false
+        board.onUndoDismissed = { undoCalled = true }
+        XCTAssertFalse(board.isUndoToastVisibleForTesting)
+        board.showUndoToastForTesting(message: "카드를 확인 처리했습니다")
+        XCTAssertTrue(board.isUndoToastVisibleForTesting)
+        board.triggerUndoToastTapForTesting()
+        XCTAssertFalse(board.isUndoToastVisibleForTesting)
+        XCTAssertTrue(undoCalled)
+
+        // 6. VoiceOver custom actions + right-click context menu + disabled PillActionButton state
+        let cardView = updatedViews[0]
+        XCTAssertFalse(cardView.isAccessibilityElement())
+        XCTAssertEqual(cardView.accessibilityRole(), .group)
+        XCTAssertEqual(cardView.actionButtonsForTesting.count, 5)
+        let customActionNames = (cardView.accessibilityCustomActions() ?? []).map(\.name)
+        XCTAssertTrue(customActionNames.contains("대화방 열기"))
+        XCTAssertTrue(customActionNames.contains("확인 처리"))
+
+        let menuTitles = cardView.contextMenuForTesting().items.map(\.title)
+        XCTAssertTrue(menuTitles.contains("이 대화방 숨기기"))
+        XCTAssertTrue(menuTitles.contains("확인 처리 (닫기)"))
+
+        let btn = PillActionButton(title: "비활성")
+        XCTAssertTrue(btn.isAccessibilityEnabled())
+        btn.isEnabled = false
+        XCTAssertFalse(btn.isAccessibilityEnabled())
+    }
 }

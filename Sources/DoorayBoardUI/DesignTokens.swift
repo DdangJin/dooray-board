@@ -358,6 +358,36 @@ public enum OLEDPixelShift {
 // MARK: - Formatting, Snooze Defaults, Icons & Motion Input
 
 public enum BoardFormatters {
+    private final class FormatterCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: [String: DateFormatter] = [:]
+
+        func formatter(format: String, localeIdentifier: String?, calendar: Calendar) -> DateFormatter {
+            let key = "\(format)|\(calendar.timeZone.identifier)|\(localeIdentifier ?? "")|\(calendar.identifier)"
+            return lock.withLock {
+                if let existing = storage[key] {
+                    return existing
+                }
+                if storage.count >= 16 {
+                    storage.removeAll()
+                }
+                let df = DateFormatter()
+                df.dateFormat = format
+                if let localeIdentifier {
+                    df.locale = Locale(identifier: localeIdentifier)
+                }
+                df.calendar = calendar
+                df.timeZone = calendar.timeZone
+                storage[key] = df
+                return df
+            }
+        }
+    }
+
+    private static let formatterCache = FormatterCache()
+    @MainActor private static var cachedBaseDoorayIcon: NSImage?
+    @MainActor private static var cachedDoorayAppExists: Bool?
+
     public static func formatTime(_ date: Date, calendar: Calendar = .autoupdatingCurrent) -> String {
         let comps = calendar.dateComponents([.hour, .minute], from: date)
         return String(format: "%02d:%02d", comps.hour ?? 0, comps.minute ?? 0)
@@ -375,20 +405,15 @@ public enum BoardFormatters {
     }
 
     public static func formatFullDateTime(_ date: Date, calendar: Calendar = .autoupdatingCurrent) -> String {
-        let df = DateFormatter()
-        df.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        df.calendar = calendar
-        df.timeZone = calendar.timeZone
-        return df.string(from: date)
+        formatterCache
+            .formatter(format: "yyyy-MM-dd HH:mm:ss", localeIdentifier: nil, calendar: calendar)
+            .string(from: date)
     }
 
     public static func formatKoreanDate(_ date: Date, calendar: Calendar = .autoupdatingCurrent) -> String {
-        let df = DateFormatter()
-        df.dateFormat = "M월 d일 (E)"
-        df.locale = Locale(identifier: "ko_KR")
-        df.calendar = calendar
-        df.timeZone = calendar.timeZone
-        return df.string(from: date)
+        formatterCache
+            .formatter(format: "M월 d일 (E)", localeIdentifier: "ko_KR", calendar: calendar)
+            .string(from: date)
     }
 
     public static func formatWakeTime(
@@ -409,10 +434,22 @@ public enum BoardFormatters {
     @MainActor
     public static func doorayAppIcon(size: NSSize) -> NSImage {
         let base: NSImage
-        if FileManager.default.fileExists(atPath: AppConstants.doorayAppPath) {
+        let exists: Bool = {
+            if let cached = cachedDoorayAppExists {
+                return cached
+            }
+            let found = FileManager.default.fileExists(atPath: AppConstants.doorayAppPath)
+            cachedDoorayAppExists = found
+            return found
+        }()
+        if let cached = cachedBaseDoorayIcon {
+            base = cached
+        } else if exists {
             base = NSWorkspace.shared.icon(forFile: AppConstants.doorayAppPath)
+            cachedBaseDoorayIcon = base
         } else {
             base = NSImage(systemSymbolName: "bubble.left.and.bubble.right.fill", accessibilityDescription: "Dooray") ?? NSImage()
+            cachedBaseDoorayIcon = base
         }
         let copy = (base.copy() as? NSImage) ?? base
         copy.size = size

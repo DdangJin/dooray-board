@@ -51,6 +51,17 @@ public final class PillActionButton: NSView {
         didSet { updateColors() }
     }
 
+    public var isEnabled: Bool = true {
+        didSet {
+            if !isEnabled {
+                isHovered = false
+                isPressed = false
+            }
+            window?.invalidateCursorRects(for: self)
+            updateColors()
+        }
+    }
+
     public var onTap: (() -> Void)?
 
     public init(
@@ -179,6 +190,15 @@ public final class PillActionButton: NSView {
     }
 
     private func updateColors() {
+        guard isEnabled else {
+            layer?.backgroundColor = NSColor.white.withAlphaComponent(max(0.06, baseAlpha * 0.65)).cgColor
+            layer?.borderColor = NSColor.white.withAlphaComponent(borderAlpha * 0.55).cgColor
+            alphaValue = 0.55
+            return
+        }
+        if alphaValue != 1.0 {
+            alphaValue = 1.0
+        }
         let bgAlpha: CGFloat
         if isPressed {
             bgAlpha = min(1.0, max(hoverAlpha, baseAlpha) + 0.12)
@@ -193,7 +213,7 @@ public final class PillActionButton: NSView {
 
     override public func updateTrackingAreas() {
         super.updateTrackingAreas()
-        let inside = reinstallHoverTrackingArea(&trackingArea)
+        let inside = reinstallHoverTrackingArea(&trackingArea, active: isEnabled)
         if isHovered != inside {
             isHovered = inside
         }
@@ -201,6 +221,7 @@ public final class PillActionButton: NSView {
 
     override public func mouseEntered(with event: NSEvent) {
         super.mouseEntered(with: event)
+        guard isEnabled else { return }
         isHovered = true
     }
 
@@ -219,11 +240,14 @@ public final class PillActionButton: NSView {
 
     override public func resetCursorRects() {
         super.resetCursorRects()
-        addCursorRect(bounds, cursor: .pointingHand)
+        if isEnabled {
+            addCursorRect(bounds, cursor: .pointingHand)
+        }
     }
 
     override public func isAccessibilityElement() -> Bool { true }
     override public func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override public func isAccessibilityEnabled() -> Bool { isEnabled }
 
     override public func accessibilityLabel() -> String? {
         let text = titleLabel.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -237,16 +261,21 @@ public final class PillActionButton: NSView {
     override public func accessibilityHelp() -> String? { toolTip }
 
     override public func accessibilityPerformPress() -> Bool {
-        guard let onTap else { return false }
+        guard isEnabled, let onTap else { return false }
         onTap()
         return true
     }
 
     override public func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
         isPressed = true
     }
 
     override public func mouseUp(with event: NSEvent) {
+        guard isEnabled else {
+            isPressed = false
+            return
+        }
         isPressed = false
         let pt = convert(event.locationInWindow, from: nil)
         if bounds.contains(pt) {
@@ -699,6 +728,7 @@ public final class QuickControlTile: NSView {
 
     override public func isAccessibilityElement() -> Bool { true }
     override public func accessibilityRole() -> NSAccessibility.Role? { .checkBox }
+    override public func isAccessibilityEnabled() -> Bool { isEnabled }
     override public func accessibilityValue() -> Any? { isActive ? 1 : 0 }
     override public func accessibilityLabel() -> String? {
         let sub = subtitleLabel.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)

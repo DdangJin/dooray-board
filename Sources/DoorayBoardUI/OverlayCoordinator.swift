@@ -250,8 +250,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
 
         if let existing = boardPanel {
             existing.updateSharingType(hideFromScreenSharing: settings.hideFromScreenSharing)
-            existing.updateBoardFrame(screenRect)
             existing.update(
+                frame: screenRect,
                 snapshot: snapshot,
                 settings: settings,
                 highlightedCardId: snapshot.highlightedCardId,
