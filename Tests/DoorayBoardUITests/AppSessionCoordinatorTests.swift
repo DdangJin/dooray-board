@@ -344,7 +344,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let cal = FixedCalendar().calendar
         let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 10, minute: 0))!
 
-        // 1. Active idle
+        // 1. Active idle -> "bell"
         let idle = StatusIconPresenter.build(
             settings: SettingsSnapshot(displayMode: .dedicatedBoard),
             watcherStatus: .watching(appId: 59, lastRecId: 10),
@@ -353,11 +353,11 @@ final class AppSessionCoordinatorTests: XCTestCase {
             now: now,
             calendar: cal
         )
-        XCTAssertEqual(idle.symbolName, "bell.badge")
+        XCTAssertEqual(idle.symbolName, "bell")
         XCTAssertEqual(idle.countTitle, "")
         XCTAssertEqual(idle.tooltip, "DoorayBoard (감시 중)")
 
-        // 2. Active rooms + P1 in dedicatedBoard vs banner
+        // 2. Active rooms + P1 -> "bell.badge.fill" vs non-P1 -> "bell.badge"
         let boardActive = StatusIconPresenter.build(
             settings: SettingsSnapshot(displayMode: .dedicatedBoard),
             watcherStatus: .watching(appId: 59, lastRecId: 10),
@@ -366,7 +366,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             now: now,
             calendar: cal
         )
-        XCTAssertEqual(boardActive.symbolName, "bell.badge")
+        XCTAssertEqual(boardActive.symbolName, "bell.badge.fill")
         XCTAssertEqual(boardActive.countTitle, " 3")
         XCTAssertEqual(boardActive.tooltip, "DoorayBoard (대화방 3개 · 중요 1건)")
 
@@ -378,6 +378,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             now: now,
             calendar: cal
         )
+        XCTAssertEqual(bannerActive.symbolName, "bell.badge")
         XCTAssertEqual(bannerActive.tooltip, "DoorayBoard (미확인 2건)")
 
         // 3. Hidden board with and without rooms

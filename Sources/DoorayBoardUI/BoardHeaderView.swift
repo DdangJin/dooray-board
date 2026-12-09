@@ -18,7 +18,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     private let pausedPillLabel = NSTextField(labelWithString: "")
     private let snoozedPill = ClickablePillView()
     private let snoozedPillLabel = NSTextField(labelWithString: "")
-    private let priorityPill = NSView()
+    private let priorityPill = ClickablePillView()
     private let priorityPillLabel = NSTextField(labelWithString: "")
     private let filterPill = ClickablePillView()
     private let filterPillLabel = NSTextField(labelWithString: "")
@@ -38,6 +38,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     public var headerLeftFrame: NSRect { headerLeftStack.frame }
     public var headerRightFrame: NSRect { headerRightStack.frame }
     public var isPausedPillVisible: Bool { !pausedPill.isHidden }
+    public var isHeaderClockHiddenForTesting: Bool { headerClockLabel.isHidden }
 
     public var onHideBoard: (() -> Void)?
     public var onDisplayButtonTapped: ((NSView) -> Void)?
@@ -47,6 +48,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     public var onResetFilterToAll: (() -> Void)?
     public var onUndoDismissed: (() -> Void)?
     public var onClearAll: (() -> Void)?
+    public var onJumpToHighPriority: (() -> Void)?
     public var onWakeSnoozedCard: ((UUID) -> Void)?
     public var onWakeAllSnoozed: (() -> Void)?
 
@@ -365,16 +367,19 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             let hasPinned = cards.contains { $0.isPinned }
             let hasUnpinned = cards.contains { !$0.isPinned }
             if hasPinned && hasUnpinned {
+                clearAllButton.setLeadingSymbol("checkmark.circle")
                 clearAllButton.setTitle(
                     isNarrowHeader ? nil : "고정 제외 지우기",
                     toolTip: "고정(📌)된 카드는 유지하고 나머지 알림만 지웁니다"
                 )
             } else if hasPinned {
+                clearAllButton.setLeadingSymbol("trash")
                 clearAllButton.setTitle(
                     isNarrowHeader ? nil : "고정 포함 지우기",
                     toolTip: "남아 있는 고정(📌) 카드까지 모두 지웁니다"
                 )
             } else {
+                clearAllButton.setLeadingSymbol("trash")
                 clearAllButton.setTitle(
                     isNarrowHeader ? nil : "모두 지우기",
                     toolTip: "보드에 표시 중인 알림 모두 지우기"
@@ -394,6 +399,8 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             statusPillLabel.stringValue = "● 대기 중"
             clearAllButton.isHidden = true
         }
+        // Hide redundant header clock while standby displays the large clock centerpiece.
+        headerClockLabel.isHidden = cards.isEmpty
 
         if isPausedNow {
             pausedPill.isHidden = false
@@ -433,11 +440,17 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         if highMsgCount > 0 {
             let hasMention = cards.contains { $0.highestPriority == .mention }
             priorityPill.isHidden = false
+            priorityPill.onTap = { [weak self] in
+                self?.onJumpToHighPriority?()
+            }
+            priorityPill.toolTip = "첫 번째 중요 알림 카드로 이동"
             priorityPill.layer?.backgroundColor = (hasMention ? NSColor.systemOrange : NSColor.systemBlue).cgColor
             priorityPillLabel.textColor = BoardColors.textPrimary
             priorityPillLabel.stringValue = isUltraNarrowHeader ? "⚡\(highMsgCount)" : "중요 \(highMsgCount)건"
         } else {
             priorityPill.isHidden = true
+            priorityPill.onTap = nil
+            priorityPill.toolTip = nil
         }
 
         if settings.filterMode == .dmAndMentionOnly {
@@ -482,8 +495,16 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     }
 
     public func syncControlsHoverFromCursor() {
+        hideBoardButton.syncHoverFromCursor()
         displayButton.syncHoverFromCursor()
+        settingsButton.syncHoverFromCursor()
+        undoButton.syncHoverFromCursor()
+        clearAllButton.syncHoverFromCursor()
+        watcherErrorPill.syncHoverFromCursor()
+        pausedPill.syncHoverFromCursor()
         snoozedPill.syncHoverFromCursor()
+        priorityPill.syncHoverFromCursor()
+        filterPill.syncHoverFromCursor()
         syncHoverFromCursor()
     }
 

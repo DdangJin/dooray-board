@@ -51,6 +51,7 @@ public struct QuickControlState: Sendable {
     public var hasPinnedCards: Bool
     public var hasUnpinnedCards: Bool
     public var isSummarizerAvailable: Bool
+    public var summarizerAvailability: SummarizerAvailability
     public var updateStatus: AppUpdateStatus
     public var loginItemState: LoginItemMenuState?
     public var appVersion: String
@@ -72,6 +73,7 @@ public struct QuickControlState: Sendable {
         hasPinnedCards: Bool,
         hasUnpinnedCards: Bool,
         isSummarizerAvailable: Bool,
+        summarizerAvailability: SummarizerAvailability? = nil,
         updateStatus: AppUpdateStatus,
         loginItemState: LoginItemMenuState?,
         appVersion: String,
@@ -92,6 +94,7 @@ public struct QuickControlState: Sendable {
         self.hasPinnedCards = hasPinnedCards
         self.hasUnpinnedCards = hasUnpinnedCards
         self.isSummarizerAvailable = isSummarizerAvailable
+        self.summarizerAvailability = summarizerAvailability ?? (isSummarizerAvailable ? .available : .unsupportedOS)
         self.updateStatus = updateStatus
         self.loginItemState = loginItemState
         self.appVersion = appVersion
@@ -174,8 +177,14 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     private var currentAnchorRect: NSRect = .zero
     private var currentVisibleFrameOverride: NSRect?
     private var isRecentDrawerExpanded = false
+    private var savedRecentDrawerScrollY: CGFloat = 0
+    private weak var recentDrawerScrollView: NSScrollView?
+    private weak var monitorButton: PillActionButton?
+    private weak var snoozedMenuButton: PillActionButton?
     private var isPopupMenuOpen = false
     private var isShown = false
+    private var isUsingScrollFallback = false
+    private var hasOpaqueBgTint = false
 
     private let monitorBox = EventMonitorBox()
 
@@ -184,12 +193,22 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     private var recallButton: PillActionButton?
     private var recentDrawerButton: PillActionButton?
     private var openSettingsButton: PillActionButton?
+    private var closePanelButton: PillActionButton?
+    private var switchToCurrentDisplayButton: PillActionButton?
     private var highPriorityRows: [ClickableActionRow] = []
 
     public var isPanelVisibleForTesting: Bool { isShown }
     public var isRecentDrawerExpandedForTesting: Bool { isRecentDrawerExpanded }
     public var toggleTileTitlesForTesting: [String] { toggleTiles.map(\.tileTitleText) }
     public var segmentedRowLabelsForTesting: [String] { segmentedRowLabels }
+    public var closeButtonForTesting: PillActionButton? { closePanelButton }
+    public var isUsingScrollFallbackForTesting: Bool { isUsingScrollFallback }
+    public var hasOpaqueBgTintForTesting: Bool { hasOpaqueBgTint }
+    public var hasDisconnectedDisplayNoticeForTesting: Bool { switchToCurrentDisplayButton != nil }
+
+    public func triggerSwitchToCurrentDisplayForTesting() {
+        _ = switchToCurrentDisplayButton?.accessibilityPerformPress()
+    }
 
     public func simulateTileTapForTesting(index: Int) {
         guard toggleTiles.indices.contains(index) else { return }
@@ -257,6 +276,8 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
     public func dismiss() {
         removeDismissMonitors()
+        savedRecentDrawerScrollY = 0
+        recentDrawerScrollView = nil
         guard isShown else { return }
         isShown = false
         orderOut(nil)
@@ -266,6 +287,11 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     // MARK: - Layout & Rendering
 
     private func rebuildAndPosition(state: QuickControlState) {
+        if let sv = recentDrawerScrollView {
+            savedRecentDrawerScrollY = sv.contentView.bounds.origin.y
+        }
+        recentDrawerScrollView = nil
+
         let motion = motionInputProvider()
         let width = QuickControlLayout.defaultPanelWidth
 
@@ -275,6 +301,10 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         recallButton = nil
         recentDrawerButton = nil
         openSettingsButton = nil
+        closePanelButton = nil
+        switchToCurrentDisplayButton = nil
+        monitorButton = nil
+        snoozedMenuButton = nil
 
         let rootStack = NSStackView()
         rootStack.translatesAutoresizingMaskIntoConstraints = false
@@ -283,6 +313,10 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         rootStack.spacing = 10
 
         rootStack.addArrangedSubview(buildHeaderRow(state: state, increaseContrast: motion.increaseContrast))
+
+        if state.resolvedDisplay == nil, !state.displays.isEmpty {
+            rootStack.addArrangedSubview(buildDisconnectedDisplayNotice(state: state))
+        }
 
         if !state.highPriorityItems.isEmpty {
             rootStack.addArrangedSubview(makeSeparator())
@@ -311,63 +345,127 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             sub.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
         }
 
-        let measureHost = NSView(frame: NSRect(x: 0, y: 0, width: width - 28, height: 1000))
+        let measureHost = NSView(frame: NSRect(x: 0, y: 0, width: width - 28, height: 1200))
         measureHost.addSubview(rootStack)
         let wConstraint = rootStack.widthAnchor.constraint(equalToConstant: width - 28)
         wConstraint.isActive = true
         measureHost.layoutSubtreeIfNeeded()
-        let fittingHeight = max(240, ceil(rootStack.fittingSize.height + 24))
+        let naturalHeight = max(240, ceil(rootStack.fittingSize.height + 24))
         wConstraint.isActive = false
         rootStack.removeFromSuperview()
 
-        let panelSize = NSSize(width: width, height: fittingHeight)
+        let targetVisible = resolvedVisibleFrame(for: currentAnchorRect)
+        let maxAllowedHeight = max(260, floor(targetVisible.height - 24))
+        let clampedHeight = min(naturalHeight, maxAllowedHeight)
+        let needsScrollFallback = naturalHeight > maxAllowedHeight
+        isUsingScrollFallback = needsScrollFallback
+
+        let panelSize = NSSize(width: width, height: clampedHeight)
         let shell = NSView(frame: NSRect(origin: .zero, size: panelSize))
         shell.wantsLayer = true
 
         let (surface, contentHost) = GlassSurfaceFactory.makeSurface(
             frame: NSRect(origin: .zero, size: panelSize),
             cornerRadius: 14,
-            tintColor: NSColor(calibratedWhite: 0.08, alpha: 0.72),
+            tintColor: NSColor(calibratedWhite: 0.08, alpha: 0.56),
             reduceTransparency: motion.reduceTransparency,
             fallbackMaterial: .popover
         )
         surface.translatesAutoresizingMaskIntoConstraints = false
         shell.addSubview(surface)
 
+        let usingNativeGlass: Bool = {
+            #if canImport(FoundationModels)
+            if !motion.reduceTransparency, #available(macOS 26.0, *) {
+                return true
+            }
+            #endif
+            return false
+        }()
+
         let bgTint = NSView(frame: NSRect(origin: .zero, size: panelSize))
         bgTint.translatesAutoresizingMaskIntoConstraints = false
         bgTint.wantsLayer = true
         bgTint.layer?.cornerRadius = 14
+        bgTint.layer?.cornerCurve = .continuous
         bgTint.layer?.masksToBounds = true
-        bgTint.layer?.backgroundColor = NSColor(
-            calibratedWhite: 0.07,
-            alpha: motion.reduceTransparency ? 0.96 : 0.76
-        ).cgColor
-        bgTint.layer?.borderWidth = 1.0
-        bgTint.layer?.borderColor = NSColor.white.withAlphaComponent(motion.increaseContrast ? 0.30 : 0.16).cgColor
+        if usingNativeGlass {
+            // Preserve Liquid Glass depth on macOS 26+; apply crisp 1pt hairline border only.
+            bgTint.layer?.backgroundColor = NSColor.clear.cgColor
+            bgTint.layer?.borderWidth = 1.0
+            bgTint.layer?.borderColor = NSColor.white.withAlphaComponent(motion.increaseContrast ? 0.34 : 0.18).cgColor
+            hasOpaqueBgTint = false
+        } else {
+            bgTint.layer?.backgroundColor = NSColor(
+                calibratedWhite: 0.07,
+                alpha: motion.reduceTransparency ? 0.96 : 0.76
+            ).cgColor
+            bgTint.layer?.borderWidth = 1.0
+            bgTint.layer?.borderColor = NSColor.white.withAlphaComponent(motion.increaseContrast ? 0.30 : 0.16).cgColor
+            hasOpaqueBgTint = true
+        }
         contentHost.addSubview(bgTint)
-        bgTint.addSubview(rootStack)
 
-        NSLayoutConstraint.activate([
-            surface.leadingAnchor.constraint(equalTo: shell.leadingAnchor),
-            surface.trailingAnchor.constraint(equalTo: shell.trailingAnchor),
-            surface.topAnchor.constraint(equalTo: shell.topAnchor),
-            surface.bottomAnchor.constraint(equalTo: shell.bottomAnchor),
+        if needsScrollFallback {
+            let panelScroll = NSScrollView(frame: NSRect(x: 14, y: 12, width: width - 28, height: clampedHeight - 24))
+            panelScroll.translatesAutoresizingMaskIntoConstraints = false
+            panelScroll.drawsBackground = false
+            panelScroll.hasVerticalScroller = true
+            panelScroll.hasHorizontalScroller = false
+            panelScroll.autohidesScrollers = true
+            panelScroll.borderType = .noBorder
 
-            bgTint.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
-            bgTint.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
-            bgTint.topAnchor.constraint(equalTo: contentHost.topAnchor),
-            bgTint.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor),
+            let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: width - 28, height: naturalHeight - 24))
+            doc.translatesAutoresizingMaskIntoConstraints = false
+            doc.addSubview(rootStack)
+            panelScroll.documentView = doc
+            bgTint.addSubview(panelScroll)
 
-            rootStack.leadingAnchor.constraint(equalTo: bgTint.leadingAnchor, constant: 14),
-            rootStack.trailingAnchor.constraint(equalTo: bgTint.trailingAnchor, constant: -14),
-            rootStack.topAnchor.constraint(equalTo: bgTint.topAnchor, constant: 12),
-            rootStack.bottomAnchor.constraint(equalTo: bgTint.bottomAnchor, constant: -12),
-        ])
+            NSLayoutConstraint.activate([
+                surface.leadingAnchor.constraint(equalTo: shell.leadingAnchor),
+                surface.trailingAnchor.constraint(equalTo: shell.trailingAnchor),
+                surface.topAnchor.constraint(equalTo: shell.topAnchor),
+                surface.bottomAnchor.constraint(equalTo: shell.bottomAnchor),
+
+                bgTint.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
+                bgTint.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
+                bgTint.topAnchor.constraint(equalTo: contentHost.topAnchor),
+                bgTint.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor),
+
+                panelScroll.leadingAnchor.constraint(equalTo: bgTint.leadingAnchor, constant: 14),
+                panelScroll.trailingAnchor.constraint(equalTo: bgTint.trailingAnchor, constant: -14),
+                panelScroll.topAnchor.constraint(equalTo: bgTint.topAnchor, constant: 12),
+                panelScroll.bottomAnchor.constraint(equalTo: bgTint.bottomAnchor, constant: -12),
+
+                rootStack.leadingAnchor.constraint(equalTo: doc.leadingAnchor),
+                rootStack.trailingAnchor.constraint(equalTo: doc.trailingAnchor),
+                rootStack.topAnchor.constraint(equalTo: doc.topAnchor),
+                rootStack.bottomAnchor.constraint(equalTo: doc.bottomAnchor),
+                doc.widthAnchor.constraint(equalTo: panelScroll.contentView.widthAnchor),
+            ])
+        } else {
+            bgTint.addSubview(rootStack)
+
+            NSLayoutConstraint.activate([
+                surface.leadingAnchor.constraint(equalTo: shell.leadingAnchor),
+                surface.trailingAnchor.constraint(equalTo: shell.trailingAnchor),
+                surface.topAnchor.constraint(equalTo: shell.topAnchor),
+                surface.bottomAnchor.constraint(equalTo: shell.bottomAnchor),
+
+                bgTint.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
+                bgTint.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
+                bgTint.topAnchor.constraint(equalTo: contentHost.topAnchor),
+                bgTint.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor),
+
+                rootStack.leadingAnchor.constraint(equalTo: bgTint.leadingAnchor, constant: 14),
+                rootStack.trailingAnchor.constraint(equalTo: bgTint.trailingAnchor, constant: -14),
+                rootStack.topAnchor.constraint(equalTo: bgTint.topAnchor, constant: 12),
+                rootStack.bottomAnchor.constraint(equalTo: bgTint.bottomAnchor, constant: -12),
+            ])
+        }
 
         contentView = shell
 
-        let targetVisible = resolvedVisibleFrame(for: currentAnchorRect)
         let targetFrame = QuickControlLayout.panelFrame(
             anchorRect: currentAnchorRect,
             panelSize: panelSize,
@@ -412,7 +510,13 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             statusText = "두레이 대기 중"
         } else {
             dotColor = .systemGreen
-            statusText = state.visibleCount > 0 ? "감시 중 · 대화방 \(state.visibleCount)개" : "알림 감시 중"
+            if state.visibleCount > 0 {
+                statusText = state.settings.displayMode == .banner
+                    ? "감시 중 · 미확인 \(state.visibleCount)건"
+                    : "감시 중 · 대화방 \(state.visibleCount)개"
+            } else {
+                statusText = "알림 감시 중"
+            }
         }
         dot.layer?.backgroundColor = dotColor.cgColor
         NSLayoutConstraint.activate([
@@ -473,20 +577,88 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                 self.showDisplayMenu(state: current)
             }
         )
-        monitorBtn.widthAnchor.constraint(lessThanOrEqualToConstant: 148).isActive = true
+        monitorBtn.widthAnchor.constraint(lessThanOrEqualToConstant: 128).isActive = true
+        self.monitorButton = monitorBtn
+
+        let closeBtn = PillActionButton(
+            leadingSymbol: "xmark",
+            iconSize: 9.5,
+            height: 24,
+            horizontalPadding: 6,
+            cornerRadius: 12,
+            baseAlpha: 0.10,
+            hoverAlpha: 0.24,
+            borderAlpha: 0.16,
+            toolTip: "닫기",
+            onTap: { [weak self] in
+                self?.dismiss()
+            }
+        )
+        self.closePanelButton = closeBtn
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let row = NSStackView(views: [leftView, spacer, monitorBtn])
+        let row = NSStackView(views: [leftView, spacer, monitorBtn, closeBtn])
         row.translatesAutoresizingMaskIntoConstraints = false
         row.orientation = .horizontal
         row.alignment = .centerY
         row.distribution = .fill
-        row.spacing = 8
+        row.spacing = 6
         leftView.setContentHuggingPriority(.required, for: .horizontal)
         monitorBtn.setContentHuggingPriority(.required, for: .horizontal)
         return row
+    }
+
+    private func buildDisconnectedDisplayNotice(state: QuickControlState) -> NSView {
+        let box = NSView()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.wantsLayer = true
+        box.layer?.cornerRadius = 9
+        box.layer?.cornerCurve = .continuous
+        box.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.16).cgColor
+        box.layer?.borderWidth = 1.0
+        box.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.38).cgColor
+
+        let lbl = NSTextField(labelWithString: "모니터 연결 끊김 (\(state.targetDisplayName))")
+        lbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        lbl.textColor = NSColor.systemOrange.blended(withFraction: 0.35, of: .white) ?? .white
+        lbl.lineBreakMode = .byTruncatingTail
+        lbl.maximumNumberOfLines = 1
+        lbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let fallbackDisplay = state.displays.first(where: { $0.isPrimary }) ?? state.displays.first
+        let switchBtn = PillActionButton(
+            title: "현재 모니터로 전환",
+            fontSize: 10.5,
+            height: 22,
+            horizontalPadding: 8,
+            cornerRadius: 7,
+            baseAlpha: 0.22,
+            hoverAlpha: 0.36,
+            borderAlpha: 0.36,
+            toolTip: "연결된 모니터로 바로 전환합니다",
+            onTap: { [weak self] in
+                guard let fallbackDisplay else { return }
+                self?.callbacks.onSelectDisplay(fallbackDisplay.name, fallbackDisplay.displayId)
+            }
+        )
+        self.switchToCurrentDisplayButton = switchBtn
+
+        let row = NSStackView(views: [lbl, switchBtn])
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 6
+        box.addSubview(row)
+
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 10),
+            row.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -8),
+            row.topAnchor.constraint(equalTo: box.topAnchor, constant: 6),
+            row.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -6),
+        ])
+        return box
     }
 
     private func buildHighPrioritySection(state: QuickControlState, increaseContrast: Bool) -> NSView {
@@ -816,6 +988,11 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         ])
         docView.layoutSubtreeIfNeeded()
         let contentHeight = min(168, max(32, listStack.fittingSize.height))
+        let maxScrollY = max(0, listStack.fittingSize.height - contentHeight)
+        let clampedScrollY = max(0, min(savedRecentDrawerScrollY, maxScrollY))
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: clampedScrollY))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        recentDrawerScrollView = scroll
 
         let outer = NSStackView()
         outer.translatesAutoresizingMaskIntoConstraints = false
@@ -895,6 +1072,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                     self.showSnoozedMenu(state: current)
                 }
             )
+            self.snoozedMenuButton = snoozeBtn
             views.append(snoozeBtn)
         }
         let spacer = NSView()
@@ -1106,8 +1284,11 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         menu.addItem(customItem)
 
         isPopupMenuOpen = true
-        let anchorPt = NSPoint(x: frame.width - 148, y: frame.height - 38)
-        if let contentView {
+        if let btn = monitorButton {
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: btn)
+            btn.syncHoverFromCursor()
+        } else if let contentView {
+            let anchorPt = NSPoint(x: frame.width - 148, y: frame.height - 38)
             menu.popUp(positioning: nil, at: anchorPt, in: contentView)
         }
         isPopupMenuOpen = false
@@ -1134,7 +1315,10 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             menu.addItem(allItem)
         }
         isPopupMenuOpen = true
-        if let contentView {
+        if let btn = snoozedMenuButton {
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: btn)
+            btn.syncHoverFromCursor()
+        } else if let contentView {
             menu.popUp(positioning: nil, at: NSPoint(x: 16, y: 120), in: contentView)
         }
         isPopupMenuOpen = false

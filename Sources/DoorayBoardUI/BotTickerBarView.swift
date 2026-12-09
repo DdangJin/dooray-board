@@ -4,6 +4,7 @@ import Foundation
 
 @MainActor
 public final class BotTickerBarView: AccessibleCardContainerView {
+    private let hoverOverlayView = NSView()
     private var closeButton: PillActionButton!
     private let onActivate: (NSView) -> Void
     private let onDismissAll: () -> Void
@@ -13,6 +14,9 @@ public final class BotTickerBarView: AccessibleCardContainerView {
 
     private var isHovered = false {
         didSet {
+            hoverOverlayView.layer?.backgroundColor = isHovered
+                ? BoardColors.textWhite(alpha: 0.08).cgColor
+                : NSColor.clear.cgColor
             layer?.backgroundColor = BoardColors.textWhite(alpha: isHovered ? 0.11 : 0.06).cgColor
             layer?.borderColor = BoardColors.textWhite(alpha: isHovered ? 0.24 : 0.13).cgColor
         }
@@ -124,9 +128,19 @@ public final class BotTickerBarView: AccessibleCardContainerView {
         #else
         _ = motionInput
         #endif
+
+        hoverOverlayView.translatesAutoresizingMaskIntoConstraints = false
+        hoverOverlayView.wantsLayer = true
+        hoverOverlayView.layer?.backgroundColor = NSColor.clear.cgColor
+        rowHost.addSubview(hoverOverlayView)
         rowHost.addSubview(row)
 
         NSLayoutConstraint.activate([
+            hoverOverlayView.leadingAnchor.constraint(equalTo: rowHost.leadingAnchor),
+            hoverOverlayView.trailingAnchor.constraint(equalTo: rowHost.trailingAnchor),
+            hoverOverlayView.topAnchor.constraint(equalTo: rowHost.topAnchor),
+            hoverOverlayView.bottomAnchor.constraint(equalTo: rowHost.bottomAnchor),
+
             row.leadingAnchor.constraint(equalTo: rowHost.leadingAnchor, constant: 12),
             row.trailingAnchor.constraint(equalTo: rowHost.trailingAnchor, constant: -10),
             row.centerYAnchor.constraint(equalTo: rowHost.centerYAnchor),

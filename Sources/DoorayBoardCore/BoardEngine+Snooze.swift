@@ -8,14 +8,40 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
 
+        let wakeAt = clock.now().addingTimeInterval(max(60, duration))
+
+        if let bIdx = bannerNotifications.firstIndex(where: { $0.id == cardId }) {
+            let banner = bannerNotifications.remove(at: bIdx)
+            var card = ChannelCard(channelId: banner.channelId, title: banner.title, messages: [banner], isPinned: false)
+            mergeIntoSnoozedCardsLocked(&card, wakeAt: wakeAt)
+            let nextWake = rescheduleSnoozeWakeLocked()
+            return [
+                .dismissBanner(banner.id),
+                .notifyActiveCountChanged(visibleCountLocked),
+                .scheduleNextSnoozeWake(at: nextWake),
+            ]
+        }
+
         guard let idx = _snapshot.cards.firstIndex(where: { $0.id == cardId }) else { return [] }
         var card = _snapshot.cards.remove(at: idx)
         var effects: [BoardEffect] = []
         cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
         card.isSummarizing = false
         autoExpireGraceByCardId.removeValue(forKey: cardId)
-        let wakeAt = clock.now().addingTimeInterval(max(60, duration))
+        mergeIntoSnoozedCardsLocked(&card, wakeAt: wakeAt)
 
+        let nextWake = rescheduleSnoozeWakeLocked()
+        _snapshot.highlightedCardId = nil
+        _snapshot.pulseHighPriority = false
+        effects.append(contentsOf: [
+            .notifyActiveCountChanged(visibleCountLocked),
+            .scheduleNextSnoozeWake(at: nextWake),
+            .renderBoard(_snapshot),
+        ])
+        return effects
+    }
+
+    private func mergeIntoSnoozedCardsLocked(_ card: inout ChannelCard, wakeAt: Date) {
         if let existingIdx = _snapshot.snoozedCards.firstIndex(where: { entry in
             if entry.card.id == card.id { return true }
             if let chId = card.channelId, !chId.isEmpty,
@@ -32,15 +58,6 @@ extension BoardEngine {
 
         _snapshot.snoozedCards.append(SnoozedCard(card: card, wakeAt: wakeAt))
         _snapshot.snoozedCards.sort { $0.wakeAt < $1.wakeAt }
-        let nextWake = rescheduleSnoozeWakeLocked()
-        _snapshot.highlightedCardId = nil
-        _snapshot.pulseHighPriority = false
-        effects.append(contentsOf: [
-            .notifyActiveCountChanged(visibleCountLocked),
-            .scheduleNextSnoozeWake(at: nextWake),
-            .renderBoard(_snapshot),
-        ])
-        return effects
     }
 
     @discardableResult

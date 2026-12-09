@@ -351,6 +351,89 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         XCTAssertEqual(controller.mentionKeywordsFieldValueForTesting, "@새키워드")
     }
 
+    func testStep4QuickControlCloseClampLiquidGlassAndSettingsRefinements() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let cal = Calendar(identifier: .gregorian)
+        let display = DisplayDescriptor(
+            displayId: 22,
+            name: "Main Display",
+            frame: DisplayRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: DisplayRect(x: 0, y: 0, width: 1440, height: 875),
+            isPrimary: true
+        )
+
+        var selectedDisplays: [(String, UInt32?)] = []
+        var callbacks = QuickControlCallbacks()
+        callbacks.onSelectDisplay = { selectedDisplays.append(($0, $1)) }
+
+        let shortVisibleFrame = NSRect(x: -5000, y: -5000, width: 1280, height: 340)
+        let anchor = NSRect(x: -4000, y: -4700, width: 48, height: 24)
+
+        let disconnectedBannerState = QuickControlState(
+            settings: SettingsSnapshot(displayMode: .banner, targetDisplayName: "Missing 4K", toastDuration: 6.0),
+            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            displays: [display],
+            resolvedDisplay: nil,
+            targetDisplayName: "Missing 4K",
+            highPriorityItems: [],
+            recentItems: [],
+            dismissedHistory: [],
+            snoozedCards: [],
+            recentTitles: [],
+            visibleCount: 3,
+            hasPinnedCards: false,
+            hasUnpinnedCards: false,
+            isSummarizerAvailable: false,
+            summarizerAvailability: .appleIntelligenceNotEnabled,
+            updateStatus: .idle,
+            loginItemState: nil,
+            appVersion: "1.11.0",
+            now: now,
+            calendar: cal
+        )
+
+        let panel = QuickControlPanel(
+            callbacks: callbacks,
+            motionInputProvider: { AccessibilityMotionInput() }
+        )
+        defer { panel.dismiss() }
+        panel.show(anchoredTo: anchor, state: disconnectedBannerState, visibleFrameOverride: shortVisibleFrame)
+
+        XCTAssertEqual(panel.closeButtonForTesting?.accessibilityLabel(), "닫기")
+        XCTAssertLessThanOrEqual(panel.frame.height, shortVisibleFrame.height - 24 + 0.5)
+        XCTAssertTrue(panel.isUsingScrollFallbackForTesting)
+        XCTAssertTrue(panel.hasDisconnectedDisplayNoticeForTesting)
+        let labels = collectSubviews(ofType: NSTextField.self, in: panel.contentView!).map(\.stringValue)
+        XCTAssertTrue(labels.contains(where: { $0.contains("미확인 3건") }))
+
+        panel.triggerSwitchToCurrentDisplayForTesting()
+        XCTAssertEqual(selectedDisplays.first?.0, "Main Display")
+        XCTAssertEqual(selectedDisplays.first?.1, 22)
+
+        _ = panel.closeButtonForTesting?.accessibilityPerformPress()
+        XCTAssertFalse(panel.isPanelVisibleForTesting)
+
+        // Settings enhancements: unified durations, disabled unavailable AI summary & banner backdropOpacity,
+        // sorted + searchable hidden rooms, keyword saved badge
+        var bannerHiddenState = disconnectedBannerState
+        bannerHiddenState.settings.hiddenChannelTitles = ["나방", "가방"]
+        bannerHiddenState.recentTitles = ["다최근", "가최근", "가방"]
+
+        let controller = SettingsWindowController(state: bannerHiddenState, callbacks: SettingsWindowCallbacks())
+        defer { controller.close() }
+
+        XCTAssertEqual(controller.isDurationValuesForTesting, [4.0, 6.0, 10.0, 0.0])
+        XCTAssertFalse(controller.isAISummaryCheckboxEnabledForTesting)
+        XCTAssertFalse(controller.isBackdropOpacityEnabledForTesting)
+        XCTAssertEqual(controller.hiddenRoomRowTitlesForTesting, ["가방", "나방"])
+
+        controller.setRoomsSearchQueryForTesting("나")
+        XCTAssertEqual(controller.hiddenRoomRowTitlesForTesting, ["나방"])
+
+        controller.setMentionKeywordsTextAndSaveForTesting("@테스트")
+        XCTAssertTrue(controller.isMentionSavedBadgeVisibleForTesting)
+    }
+
     private func collectSubviews<T: NSView>(ofType type: T.Type, in root: NSView) -> [T] {
         var result: [T] = []
         for sub in root.subviews {

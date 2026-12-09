@@ -14,18 +14,30 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
     private let dismissTimer = MainActorTimerBox()
     private weak var copyButton: PillActionButton?
+    private weak var persistentCardView: BannerCardView?
+    private var persistentSurfaceContainer: NSView?
+    private var persistentContentHost: NSView?
+    private var progressTrackView: NSView?
+    private var progressFillView: NSView?
+    private var progressWidthConstraint: NSLayoutConstraint?
+    private var currentDuration: Double = 0
     private let copyFeedbackWorkItem = WorkItemBox()
     private var isHovered = false
     private var isClosing = false
 
     public var isCopyFeedbackPendingForTesting: Bool { copyFeedbackWorkItem.isPending }
     public var hasDismissTimerForTesting: Bool { dismissTimer.isRunning }
+    public var isProgressBarVisibleForTesting: Bool { !(progressTrackView?.isHidden ?? true) }
+    public var glassSurfaceIdentifierForTesting: ObjectIdentifier? {
+        persistentSurfaceContainer.map { ObjectIdentifier($0) }
+    }
     public func triggerCopyForTesting() { copyNotificationPayload() }
     public func setHoveredForTesting(_ hovered: Bool) { handleHoverChanged(hovered) }
 
     public var onDismissRequested: ((BannerPanel) -> Void)?
     public var onActivateRequested: ((BannerPanel, Bool) -> Void)?
     public var onOpenAttachmentLinkRequested: ((BannerPanel, URL) -> Void)?
+    public var onSnoozeRequested: ((BannerPanel) -> Void)?
 
     public static let cardWidth: CGFloat = 360
     private static let minCardHeight: CGFloat = 78
@@ -36,14 +48,16 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         settings: SettingsSnapshot = SettingsSnapshot(),
         mentionMatcher: any MentionRangeMatching = DefaultMentionRangeMatcher(),
         motionInputProvider: (@MainActor () -> AccessibilityMotionInput)? = nil,
-        presenter: any BannerPresenterProtocol = DefaultBannerPresenter()
+        presenter: any BannerPresenterProtocol = DefaultBannerPresenter(),
+        onSnoozeRequested: ((BannerPanel) -> Void)? = nil
     ) {
         self.notification = notification
         self.settings = settings
         self.mentionMatcher = mentionMatcher
         self.motionInputProvider = motionInputProvider ?? { SystemAccessibilityMotionReader.current() }
         self.presenter = presenter
-        let calculatedHeight = BannerPanel.measureHeight(for: notification)
+        self.onSnoozeRequested = onSnoozeRequested
+        let calculatedHeight = BannerPanel.measureHeight(for: notification, fontMultiplier: settings.fontScale.multiplier)
         self.cardSize = NSSize(width: BannerPanel.cardWidth, height: calculatedHeight)
 
         super.init(contentRect: NSRect(origin: .zero, size: self.cardSize))
@@ -82,7 +96,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
         copyFeedbackWorkItem.cancel()
         self.notification = notification
-        let newHeight = BannerPanel.measureHeight(for: notification)
+        let newHeight = BannerPanel.measureHeight(for: notification, fontMultiplier: self.settings.fontScale.multiplier)
         let oldFrame = self.frame
         self.cardSize = NSSize(width: BannerPanel.cardWidth, height: newHeight)
         buildUI()
@@ -106,7 +120,12 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
     public func scheduleDismiss(after duration: Double) {
         dismissTimer.invalidate()
-        guard duration > 0, !isHovered, !isClosing else { return }
+        currentDuration = duration
+        guard duration > 0, !isHovered, !isClosing else {
+            updateProgressBarForState(duration: duration, pausedOrDisabled: duration <= 0 || isHovered || isClosing)
+            return
+        }
+        startProgressAnimation(duration: duration)
         let timer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -118,6 +137,41 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
     public func cancelDismissTimer() {
         dismissTimer.invalidate()
+        updateProgressBarForState(duration: currentDuration, pausedOrDisabled: true)
+    }
+
+    private func updateProgressBarForState(duration: Double, pausedOrDisabled: Bool) {
+        guard let progressTrackView, let progressWidthConstraint else { return }
+        if duration <= 0 {
+            progressTrackView.isHidden = true
+            progressFillView?.layer?.removeAnimation(forKey: "countdownWidth")
+            return
+        }
+        progressTrackView.isHidden = false
+        progressFillView?.layer?.removeAllAnimations()
+        if pausedOrDisabled {
+            progressWidthConstraint.constant = cardSize.width
+        }
+    }
+
+    private func startProgressAnimation(duration: Double) {
+        guard let progressTrackView, let progressFillView, let progressWidthConstraint, duration > 0 else {
+            return
+        }
+        progressTrackView.isHidden = false
+        progressTrackView.layoutSubtreeIfNeeded()
+        if MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
+            progressWidthConstraint.constant = cardSize.width
+            return
+        }
+        progressWidthConstraint.constant = cardSize.width
+        progressTrackView.layoutSubtreeIfNeeded()
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = duration
+            ctx.timingFunction = CAMediaTimingFunction(name: .linear)
+            progressWidthConstraint.animator().constant = 0
+            progressFillView.animator().layoutSubtreeIfNeeded()
+        }
     }
 
     public func cancelTimer() {
@@ -166,23 +220,24 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         return nil
     }
 
-    public static func measureHeight(for notification: DoorayNotification) -> CGFloat {
+    public static func measureHeight(for notification: DoorayNotification, fontMultiplier: Double = 1.0) -> CGFloat {
+        let scale = CGFloat(max(0.85, fontMultiplier))
         let textWidth = cardWidth - 14 - 38 - 12 - 14
-        var contentHeight: CGFloat = 14 + 20
+        var contentHeight: CGFloat = 14 + ceil(20 * scale)
 
         if let subtitle = notification.subtitle, !subtitle.isEmpty {
-            contentHeight += 2 + 16
+            contentHeight += 2 + ceil(16 * scale)
         }
 
         let bodyText = displayBodyText(for: notification)
         if !bodyText.isEmpty {
-            let bodyFont = NSFont.systemFont(ofSize: 13, weight: .regular)
+            let bodyFont = NSFont.systemFont(ofSize: round(13 * scale), weight: .regular)
             let rect = (bodyText as NSString).boundingRect(
-                with: NSSize(width: textWidth, height: 60),
+                with: NSSize(width: textWidth, height: 80),
                 options: [.usesLineFragmentOrigin, .usesFontLeading],
                 attributes: [.font: bodyFont]
             )
-            let lineHeight: CGFloat = 17
+            let lineHeight: CGFloat = ceil(17 * scale)
             let clampedBodyHeight = min(ceil(rect.height), lineHeight * 3)
             contentHeight += 4 + max(lineHeight, clampedBodyHeight)
         }
@@ -191,34 +246,36 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             var attHeight: CGFloat = 12
             let linkURL = att.validLinkURL
             if let displayAttTitle = formattedAttachmentTitle(for: att, linkURL: linkURL) {
-                let titleFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
+                let titleFont = NSFont.systemFont(ofSize: round(12 * scale), weight: .semibold)
                 let rect = (displayAttTitle as NSString).boundingRect(
-                    with: NSSize(width: textWidth - 18, height: 22),
+                    with: NSSize(width: textWidth - 18, height: 28),
                     options: [.usesLineFragmentOrigin, .usesFontLeading],
                     attributes: [.font: titleFont]
                 )
-                attHeight += min(ceil(rect.height), 18)
+                attHeight += min(ceil(rect.height), ceil(18 * scale))
             }
             if let attText = att.text, !attText.isEmpty {
-                let textFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+                let textFont = NSFont.systemFont(ofSize: round(11.5 * scale), weight: .regular)
                 let rect = (attText as NSString).boundingRect(
-                    with: NSSize(width: textWidth - 18, height: 40),
+                    with: NSSize(width: textWidth - 18, height: 52),
                     options: [.usesLineFragmentOrigin, .usesFontLeading],
                     attributes: [.font: textFont]
                 )
-                attHeight += 4 + min(ceil(rect.height), 32)
+                attHeight += 4 + min(ceil(rect.height), ceil(32 * scale))
             }
             contentHeight += 6 + attHeight
         }
 
-        contentHeight += 14
-        return min(max(contentHeight, minCardHeight), maxCardHeight)
+        contentHeight += 16
+        let scaledMax = ceil(maxCardHeight * max(1.0, scale))
+        return min(max(contentHeight, minCardHeight), scaledMax)
     }
 
     private func buildUI() {
         let rootRect = NSRect(origin: .zero, size: cardSize)
         let viewState = presenter.buildViewState(notification: notification, settings: settings)
         let motionInput = motionInputProvider()
+        let mult = CGFloat(settings.fontScale.multiplier)
         let mentionBuilder = MentionAttributedTextBuilder(
             matcher: mentionMatcher,
             rule: MentionRule(
@@ -227,20 +284,30 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             )
         )
 
-        let cardView = BannerCardView(frame: rootRect)
-        cardView.wantsLayer = true
+        let cardView: BannerCardView
+        if let existingCardView = persistentCardView {
+            existingCardView.frame = rootRect
+            cardView = existingCardView
+        } else {
+            let created = BannerCardView(frame: rootRect)
+            created.wantsLayer = true
+            created.onActivate = { [weak self] optionPressed in
+                guard let self, !self.isClosing else { return }
+                self.onActivateRequested?(self, optionPressed)
+            }
+            created.onDismiss = { [weak self] in
+                guard let self, !self.isClosing else { return }
+                self.onDismissRequested?(self)
+            }
+            created.onHoverChanged = { [weak self] hovered in
+                self?.handleHoverChanged(hovered)
+            }
+            persistentCardView = created
+            cardView = created
+        }
         cardView.accessibilitySummary = viewState.accessibilityLabel
-        cardView.onActivate = { [weak self] optionPressed in
-            guard let self, !self.isClosing else { return }
-            self.onActivateRequested?(self, optionPressed)
-        }
-        cardView.onDismiss = { [weak self] in
-            guard let self, !self.isClosing else { return }
-            self.onDismissRequested?(self)
-        }
-        cardView.onHoverChanged = { [weak self] hovered in
-            self?.handleHoverChanged(hovered)
-        }
+        cardView.attachmentBoxes.removeAll()
+        cardView.actionButtons.removeAll()
 
         let priorityTint: NSColor?
         switch notification.priority {
@@ -252,18 +319,40 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             priorityTint = nil
         }
 
-        let surface = GlassSurfaceFactory.makeSurface(
-            frame: rootRect,
-            cornerRadius: 16,
-            tintColor: priorityTint,
-            reduceTransparency: motionInput.reduceTransparency,
-            fallbackMaterial: .hudWindow
-        )
-        let container = surface.container
-        let contentHost = surface.contentHost
-        container.wantsLayer = true
-        container.layer?.cornerRadius = 16
-        container.layer?.masksToBounds = true
+        let container: NSView
+        let contentHost: NSView
+        if let existingContainer = persistentSurfaceContainer, let existingHost = persistentContentHost {
+            existingContainer.frame = rootRect
+            existingHost.frame = rootRect
+            for sub in existingHost.subviews {
+                sub.removeFromSuperview()
+            }
+            #if canImport(FoundationModels)
+            if #available(macOS 26.0, *), let glass = existingContainer as? NSGlassEffectView {
+                glass.tintColor = priorityTint
+            }
+            #endif
+            container = existingContainer
+            contentHost = existingHost
+        } else {
+            let surface = GlassSurfaceFactory.makeSurface(
+                frame: rootRect,
+                cornerRadius: 16,
+                tintColor: priorityTint,
+                reduceTransparency: motionInput.reduceTransparency,
+                fallbackMaterial: .hudWindow
+            )
+            container = surface.container
+            contentHost = surface.contentHost
+            container.wantsLayer = true
+            container.layer?.cornerRadius = 16
+            container.layer?.cornerCurve = .continuous
+            container.layer?.masksToBounds = true
+            cardView.addSubview(container)
+            persistentSurfaceContainer = container
+            persistentContentHost = contentHost
+        }
+
         switch notification.priority {
         case .mention:
             container.layer?.borderWidth = 1.6
@@ -273,9 +362,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             container.layer?.borderColor = NSColor.systemBlue.withAlphaComponent(0.82).cgColor
         case .group, .bot:
             container.layer?.borderWidth = 1.0
-            container.layer?.borderColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.34 : 0.18).cgColor
+            container.layer?.borderColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.36 : 0.22).cgColor
         }
-        cardView.addSubview(container)
 
         let iconView = NSImageView()
         iconView.translatesAutoresizingMaskIntoConstraints = false
@@ -287,7 +375,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         contentHost.addSubview(iconView)
 
         let titleLabel = NSTextField(labelWithString: notification.title)
-        titleLabel.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
+        titleLabel.font = NSFont.systemFont(ofSize: round(14 * mult), weight: .semibold)
         titleLabel.textColor = BoardColors.textPrimary
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.maximumNumberOfLines = 1
@@ -298,7 +386,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             ? "테스트"
             : BoardFormatters.formatTime(notification.deliveredDate, calendar: .autoupdatingCurrent)
         let timeLabel = NSTextField(labelWithString: timeText)
-        timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: round(11 * mult), weight: .regular)
         timeLabel.textColor = BoardColors.textWhite(alpha: 0.65)
         timeLabel.toolTip = BoardFormatters.formatFullDateTime(notification.deliveredDate, calendar: .autoupdatingCurrent)
         timeLabel.setContentHuggingPriority(.required, for: .horizontal)
@@ -321,6 +409,26 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         )
         self.copyButton = bannerCopyButton
 
+        var actionBtns: [PillActionButton] = [bannerCopyButton]
+        if onSnoozeRequested != nil {
+            let bannerSnoozeButton = PillActionButton(
+                leadingSymbol: "clock",
+                iconSize: 9.5,
+                height: 20,
+                horizontalPadding: 5,
+                cornerRadius: 10,
+                baseAlpha: 0.12,
+                hoverAlpha: 0.24,
+                borderAlpha: 0.18,
+                toolTip: "30분 뒤 다시 알림",
+                onTap: { [weak self] in
+                    guard let self, !self.isClosing else { return }
+                    self.onSnoozeRequested?(self)
+                }
+            )
+            actionBtns.append(bannerSnoozeButton)
+        }
+
         let closeButton = PillActionButton(
             leadingSymbol: "xmark",
             iconSize: 9.5,
@@ -336,7 +444,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 self.onDismissRequested?(self)
             }
         )
-        cardView.actionButtons = [bannerCopyButton, closeButton]
+        actionBtns.append(closeButton)
+        cardView.actionButtons = actionBtns
 
         var headerViews: [NSView] = []
         if notification.priority.isHighPriority, let badgeText = notification.priority.badgeText {
@@ -347,7 +456,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             badgeBox.layer?.backgroundColor = (notification.priority == .mention ? NSColor.systemOrange : NSColor.systemBlue).cgColor
             let badgeLbl = NSTextField(labelWithString: badgeText)
             badgeLbl.translatesAutoresizingMaskIntoConstraints = false
-            badgeLbl.font = NSFont.systemFont(ofSize: 9.5, weight: .bold)
+            badgeLbl.font = NSFont.systemFont(ofSize: round(9.5 * mult), weight: .bold)
             badgeLbl.textColor = BoardColors.textPrimary
             badgeLbl.setContentHuggingPriority(.required, for: .horizontal)
             badgeLbl.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -362,7 +471,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             badgeBox.setContentCompressionResistancePriority(.required, for: .horizontal)
             headerViews.append(badgeBox)
         }
-        headerViews.append(contentsOf: [titleLabel, timeLabel, bannerCopyButton, closeButton])
+        headerViews.append(contentsOf: [titleLabel, timeLabel] + actionBtns)
 
         let headerRow = NSStackView(views: headerViews)
         headerRow.orientation = .horizontal
@@ -374,7 +483,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
         if let subtitle = notification.subtitle, !subtitle.isEmpty {
             let subtitleLabel = NSTextField(labelWithString: subtitle)
-            subtitleLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+            subtitleLabel.font = NSFont.systemFont(ofSize: round(12 * mult), weight: .medium)
             subtitleLabel.textColor = BoardColors.textWhite(alpha: 0.68)
             subtitleLabel.lineBreakMode = .byTruncatingTail
             subtitleLabel.maximumNumberOfLines = 1
@@ -385,14 +494,14 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         let hasBannerBody = !notification.cleanBody.isEmpty || !(notification.sender ?? "").isEmpty
         if hasBannerBody {
             let bodyLabel = NSTextField(wrappingLabelWithString: "")
-            let bodyFont = NSFont.systemFont(ofSize: 13, weight: .regular)
+            let bodyFont = NSFont.systemFont(ofSize: round(13 * mult), weight: .regular)
             let bodyColor = BoardColors.textWhite(alpha: 0.92)
             let attrBody = NSMutableAttributedString()
             if let sender = notification.sender, !sender.isEmpty {
                 let senderColor = BoardColors.senderColor(priority: notification.priority, isPrimary: true)
                 let senderText = notification.cleanBody.isEmpty ? sender : "\(sender): "
                 attrBody.append(NSAttributedString(string: senderText, attributes: [
-                    .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+                    .font: NSFont.systemFont(ofSize: round(13 * mult), weight: .semibold),
                     .foregroundColor: senderColor,
                 ]))
             }
@@ -427,7 +536,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             var attViews: [NSView] = []
             if let displayAttTitle = BannerPanel.formattedAttachmentTitle(for: att, linkURL: linkURL) {
                 let lbl = NSTextField(labelWithString: "")
-                let titleFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
+                let titleFont = NSFont.systemFont(ofSize: round(12 * mult), weight: .semibold)
                 lbl.attributedStringValue = mentionBuilder.attributedString(
                     text: displayAttTitle,
                     baseFont: titleFont,
@@ -440,7 +549,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             }
             if let attText = att.text, !attText.isEmpty {
                 let lbl = NSTextField(wrappingLabelWithString: "")
-                let textFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+                let textFont = NSFont.systemFont(ofSize: round(11.5 * mult), weight: .regular)
                 lbl.attributedStringValue = mentionBuilder.attributedString(
                     text: attText,
                     baseFont: textFont,
@@ -502,6 +611,29 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         textStack.spacing = 3
         contentHost.addSubview(textStack)
 
+        let pTrack = NSView()
+        pTrack.translatesAutoresizingMaskIntoConstraints = false
+        pTrack.wantsLayer = true
+        pTrack.layer?.backgroundColor = BoardColors.textWhite(alpha: 0.08).cgColor
+        pTrack.isHidden = (settings.toastDuration <= 0)
+        contentHost.addSubview(pTrack)
+        self.progressTrackView = pTrack
+
+        let pFill = NSView()
+        pFill.translatesAutoresizingMaskIntoConstraints = false
+        pFill.wantsLayer = true
+        let fillColor: NSColor
+        switch notification.priority {
+        case .mention: fillColor = .systemOrange
+        case .dm: fillColor = .systemBlue
+        case .group, .bot: fillColor = BoardColors.textWhite(alpha: 0.45)
+        }
+        pFill.layer?.backgroundColor = fillColor.cgColor
+        pTrack.addSubview(pFill)
+        self.progressFillView = pFill
+        let widthConstraint = pFill.widthAnchor.constraint(equalToConstant: cardSize.width)
+        self.progressWidthConstraint = widthConstraint
+
         NSLayoutConstraint.activate([
             iconView.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor, constant: 14),
             iconView.topAnchor.constraint(equalTo: contentHost.topAnchor, constant: 14),
@@ -513,13 +645,25 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             textStack.topAnchor.constraint(equalTo: contentHost.topAnchor, constant: 12),
             textStack.bottomAnchor.constraint(lessThanOrEqualTo: contentHost.bottomAnchor, constant: -12),
             headerRow.widthAnchor.constraint(equalTo: textStack.widthAnchor),
+
+            pTrack.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
+            pTrack.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
+            pTrack.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor),
+            pTrack.heightAnchor.constraint(equalToConstant: 2),
+
+            pFill.leadingAnchor.constraint(equalTo: pTrack.leadingAnchor),
+            pFill.topAnchor.constraint(equalTo: pTrack.topAnchor),
+            pFill.bottomAnchor.constraint(equalTo: pTrack.bottomAnchor),
+            widthConstraint,
         ])
 
         for sub in stackViews where sub !== headerRow && sub !== stackViews.first {
             sub.widthAnchor.constraint(equalTo: textStack.widthAnchor).isActive = true
         }
 
-        self.contentView = cardView
+        if self.contentView !== cardView {
+            self.contentView = cardView
+        }
     }
 
     private func copyNotificationPayload() {

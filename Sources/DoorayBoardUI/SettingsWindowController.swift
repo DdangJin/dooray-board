@@ -37,18 +37,21 @@ public struct SettingsWindowCallbacks {
 }
 
 @MainActor
-public final class SettingsWindowController: NSWindowController {
+public final class SettingsWindowController: NSWindowController, NSSearchFieldDelegate {
     private var state: QuickControlState
     private let callbacks: SettingsWindowCallbacks
 
     private let tabView = NSTabView()
-    private let durationValues: [Double] = [4.0, 6.0, 8.0, 12.0]
+    private let durationValues: [Double] = [4.0, 6.0, 10.0, 0.0]
 
     // Tab 0 controls ("알림 · 필터")
     private let filterModePopup = NSPopUpButton()
     private let channelMentionCheckbox = NSButton(checkboxWithTitle: "@channel / @all 전체 멘션 포함", target: nil, action: nil)
     private let mentionKeywordsField = NSTextField()
     private let mentionKeywordsSaveButton = NSButton(title: "저장", target: nil, action: nil)
+    private let mentionKeywordsSavedLabel = NSTextField(labelWithString: "저장됨 ✓")
+    private let keywordAutoSaveWorkItem = WorkItemBox()
+    private let keywordSavedFadeWorkItem = WorkItemBox()
     private let aiSummaryCheckbox = NSButton(checkboxWithTitle: "AI 요약 (Apple Intelligence)", target: nil, action: nil)
     private let aiSummaryStatusLabel = NSTextField(labelWithString: "")
     private let soundCheckbox = NSButton(checkboxWithTitle: "중요 알림(P1) 수신 시 사운드 재생", target: nil, action: nil)
@@ -68,11 +71,13 @@ public final class SettingsWindowController: NSWindowController {
     private let hideFromScreenSharingCheckbox = NSButton(checkboxWithTitle: "화면 공유·녹화에서 보드 숨기기", target: nil, action: nil)
 
     // Tab 2 controls ("숨긴 대화방")
+    private let roomsSearchField = NSSearchField()
     private let roomsScrollView = NSScrollView()
     private let roomsDocumentView = FlippedView()
     private let roomsStackView = NSStackView()
     private var unmuteTitleByButtonId: [ObjectIdentifier: String] = [:]
     private var muteTitleByButtonId: [ObjectIdentifier: String] = [:]
+    private var lastRoomsRenderKey: ([String], [String], String)?
 
     // Tab 3 controls ("동작 · 시스템")
     private let globalHotKeysCheckbox = NSButton(checkboxWithTitle: "글로벌 단축키 사용 (⌃⌥⌘B/P/C/Z/O)", target: nil, action: nil)
@@ -131,11 +136,12 @@ public final class SettingsWindowController: NSWindowController {
         }
 
         aiSummaryCheckbox.state = s.enableOnDeviceSummary ? .on : .off
-        if state.isSummarizerAvailable {
+        aiSummaryCheckbox.isEnabled = state.summarizerAvailability.isAvailable
+        if state.summarizerAvailability.isAvailable {
             aiSummaryStatusLabel.stringValue = "대화 3건 이상 또는 긴 메시지에 1줄 요약 제공"
             aiSummaryStatusLabel.textColor = .secondaryLabelColor
         } else {
-            aiSummaryStatusLabel.stringValue = "현재 기기에서 Apple Intelligence를 사용할 수 없습니다 (지원 기기·설정 필요)"
+            aiSummaryStatusLabel.stringValue = state.summarizerAvailability.userDescription
             aiSummaryStatusLabel.textColor = .systemOrange
         }
 
@@ -164,6 +170,7 @@ public final class SettingsWindowController: NSWindowController {
         if let opacityIdx = BackdropOpacityOption.allCases.firstIndex(of: s.backdropOpacity) {
             backdropOpacityPopup.selectItem(at: opacityIdx)
         }
+        backdropOpacityPopup.isEnabled = s.displayMode == .dedicatedBoard
         dimStandbyCheckbox.state = s.dimStandbyMode ? .on : .off
         dimStandbyCheckbox.isEnabled = s.displayMode == .dedicatedBoard
 
@@ -234,9 +241,47 @@ public final class SettingsWindowController: NSWindowController {
         mentionKeywordsField.stringValue
     }
 
+    public var isDurationValuesForTesting: [Double] {
+        durationValues
+    }
+
+    public var isMentionSavedBadgeVisibleForTesting: Bool {
+        !mentionKeywordsSavedLabel.isHidden
+    }
+
+    public var isBackdropOpacityEnabledForTesting: Bool {
+        backdropOpacityPopup.isEnabled
+    }
+
+    public var isAISummaryCheckboxEnabledForTesting: Bool {
+        aiSummaryCheckbox.isEnabled
+    }
+
+    public var roomsSearchFieldForTesting: NSSearchField {
+        roomsSearchField
+    }
+
+    public var hiddenRoomRowTitlesForTesting: [String] {
+        roomsStackView.arrangedSubviews.compactMap { row -> String? in
+            guard let stack = row as? NSStackView,
+                  let btn = stack.arrangedSubviews.last as? NSButton,
+                  btn.title == "해제",
+                  let lbl = stack.arrangedSubviews.first as? NSTextField else {
+                return nil
+            }
+            return lbl.stringValue
+        }
+    }
+
     public func setMentionKeywordsTextAndSaveForTesting(_ raw: String) {
         mentionKeywordsField.stringValue = raw
         saveMentionKeywords()
+    }
+
+    public func setRoomsSearchQueryForTesting(_ query: String) {
+        roomsSearchField.stringValue = query
+        lastRoomsRenderKey = nil
+        rebuildRoomsList()
     }
 
     // MARK: - UI Construction
@@ -364,7 +409,8 @@ public final class SettingsWindowController: NSWindowController {
 
         mentionKeywordsField.placeholderString = "예: @이름, 장애, 긴급 (쉼표 구분)"
         mentionKeywordsField.translatesAutoresizingMaskIntoConstraints = false
-        mentionKeywordsField.widthAnchor.constraint(equalToConstant: 250).isActive = true
+        mentionKeywordsField.widthAnchor.constraint(equalToConstant: 210).isActive = true
+        mentionKeywordsField.delegate = self
         mentionKeywordsField.target = self
         mentionKeywordsField.action = #selector(saveMentionKeywordsAction)
 
@@ -372,9 +418,14 @@ public final class SettingsWindowController: NSWindowController {
         mentionKeywordsSaveButton.target = self
         mentionKeywordsSaveButton.action = #selector(saveMentionKeywordsAction)
 
+        mentionKeywordsSavedLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        mentionKeywordsSavedLabel.textColor = .systemGreen
+        mentionKeywordsSavedLabel.isHidden = true
+
         keywordRow.addArrangedSubview(kwLabel)
         keywordRow.addArrangedSubview(mentionKeywordsField)
         keywordRow.addArrangedSubview(mentionKeywordsSaveButton)
+        keywordRow.addArrangedSubview(mentionKeywordsSavedLabel)
         stack.addArrangedSubview(keywordRow)
 
         stack.addArrangedSubview(makeDivider())
@@ -468,7 +519,7 @@ public final class SettingsWindowController: NSWindowController {
 
         durationPopup.removeAllItems()
         for sec in durationValues {
-            durationPopup.addItem(withTitle: "\(Int(sec))초")
+            durationPopup.addItem(withTitle: sec == 0 ? "직접 닫을 때까지 유지" : "\(Int(sec))초")
         }
         durationPopup.target = self
         durationPopup.action = #selector(durationChanged(_:))
@@ -498,6 +549,12 @@ public final class SettingsWindowController: NSWindowController {
         intro.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(intro)
 
+        roomsSearchField.placeholderString = "대화방 이름 검색…"
+        roomsSearchField.translatesAutoresizingMaskIntoConstraints = false
+        roomsSearchField.delegate = self
+        roomsSearchField.sendsSearchStringImmediately = true
+        container.addSubview(roomsSearchField)
+
         roomsScrollView.hasVerticalScroller = true
         roomsScrollView.drawsBackground = true
         roomsScrollView.backgroundColor = NSColor.controlBackgroundColor
@@ -519,7 +576,11 @@ public final class SettingsWindowController: NSWindowController {
             intro.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 18),
             intro.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -18),
 
-            roomsScrollView.topAnchor.constraint(equalTo: intro.bottomAnchor, constant: 12),
+            roomsSearchField.topAnchor.constraint(equalTo: intro.bottomAnchor, constant: 10),
+            roomsSearchField.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 18),
+            roomsSearchField.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -18),
+
+            roomsScrollView.topAnchor.constraint(equalTo: roomsSearchField.bottomAnchor, constant: 10),
             roomsScrollView.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 18),
             roomsScrollView.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -18),
             roomsScrollView.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -16),
@@ -612,12 +673,16 @@ public final class SettingsWindowController: NSWindowController {
             targetDisplayPopup.addItem(withTitle: "연결된 모니터 없음 (\(state.targetDisplayName))")
             displayActionsByItemIndex.append(.none)
             selectedIdx = 0
+        } else if matchedDisplay == nil || (state.settings.targetDisplayId == nil && !state.targetDisplayName.isEmpty && !state.displays.contains(where: { $0.name == state.targetDisplayName })) {
+            targetDisplayPopup.addItem(withTitle: "사용자 지정: \(state.targetDisplayName)")
+            displayActionsByItemIndex.append(.display(name: state.targetDisplayName, id: nil))
+            selectedIdx = displayActionsByItemIndex.count - 1
         }
 
         targetDisplayPopup.menu?.addItem(.separator())
         displayActionsByItemIndex.append(.none)
 
-        targetDisplayPopup.addItem(withTitle: "직접 좌표·이름 입력…")
+        targetDisplayPopup.addItem(withTitle: "모니터 이름 직접 입력…")
         displayActionsByItemIndex.append(.customPrompt)
 
         if let selectedIdx {
@@ -626,6 +691,28 @@ public final class SettingsWindowController: NSWindowController {
     }
 
     private func rebuildRoomsList() {
+        let query = roomsSearchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sortedHiddenAll = state.settings.hiddenChannelTitles.sorted {
+            $0.localizedStandardCompare($1) == .orderedAscending
+        }
+        let sortedHidden = query.isEmpty
+            ? sortedHiddenAll
+            : sortedHiddenAll.filter { $0.localizedCaseInsensitiveContains(query) }
+
+        let hiddenSet = Set(sortedHiddenAll)
+        let recentBase = state.recentTitles
+            .filter { !hiddenSet.contains($0) }
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        let recentCandidates = query.isEmpty
+            ? recentBase
+            : recentBase.filter { $0.localizedCaseInsensitiveContains(query) }
+
+        let renderKey = (sortedHidden, recentCandidates, query)
+        if let lastRoomsRenderKey, lastRoomsRenderKey == renderKey {
+            return
+        }
+        lastRoomsRenderKey = renderKey
+
         for arranged in roomsStackView.arrangedSubviews {
             roomsStackView.removeArrangedSubview(arranged)
             arranged.removeFromSuperview()
@@ -633,17 +720,16 @@ public final class SettingsWindowController: NSWindowController {
         unmuteTitleByButtonId.removeAll()
         muteTitleByButtonId.removeAll()
 
-        let hiddenTitles = state.settings.hiddenChannelTitles
-        let hiddenHeader = makeSectionHeader("숨겨진 대화방 (\(hiddenTitles.count)개)")
+        let hiddenHeader = makeSectionHeader("숨겨진 대화방 (\(sortedHiddenAll.count)개)")
         roomsStackView.addArrangedSubview(hiddenHeader)
 
-        if hiddenTitles.isEmpty {
-            let emptyLabel = NSTextField(labelWithString: "숨겨진 대화방이 없습니다.")
+        if sortedHidden.isEmpty {
+            let emptyLabel = NSTextField(labelWithString: query.isEmpty ? "숨겨진 대화방이 없습니다." : "검색 조건과 일치하는 숨긴 대화방이 없습니다.")
             emptyLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
             emptyLabel.textColor = .secondaryLabelColor
             roomsStackView.addArrangedSubview(emptyLabel)
         } else {
-            for title in hiddenTitles {
+            for title in sortedHidden {
                 let row = makeRoomRow(title: title, buttonTitle: "해제", action: #selector(unmuteRoomClicked(_:)))
                 if let btn = row.arrangedSubviews.last as? NSButton {
                     unmuteTitleByButtonId[ObjectIdentifier(btn)] = title
@@ -658,13 +744,11 @@ public final class SettingsWindowController: NSWindowController {
         roomsStackView.addArrangedSubview(sep)
         sep.widthAnchor.constraint(equalTo: roomsStackView.widthAnchor).isActive = true
 
-        let hiddenSet = Set(hiddenTitles)
-        let recentCandidates = state.recentTitles.filter { !hiddenSet.contains($0) }
         let recentHeader = makeSectionHeader("최근 대화방 바로 숨기기")
         roomsStackView.addArrangedSubview(recentHeader)
 
         if recentCandidates.isEmpty {
-            let emptyLabel = NSTextField(labelWithString: "숨길 수 있는 최근 대화방이 없습니다.")
+            let emptyLabel = NSTextField(labelWithString: query.isEmpty ? "숨길 수 있는 최근 대화방이 없습니다." : "검색 조건과 일치하는 최근 대화방이 없습니다.")
             emptyLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
             emptyLabel.textColor = .secondaryLabelColor
             roomsStackView.addArrangedSubview(emptyLabel)
@@ -706,11 +790,46 @@ public final class SettingsWindowController: NSWindowController {
     }
 
     private func saveMentionKeywords() {
+        keywordAutoSaveWorkItem.cancel()
         let parsed = mentionKeywordsField.stringValue
             .split(whereSeparator: { $0 == "," || $0 == "\n" })
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         callbacks.onUpdateMentionKeywords(parsed)
+        showSavedKeywordFeedback()
+    }
+
+    private func showSavedKeywordFeedback() {
+        keywordSavedFadeWorkItem.cancel()
+        mentionKeywordsSavedLabel.isHidden = false
+        let hideItem = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.mentionKeywordsSavedLabel.isHidden = true
+            }
+        }
+        keywordSavedFadeWorkItem.replace(with: hideItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: hideItem)
+    }
+
+    public func controlTextDidChange(_ obj: Notification) {
+        guard let control = obj.object as? NSTextField else { return }
+        if control === roomsSearchField {
+            rebuildRoomsList()
+        } else if control === mentionKeywordsField {
+            keywordAutoSaveWorkItem.cancel()
+            let saveItem = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.saveMentionKeywords()
+                }
+            }
+            keywordAutoSaveWorkItem.replace(with: saveItem)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: saveItem)
+        }
+    }
+
+    public func controlTextDidEndEditing(_ obj: Notification) {
+        guard let control = obj.object as? NSTextField, control === mentionKeywordsField else { return }
+        saveMentionKeywords()
     }
 
     // MARK: - Actions

@@ -376,7 +376,14 @@ extension BoardEngine {
             return
         }
         while bannerNotifications.count >= maxVisibleBanners {
-            bannerNotifications.removeFirst()
+            // Evict oldest lowest-priority (bot -> group -> dm -> mention) before dropping active P1 banners
+            var victimIdx = 0
+            for idx in bannerNotifications.indices {
+                if bannerNotifications[idx].priority > bannerNotifications[victimIdx].priority {
+                    victimIdx = idx
+                }
+            }
+            bannerNotifications.remove(at: victimIdx)
         }
         bannerNotifications.append(notification)
     }

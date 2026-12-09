@@ -102,15 +102,16 @@ public enum StatusIconPresenter {
             let tooltip = visibleHighPriorityCount > 0
                 ? "DoorayBoard (\(countDesc) · 중요 \(visibleHighPriorityCount)건)"
                 : "DoorayBoard (\(countDesc))"
+            let symbolName = visibleHighPriorityCount > 0 ? "bell.badge.fill" : "bell.badge"
             return StatusIconViewState(
-                symbolName: "bell.badge",
+                symbolName: symbolName,
                 countTitle: countTitle,
                 tooltip: tooltip
             )
         }
 
         return StatusIconViewState(
-            symbolName: "bell.badge",
+            symbolName: "bell",
             countTitle: "",
             tooltip: "DoorayBoard (감시 중)"
         )

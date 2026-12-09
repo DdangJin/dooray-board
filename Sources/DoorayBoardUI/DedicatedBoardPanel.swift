@@ -394,15 +394,14 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                     || self.settings.isFocusSyncPauseActive(at: now)
             )
             let keepHeaderBright = !self.snapshot.snoozedCards.isEmpty || self.snapshot.watcherStatus.isPermissionDenied
+            let targetAlpha: CGFloat
             if dimStandby && !keepHeaderBright {
                 let dimAlpha: CGFloat = self.motionInputProvider().increaseContrast ? 0.78 : 0.38
-                let targetAlpha: CGFloat = inside ? 1.0 : dimAlpha
-                if abs(self.headerView.alphaValue - targetAlpha) >= 0.001 {
-                    self.headerView.alphaValue = targetAlpha
-                }
-            } else if abs(self.headerView.alphaValue - 1.0) >= 0.001 {
-                self.headerView.alphaValue = 1.0
+                targetAlpha = inside ? 1.0 : dimAlpha
+            } else {
+                targetAlpha = 1.0
             }
+            self.applyHeaderAlpha(targetAlpha)
         }
         backdropTintView.addSubview(headerView)
 
@@ -570,6 +569,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             self?.showUndoToast(message: "모든 카드를 확인 처리했습니다")
             self?.onClearAll?()
         }
+        headerView.onJumpToHighPriority = { [weak self] in
+            self?.jumpToFirstHighPriorityCard()
+        }
         headerView.onWakeSnoozedCard = { [weak self] id in self?.onWakeSnoozedCard?(id) }
         headerView.onWakeAllSnoozed = { [weak self] in self?.onWakeAllSnoozed?() }
     }
@@ -658,9 +660,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             let keepHeaderBright = !snapshot.snoozedCards.isEmpty || snapshot.watcherStatus.isPermissionDenied
             let dimAlpha: CGFloat = motionInput.increaseContrast ? 0.78 : 0.38
             let targetAlpha: CGFloat = (isHeaderHovered || keepHeaderBright) ? 1.0 : dimAlpha
-            if abs(headerView.alphaValue - targetAlpha) >= 0.001 {
-                headerView.alphaValue = targetAlpha
-            }
+            applyHeaderAlpha(targetAlpha)
         } else {
             let targetColor = BoardColors.backdrop(
                 opacity: settings.backdropOpacity,
@@ -669,9 +669,20 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             if backdropTintView.layer?.backgroundColor != targetColor {
                 backdropTintView.layer?.backgroundColor = targetColor
             }
-            if abs(headerView.alphaValue - 1.0) >= 0.001 {
-                headerView.alphaValue = 1.0
-            }
+            applyHeaderAlpha(1.0)
+        }
+    }
+
+    private func applyHeaderAlpha(_ targetAlpha: CGFloat) {
+        guard abs(headerView.alphaValue - targetAlpha) >= 0.001 else { return }
+        if MotionPolicy.shouldReduceMotion(input: motionInputProvider()) || !isVisible {
+            headerView.alphaValue = targetAlpha
+            return
+        }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.22
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            headerView.animator().alphaValue = targetAlpha
         }
     }
 

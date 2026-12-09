@@ -1368,4 +1368,73 @@ final class BannerAndBoardUITests: XCTestCase {
         btn.isEnabled = false
         XCTAssertFalse(btn.isAccessibilityEnabled())
     }
+
+    func testStep4BannerScaleProgressBarSnoozeSurfaceReuseAndHeaderStandbyClock() throws {
+        let now = Date()
+        let notif = DoorayNotification(
+            recId: 901,
+            title: "김개발",
+            subtitle: nil,
+            body: "확인 부탁드립니다",
+            priority: .dm,
+            deliveredDate: now,
+            isTest: true,
+            channelId: "ch-banner"
+        )
+        var snoozed = false
+        let banner = BannerPanel(
+            notification: notif,
+            settings: SettingsSnapshot(displayMode: .banner, toastDuration: 6.0, fontScale: .large),
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            onSnoozeRequested: { _ in snoozed = true }
+        )
+        defer {
+            banner.markClosing()
+            banner.close()
+        }
+
+        let initialSurfaceId = banner.glassSurfaceIdentifierForTesting
+        XCTAssertNotNil(initialSurfaceId)
+        banner.scheduleDismiss(after: 6.0)
+        XCTAssertTrue(banner.isProgressBarVisibleForTesting)
+
+        let buttons = collectSubviews(ofType: PillActionButton.self, in: banner.contentView!)
+        XCTAssertEqual(buttons.count, 3)
+        let snoozeBtn = try XCTUnwrap(buttons.first { ($0.toolTip ?? "").contains("다시 알림") })
+        _ = snoozeBtn.accessibilityPerformPress()
+        XCTAssertTrue(snoozed)
+
+        // Updating banner preserves glass surface instance and hides progress bar when duration == 0
+        banner.update(with: notif, settings: SettingsSnapshot(displayMode: .banner, toastDuration: 0, fontScale: .large))
+        banner.scheduleDismiss(after: 0)
+        XCTAssertEqual(banner.glassSurfaceIdentifierForTesting, initialSurfaceId)
+        XCTAssertFalse(banner.isProgressBarVisibleForTesting)
+
+        // Header hides redundant clock in standby (cards.isEmpty) and shows it when cards exist
+        let header = BoardHeaderView(boardWidth: 1280, targetDisplayTitle: "Main")
+        header.update(
+            cards: [],
+            snoozedCards: [],
+            watcherStatus: .watching(appId: 59, lastRecId: 1),
+            undoTitle: nil,
+            settings: SettingsSnapshot(),
+            targetDisplayTitle: "Main",
+            boardWidth: 1280,
+            now: now
+        )
+        XCTAssertTrue(header.isHeaderClockHiddenForTesting)
+
+        let activeCard = ChannelCard(channelId: "c1", title: "김개발", messages: [notif])
+        header.update(
+            cards: [activeCard],
+            snoozedCards: [],
+            watcherStatus: .watching(appId: 59, lastRecId: 1),
+            undoTitle: nil,
+            settings: SettingsSnapshot(),
+            targetDisplayTitle: "Main",
+            boardWidth: 1280,
+            now: now
+        )
+        XCTAssertFalse(header.isHeaderClockHiddenForTesting)
+    }
 }

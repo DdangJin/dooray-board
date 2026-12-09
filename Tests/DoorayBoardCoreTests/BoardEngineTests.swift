@@ -1181,4 +1181,26 @@ struct BoardEngineTests {
         _ = h.engine.setDisplaySleeping(false)
         #expect(h.engine.snapshot.dailyHandledHighPriorityCount == 0)
     }
+
+    @Test("Step 4: priority-aware banner eviction preserves P1 over older bot banners and supports banner snooze")
+    func step4PriorityAwareBannerEvictionAndSnooze() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let p1 = makeNotif(recId: 701, title: "이디자인", body: "중요 DM", deliveredDate: now, channelId: "b-p1", rule: MentionRule())
+        let bot1 = makeNotif(recId: 702, title: "Dooray! News", body: "봇 1", deliveredDate: now.addingTimeInterval(1), channelId: "b-bot1")
+        let bot2 = makeNotif(recId: 703, title: "Dooray! News", body: "봇 2", deliveredDate: now.addingTimeInterval(2), channelId: "b-bot2")
+        let grp1 = makeNotif(recId: 704, title: "일반방", body: "김개발: 안녕", deliveredDate: now.addingTimeInterval(3), channelId: "b-grp1")
+        let grp2 = makeNotif(recId: 705, title: "일반방2", body: "박리드: 확인", deliveredDate: now.addingTimeInterval(4), channelId: "b-grp2")
+
+        _ = h.engine.showBatch([p1, bot1, bot2, grp1, grp2], bypassFilter: false)
+        // Visible banners cap at 4, and P1 must survive while oldest .bot (bot1) is evicted first
+        #expect(h.engine.visibleCount == 4)
+        #expect(h.engine.activeHighPriorityItems.contains(where: { $0.id == p1.id }))
+
+        // Banner notification can also be snoozed cleanly
+        let snoozeEffects = h.engine.snoozeCard(cardId: p1.id, duration: 30 * 60)
+        #expect(snoozeEffects.contains(.dismissBanner(p1.id)))
+        #expect(h.engine.visibleCount == 3)
+        #expect(h.engine.snapshot.snoozedCards.count == 1)
+    }
 }

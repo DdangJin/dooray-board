@@ -132,6 +132,7 @@ extension AppDelegate {
             symbolName: settings.isBoardHidden ? "eye" : "eye.slash",
             action: #selector(toggleHideBoard)
         )
+        hideItem.isEnabled = (settings.displayMode == .dedicatedBoard)
         menu.addItem(hideItem)
 
         let replayBadge = disappearedCount > 0 ? NSMenuItemBadge(count: disappearedCount) : nil
@@ -149,6 +150,7 @@ extension AppDelegate {
             symbolName: "xmark.circle",
             action: #selector(dismissAllToasts)
         )
+        clearItem.isEnabled = engine.visibleCount > 0
         menu.addItem(clearItem)
 
         menu.addItem(.separator())
@@ -235,6 +237,7 @@ extension AppDelegate {
             hasPinnedCards: snapshot.cards.contains(where: { $0.isPinned }),
             hasUnpinnedCards: snapshot.cards.contains(where: { !$0.isPinned }),
             isSummarizerAvailable: summarizer.isAvailable,
+            summarizerAvailability: summarizer.availability,
             updateStatus: sessionCoordinator.updateStatus,
             loginItemState: sessionCoordinator.loginItemMenuState(),
             appVersion: AppConstants.appVersion,
@@ -397,7 +400,7 @@ extension AppDelegate {
             self?.performControlAction { self?.sessionCoordinator.toggleUseDeepLinkOnCardClick() }
         }
         callbacks.onToggleLaunchAtLogin = { [weak self] in
-            self?.performControlAction { self?.sessionCoordinator.toggleLaunchAtLogin() }
+            self?.performControlAction { self?.toggleLaunchAtLogin() }
         }
         callbacks.onCheckForUpdates = { [weak self] in
             self?.performControlAction { self?.checkForUpdatesManually() }

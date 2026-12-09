@@ -333,16 +333,28 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             return
         }
 
-        while activeBanners.count >= maxVisibleBanners, let oldest = activeBanners.first {
-            dismiss(oldest, animated: false, relayout: false)
+        while activeBanners.count >= maxVisibleBanners {
+            var victimIdx = 0
+            for idx in activeBanners.indices {
+                if activeBanners[idx].notification.priority > activeBanners[victimIdx].notification.priority {
+                    victimIdx = idx
+                }
+            }
+            dismiss(activeBanners[victimIdx], animated: false, relayout: false)
         }
+
+        let snoozeHandler: ((BannerPanel) -> Void)? = onCardSnooze != nil ? { [weak self] p in
+            self?.onCardSnooze?(p.notification.id, 30 * 60)
+            self?.dismiss(p, animated: true)
+        } : nil
 
         let panel = BannerPanel(
             notification: notification,
             settings: settings,
             mentionMatcher: mentionMatcher,
             motionInputProvider: motionInputProvider,
-            presenter: bannerPresenter
+            presenter: bannerPresenter,
+            onSnoozeRequested: snoozeHandler
         )
         panel.onDismissRequested = { [weak self] p in
             self?.onBannerDismissed?(p.notification)
