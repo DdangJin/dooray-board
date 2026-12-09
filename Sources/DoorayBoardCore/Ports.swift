@@ -112,12 +112,25 @@ public protocol AttachmentEnricherPort: AnyObject {
 
 public protocol MessageSummarizerPort: Sendable {
     var isAvailable: Bool { get }
+    var availability: SummarizerAvailability { get }
+    func prewarm()
     func summarize(
         card: ChannelCard,
         fingerprint: String,
         completion: @escaping @Sendable (_ cardId: UUID, _ fingerprint: String, _ summary: String?) -> Void
     )
+    func cancelSummary(forCardId cardId: UUID)
     func purgeCachesOnMemoryPressure(critical: Bool)
+}
+
+public extension MessageSummarizerPort {
+    var availability: SummarizerAvailability {
+        isAvailable ? .available : .unsupportedOS
+    }
+
+    func prewarm() {}
+
+    func cancelSummary(forCardId cardId: UUID) {}
 }
 
 public protocol LoginItemPort: Sendable {

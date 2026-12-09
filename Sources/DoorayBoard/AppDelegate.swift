@@ -239,6 +239,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if updatedSettings.displayMode == .dedicatedBoard {
             sessionCoordinator.applyEffects([.renderBoard(engine.snapshot)])
         }
+        sessionCoordinator.prewarmSummarizerIfEligible()
         rescheduleSnoozeTimerIfNeeded()
         startAutoExpireTimer()
 

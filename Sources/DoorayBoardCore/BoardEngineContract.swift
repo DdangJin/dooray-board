@@ -11,6 +11,7 @@ public struct BoardSnapshot: Equatable, Sendable {
     public var highlightedCardId: UUID?
     public var pulseHighPriority: Bool
     public var dailyHandledCount: Int
+    public var dailyHandledHighPriorityCount: Int
     public var lastHandledAt: Date?
     public var displayMode: DisplayMode
     public var isBoardHidden: Bool
@@ -26,6 +27,7 @@ public struct BoardSnapshot: Equatable, Sendable {
         highlightedCardId: UUID? = nil,
         pulseHighPriority: Bool = false,
         dailyHandledCount: Int = 0,
+        dailyHandledHighPriorityCount: Int = 0,
         lastHandledAt: Date? = nil,
         displayMode: DisplayMode = .dedicatedBoard,
         isBoardHidden: Bool = false,
@@ -40,6 +42,7 @@ public struct BoardSnapshot: Equatable, Sendable {
         self.highlightedCardId = highlightedCardId
         self.pulseHighPriority = pulseHighPriority
         self.dailyHandledCount = dailyHandledCount
+        self.dailyHandledHighPriorityCount = dailyHandledHighPriorityCount
         self.lastHandledAt = lastHandledAt
         self.displayMode = displayMode
         self.isBoardHidden = isBoardHidden
@@ -91,6 +94,7 @@ public enum BoardEffect: Equatable, Sendable {
     case notifyActiveCountChanged(Int)
     case notifyPromotedToMention
     case requestCardSummary(card: ChannelCard, fingerprint: String)
+    case cancelCardSummary(cardId: UUID)
 }
 
 // MARK: - Frozen Domain Engine Contract

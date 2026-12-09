@@ -182,6 +182,21 @@ struct ParsingAndClassificationTests {
 
         let weekendSat = try #require(cal.date(from: DateComponents(year: 2026, month: 12, day: 5, hour: 12, minute: 0)))
         #expect(QuietHoursOption.weekdays9to18.isQuiet(at: weekendSat, calendar: cal))
+
+        // Weekend contextual snooze (Friday evening / Saturday / Sunday) proposes next Monday 09:00
+        let fridayEvening = try #require(cal.date(from: DateComponents(year: 2026, month: 12, day: 4, hour: 18, minute: 0)))
+        let friOpts = ContextualSnoozeHelper.options(now: fridayEvening, calendar: cal)
+        #expect(friOpts.count == 1)
+        #expect(friOpts.first?.title == "월요일 오전 9시 (12/7 09:00)")
+
+        let satMorning = try #require(cal.date(from: DateComponents(year: 2026, month: 12, day: 5, hour: 10, minute: 0)))
+        let satOpts = ContextualSnoozeHelper.options(now: satMorning, calendar: cal)
+        #expect(satOpts.last?.title == "월요일 오전 9시 (12/7 09:00)")
+
+        let sunEvening = try #require(cal.date(from: DateComponents(year: 2026, month: 12, day: 6, hour: 20, minute: 0)))
+        let sunOpts = ContextualSnoozeHelper.options(now: sunEvening, calendar: cal)
+        #expect(sunOpts.count == 1)
+        #expect(sunOpts.first?.title == "월요일 오전 9시 (내일 09:00)")
     }
 
     // MARK: - §1.5 ChannelTitleMatcher (Thread & Truncated Title Resolution)

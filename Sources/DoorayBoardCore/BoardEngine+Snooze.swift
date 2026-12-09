@@ -10,6 +10,9 @@ extension BoardEngine {
 
         guard let idx = _snapshot.cards.firstIndex(where: { $0.id == cardId }) else { return [] }
         var card = _snapshot.cards.remove(at: idx)
+        var effects: [BoardEffect] = []
+        cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
+        card.isSummarizing = false
         autoExpireGraceByCardId.removeValue(forKey: cardId)
         let wakeAt = clock.now().addingTimeInterval(max(60, duration))
 
@@ -32,11 +35,12 @@ extension BoardEngine {
         let nextWake = rescheduleSnoozeWakeLocked()
         _snapshot.highlightedCardId = nil
         _snapshot.pulseHighPriority = false
-        return [
+        effects.append(contentsOf: [
             .notifyActiveCountChanged(visibleCountLocked),
             .scheduleNextSnoozeWake(at: nextWake),
             .renderBoard(_snapshot),
-        ]
+        ])
+        return effects
     }
 
     @discardableResult

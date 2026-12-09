@@ -219,6 +219,8 @@ public final class AppSessionCoordinator {
                 } else {
                     applyEffects(engine.applyCardSummary(cardId: card.id, fingerprint: fingerprint, summary: nil))
                 }
+            case .cancelCardSummary(let cardId):
+                summarizer?.cancelSummary(forCardId: cardId)
             case .notifyActiveCountChanged, .notifyPromotedToMention:
                 onStatusIconNeedsUpdate?()
             case .renderBoard, .showBanner, .dismissBanner, .dismissAllBanners, .executeActivation, .playHighPrioritySound, .scheduleNextSnoozeWake:
@@ -538,8 +540,17 @@ public final class AppSessionCoordinator {
         logger?.log("[app] useDeepLinkOnCardClick = \(updated.useDeepLinkOnCardClick)")
     }
 
+    public func prewarmSummarizerIfEligible() {
+        let settings = settingsStore.load()
+        guard settings.enableOnDeviceSummary, settings.displayMode == .dedicatedBoard else { return }
+        summarizer?.prewarm()
+    }
+
     public func toggleEnableOnDeviceSummary() {
         let updated = settingsStore.update { $0.enableOnDeviceSummary.toggle() }
+        if updated.enableOnDeviceSummary && updated.displayMode == .dedicatedBoard {
+            summarizer?.prewarm()
+        }
         applyEffects(engine.refreshSummariesForSettingsChange())
         logger?.log("[app] enableOnDeviceSummary = \(updated.enableOnDeviceSummary)")
     }

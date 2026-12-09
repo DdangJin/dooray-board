@@ -17,7 +17,9 @@ extension BoardEngine {
         }
 
         let removedCards = _snapshot.cards.filter(matchesCard)
+        var effects: [BoardEffect] = []
         for card in removedCards {
+            cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
             recordHandledMessagesLocked(card.messages)
         }
         let beforeBoard = _snapshot.cards.count
@@ -47,7 +49,6 @@ extension BoardEngine {
         }
         pendingFilteredOrder.removeAll { pendingFilteredForEnrichment[$0] == nil }
 
-        var effects: [BoardEffect] = []
         if removedSnoozed > 0 {
             let nextWake = rescheduleSnoozeWakeLocked()
             effects.append(.scheduleNextSnoozeWake(at: nextWake))
@@ -74,14 +75,17 @@ extension BoardEngine {
 
         let beforeBoard = _snapshot.cards.count
         var removedMessages = 0
+        var effects: [BoardEffect] = []
         for idx in _snapshot.cards.indices {
             let toRemove = _snapshot.cards[idx].messages.filter { includeTest || !$0.isTest }
+            let beforeCard = _snapshot.cards[idx]
             recordHandledMessagesLocked(toRemove)
             let beforeMsgs = _snapshot.cards[idx].messages.count
             _snapshot.cards[idx].messages.removeAll { includeTest || !$0.isTest }
             let delta = beforeMsgs - _snapshot.cards[idx].messages.count
             removedMessages += delta
             if delta > 0 {
+                cancelInFlightSummaryIfNeededLocked(for: beforeCard, to: &effects)
                 _snapshot.cards[idx].summaryText = nil
                 _snapshot.cards[idx].isSummarizing = false
                 _snapshot.cards[idx].overflowMessageCount = 0
@@ -117,7 +121,6 @@ extension BoardEngine {
             pendingFilteredOrder.removeAll { pendingFilteredForEnrichment[$0] == nil }
         }
 
-        var effects: [BoardEffect] = []
         if removedSnoozed > 0 {
             let nextWake = rescheduleSnoozeWakeLocked()
             effects.append(.scheduleNextSnoozeWake(at: nextWake))
@@ -154,6 +157,10 @@ extension BoardEngine {
         defer { lock.unlock() }
 
         _ = settingsStore.update { $0.hiddenChannelTitles.insert(title) }
+        var effects: [BoardEffect] = []
+        for card in _snapshot.cards where ChannelTitleMatcher.titlesMatch(card.title, title) {
+            cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
+        }
         _snapshot.cards.removeAll { ChannelTitleMatcher.titlesMatch($0.title, title) }
         let liveIds = Set(_snapshot.cards.map(\.id))
         autoExpireGraceByCardId = autoExpireGraceByCardId.filter { liveIds.contains($0.key) }
@@ -176,7 +183,6 @@ extension BoardEngine {
         _snapshot.highlightedCardId = nil
         _snapshot.pulseHighPriority = false
 
-        var effects: [BoardEffect] = []
         if snoozedChanged {
             let nextWake = rescheduleSnoozeWakeLocked()
             effects.append(.scheduleNextSnoozeWake(at: nextWake))
@@ -212,6 +218,7 @@ extension BoardEngine {
                 let beforeCount = card.messages.count
                 card.messages.removeAll { !$0.priority.isHighPriority && !$0.isTest }
                 if card.messages.count != beforeCount {
+                    cancelInFlightSummaryIfNeededLocked(for: original, to: &effects)
                     card.summaryText = nil
                     card.isSummarizing = false
                     card.overflowMessageCount = 0
@@ -342,9 +349,11 @@ extension BoardEngine {
         let cutoff = now.addingTimeInterval(-expireOpt.seconds)
         let keepP1 = settings.keepHighPriorityOnAutoExpire
 
+        var effects: [BoardEffect] = [.notifyActiveCountChanged(visibleCountLocked)]
         var removedMessages = 0
         for idx in _snapshot.cards.indices {
             if _snapshot.cards[idx].isPinned { continue }
+            let originalCard = _snapshot.cards[idx]
             let grace = autoExpireGraceByCardId[_snapshot.cards[idx].id] ?? .distantPast
             let beforeCount = _snapshot.cards[idx].messages.count
             _snapshot.cards[idx].messages.removeAll { msg in
@@ -355,6 +364,7 @@ extension BoardEngine {
             let delta = beforeCount - _snapshot.cards[idx].messages.count
             removedMessages += delta
             if delta > 0 {
+                cancelInFlightSummaryIfNeededLocked(for: originalCard, to: &effects)
                 _snapshot.cards[idx].summaryText = nil
                 _snapshot.cards[idx].isSummarizing = false
                 _snapshot.cards[idx].overflowMessageCount = 0
@@ -375,7 +385,7 @@ extension BoardEngine {
         sortAndCapCardsLocked()
         _snapshot.highlightedCardId = nil
         _snapshot.pulseHighPriority = false
-        var effects: [BoardEffect] = [.notifyActiveCountChanged(visibleCountLocked)]
+        effects[0] = .notifyActiveCountChanged(visibleCountLocked)
         if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
             syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
         }

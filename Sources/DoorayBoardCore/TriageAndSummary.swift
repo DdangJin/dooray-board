@@ -38,7 +38,37 @@ public enum SwipeTriagePolicy {
     }
 }
 
-// MARK: - On-Device Card Summarization Policy
+// MARK: - On-Device Card Summarization Availability & Policy
+
+public enum SummarizerAvailability: Equatable, Sendable {
+    case available
+    case unsupportedOS
+    case appleIntelligenceNotEnabled
+    case deviceNotEligible
+    case modelNotReady
+    case unavailable(String)
+
+    public var isAvailable: Bool {
+        self == .available
+    }
+
+    public var userDescription: String {
+        switch self {
+        case .available:
+            return "Apple Intelligence 온디바이스 요약을 사용할 수 있습니다."
+        case .unsupportedOS:
+            return "macOS 26 이상에서 Apple Intelligence 온디바이스 요약을 사용할 수 있습니다."
+        case .appleIntelligenceNotEnabled:
+            return "시스템 설정에서 Apple Intelligence를 켜면 자동 요약을 사용할 수 있습니다."
+        case .deviceNotEligible:
+            return "현재 기기는 Apple Intelligence 온디바이스 요약을 지원하지 않습니다."
+        case .modelNotReady:
+            return "Apple Intelligence 온디바이스 모델을 준비 중입니다."
+        case .unavailable(let reason):
+            return reason
+        }
+    }
+}
 
 public enum CardSummaryPolicy {
     public static let minMessageCount = 3
@@ -46,21 +76,68 @@ public enum CardSummaryPolicy {
     public static let minCombinedLength = 120
     public static let maxSummaryLength = 110
 
-    public static func shouldSummarize(_ card: ChannelCard) -> Bool {
-        guard !card.messages.isEmpty, !card.containsOnlyTest else { return false }
-        if card.messages.count >= minMessageCount {
+    private static let trivialAckWords: Set<String> = [
+        "확인", "확인요", "확인했습니다", "확인감사", "네", "넵", "예", "응", "ㅇㅋ", "ok", "okay",
+        "감사", "감사합니다", "감사해요", "고맙습니다", "고마워요", "수고하셨습니다", "알겠습니다",
+    ]
+    private static let imageMarkdownRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"!\[[^\]]*\]\([^)]+\)"#,
+        options: []
+    )
+    private static let urlRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"https?://\S+"#,
+        options: [.caseInsensitive]
+    )
+
+    public static func isTrivialAcknowledgment(_ rawBody: String) -> Bool {
+        let trimmed = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let normalized = trimmed
+            .trimmingCharacters(in: .punctuationCharacters.union(.symbols))
+            .lowercased()
+        if normalized.isEmpty {
+            // Emoji- or punctuation-only reactions (e.g. "👍", "!")
             return true
         }
-        let totalLength = card.messages.reduce(0) { acc, msg in
+        return trivialAckWords.contains(normalized)
+    }
+
+    public static func shouldSummarize(_ card: ChannelCard) -> Bool {
+        guard !card.messages.isEmpty, !card.containsOnlyTest else { return false }
+        let substantiveMessages = card.messages.filter { msg in
+            let hasAttachment = msg.attachment?.hasContent == true
+            return hasAttachment || !isTrivialAcknowledgment(msg.cleanBody)
+        }
+        guard !substantiveMessages.isEmpty else { return false }
+        if substantiveMessages.count >= minMessageCount {
+            return true
+        }
+        let substantiveLength = substantiveMessages.reduce(0) { acc, msg in
             let bodyCount = msg.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines).count
             let attTitleCount = msg.attachment?.title?.count ?? 0
             let attTextCount = msg.attachment?.text?.count ?? 0
             return acc + bodyCount + attTitleCount + attTextCount
         }
-        if card.messages.count >= 2 && totalLength >= minMultiMessageCombinedLength {
+        if substantiveMessages.count >= 2 && substantiveLength >= minMultiMessageCombinedLength {
             return true
         }
-        return totalLength >= minCombinedLength
+        return substantiveLength >= minCombinedLength
+    }
+
+    public static func sanitizeForPrompt(_ raw: String) -> String {
+        var working = raw.replacingOccurrences(of: "```", with: " ")
+        if let imgRegex = imageMarkdownRegex {
+            let range = NSRange(working.startIndex..<working.endIndex, in: working)
+            working = imgRegex.stringByReplacingMatches(in: working, options: [], range: range, withTemplate: " ")
+        }
+        if let linkRegex = urlRegex {
+            let range = NSRange(working.startIndex..<working.endIndex, in: working)
+            working = linkRegex.stringByReplacingMatches(in: working, options: [], range: range, withTemplate: "[링크]")
+        }
+        return working
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
     }
 
     public static func fingerprint(for card: ChannelCard) -> String {
@@ -75,11 +152,7 @@ public enum CardSummaryPolicy {
     }
 
     public static func sanitizeSummary(_ raw: String) -> String? {
-        let collapsed = raw
-            .components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-        var trimmed = collapsed.trimmingCharacters(in: .whitespacesAndNewlines)
+        var trimmed = sanitizeForPrompt(raw).trimmingCharacters(in: .whitespacesAndNewlines)
         var stripped = true
         while stripped {
             stripped = false

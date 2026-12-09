@@ -704,8 +704,26 @@ public enum ContextualSnoozeHelper {
             }
         }
 
-        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: startOfToday),
-           let tomorrow0900 = calendar.date(bySettingHour: 9, minute: 0, second: 0, of: tomorrow) {
+        let comps = calendar.dateComponents([.weekday, .hour], from: now)
+        let weekday = comps.weekday ?? 0
+        let hour = comps.hour ?? 0
+        let daysUntilMonday: Int? = {
+            if weekday == 6 && hour >= 17 { return 3 } // Friday evening
+            if weekday == 7 { return 2 }               // Saturday
+            if weekday == 1 { return 1 }               // Sunday
+            return nil
+        }()
+
+        if let days = daysUntilMonday,
+           let nextMonday = calendar.date(byAdding: .day, value: days, to: startOfToday),
+           let monday0900 = calendar.date(bySettingHour: 9, minute: 0, second: 0, of: nextMonday) {
+            let secs = monday0900.timeIntervalSince(now)
+            if secs >= 60 {
+                let label = formatWakeTime(monday0900, relativeTo: now, calendar: calendar)
+                result.append(("월요일 오전 9시 (\(label))", secs))
+            }
+        } else if let tomorrow = calendar.date(byAdding: .day, value: 1, to: startOfToday),
+                  let tomorrow0900 = calendar.date(bySettingHour: 9, minute: 0, second: 0, of: tomorrow) {
             let secs = tomorrow0900.timeIntervalSince(now)
             if secs >= 60 {
                 result.append(("내일 오전 9시 (내일 09:00)", secs))

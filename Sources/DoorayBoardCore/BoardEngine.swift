@@ -531,7 +531,11 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         archiveDismissedLocked(removed)
         _snapshot.highlightedCardId = nil
         _snapshot.pulseHighPriority = false
-        return [.notifyActiveCountChanged(visibleCountLocked), .renderBoard(_snapshot)]
+        var effects: [BoardEffect] = []
+        cancelInFlightSummaryIfNeededLocked(for: removed, to: &effects)
+        effects.append(.notifyActiveCountChanged(visibleCountLocked))
+        effects.append(.renderBoard(_snapshot))
+        return effects
     }
 
     @discardableResult
@@ -566,10 +570,12 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     }
 
     private func clearBoardLocked(includePinned: Bool) -> [BoardEffect] {
+        var effects: [BoardEffect] = []
         let hasUnpinned = _snapshot.cards.contains { !$0.isPinned }
         if !includePinned && hasUnpinned {
             for card in _snapshot.cards where !card.isPinned {
                 autoExpireGraceByCardId.removeValue(forKey: card.id)
+                cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
                 recordHandledMessagesLocked(card.messages)
             }
             for card in _snapshot.cards.reversed() where !card.isPinned {
@@ -579,6 +585,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         } else {
             for card in _snapshot.cards {
                 autoExpireGraceByCardId.removeValue(forKey: card.id)
+                cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
                 recordHandledMessagesLocked(card.messages)
             }
             for card in _snapshot.cards.reversed() {
@@ -588,7 +595,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         }
         _snapshot.highlightedCardId = nil
         _snapshot.pulseHighPriority = false
-        return [.notifyActiveCountChanged(visibleCountLocked), .renderBoard(_snapshot)]
+        effects.append(.notifyActiveCountChanged(visibleCountLocked))
+        effects.append(.renderBoard(_snapshot))
+        return effects
     }
 
     @discardableResult
@@ -600,17 +609,21 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             _snapshot.snoozedCards.removeAll()
             _ = rescheduleSnoozeWakeLocked()
         }
-        _ = clearBoardLocked(includePinned: true)
+        var effects = clearBoardLocked(includePinned: true).filter {
+            if case .cancelCardSummary = $0 { return true }
+            return false
+        }
         if !bannerNotifications.isEmpty {
             recordHandledMessagesLocked(bannerNotifications)
             bannerNotifications.removeAll()
         }
-        return [
+        effects.append(contentsOf: [
             .dismissAllBanners,
             .scheduleNextSnoozeWake(at: nil),
             .notifyActiveCountChanged(0),
             .renderBoard(_snapshot),
-        ]
+        ])
+        return effects
     }
 
     @discardableResult
@@ -620,8 +633,10 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
         let targets = _snapshot.cards.filter { !$0.isPinned && $0.highestPriority == .bot }
         guard !targets.isEmpty else { return [] }
+        var effects: [BoardEffect] = []
         for card in targets {
             autoExpireGraceByCardId.removeValue(forKey: card.id)
+            cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
             recordHandledMessagesLocked(card.messages)
         }
         for card in targets.reversed() {
@@ -630,7 +645,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         _snapshot.cards.removeAll { !$0.isPinned && $0.highestPriority == .bot }
         _snapshot.highlightedCardId = nil
         _snapshot.pulseHighPriority = false
-        return [.notifyActiveCountChanged(visibleCountLocked), .renderBoard(_snapshot)]
+        effects.append(.notifyActiveCountChanged(visibleCountLocked))
+        effects.append(.renderBoard(_snapshot))
+        return effects
     }
 
     @discardableResult

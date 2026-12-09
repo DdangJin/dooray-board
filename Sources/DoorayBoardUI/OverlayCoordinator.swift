@@ -108,7 +108,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                  .scheduleNextSnoozeWake,
                  .notifyActiveCountChanged,
                  .notifyPromotedToMention,
-                 .requestCardSummary:
+                 .requestCardSummary,
+                 .cancelCardSummary:
                 break
             }
         }

@@ -255,6 +255,7 @@ extension BoardEngine {
         dailyCountDayKey = today
         guard hadPriorDay else { return false }
         _snapshot.dailyHandledCount = 0
+        _snapshot.dailyHandledHighPriorityCount = 0
         _snapshot.lastHandledAt = nil
         countedHandledMessageIds.removeAll(keepingCapacity: false)
         countedHandledMessageOrder.removeAll(keepingCapacity: false)
@@ -266,10 +267,14 @@ extension BoardEngine {
         _ = rolloverDailyCountIfNeededLocked(now: now)
 
         var added = 0
+        var addedHighPriority = 0
         for msg in messages where !msg.isTest {
             if countedHandledMessageIds.insert(msg.id).inserted {
                 countedHandledMessageOrder.append(msg.id)
                 added += 1
+                if msg.priority.isHighPriority {
+                    addedHighPriority += 1
+                }
             }
         }
         if countedHandledMessageOrder.count > maxHandledOrder {
@@ -281,7 +286,16 @@ extension BoardEngine {
         }
         guard added > 0 else { return }
         _snapshot.dailyHandledCount += added
+        _snapshot.dailyHandledHighPriorityCount += addedHighPriority
         _snapshot.lastHandledAt = now
+    }
+
+    func cancelInFlightSummaryIfNeededLocked(for card: ChannelCard, to effects: inout [BoardEffect]) {
+        let fp = CardSummaryPolicy.fingerprint(for: card)
+        let wasInFlight = inFlightSummaryFingerprints.remove(fp) != nil
+        if wasInFlight || card.isSummarizing {
+            effects.append(.cancelCardSummary(cardId: card.id))
+        }
     }
 
     func archiveDismissedLocked(_ card: ChannelCard) {

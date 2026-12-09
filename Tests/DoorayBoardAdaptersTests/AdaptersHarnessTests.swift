@@ -182,4 +182,91 @@ struct AdaptersHarnessTests {
         NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: defaults)
         #expect(store.load().targetDisplayName == "External 32")
     }
+
+    @Test("Step 2: AppleIntelligenceSummarizer prioritizes P1 cards, supports cancelSummary, and enforces timeout")
+    func summarizerPriorityQueueCancelAndTimeout() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let startedOrder = LockedArray<String>()
+        let gate = LockedBox(false)
+
+        let summarizer = AppleIntelligenceSummarizer(
+            timeoutSeconds: 0.25,
+            availabilityOverride: .available,
+            inferencer: { request, _ in
+                startedOrder.append(request.fingerprint)
+                // Hold the first in-flight card slightly so remaining queued items reorder by priority
+                if request.fingerprint == "blocker-fp" {
+                    for _ in 0..<40 where !gate.value {
+                        try await Task.sleep(nanoseconds: 5_000_000)
+                    }
+                    return "첫 번째 완료"
+                }
+                if request.fingerprint == "slow-fp" {
+                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                    return "느린 요약"
+                }
+                return "요약: \(request.fingerprint)"
+            }
+        )
+
+        #expect(summarizer.availability == .available)
+
+        func makeCard(title: String, priority: PriorityTier, id: UUID = UUID()) -> ChannelCard {
+            let msg = DoorayNotification(
+                id: id,
+                recId: 1,
+                title: title,
+                subtitle: nil,
+                body: String(repeating: "가", count: 130),
+                cleanBody: String(repeating: "가", count: 130),
+                priority: priority,
+                deliveredDate: now,
+                isTest: false,
+                channelId: "c-\(id.uuidString)"
+            )
+            return ChannelCard(id: id, channelId: msg.channelId, title: title, messages: [msg])
+        }
+
+        let blockerCard = makeCard(title: "Blocker", priority: .bot)
+        let botCard = makeCard(title: "BotRoom", priority: .bot)
+        let groupCard = makeCard(title: "GroupRoom", priority: .group)
+        let p1Card = makeCard(title: "MentionRoom", priority: .mention)
+        let cancelledCard = makeCard(title: "CancelledRoom", priority: .dm)
+
+        let results = LockedBox<[String: String?]>([:])
+        summarizer.summarize(card: blockerCard, fingerprint: "blocker-fp") { _, fp, sum in
+            results.withLock { $0[fp] = sum }
+        }
+        summarizer.summarize(card: botCard, fingerprint: "bot-fp") { _, fp, sum in
+            results.withLock { $0[fp] = sum }
+        }
+        summarizer.summarize(card: groupCard, fingerprint: "group-fp") { _, fp, sum in
+            results.withLock { $0[fp] = sum }
+        }
+        summarizer.summarize(card: p1Card, fingerprint: "p1-fp") { _, fp, sum in
+            results.withLock { $0[fp] = sum }
+        }
+        summarizer.summarize(card: cancelledCard, fingerprint: "cancel-fp") { _, fp, sum in
+            results.withLock { $0[fp] = sum }
+        }
+        summarizer.cancelSummary(forCardId: cancelledCard.id)
+        gate.withLock { $0 = true }
+
+        for _ in 0..<100 where results.withLock({ $0.count < 5 }) {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(startedOrder.elements == ["blocker-fp", "p1-fp", "group-fp", "bot-fp"])
+        #expect(results.withLock { $0["cancel-fp"] ?? "unexpected" } == nil)
+        #expect(results.withLock { $0["p1-fp"] ?? nil } == "p1-fp")
+
+        // Timeout check
+        let slowCard = makeCard(title: "Slow", priority: .group)
+        summarizer.summarize(card: slowCard, fingerprint: "slow-fp") { _, fp, sum in
+            results.withLock { $0[fp] = sum }
+        }
+        for _ in 0..<80 where results.withLock({ !$0.keys.contains("slow-fp") }) {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(results.withLock { $0["slow-fp"] ?? "unexpected" } == nil)
+    }
 }

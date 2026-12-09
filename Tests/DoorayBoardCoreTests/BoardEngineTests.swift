@@ -1140,4 +1140,45 @@ struct BoardEngineTests {
         let cardA = hBroadcast.engine.snapshot.cards.first { $0.channelId == "9101" }
         #expect(cardA?.highestPriority == .group)
     }
+
+    @Test("Step 2: ack-noise filter, URL/image prompt sanitization, cancelCardSummary, and P1 daily digest metric")
+    func step2SummaryTriageCancelAndDigest() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+        // 1. Ack-only messages (확인, 넵, 👍) do not trigger AI summary on 3 short ack messages
+        let ack1 = makeNotif(recId: 601, title: "팀방", body: "김개발: 확인", deliveredDate: now, channelId: "ack-ch")
+        let ack2 = makeNotif(recId: 602, title: "팀방", body: "박리드: 넵", deliveredDate: now.addingTimeInterval(1), channelId: "ack-ch")
+        let ack3 = makeNotif(recId: 603, title: "팀방", body: "이디자인: 👍", deliveredDate: now.addingTimeInterval(2), channelId: "ack-ch")
+        let ackCard = ChannelCard(channelId: "ack-ch", title: "팀방", messages: [ack3, ack2, ack1])
+        #expect(CardSummaryPolicy.isTrivialAcknowledgment("확인"))
+        #expect(CardSummaryPolicy.isTrivialAcknowledgment("👍"))
+        #expect(!CardSummaryPolicy.shouldSummarize(ackCard))
+
+        // 2. Prompt/summary sanitization strips markdown images and normalizes raw URLs
+        let sanitized = CardSummaryPolicy.sanitizeSummary("배포 완료 ![img](https://example.dooray.com/a.png) 상세 https://example.dooray.com/task/99 확인")
+        #expect(sanitized == "배포 완료 상세 [링크] 확인")
+
+        // 3. Dismissing or snoozing card with active/in-flight summary emits .cancelCardSummary(cardId:)
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, enableOnDeviceSummary: true))
+        let longText = String(repeating: "가", count: 130)
+        let m1 = makeNotif(recId: 610, title: "요약방1", body: "김개발: \(longText)", deliveredDate: now, channelId: "sum-c1")
+        let m2 = makeNotif(recId: 611, title: "김개발", body: "DM 메시지", deliveredDate: now.addingTimeInterval(1), channelId: "dm-c2", rule: MentionRule())
+        _ = h.engine.showBatch([m1, m2], bypassFilter: false)
+        let sumCard = h.engine.snapshot.cards.first { $0.channelId == "sum-c1" }!
+        let dmCard = h.engine.snapshot.cards.first { $0.channelId == "dm-c2" }!
+        let cancelDismissEffects = h.engine.dismissCard(cardId: sumCard.id)
+        #expect(cancelDismissEffects.contains(.cancelCardSummary(cardId: sumCard.id)))
+
+        // 4. dailyHandledHighPriorityCount increments for P1 messages and resets on midnight rollover
+        #expect(h.engine.snapshot.dailyHandledCount == 1)
+        #expect(h.engine.snapshot.dailyHandledHighPriorityCount == 0)
+        _ = h.engine.dismissCard(cardId: dmCard.id)
+        #expect(h.engine.snapshot.dailyHandledCount == 2)
+        #expect(h.engine.snapshot.dailyHandledHighPriorityCount == 1)
+
+        h.clock.advance(by: 24 * 3600)
+        _ = h.engine.setDisplaySleeping(true)
+        _ = h.engine.setDisplaySleeping(false)
+        #expect(h.engine.snapshot.dailyHandledHighPriorityCount == 0)
+    }
 }
