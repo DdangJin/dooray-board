@@ -469,4 +469,82 @@ struct DoorayThreadReplyWatcherTests {
             #expect(reply.priority == .group)
         }
     }
+
+    @Test("Promotes thread attachment mentions, does not suppress rapid second reply after earlier OS alert, and throttles unread bumps without starving")
+    func threadAttachmentMentionRapidSecondReplyAndUnreadThrottle() throws {
+        let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_796_250_000))
+        let scheduler = FakeScheduler(clock: clock)
+        let settings = InMemorySettingsStore(initial: SettingsSnapshot(mentionKeywords: ["@김개발"]))
+        let logsFetcher = StubLogsFetcher()
+        let activeChannel = LockedBox<String?>("32520001")
+
+        let watcher = DoorayThreadReplyWatcher(
+            logsFetcher: logsFetcher,
+            settingsStore: settings,
+            memberIdProvider: { "1001" },
+            activeChannelIdProvider: { activeChannel.value },
+            clock: clock,
+            calendar: StubCalendar(),
+            scheduler: scheduler,
+            callbackQueue: nil,
+            unreadCheckDelay: 8.0,
+            initialLowPowerMode: false
+        )
+        let emitted = LockedArray<DoorayNotification>()
+        watcher.onNotifications = { items in
+            for item in items { emitted.append(item) }
+        }
+        watcher.start()
+        defer { watcher.stop() }
+
+        let threadId = "44830999"
+        let t0 = clock.now()
+        logsFetcher.setPage(
+            DoorayChannelLogsPage(
+                entries: [
+                    DoorayChannelLogEntry(id: "m1", channelId: threadId, seq: 1, type: 0, senderId: "1001", senderName: "김개발", sentAt: t0, text: "스레드 시작", isBotMessage: false, attachment: nil),
+                ],
+                hasPrev: false
+            ),
+            for: threadId
+        )
+        watcher.recordChannelTransition(
+            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadId, fromTitle: "개발방", toKnownTitles: []),
+            activeChannelId: "32520001"
+        )
+        watcher.flushForTesting()
+
+        // OS delivered reply #1 at t0+2s; rapid reply #2 arrives at t0+5s with different body & attachment mention
+        watcher.recordOSNotificationDelivered(
+            channelId: threadId,
+            title: "개발방 | 스레드 시작",
+            cleanBody: "박리드: 첫 번째 답글",
+            deliveredDate: t0.addingTimeInterval(2)
+        )
+        let mentionAtt = NotificationAttachment(title: "릴리즈 태스크", text: "@김개발 리뷰 요청", titleLink: nil, colorHex: nil)
+        logsFetcher.setPage(
+            DoorayChannelLogsPage(
+                entries: [
+                    DoorayChannelLogEntry(id: "m2", channelId: threadId, seq: 2, type: 0, senderId: "2002", senderName: "박리드", sentAt: t0.addingTimeInterval(2), text: "첫 번째 답글", isBotMessage: false, attachment: nil),
+                    DoorayChannelLogEntry(id: "m3", channelId: threadId, seq: 3, type: 0, senderId: "3003", senderName: "이디자인", sentAt: t0.addingTimeInterval(5), text: "두 번째 다른 답글", isBotMessage: false, attachment: mentionAtt),
+                ],
+                hasPrev: false
+            ),
+            for: threadId
+        )
+
+        // Repeated unread bumps every 4s must NOT starve the pending 8s timer past 8s
+        watcher.recordUnreadCountIncreased(activeChannelId: "32520001")
+        watcher.flushForTesting()
+        scheduler.advance(by: 4.0)
+        watcher.recordUnreadCountIncreased(activeChannelId: "32520001")
+        watcher.flushForTesting()
+        scheduler.advance(by: 4.0)
+        watcher.flushForTesting()
+
+        #expect(emitted.elements.count == 1)
+        let secondReply = try #require(emitted.elements.first)
+        #expect(secondReply.cleanBody == "두 번째 다른 답글")
+        #expect(secondReply.priority == .mention)
+    }
 }

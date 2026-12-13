@@ -128,7 +128,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private var attemptedIdSet: Set<UUID> = []
     private var pendingRetryIds: Set<UUID> = []
     private var pendingRetryTokens: [UUID: any SchedulerToken] = [:]
-    private var pendingCompletions: [UUID: @Sendable (UUID, NotificationAttachment?) -> Void] = [:]
+    private var pendingCompletions: [UUID: [@Sendable (UUID, NotificationAttachment?) -> Void]] = [:]
     private let maxAttemptedHistory = 300
 
     public var hasCachedCookieForTesting: Bool {
@@ -201,8 +201,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             pendingCompletions.removeAll()
             return entries
         }
-        for (id, cb) in leftover {
-            Self.deliverCompletion(cb, on: callbackQueue, id: id, attachment: nil)
+        for (id, callbacks) in leftover {
+            for cb in callbacks {
+                Self.deliverCompletion(cb, on: callbackQueue, id: id, attachment: nil)
+            }
         }
     }
 
@@ -251,33 +253,28 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let cbQueue = callbackQueue
         if attempt == 1 {
             cookieLock.withLock {
-                if pendingCompletions[notification.id] == nil {
-                    pendingCompletions[notification.id] = completion
-                }
+                pendingCompletions[notification.id, default: []].append(completion)
             }
         }
         enrichQueue.async { [weak self] in
-            guard let self else {
-                Self.deliverCompletion(completion, on: cbQueue, id: notification.id, attachment: nil)
-                return
-            }
+            guard let self else { return }
             self.pendingRetryIds.remove(notification.id)
             self.cookieLock.withLock {
                 _ = self.pendingRetryTokens.removeValue(forKey: notification.id)
             }
             if attempt == 1 {
-                if self.inFlightIds.contains(notification.id)
-                    || (!bypassAttemptCache && self.attemptedIdSet.contains(notification.id)) {
-                    let cb = self.takePendingCompletion(for: notification.id) ?? completion
-                    Self.deliverCompletion(cb, on: cbQueue, id: notification.id, attachment: nil)
+                if self.inFlightIds.contains(notification.id) {
+                    return
+                }
+                if !bypassAttemptCache && self.attemptedIdSet.contains(notification.id) {
+                    self.deliverPendingCompletions(for: notification.id, on: cbQueue, attachment: nil)
                     return
                 }
                 self.inFlightIds.insert(notification.id)
             }
             guard DoorayDeepLinkResolver.isStrictAsciiDigits(channelId) else {
                 self.inFlightIds.remove(notification.id)
-                let cb = self.takePendingCompletion(for: notification.id) ?? completion
-                Self.deliverCompletion(cb, on: cbQueue, id: notification.id, attachment: nil)
+                self.deliverPendingCompletions(for: notification.id, on: cbQueue, attachment: nil)
                 return
             }
 
@@ -292,8 +289,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             if let cachedMatch {
                 self.inFlightIds.remove(notification.id)
                 self.markAttemptedLocked(notification.id)
-                let cb = self.takePendingCompletion(for: notification.id) ?? completion
-                Self.deliverCompletion(cb, on: cbQueue, id: notification.id, attachment: cachedMatch)
+                self.deliverPendingCompletions(for: notification.id, on: cbQueue, attachment: cachedMatch)
                 return
             }
 
@@ -302,26 +298,19 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 limit: 10,
                 bypassLogCache: true
             ) { [weak self] logs, didSucceed in
-                guard let self else {
-                    Self.deliverCompletion(completion, on: cbQueue, id: notification.id, attachment: nil)
-                    return
-                }
+                guard let self else { return }
                 if let logs,
                    let matched = self.matchAttachment(in: logs, for: notification) {
                     self.inFlightIds.remove(notification.id)
                     self.markAttemptedLocked(notification.id)
-                    let cb = self.takePendingCompletion(for: notification.id) ?? completion
-                    Self.deliverCompletion(cb, on: cbQueue, id: notification.id, attachment: matched)
+                    self.deliverPendingCompletions(for: notification.id, on: cbQueue, attachment: matched)
                     return
                 }
 
                 if attempt == 1 && didSucceed {
                     self.pendingRetryIds.insert(notification.id)
                     let token = self.scheduler.scheduleOnce(after: 1.0) { [weak self] in
-                        guard let self else {
-                            Self.deliverCompletion(completion, on: cbQueue, id: notification.id, attachment: nil)
-                            return
-                        }
+                        guard let self else { return }
                         self.performEnrich(
                             notification: notification,
                             channelId: channelId,
@@ -340,15 +329,21 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 if didSucceed {
                     self.markAttemptedLocked(notification.id)
                 }
-                let cb = self.takePendingCompletion(for: notification.id) ?? completion
-                Self.deliverCompletion(cb, on: cbQueue, id: notification.id, attachment: nil)
+                self.deliverPendingCompletions(for: notification.id, on: cbQueue, attachment: nil)
             }
         }
     }
 
-    private func takePendingCompletion(for id: UUID) -> (@Sendable (UUID, NotificationAttachment?) -> Void)? {
-        cookieLock.withLock {
-            pendingCompletions.removeValue(forKey: id)
+    private func deliverPendingCompletions(
+        for id: UUID,
+        on callbackQueue: DispatchQueue?,
+        attachment: NotificationAttachment?
+    ) {
+        let callbacks = cookieLock.withLock {
+            pendingCompletions.removeValue(forKey: id) ?? []
+        }
+        for cb in callbacks {
+            Self.deliverCompletion(cb, on: callbackQueue, id: id, attachment: attachment)
         }
     }
 
@@ -401,7 +396,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             pendingRetryTokens.removeAll()
             return tokens
         }
-        let leftoverCompletions: [UUID: @Sendable (UUID, NotificationAttachment?) -> Void] = critical ? cookieLock.withLock {
+        let leftoverCompletions: [UUID: [@Sendable (UUID, NotificationAttachment?) -> Void]] = critical ? cookieLock.withLock {
             let entries = pendingCompletions
             pendingCompletions.removeAll()
             return entries
@@ -409,8 +404,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         for token in retryTokensToCancel {
             token.cancel()
         }
-        for (id, cb) in leftoverCompletions {
-            Self.deliverCompletion(cb, on: callbackQueue, id: id, attachment: nil)
+        for (id, callbacks) in leftoverCompletions {
+            for cb in callbacks {
+                Self.deliverCompletion(cb, on: callbackQueue, id: id, attachment: nil)
+            }
         }
         enrichQueue.async { [weak self] in
             guard let self else { return }
@@ -627,7 +624,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         cookieLock.lock()
         if let cached = cachedCookie,
            cached.host == normalizedHost,
-           (now.timeIntervalSince(cached.fetchedAt) < cookieCacheTTL || cached.sig == currentSig) {
+           cached.sig == currentSig,
+           now.timeIntervalSince(cached.fetchedAt) < cookieCacheTTL {
             let val = cached.value
             cookieLock.unlock()
             return val

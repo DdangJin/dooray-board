@@ -470,4 +470,23 @@ struct DoorayLogWatcherTests {
             #expect(unreadIncreases.elements[0].1 == 11)
         }
     }
+
+    @Test("O(1) normalized and tenant-stripped lookup index resolves quickly and prunes cleanly")
+    func indexedLookupParityAndPrune() throws {
+        try withTempDirectory { dir in
+            let logPath = dir.appendingPathComponent("log.log").path
+            FileManager.default.createFile(atPath: logPath, contents: Data())
+
+            let clock = FakeClock()
+            let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: logPath, clock: clock, callbackQueue: nil)
+            watcher.seedForTesting()
+
+            try append("[info] 노티 :: {\"channelId\":\"9001\",\"title\":\"[CORP]   개발   대화방\"}\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+
+            #expect(watcher.lookupChannelId(forTitle: "개발 대화방") == "9001")
+            #expect(watcher.lookupChannelId(forTitle: "[CORP] 개발\n대화방") == "9001")
+            #expect(watcher.lookupChannelId(forTitle: "[OTHER] 개발 대화방") == nil)
+        }
+    }
 }

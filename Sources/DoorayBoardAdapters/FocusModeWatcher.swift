@@ -156,6 +156,12 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
         }
     }
 
+    public func checkIfChanged() {
+        focusQueue.async { [weak self] in
+            self?.checkNowLocked(forceRead: false)
+        }
+    }
+
     public func checkNowForTesting() {
         focusQueue.sync {
             self.checkNowLocked(forceRead: true)

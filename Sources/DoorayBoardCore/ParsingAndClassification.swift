@@ -19,6 +19,7 @@ public enum MessageParser {
     private static let nonSenderPrefixes: Set<String> = [
         "re", "fwd", "fw", "todo", "note", "info", "warn", "warning", "error", "http", "https", "url",
         "참고", "결론", "요약", "질문", "알림", "공지", "안내", "확인", "요청", "공유", "이슈", "주의",
+        "시간", "장소", "제목", "오류", "원인", "결과", "일정", "내용", "링크", "문의",
     ]
 
     private static let disallowedSenderChars = CharacterSet(charactersIn: "?!,;\"'\t[]")
@@ -770,7 +771,7 @@ public enum ChannelTitleMatcher {
         stripTenantInfo(from: title).stripped
     }
 
-    private static func stripTenantInfo(from title: String) -> (stripped: String, hadPrefix: Bool) {
+    public static func stripTenantInfo(from title: String) -> (stripped: String, hadPrefix: Bool) {
         guard title.hasPrefix("["),
               let closeBracket = title.range(of: "] ") else {
             return (title, false)

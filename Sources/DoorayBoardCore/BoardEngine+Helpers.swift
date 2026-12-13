@@ -92,10 +92,14 @@ extension BoardEngine {
         var changedAny = false
         guard settings.enableOnDeviceSummary else {
             for i in _snapshot.cards.indices {
-                if _snapshot.cards[i].summaryText != nil || _snapshot.cards[i].isSummarizing {
+                let before = _snapshot.cards[i]
+                if before.summaryText != nil || before.isSummarizing {
+                    cancelInFlightSummaryIfNeededLocked(for: before, to: &effects)
                     _snapshot.cards[i].summaryText = nil
                     _snapshot.cards[i].isSummarizing = false
                     changedAny = true
+                } else {
+                    cancelInFlightSummaryIfNeededLocked(for: before, to: &effects)
                 }
             }
             return changedAny
@@ -548,17 +552,27 @@ extension BoardEngine {
     func markKnownNonDMLocked(channelId: String?, title: String) {
         let normTitle = ChannelTitleMatcher.normalize(title)
         let chId = (channelId?.isEmpty == false) ? channelId : nil
-        if let chId {
+        if let chId, !knownNonDMChannelIds.contains(chId) {
             if knownNonDMChannelIds.count >= 500 {
-                knownNonDMChannelIds.removeAll()
+                let trimCount = min(100, knownNonDMChannelIdOrder.count)
+                for oldId in knownNonDMChannelIdOrder.prefix(trimCount) {
+                    knownNonDMChannelIds.remove(oldId)
+                }
+                knownNonDMChannelIdOrder.removeFirst(trimCount)
             }
             knownNonDMChannelIds.insert(chId)
+            knownNonDMChannelIdOrder.append(chId)
         }
-        if !normTitle.isEmpty {
+        if !normTitle.isEmpty, !knownNonDMChannelTitles.contains(normTitle) {
             if knownNonDMChannelTitles.count >= 500 {
-                knownNonDMChannelTitles.removeAll()
+                let trimCount = min(100, knownNonDMChannelTitleOrder.count)
+                for oldTitle in knownNonDMChannelTitleOrder.prefix(trimCount) {
+                    knownNonDMChannelTitles.remove(oldTitle)
+                }
+                knownNonDMChannelTitleOrder.removeFirst(trimCount)
             }
             knownNonDMChannelTitles.insert(normTitle)
+            knownNonDMChannelTitleOrder.append(normTitle)
         }
     }
 
@@ -579,13 +593,21 @@ extension BoardEngine {
                 return
             }
             let key = chId.map { "id:\($0)" } ?? "title:\(normTitle)"
-            if observedSendersByChannelKey[key] == nil && observedSendersByChannelKey.count >= 500 {
-                observedSendersByChannelKey.removeAll()
+            if observedSendersByChannelKey[key] == nil {
+                if observedSendersByChannelKey.count >= 500 {
+                    let trimCount = min(100, observedSendersChannelKeyOrder.count)
+                    for oldKey in observedSendersChannelKeyOrder.prefix(trimCount) {
+                        observedSendersByChannelKey.removeValue(forKey: oldKey)
+                    }
+                    observedSendersChannelKeyOrder.removeFirst(trimCount)
+                }
+                observedSendersChannelKeyOrder.append(key)
             }
             observedSendersByChannelKey[key, default: []].insert(sender)
             if (observedSendersByChannelKey[key]?.count ?? 0) >= 2 {
                 markKnownNonDMLocked(channelId: chId, title: item.title)
                 observedSendersByChannelKey.removeValue(forKey: key)
+                observedSendersChannelKeyOrder.removeAll { $0 == key }
             }
         }
     }

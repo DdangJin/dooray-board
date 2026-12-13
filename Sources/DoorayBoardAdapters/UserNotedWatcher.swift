@@ -58,6 +58,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
     )
 
     private var pollToken: (any SchedulerToken)?
+    private var kqueueDebounceWorkItem: DispatchWorkItem?
     private var lastSignature: FileSignature?
     private var lastDbInode: UInt64 = 0
     private var lastRetryDate: Date = .distantPast
@@ -182,6 +183,8 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
 
     private func stopLocked() {
         isRunning = false
+        kqueueDebounceWorkItem?.cancel()
+        kqueueDebounceWorkItem = nil
         pollToken?.cancel()
         pollToken = nil
         walMonitor.stop()
@@ -222,6 +225,9 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             return
         }
         logger?.log("[watcher] status -> \(newValue)")
+        if isRunning && oldValue.isHealthy != newValue.isHealthy {
+            schedulePollTimerLocked()
+        }
         emit(.statusChanged(newValue))
     }
 
@@ -248,14 +254,32 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             checkNow(force: true)
             return
         }
-        checkNow(force: false)
+        if kqueueDebounceWorkItem != nil {
+            return
+        }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.isRunning else { return }
+            self.kqueueDebounceWorkItem = nil
+            self.checkNow(force: false)
+        }
+        kqueueDebounceWorkItem = item
+        watchQueue.asyncAfter(deadline: .now() + 0.06, execute: item)
     }
 
     private func schedulePollTimerLocked() {
         pollToken?.cancel()
         pollToken = nil
         guard isRunning else { return }
-        let interval: TimeInterval = isDisplaySleeping ? 6.0 : (isLowPowerMode ? 4.0 : 2.0)
+        let hasKqueue = currentStatus.isHealthy && dirMonitor.isWatching && walMonitor.isWatching
+        if isDisplaySleeping && hasKqueue {
+            return
+        }
+        let interval: TimeInterval
+        if hasKqueue {
+            interval = isLowPowerMode ? 30.0 : 15.0
+        } else {
+            interval = isDisplaySleeping ? 6.0 : (isLowPowerMode ? 4.0 : 2.0)
+        }
         pollToken = scheduler.scheduleRepeating(interval: interval) { [weak self] in
             guard let self else { return }
             if DispatchQueue.getSpecific(key: self.watchQueueKey) == true {

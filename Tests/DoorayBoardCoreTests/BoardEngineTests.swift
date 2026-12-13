@@ -1203,4 +1203,102 @@ struct BoardEngineTests {
         #expect(h.engine.visibleCount == 3)
         #expect(h.engine.snapshot.snoozedCards.count == 1)
     }
+
+    @Test("Milestone 1: hideChannel clears dismissedHistory, markCardsSummarizing batches render, transient summary fails do not blacklist, and non-DM cache evicts gradually")
+    func milestone1EngineCorrectnessAndBatching() {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, enableOnDeviceSummary: true))
+
+        // 1. hideChannel removes matching cards from dismissedHistory so Undo never resurrects muted rooms
+        let nMute = makeNotif(
+            recId: 801,
+            title: "조용히할방",
+            body: "김개발: 테스트",
+            deliveredDate: h.clock.now(),
+            channelId: "ch-mute"
+        )
+        _ = h.engine.show(nMute)
+        let cardToDismiss = h.engine.snapshot.cards.first!
+        _ = h.engine.dismissCard(cardId: cardToDismiss.id)
+        #expect(h.engine.snapshot.dismissedHistory.count == 1)
+        _ = h.engine.hideChannel(title: "조용히할방")
+        #expect(h.engine.snapshot.dismissedHistory.isEmpty)
+
+        // 2. markCardsSummarizing batches multiple summary loading states into a single .renderBoard
+        let makeLongMsg: (Int64, String, String) -> DoorayNotification = { recId, title, chId in
+            makeNotif(
+                recId: recId,
+                title: title,
+                body: "박리드: " + String(repeating: "긴 업무 보고 내용입니다. ", count: 12),
+                deliveredDate: h.clock.now().addingTimeInterval(TimeInterval(recId)),
+                channelId: chId
+            )
+        }
+        let showEffects = h.engine.showBatch([
+            makeLongMsg(811, "방A", "ch-a"),
+            makeLongMsg(812, "방B", "ch-b"),
+        ])
+        let summaryRequests = showEffects.compactMap { eff -> (UUID, String)? in
+            if case .requestCardSummary(let card, let fp) = eff {
+                return (card.id, fp)
+            }
+            return nil
+        }
+        #expect(summaryRequests.count == 2)
+
+        let markEffects = h.engine.markCardsSummarizing(summaryRequests)
+        let renderCount = markEffects.filter {
+            if case .renderBoard = $0 { return true }
+            return false
+        }.count
+        #expect(renderCount == 1)
+        #expect(h.engine.snapshot.cards.allSatisfy { $0.isSummarizing })
+
+        // 3. Transient failure clears isSummarizing WITHOUT permanently blacklisting fingerprint
+        let (cardIdA, fpA) = summaryRequests[0]
+        _ = h.engine.applyCardSummary(cardId: cardIdA, fingerprint: fpA, summary: nil, isTransientFailure: true)
+        #expect(h.engine.snapshot.cards.first(where: { $0.id == cardIdA })?.isSummarizing == false)
+
+        let retryEffects = h.engine.refreshSummariesForSettingsChange()
+        let hasRetryForA = retryEffects.contains { eff in
+            if case .requestCardSummary(let c, _) = eff { return c.id == cardIdA }
+            return false
+        }
+        #expect(hasRetryForA)
+
+        // 4. Disabling on-device summary emits .cancelCardSummary for in-flight cards
+        _ = h.store.update { $0.enableOnDeviceSummary = false }
+        let cancelEffects = h.engine.refreshSummariesForSettingsChange()
+        let cancelledIds = cancelEffects.compactMap { eff -> UUID? in
+            if case .cancelCardSummary(let id) = eff { return id }
+            return nil
+        }
+        #expect(!cancelledIds.isEmpty)
+
+        // 5. Known non-DM cache trims FIFO gradually instead of wiping all 500 entries
+        for i in 0..<520 {
+            let bot = makeNotif(
+                recId: Int64(1000 + i),
+                title: "알람방-\(i)",
+                body: "Deploy Bot: ok",
+                deliveredDate: h.clock.now(),
+                channelId: "bot-\(i)"
+            )
+            _ = h.engine.show(bot)
+        }
+        let laterProbe = makeNotif(
+            recId: 2000,
+            title: "알람방-519",
+            body: "서버 정상 복구",
+            deliveredDate: h.clock.now(),
+            channelId: "bot-519"
+        )
+        let probeEffects = h.engine.show(laterProbe)
+        let renderedCard = probeEffects.compactMap { eff -> ChannelCard? in
+            if case .renderBoard(let snap) = eff {
+                return snap.cards.first(where: { $0.channelId == "bot-519" })
+            }
+            return nil
+        }.first
+        #expect(renderedCard?.highestPriority != .dm)
+    }
 }

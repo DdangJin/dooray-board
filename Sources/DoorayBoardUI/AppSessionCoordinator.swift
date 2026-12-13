@@ -67,12 +67,24 @@ public final class AppSessionCoordinator {
         self.overlayCoordinator = overlayCoordinator
     }
 
+    nonisolated private static func dispatchToMain(_ block: @escaping @MainActor @Sendable () -> Void) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                block()
+            }
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    block()
+                }
+            }
+        }
+    }
+
     public func wire() {
         engine.onScheduledEffects = { [weak self] effects in
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    self?.applyEffects(effects)
-                }
+            Self.dispatchToMain { [weak self] in
+                self?.applyEffects(effects)
             }
         }
 
@@ -152,43 +164,33 @@ public final class AppSessionCoordinator {
         }
 
         watcher.onEvent = { [weak self] event in
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    self?.handleWatcherEvent(event)
-                }
+            Self.dispatchToMain { [weak self] in
+                self?.handleWatcherEvent(event)
             }
         }
 
         doorayLogWatcher.onEvent = { [weak self] event in
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    self?.handleReadSyncEvent(event)
-                }
+            Self.dispatchToMain { [weak self] in
+                self?.handleReadSyncEvent(event)
             }
         }
 
         focusWatcher.onFocusStateChanged = { [weak self] isActive in
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    self?.handleFocusStateChanged(isActive)
-                }
+            Self.dispatchToMain { [weak self] in
+                self?.handleFocusStateChanged(isActive)
             }
         }
 
         hotKeyManager.onAction = { [weak self] action in
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    self?.handleHotKeyAction(action)
-                }
+            Self.dispatchToMain { [weak self] in
+                self?.handleHotKeyAction(action)
             }
         }
 
         threadReplyWatcher?.onNotifications = { [weak self] items in
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.applyEffects(self.engine.showBatch(items, bypassFilter: false))
-                }
+            Self.dispatchToMain { [weak self] in
+                guard let self else { return }
+                self.applyEffects(self.engine.showBatch(items, bypassFilter: false))
             }
         }
     }
@@ -203,6 +205,10 @@ public final class AppSessionCoordinator {
     public func applyEffects(_ effects: [BoardEffect]) {
         guard !effects.isEmpty else { return }
         overlayCoordinator.apply(effects)
+        var summaryRequestsToMark: [(cardId: UUID, fingerprint: String)] = []
+        var queuedSummaries: [(card: ChannelCard, fingerprint: String)] = []
+        let summarizerAvailable = (summarizer?.isAvailable == true)
+
         for effect in effects {
             switch effect {
             case .requestAttachmentEnrichment(let notification, let channelId):
@@ -217,19 +223,11 @@ public final class AppSessionCoordinator {
                     }
                 }
             case .requestCardSummary(let card, let fingerprint):
-                if let summarizer, summarizer.isAvailable {
-                    applyEffects(engine.markCardSummarizing(cardId: card.id, fingerprint: fingerprint))
-                    summarizer.summarize(card: card, fingerprint: fingerprint) { [weak self] cardId, fp, summary in
-                        DispatchQueue.main.async { [weak self] in
-                            MainActor.assumeIsolated {
-                                guard let self else { return }
-                                let summaryEffects = self.engine.applyCardSummary(cardId: cardId, fingerprint: fp, summary: summary)
-                                self.applyEffects(summaryEffects)
-                            }
-                        }
-                    }
+                if summarizerAvailable {
+                    summaryRequestsToMark.append((cardId: card.id, fingerprint: fingerprint))
+                    queuedSummaries.append((card: card, fingerprint: fingerprint))
                 } else {
-                    applyEffects(engine.applyCardSummary(cardId: card.id, fingerprint: fingerprint, summary: nil))
+                    applyEffects(engine.applyCardSummary(cardId: card.id, fingerprint: fingerprint, summary: nil, isTransientFailure: true))
                 }
             case .cancelCardSummary(let cardId):
                 summarizer?.cancelSummary(forCardId: cardId)
@@ -237,6 +235,21 @@ public final class AppSessionCoordinator {
                 onStatusIconNeedsUpdate?()
             case .renderBoard, .showBanner, .dismissBanner, .dismissAllBanners, .executeActivation, .playHighPrioritySound, .scheduleNextSnoozeWake:
                 break
+            }
+        }
+
+        if let summarizer, summarizerAvailable, !queuedSummaries.isEmpty {
+            applyEffects(engine.markCardsSummarizing(summaryRequestsToMark))
+            for item in queuedSummaries {
+                summarizer.summarize(card: item.card, fingerprint: item.fingerprint) { [weak self] cardId, fp, summary in
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            guard let self else { return }
+                            let summaryEffects = self.engine.applyCardSummary(cardId: cardId, fingerprint: fp, summary: summary)
+                            self.applyEffects(summaryEffects)
+                        }
+                    }
+                }
             }
         }
     }
@@ -401,7 +414,7 @@ public final class AppSessionCoordinator {
         applyEffects(engine.wakeDueSnoozedCards())
         let settings = settingsStore.load()
         if settings.syncWithMacOSFocus {
-            focusWatcher.checkNow()
+            focusWatcher.checkIfChanged()
         }
         let now = clock.now()
         let cal = calendar.calendar
@@ -433,6 +446,9 @@ public final class AppSessionCoordinator {
         }
         let effectivePaused = updated.isEffectivelyPaused(at: now, calendar: cal)
         lastEffectivePauseState = effectivePaused
+        if !effectivePaused {
+            applyEffects(engine.wakeDueSnoozedCards())
+        }
         onRescheduleSnoozeTimer?()
         onStatusIconNeedsUpdate?()
         overlayCoordinator.refreshPauseState()

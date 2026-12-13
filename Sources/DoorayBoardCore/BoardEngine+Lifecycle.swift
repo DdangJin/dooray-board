@@ -453,6 +453,7 @@ extension BoardEngine {
             pendingFilteredForEnrichment.removeAll()
             pendingFilteredOrder.removeAll()
             observedSendersByChannelKey.removeAll()
+            observedSendersChannelKeyOrder.removeAll()
         }
     }
 }

@@ -29,6 +29,11 @@ struct ParsingAndClassificationTests {
 
         let timeParse = MessageParser.parse(body: "14:00: 회의 시작합니다")
         #expect(timeParse.sender == nil)
+
+        for prefix in ["시간", "장소", "제목", "오류", "원인", "결과", "일정", "내용", "링크", "문의"] {
+            let parsed = MessageParser.parse(body: "\(prefix): 확인 부탁드립니다")
+            #expect(parsed.sender == nil)
+        }
     }
 
     @Test("MessageParser extracts human sender before markdown code fence and strips fence markers")

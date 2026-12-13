@@ -92,8 +92,11 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     }
 
     var knownNonDMChannelIds: Set<String> = []
+    var knownNonDMChannelIdOrder: [String] = []
     var knownNonDMChannelTitles: Set<String> = []
+    var knownNonDMChannelTitleOrder: [String] = []
     var observedSendersByChannelKey: [String: Set<String>] = [:]
+    var observedSendersChannelKeyOrder: [String] = []
     var recentStandaloneBodies: [StandaloneBodyObservation] = []
     var _recentTitles: [String] = []
     var bannerReplayCursor: Int = 0

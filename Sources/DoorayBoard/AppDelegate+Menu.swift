@@ -36,7 +36,9 @@ extension AppDelegate {
             button.title = viewState.countTitle.isEmpty ? "D" : "D\(viewState.countTitle)"
         }
         button.toolTip = viewState.tooltip
-        refreshControlSurfacesIfVisible()
+        if !isInsideControlAction {
+            refreshControlSurfacesIfVisible()
+        }
     }
 
     @objc func statusItemClicked(_ sender: NSStatusBarButton) {
@@ -222,6 +224,7 @@ extension AppDelegate {
             in: displays
         )
 
+        let summarizerAvailability = summarizer.availability
         return QuickControlState(
             settings: settings,
             watcherStatus: snapshot.watcherStatus,
@@ -236,8 +239,8 @@ extension AppDelegate {
             visibleCount: engine.visibleCount,
             hasPinnedCards: snapshot.cards.contains(where: { $0.isPinned }),
             hasUnpinnedCards: snapshot.cards.contains(where: { !$0.isPinned }),
-            isSummarizerAvailable: summarizer.isAvailable,
-            summarizerAvailability: summarizer.availability,
+            isSummarizerAvailable: summarizerAvailability.isAvailable,
+            summarizerAvailability: summarizerAvailability,
             updateStatus: sessionCoordinator.updateStatus,
             loginItemState: sessionCoordinator.loginItemMenuState(),
             appVersion: AppConstants.appVersion,
@@ -247,8 +250,13 @@ extension AppDelegate {
     }
 
     private func performControlAction(_ action: () -> Void) {
+        let wasInside = isInsideControlAction
+        isInsideControlAction = true
         action()
-        refreshControlSurfacesIfVisible()
+        isInsideControlAction = wasInside
+        if !wasInside {
+            refreshControlSurfacesIfVisible()
+        }
     }
 
     func buildQuickControlCallbacks() -> QuickControlCallbacks {

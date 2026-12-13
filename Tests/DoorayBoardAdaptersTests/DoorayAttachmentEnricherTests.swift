@@ -748,6 +748,87 @@ struct DoorayAttachmentEnricherTests {
             }
             #expect(delayedBox2.value?.title == "데일리 요약")
             #expect(delayedCalls.value == 2)
+
+            // Concurrent duplicate enrich calls for same notification ID must deliver to BOTH callers once,
+            // and cookie DB update within 60s TTL must invalidate cached cookie immediately.
+            let dupHost = "dup-\(UUID().uuidString.lowercased()).example.dooray.com"
+            let dupFetchCount = LockedBox(0)
+            let observedDupCookies = LockedArray<String>()
+            StubURLProtocol.register(host: dupHost) { request in
+                dupFetchCount.withLock { $0 += 1 }
+                if let cookie = request.value(forHTTPHeaderField: "Cookie") {
+                    observedDupCookies.append(cookie)
+                }
+                Thread.sleep(forTimeInterval: 0.05)
+                let payload: [String: Any] = [
+                    "result": [
+                        "content": [
+                            "logs": [
+                                [
+                                    "sentAt": nowMs,
+                                    "text": "중복 요청 테스트",
+                                    "attachments": [["title": "동시 첨부", "text": "정상 전달"]],
+                                ],
+                            ],
+                        ],
+                    ],
+                ]
+                let data = try! JSONSerialization.data(withJSONObject: payload)
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (resp, data)
+            }
+            defer { StubURLProtocol.unregister(host: dupHost) }
+
+            let dupEnricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB,
+                deepLinkResolver: StubDeepLinkResolver(apiHost: dupHost),
+                session: session,
+                clock: clock,
+                scheduler: scheduler,
+                callbackQueue: nil
+            )
+            let dupNotif = DoorayNotification(
+                recId: 77,
+                title: "Dooray! News",
+                subtitle: nil,
+                body: "중복 요청 테스트",
+                cleanBody: "중복 요청 테스트",
+                priority: .bot,
+                deliveredDate: clock.now(),
+                isTest: false,
+                channelId: "7799"
+            )
+            let cb1Calls = LockedBox(0)
+            let cb2Calls = LockedBox(0)
+            let cb1Title = LockedBox<String?>(nil)
+            let cb2Title = LockedBox<String?>(nil)
+            dupEnricher.enrich(notification: dupNotif, channelId: "7799") { _, att in
+                cb1Calls.withLock { $0 += 1 }
+                cb1Title.withLock { $0 = att?.title }
+            }
+            dupEnricher.enrich(notification: dupNotif, channelId: "7799") { _, att in
+                cb2Calls.withLock { $0 += 1 }
+                cb2Title.withLock { $0 = att?.title }
+            }
+            for _ in 0..<80 where cb1Calls.value == 0 || cb2Calls.value == 0 {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            try await Task.sleep(nanoseconds: 30_000_000)
+            #expect(cb1Calls.value == 1)
+            #expect(cb2Calls.value == 1)
+            #expect(cb1Title.value == "동시 첨부")
+            #expect(cb2Title.value == "동시 첨부")
+            #expect(dupFetchCount.value == 1)
+
+            // Updating Cookies DB within 60s TTL must immediately reflect the new SESSION value
+            _ = dupEnricher.readSessionCookieForTesting(host: dupHost)
+            clock.advance(by: 5.0)
+            try FileManager.default.removeItem(atPath: cookieDB)
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies (host_key, name, value, last_access_utc, creation_utc) VALUES ('.dooray.com', 'SESSION', 'secret-token-v2', 200, 200);")
+            }
+            #expect(dupEnricher.readSessionCookieForTesting(host: dupHost) == "secret-token-v2")
         }
     }
 }

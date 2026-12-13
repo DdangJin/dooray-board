@@ -29,6 +29,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     var statusItem: NSStatusItem?
     var quickControlPanel: QuickControlPanel?
     var settingsWindowController: SettingsWindowController?
+    var isInsideControlAction = false
     private var screenObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
     private var sleepDisplayObserver: NSObjectProtocol?

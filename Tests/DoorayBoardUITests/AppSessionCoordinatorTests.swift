@@ -1078,4 +1078,38 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
         XCTAssertTrue(h.engine.snapshot.cards.contains(where: { $0.channelId == "44830001" && $0.highestPriority == .group }))
     }
+
+    func testPauseTransitionWakesDueSnoozedCardsImmediately() {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .dedicatedBoard,
+            targetDisplayName: "Offscreen Display",
+            targetDisplayId: 1,
+            isPaused: true
+        ))
+        defer { h.overlay.stop() }
+        h.coordinator.wire()
+
+        let notif = NotificationClassifier.makeNotification(
+            recId: 700,
+            title: "보류 테스트방",
+            subtitle: nil,
+            body: "김개발: 확인 필요",
+            deliveredDate: h.clock.now(),
+            isTest: false,
+            channelId: "ch-snooze",
+            rule: MentionRule()
+        )
+        _ = h.engine.show(notif, bypassFilter: true)
+        let cardId = h.engine.snapshot.cards.first!.id
+        _ = h.engine.snoozeCard(cardId: cardId, duration: 300)
+        XCTAssertEqual(h.engine.snapshot.cards.count, 0)
+        XCTAssertEqual(h.engine.snapshot.snoozedCards.count, 1)
+
+        // Advance past snooze wake time while paused, then unpause -> card wakes immediately
+        h.clock.current = h.clock.current.addingTimeInterval(400)
+        h.coordinator.togglePause()
+
+        XCTAssertEqual(h.engine.snapshot.snoozedCards.count, 0)
+        XCTAssertEqual(h.engine.snapshot.cards.count, 1)
+    }
 }

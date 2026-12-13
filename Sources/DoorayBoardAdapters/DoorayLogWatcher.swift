@@ -58,6 +58,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
 
     private let mapLock = NSLock()
     private var titleToChannelId: [String: String] = [:]
+    private var normalizedTitleKeys: [String: Set<String>] = [:]
+    private var strippedTitleKeys: [String: Set<String>] = [:]
     private var channelIdToTitles: [String: Set<String>] = [:]
     private var titleLastSeenAt: [String: Date] = [:]
     private var lastReadAtByChannel: [String: Date] = [:]
@@ -202,12 +204,73 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         return lookupChannelIdLocked(forTitle: title)
     }
 
+    private func indexTitleKeyLocked(_ title: String) {
+        let norm = ChannelTitleMatcher.normalize(title)
+        guard !norm.isEmpty else { return }
+        normalizedTitleKeys[norm, default: []].insert(title)
+        let info = ChannelTitleMatcher.stripTenantInfo(from: norm)
+        if !info.stripped.isEmpty {
+            strippedTitleKeys[info.stripped, default: []].insert(title)
+        }
+    }
+
+    private func unindexTitleKeyLocked(_ title: String) {
+        let norm = ChannelTitleMatcher.normalize(title)
+        guard !norm.isEmpty else { return }
+        normalizedTitleKeys[norm]?.remove(title)
+        if normalizedTitleKeys[norm]?.isEmpty == true {
+            normalizedTitleKeys.removeValue(forKey: norm)
+        }
+        let info = ChannelTitleMatcher.stripTenantInfo(from: norm)
+        if !info.stripped.isEmpty {
+            strippedTitleKeys[info.stripped]?.remove(title)
+            if strippedTitleKeys[info.stripped]?.isEmpty == true {
+                strippedTitleKeys.removeValue(forKey: info.stripped)
+            }
+        }
+    }
+
+    private func bestMatchingKeyLocked(from candidates: [String]) -> String? {
+        candidates.max { lhs, rhs in
+            let lDate = titleLastSeenAt[lhs] ?? Date.distantPast
+            let rDate = titleLastSeenAt[rhs] ?? Date.distantPast
+            if lDate != rDate { return lDate < rDate }
+            return lhs.utf16.count < rhs.utf16.count
+        }
+    }
+
     private func lookupChannelIdLocked(forTitle title: String) -> String? {
-        ChannelTitleMatcher.lookupChannelId(
-            forTitle: title,
-            in: titleToChannelId,
-            lastSeenAt: titleLastSeenAt
-        )
+        if let exact = titleToChannelId[title] {
+            return exact
+        }
+        let normTitle = ChannelTitleMatcher.normalize(title)
+        guard !normTitle.isEmpty else { return nil }
+        if let exactNormKeys = normalizedTitleKeys[normTitle], !exactNormKeys.isEmpty,
+           let best = bestMatchingKeyLocked(from: Array(exactNormKeys)) {
+            return titleToChannelId[best]
+        }
+
+        let titleInfo = ChannelTitleMatcher.stripTenantInfo(from: normTitle)
+        if !titleInfo.stripped.isEmpty, let strippedCandidates = strippedTitleKeys[titleInfo.stripped] {
+            let compatible = strippedCandidates.filter { key in
+                let keyNorm = ChannelTitleMatcher.normalize(key)
+                if keyNorm == normTitle { return true }
+                let keyInfo = ChannelTitleMatcher.stripTenantInfo(from: keyNorm)
+                return !(titleInfo.hadPrefix && keyInfo.hadPrefix)
+            }
+            if let best = bestMatchingKeyLocked(from: Array(compatible)) {
+                return titleToChannelId[best]
+            }
+        }
+
+        if title.utf16.count > 120 || titleToChannelId.keys.contains(where: { $0.utf16.count > 120 }) {
+            return ChannelTitleMatcher.lookupChannelId(
+                forTitle: title,
+                in: titleToChannelId,
+                lastSeenAt: titleLastSeenAt
+            )
+        }
+        return nil
     }
 
     public func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date) -> Bool {
@@ -286,6 +349,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 }
             }
             titleLastSeenAt.removeValue(forKey: key)
+            unindexTitleKeyLocked(key)
         }
     }
 
@@ -303,6 +367,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         titleToChannelId[title] = channelId
         channelIdToTitles[channelId, default: []].insert(title)
         titleLastSeenAt[title] = now
+        indexTitleKeyLocked(title)
         pruneMappingsLocked(limit: 500)
         if persist && changed {
             hasPendingMappingPersist = true
@@ -414,6 +479,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 titleToChannelId[t] = ch
                 channelIdToTitles[ch, default: []].insert(t)
                 titleLastSeenAt[t] = Date.distantPast
+                indexTitleKeyLocked(t)
             }
             pruneMappingsLocked(limit: 500)
             mapLock.unlock()
@@ -430,13 +496,9 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             }
         }
 
-        // 3. Seed from current log.log and position cursor at EOF
+        // 3. Seed from current log.log in 256KB chunks and position cursor at EOF
         if FileManager.default.fileExists(atPath: logFilePath) {
-            currentInode = 0
-            currentOffset = 0
-            partialDataBuffer.removeAll(keepingCapacity: false)
-            pendingBlock = nil
-            readNewBytes(emitEvents: false)
+            seedCurrentLogStreaming()
         } else {
             logger?.log("[dooray-log] log.log not present yet; waiting")
         }
@@ -465,6 +527,59 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             }
         }
         logger?.log("[dooray-log] seeded: titles=\(titleCount) (incl. cache+rotated), activeChannel=\(activeStr), unread=\(unreadStr), offset=\(currentOffset)")
+    }
+
+    private func seedCurrentLogStreaming() {
+        currentInode = 0
+        currentOffset = 0
+        partialDataBuffer.removeAll(keepingCapacity: false)
+        pendingBlock = nil
+        guard let fh = FileHandle(forReadingAtPath: logFilePath) else {
+            lastLogStat = StatSnapshot(exists: false, mtimeSec: 0, mtimeNsec: 0, size: 0, inode: 0)
+            return
+        }
+        defer { try? fh.close() }
+
+        let fdStat = StatSnapshot.capture(fileDescriptor: fh.fileDescriptor)
+        guard fdStat.exists else { return }
+        currentInode = fdStat.inode
+        let totalSize = UInt64(max(0, fdStat.size))
+        let chunkSize = 256 * 1024
+        let newlineByte: UInt8 = 0x0A
+        var buffer = Data()
+
+        while currentOffset < totalSize {
+            let remaining = totalSize - currentOffset
+            let toRead = Int(min(UInt64(chunkSize), remaining))
+            let chunk = (try? fh.read(upToCount: toRead)) ?? Data()
+            if chunk.isEmpty { break }
+            currentOffset += UInt64(chunk.count)
+            buffer.append(chunk)
+
+            var lineStart = buffer.startIndex
+            while let nlIdx = buffer[lineStart...].firstIndex(of: newlineByte) {
+                let lineData = buffer[lineStart..<nlIdx]
+                if shouldDecodeLineData(lineData) {
+                    processLine(String(decoding: lineData, as: UTF8.self), emitEvents: false)
+                }
+                lineStart = buffer.index(after: nlIdx)
+            }
+            if lineStart < buffer.endIndex {
+                let leftover = Data(buffer[lineStart...])
+                buffer = leftover.count > 1_048_576 ? Data() : leftover
+            } else {
+                buffer.removeAll(keepingCapacity: true)
+            }
+        }
+        partialDataBuffer = buffer
+        pendingBlock = nil
+        lastLogStat = StatSnapshot(
+            exists: true,
+            mtimeSec: fdStat.mtimeSec,
+            mtimeNsec: fdStat.mtimeNsec,
+            size: Int64(currentOffset),
+            inode: currentInode
+        )
     }
 
     private func seedStaticFile(atPath path: String) {
@@ -506,7 +621,16 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         pollToken?.cancel()
         pollToken = nil
         guard isRunning else { return }
-        let interval: TimeInterval = isDisplaySleeping ? 6.0 : (isLowPowerMode ? 4.0 : 2.0)
+        let hasKqueue = dirMonitor.isWatching && fileMonitor.isWatching
+        if isDisplaySleeping && hasKqueue {
+            return
+        }
+        let interval: TimeInterval
+        if hasKqueue {
+            interval = isLowPowerMode ? 30.0 : 15.0
+        } else {
+            interval = isDisplaySleeping ? 6.0 : (isLowPowerMode ? 4.0 : 2.0)
+        }
         pollToken = scheduler.scheduleRepeating(interval: interval) { [weak self] in
             guard let self else { return }
             if DispatchQueue.getSpecific(key: self.watchQueueKey) == true {
@@ -544,7 +668,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 lastLogStat = preStat
                 return
             }
-            if prevStat.exists, prevStat == preStat, currentOffset > 0 {
+            if prevStat.exists, prevStat == preStat, Int64(currentOffset) == preStat.size {
                 return
             }
         }

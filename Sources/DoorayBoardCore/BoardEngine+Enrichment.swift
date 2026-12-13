@@ -237,20 +237,33 @@ extension BoardEngine {
         cardId: UUID,
         fingerprint: String
     ) -> [BoardEffect] {
+        markCardsSummarizing([(cardId: cardId, fingerprint: fingerprint)])
+    }
+
+    @discardableResult
+    public func markCardsSummarizing(
+        _ items: [(cardId: UUID, fingerprint: String)]
+    ) -> [BoardEffect] {
+        guard !items.isEmpty else { return [] }
         lock.lock()
         defer { lock.unlock() }
 
         let settings = settingsStore.load()
-        guard settings.enableOnDeviceSummary,
-              let idx = _snapshot.cards.firstIndex(where: { $0.id == cardId }),
-              CardSummaryPolicy.fingerprint(for: _snapshot.cards[idx]) == fingerprint,
-              _snapshot.cards[idx].summaryText == nil,
-              !_snapshot.cards[idx].isSummarizing else {
-            return []
-        }
+        guard settings.enableOnDeviceSummary else { return [] }
 
-        _snapshot.cards[idx].isSummarizing = true
-        guard settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden else {
+        var changedAny = false
+        for item in items {
+            guard let idx = _snapshot.cards.firstIndex(where: { $0.id == item.cardId }),
+                  CardSummaryPolicy.fingerprint(for: _snapshot.cards[idx]) == item.fingerprint,
+                  _snapshot.cards[idx].summaryText == nil,
+                  !_snapshot.cards[idx].isSummarizing else {
+                continue
+            }
+            _snapshot.cards[idx].isSummarizing = true
+            changedAny = true
+        }
+        guard changedAny,
+              settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden else {
             return []
         }
         return [.renderBoard(_snapshot)]
@@ -261,6 +274,16 @@ extension BoardEngine {
         cardId: UUID,
         fingerprint: String,
         summary: String?
+    ) -> [BoardEffect] {
+        applyCardSummary(cardId: cardId, fingerprint: fingerprint, summary: summary, isTransientFailure: false)
+    }
+
+    @discardableResult
+    public func applyCardSummary(
+        cardId: UUID,
+        fingerprint: String,
+        summary: String?,
+        isTransientFailure: Bool
     ) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
@@ -288,7 +311,9 @@ extension BoardEngine {
             return [.renderBoard(_snapshot)]
         }
 
-        recordFailedSummaryLocked(fingerprint)
+        if !isTransientFailure {
+            recordFailedSummaryLocked(fingerprint)
+        }
         if let idx, matchesFingerprint, _snapshot.cards[idx].isSummarizing {
             _snapshot.cards[idx].isSummarizing = false
             if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
@@ -308,10 +333,11 @@ extension BoardEngine {
         let settings = settingsStore.load()
         var effects: [BoardEffect] = []
         guard settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden else {
-            if !settings.enableOnDeviceSummary {
-                _ = syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
+            _ = syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
+            return effects.filter {
+                if case .cancelCardSummary = $0 { return true }
+                return false
             }
-            return []
         }
         let changed = syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
         if changed {

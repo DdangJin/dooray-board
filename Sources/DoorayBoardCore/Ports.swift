@@ -128,6 +128,13 @@ public protocol FocusModeWatcherPort: AnyObject {
     func start()
     func stop()
     func checkNow()
+    func checkIfChanged()
+}
+
+public extension FocusModeWatcherPort {
+    func checkIfChanged() {
+        checkNow()
+    }
 }
 
 public protocol DeepLinkResolverPort: Sendable {

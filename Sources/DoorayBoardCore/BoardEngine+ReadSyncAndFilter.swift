@@ -25,6 +25,9 @@ extension BoardEngine {
         let beforeBoard = _snapshot.cards.count
         _snapshot.cards.removeAll(where: matchesCard)
         let removedBoard = beforeBoard - _snapshot.cards.count
+        for card in removedCards {
+            autoExpireGraceByCardId.removeValue(forKey: card.id)
+        }
 
         let removedSnoozedEntries = _snapshot.snoozedCards.filter { matchesCard($0.card) }
         for entry in removedSnoozedEntries {
@@ -171,6 +174,7 @@ extension BoardEngine {
 
         let removedBanners = bannerNotifications.filter { ChannelTitleMatcher.titlesMatch($0.title, title) }
         bannerNotifications.removeAll { ChannelTitleMatcher.titlesMatch($0.title, title) }
+        _snapshot.dismissedHistory.removeAll { ChannelTitleMatcher.titlesMatch($0.title, title) }
         _snapshot.recentNotifications.removeAll { ChannelTitleMatcher.titlesMatch($0.title, title) }
         if bannerReplayCursor >= max(1, _snapshot.recentNotifications.count) {
             bannerReplayCursor = 0

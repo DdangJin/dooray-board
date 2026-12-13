@@ -208,7 +208,9 @@ struct DoorayBoardMain {
         }
 
         let appLogPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.appLogFileRelativePath)
-        AppLogRotator.rotateIfNeeded(path: appLogPath, logger: logger)
+        DispatchQueue.global(qos: .utility).async {
+            AppLogRotator.rotateIfNeeded(path: appLogPath, logger: logger)
+        }
 
         for sig in [SIGTERM, SIGINT] {
             signal(sig, SIG_IGN)

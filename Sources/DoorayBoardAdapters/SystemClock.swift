@@ -82,7 +82,7 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
         pattern: "(?i)SESSION=[^\\s;\"']+"
     )
 
-    private let lock = NSLock()
+    private let logQueue = DispatchQueue(label: "io.github.ddangjin.dooray-board.logger", qos: .utility)
     private let formatter: DateFormatter = {
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
@@ -123,19 +123,21 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
     public func log(_ message: String) {
         let safeMessage = Self.redactSensitiveTokens(message)
         let category = Self.extractCategory(from: safeMessage)
-        lock.lock()
-        let ts = formatter.string(from: Date())
-        let osLogger: os.Logger
-        if let existing = osLoggers[category] {
-            osLogger = existing
-        } else {
-            let created = os.Logger(subsystem: AppConstants.bundleID, category: category)
-            osLoggers[category] = created
-            osLogger = created
+        let timestamp = Date()
+        logQueue.async { [weak self] in
+            guard let self else { return }
+            let ts = self.formatter.string(from: timestamp)
+            let osLogger: os.Logger
+            if let existing = self.osLoggers[category] {
+                osLogger = existing
+            } else {
+                let created = os.Logger(subsystem: AppConstants.bundleID, category: category)
+                self.osLoggers[category] = created
+                osLogger = created
+            }
+            print("[\(ts)] \(safeMessage)")
+            fflush(stdout)
+            osLogger.log("\(safeMessage, privacy: .public)")
         }
-        print("[\(ts)] \(safeMessage)")
-        fflush(stdout)
-        lock.unlock()
-        osLogger.log("\(safeMessage, privacy: .public)")
     }
 }

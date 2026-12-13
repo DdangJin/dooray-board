@@ -185,7 +185,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     public func recordUnreadCountIncreased(activeChannelId: String?) {
         watchQueue.async { [weak self] in
             guard let self, self.isRunning, !self.trackedThreads.isEmpty else { return }
-            self.unreadCheckToken?.cancel()
+            guard self.unreadCheckToken == nil else { return }
             self.unreadCheckToken = self.scheduler.scheduleOnce(after: self.unreadCheckDelay) { [weak self] in
                 guard let self else { return }
                 if DispatchQueue.getSpecific(key: self.watchQueueKey) == true {
@@ -544,7 +544,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 continue
             }
 
-            var notif = NotificationClassifier.makeNotification(
+            let notif = NotificationClassifier.makeNotification(
                 recId: 0,
                 title: resolvedTitle,
                 subtitle: nil,
@@ -552,9 +552,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 deliveredDate: entry.sentAt,
                 isTest: false,
                 channelId: channelId,
+                attachment: entry.attachment,
                 rule: mentionRule
             )
-            notif.attachment = entry.attachment
             notifications.append(notif)
         }
 
@@ -574,8 +574,14 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
 
     private func wasAlreadyDeliveredByOSLocked(channelId: String, entryText: String, sentAt: Date) -> Bool {
         for os in recentOSNotifications {
+            let bodiesOverlap = entryText.isEmpty
+                || os.cleanBody.isEmpty
+                || os.cleanBody == entryText
+                || os.cleanBody.contains(entryText)
+                || entryText.contains(os.cleanBody)
             if os.channelId == channelId,
-               abs(os.deliveredDate.timeIntervalSince(sentAt)) <= osNotificationSuppressionWindow {
+               abs(os.deliveredDate.timeIntervalSince(sentAt)) <= osNotificationSuppressionWindow,
+               bodiesOverlap {
                 return true
             }
             if !entryText.isEmpty,

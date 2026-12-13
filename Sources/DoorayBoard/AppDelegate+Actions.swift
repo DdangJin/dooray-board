@@ -386,9 +386,16 @@ extension AppDelegate {
 
     private func relaunchAfterInAppUpdate(bundlePath: String) {
         if loginItemManager.legacyLaunchAgentPath == nil {
+            let pid = ProcessInfo.processInfo.processIdentifier
             let helper = Process()
             helper.executableURL = URL(fileURLWithPath: "/bin/sh")
-            helper.arguments = ["-c", "sleep 1; open \"$1\"", "_", bundlePath]
+            helper.arguments = [
+                "-c",
+                "PID=\"$1\"; APP=\"$2\"; i=0; while kill -0 \"$PID\" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.2; i=$((i + 1)); done; open \"$APP\"",
+                "_",
+                "\(pid)",
+                bundlePath,
+            ]
             try? helper.run()
         }
         NSApp.terminate(nil)
