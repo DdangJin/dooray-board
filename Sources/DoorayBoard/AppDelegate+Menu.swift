@@ -411,6 +411,12 @@ extension AppDelegate {
         callbacks.onUnmuteRoom = { [weak self] title in
             self?.performControlAction { self?.sessionCoordinator.unmuteRoom(title: title) }
         }
+        callbacks.onUnmuteTemporaryRoom = { [weak self] title in
+            self?.performControlAction { self?.sessionCoordinator.unmuteTemporaryRoom(title: title) }
+        }
+        callbacks.onUnmuteAllRooms = { [weak self] in
+            self?.performControlAction { self?.sessionCoordinator.unmuteAllRooms() }
+        }
         callbacks.onToggleGlobalHotKeys = { [weak self] in
             self?.performControlAction { self?.sessionCoordinator.toggleEnableGlobalHotKeys() }
         }
@@ -425,6 +431,18 @@ extension AppDelegate {
         }
         callbacks.onSendTestToast = { [weak self] in
             self?.performControlAction { self?.sessionCoordinator.sendTestToast() }
+        }
+        callbacks.onOpenFullDiskAccess = { [weak self] in
+            self?.sessionCoordinator.openFullDiskAccessSettings()
+        }
+        callbacks.onOpenLogFile = {
+            let logPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.appLogFileRelativePath)
+            let url = URL(fileURLWithPath: logPath)
+            if FileManager.default.fileExists(atPath: logPath) {
+                NSWorkspace.shared.open(url)
+            } else {
+                NSWorkspace.shared.open(url.deletingLastPathComponent())
+            }
         }
         return callbacks
     }

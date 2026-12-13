@@ -26,18 +26,40 @@ public struct SettingsWindowCallbacks {
 
     public var onMuteRoom: (String) -> Void = { _ in }
     public var onUnmuteRoom: (String) -> Void = { _ in }
+    public var onUnmuteTemporaryRoom: (String) -> Void = { _ in }
+    public var onUnmuteAllRooms: () -> Void = {}
 
     public var onToggleGlobalHotKeys: () -> Void = {}
     public var onToggleDeepLinkOnCardClick: () -> Void = {}
     public var onToggleLaunchAtLogin: () -> Void = {}
     public var onCheckForUpdates: () -> Void = {}
     public var onSendTestToast: () -> Void = {}
+    public var onOpenFullDiskAccess: () -> Void = {}
+    public var onOpenLogFile: () -> Void = {}
 
     public init() {}
 }
 
 @MainActor
-public final class SettingsWindowController: NSWindowController, NSSearchFieldDelegate {
+public final class SettingsWindowController: NSWindowController, NSSearchFieldDelegate, NSToolbarDelegate {
+    private static let tabIdentifiers: [NSToolbarItem.Identifier] = [
+        NSToolbarItem.Identifier("notifications"),
+        NSToolbarItem.Identifier("display"),
+        NSToolbarItem.Identifier("rooms"),
+        NSToolbarItem.Identifier("system"),
+    ]
+
+    private struct RoomsRenderKey: Equatable {
+        struct TempMute: Equatable {
+            let title: String
+            let expiryEpoch: TimeInterval
+        }
+        let hidden: [String]
+        let tempMutes: [TempMute]
+        let recent: [String]
+        let query: String
+    }
+
     private var state: QuickControlState
     private let callbacks: SettingsWindowCallbacks
 
@@ -52,6 +74,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private let mentionKeywordsSavedLabel = NSTextField(labelWithString: "저장됨 ✓")
     private let keywordAutoSaveWorkItem = WorkItemBox()
     private let keywordSavedFadeWorkItem = WorkItemBox()
+    private var lastCommittedMentionKeywords: [String] = []
     private let aiSummaryCheckbox = NSButton(checkboxWithTitle: "AI 요약 (Apple Intelligence)", target: nil, action: nil)
     private let aiSummaryStatusLabel = NSTextField(labelWithString: "")
     private let soundCheckbox = NSButton(checkboxWithTitle: "중요 알림(P1) 수신 시 사운드 재생", target: nil, action: nil)
@@ -71,18 +94,25 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private let hideFromScreenSharingCheckbox = NSButton(checkboxWithTitle: "화면 공유·녹화에서 보드 숨기기", target: nil, action: nil)
 
     // Tab 2 controls ("숨긴 대화방")
+    private let addRoomField = NSTextField()
+    private let addRoomButton = NSButton(title: "추가", target: nil, action: nil)
+    private let unmuteAllButton = NSButton(title: "모두 해제", target: nil, action: nil)
     private let roomsSearchField = NSSearchField()
     private let roomsScrollView = NSScrollView()
     private let roomsDocumentView = FlippedView()
     private let roomsStackView = NSStackView()
     private var unmuteTitleByButtonId: [ObjectIdentifier: String] = [:]
+    private var unmuteTempTitleByButtonId: [ObjectIdentifier: String] = [:]
     private var muteTitleByButtonId: [ObjectIdentifier: String] = [:]
-    private var lastRoomsRenderKey: ([String], [String], String)?
+    private var lastRoomsRenderKey: RoomsRenderKey?
 
     // Tab 3 controls ("동작 · 시스템")
     private let globalHotKeysCheckbox = NSButton(checkboxWithTitle: "글로벌 단축키 사용 (⌃⌥⌘B/P/C/Z/O)", target: nil, action: nil)
     private let deepLinkCheckbox = NSButton(checkboxWithTitle: "카드 클릭 시 대화방 딥링크 이동 (재로딩 발생)", target: nil, action: nil)
     private let launchAtLoginCheckbox = NSButton(checkboxWithTitle: "로그인 시 자동 시작", target: nil, action: nil)
+    private let fdaStatusLabel = NSTextField(labelWithString: "")
+    private let openFdaButton = NSButton(title: "전체 디스크 접근 권한 열기", target: nil, action: nil)
+    private let openLogButton = NSButton(title: "로그 파일 열기", target: nil, action: nil)
     private let updateCheckButton = NSButton(title: "업데이트 확인…", target: nil, action: nil)
     private let testToastButton = NSButton(title: "테스트 알림 보내기", target: nil, action: nil)
     private let footerStatusLabel = NSTextField(labelWithString: "")
@@ -100,20 +130,27 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         self.callbacks = callbacks
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 490),
+            contentRect: NSRect(x: 0, y: 0, width: 580, height: 500),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
         )
         window.title = "DoorayBoard 세부 설정"
         window.isReleasedWhenClosed = false
-        window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
+        window.level = .normal
+        window.toolbarStyle = .preference
         window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         window.center()
 
         super.init(window: window)
+        configureToolbar(for: window)
         buildUI(in: window)
         refresh(state: state)
+    }
+
+    deinit {
+        keywordAutoSaveWorkItem.cancel()
+        keywordSavedFadeWorkItem.cancel()
     }
 
     @available(*, unavailable)
@@ -130,6 +167,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             filterModePopup.selectItem(at: filterIdx)
         }
         channelMentionCheckbox.state = s.includeChannelMention ? .on : .off
+        lastCommittedMentionKeywords = s.mentionKeywords
         let keywordsJoined = s.mentionKeywords.joined(separator: ", ")
         if window?.firstResponder !== mentionKeywordsField.currentEditor() {
             mentionKeywordsField.stringValue = keywordsJoined
@@ -225,6 +263,17 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             updateCheckButton.isEnabled = true
         }
 
+        if state.watcherStatus.isPermissionDenied {
+            fdaStatusLabel.stringValue = "전체 디스크 접근 권한: 권한 필요"
+            fdaStatusLabel.textColor = .systemOrange
+        } else {
+            fdaStatusLabel.stringValue = "전체 디스크 접근 권한: 권한 허용됨"
+            fdaStatusLabel.textColor = .secondaryLabelColor
+        }
+
+        let hasAnyMuted = !s.hiddenChannelTitles.isEmpty || !s.activeTemporaryMutes(at: state.now).isEmpty
+        unmuteAllButton.isEnabled = hasAnyMuted
+
         let watcherText = state.watcherStatus.menuDescription
         footerStatusLabel.stringValue = "DoorayBoard v\(state.appVersion) · \(watcherText) · 대상: \(state.targetDisplayName)"
     }
@@ -284,15 +333,85 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         rebuildRoomsList()
     }
 
+    public func selectTabForTesting(index: Int) {
+        guard Self.tabIdentifiers.indices.contains(index) else { return }
+        let identifier = Self.tabIdentifiers[index]
+        window?.toolbar?.selectedItemIdentifier = identifier
+        selectTab(identifier: identifier)
+    }
+
+    public func addDirectMutedRoomForTesting(_ title: String) {
+        addRoomField.stringValue = title
+        addDirectMutedRoomClicked()
+    }
+
+    // MARK: - Toolbar Setup
+
+    private func configureToolbar(for window: NSWindow) {
+        let toolbar = NSToolbar(identifier: "DoorayBoardSettingsToolbar")
+        toolbar.delegate = self
+        toolbar.displayMode = .iconAndLabel
+        toolbar.allowsUserCustomization = false
+        toolbar.selectedItemIdentifier = Self.tabIdentifiers[0]
+        window.toolbar = toolbar
+    }
+
+    public func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        Self.tabIdentifiers
+    }
+
+    public func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        Self.tabIdentifiers
+    }
+
+    public func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        Self.tabIdentifiers
+    }
+
+    public func toolbar(
+        _ toolbar: NSToolbar,
+        itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
+        willBeInsertedIntoToolbar flag: Bool
+    ) -> NSToolbarItem? {
+        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+        item.target = self
+        item.action = #selector(toolbarTabSelected(_:))
+        switch itemIdentifier.rawValue {
+        case "notifications":
+            item.label = "알림 · 필터"
+            item.image = NSImage(systemSymbolName: "bell.badge", accessibilityDescription: "알림 · 필터")
+        case "display":
+            item.label = "화면 · 보드"
+            item.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: "화면 · 보드")
+        case "rooms":
+            item.label = "숨긴 대화방"
+            item.image = NSImage(systemSymbolName: "eye.slash", accessibilityDescription: "숨긴 대화방")
+        case "system":
+            item.label = "동작 · 시스템"
+            item.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "동작 · 시스템")
+        default:
+            return nil
+        }
+        return item
+    }
+
+    @objc private func toolbarTabSelected(_ sender: NSToolbarItem) {
+        selectTab(identifier: sender.itemIdentifier)
+    }
+
+    private func selectTab(identifier: NSToolbarItem.Identifier) {
+        tabView.selectTabViewItem(withIdentifier: identifier.rawValue)
+    }
+
     // MARK: - UI Construction
 
     private func buildUI(in window: NSWindow) {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 560, height: 490))
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 580, height: 500))
         window.contentView = root
 
-        tabView.frame = NSRect(x: 16, y: 14, width: 528, height: 462)
+        tabView.frame = NSRect(x: 12, y: 12, width: 556, height: 476)
         tabView.translatesAutoresizingMaskIntoConstraints = false
-        tabView.tabViewType = .topTabsBezelBorder
+        tabView.tabViewType = .noTabsNoBorder
         root.addSubview(tabView)
 
         NSLayoutConstraint.activate([
@@ -325,19 +444,49 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         tabView.addTabViewItem(tab3)
     }
 
-    private func makeTabContainerStack() -> (container: NSView, stack: NSStackView) {
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 520, height: 420))
+    private func makeTabContainerStack(scrollable: Bool = false) -> (container: NSView, stack: NSStackView) {
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 440))
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 12
         stack.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 16),
-            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 18),
-            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -18),
-        ])
+
+        if scrollable {
+            let scroll = NSScrollView()
+            scroll.translatesAutoresizingMaskIntoConstraints = false
+            scroll.drawsBackground = false
+            scroll.hasVerticalScroller = true
+            scroll.hasHorizontalScroller = false
+            scroll.autohidesScrollers = true
+            scroll.borderType = .noBorder
+
+            let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: 540, height: 440))
+            doc.translatesAutoresizingMaskIntoConstraints = false
+            doc.addSubview(stack)
+            scroll.documentView = doc
+            container.addSubview(scroll)
+
+            NSLayoutConstraint.activate([
+                scroll.topAnchor.constraint(equalTo: container.topAnchor),
+                scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+
+                doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+                stack.topAnchor.constraint(equalTo: doc.topAnchor, constant: 16),
+                stack.leadingAnchor.constraint(equalTo: doc.leadingAnchor, constant: 18),
+                stack.trailingAnchor.constraint(equalTo: doc.trailingAnchor, constant: -18),
+                stack.bottomAnchor.constraint(lessThanOrEqualTo: doc.bottomAnchor, constant: -16),
+            ])
+        } else {
+            container.addSubview(stack)
+            NSLayoutConstraint.activate([
+                stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 16),
+                stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 18),
+                stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -18),
+            ])
+        }
         return (container, stack)
     }
 
@@ -371,16 +520,16 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         return row
     }
 
-    private func makeDivider() -> NSBox {
+    private func addDivider(to stack: NSStackView) {
         let box = NSBox()
         box.boxType = .separator
         box.translatesAutoresizingMaskIntoConstraints = false
-        box.widthAnchor.constraint(equalToConstant: 486).isActive = true
-        return box
+        stack.addArrangedSubview(box)
+        box.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
     }
 
     private func buildNotificationsTab() -> NSView {
-        let (container, stack) = makeTabContainerStack()
+        let (container, stack) = makeTabContainerStack(scrollable: true)
 
         stack.addArrangedSubview(makeSectionHeader("알림 필터 & 멘션"))
 
@@ -428,7 +577,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         keywordRow.addArrangedSubview(mentionKeywordsSavedLabel)
         stack.addArrangedSubview(keywordRow)
 
-        stack.addArrangedSubview(makeDivider())
+        addDivider(to: stack)
         stack.addArrangedSubview(makeSectionHeader("AI 요약 & 중요 알림"))
 
         aiSummaryCheckbox.target = self
@@ -444,7 +593,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         soundCheckbox.action = #selector(playSoundToggled)
         stack.addArrangedSubview(soundCheckbox)
 
-        stack.addArrangedSubview(makeDivider())
+        addDivider(to: stack)
         stack.addArrangedSubview(makeSectionHeader("자동 정리 & 방해 금지"))
 
         autoExpirePopup.removeAllItems()
@@ -491,7 +640,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         targetDisplayPopup.action = #selector(targetDisplayChanged(_:))
         stack.addArrangedSubview(makeLabeledRow(label: "대상 모니터", control: targetDisplayPopup))
 
-        stack.addArrangedSubview(makeDivider())
+        addDivider(to: stack)
         stack.addArrangedSubview(makeSectionHeader("보드 외관"))
 
         fontScalePopup.removeAllItems()
@@ -514,7 +663,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         dimStandbyCheckbox.action = #selector(dimStandbyToggled)
         stack.addArrangedSubview(dimStandbyCheckbox)
 
-        stack.addArrangedSubview(makeDivider())
+        addDivider(to: stack)
         stack.addArrangedSubview(makeSectionHeader("배너 옵션 & 화면 보안"))
 
         durationPopup.removeAllItems()
@@ -543,11 +692,31 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private func buildHiddenRoomsTab() -> NSView {
         let container = NSView()
 
-        let intro = NSTextField(wrappingLabelWithString: "숨긴 대화방은 알림 보드에서 카드로 표시되지 않습니다. 아래 목록에서 숨김을 해제하거나 최근 대화방을 바로 숨길 수 있습니다.")
+        let intro = NSTextField(wrappingLabelWithString: "숨긴 대화방은 알림 보드에서 카드로 표시되지 않습니다. 이름을 직접 추가하거나 일시/영구 숨김을 관리할 수 있습니다.")
         intro.font = NSFont.systemFont(ofSize: 12, weight: .regular)
         intro.textColor = .secondaryLabelColor
         intro.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(intro)
+
+        addRoomField.placeholderString = "숨길 대화방 이름 직접 입력…"
+        addRoomField.translatesAutoresizingMaskIntoConstraints = false
+        addRoomField.target = self
+        addRoomField.action = #selector(addDirectMutedRoomClicked)
+
+        addRoomButton.bezelStyle = .rounded
+        addRoomButton.target = self
+        addRoomButton.action = #selector(addDirectMutedRoomClicked)
+
+        unmuteAllButton.bezelStyle = .rounded
+        unmuteAllButton.target = self
+        unmuteAllButton.action = #selector(unmuteAllRoomsClicked)
+
+        let directRow = NSStackView(views: [addRoomField, addRoomButton, unmuteAllButton])
+        directRow.translatesAutoresizingMaskIntoConstraints = false
+        directRow.orientation = .horizontal
+        directRow.alignment = .centerY
+        directRow.spacing = 8
+        container.addSubview(directRow)
 
         roomsSearchField.placeholderString = "대화방 이름 검색…"
         roomsSearchField.translatesAutoresizingMaskIntoConstraints = false
@@ -576,7 +745,11 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             intro.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 18),
             intro.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -18),
 
-            roomsSearchField.topAnchor.constraint(equalTo: intro.bottomAnchor, constant: 10),
+            directRow.topAnchor.constraint(equalTo: intro.bottomAnchor, constant: 10),
+            directRow.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 18),
+            directRow.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -18),
+
+            roomsSearchField.topAnchor.constraint(equalTo: directRow.bottomAnchor, constant: 8),
             roomsSearchField.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 18),
             roomsSearchField.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -18),
 
@@ -614,12 +787,29 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         deepLinkCheckbox.action = #selector(deepLinkToggled)
         stack.addArrangedSubview(deepLinkCheckbox)
 
-        stack.addArrangedSubview(makeDivider())
+        addDivider(to: stack)
         stack.addArrangedSubview(makeSectionHeader("실행 & 진단"))
 
         launchAtLoginCheckbox.target = self
         launchAtLoginCheckbox.action = #selector(launchAtLoginToggled)
         stack.addArrangedSubview(launchAtLoginCheckbox)
+
+        fdaStatusLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        openFdaButton.bezelStyle = .rounded
+        openFdaButton.controlSize = .small
+        openFdaButton.target = self
+        openFdaButton.action = #selector(openFullDiskAccessClicked)
+
+        openLogButton.bezelStyle = .rounded
+        openLogButton.controlSize = .small
+        openLogButton.target = self
+        openLogButton.action = #selector(openLogFileClicked)
+
+        let diagRow = NSStackView(views: [fdaStatusLabel, openFdaButton, openLogButton])
+        diagRow.orientation = .horizontal
+        diagRow.alignment = .centerY
+        diagRow.spacing = 8
+        stack.addArrangedSubview(diagRow)
 
         let buttonRow = NSStackView()
         buttonRow.orientation = .horizontal
@@ -637,7 +827,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         buttonRow.addArrangedSubview(testToastButton)
         stack.addArrangedSubview(buttonRow)
 
-        stack.addArrangedSubview(makeDivider())
+        addDivider(to: stack)
 
         footerStatusLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         footerStatusLabel.textColor = .secondaryLabelColor
@@ -699,15 +889,27 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             ? sortedHiddenAll
             : sortedHiddenAll.filter { $0.localizedCaseInsensitiveContains(query) }
 
+        let tempMutesAll = state.settings.activeTemporaryMutes(at: state.now)
+            .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        let tempMutes = query.isEmpty
+            ? tempMutesAll
+            : tempMutesAll.filter { $0.title.localizedCaseInsensitiveContains(query) }
+
         let hiddenSet = Set(sortedHiddenAll)
+        let tempMutedSet = Set(tempMutesAll.map(\.title))
         let recentBase = state.recentTitles
-            .filter { !hiddenSet.contains($0) }
+            .filter { !hiddenSet.contains($0) && !tempMutedSet.contains($0) }
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
         let recentCandidates = query.isEmpty
             ? recentBase
             : recentBase.filter { $0.localizedCaseInsensitiveContains(query) }
 
-        let renderKey = (sortedHidden, recentCandidates, query)
+        let renderKey = RoomsRenderKey(
+            hidden: sortedHidden,
+            tempMutes: tempMutes.map { RoomsRenderKey.TempMute(title: $0.title, expiryEpoch: $0.until.timeIntervalSince1970) },
+            recent: recentCandidates,
+            query: query
+        )
         if let lastRoomsRenderKey, lastRoomsRenderKey == renderKey {
             return
         }
@@ -718,6 +920,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             arranged.removeFromSuperview()
         }
         unmuteTitleByButtonId.removeAll()
+        unmuteTempTitleByButtonId.removeAll()
         muteTitleByButtonId.removeAll()
 
         let hiddenHeader = makeSectionHeader("숨겨진 대화방 (\(sortedHiddenAll.count)개)")
@@ -739,10 +942,25 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             }
         }
 
-        let sep = NSBox()
-        sep.boxType = .separator
-        roomsStackView.addArrangedSubview(sep)
-        sep.widthAnchor.constraint(equalTo: roomsStackView.widthAnchor).isActive = true
+        if !tempMutes.isEmpty {
+            addDivider(to: roomsStackView)
+            roomsStackView.addArrangedSubview(makeSectionHeader("일시 알림 끄기 (\(tempMutes.count)개)"))
+            for (title, expiry) in tempMutes {
+                let remaining = BoardFormatters.formatWakeTime(expiry, relativeTo: state.now, calendar: state.calendar)
+                let row = makeRoomRow(
+                    title: "\(title) (\(remaining)까지)",
+                    buttonTitle: "일시 해제",
+                    action: #selector(unmuteTempRoomClicked(_:))
+                )
+                if let btn = row.arrangedSubviews.last as? NSButton {
+                    unmuteTempTitleByButtonId[ObjectIdentifier(btn)] = title
+                }
+                roomsStackView.addArrangedSubview(row)
+                row.widthAnchor.constraint(equalTo: roomsStackView.widthAnchor).isActive = true
+            }
+        }
+
+        addDivider(to: roomsStackView)
 
         let recentHeader = makeSectionHeader("최근 대화방 바로 숨기기")
         roomsStackView.addArrangedSubview(recentHeader)
@@ -753,7 +971,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             emptyLabel.textColor = .secondaryLabelColor
             roomsStackView.addArrangedSubview(emptyLabel)
         } else {
-            for title in recentCandidates.prefix(12) {
+            for title in recentCandidates {
                 let row = makeRoomRow(title: title, buttonTitle: "숨기기", action: #selector(muteRoomClicked(_:)))
                 if let btn = row.arrangedSubviews.last as? NSButton {
                     muteTitleByButtonId[ObjectIdentifier(btn)] = title
@@ -789,12 +1007,16 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         return row
     }
 
-    private func saveMentionKeywords() {
+    private func saveMentionKeywords(onlyIfChanged: Bool = false) {
         keywordAutoSaveWorkItem.cancel()
         let parsed = mentionKeywordsField.stringValue
             .split(whereSeparator: { $0 == "," || $0 == "\n" })
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+        if onlyIfChanged && parsed == lastCommittedMentionKeywords {
+            return
+        }
+        lastCommittedMentionKeywords = parsed
         callbacks.onUpdateMentionKeywords(parsed)
         showSavedKeywordFeedback()
     }
@@ -829,7 +1051,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
 
     public func controlTextDidEndEditing(_ obj: Notification) {
         guard let control = obj.object as? NSTextField, control === mentionKeywordsField else { return }
-        saveMentionKeywords()
+        saveMentionKeywords(onlyIfChanged: true)
     }
 
     // MARK: - Actions
@@ -928,14 +1150,38 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         callbacks.onToggleHideFromScreenSharing()
     }
 
+    @objc private func addDirectMutedRoomClicked() {
+        let trimmed = addRoomField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        addRoomField.stringValue = ""
+        callbacks.onMuteRoom(trimmed)
+    }
+
+    @objc private func unmuteAllRoomsClicked() {
+        callbacks.onUnmuteAllRooms()
+    }
+
     @objc private func unmuteRoomClicked(_ sender: NSButton) {
         guard let title = unmuteTitleByButtonId[ObjectIdentifier(sender)] else { return }
         callbacks.onUnmuteRoom(title)
     }
 
+    @objc private func unmuteTempRoomClicked(_ sender: NSButton) {
+        guard let title = unmuteTempTitleByButtonId[ObjectIdentifier(sender)] else { return }
+        callbacks.onUnmuteTemporaryRoom(title)
+    }
+
     @objc private func muteRoomClicked(_ sender: NSButton) {
         guard let title = muteTitleByButtonId[ObjectIdentifier(sender)] else { return }
         callbacks.onMuteRoom(title)
+    }
+
+    @objc private func openFullDiskAccessClicked() {
+        callbacks.onOpenFullDiskAccess()
+    }
+
+    @objc private func openLogFileClicked() {
+        callbacks.onOpenLogFile()
     }
 
     @objc private func globalHotKeysToggled() {

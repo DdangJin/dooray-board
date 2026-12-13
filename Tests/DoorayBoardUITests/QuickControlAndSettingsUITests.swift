@@ -564,6 +564,109 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         _ = selectedPositions
     }
 
+    func testMilestone5PreferenceToolbarNormalLevelRoomsDirectAddTempMutesAndDiagnostics() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let cal = Calendar(identifier: .gregorian)
+        let display = DisplayDescriptor(
+            displayId: 22,
+            name: "Main Display",
+            frame: DisplayRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: DisplayRect(x: 0, y: 0, width: 1440, height: 875),
+            isPrimary: true
+        )
+
+        var muted: [String] = []
+        var unmutedTemp: [String] = []
+        var unmutedAll = 0
+        var savedKeywords: [[String]] = []
+        var openedFDA = 0
+        var openedLog = 0
+
+        var callbacks = SettingsWindowCallbacks()
+        callbacks.onMuteRoom = { muted.append($0) }
+        callbacks.onUnmuteTemporaryRoom = { unmutedTemp.append($0) }
+        callbacks.onUnmuteAllRooms = { unmutedAll += 1 }
+        callbacks.onUpdateMentionKeywords = { savedKeywords.append($0) }
+        callbacks.onOpenFullDiskAccess = { openedFDA += 1 }
+        callbacks.onOpenLogFile = { openedLog += 1 }
+
+        // Include > 12 recent rooms + both permanent and temporary muted rooms
+        let recentRooms = (1...15).map { idx in "최근대화방 \(String(format: "%02d", idx))" }
+        let state = QuickControlState(
+            settings: SettingsSnapshot(
+                displayMode: .dedicatedBoard,
+                mentionKeywords: ["@김개발"],
+                hiddenChannelTitles: ["고정숨김방"],
+                mutedUntilByTitle: ["일시음소거방": now.addingTimeInterval(3600)]
+            ),
+            watcherStatus: .permissionDenied(rc: 23),
+            displays: [display],
+            resolvedDisplay: display,
+            targetDisplayName: display.name,
+            highPriorityItems: [],
+            recentItems: [],
+            dismissedHistory: [],
+            snoozedCards: [],
+            recentTitles: recentRooms,
+            visibleCount: 0,
+            hasPinnedCards: false,
+            hasUnpinnedCards: false,
+            isSummarizerAvailable: true,
+            updateStatus: .idle,
+            loginItemState: nil,
+            appVersion: "1.11.0",
+            now: now,
+            calendar: cal
+        )
+
+        let controller = SettingsWindowController(state: state, callbacks: callbacks)
+        defer { controller.close() }
+
+        let window = try XCTUnwrap(controller.window)
+        XCTAssertEqual(window.level, .normal)
+        XCTAssertEqual(window.toolbarStyle, .preference)
+        let toolbar = try XCTUnwrap(window.toolbar)
+        XCTAssertEqual(toolbar.items.count, 4)
+        XCTAssertEqual(controller.tabViewForTesting.tabViewType, .noTabsNoBorder)
+        XCTAssertEqual(controller.tabTitlesForTesting, ["알림 · 필터", "화면 · 보드", "숨긴 대화방", "동작 · 시스템"])
+
+        // Selecting tab via toolbar syncs tabView and selectedItemIdentifier
+        controller.selectTabForTesting(index: 2)
+        XCTAssertEqual(controller.tabViewForTesting.selectedTabViewItem?.identifier as? String, "rooms")
+        XCTAssertEqual(toolbar.selectedItemIdentifier?.rawValue, "rooms")
+
+        // Diff-guarded controlTextDidEndEditing does NOT re-invoke callback when unchanged
+        let field = try XCTUnwrap(collectSubviews(ofType: NSTextField.self, in: controller.tabViewForTesting.tabViewItem(at: 0).view!).first {
+            ($0.placeholderString ?? "").contains("쉼표 구분")
+        })
+        controller.controlTextDidEndEditing(Notification(name: NSControl.textDidEndEditingNotification, object: field))
+        XCTAssertEqual(savedKeywords.count, 0)
+
+        // Tab 2: Direct add, Unmute all, Temporary mute section, and unlimited (>12) search
+        let tab2Root = try XCTUnwrap(controller.tabViewForTesting.tabViewItem(at: 2).view)
+        controller.addDirectMutedRoomForTesting("새숨김방")
+        XCTAssertEqual(muted, ["새숨김방"])
+
+        let tab2Buttons = collectSubviews(ofType: NSButton.self, in: tab2Root)
+        try XCTUnwrap(tab2Buttons.first(where: { $0.title == "모두 해제" })).performClick(nil)
+        XCTAssertEqual(unmutedAll, 1)
+
+        try XCTUnwrap(tab2Buttons.first(where: { $0.title == "일시 해제" })).performClick(nil)
+        XCTAssertEqual(unmutedTemp, ["일시음소거방"])
+
+        controller.setRoomsSearchQueryForTesting("최근대화방 15")
+        let tab2Texts = collectSubviews(ofType: NSTextField.self, in: tab2Root).map(\.stringValue)
+        XCTAssertTrue(tab2Texts.contains(where: { $0.contains("최근대화방 15") }))
+
+        // Tab 3: FDA status + Open FDA + Open Log
+        let tab3Root = try XCTUnwrap(controller.tabViewForTesting.tabViewItem(at: 3).view)
+        let tab3Buttons = collectSubviews(ofType: NSButton.self, in: tab3Root)
+        try XCTUnwrap(tab3Buttons.first(where: { $0.title.contains("전체 디스크 접근 권한") })).performClick(nil)
+        try XCTUnwrap(tab3Buttons.first(where: { $0.title.contains("로그 파일 열기") })).performClick(nil)
+        XCTAssertEqual(openedFDA, 1)
+        XCTAssertEqual(openedLog, 1)
+    }
+
     private func collectSubviews<T: NSView>(ofType type: T.Type, in root: NSView) -> [T] {
         var result: [T] = []
         for sub in root.subviews {
