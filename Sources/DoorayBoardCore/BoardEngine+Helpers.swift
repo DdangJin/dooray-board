@@ -214,21 +214,33 @@ extension BoardEngine {
         fallbackCandidates: [DoorayNotification],
         settings: SettingsSnapshot
     ) -> [DoorayNotification] {
+        guard _snapshot.recentNotifications.count < maxRecentNotifications else {
+            return _snapshot.recentNotifications
+        }
+        var seenIds = Set(_snapshot.recentNotifications.map(\.id))
+        var seenRecIds = Set(_snapshot.recentNotifications.lazy.filter { $0.recId > 0 }.map(\.recId))
+        let now = clock.now()
+
         for raw in fallbackCandidates {
+            if seenIds.contains(raw.id) || (raw.recId > 0 && seenRecIds.contains(raw.recId)) {
+                continue
+            }
             var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
             item = applyLearnedNonDMClassificationLocked(item)
             if item.attachment == nil, let cachedAtt = attachmentCache[item.id] {
                 item.attachment = cachedAtt
             }
             item = reclassifyNotification(item, rule: settings.mentionRule)
-            if isChannelMutedLocked(item.title, settings: settings, now: clock.now()) { continue }
+            if isChannelMutedLocked(item.title, settings: settings, now: now) { continue }
             if !settings.filterMode.allows(item.priority) { continue }
 
-            let alreadyExists = _snapshot.recentNotifications.contains { existing in
-                existing.id == item.id || (item.recId > 0 && existing.recId == item.recId)
+            seenIds.insert(item.id)
+            if item.recId > 0 {
+                seenRecIds.insert(item.recId)
             }
-            if !alreadyExists && _snapshot.recentNotifications.count < maxRecentNotifications {
-                _snapshot.recentNotifications.append(item)
+            _snapshot.recentNotifications.append(item)
+            if _snapshot.recentNotifications.count >= maxRecentNotifications {
+                break
             }
         }
         return _snapshot.recentNotifications

@@ -60,6 +60,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
     private var pollToken: (any SchedulerToken)?
     private var kqueueDebounceWorkItem: DispatchWorkItem?
     private var lastSignature: FileSignature?
+    private var isUsingKqueueMode = false
     private var lastDbInode: UInt64 = 0
     private var lastRetryDate: Date = .distantPast
     private var isRunning = false
@@ -271,6 +272,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         pollToken = nil
         guard isRunning else { return }
         let hasKqueue = currentStatus.isHealthy && dirMonitor.isWatching && walMonitor.isWatching
+        isUsingKqueueMode = hasKqueue
         if isDisplaySleeping && hasKqueue {
             return
         }
@@ -302,16 +304,25 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             }
             return
         }
+        refreshKqueueMonitorsAndTimerIfNeededLocked()
+        checkNow(force: false)
+    }
+
+    private func refreshKqueueMonitorsAndTimerIfNeededLocked() {
         if !dirMonitor.isWatching {
             dirMonitor.ensureWatching()
         }
         if !walMonitor.isWatching {
             walMonitor.ensureWatching()
         }
-        checkNow(force: false)
+        let nowKqueue = currentStatus.isHealthy && dirMonitor.isWatching && walMonitor.isWatching
+        if nowKqueue != isUsingKqueueMode {
+            schedulePollTimerLocked()
+        }
     }
 
     private func checkNow(force: Bool) {
+        refreshKqueueMonitorsAndTimerIfNeededLocked()
         let sig = FileSignature.capture(dbPath: dbPath, walPath: walPath)
         if sig.db.exists {
             if lastDbInode != 0 && sig.db.inode != lastDbInode {
@@ -386,6 +397,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
                     dirMonitor.ensureWatching()
                 }
                 setStatus(.watching(appId: resolvedAppId, lastRecId: 0))
+                refreshKqueueMonitorsAndTimerIfNeededLocked()
                 logger?.log("[watcher] DB recovered: app_id=\(resolvedAppId); emitting newly arrived notification(s)")
             } else {
                 switch queryMaxRecId(db: db, appId: resolvedAppId) {

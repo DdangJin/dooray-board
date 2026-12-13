@@ -146,7 +146,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             guard self.isRunning else { return }
             self.scheduleSafetyTimerLocked()
             if !sleeping {
-                self.pollTrackedThreadsLocked(respectCooldown: false)
+                self.pollTrackedThreadsLocked(respectCooldown: true)
             }
         }
     }
@@ -166,6 +166,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             for transition in transitions {
                 self.applyTransitionLocked(transition, activeChannelId: activeChannelId)
             }
+            self.scheduleSafetyTimerLocked()
             for cid in Array(self.trackedThreads.keys) where cid != activeChannelId {
                 self.baselineThreadLocked(for: cid)
             }
@@ -176,6 +177,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         watchQueue.async { [weak self] in
             guard let self else { return }
             let cidToBaseline = self.applyTransitionLocked(transition, activeChannelId: activeChannelId)
+            self.scheduleSafetyTimerLocked()
             for cid in cidToBaseline {
                 self.baselineThreadLocked(for: cid)
             }
@@ -186,16 +188,19 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         watchQueue.async { [weak self] in
             guard let self, self.isRunning, !self.trackedThreads.isEmpty else { return }
             guard self.unreadCheckToken == nil else { return }
-            self.unreadCheckToken = self.scheduler.scheduleOnce(after: self.unreadCheckDelay) { [weak self] in
+            let elapsed = self.clock.now().timeIntervalSince(self.lastPollAt)
+            let cooldownRemaining = (self.lastPollAt == .distantPast) ? 0 : max(0, self.minPollCooldown - elapsed)
+            let delay = max(self.unreadCheckDelay, cooldownRemaining)
+            self.unreadCheckToken = self.scheduler.scheduleOnce(after: delay) { [weak self] in
                 guard let self else { return }
                 if DispatchQueue.getSpecific(key: self.watchQueueKey) == true {
                     self.unreadCheckToken = nil
-                    self.pollTrackedThreadsLocked(respectCooldown: false)
+                    self.pollTrackedThreadsLocked(respectCooldown: true)
                 } else {
                     self.watchQueue.async { [weak self] in
                         guard let self else { return }
                         self.unreadCheckToken = nil
-                        self.pollTrackedThreadsLocked(respectCooldown: false)
+                        self.pollTrackedThreadsLocked(respectCooldown: true)
                     }
                 }
             }
@@ -256,7 +261,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private func scheduleSafetyTimerLocked() {
         safetyTimerToken?.cancel()
         safetyTimerToken = nil
-        guard isRunning, !isDisplaySleeping, !isLowPowerMode, safetyPollInterval > 0 else { return }
+        guard isRunning, !trackedThreads.isEmpty, !isDisplaySleeping, !isLowPowerMode, safetyPollInterval > 0 else { return }
         safetyTimerToken = scheduler.scheduleRepeating(interval: safetyPollInterval) { [weak self] in
             guard let self else { return }
             if DispatchQueue.getSpecific(key: self.watchQueueKey) == true {
@@ -403,6 +408,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         if !thread.verifiedAsThread {
             if !verifyCandidateIsThread(thread: thread, page: page) {
                 trackedThreads.removeValue(forKey: channelId)
+                scheduleSafetyTimerLocked()
                 return
             }
             thread.verifiedAsThread = true
@@ -453,8 +459,13 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     }
 
     private func pollTrackedThreadsLocked(respectCooldown: Bool) {
-        guard isRunning, !trackedThreads.isEmpty, !isDisplaySleeping, !isLowPowerMode else { return }
+        guard isRunning, !isDisplaySleeping, !isLowPowerMode else { return }
         let now = clock.now()
+        pruneThreadsLocked(now: now, keepActiveId: activeChannelIdProvider())
+        if trackedThreads.isEmpty {
+            scheduleSafetyTimerLocked()
+            return
+        }
         let settings = settingsStore.load()
         guard !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) else { return }
         if respectCooldown && now.timeIntervalSince(lastPollAt) < minPollCooldown {
@@ -584,8 +595,10 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                bodiesOverlap {
                 return true
             }
-            if !entryText.isEmpty,
+            if (os.channelId == nil || os.channelId == channelId),
+               !entryText.isEmpty,
                !os.cleanBody.isEmpty,
+               min(entryText.count, os.cleanBody.count) >= 12,
                abs(os.deliveredDate.timeIntervalSince(sentAt)) <= 30.0,
                (os.cleanBody == entryText || os.cleanBody.contains(entryText) || entryText.contains(os.cleanBody)) {
                 return true

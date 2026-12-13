@@ -155,6 +155,7 @@ public protocol AttachmentEnricherPort: AnyObject {
 
 public protocol MessageSummarizerPort: Sendable {
     var isAvailable: Bool { get }
+    var isThrottled: Bool { get }
     var availability: SummarizerAvailability { get }
     func prewarm()
     func summarize(
@@ -172,6 +173,8 @@ public protocol MessageSummarizerPort: Sendable {
 }
 
 public extension MessageSummarizerPort {
+    var isThrottled: Bool { false }
+
     var availability: SummarizerAvailability {
         isAvailable ? .available : .unsupportedOS
     }

@@ -272,7 +272,7 @@ struct AdaptersHarnessTests {
         #expect(results.withLock { $0["slow-fp"] ?? "unexpected" } == nil)
     }
 
-    @Test("Milestone 2: AppleIntelligenceSummarizer structured outcome returns actionTag and transientSkip on cancellation/timeout")
+    @Test("Milestone 2/8: AppleIntelligenceSummarizer structured outcome returns actionTag, failed on timeout, and transientSkip on cancellation")
     func summarizerStructuredOutcomeAndTransientSkip() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let summarizer = AppleIntelligenceSummarizer(
@@ -280,7 +280,7 @@ struct AdaptersHarnessTests {
             debounceSeconds: 0.0,
             availabilityOverride: .available,
             structuredInferencer: { request, _ in
-                if request.fingerprint == "timeout-fp" {
+                if request.fingerprint == "timeout-fp" || request.fingerprint == "cancel-fp" {
                     try await Task.sleep(nanoseconds: 500_000_000)
                 }
                 return CardSummaryResult(text: "배포 일정 확인 요청", actionTag: "답장 필요")
@@ -316,6 +316,31 @@ struct AdaptersHarnessTests {
         for _ in 0..<60 where timeoutBox.value == nil {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
-        #expect(timeoutBox.value == .transientSkip)
+        #expect(timeoutBox.value == .failed)
+
+        let cancelBox = LockedBox<CardSummaryOutcome?>(nil)
+        summarizer.summarizeWithOutcome(card: card, fingerprint: "cancel-fp") { _, _, outcome in
+            cancelBox.withLock { $0 = outcome }
+        }
+        try await Task.sleep(nanoseconds: 15_000_000)
+        summarizer.cancelSummary(forCardId: card.id)
+        for _ in 0..<60 where cancelBox.value == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(cancelBox.value == .transientSkip)
+
+        // Milestone 8: bot prompt uses "봇" fallback sender & multi-message trivial-ack filter drops noise
+        let botMsg = DoorayNotification(
+            recId: 2, title: "빌드방", subtitle: nil, body: "배포 실패", cleanBody: "배포 실패",
+            priority: .bot, deliveredDate: now, isTest: false, channelId: "c-bot"
+        )
+        let botPrompt = AppleIntelligenceSummarizer.buildPrompt(for: ChannelCard(channelId: "c-bot", title: "빌드방", messages: [botMsg]))
+        #expect(botPrompt.contains("- 봇: 배포 실패"))
+
+        let trivialAck = DoorayNotification(recId: 3, title: "대화방", subtitle: nil, body: "김개발: 확인했습니다", sender: "김개발", cleanBody: "확인했습니다", priority: .group, deliveredDate: now, isTest: false, channelId: "c-2")
+        let meaningful = DoorayNotification(recId: 4, title: "대화방", subtitle: nil, body: "박리드: v1.12.0 QA 진행 요청드립니다", sender: "박리드", cleanBody: "v1.12.0 QA 진행 요청드립니다", priority: .group, deliveredDate: now.addingTimeInterval(1), isTest: false, channelId: "c-2")
+        let filteredPrompt = AppleIntelligenceSummarizer.buildPrompt(for: ChannelCard(channelId: "c-2", title: "대화방", messages: [meaningful, trivialAck]))
+        #expect(filteredPrompt.contains("v1.12.0 QA 진행 요청드립니다"))
+        #expect(!filteredPrompt.contains("- 김개발: 확인했습니다"))
     }
 }

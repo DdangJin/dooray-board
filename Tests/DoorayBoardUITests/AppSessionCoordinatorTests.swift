@@ -152,9 +152,15 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
     private final class FakeMessageSummarizer: @unchecked Sendable, MessageSummarizerPort {
         var isAvailable: Bool = true
+        var isThrottled: Bool = false
+        var prewarmCalls = 0
         var nextSummary: String? = "배포 PR 리뷰 및 승인 요청"
         var calls: [(cardId: UUID, fingerprint: String)] = []
         var purgeCalls: [Bool] = []
+
+        func prewarm() {
+            prewarmCalls += 1
+        }
 
         func summarize(
             card: ChannelCard,
@@ -641,7 +647,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.coordinator.handleHotKeyAction(.openTopPriorityRoom)
         XCTAssertEqual(h.workspace.openedURLs.count, 1)
 
-        // In banner mode: toggleHideBoard and undoDismissed are ignored, togglePause & openTopPriorityRoom work
+        // In banner mode: toggleHideBoard is ignored, while undoDismissed, togglePause & openTopPriorityRoom work
         h.coordinator.selectDisplayMode(.banner)
         let bannerItem = NotificationClassifier.makeNotification(
             recId: 2,
@@ -659,6 +665,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.coordinator.handleHotKeyAction(.toggleHideBoard)
         XCTAssertFalse(h.settings.load().isBoardHidden)
 
+        h.coordinator.handleHotKeyAction(.clearBoard)
+        XCTAssertEqual(h.engine.visibleCount, 0)
         h.coordinator.handleHotKeyAction(.undoDismissed)
         XCTAssertEqual(h.engine.visibleCount, 1)
 
@@ -1020,11 +1028,11 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.coordinator.replayNotification(id: n2.id)
         XCTAssertEqual(h.engine.snapshot.cards.map(\.channelId), ["ch2"])
 
-        // Banner mode still ignores undoDismissed hotkey
+        // Banner mode also recalls the latest disappeared alert via undoDismissed hotkey
         h.coordinator.selectDisplayMode(.banner)
         h.coordinator.handleReadSyncEvent(.allRead)
         h.coordinator.handleHotKeyAction(.undoDismissed)
-        XCTAssertEqual(h.engine.visibleCount, 0)
+        XCTAssertEqual(h.engine.visibleCount, 1)
     }
 
     func testThreadReplyWatcherWiringForwardsEventsAndIngestsReplies() {
@@ -1212,5 +1220,41 @@ final class AppSessionCoordinatorTests: XCTestCase {
         panel.triggerUndoToastTapForTesting()
         XCTAssertEqual(untempMutedRooms, ["리뷰방"])
         XCTAssertEqual(undoDismissCalls, 0)
+    }
+
+    func testMilestone8PrewarmThrottleAndLowPowerExitRefreshesSummaries() {
+        let h = makeHarness(
+            initialSettings: SettingsSnapshot(
+                displayMode: .dedicatedBoard,
+                enableOnDeviceSummary: true
+            )
+        )
+        defer { h.overlay.stop() }
+
+        // Throttled / paused guards skip standby prewarm
+        h.summarizer.isThrottled = true
+        h.coordinator.prewarmSummarizerIfEligible()
+        XCTAssertEqual(h.summarizer.prewarmCalls, 0)
+
+        h.summarizer.isThrottled = false
+        _ = h.settings.update { $0.isPaused = true }
+        h.coordinator.prewarmSummarizerIfEligible()
+        XCTAssertEqual(h.summarizer.prewarmCalls, 0)
+
+        // Exiting Low Power Mode prewarms standby session & refreshes pending card summaries
+        _ = h.settings.update { $0.isPaused = false }
+        let longBody = "김개발: " + String(repeating: "실시간 배포 이슈 대응 부탁드립니다. ", count: 5)
+        let longMsg = NotificationClassifier.makeNotification(
+            recId: 910, title: "배포방", subtitle: nil, body: longBody,
+            deliveredDate: h.clock.now(), isTest: false, channelId: "ch-lpm", rule: MentionRule()
+        )
+        h.coordinator.handleWatcherEvent(.notifications([longMsg]))
+        h.summarizer.calls.removeAll()
+
+        h.coordinator.handleLowPowerModeChanged(true)
+        XCTAssertEqual(h.summarizer.prewarmCalls, 0)
+
+        h.coordinator.handleLowPowerModeChanged(false)
+        XCTAssertEqual(h.summarizer.prewarmCalls, 1)
     }
 }

@@ -489,4 +489,44 @@ struct DoorayLogWatcherTests {
             #expect(watcher.lookupChannelId(forTitle: "[OTHER] 개발 대화방") == nil)
         }
     }
+
+    @Test("Milestone 8: longTitleKeys guard and streaming-only seed transitions excluding rotated YYYY-MM-DD.log")
+    func longTitleGuardAndStreamingOnlySeedTransitions() throws {
+        try withTempDirectory { dir in
+            let rotatedPath = dir.appendingPathComponent("2026-12-01.log").path
+            let logPath = dir.appendingPathComponent("log.log").path
+
+            let rotatedLines = """
+            [2026-12-01 10:00:00] TenantDataStore.data :: Set
+            "1111" -> "2222"
+
+            """
+            let liveLines = """
+            [2026-12-02 09:00:00] TenantDataStore.data :: Set
+            "3333" -> "4444"
+
+            """
+            FileManager.default.createFile(atPath: rotatedPath, contents: Data(rotatedLines.utf8))
+            FileManager.default.createFile(atPath: logPath, contents: Data(liveLines.utf8))
+
+            let seededTransitions = LockedArray<ChannelTransitionRecord>()
+            let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: logPath, callbackQueue: nil)
+            watcher.onSeededTransitions = { transitions, _ in
+                seededTransitions.append(contentsOf: transitions)
+            }
+            watcher.seedForTesting()
+
+            // Only streaming log.log transitions should be emitted; rotated daily log transitions are excluded
+            #expect(seededTransitions.elements.count == 1)
+            #expect(seededTransitions.elements.first?.toChannelId == "4444")
+
+            // Long title (>120 UTF-16 code units) still resolves via O(1) longTitleKeys guard
+            let longTitle = "스레드 부모 대화방 | " + String(repeating: "긴스레드제목", count: 25)
+            try append("[info] 노티 :: {\"channelId\":\"9002\",\"title\":\"\(longTitle)\"}\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+
+            let truncatedQuery = String(longTitle.prefix(128))
+            #expect(watcher.lookupChannelId(forTitle: truncatedQuery) == "9002")
+        }
+    }
 }

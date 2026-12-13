@@ -368,6 +368,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.logger.log("[app] system woke from sleep; refreshing board and clock")
+                self.startAutoExpireTimer()
                 self.sessionCoordinator.handleDisplayOrSystemWake()
             }
         }
@@ -378,7 +379,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.sessionCoordinator.handleDisplaySleeping()
+                guard let self else { return }
+                self.autoExpireTimer?.invalidate()
+                self.autoExpireTimer = nil
+                self.sessionCoordinator.handleDisplaySleeping()
             }
         }
 
@@ -388,7 +392,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.sessionCoordinator.handleDisplayOrSystemWake()
+                guard let self else { return }
+                self.startAutoExpireTimer()
+                self.sessionCoordinator.handleDisplayOrSystemWake()
             }
         }
 
@@ -619,6 +625,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 self?.sessionCoordinator.handlePauseStateTransition()
             }
         }
+        timer.tolerance = min(5.0, max(0.5, remaining * 0.1))
         RunLoop.main.add(timer, forMode: .common)
         snoozeTimer = timer
     }

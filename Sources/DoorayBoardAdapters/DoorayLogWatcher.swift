@@ -30,7 +30,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         path: logDirPath,
         queue: watchQueue,
         onEvent: { [weak self] in
-            self?.readNewBytes(emitEvents: true)
+            self?.handleFileSystemEvent()
         },
         onOpenFailure: { [weak self] err in
             self?.logger?.log("[dooray-log] unable to open Dooray log dir (errno=\(err)); relying on timer polling")
@@ -40,11 +40,12 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         path: logFilePath,
         queue: watchQueue,
         onEvent: { [weak self] in
-            self?.readNewBytes(emitEvents: true)
+            self?.handleFileSystemEvent()
         }
     )
 
     private var pollToken: (any SchedulerToken)?
+    private var kqueueDebounceWorkItem: DispatchWorkItem?
     private var mappingPersistToken: (any SchedulerToken)?
     private var hasPendingMappingPersist = false
     private var currentInode: UInt64 = 0
@@ -53,6 +54,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private var isRunning = false
     private var isDisplaySleeping = false
     private var isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+    private var isUsingKqueueMode = false
+    private var isSeedingRotatedFile = false
     private var partialDataBuffer = Data()
     private var pendingBlock: PendingBlock?
 
@@ -60,6 +63,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private var titleToChannelId: [String: String] = [:]
     private var normalizedTitleKeys: [String: Set<String>] = [:]
     private var strippedTitleKeys: [String: Set<String>] = [:]
+    private var longTitleKeys: Set<String> = []
     private var channelIdToTitles: [String: Set<String>] = [:]
     private var titleLastSeenAt: [String: Date] = [:]
     private var lastReadAtByChannel: [String: Date] = [:]
@@ -186,6 +190,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
 
     private func stopLocked() {
         isRunning = false
+        kqueueDebounceWorkItem?.cancel()
+        kqueueDebounceWorkItem = nil
         mapLock.lock()
         isAwaitingPostReloadChannelSync = false
         zeroObservedAt = nil
@@ -212,9 +218,13 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         if !info.stripped.isEmpty {
             strippedTitleKeys[info.stripped, default: []].insert(title)
         }
+        if title.utf16.count > 120 {
+            longTitleKeys.insert(title)
+        }
     }
 
     private func unindexTitleKeyLocked(_ title: String) {
+        longTitleKeys.remove(title)
         let norm = ChannelTitleMatcher.normalize(title)
         guard !norm.isEmpty else { return }
         normalizedTitleKeys[norm]?.remove(title)
@@ -263,7 +273,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             }
         }
 
-        if title.utf16.count > 120 || titleToChannelId.keys.contains(where: { $0.utf16.count > 120 }) {
+        if title.utf16.count > 120 || !longTitleKeys.isEmpty {
             return ChannelTitleMatcher.lookupChannelId(
                 forTitle: title,
                 in: titleToChannelId,
@@ -586,7 +596,11 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         guard let fh = FileHandle(forReadingAtPath: path) else {
             return
         }
-        defer { try? fh.close() }
+        isSeedingRotatedFile = true
+        defer {
+            isSeedingRotatedFile = false
+            try? fh.close()
+        }
         pendingBlock = nil
         var buffer = Data()
         let chunkSize = 256 * 1024
@@ -617,11 +631,26 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         pendingBlock = nil
     }
 
+    private func handleFileSystemEvent() {
+        guard isRunning else { return }
+        if kqueueDebounceWorkItem != nil {
+            return
+        }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.isRunning else { return }
+            self.kqueueDebounceWorkItem = nil
+            self.readNewBytes(emitEvents: true)
+        }
+        kqueueDebounceWorkItem = item
+        watchQueue.asyncAfter(deadline: .now() + 0.06, execute: item)
+    }
+
     private func schedulePollTimerLocked() {
         pollToken?.cancel()
         pollToken = nil
         guard isRunning else { return }
         let hasKqueue = dirMonitor.isWatching && fileMonitor.isWatching
+        isUsingKqueueMode = hasKqueue
         if isDisplaySleeping && hasKqueue {
             return
         }
@@ -657,6 +686,10 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             }
             if !fileMonitor.isWatching {
                 fileMonitor.ensureWatching()
+            }
+            let hasKqueue = dirMonitor.isWatching && fileMonitor.isWatching
+            if hasKqueue != isUsingKqueueMode {
+                schedulePollTimerLocked()
             }
         }
 
@@ -837,7 +870,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                         fromTitle: fromTitle,
                         toKnownTitles: toKnownTitles
                     )
-                    if !emitEvents {
+                    if !emitEvents && !isSeedingRotatedFile {
                         recentSeedTransitions.append(transition)
                         if recentSeedTransitions.count > 12 {
                             recentSeedTransitions.removeFirst(recentSeedTransitions.count - 12)

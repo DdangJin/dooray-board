@@ -369,7 +369,6 @@ public final class AppSessionCoordinator {
         case .clearBoard:
             dismissVisible()
         case .undoDismissed:
-            guard mode == .dedicatedBoard else { return }
             undoOrRecallLastDisappeared()
         case .openTopPriorityRoom:
             let (activated, effects) = engine.openTopPriorityCard(optionPressed: false)
@@ -442,6 +441,13 @@ public final class AppSessionCoordinator {
         doorayLogWatcher.setLowPowerMode(isLowPower)
         threadReplyWatcher?.setLowPowerMode(isLowPower)
         overlayCoordinator.refreshAppearance()
+        if !isLowPower {
+            prewarmSummarizerIfEligible()
+            let settings = settingsStore.load()
+            if settings.enableOnDeviceSummary && settings.displayMode == .dedicatedBoard {
+                applyEffects(engine.refreshSummariesForSettingsChange())
+            }
+        }
         logger?.log("[app] low power mode = \(isLowPower)")
     }
 
@@ -643,7 +649,12 @@ public final class AppSessionCoordinator {
 
     public func prewarmSummarizerIfEligible() {
         let settings = settingsStore.load()
-        guard settings.enableOnDeviceSummary, settings.displayMode == .dedicatedBoard else { return }
+        guard settings.enableOnDeviceSummary,
+              settings.displayMode == .dedicatedBoard,
+              !settings.isEffectivelyPaused(at: clock.now(), calendar: calendar.calendar),
+              !(summarizer?.isThrottled ?? false) else {
+            return
+        }
         summarizer?.prewarm()
     }
 

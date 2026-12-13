@@ -43,6 +43,8 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         init(_ value: AnyObject) { self.value = value }
     }
 
+    private struct SummaryTimeoutError: Error {}
+
     private struct ActiveWork {
         let cardId: UUID
         let fingerprint: String
@@ -100,6 +102,10 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
 
     public var isAvailable: Bool {
         availability.isAvailable
+    }
+
+    public var isThrottled: Bool {
+        Self.shouldThrottleInference()
     }
 
     public var availability: SummarizerAvailability {
@@ -163,10 +169,23 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         let maxMessages = compact ? 3 : 6
         let maxBodyChars = compact ? 120 : 220
         let maxAttChars = compact ? 80 : 180
-        let recentChronological = Array(card.messages.prefix(maxMessages).reversed())
+        let rawChronological = Array(card.messages.prefix(maxMessages).reversed())
+        let filteredChronological: [DoorayNotification]
+        if rawChronological.count > 1 {
+            let meaningful = rawChronological.filter { msg in
+                if msg.attachment?.hasContent == true { return true }
+                return !isTrivialAckBody(msg.cleanBody)
+            }
+            filteredChronological = meaningful.isEmpty ? rawChronological : meaningful
+        } else {
+            filteredChronological = rawChronological
+        }
+
+        let isBotCard = (card.highestPriority == .bot)
+        let fallbackSender = isBotCard ? "봇" : "참여자"
         var lines: [String] = ["대화방: \(card.title)", "메시지:"]
-        for msg in recentChronological {
-            let sender = (msg.sender?.isEmpty == false) ? msg.sender! : "참여자"
+        for msg in filteredChronological {
+            let sender = (msg.sender?.isEmpty == false) ? msg.sender! : fallbackSender
             let rawBody = CardSummaryPolicy.sanitizeForPrompt(msg.cleanBody)
             let clippedBody = rawBody.count > maxBodyChars ? String(rawBody.prefix(maxBodyChars - 1)) + "…" : rawBody
             var entry = "- \(sender): \(clippedBody)"
@@ -182,8 +201,25 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             }
             lines.append(entry)
         }
-        lines.append("위 대화를 한국어 한 줄(최대 75자)로 핵심 행동/이슈만 요약하세요.")
+        if isBotCard {
+            lines.append("위 봇/모니터링 알림의 핵심 상태와 대상/오류를 한국어 한 줄(최대 75자)로 요약하세요.")
+        } else {
+            lines.append("위 대화를 한국어 한 줄(최대 75자)로 핵심 행동/이슈만 요약하세요.")
+        }
         return lines.joined(separator: "\n")
+    }
+
+    private static let trivialAckBodies: Set<String> = [
+        "네", "넵", "네네", "ㅇㅇ", "웅", "응", "ok", "okay", "confirmed",
+        "확인", "확인했습니다", "확인했어요", "확인요", "감사합니다", "감사해요", "고맙습니다", "수고하셨습니다"
+    ]
+
+    private static func isTrivialAckBody(_ body: String) -> Bool {
+        let trimmed = body
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters).union(.symbols))
+            .lowercased()
+        guard !trimmed.isEmpty, trimmed.count <= 14 else { return false }
+        return trivialAckBodies.contains(trimmed)
     }
 
     public func summarize(
@@ -390,6 +426,9 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
                 }
             } catch is CancellationError {
                 outcome = .transientSkip
+            } catch is SummaryTimeoutError {
+                self?.logger?.log("[ai] summary timed out")
+                outcome = .failed
             } catch {
                 self?.logger?.log("[ai] summary failed: \(error.localizedDescription)")
                 outcome = .failed
@@ -447,7 +486,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             }
             group.addTask {
                 try await Task.sleep(nanoseconds: nanoseconds)
-                throw CancellationError()
+                throw SummaryTimeoutError()
             }
             guard let first = try await group.next() else {
                 throw CancellationError()

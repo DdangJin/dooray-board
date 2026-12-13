@@ -831,4 +831,79 @@ struct DoorayAttachmentEnricherTests {
             #expect(dupEnricher.readSessionCookieForTesting(host: dupHost) == "secret-token-v2")
         }
     }
+
+    @Test("Milestone 8: case-insensitive matchAttachment and purgeGeneration drops stale cache write")
+    func caseInsensitiveMatchAndPurgeGeneration() async throws {
+        try await withTempDirectoryAsync { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies (host_key, name, value, last_access_utc, creation_utc) VALUES ('.dooray.com', 'SESSION', 'gen-token', 100, 100);")
+            }
+            let baseTime = Date(timeIntervalSince1970: 1_796_270_000)
+            let clock = FakeClock(initialDate: baseTime)
+            let host = "purgegen.dooray.com"
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB,
+                deepLinkResolver: StubDeepLinkResolver(apiHost: host),
+                session: session,
+                clock: clock,
+                scheduler: FakeScheduler(clock: clock),
+                callbackQueue: nil
+            )
+
+            // Case-insensitive match
+            let logsCase: [[String: Any]] = [[
+                "sentAt": baseTime.timeIntervalSince1970 * 1000.0,
+                "text": "Deployment FAILED on PROD-API",
+                "attachments": [["title": "Alert Title", "text": "Service down"]],
+            ]]
+            let ciNotif = DoorayNotification(
+                recId: 99, title: "Ops", subtitle: nil, body: "deployment failed on prod-api",
+                cleanBody: "deployment failed on prod-api", priority: .bot, deliveredDate: baseTime, isTest: false
+            )
+            #expect(enricher.matchAttachment(in: logsCase, for: ciNotif)?.title == "Alert Title")
+
+            // Stale fetch after purgeCachesOnMemoryPressure must NOT repopulate channelLogsCache
+            let fetchCount = LockedBox(0)
+            let sem = DispatchSemaphore(value: 0)
+            let payload = """
+            {"result":{"content":{"hasPrev":false,"logs":[{"id":"1","channelId":"8801","seq":1,"type":0,"sentAt":\(Int64(baseTime.timeIntervalSince1970 * 1000)),"text":"테스트 본문","attachments":[{"title":"구버전 첨부","text":"본문"}]}]}}}
+            """
+            StubURLProtocol.register(host: host) { request in
+                let count = fetchCount.withLock { $0 += 1; return $0 }
+                if count == 1 {
+                    sem.wait()
+                }
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (resp, Data(payload.utf8))
+            }
+            defer { StubURLProtocol.unregister(host: host) }
+
+            let req1Done = LockedBox(false)
+            enricher.fetchRecentChannelLogs(channelId: "8801", limit: 5, bypassLogCache: false) { _ in
+                req1Done.withLock { $0 = true }
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+            enricher.purgeCachesOnMemoryPressure(critical: false)
+            sem.signal()
+            for _ in 0..<60 where !req1Done.value {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+
+            let req2Done = LockedBox(false)
+            enricher.fetchRecentChannelLogs(channelId: "8801", limit: 5, bypassLogCache: false) { _ in
+                req2Done.withLock { $0 = true }
+            }
+            for _ in 0..<60 where !req2Done.value {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            #expect(fetchCount.value == 2)
+        }
+    }
 }

@@ -547,4 +547,85 @@ struct DoorayThreadReplyWatcherTests {
         #expect(secondReply.cleanBody == "두 번째 다른 답글")
         #expect(secondReply.priority == .mention)
     }
+
+    @Test("Milestone 8: disarms idle timer when trackedThreads empty/pruned and keeps OS dupe fallback scoped")
+    func idleTimerDisarmTTLPruneAndScopedOSDupeGuard() throws {
+        let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_796_260_000))
+        let scheduler = FakeScheduler(clock: clock)
+        let settings = InMemorySettingsStore()
+        let logsFetcher = StubLogsFetcher()
+        let watcher = DoorayThreadReplyWatcher(
+            logsFetcher: logsFetcher,
+            settingsStore: settings,
+            memberIdProvider: { "1001" },
+            activeChannelIdProvider: { "32520001" },
+            clock: clock,
+            calendar: StubCalendar(),
+            scheduler: scheduler,
+            callbackQueue: nil,
+            unreadCheckDelay: 1.0,
+            minPollCooldown: 10.0,
+            safetyPollInterval: 60.0,
+            threadTTL: 300.0,
+            initialLowPowerMode: false
+        )
+        let emitted = LockedArray<DoorayNotification>()
+        watcher.onNotifications = { items in
+            for item in items { emitted.append(item) }
+        }
+        watcher.start()
+        defer { watcher.stop() }
+        watcher.flushForTesting()
+
+        // No tracked threads -> safety timer is not active
+        #expect(scheduler.pendingCount == 0)
+
+        let threadA = "55010001"
+        let threadB = "55010002"
+        let t0 = clock.now()
+        logsFetcher.setPage(
+            DoorayChannelLogsPage(
+                entries: [
+                    DoorayChannelLogEntry(id: "m1", channelId: threadB, seq: 1, type: 0, senderId: "1001", senderName: "김개발", sentAt: t0, text: "스레드B 시작", isBotMessage: false, attachment: nil),
+                ],
+                hasPrev: false
+            ),
+            for: threadB
+        )
+        watcher.recordChannelTransition(
+            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadB, fromTitle: "방B", toKnownTitles: []),
+            activeChannelId: "32520001"
+        )
+        watcher.flushForTesting()
+        #expect(scheduler.pendingCount == 1)
+
+        // Short OS text from ANOTHER room ("threadA") must NOT suppress short reply ("확인") in threadB
+        watcher.recordOSNotificationDelivered(
+            channelId: threadA,
+            title: "방A",
+            cleanBody: "확인",
+            deliveredDate: t0.addingTimeInterval(2)
+        )
+        logsFetcher.setPage(
+            DoorayChannelLogsPage(
+                entries: [
+                    DoorayChannelLogEntry(id: "m2", channelId: threadB, seq: 2, type: 0, senderId: "2002", senderName: "박리드", sentAt: t0.addingTimeInterval(3), text: "확인", isBotMessage: false, attachment: nil),
+                ],
+                hasPrev: false
+            ),
+            for: threadB
+        )
+        watcher.recordUnreadCountIncreased(activeChannelId: "32520001")
+        watcher.flushForTesting()
+        scheduler.advance(by: 1.0)
+        watcher.flushForTesting()
+        #expect(emitted.elements.count == 1)
+
+        // Advance past threadTTL (300s) -> next safety poll prunes expired threadB and disarms safety timer
+        clock.advance(by: 350.0)
+        scheduler.advance(by: 60.0)
+        watcher.flushForTesting()
+        #expect(watcher.trackedThreadCountForTesting == 0)
+        #expect(scheduler.pendingCount == 0)
+    }
 }

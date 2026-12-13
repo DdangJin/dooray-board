@@ -600,4 +600,43 @@ struct DeepLinkAndFocusTests {
         }
         #expect(bigMetaResult == .failure(.invalidResponse))
     }
+
+    @Test("Milestone 8: ConsoleLogger.flush and FocusModeWatcher FileEventMonitor detect in-place assertions update")
+    func loggerFlushAndFocusFileMonitor() throws {
+        let logger = ConsoleLogger()
+        logger.log("[test] buffered message")
+        logger.flush()
+
+        try withTempDirectory { dir in
+            let assertionsPath = dir.appendingPathComponent("Assertions.json").path
+            FileManager.default.createFile(atPath: assertionsPath, contents: Data("{\"data\":[]}".utf8))
+
+            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_796_280_000))
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = FocusModeWatcher(
+                dndDirPath: dir.path,
+                assertionsPath: assertionsPath,
+                clock: clock,
+                scheduler: scheduler,
+                callbackQueue: nil
+            )
+            let stateChanges = LockedArray<Bool>()
+            watcher.onFocusStateChanged = { stateChanges.append($0) }
+            watcher.startForTesting()
+            defer { watcher.stop() }
+            watcher.syncForTesting()
+            #expect(!watcher.isFocusActive)
+
+            let activeJSON = """
+            {"data":[{"storeAssertionRecords":[{"assertionDetails":{"assertionDetailsUserVisibleEndDate":\(clock.now().addingTimeInterval(600).timeIntervalSinceReferenceDate)}}]}]}
+            """
+            try Data(activeJSON.utf8).write(to: URL(fileURLWithPath: assertionsPath))
+            let deadline = Date().addingTimeInterval(1.0)
+            while !watcher.isFocusActive && Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+            #expect(watcher.isFocusActive)
+            #expect(stateChanges.elements.contains(true))
+        }
+    }
 }

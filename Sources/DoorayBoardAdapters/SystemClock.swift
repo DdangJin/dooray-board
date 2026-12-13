@@ -140,4 +140,8 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
             osLogger.log("\(safeMessage, privacy: .public)")
         }
     }
+
+    public func flush() {
+        logQueue.sync {}
+    }
 }

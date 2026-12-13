@@ -124,6 +124,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private var inFlightIds: Set<UUID> = []
     private var inFlightByChannel: [String: [(_ logs: [[String: Any]]?, _ hasPrev: Bool, _ didSucceed: Bool) -> Void]] = [:]
     private var channelLogsCache: [String: (logs: [[String: Any]], hasPrev: Bool, fetchedAt: Date)] = [:]
+    private var purgeGeneration: UInt64 = 0
     private var attemptedIds: [UUID] = []
     private var attemptedIdSet: Set<UUID> = []
     private var pendingRetryIds: Set<UUID> = []
@@ -411,6 +412,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
         enrichQueue.async { [weak self] in
             guard let self else { return }
+            self.purgeGeneration &+= 1
             self.channelLogsCache.removeAll()
             if critical {
                 self.pendingRetryIds.removeAll()
@@ -568,13 +570,13 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
         let textMatches = candidates.filter { cand in
             let logText = cand.normalizedText
-            if !logText.isEmpty && !targetClean.isEmpty && logText == targetClean {
+            if !logText.isEmpty && !targetClean.isEmpty && logText.caseInsensitiveCompare(targetClean) == .orderedSame {
                 return true
             }
-            if logText.count >= 3 && normalizedTargetRaw.contains(logText) {
+            if logText.count >= 3 && normalizedTargetRaw.range(of: logText, options: .caseInsensitive) != nil {
                 return true
             }
-            if targetClean.count >= 3 && logText.contains(targetClean) {
+            if targetClean.count >= 3 && logText.range(of: targetClean, options: .caseInsensitive) != nil {
                 return true
             }
             return false
@@ -879,6 +881,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             return
         }
         inFlightByChannel[coalesceKey] = [completion]
+        let generationAtStart = purgeGeneration
 
         fetchChannelLogsAsync(channelId: channelId, limit: limit) { [weak self] data, didSucceed in
             guard let self else { return }
@@ -889,13 +892,13 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 let parsedLogs = decoded?.logs
                 let hasPrev = decoded?.hasPrev ?? false
                 let resolvedSuccess = didSucceed && (parsedLogs != nil)
-                if let parsedLogs {
+                if let parsedLogs, self.purgeGeneration == generationAtStart {
                     if self.channelLogsCache.count > 40 {
                         let cutoff = self.clock.now().addingTimeInterval(-self.channelLogsCacheTTL)
                         self.channelLogsCache = self.channelLogsCache.filter { $0.value.fetchedAt >= cutoff }
                     }
                     self.channelLogsCache[channelId] = (logs: parsedLogs, hasPrev: hasPrev, fetchedAt: self.clock.now())
-                } else if didSucceed && data != nil {
+                } else if didSucceed && data != nil && parsedLogs == nil {
                     self.logger?.log("[enrich] WAPI JSON missing result.content.logs for channel \(channelId)")
                 }
                 for waiter in waiters {

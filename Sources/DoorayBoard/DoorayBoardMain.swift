@@ -207,9 +207,11 @@ struct DoorayBoardMain {
             instanceLock = lock
         case .alreadyRunning:
             logger.log("[app] another instance is already running; exiting")
+            logger.flush()
             exit(0)
         case .failed(let code):
             logger.log("[app] failed to acquire single-instance lock at \(SingleInstanceLock.defaultLockFilePath) (errno=\(code))")
+            logger.flush()
             exit(1)
         }
 
