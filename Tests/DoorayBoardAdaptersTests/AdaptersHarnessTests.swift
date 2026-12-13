@@ -6,8 +6,8 @@ import Testing
 
 @Suite("DoorayBoardAdapters Harness")
 struct AdaptersHarnessTests {
-    @Test("UserDefaultsSettingsStore preserves all 28 keys without touching UserDefaults.standard")
-    func legacy28KeysRoundTrip() {
+    @Test("UserDefaultsSettingsStore preserves all 29 keys without touching UserDefaults.standard")
+    func legacy29KeysRoundTrip() {
         let (suiteName, defaults) = makeIsolatedUserDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -16,13 +16,15 @@ struct AdaptersHarnessTests {
         let wakeDate = Date(timeIntervalSince1970: 1_800_000_000)
         let overrideDate = Date(timeIntervalSince1970: 1_800_003_600)
         let focusOverrideDate = Date(timeIntervalSince1970: 1_800_007_200)
+        let mutedUntilDate = Date(timeIntervalSince1970: 1_800_010_800)
 
         let input = SettingsSnapshot(
             displayMode: .banner,
-            filterMode: .dmAndMentionOnly,
+            filterMode: .humanOnly,
             includeChannelMention: true,
             mentionKeywords: ["@김개발", "긴급"],
             hiddenChannelTitles: ["잡담방", "알림방"],
+            mutedUntilByTitle: ["임시뮤트방": mutedUntilDate],
             cachedTitleToChannelId: ["프로덕션 배포방": "55501"],
             doorayMemberId: "998877",
             targetDisplayName: "DELL U2723QE",
@@ -268,5 +270,52 @@ struct AdaptersHarnessTests {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         #expect(results.withLock { $0["slow-fp"] ?? "unexpected" } == nil)
+    }
+
+    @Test("Milestone 2: AppleIntelligenceSummarizer structured outcome returns actionTag and transientSkip on cancellation/timeout")
+    func summarizerStructuredOutcomeAndTransientSkip() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let summarizer = AppleIntelligenceSummarizer(
+            timeoutSeconds: 0.15,
+            debounceSeconds: 0.0,
+            availabilityOverride: .available,
+            structuredInferencer: { request, _ in
+                if request.fingerprint == "timeout-fp" {
+                    try await Task.sleep(nanoseconds: 500_000_000)
+                }
+                return CardSummaryResult(text: "배포 일정 확인 요청", actionTag: "답장 필요")
+            }
+        )
+
+        let msg = DoorayNotification(
+            recId: 1,
+            title: "릴리즈방",
+            subtitle: nil,
+            body: String(repeating: "가", count: 130),
+            cleanBody: String(repeating: "가", count: 130),
+            priority: .group,
+            deliveredDate: now,
+            isTest: false,
+            channelId: "c-1"
+        )
+        let card = ChannelCard(channelId: "c-1", title: "릴리즈방", messages: [msg])
+
+        let outcomeBox = LockedBox<CardSummaryOutcome?>(nil)
+        summarizer.summarizeWithOutcome(card: card, fingerprint: "ok-fp") { _, _, outcome in
+            outcomeBox.withLock { $0 = outcome }
+        }
+        for _ in 0..<60 where outcomeBox.value == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(outcomeBox.value == .success(CardSummaryResult(text: "배포 일정 확인 요청", actionTag: "답장 필요")))
+
+        let timeoutBox = LockedBox<CardSummaryOutcome?>(nil)
+        summarizer.summarizeWithOutcome(card: card, fingerprint: "timeout-fp") { _, _, outcome in
+            timeoutBox.withLock { $0 = outcome }
+        }
+        for _ in 0..<60 where timeoutBox.value == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(timeoutBox.value == .transientSkip)
     }
 }

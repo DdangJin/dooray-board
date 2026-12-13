@@ -284,6 +284,7 @@ extension BoardEngine {
         defer { lock.unlock() }
 
         guard maxCount > 0 else { return [] }
+        _snapshot.pausedArrivalCount = 0
         let initialSettings = settingsStore.load()
         let candidates = mergedRecentCandidatesLocked(fallbackCandidates: fallbackCandidates, settings: initialSettings)
         guard !candidates.isEmpty else { return [] }
@@ -315,6 +316,15 @@ extension BoardEngine {
             grantReplayGraceLocked(for: prepared)
         }
         return effects
+    }
+
+    @discardableResult
+    public func consumePausedArrivalCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let count = _snapshot.pausedArrivalCount
+        _snapshot.pausedArrivalCount = 0
+        return count
     }
 
     @discardableResult

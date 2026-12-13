@@ -275,7 +275,7 @@ extension BoardEngine {
         fingerprint: String,
         summary: String?
     ) -> [BoardEffect] {
-        applyCardSummary(cardId: cardId, fingerprint: fingerprint, summary: summary, isTransientFailure: false)
+        applyCardSummary(cardId: cardId, fingerprint: fingerprint, summary: summary, actionTag: nil, isTransientFailure: false)
     }
 
     @discardableResult
@@ -283,6 +283,7 @@ extension BoardEngine {
         cardId: UUID,
         fingerprint: String,
         summary: String?,
+        actionTag: String? = nil,
         isTransientFailure: Bool
     ) -> [BoardEffect] {
         lock.lock()
@@ -295,14 +296,18 @@ extension BoardEngine {
 
         if let rawSummary = summary,
            let clean = CardSummaryPolicy.sanitizeSummary(rawSummary) {
-            cacheSummaryLocked(clean, for: fingerprint)
+            let cleanTag = CardSummaryPolicy.sanitizeActionTag(actionTag)
+            cacheSummaryLocked(CardSummaryResult(text: clean, actionTag: cleanTag), for: fingerprint)
             guard settings.enableOnDeviceSummary,
                   let idx,
                   matchesFingerprint else {
                 return []
             }
-            let changed = (_snapshot.cards[idx].summaryText != clean) || _snapshot.cards[idx].isSummarizing
+            let changed = (_snapshot.cards[idx].summaryText != clean)
+                || (_snapshot.cards[idx].summaryActionTag != cleanTag)
+                || _snapshot.cards[idx].isSummarizing
             _snapshot.cards[idx].summaryText = clean
+            _snapshot.cards[idx].summaryActionTag = cleanTag
             _snapshot.cards[idx].isSummarizing = false
             guard changed,
                   settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden else {

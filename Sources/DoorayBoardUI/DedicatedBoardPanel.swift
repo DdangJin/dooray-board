@@ -38,6 +38,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     private let undoToastLabel = NSTextField(labelWithString: "")
     private let undoToastButton: PillActionButton
     private let undoToastWorkItem = WorkItemBox()
+    private var undoToastCustomAction: (() -> Void)?
 
     private weak var standbyView: BoardStandbyView?
     private weak var botTickerView: BotTickerBarView?
@@ -48,6 +49,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var onCardActivate: ((UUID, Bool) -> Void)?
     public var onCardDismiss: ((UUID) -> Void)?
     public var onChannelMute: ((String) -> Void)?
+    public var onChannelMuteTemporarily: ((String, TimeInterval) -> Void)?
     public var onCardTogglePin: ((UUID) -> Void)?
     public var onCardSnooze: ((UUID, TimeInterval) -> Void)?
     public var onWakeSnoozedCard: ((UUID) -> Void)?
@@ -474,9 +476,26 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         ])
     }
 
-    private func showUndoToast(message: String) {
+    public func showCatchUpToast(count: Int, onShowAll: @escaping () -> Void) {
+        guard count > 0 else { return }
+        showUndoToast(
+            message: "일시정지 중 도착한 알림 \(count)건",
+            buttonTitle: "보기",
+            duration: 6.0,
+            customAction: onShowAll
+        )
+    }
+
+    private func showUndoToast(
+        message: String,
+        buttonTitle: String = "되돌리기",
+        duration: TimeInterval = 4.0,
+        customAction: (() -> Void)? = nil
+    ) {
         undoToastWorkItem.cancel()
+        undoToastCustomAction = customAction
         undoToastLabel.stringValue = message
+        undoToastButton.setTitle(buttonTitle)
         undoToastBar.isHidden = false
         if MotionPolicy.shouldReduceMotion(input: motionInputProvider()) || !isVisible {
             undoToastBar.alphaValue = 1.0
@@ -494,15 +513,17 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             }
         }
         undoToastWorkItem.replace(with: dismissItem)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: dismissItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: dismissItem)
     }
 
     private func hideUndoToast(animated: Bool) {
         undoToastWorkItem.cancel()
+        undoToastCustomAction = nil
         guard !undoToastBar.isHidden else { return }
         if !animated || MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
             undoToastBar.alphaValue = 0
             undoToastBar.isHidden = true
+            undoToastButton.setTitle("되돌리기")
             return
         }
         NSAnimationContext.runAnimationGroup({ ctx in
@@ -513,14 +534,20 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             MainActor.assumeIsolated {
                 if self?.undoToastBar.alphaValue == 0 {
                     self?.undoToastBar.isHidden = true
+                    self?.undoToastButton.setTitle("되돌리기")
                 }
             }
         })
     }
 
     private func handleUndoToastTap() {
+        let custom = undoToastCustomAction
         hideUndoToast(animated: false)
-        onUndoDismissed?()
+        if let custom {
+            custom()
+        } else {
+            onUndoDismissed?()
+        }
     }
 
     private func updateAmbientP1Edge() {
@@ -1278,6 +1305,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             },
             onMute: { [weak self] in
                 self?.onChannelMute?(roomTitle)
+            },
+            onMuteTemporarily: { [weak self] duration in
+                self?.onChannelMuteTemporarily?(roomTitle, duration)
             },
             onTogglePin: { [weak self] in
                 self?.onCardTogglePin?(cardId)

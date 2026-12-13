@@ -21,6 +21,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     private let onActivate: (Bool) -> Void
     private let onDismiss: () -> Void
     private let onMute: () -> Void
+    private let onMuteTemporarily: ((TimeInterval) -> Void)?
     private let onTogglePin: () -> Void
     private let onSnooze: ((TimeInterval) -> Void)?
     private let onOpenAttachmentLink: (URL) -> Void
@@ -94,6 +95,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         onActivate: @escaping (Bool) -> Void,
         onDismiss: @escaping () -> Void,
         onMute: @escaping () -> Void,
+        onMuteTemporarily: ((TimeInterval) -> Void)? = nil,
         onTogglePin: @escaping () -> Void,
         onSnooze: ((TimeInterval) -> Void)? = nil,
         onOpenAttachmentLink: @escaping (URL) -> Void,
@@ -115,6 +117,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         self.onActivate = onActivate
         self.onDismiss = onDismiss
         self.onMute = onMute
+        self.onMuteTemporarily = onMuteTemporarily
         self.onTogglePin = onTogglePin
         self.onSnooze = onSnooze
         self.onOpenAttachmentLink = onOpenAttachmentLink
@@ -570,10 +573,18 @@ public final class BoardCardView: AccessibleCardContainerView {
         var verticalViews: [NSView] = [topRow]
 
         if let summary = card.summaryText, !summary.isEmpty {
-            let summaryBox = makeSummaryStripView(summary: summary, isSummarizing: false)
+            let summaryBox = makeSummaryStripView(
+                summary: summary,
+                actionTag: card.summaryActionTag,
+                isSummarizing: false
+            )
             verticalViews.append(summaryBox)
         } else if card.isSummarizing {
-            let summaryBox = makeSummaryStripView(summary: nil, isSummarizing: true)
+            let summaryBox = makeSummaryStripView(
+                summary: nil,
+                actionTag: nil,
+                isSummarizing: true
+            )
             verticalViews.append(summaryBox)
         }
 
@@ -862,7 +873,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         }
     }
 
-    private func makeSummaryStripView(summary: String?, isSummarizing: Bool) -> NSView {
+    private func makeSummaryStripView(summary: String?, actionTag: String? = nil, isSummarizing: Bool) -> NSView {
         let container = NSView()
         container.translatesAutoresizingMaskIntoConstraints = false
         container.wantsLayer = true
@@ -911,8 +922,9 @@ public final class BoardCardView: AccessibleCardContainerView {
             label.maximumNumberOfLines = 2
             label.usesSingleLineMode = false
             label.lineBreakMode = .byTruncatingTail
-            label.toolTip = "✨ AI 요약: \(summary)"
-            label.setAccessibilityLabel("AI 요약: \(summary)")
+            let tagPrefix = actionTag.map { "[\($0)] " } ?? ""
+            label.toolTip = "✨ AI 요약: \(tagPrefix)\(summary)"
+            label.setAccessibilityLabel("AI 요약: \(tagPrefix)\(summary)")
         } else {
             let loadingText = isSummarizing ? "요약 생성 중…" : ""
             label = NSTextField(labelWithString: loadingText)
@@ -929,7 +941,36 @@ public final class BoardCardView: AccessibleCardContainerView {
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         self.summaryLabel = label
 
-        let row = NSStackView(views: [badgePill, label])
+        var stripViews: [NSView] = [badgePill]
+        if let actionTag, !actionTag.isEmpty, !(summary ?? "").isEmpty {
+            let tagPill = NSView()
+            tagPill.translatesAutoresizingMaskIntoConstraints = false
+            tagPill.wantsLayer = true
+            tagPill.layer?.cornerRadius = 5
+            let isUrgentTag = actionTag.contains("장애") || actionTag.contains("승인") || actionTag.contains("답장")
+            let tagColor: NSColor = isUrgentTag ? .systemOrange : .systemTeal
+            tagPill.layer?.backgroundColor = tagColor.withAlphaComponent(highContrast ? 0.36 : 0.24).cgColor
+            tagPill.setContentHuggingPriority(.required, for: .horizontal)
+            tagPill.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+            let tagLabel = NSTextField(labelWithString: actionTag)
+            tagLabel.translatesAutoresizingMaskIntoConstraints = false
+            tagLabel.font = NSFont.systemFont(ofSize: round(10 * CGFloat(fontMultiplier)), weight: .semibold)
+            tagLabel.textColor = tagColor.blended(withFraction: 0.45, of: .white) ?? .white
+            tagLabel.setContentHuggingPriority(.required, for: .horizontal)
+            tagLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+            tagPill.addSubview(tagLabel)
+            NSLayoutConstraint.activate([
+                tagLabel.leadingAnchor.constraint(equalTo: tagPill.leadingAnchor, constant: 6),
+                tagLabel.trailingAnchor.constraint(equalTo: tagPill.trailingAnchor, constant: -6),
+                tagLabel.topAnchor.constraint(equalTo: tagPill.topAnchor, constant: 2),
+                tagLabel.bottomAnchor.constraint(equalTo: tagPill.bottomAnchor, constant: -2),
+            ])
+            stripViews.append(tagPill)
+        }
+        stripViews.append(label)
+
+        let row = NSStackView(views: stripViews)
         row.translatesAutoresizingMaskIntoConstraints = false
         row.orientation = .horizontal
         row.alignment = .top
@@ -1376,6 +1417,22 @@ public final class BoardCardView: AccessibleCardContainerView {
         muteItem.target = self
         menu.addItem(muteItem)
 
+        if let onMuteTemporarily {
+            let muteRoot = NSMenuItem(title: "이 대화방 일시 알림 끄기", action: nil, keyEquivalent: "")
+            let muteSub = NSMenu()
+            let mute1h = NSMenuItem(title: "1시간 동안 알림 끄기", action: #selector(contextMute1Hour), keyEquivalent: "")
+            mute1h.target = self
+            muteSub.addItem(mute1h)
+
+            let mute8h = NSMenuItem(title: "오늘 하루 알림 끄기 (8시간)", action: #selector(contextMuteToday), keyEquivalent: "")
+            mute8h.target = self
+            muteSub.addItem(mute8h)
+
+            muteRoot.submenu = muteSub
+            menu.addItem(muteRoot)
+            _ = onMuteTemporarily
+        }
+
         menu.addItem(.separator())
 
         let dismissItem = NSMenuItem(title: "확인 처리 (닫기)", action: #selector(contextDismissCard), keyEquivalent: "")
@@ -1395,6 +1452,14 @@ public final class BoardCardView: AccessibleCardContainerView {
 
     @objc private func contextMuteChannel() {
         onMute()
+    }
+
+    @objc private func contextMute1Hour() {
+        onMuteTemporarily?(3600)
+    }
+
+    @objc private func contextMuteToday() {
+        onMuteTemporarily?(8 * 3600)
     }
 
     @objc private func contextDismissCard() {

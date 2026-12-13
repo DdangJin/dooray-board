@@ -1112,4 +1112,44 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.engine.snapshot.snoozedCards.count, 0)
         XCTAssertEqual(h.engine.snapshot.cards.count, 1)
     }
+
+    func testTemporaryMuteAndPausedCatchUpCallbackInCoordinator() {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .dedicatedBoard,
+            targetDisplayName: "Offscreen Display",
+            targetDisplayId: 1,
+            isPaused: true
+        ))
+        defer { h.overlay.stop() }
+        h.coordinator.wire()
+
+        var catchUpCounts: [Int] = []
+        h.coordinator.onPausedCatchUpAvailable = { count in
+            catchUpCounts.append(count)
+        }
+
+        let pausedMsg = NotificationClassifier.makeNotification(
+            recId: 800,
+            title: "정지중방",
+            subtitle: nil,
+            body: "이디자인: 확인 부탁",
+            deliveredDate: h.clock.now(),
+            isTest: false,
+            channelId: "ch-paused",
+            rule: MentionRule()
+        )
+        h.coordinator.handleWatcherEvent(.notifications([pausedMsg]))
+        XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 1)
+
+        h.coordinator.togglePause()
+        XCTAssertEqual(catchUpCounts, [1])
+
+        // Temporary mute from coordinator removes visible card and records mutedUntilByTitle
+        h.coordinator.replayAllDisappeared()
+        XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 0)
+        XCTAssertEqual(h.engine.snapshot.cards.count, 1)
+        h.coordinator.muteRoomTemporarily(title: "정지중방", duration: 3600)
+        XCTAssertEqual(h.engine.snapshot.cards.count, 0)
+        XCTAssertNotNil(h.settings.load().mutedUntilByTitle["정지중방"])
+    }
 }

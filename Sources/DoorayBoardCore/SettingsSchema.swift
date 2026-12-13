@@ -24,12 +24,25 @@ public enum DisplayMode: String, CaseIterable, Sendable {
 
 public enum FilterMode: String, CaseIterable, Sendable {
     case priorityAll
+    case humanOnly
     case dmAndMentionOnly
 
     public var displayTitle: String {
         switch self {
         case .priorityAll: return "우선순위 정렬 (전체)"
+        case .humanOnly: return "사람 대화만 (BOT 제외)"
         case .dmAndMentionOnly: return "DM · 멘션만 표시"
+        }
+    }
+
+    public func allows(_ priority: PriorityTier) -> Bool {
+        switch self {
+        case .priorityAll:
+            return true
+        case .humanOnly:
+            return priority != .bot
+        case .dmAndMentionOnly:
+            return priority.isHighPriority
         }
     }
 }
@@ -205,6 +218,7 @@ public enum SettingsKey: String, CaseIterable, Sendable {
     case includeChannelMention
     case mentionKeywords
     case mutedTitles
+    case mutedUntilByTitle
     case cachedTitleToChannelId
     case doorayMemberId
     case targetDisplayName
@@ -247,6 +261,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
     public var mentionKeywords: [String]
     /// Canonical domain name for the legacy `"mutedTitles"` UserDefaults key.
     public var hiddenChannelTitles: Set<String>
+    public var mutedUntilByTitle: [String: Date]
     public var cachedTitleToChannelId: [String: String]
     public var doorayMemberId: String?
     public var targetDisplayName: String?
@@ -281,6 +296,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
         includeChannelMention: Bool = false,
         mentionKeywords: [String] = [],
         hiddenChannelTitles: Set<String> = [],
+        mutedUntilByTitle: [String: Date] = [:],
         cachedTitleToChannelId: [String: String] = [:],
         doorayMemberId: String? = nil,
         targetDisplayName: String? = nil,
@@ -312,6 +328,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
         self.includeChannelMention = includeChannelMention
         self.mentionKeywords = mentionKeywords
         self.hiddenChannelTitles = hiddenChannelTitles
+        self.mutedUntilByTitle = mutedUntilByTitle
         self.cachedTitleToChannelId = cachedTitleToChannelId
         self.doorayMemberId = doorayMemberId
         self.targetDisplayName = targetDisplayName
@@ -418,6 +435,30 @@ public struct SettingsSnapshot: Equatable, Sendable {
         focusSyncOverrideUntil = (syncWithMacOSFocus && isMacOSFocusActive)
             ? now.addingTimeInterval(3600)
             : nil
+    }
+
+    public func isChannelMuted(_ title: String, at now: Date) -> Bool {
+        if hiddenChannelTitles.contains(title) {
+            return true
+        }
+        if let until = mutedUntilByTitle[title], until > now {
+            return true
+        }
+        return false
+    }
+
+    public func activeTemporaryMutes(at now: Date) -> [(title: String, until: Date)] {
+        mutedUntilByTitle
+            .filter { $0.value > now }
+            .map { (title: $0.key, until: $0.value) }
+            .sorted {
+                if $0.until != $1.until { return $0.until < $1.until }
+                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+    }
+
+    public mutating func pruneExpiredTemporaryMutes(at now: Date) {
+        mutedUntilByTitle = mutedUntilByTitle.filter { $0.value > now }
     }
 
     private static func formatHourMinute(_ date: Date, calendar: Calendar) -> String {

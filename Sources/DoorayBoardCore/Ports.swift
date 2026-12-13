@@ -162,6 +162,11 @@ public protocol MessageSummarizerPort: Sendable {
         fingerprint: String,
         completion: @escaping @Sendable (_ cardId: UUID, _ fingerprint: String, _ summary: String?) -> Void
     )
+    func summarizeWithOutcome(
+        card: ChannelCard,
+        fingerprint: String,
+        completion: @escaping @Sendable (_ cardId: UUID, _ fingerprint: String, _ outcome: CardSummaryOutcome) -> Void
+    )
     func cancelSummary(forCardId cardId: UUID)
     func purgeCachesOnMemoryPressure(critical: Bool)
 }
@@ -172,6 +177,20 @@ public extension MessageSummarizerPort {
     }
 
     func prewarm() {}
+
+    func summarizeWithOutcome(
+        card: ChannelCard,
+        fingerprint: String,
+        completion: @escaping @Sendable (_ cardId: UUID, _ fingerprint: String, _ outcome: CardSummaryOutcome) -> Void
+    ) {
+        summarize(card: card, fingerprint: fingerprint) { cardId, fp, text in
+            if let text, let clean = CardSummaryPolicy.sanitizeSummary(text) {
+                completion(cardId, fp, .success(CardSummaryResult(text: clean, actionTag: nil)))
+            } else {
+                completion(cardId, fp, .failed)
+            }
+        }
+    }
 
     func cancelSummary(forCardId cardId: UUID) {}
 }

@@ -66,6 +66,11 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore) {
         ? (settings.pauseStatusText(at: now, calendar: cal) ?? "paused")
         : "active"
 
+    let summarizerAvailability = AppleIntelligenceSummarizer().availability
+    let deepLinkHost = DoorayDeepLinkResolver().apiHost
+    let hasSessionCookie = DoorayAttachmentEnricher().hasSessionCookie(forHost: deepLinkHost)
+    let activeTempMutes = settings.activeTemporaryMutes(at: now)
+
     print("DoorayBoard \(AppConstants.appVersion)")
     print("runningPids: \(pidsText)")
     print("displayStyle: \(settings.displayMode.rawValue)")
@@ -75,6 +80,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore) {
     print("filterMode: \(settings.filterMode.rawValue) (includeChannelMention=\(settings.includeChannelMention))")
     print("mentionKeywordsCount: \(settings.mentionKeywords.count)")
     print("mutedRoomsCount: \(settings.hiddenChannelTitles.count)")
+    print("temporaryMutedRooms: \(activeTempMutes.count)")
     print("pauseState: \(pauseLabel)")
     print("quietHours: \(settings.quietHoursOption.rawValue) (active=\(settings.isQuietHoursActive(at: now, calendar: cal)))")
     print("autoExpire: \(settings.autoExpireOption.displayTitle) (keepP1=\(settings.keepHighPriorityOnAutoExpire))")
@@ -82,9 +88,13 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore) {
     print("focusSync: \(settings.syncWithMacOSFocus) (macOSFocus=\(settings.isMacOSFocusActive))")
     print("hideFromScreenSharing: \(settings.hideFromScreenSharing)")
     print("globalHotKeys: \(settings.enableGlobalHotKeys)")
+    print("hotKeysEnabled: \(settings.enableGlobalHotKeys)")
     print("lowPowerMode: \(ProcessInfo.processInfo.isLowPowerModeEnabled)")
     print("playSoundOnHighPriority: \(settings.playSoundOnHighPriority)")
-    print("onDeviceSummary: \(settings.enableOnDeviceSummary) (available=\(AppleIntelligenceSummarizer().isAvailable))")
+    print("onDeviceSummary: \(settings.enableOnDeviceSummary) (available=\(summarizerAvailability.isAvailable))")
+    print("summarizerDetail: \(summarizerAvailability.userDescription)")
+    print("wapiHost: \(deepLinkHost == nil ? "missing" : "configured")")
+    print("sessionCookie: \(hasSessionCookie ? "present" : "missing")")
     let loginManager = ServiceManagementLoginItemManager()
     print("launchAtLogin: \(loginManager.status.rawValue) (legacyLaunchAgent=\(loginManager.legacyLaunchAgentPath != nil))")
     print("usernotedReadOnly: \(userNotedStatus)")

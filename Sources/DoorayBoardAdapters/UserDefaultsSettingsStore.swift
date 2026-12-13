@@ -103,6 +103,21 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         let hiddenChannelTitles = Set(defaults.stringArray(forKey: SettingsKey.mutedTitles.rawValue) ?? [])
+        let mutedUntilByTitle: [String: Date] = {
+            guard let rawDict = defaults.dictionary(forKey: SettingsKey.mutedUntilByTitle.rawValue) else {
+                return [:]
+            }
+            var parsed: [String: Date] = [:]
+            for (title, rawVal) in rawDict {
+                if let num = rawVal as? NSNumber {
+                    let ts = num.doubleValue
+                    if ts > 0 {
+                        parsed[title] = Date(timeIntervalSince1970: ts)
+                    }
+                }
+            }
+            return parsed
+        }()
         let cachedTitleToChannelId = (defaults.dictionary(forKey: SettingsKey.cachedTitleToChannelId.rawValue) as? [String: String]) ?? [:]
         let doorayMemberId = defaults.string(forKey: SettingsKey.doorayMemberId.rawValue)
 
@@ -154,6 +169,7 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             includeChannelMention: includeChannelMention,
             mentionKeywords: mentionKeywords,
             hiddenChannelTitles: hiddenChannelTitles,
+            mutedUntilByTitle: mutedUntilByTitle,
             cachedTitleToChannelId: cachedTitleToChannelId,
             doorayMemberId: doorayMemberId,
             targetDisplayName: targetDisplayName,
@@ -203,6 +219,10 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         }
         if previous == nil || previous?.hiddenChannelTitles != snapshot.hiddenChannelTitles {
             defaults.set(Array(snapshot.hiddenChannelTitles).sorted(), forKey: SettingsKey.mutedTitles.rawValue)
+        }
+        if previous == nil || previous?.mutedUntilByTitle != snapshot.mutedUntilByTitle {
+            let encoded = snapshot.mutedUntilByTitle.mapValues { $0.timeIntervalSince1970 }
+            defaults.set(encoded, forKey: SettingsKey.mutedUntilByTitle.rawValue)
         }
         if previous == nil || previous?.cachedTitleToChannelId != snapshot.cachedTitleToChannelId {
             defaults.set(snapshot.cachedTitleToChannelId, forKey: SettingsKey.cachedTitleToChannelId.rawValue)

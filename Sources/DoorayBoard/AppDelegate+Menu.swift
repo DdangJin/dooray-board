@@ -237,6 +237,7 @@ extension AppDelegate {
             snoozedCards: snapshot.snoozedCards.sorted { $0.wakeAt < $1.wakeAt },
             recentTitles: engine.recentTitles,
             visibleCount: engine.visibleCount,
+            pausedArrivalCount: snapshot.pausedArrivalCount,
             hasPinnedCards: snapshot.cards.contains(where: { $0.isPinned }),
             hasUnpinnedCards: snapshot.cards.contains(where: { !$0.isPinned }),
             isSummarizerAvailable: summarizerAvailability.isAvailable,
@@ -304,6 +305,9 @@ extension AppDelegate {
         }
         callbacks.onWakeAllSnoozed = { [weak self] in
             self?.performControlAction { self?.sessionCoordinator.wakeAllSnoozed() }
+        }
+        callbacks.onShowPausedArrivals = { [weak self] in
+            self?.performControlAction { self?.sessionCoordinator.showPausedArrivals() }
         }
         callbacks.onSelectDisplayMode = { [weak self] mode in
             self?.performControlAction { self?.sessionCoordinator.selectDisplayMode(mode) }

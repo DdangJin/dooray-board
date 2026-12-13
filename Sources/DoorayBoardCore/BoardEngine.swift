@@ -73,7 +73,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var countedHandledMessageOrder: [UUID] = []
     var attachmentCache: [UUID: NotificationAttachment] = [:]
     var attachmentCacheOrder: [UUID] = []
-    var summaryCache: [String: String] = [:]
+    var summaryCache: [String: CardSummaryResult] = [:]
     var summaryCacheOrder: [String] = []
     var inFlightSummaryFingerprints: Set<String> = []
     var failedSummaryFingerprints: Set<String> = []
@@ -252,7 +252,39 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         _snapshot.isBoardHidden = settings.isBoardHidden
 
         if !bypassFilter && settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) {
-            logger?.log("[app] paused; ignoring \(notifications.count) notification(s)")
+            var recordedCount = 0
+            for raw in notifications {
+                recordRecentTitleLocked(raw.title)
+                var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
+                recordChannelTypeObservationLocked(item)
+                item = applyLearnedNonDMClassificationLocked(item)
+                if item.attachment == nil, let cachedAtt = attachmentCache[item.id] {
+                    item.attachment = cachedAtt
+                } else if let att = item.attachment {
+                    cacheAttachmentLocked(att, for: item.id)
+                }
+                if isChannelMutedLocked(item.title, settings: settings, now: now) {
+                    continue
+                }
+                if !settings.filterMode.allows(item.priority) {
+                    continue
+                }
+                if let readSyncWatcher,
+                   readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate) {
+                    if recordInRecentHistory {
+                        recordRecentNotificationLocked(item, insertAtFront: true)
+                    }
+                    continue
+                }
+                if recordInRecentHistory {
+                    recordRecentNotificationLocked(item, insertAtFront: true)
+                    recordedCount += 1
+                }
+            }
+            if recordedCount > 0 {
+                _snapshot.pausedArrivalCount += recordedCount
+            }
+            logger?.log("[app] paused; archived \(recordedCount)/\(notifications.count) notification(s) for catch-up")
             return []
         }
 
@@ -295,11 +327,11 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             }
 
             if !bypassFilter {
-                if isTitleHiddenLocked(item.title, in: settings.hiddenChannelTitles) {
+                if isChannelMutedLocked(item.title, settings: settings, now: now) {
                     logger?.log("[board] muted title='\(item.title)'; skipping")
                     continue
                 }
-                if settings.filterMode == .dmAndMentionOnly && !item.priority.isHighPriority {
+                if !settings.filterMode.allows(item.priority) {
                     if canQueueForMentionPromotionLocked(item, settings: settings),
                        let chId = item.channelId {
                         enqueuePendingEnrichmentLocked(item)
@@ -352,7 +384,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
         guard acceptedCount > 0 else {
             if boardDirty {
-                if settings.filterMode == .dmAndMentionOnly {
+                if settings.filterMode != .priorityAll {
                     effects.append(contentsOf: applyFilterChangesLocked())
                 } else {
                     sortAndCapCardsLocked()
@@ -367,7 +399,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         }
 
         bannerNotifications.removeAll()
-        if boardDirty && settings.filterMode == .dmAndMentionOnly {
+        if boardDirty && settings.filterMode != .priorityAll {
             _ = applyFilterChangesLocked()
         } else {
             sortAndCapCardsLocked()
@@ -423,11 +455,11 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             }
 
             if !bypassFilter {
-                if isTitleHiddenLocked(item.title, in: settings.hiddenChannelTitles) {
+                if isChannelMutedLocked(item.title, settings: settings, now: now) {
                     logger?.log("[toast] muted title='\(item.title)'; skipping")
                     continue
                 }
-                if settings.filterMode == .dmAndMentionOnly && !item.priority.isHighPriority {
+                if !settings.filterMode.allows(item.priority) {
                     if canQueueForMentionPromotionLocked(item, settings: settings),
                        let chId = item.channelId {
                         enqueuePendingEnrichmentLocked(item)
@@ -479,10 +511,10 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             effects.append(.requestAttachmentEnrichment(notification: reqItem, channelId: chId))
         }
         if !updatedBannerNotifications.isEmpty {
-            if settings.filterMode == .dmAndMentionOnly {
+            if settings.filterMode != .priorityAll {
                 let updatedIds = Set(updatedBannerNotifications.map(\.id))
-                let removed = bannerNotifications.filter { updatedIds.contains($0.id) && !$0.priority.isHighPriority && !$0.isTest }
-                bannerNotifications.removeAll { updatedIds.contains($0.id) && !$0.priority.isHighPriority && !$0.isTest }
+                let removed = bannerNotifications.filter { updatedIds.contains($0.id) && !settings.filterMode.allows($0.priority) && !$0.isTest }
+                bannerNotifications.removeAll { updatedIds.contains($0.id) && !settings.filterMode.allows($0.priority) && !$0.isTest }
                 for r in removed {
                     effects.append(.dismissBanner(r.id))
                 }
@@ -620,6 +652,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             recordHandledMessagesLocked(bannerNotifications)
             bannerNotifications.removeAll()
         }
+        _snapshot.pausedArrivalCount = 0
         effects.append(contentsOf: [
             .dismissAllBanners,
             .scheduleNextSnoozeWake(at: nil),

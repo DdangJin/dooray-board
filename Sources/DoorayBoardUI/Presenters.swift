@@ -59,6 +59,7 @@ public struct DefaultBoardPresenter: BoardPresenterProtocol {
                 unreadCount: card.messages.count,
                 accessibilityLabel: Self.cardAccessibilitySummary(for: card),
                 summaryText: card.summaryText,
+                summaryActionTag: card.summaryActionTag,
                 isSummarizing: card.isSummarizing
             )
             if hasNonBotOrPinned && !card.isPinned && card.highestPriority == .bot {

@@ -17,6 +17,7 @@ public struct BoardSnapshot: Equatable, Sendable {
     public var isBoardHidden: Bool
     public var isScreenLocked: Bool
     public var isDisplaySleeping: Bool
+    public var pausedArrivalCount: Int
 
     public init(
         cards: [ChannelCard] = [],
@@ -32,7 +33,8 @@ public struct BoardSnapshot: Equatable, Sendable {
         displayMode: DisplayMode = .dedicatedBoard,
         isBoardHidden: Bool = false,
         isScreenLocked: Bool = false,
-        isDisplaySleeping: Bool = false
+        isDisplaySleeping: Bool = false,
+        pausedArrivalCount: Int = 0
     ) {
         self.cards = cards
         self.snoozedCards = snoozedCards
@@ -48,6 +50,7 @@ public struct BoardSnapshot: Equatable, Sendable {
         self.isBoardHidden = isBoardHidden
         self.isScreenLocked = isScreenLocked
         self.isDisplaySleeping = isDisplaySleeping
+        self.pausedArrivalCount = pausedArrivalCount
     }
 
     public func isRoomVisible(for notification: DoorayNotification) -> Bool {

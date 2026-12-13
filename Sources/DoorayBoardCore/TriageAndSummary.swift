@@ -70,6 +70,22 @@ public enum SummarizerAvailability: Equatable, Sendable {
     }
 }
 
+public struct CardSummaryResult: Equatable, Sendable {
+    public let text: String
+    public let actionTag: String?
+
+    public init(text: String, actionTag: String? = nil) {
+        self.text = text
+        self.actionTag = actionTag
+    }
+}
+
+public enum CardSummaryOutcome: Equatable, Sendable {
+    case success(CardSummaryResult)
+    case transientSkip
+    case failed
+}
+
 public enum CardSummaryPolicy {
     public static let minMessageCount = 3
     public static let minMultiMessageCombinedLength = 60
@@ -167,5 +183,20 @@ public enum CardSummaryPolicy {
             return String(trimmed.prefix(maxSummaryLength - 1)) + "…"
         }
         return trimmed
+    }
+
+    public static func sanitizeActionTag(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let cleaned = sanitizeForPrompt(raw)
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters).union(.symbols))
+        guard !cleaned.isEmpty else { return nil }
+        let lower = cleaned.lowercased()
+        if lower == "없음" || lower == "none" || lower == "n/a" || lower == "null" {
+            return nil
+        }
+        if cleaned.count > 14 {
+            return String(cleaned.prefix(14)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return cleaned
     }
 }

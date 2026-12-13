@@ -1301,4 +1301,52 @@ struct BoardEngineTests {
         }.first
         #expect(renderedCard?.highestPriority != .dm)
     }
+
+    @Test("Milestone 2: humanOnly filter, temporary room mute + expiry, paused catch-up recording, and summary actionTag")
+    func milestone2HumanOnlyTempMutePausedCatchUpAndActionTag() {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .humanOnly, enableOnDeviceSummary: true))
+
+        // 1. humanOnly filters out .bot while keeping .group, .dm, .mention
+        let botMsg = makeNotif(recId: 2001, title: "CI Alerts", body: "GitHub Bot: passed", deliveredDate: h.clock.now(), channelId: "ch-bot")
+        let grpMsg = makeNotif(recId: 2002, title: "개발팀", body: "박리드: 배포 완료", deliveredDate: h.clock.now().addingTimeInterval(1), channelId: "ch-grp")
+        let dmMsg = makeNotif(recId: 2003, title: "이디자인", body: "잠시 확인 부탁", deliveredDate: h.clock.now().addingTimeInterval(2), channelId: "ch-dm")
+        _ = h.engine.showBatch([botMsg, grpMsg, dmMsg])
+        #expect(h.engine.snapshot.cards.map(\.title) == ["이디자인", "개발팀"])
+
+        // 2. Temporary mute removes card & blocks arrivals until expiry
+        _ = h.engine.muteChannelTemporarily(title: "개발팀", duration: 3600)
+        #expect(h.engine.snapshot.cards.map(\.title) == ["이디자인"])
+        let mutedArrival = makeNotif(recId: 2004, title: "개발팀", body: "박리드: 추가 알림", deliveredDate: h.clock.now().addingTimeInterval(5), channelId: "ch-grp")
+        _ = h.engine.show(mutedArrival)
+        #expect(h.engine.snapshot.cards.map(\.title) == ["이디자인"])
+
+        h.clock.advance(by: 3601)
+        _ = h.engine.pruneExpiredNotifications()
+        #expect(h.store.load().mutedUntilByTitle.isEmpty)
+        let unmutedArrival = makeNotif(recId: 2005, title: "개발팀", body: "박리드: 다시 알림", deliveredDate: h.clock.now(), channelId: "ch-grp")
+        _ = h.engine.show(unmutedArrival)
+        #expect(h.engine.snapshot.cards.contains(where: { $0.title == "개발팀" }))
+
+        // 3. Paused state records non-muted notifications in recentNotifications & increments pausedArrivalCount
+        _ = h.store.update { $0.isPaused = true }
+        let pausedMsg = makeNotif(recId: 2006, title: "긴급방", body: "김개발: 장애 발생", deliveredDate: h.clock.now().addingTimeInterval(10), channelId: "ch-p")
+        let pausedEffects = h.engine.show(pausedMsg)
+        #expect(pausedEffects.isEmpty)
+        #expect(h.engine.snapshot.pausedArrivalCount == 1)
+        #expect(h.engine.snapshot.recentNotifications.contains(where: { $0.id == pausedMsg.id }))
+
+        // 4. summaryActionTag is stored & sanitized onto ChannelCard
+        _ = h.store.update { $0.isPaused = false }
+        let longBody = "김개발: " + String(repeating: "API 응답 지연 원인 분석 및 핫픽스 배포 승인 요청드립니다. ", count: 5)
+        let longNotif = makeNotif(recId: 2007, title: "장애대응방", body: longBody, deliveredDate: h.clock.now().addingTimeInterval(20), channelId: "ch-sum")
+        let sumEffects = h.engine.show(longNotif)
+        let req = sumEffects.compactMap { eff -> (UUID, String)? in
+            if case .requestCardSummary(let c, let fp) = eff { return (c.id, fp) }
+            return nil
+        }.first!
+        _ = h.engine.applyCardSummary(cardId: req.0, fingerprint: req.1, summary: "API 지연 핫픽스 승인 필요", actionTag: "승인 요청", isTransientFailure: false)
+        let sumCard = h.engine.snapshot.cards.first(where: { $0.id == req.0 })
+        #expect(sumCard?.summaryText == "API 지연 핫픽스 승인 필요")
+        #expect(sumCard?.summaryActionTag == "승인 요청")
+    }
 }

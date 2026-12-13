@@ -4,22 +4,43 @@ import Foundation
 import FoundationModels
 #endif
 
+#if canImport(FoundationModels)
+@available(macOS 26.0, *)
+@Generable
+private struct GeneratedCardSummary {
+    @Guide(description: "핵심 업무 내용이나 이슈를 한국어 한 문장(최대 75자)으로 객관적이고 간결하게 요약")
+    var summary: String
+
+    @Guide(description: "가장 적절한 행동 태그 1개(답장 필요, 확인 요청, 승인 요청, 장애 대응, 일정 공유, 참고 중 택 1, 해당 없으면 빈 문자열)")
+    var actionTag: String
+}
+#endif
+
 /// Optional on-device summarization backed by Apple Intelligence (`FoundationModels`) on macOS 26+.
 /// Uses a priority-ordered single-worker queue, 15s inference timeout, Low Power / thermal guards,
-/// context-window compact-prompt retry, and per-card cancellation.
+/// structured `@Generable` output with action tags, standby session prewarming, and per-card cancellation.
 public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecked Sendable {
     public struct InferenceRequest: Sendable {
         public let cardId: UUID
         public let fingerprint: String
+        public let card: ChannelCard
         public let prompt: String
         public let compactPrompt: String
+        public let isBotAlert: Bool
         public let priority: PriorityTier
     }
 
     private struct PendingEntry {
-        let request: InferenceRequest
+        let card: ChannelCard
+        let fingerprint: String
         let enqueuedAt: Date
-        let completion: @Sendable (_ cardId: UUID, _ fingerprint: String, _ summary: String?) -> Void
+        let readyAt: Date
+        let completion: @Sendable (_ cardId: UUID, _ fingerprint: String, _ outcome: CardSummaryOutcome) -> Void
+    }
+
+    private final class StandbySessionBox: @unchecked Sendable {
+        let value: AnyObject
+        init(_ value: AnyObject) { self.value = value }
     }
 
     private struct ActiveWork {
@@ -29,35 +50,48 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         var cancelled: Bool = false
     }
 
-    private static let inferenceInstructions =
-        "사내 업무 메신저 대화 알림의 핵심 업무 내용을 한국어 1~2문장(최대 90자)으로 객관적이고 간결하게 요약하세요. 마크다운이나 머리말 없이 요약 문장만 출력하세요."
+    private static let humanInstructions =
+        "사내 업무 메신저 대화의 핵심 업무 내용과 필요한 행동을 한국어로 객관적이고 간결하게 요약하세요. 마크다운이나 머리말 없이 요약만 작성하세요."
+    private static let botInstructions =
+        "사내 업무 알림·봇·모니터링 메시지의 핵심 상태, 대상, 오류/작업 결과를 한국어로 객관적이고 간결하게 요약하세요. 마크다운이나 머리말 없이 요약만 작성하세요."
 
     private let logger: (any LoggerPort)?
     private let lock = NSLock()
     private let timeoutSeconds: TimeInterval
+    private let debounceSeconds: TimeInterval
     private let overrideAvailability: SummarizerAvailability?
     private let customInferencer: (@Sendable (InferenceRequest, Bool) async throws -> String?)?
+    private let structuredInferencer: (@Sendable (InferenceRequest, Bool) async throws -> CardSummaryResult?)?
     private var pendingQueue: [PendingEntry] = []
     private var activeWork: ActiveWork?
-    private var didPrewarm = false
+    private var debounceWorkItem: DispatchWorkItem?
+    private var recentCardSummaryAt: [UUID: Date] = [:]
+    private var standbySessionObj: AnyObject?
+    private var isPrewarming = false
 
     public init(logger: (any LoggerPort)? = nil) {
         self.logger = logger
         self.timeoutSeconds = 15.0
+        self.debounceSeconds = 4.0
         self.overrideAvailability = nil
         self.customInferencer = nil
+        self.structuredInferencer = nil
     }
 
     public init(
         logger: (any LoggerPort)? = nil,
         timeoutSeconds: TimeInterval = 15.0,
+        debounceSeconds: TimeInterval = 0.0,
         availabilityOverride: SummarizerAvailability? = nil,
-        inferencer: (@Sendable (InferenceRequest, Bool) async throws -> String?)? = nil
+        inferencer: (@Sendable (InferenceRequest, Bool) async throws -> String?)? = nil,
+        structuredInferencer: (@Sendable (InferenceRequest, Bool) async throws -> CardSummaryResult?)? = nil
     ) {
         self.logger = logger
         self.timeoutSeconds = max(0.05, timeoutSeconds)
+        self.debounceSeconds = max(0.0, debounceSeconds)
         self.overrideAvailability = availabilityOverride
         self.customInferencer = inferencer
+        self.structuredInferencer = structuredInferencer
     }
 
     deinit {
@@ -99,16 +133,23 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
     public func prewarm() {
         guard availability.isAvailable, !Self.shouldThrottleInference() else { return }
         #if canImport(FoundationModels)
-        if #available(macOS 26.0, *), customInferencer == nil {
+        if #available(macOS 26.0, *), customInferencer == nil, structuredInferencer == nil {
             let shouldStart = lock.withLock { () -> Bool in
-                guard !didPrewarm else { return false }
-                didPrewarm = true
+                guard standbySessionObj == nil, !isPrewarming else { return false }
+                isPrewarming = true
                 return true
             }
             guard shouldStart else { return }
-            Task(priority: .background) {
-                let session = LanguageModelSession(instructions: Self.inferenceInstructions)
-                session.prewarm()
+            Task(priority: .background) { [weak self] in
+                let session = LanguageModelSession(instructions: Self.humanInstructions)
+                session.prewarm(promptPrefix: Prompt("대화방:"))
+                guard let self else { return }
+                self.lock.withLock {
+                    self.isPrewarming = false
+                    if self.standbySessionObj == nil {
+                        self.standbySessionObj = session
+                    }
+                }
             }
         }
         #endif
@@ -141,7 +182,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             }
             lines.append(entry)
         }
-        lines.append("위 대화를 한국어 한 줄(최대 90자)로 핵심 행동/이슈만 요약하세요.")
+        lines.append("위 대화를 한국어 한 줄(최대 75자)로 핵심 행동/이슈만 요약하세요.")
         return lines.joined(separator: "\n")
     }
 
@@ -150,24 +191,32 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         fingerprint: String,
         completion: @escaping @Sendable (_ cardId: UUID, _ fingerprint: String, _ summary: String?) -> Void
     ) {
+        summarizeWithOutcome(card: card, fingerprint: fingerprint) { cardId, fp, outcome in
+            switch outcome {
+            case .success(let res):
+                completion(cardId, fp, res.text)
+            case .transientSkip, .failed:
+                completion(cardId, fp, nil)
+            }
+        }
+    }
+
+    public func summarizeWithOutcome(
+        card: ChannelCard,
+        fingerprint: String,
+        completion: @escaping @Sendable (_ cardId: UUID, _ fingerprint: String, _ outcome: CardSummaryOutcome) -> Void
+    ) {
         let cardId = card.id
         guard availability.isAvailable else {
-            completion(cardId, fingerprint, nil)
+            completion(cardId, fingerprint, .transientSkip)
             return
         }
-        if Self.shouldThrottleInference() && customInferencer == nil {
-            completion(cardId, fingerprint, nil)
+        if Self.shouldThrottleInference() && customInferencer == nil && structuredInferencer == nil {
+            completion(cardId, fingerprint, .transientSkip)
             return
         }
 
-        let request = InferenceRequest(
-            cardId: cardId,
-            fingerprint: fingerprint,
-            prompt: Self.buildPrompt(for: card, compact: false),
-            compactPrompt: Self.buildPrompt(for: card, compact: true),
-            priority: card.highestPriority
-        )
-
+        let now = Date()
         var superseded: [PendingEntry] = []
         var taskToCancel: Task<Void, Never>?
 
@@ -180,30 +229,47 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             activeWork?.cancelled = true
             taskToCancel = active.task
         }
-        if pendingQueue.contains(where: { $0.request.cardId == cardId && $0.request.fingerprint == fingerprint }) {
+        if pendingQueue.contains(where: { $0.card.id == cardId && $0.fingerprint == fingerprint }) {
             lock.unlock()
             return
         }
         pendingQueue.removeAll { entry in
-            if entry.request.cardId == cardId {
+            if entry.card.id == cardId {
                 superseded.append(entry)
                 return true
             }
             return false
         }
-        pendingQueue.append(PendingEntry(request: request, enqueuedAt: Date(), completion: completion))
+
+        let isBurstUpdate = debounceSeconds > 0
+            && (recentCardSummaryAt[cardId].map { now.timeIntervalSince($0) < debounceSeconds * 2.0 } ?? false)
+        let readyAt = isBurstUpdate ? now.addingTimeInterval(debounceSeconds) : now
+        recentCardSummaryAt[cardId] = now
+        if recentCardSummaryAt.count > 100 {
+            recentCardSummaryAt = recentCardSummaryAt.filter { now.timeIntervalSince($0.value) < 600 }
+        }
+
+        pendingQueue.append(
+            PendingEntry(
+                card: card,
+                fingerprint: fingerprint,
+                enqueuedAt: now,
+                readyAt: readyAt,
+                completion: completion
+            )
+        )
         pendingQueue.sort { lhs, rhs in
-            if lhs.request.priority != rhs.request.priority {
-                return lhs.request.priority < rhs.request.priority
+            if lhs.card.highestPriority != rhs.card.highestPriority {
+                return lhs.card.highestPriority < rhs.card.highestPriority
             }
             return lhs.enqueuedAt < rhs.enqueuedAt
         }
-        startNextIfIdleLocked()
+        startNextIfIdleLocked(now: now)
         lock.unlock()
 
         taskToCancel?.cancel()
         for entry in superseded {
-            entry.completion(entry.request.cardId, entry.request.fingerprint, nil)
+            entry.completion(entry.card.id, entry.fingerprint, .transientSkip)
         }
     }
 
@@ -213,7 +279,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
 
         lock.lock()
         pendingQueue.removeAll { entry in
-            if entry.request.cardId == cardId {
+            if entry.card.id == cardId {
                 cancelledPending.append(entry)
                 return true
             }
@@ -227,27 +293,34 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
 
         activeTaskToCancel?.cancel()
         for entry in cancelledPending {
-            entry.completion(entry.request.cardId, entry.request.fingerprint, nil)
+            entry.completion(entry.card.id, entry.fingerprint, .transientSkip)
         }
     }
 
     public func purgeCachesOnMemoryPressure(critical: Bool) {
-        guard critical else { return }
         var droppedPending: [PendingEntry] = []
         var activeTaskToCancel: Task<Void, Never>?
+        var debounceToCancel: DispatchWorkItem?
 
         lock.lock()
-        droppedPending = pendingQueue
-        pendingQueue.removeAll()
-        if let active = activeWork {
-            activeWork?.cancelled = true
-            activeTaskToCancel = active.task
+        standbySessionObj = nil
+        if critical {
+            droppedPending = pendingQueue
+            pendingQueue.removeAll()
+            recentCardSummaryAt.removeAll()
+            debounceToCancel = debounceWorkItem
+            debounceWorkItem = nil
+            if let active = activeWork {
+                activeWork?.cancelled = true
+                activeTaskToCancel = active.task
+            }
         }
         lock.unlock()
 
+        debounceToCancel?.cancel()
         activeTaskToCancel?.cancel()
         for entry in droppedPending {
-            entry.completion(entry.request.cardId, entry.request.fingerprint, nil)
+            entry.completion(entry.card.id, entry.fingerprint, .transientSkip)
         }
     }
 
@@ -260,44 +333,108 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         return thermal == .serious || thermal == .critical
     }
 
-    private func startNextIfIdleLocked() {
-        guard activeWork == nil, !pendingQueue.isEmpty else { return }
-        let next = pendingQueue.removeFirst()
+    private func startNextIfIdleLocked(now: Date = Date()) {
+        guard activeWork == nil, !pendingQueue.isEmpty else {
+            if activeWork == nil && pendingQueue.isEmpty {
+                debounceWorkItem?.cancel()
+                debounceWorkItem = nil
+            }
+            return
+        }
+        guard let readyIdx = pendingQueue.firstIndex(where: { $0.readyAt <= now }) else {
+            if let earliestReady = pendingQueue.map(\.readyAt).min() {
+                scheduleDebounceWakeLocked(at: earliestReady, now: now)
+            }
+            return
+        }
+        debounceWorkItem?.cancel()
+        debounceWorkItem = nil
+
+        let next = pendingQueue.remove(at: readyIdx)
         let timeoutNs = UInt64(max(0.05, timeoutSeconds) * 1_000_000_000)
         let custom = customInferencer
+        let structured = structuredInferencer
+        let isBotAlert = (next.card.highestPriority == .bot)
+        let takenStandby = (!isBotAlert && custom == nil && structured == nil) ? takeStandbySessionLocked() : nil
 
         let task = Task(priority: .utility) { [weak self] in
-            var resolved: String?
+            let request = InferenceRequest(
+                cardId: next.card.id,
+                fingerprint: next.fingerprint,
+                card: next.card,
+                prompt: Self.buildPrompt(for: next.card, compact: false),
+                compactPrompt: (custom != nil || structured != nil) ? Self.buildPrompt(for: next.card, compact: true) : "",
+                isBotAlert: isBotAlert,
+                priority: next.card.highestPriority
+            )
+
+            var outcome: CardSummaryOutcome = .failed
             do {
-                let raw = try await Self.runWithTimeout(nanoseconds: timeoutNs) {
-                    if let custom {
-                        return try await custom(next.request, false)
+                let rawResult = try await Self.runWithTimeout(nanoseconds: timeoutNs) {
+                    if let structured {
+                        return try await structured(request, false)
                     }
-                    return try await Self.runOnDeviceInference(request: next.request)
+                    if let custom {
+                        let text = try await custom(request, false)
+                        return text.map { CardSummaryResult(text: $0, actionTag: nil) }
+                    }
+                    return try await Self.runOnDeviceInference(request: request, prewarmedSessionObj: takenStandby)
                 }
-                if let raw, !Task.isCancelled {
-                    resolved = CardSummaryPolicy.sanitizeSummary(raw)
+                if Task.isCancelled {
+                    outcome = .transientSkip
+                } else if let rawResult, let cleanText = CardSummaryPolicy.sanitizeSummary(rawResult.text) {
+                    let cleanTag = CardSummaryPolicy.sanitizeActionTag(rawResult.actionTag)
+                    outcome = .success(CardSummaryResult(text: cleanText, actionTag: cleanTag))
+                } else {
+                    outcome = .failed
                 }
             } catch is CancellationError {
-                resolved = nil
+                outcome = .transientSkip
             } catch {
                 self?.logger?.log("[ai] summary failed: \(error.localizedDescription)")
-                resolved = nil
+                outcome = .failed
             }
 
             guard let self else {
-                next.completion(next.request.cardId, next.request.fingerprint, nil)
+                next.completion(next.card.id, next.fingerprint, .transientSkip)
                 return
             }
+            var shouldReplenishStandby = false
             let wasCancelled: Bool = self.lock.withLock {
-                let cancelled = (self.activeWork?.fingerprint == next.request.fingerprint && self.activeWork?.cancelled == true)
+                let cancelled = (self.activeWork?.fingerprint == next.fingerprint && self.activeWork?.cancelled == true)
                 self.activeWork = nil
-                self.startNextIfIdleLocked()
+                self.startNextIfIdleLocked(now: Date())
+                if self.activeWork == nil && self.pendingQueue.isEmpty && self.standbySessionObj == nil {
+                    shouldReplenishStandby = true
+                }
                 return cancelled
             }
-            next.completion(next.request.cardId, next.request.fingerprint, wasCancelled ? nil : resolved)
+            if shouldReplenishStandby {
+                self.prewarm()
+            }
+            next.completion(next.card.id, next.fingerprint, wasCancelled ? .transientSkip : outcome)
         }
-        activeWork = ActiveWork(cardId: next.request.cardId, fingerprint: next.request.fingerprint, task: task)
+        activeWork = ActiveWork(cardId: next.card.id, fingerprint: next.fingerprint, task: task)
+    }
+
+    private func scheduleDebounceWakeLocked(at targetDate: Date, now: Date) {
+        debounceWorkItem?.cancel()
+        let delay = max(0.05, targetDate.timeIntervalSince(now))
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            self.debounceWorkItem = nil
+            self.startNextIfIdleLocked(now: Date())
+            self.lock.unlock()
+        }
+        debounceWorkItem = item
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func takeStandbySessionLocked() -> StandbySessionBox? {
+        let session = standbySessionObj
+        standbySessionObj = nil
+        return session.map { StandbySessionBox($0) }
     }
 
     private static func runWithTimeout<T: Sendable>(
@@ -320,22 +457,47 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         }
     }
 
-    private static func runOnDeviceInference(request: InferenceRequest) async throws -> String? {
+    private static func runOnDeviceInference(
+        request: InferenceRequest,
+        prewarmedSessionObj: StandbySessionBox?
+    ) async throws -> CardSummaryResult? {
         #if canImport(FoundationModels)
         if #available(macOS 26.0, *) {
-            let options = GenerationOptions(temperature: 0.2, maximumResponseTokens: 120)
+            let instructions = request.isBotAlert ? Self.botInstructions : Self.humanInstructions
+            let options = GenerationOptions(temperature: 0.2, maximumResponseTokens: 140)
             do {
-                let session = LanguageModelSession(instructions: Self.inferenceInstructions)
-                let response = try await session.respond(to: request.prompt, options: options)
-                return response.content
+                let session: LanguageModelSession
+                if let reused = prewarmedSessionObj?.value as? LanguageModelSession {
+                    session = reused
+                } else {
+                    session = LanguageModelSession(instructions: instructions)
+                }
+                let response = try await session.respond(
+                    to: request.prompt,
+                    generating: GeneratedCardSummary.self,
+                    options: options
+                )
+                return CardSummaryResult(
+                    text: response.content.summary,
+                    actionTag: response.content.actionTag
+                )
             } catch LanguageModelSession.GenerationError.exceededContextWindowSize {
-                guard !Task.isCancelled else { return nil }
-                let compactSession = LanguageModelSession(instructions: Self.inferenceInstructions)
-                let compactResponse = try await compactSession.respond(to: request.compactPrompt, options: options)
-                return compactResponse.content
+                guard !Task.isCancelled else { throw CancellationError() }
+                let compactPrompt = Self.buildPrompt(for: request.card, compact: true)
+                let compactSession = LanguageModelSession(instructions: instructions)
+                let compactResponse = try await compactSession.respond(
+                    to: compactPrompt,
+                    generating: GeneratedCardSummary.self,
+                    options: options
+                )
+                return CardSummaryResult(
+                    text: compactResponse.content.summary,
+                    actionTag: compactResponse.content.actionTag
+                )
             }
         }
         #endif
+        _ = prewarmedSessionObj
         return nil
     }
 }

@@ -202,6 +202,7 @@ public struct ChannelCard: Equatable, Sendable, Identifiable {
     public var messages: [DoorayNotification]
     public var isPinned: Bool
     public var summaryText: String?
+    public var summaryActionTag: String?
     public var isSummarizing: Bool
     public var overflowMessageCount: Int
 
@@ -232,6 +233,7 @@ public struct ChannelCard: Equatable, Sendable, Identifiable {
         messages: [DoorayNotification],
         isPinned: Bool = false,
         summaryText: String? = nil,
+        summaryActionTag: String? = nil,
         isSummarizing: Bool = false,
         overflowMessageCount: Int = 0
     ) {
@@ -241,6 +243,7 @@ public struct ChannelCard: Equatable, Sendable, Identifiable {
         self.messages = messages
         self.isPinned = isPinned
         self.summaryText = summaryText
+        self.summaryActionTag = summaryActionTag
         self.isSummarizing = isSummarizing
         self.overflowMessageCount = max(0, overflowMessageCount)
     }

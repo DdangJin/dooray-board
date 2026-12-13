@@ -13,6 +13,19 @@ extension BoardEngine {
         return hiddenTitles.contains { ChannelTitleMatcher.titlesMatch($0, title) }
     }
 
+    func isChannelMutedLocked(_ title: String, settings: SettingsSnapshot, now: Date) -> Bool {
+        if isTitleHiddenLocked(title, in: settings.hiddenChannelTitles) {
+            return true
+        }
+        guard !settings.mutedUntilByTitle.isEmpty else { return false }
+        for (mutedTitle, until) in settings.mutedUntilByTitle where until > now {
+            if mutedTitle == title || ChannelTitleMatcher.titlesMatch(mutedTitle, title) {
+                return true
+            }
+        }
+        return false
+    }
+
     func recordFailedSummaryLocked(_ fingerprint: String) {
         guard !failedSummaryFingerprints.contains(fingerprint) else { return }
         if failedSummaryFingerprints.count >= 100, !failedSummaryFingerprintOrder.isEmpty {
@@ -69,9 +82,9 @@ extension BoardEngine {
         attachmentCacheOrder.append(notificationId)
     }
 
-    func cacheSummaryLocked(_ summary: String, for fingerprint: String) {
+    func cacheSummaryLocked(_ result: CardSummaryResult, for fingerprint: String) {
         if summaryCache[fingerprint] != nil {
-            summaryCache[fingerprint] = summary
+            summaryCache[fingerprint] = result
             summaryCacheOrder.removeAll { $0 == fingerprint }
             summaryCacheOrder.append(fingerprint)
             return
@@ -80,7 +93,7 @@ extension BoardEngine {
             let oldest = summaryCacheOrder.removeFirst()
             summaryCache.removeValue(forKey: oldest)
         }
-        summaryCache[fingerprint] = summary
+        summaryCache[fingerprint] = result
         summaryCacheOrder.append(fingerprint)
     }
 
@@ -93,9 +106,10 @@ extension BoardEngine {
         guard settings.enableOnDeviceSummary else {
             for i in _snapshot.cards.indices {
                 let before = _snapshot.cards[i]
-                if before.summaryText != nil || before.isSummarizing {
+                if before.summaryText != nil || before.summaryActionTag != nil || before.isSummarizing {
                     cancelInFlightSummaryIfNeededLocked(for: before, to: &effects)
                     _snapshot.cards[i].summaryText = nil
+                    _snapshot.cards[i].summaryActionTag = nil
                     _snapshot.cards[i].isSummarizing = false
                     changedAny = true
                 } else {
@@ -107,8 +121,9 @@ extension BoardEngine {
 
         for i in _snapshot.cards.indices {
             guard CardSummaryPolicy.shouldSummarize(_snapshot.cards[i]) else {
-                if _snapshot.cards[i].summaryText != nil || _snapshot.cards[i].isSummarizing {
+                if _snapshot.cards[i].summaryText != nil || _snapshot.cards[i].summaryActionTag != nil || _snapshot.cards[i].isSummarizing {
                     _snapshot.cards[i].summaryText = nil
+                    _snapshot.cards[i].summaryActionTag = nil
                     _snapshot.cards[i].isSummarizing = false
                     changedAny = true
                 }
@@ -116,14 +131,18 @@ extension BoardEngine {
             }
             let fp = CardSummaryPolicy.fingerprint(for: _snapshot.cards[i])
             if let cached = summaryCache[fp] {
-                if _snapshot.cards[i].summaryText != cached || _snapshot.cards[i].isSummarizing {
-                    _snapshot.cards[i].summaryText = cached
+                if _snapshot.cards[i].summaryText != cached.text
+                    || _snapshot.cards[i].summaryActionTag != cached.actionTag
+                    || _snapshot.cards[i].isSummarizing {
+                    _snapshot.cards[i].summaryText = cached.text
+                    _snapshot.cards[i].summaryActionTag = cached.actionTag
                     _snapshot.cards[i].isSummarizing = false
                     changedAny = true
                 }
             } else {
-                if _snapshot.cards[i].summaryText != nil {
+                if _snapshot.cards[i].summaryText != nil || _snapshot.cards[i].summaryActionTag != nil {
                     _snapshot.cards[i].summaryText = nil
+                    _snapshot.cards[i].summaryActionTag = nil
                     changedAny = true
                 }
                 if !inFlightSummaryFingerprints.contains(fp) && !failedSummaryFingerprints.contains(fp) {
@@ -202,8 +221,8 @@ extension BoardEngine {
                 item.attachment = cachedAtt
             }
             item = reclassifyNotification(item, rule: settings.mentionRule)
-            if isTitleHiddenLocked(item.title, in: settings.hiddenChannelTitles) { continue }
-            if settings.filterMode == .dmAndMentionOnly && !item.priority.isHighPriority { continue }
+            if isChannelMutedLocked(item.title, settings: settings, now: clock.now()) { continue }
+            if !settings.filterMode.allows(item.priority) { continue }
 
             let alreadyExists = _snapshot.recentNotifications.contains { existing in
                 existing.id == item.id || (item.recId > 0 && existing.recId == item.recId)
@@ -360,6 +379,7 @@ extension BoardEngine {
                 }
             }
             _snapshot.cards[existingIdx].summaryText = nil
+            _snapshot.cards[existingIdx].summaryActionTag = nil
             _snapshot.cards[existingIdx].isSummarizing = false
             return (_snapshot.cards[existingIdx].id, _snapshot.cards[existingIdx].messages.count)
         } else {
@@ -452,6 +472,7 @@ extension BoardEngine {
             target.title = newestTitle
         }
         target.summaryText = nil
+        target.summaryActionTag = nil
         target.isSummarizing = false
     }
 
@@ -694,6 +715,7 @@ extension BoardEngine {
             }
             if cardChanged {
                 _snapshot.cards[cIdx].summaryText = nil
+                _snapshot.cards[cIdx].summaryActionTag = nil
                 _snapshot.cards[cIdx].isSummarizing = false
                 boardDirty = true
             }

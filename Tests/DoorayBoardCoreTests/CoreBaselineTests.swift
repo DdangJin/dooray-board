@@ -4,9 +4,35 @@ import Testing
 
 @Suite("DoorayBoardCore Baseline")
 struct CoreBaselineTests {
-    @Test("All 28 persisted UserDefaults keys are enumerated")
+    @Test("All 29 persisted UserDefaults keys are enumerated")
     func settingsKeyCount() {
-        #expect(SettingsKey.allCases.count == 28)
+        #expect(SettingsKey.allCases.count == 29)
+    }
+
+    @Test("FilterMode.allows and temporary mutedUntilByTitle behave accurately")
+    func filterModeAndTemporaryMutes() {
+        #expect(FilterMode.priorityAll.allows(.bot))
+        #expect(FilterMode.humanOnly.allows(.group))
+        #expect(!FilterMode.humanOnly.allows(.bot))
+        #expect(FilterMode.dmAndMentionOnly.allows(.dm))
+        #expect(!FilterMode.dmAndMentionOnly.allows(.group))
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var settings = SettingsSnapshot(
+            hiddenChannelTitles: ["영구숨김방"],
+            mutedUntilByTitle: [
+                "임시뮤트방": now.addingTimeInterval(600),
+                "만료뮤트방": now.addingTimeInterval(-10),
+            ]
+        )
+        #expect(settings.isChannelMuted("영구숨김방", at: now))
+        #expect(settings.isChannelMuted("임시뮤트방", at: now))
+        #expect(!settings.isChannelMuted("만료뮤트방", at: now))
+        #expect(settings.activeTemporaryMutes(at: now).map(\.title) == ["임시뮤트방"])
+
+        settings.pruneExpiredTemporaryMutes(at: now)
+        #expect(settings.mutedUntilByTitle.count == 1)
+        #expect(settings.mutedUntilByTitle["만료뮤트방"] == nil)
     }
 
     @Test("Legacy fullScreen displayStyle maps cleanly to dedicatedBoard")

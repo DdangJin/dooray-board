@@ -47,6 +47,7 @@ public struct BoardCardViewState: Equatable, Sendable, Identifiable {
     public let unreadCount: Int
     public let accessibilityLabel: String
     public let summaryText: String?
+    public let summaryActionTag: String?
     public let isSummarizing: Bool
 
     public init(
@@ -62,6 +63,7 @@ public struct BoardCardViewState: Equatable, Sendable, Identifiable {
         unreadCount: Int,
         accessibilityLabel: String,
         summaryText: String? = nil,
+        summaryActionTag: String? = nil,
         isSummarizing: Bool = false
     ) {
         self.id = id
@@ -76,6 +78,7 @@ public struct BoardCardViewState: Equatable, Sendable, Identifiable {
         self.unreadCount = unreadCount
         self.accessibilityLabel = accessibilityLabel
         self.summaryText = summaryText
+        self.summaryActionTag = summaryActionTag
         self.isSummarizing = isSummarizing
     }
 }

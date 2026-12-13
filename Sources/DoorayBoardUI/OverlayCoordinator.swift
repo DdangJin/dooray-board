@@ -33,6 +33,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public var onCardActivate: ((UUID, Bool) -> Void)?
     public var onCardDismiss: ((UUID) -> Void)?
     public var onChannelMute: ((String) -> Void)?
+    public var onChannelMuteTemporarily: ((String, TimeInterval) -> Void)?
     public var onCardTogglePin: ((UUID) -> Void)?
     public var onCardSnooze: ((UUID, TimeInterval) -> Void)?
     public var onWakeSnoozedCard: ((UUID) -> Void)?
@@ -48,6 +49,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public var onResetFilterToAll: (() -> Void)?
     public var onPauseStateTransition: (() -> Void)?
     public var onUndoDismissed: (() -> Void)?
+    public var onShowCatchUpArrivals: (() -> Void)?
     public var onClearAll: (() -> Void)?
 
     public var activeBannerCount: Int { activeBanners.count }
@@ -173,6 +175,13 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         boardPanel?.refreshPauseState(settings: settingsProvider())
     }
 
+    public func showCatchUpToast(count: Int) {
+        guard count > 0 else { return }
+        boardPanel?.showCatchUpToast(count: count) { [weak self] in
+            self?.onShowCatchUpArrivals?()
+        }
+    }
+
     public func refreshBoardIfEligible() {
         renderBoardIfEligible(latestSnapshot)
     }
@@ -292,6 +301,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         panel.onCardActivate = { [weak self] id, opt in self?.onCardActivate?(id, opt) }
         panel.onCardDismiss = { [weak self] id in self?.onCardDismiss?(id) }
         panel.onChannelMute = { [weak self] title in self?.onChannelMute?(title) }
+        panel.onChannelMuteTemporarily = { [weak self] title, dur in self?.onChannelMuteTemporarily?(title, dur) }
         panel.onCardTogglePin = { [weak self] id in self?.onCardTogglePin?(id) }
         panel.onCardSnooze = { [weak self] id, dur in self?.onCardSnooze?(id, dur) }
         panel.onWakeSnoozedCard = { [weak self] id in self?.onWakeSnoozedCard?(id) }

@@ -48,6 +48,7 @@ public struct QuickControlState: Sendable {
     public var snoozedCards: [SnoozedCard]
     public var recentTitles: [String]
     public var visibleCount: Int
+    public var pausedArrivalCount: Int
     public var hasPinnedCards: Bool
     public var hasUnpinnedCards: Bool
     public var isSummarizerAvailable: Bool
@@ -70,6 +71,7 @@ public struct QuickControlState: Sendable {
         snoozedCards: [SnoozedCard],
         recentTitles: [String],
         visibleCount: Int,
+        pausedArrivalCount: Int = 0,
         hasPinnedCards: Bool,
         hasUnpinnedCards: Bool,
         isSummarizerAvailable: Bool,
@@ -91,6 +93,7 @@ public struct QuickControlState: Sendable {
         self.snoozedCards = snoozedCards
         self.recentTitles = recentTitles
         self.visibleCount = visibleCount
+        self.pausedArrivalCount = pausedArrivalCount
         self.hasPinnedCards = hasPinnedCards
         self.hasUnpinnedCards = hasUnpinnedCards
         self.isSummarizerAvailable = isSummarizerAvailable
@@ -119,6 +122,7 @@ public struct QuickControlCallbacks {
     public var onRestoreLastDismissed: () -> Void = {}
     public var onWakeSnoozedCard: (UUID) -> Void = { _ in }
     public var onWakeAllSnoozed: () -> Void = {}
+    public var onShowPausedArrivals: () -> Void = {}
     public var onSelectDisplayMode: (DisplayMode) -> Void = { _ in }
     public var onSelectFontScale: (FontScaleOption) -> Void = { _ in }
     public var onSelectDuration: (Double) -> Void = { _ in }
@@ -316,6 +320,10 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
         if state.resolvedDisplay == nil, !state.displays.isEmpty {
             rootStack.addArrangedSubview(buildDisconnectedDisplayNotice(state: state))
+        }
+
+        if state.pausedArrivalCount > 0 {
+            rootStack.addArrangedSubview(buildPausedCatchUpNotice(count: state.pausedArrivalCount))
         }
 
         if !state.highPriorityItems.isEmpty {
@@ -661,6 +669,54 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         return box
     }
 
+    private func buildPausedCatchUpNotice(count: Int) -> NSView {
+        let box = NSView()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.wantsLayer = true
+        box.layer?.cornerRadius = 9
+        box.layer?.cornerCurve = .continuous
+        box.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.16).cgColor
+        box.layer?.borderWidth = 1.0
+        box.layer?.borderColor = NSColor.systemBlue.withAlphaComponent(0.36).cgColor
+
+        let lbl = NSTextField(labelWithString: "일시정지 중 도착한 알림 \(count)건")
+        lbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        lbl.textColor = NSColor.systemBlue.blended(withFraction: 0.45, of: .white) ?? .white
+        lbl.lineBreakMode = .byTruncatingTail
+        lbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let showBtn = PillActionButton(
+            title: "보기",
+            fontSize: 10.5,
+            height: 22,
+            horizontalPadding: 8,
+            cornerRadius: 7,
+            baseAlpha: 0.22,
+            hoverAlpha: 0.36,
+            borderAlpha: 0.36,
+            toolTip: "일시정지 중 도착한 알림을 보드에서 바로 확인합니다",
+            onTap: { [weak self] in
+                self?.dismiss()
+                self?.callbacks.onShowPausedArrivals()
+            }
+        )
+
+        let row = NSStackView(views: [lbl, showBtn])
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 6
+        box.addSubview(row)
+
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 10),
+            row.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -8),
+            row.topAnchor.constraint(equalTo: box.topAnchor, constant: 6),
+            row.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -6),
+        ])
+        return box
+    }
+
     private func buildHighPrioritySection(state: QuickControlState, increaseContrast: Bool) -> NSView {
         let box = NSStackView()
         box.translatesAutoresizingMaskIntoConstraints = false
@@ -731,17 +787,23 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             }
         )
 
-        let isFocusFilter = (state.settings.filterMode == .dmAndMentionOnly)
+        let currentFilter = state.settings.filterMode
+        let isFiltered = (currentFilter != .priorityAll)
+        let filterSubtitle: String = switch currentFilter {
+        case .priorityAll: "전체 알림 표시"
+        case .humanOnly: "켜짐 · 사람 대화만"
+        case .dmAndMentionOnly: "켜짐 · P1만 표시"
+        }
         let filterTile = QuickControlTile(
-            title: "DM·멘션 집중",
-            subtitle: isFocusFilter ? "켜짐 · P1만 표시" : "전체 알림 표시",
+            title: currentFilter == .humanOnly ? "사람 대화만" : "DM·멘션 집중",
+            subtitle: filterSubtitle,
             symbolName: "line.3.horizontal.decrease.circle.fill",
-            isActive: isFocusFilter,
+            isActive: isFiltered,
             accentColor: .systemIndigo,
             increaseContrast: increaseContrast,
             toolTip: "1:1 DM과 @멘션만 보드에 표시합니다",
             onTap: { [weak self] in
-                self?.callbacks.onSelectFilterMode(isFocusFilter ? .priorityAll : .dmAndMentionOnly)
+                self?.callbacks.onSelectFilterMode(isFiltered ? .priorityAll : .dmAndMentionOnly)
             }
         )
 

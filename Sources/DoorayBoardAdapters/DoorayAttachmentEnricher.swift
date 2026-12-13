@@ -462,6 +462,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         readSessionCookie(forHost: host)
     }
 
+    public func hasSessionCookie(forHost rawHost: String?) -> Bool {
+        readSessionCookie(forHost: rawHost) != nil
+    }
+
     public func extractAttachment(from log: [String: Any]) -> NotificationAttachment? {
         guard let attachments = log["attachments"] as? [[String: Any]] else { return nil }
         var firstValid: NotificationAttachment?

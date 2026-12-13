@@ -90,6 +90,7 @@ extension BoardEngine {
             if delta > 0 {
                 cancelInFlightSummaryIfNeededLocked(for: beforeCard, to: &effects)
                 _snapshot.cards[idx].summaryText = nil
+                _snapshot.cards[idx].summaryActionTag = nil
                 _snapshot.cards[idx].isSummarizing = false
                 _snapshot.cards[idx].overflowMessageCount = 0
             }
@@ -159,7 +160,47 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
 
-        _ = settingsStore.update { $0.hiddenChannelTitles.insert(title) }
+        _ = settingsStore.update { settings in
+            settings.hiddenChannelTitles.insert(title)
+            settings.mutedUntilByTitle.removeValue(forKey: title)
+        }
+        return removeMutedChannelStateLocked(title: title)
+    }
+
+    @discardableResult
+    public func muteChannelTemporarily(title: String, duration: TimeInterval) -> [BoardEffect] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let until = clock.now().addingTimeInterval(max(60, duration))
+        _ = settingsStore.update { settings in
+            settings.mutedUntilByTitle[title] = until
+        }
+        return removeMutedChannelStateLocked(title: title)
+    }
+
+    @discardableResult
+    public func unmuteTemporaryChannel(title: String) -> [BoardEffect] {
+        lock.lock()
+        defer { lock.unlock() }
+        _ = settingsStore.update { settings in
+            settings.mutedUntilByTitle.removeValue(forKey: title)
+        }
+        return []
+    }
+
+    @discardableResult
+    public func unmuteAllChannels() -> [BoardEffect] {
+        lock.lock()
+        defer { lock.unlock() }
+        _ = settingsStore.update { settings in
+            settings.hiddenChannelTitles.removeAll()
+            settings.mutedUntilByTitle.removeAll()
+        }
+        return []
+    }
+
+    private func removeMutedChannelStateLocked(title: String) -> [BoardEffect] {
         var effects: [BoardEffect] = []
         for card in _snapshot.cards where ChannelTitleMatcher.titlesMatch(card.title, title) {
             cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
@@ -210,7 +251,7 @@ extension BoardEngine {
         let settings = settingsStore.load()
         var effects: [BoardEffect] = []
 
-        if settings.filterMode == .dmAndMentionOnly {
+        if settings.filterMode != .priorityAll {
             var filtered: [ChannelCard] = []
             var removedOriginals: [ChannelCard] = []
             for var card in _snapshot.cards {
@@ -220,10 +261,11 @@ extension BoardEngine {
                 }
                 let original = card
                 let beforeCount = card.messages.count
-                card.messages.removeAll { !$0.priority.isHighPriority && !$0.isTest }
+                card.messages.removeAll { !settings.filterMode.allows($0.priority) && !$0.isTest }
                 if card.messages.count != beforeCount {
                     cancelInFlightSummaryIfNeededLocked(for: original, to: &effects)
                     card.summaryText = nil
+                    card.summaryActionTag = nil
                     card.isSummarizing = false
                     card.overflowMessageCount = 0
                 }
@@ -246,7 +288,7 @@ extension BoardEngine {
                     continue
                 }
                 let beforeCount = entry.card.messages.count
-                entry.card.messages.removeAll { !$0.priority.isHighPriority && !$0.isTest }
+                entry.card.messages.removeAll { !settings.filterMode.allows($0.priority) && !$0.isTest }
                 if entry.card.messages.count != beforeCount {
                     snoozedChanged = true
                 }
@@ -260,9 +302,9 @@ extension BoardEngine {
                 effects.append(.scheduleNextSnoozeWake(at: nextWake))
             }
 
-            let removedBanners = bannerNotifications.filter { !$0.priority.isHighPriority && !$0.isTest }
+            let removedBanners = bannerNotifications.filter { !settings.filterMode.allows($0.priority) && !$0.isTest }
             if !removedBanners.isEmpty {
-                bannerNotifications.removeAll { !$0.priority.isHighPriority && !$0.isTest }
+                bannerNotifications.removeAll { !settings.filterMode.allows($0.priority) && !$0.isTest }
                 for removedBanner in removedBanners {
                     effects.append(.dismissBanner(removedBanner.id))
                 }
@@ -341,7 +383,10 @@ extension BoardEngine {
     func pruneExpiredNotificationsLocked() -> [BoardEffect] {
         let now = clock.now()
         let rolledOver = rolloverDailyCountIfNeededLocked(now: now)
-        let settings = settingsStore.load()
+        var settings = settingsStore.load()
+        if settings.mutedUntilByTitle.values.contains(where: { $0 <= now }) {
+            settings = settingsStore.update { $0.pruneExpiredTemporaryMutes(at: now) }
+        }
         let expireOpt = settings.autoExpireOption
         guard expireOpt != .off else {
             if rolledOver && settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
@@ -370,6 +415,7 @@ extension BoardEngine {
             if delta > 0 {
                 cancelInFlightSummaryIfNeededLocked(for: originalCard, to: &effects)
                 _snapshot.cards[idx].summaryText = nil
+                _snapshot.cards[idx].summaryActionTag = nil
                 _snapshot.cards[idx].isSummarizing = false
                 _snapshot.cards[idx].overflowMessageCount = 0
             }

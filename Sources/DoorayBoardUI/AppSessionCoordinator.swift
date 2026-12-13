@@ -26,6 +26,7 @@ public final class AppSessionCoordinator {
     public var onOpenSettingsMenu: ((NSView) -> Void)?
     public var onPromptCustomDisplay: (() -> Void)?
     public var onUpdateStatusChanged: ((AppUpdateStatus) -> Void)?
+    public var onPausedCatchUpAvailable: ((Int) -> Void)?
 
     public private(set) var lastEffectivePauseState: Bool = false
     public private(set) var updateStatus: AppUpdateStatus = .idle
@@ -65,6 +66,7 @@ public final class AppSessionCoordinator {
         self.hotKeyManager = hotKeyManager
         self.engine = engine
         self.overlayCoordinator = overlayCoordinator
+        self.lastEffectivePauseState = settingsStore.load().isEffectivelyPaused(at: clock.now(), calendar: calendar.calendar)
     }
 
     nonisolated private static func dispatchToMain(_ block: @escaping @MainActor @Sendable () -> Void) {
@@ -82,6 +84,7 @@ public final class AppSessionCoordinator {
     }
 
     public func wire() {
+        self.lastEffectivePauseState = settingsStore.load().isEffectivelyPaused(at: clock.now(), calendar: calendar.calendar)
         engine.onScheduledEffects = { [weak self] effects in
             Self.dispatchToMain { [weak self] in
                 self?.applyEffects(effects)
@@ -107,6 +110,9 @@ public final class AppSessionCoordinator {
         overlayCoordinator.onChannelMute = { [weak self] title in
             guard let self else { return }
             self.applyEffects(self.engine.hideChannel(title: title))
+        }
+        overlayCoordinator.onChannelMuteTemporarily = { [weak self] title, duration in
+            self?.muteRoomTemporarily(title: title, duration: duration)
         }
         overlayCoordinator.onCardTogglePin = { [weak self] id in
             guard let self else { return }
@@ -158,6 +164,9 @@ public final class AppSessionCoordinator {
         }
         overlayCoordinator.onUndoDismissed = { [weak self] in
             self?.undoOrRecallLastDisappeared()
+        }
+        overlayCoordinator.onShowCatchUpArrivals = { [weak self] in
+            self?.showPausedArrivals()
         }
         overlayCoordinator.onClearAll = { [weak self] in
             self?.dismissVisible()
@@ -241,11 +250,37 @@ public final class AppSessionCoordinator {
         if let summarizer, summarizerAvailable, !queuedSummaries.isEmpty {
             applyEffects(engine.markCardsSummarizing(summaryRequestsToMark))
             for item in queuedSummaries {
-                summarizer.summarize(card: item.card, fingerprint: item.fingerprint) { [weak self] cardId, fp, summary in
+                summarizer.summarizeWithOutcome(card: item.card, fingerprint: item.fingerprint) { [weak self] cardId, fp, outcome in
                     DispatchQueue.main.async { [weak self] in
                         MainActor.assumeIsolated {
                             guard let self else { return }
-                            let summaryEffects = self.engine.applyCardSummary(cardId: cardId, fingerprint: fp, summary: summary)
+                            let summaryEffects: [BoardEffect]
+                            switch outcome {
+                            case .success(let res):
+                                summaryEffects = self.engine.applyCardSummary(
+                                    cardId: cardId,
+                                    fingerprint: fp,
+                                    summary: res.text,
+                                    actionTag: res.actionTag,
+                                    isTransientFailure: false
+                                )
+                            case .transientSkip:
+                                summaryEffects = self.engine.applyCardSummary(
+                                    cardId: cardId,
+                                    fingerprint: fp,
+                                    summary: nil,
+                                    actionTag: nil,
+                                    isTransientFailure: true
+                                )
+                            case .failed:
+                                summaryEffects = self.engine.applyCardSummary(
+                                    cardId: cardId,
+                                    fingerprint: fp,
+                                    summary: nil,
+                                    actionTag: nil,
+                                    isTransientFailure: false
+                                )
+                            }
                             self.applyEffects(summaryEffects)
                         }
                     }
@@ -445,9 +480,14 @@ public final class AppSessionCoordinator {
             }
         }
         let effectivePaused = updated.isEffectivelyPaused(at: now, calendar: cal)
+        let wasEffectivelyPaused = lastEffectivePauseState
         lastEffectivePauseState = effectivePaused
         if !effectivePaused {
             applyEffects(engine.wakeDueSnoozedCards())
+            if wasEffectivelyPaused && engine.snapshot.pausedArrivalCount > 0 {
+                let count = engine.snapshot.pausedArrivalCount
+                onPausedCatchUpAvailable?(count)
+            }
         }
         onRescheduleSnoozeTimer?()
         onStatusIconNeedsUpdate?()
@@ -693,6 +733,16 @@ public final class AppSessionCoordinator {
         applyEffects(engine.wakeAllSnoozedCards())
     }
 
+    public func showPausedArrivals() {
+        let count = engine.consumePausedArrivalCount()
+        unhideBoardIfNeeded()
+        applyEffects([.renderBoard(engine.snapshot)])
+        onStatusIconNeedsUpdate?()
+        if count > 0 {
+            logger?.log("[app] opened paused catch-up arrivals (\(count))")
+        }
+    }
+
     public func activateCardFromMenu(cardId: UUID, optionPressed: Bool) {
         applyEffects(engine.activateCard(cardId: cardId, optionPressed: optionPressed))
         onStatusIconNeedsUpdate?()
@@ -812,6 +862,19 @@ public final class AppSessionCoordinator {
     public func muteRoom(title: String) {
         applyEffects(engine.hideChannel(title: title))
         overlayCoordinator.relayoutIfNeeded()
+    }
+
+    public func muteRoomTemporarily(title: String, duration: TimeInterval) {
+        applyEffects(engine.muteChannelTemporarily(title: title, duration: duration))
+        overlayCoordinator.relayoutIfNeeded()
+    }
+
+    public func unmuteTemporaryRoom(title: String) {
+        applyEffects(engine.unmuteTemporaryChannel(title: title))
+    }
+
+    public func unmuteAllRooms() {
+        applyEffects(engine.unmuteAllChannels())
     }
 
     public func unmuteRoom(title: String) {

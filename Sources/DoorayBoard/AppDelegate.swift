@@ -256,6 +256,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         sessionCoordinator.onUpdateStatusChanged = { [weak self] _ in
             self?.updateStatusIcon()
         }
+        sessionCoordinator.onPausedCatchUpAvailable = { [weak self] count in
+            self?.overlayCoordinator.showCatchUpToast(count: count)
+        }
         sessionCoordinator.wire()
 
         if updatedSettings.displayMode == .dedicatedBoard {
