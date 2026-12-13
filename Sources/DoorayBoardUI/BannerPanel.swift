@@ -3,6 +3,35 @@ import DoorayBoardCore
 import Foundation
 
 @MainActor
+private final class BannerProgressTrackView: NSView {
+    let fillView = NSView()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        fillView.wantsLayer = true
+        fillView.layer?.anchorPoint = CGPoint(x: 0, y: 0.5)
+        addSubview(fillView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let w = bounds.width
+        let h = bounds.height
+        fillView.layer?.bounds = CGRect(x: 0, y: 0, width: w, height: h)
+        fillView.layer?.position = CGPoint(x: 0, y: h * 0.5)
+        CATransaction.commit()
+    }
+}
+
+@MainActor
 public final class BannerPanel: NonActivatingOverlayPanel {
     public private(set) var notification: DoorayNotification
     public private(set) var cardSize: NSSize
@@ -17,10 +46,14 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private weak var persistentCardView: BannerCardView?
     private var persistentSurfaceContainer: NSView?
     private var persistentContentHost: NSView?
-    private var progressTrackView: NSView?
+    private var lastReduceTransparency: Bool?
+    private var progressTrackView: BannerProgressTrackView?
     private var progressFillView: NSView?
-    private var progressWidthConstraint: NSLayoutConstraint?
     private var currentDuration: Double = 0
+    private var totalDismissDuration: Double = 0
+    private var remainingDismissDuration: Double = 0
+    private var dismissStartedAt: Date?
+    private var pausedProgressFraction: Double = 1.0
     private let copyFeedbackWorkItem = WorkItemBox()
     private var isHovered = false
     private var isClosing = false
@@ -28,6 +61,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     public var isCopyFeedbackPendingForTesting: Bool { copyFeedbackWorkItem.isPending }
     public var hasDismissTimerForTesting: Bool { dismissTimer.isRunning }
     public var isProgressBarVisibleForTesting: Bool { !(progressTrackView?.isHidden ?? true) }
+    public var hasGPUProgressAnimationForTesting: Bool {
+        progressFillView?.layer?.animation(forKey: "countdownScale") != nil
+    }
+    public var progressRemainingFractionForTesting: Double { pausedProgressFraction }
     public var glassSurfaceIdentifierForTesting: ObjectIdentifier? {
         persistentSurfaceContainer.map { ObjectIdentifier($0) }
     }
@@ -121,11 +158,27 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     public func scheduleDismiss(after duration: Double) {
         dismissTimer.invalidate()
         currentDuration = duration
+        totalDismissDuration = max(0, duration)
+        remainingDismissDuration = max(0, duration)
+        pausedProgressFraction = duration > 0 ? 1.0 : 0.0
+        dismissStartedAt = nil
         guard duration > 0, !isHovered, !isClosing else {
             updateProgressBarForState(duration: duration, pausedOrDisabled: duration <= 0 || isHovered || isClosing)
             return
         }
-        startProgressAnimation(duration: duration)
+        startResumedDismiss(after: duration, fromFraction: 1.0)
+    }
+
+    private func startResumedDismiss(after duration: Double, fromFraction: Double) {
+        dismissTimer.invalidate()
+        guard duration > 0, !isHovered, !isClosing else {
+            updateProgressBarForState(duration: totalDismissDuration, pausedOrDisabled: true)
+            return
+        }
+        dismissStartedAt = Date()
+        remainingDismissDuration = duration
+        pausedProgressFraction = min(1.0, max(0.0, fromFraction))
+        startProgressAnimation(duration: duration, fromFraction: pausedProgressFraction)
         let timer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -137,41 +190,56 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
     public func cancelDismissTimer() {
         dismissTimer.invalidate()
+        dismissStartedAt = nil
         updateProgressBarForState(duration: currentDuration, pausedOrDisabled: true)
     }
 
     private func updateProgressBarForState(duration: Double, pausedOrDisabled: Bool) {
-        guard let progressTrackView, let progressWidthConstraint else { return }
+        guard let progressTrackView, let progressFillView else { return }
         if duration <= 0 {
             progressTrackView.isHidden = true
-            progressFillView?.layer?.removeAnimation(forKey: "countdownWidth")
+            progressFillView.layer?.removeAnimation(forKey: "countdownScale")
             return
         }
         progressTrackView.isHidden = false
-        progressFillView?.layer?.removeAllAnimations()
+        progressFillView.layer?.removeAnimation(forKey: "countdownScale")
         if pausedOrDisabled {
-            progressWidthConstraint.constant = cardSize.width
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            progressFillView.layer?.transform = CATransform3DMakeScale(CGFloat(max(0.05, pausedProgressFraction)), 1, 1)
+            CATransaction.commit()
         }
     }
 
-    private func startProgressAnimation(duration: Double) {
-        guard let progressTrackView, let progressFillView, let progressWidthConstraint, duration > 0 else {
+    private func startProgressAnimation(duration: Double, fromFraction: Double) {
+        guard let progressTrackView, let progressFillView, duration > 0 else {
             return
         }
         progressTrackView.isHidden = false
         progressTrackView.layoutSubtreeIfNeeded()
+        progressFillView.layer?.removeAnimation(forKey: "countdownScale")
+
         if MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
-            progressWidthConstraint.constant = cardSize.width
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            progressFillView.layer?.transform = CATransform3DMakeScale(CGFloat(fromFraction), 1, 1)
+            CATransaction.commit()
             return
         }
-        progressWidthConstraint.constant = cardSize.width
-        progressTrackView.layoutSubtreeIfNeeded()
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = duration
-            ctx.timingFunction = CAMediaTimingFunction(name: .linear)
-            progressWidthConstraint.animator().constant = 0
-            progressFillView.animator().layoutSubtreeIfNeeded()
-        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        progressFillView.layer?.transform = CATransform3DMakeScale(CGFloat(fromFraction), 1, 1)
+        CATransaction.commit()
+
+        let anim = CABasicAnimation(keyPath: "transform.scale.x")
+        anim.fromValue = fromFraction
+        anim.toValue = 0.0
+        anim.duration = duration
+        anim.timingFunction = CAMediaTimingFunction(name: .linear)
+        anim.fillMode = .forwards
+        anim.isRemovedOnCompletion = false
+        progressFillView.layer?.add(anim, forKey: "countdownScale")
     }
 
     public func cancelTimer() {
@@ -321,7 +389,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
         let container: NSView
         let contentHost: NSView
-        if let existingContainer = persistentSurfaceContainer, let existingHost = persistentContentHost {
+        if let existingContainer = persistentSurfaceContainer,
+           let existingHost = persistentContentHost,
+           lastReduceTransparency == motionInput.reduceTransparency {
             existingContainer.frame = rootRect
             existingHost.frame = rootRect
             for sub in existingHost.subviews {
@@ -335,6 +405,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             container = existingContainer
             contentHost = existingHost
         } else {
+            persistentSurfaceContainer?.removeFromSuperview()
             let surface = GlassSurfaceFactory.makeSurface(
                 frame: rootRect,
                 cornerRadius: 16,
@@ -351,6 +422,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             cardView.addSubview(container)
             persistentSurfaceContainer = container
             persistentContentHost = contentHost
+            lastReduceTransparency = motionInput.reduceTransparency
         }
 
         switch notification.priority {
@@ -611,17 +683,14 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         textStack.spacing = 3
         contentHost.addSubview(textStack)
 
-        let pTrack = NSView()
+        let pTrack = BannerProgressTrackView()
         pTrack.translatesAutoresizingMaskIntoConstraints = false
-        pTrack.wantsLayer = true
         pTrack.layer?.backgroundColor = BoardColors.textWhite(alpha: 0.08).cgColor
         pTrack.isHidden = (settings.toastDuration <= 0)
         contentHost.addSubview(pTrack)
         self.progressTrackView = pTrack
 
-        let pFill = NSView()
-        pFill.translatesAutoresizingMaskIntoConstraints = false
-        pFill.wantsLayer = true
+        let pFill = pTrack.fillView
         let fillColor: NSColor
         switch notification.priority {
         case .mention: fillColor = .systemOrange
@@ -629,10 +698,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         case .group, .bot: fillColor = BoardColors.textWhite(alpha: 0.45)
         }
         pFill.layer?.backgroundColor = fillColor.cgColor
-        pTrack.addSubview(pFill)
         self.progressFillView = pFill
-        let widthConstraint = pFill.widthAnchor.constraint(equalToConstant: cardSize.width)
-        self.progressWidthConstraint = widthConstraint
 
         NSLayoutConstraint.activate([
             iconView.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor, constant: 14),
@@ -650,11 +716,6 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             pTrack.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
             pTrack.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor),
             pTrack.heightAnchor.constraint(equalToConstant: 2),
-
-            pFill.leadingAnchor.constraint(equalTo: pTrack.leadingAnchor),
-            pFill.topAnchor.constraint(equalTo: pTrack.topAnchor),
-            pFill.bottomAnchor.constraint(equalTo: pTrack.bottomAnchor),
-            widthConstraint,
         ])
 
         for sub in stackViews where sub !== headerRow && sub !== stackViews.first {
@@ -709,11 +770,18 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private func handleHoverChanged(_ hovered: Bool) {
         isHovered = hovered
         if hovered {
+            if let started = dismissStartedAt, totalDismissDuration > 0 {
+                let elapsed = max(0, Date().timeIntervalSince(started))
+                let nextRemaining = max(0.25, remainingDismissDuration - elapsed)
+                remainingDismissDuration = nextRemaining
+                pausedProgressFraction = min(1.0, max(0.05, nextRemaining / totalDismissDuration))
+            }
             cancelDismissTimer()
         } else {
-            let dur = settings.toastDuration
-            if dur > 0 {
-                scheduleDismiss(after: min(dur, 2.5))
+            if totalDismissDuration > 0 && !isClosing {
+                let resumeDur = max(0.25, remainingDismissDuration)
+                let resumeFrac = pausedProgressFraction > 0 ? pausedProgressFraction : (resumeDur / totalDismissDuration)
+                startResumedDismiss(after: resumeDur, fromFraction: resumeFrac)
             }
         }
     }

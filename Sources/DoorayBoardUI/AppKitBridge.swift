@@ -207,10 +207,13 @@ public enum GlassSurfaceFactory {
         effectView.autoresizingMask = [.width, .height]
         effectView.material = fallbackMaterial
         effectView.blendingMode = .behindWindow
-        effectView.state = .active
+        effectView.state = reduceTransparency ? .inactive : .active
         effectView.wantsLayer = true
         effectView.layer?.cornerRadius = cornerRadius
         effectView.layer?.masksToBounds = true
+        if reduceTransparency {
+            effectView.layer?.backgroundColor = NSColor(calibratedWhite: 0.11, alpha: 0.96).cgColor
+        }
         return (effectView, effectView)
     }
 }

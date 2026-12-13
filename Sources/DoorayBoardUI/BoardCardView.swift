@@ -49,6 +49,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     private var swipeDeltaY: CGFloat = 0
     private var swipeThresholdHapticFired = false
     private var isBodyPressed = false
+    public private(set) var contentRebuildCountForTesting: Int = 0
     public let timeLabel = NSTextField(labelWithString: "")
 
     public var actionButtonsForTesting: [PillActionButton] {
@@ -149,8 +150,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         if self.frame != frame {
             self.frame = frame
         }
-        let sameContent = self.card == card
-            && self.isHighlighted == isHighlighted
+        let sameContentExceptHighlight = self.card == card
             && self.scale == scale
             && self.isDense == isDense
             && self.isExpanded == isExpanded
@@ -162,7 +162,10 @@ public final class BoardCardView: AccessibleCardContainerView {
             self.onToggleExpand = onToggleExpand
         }
 
-        if sameContent {
+        if sameContentExceptHighlight {
+            if self.isHighlighted != isHighlighted {
+                self.isHighlighted = isHighlighted
+            }
             self.updateAppearance()
             self.updateRelativeTime()
             self.syncHoverFromCursor()
@@ -426,12 +429,16 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     private func toggleExpanded() {
-        isExpanded.toggle()
-        rebuildContent()
-        onToggleExpand?()
+        if let onToggleExpand {
+            onToggleExpand()
+        } else {
+            isExpanded.toggle()
+            rebuildContent()
+        }
     }
 
     private func rebuildContent() {
+        contentRebuildCountForTesting += 1
         clickableAttachmentBoxes.removeAll()
         expandButton = nil
         mainStackView = nil

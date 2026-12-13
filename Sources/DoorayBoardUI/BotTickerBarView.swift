@@ -5,20 +5,20 @@ import Foundation
 @MainActor
 public final class BotTickerBarView: AccessibleCardContainerView {
     private let hoverOverlayView = NSView()
+    private let badgeContainer = NSView()
+    private let badgeLabel = NSTextField(labelWithString: "")
+    private let summaryLabel = NSTextField(labelWithString: "")
     private var closeButton: PillActionButton!
-    private let onActivate: (NSView) -> Void
-    private let onDismissAll: () -> Void
+    private var motionInput: AccessibilityMotionInput
+    private var onActivate: (NSView) -> Void
+    private var onDismissAll: () -> Void
     private var trackingArea: NSTrackingArea?
 
     public var closeButtonForTesting: PillActionButton { closeButton }
 
     private var isHovered = false {
         didSet {
-            hoverOverlayView.layer?.backgroundColor = isHovered
-                ? BoardColors.textWhite(alpha: 0.08).cgColor
-                : NSColor.clear.cgColor
-            layer?.backgroundColor = BoardColors.textWhite(alpha: isHovered ? 0.11 : 0.06).cgColor
-            layer?.borderColor = BoardColors.textWhite(alpha: isHovered ? 0.24 : 0.13).cgColor
+            updateSurfaceColors()
         }
     }
 
@@ -30,31 +30,23 @@ public final class BotTickerBarView: AccessibleCardContainerView {
         onActivate: @escaping (NSView) -> Void,
         onDismissAll: @escaping () -> Void
     ) {
+        self.motionInput = motionInput
         self.onActivate = onActivate
         self.onDismissAll = onDismissAll
         super.init(frame: frame)
 
-        let totalCount = botCards.reduce(0) { $0 + $1.messages.count }
-        self.accessibilitySummary = "봇 및 뉴스 알림 \(botCards.count)개 대화방, 총 \(totalCount)건"
-
         wantsLayer = true
         layer?.cornerRadius = 10
+        layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
         layer?.borderWidth = 1.0
-        layer?.backgroundColor = BoardColors.textWhite(alpha: 0.06).cgColor
-        layer?.borderColor = BoardColors.textWhite(alpha: 0.13).cgColor
         toolTip = "클릭하여 봇/뉴스 알림 목록 보기 (우클릭: 모두 비우기)"
 
-        let badgeContainer = NSView()
         badgeContainer.translatesAutoresizingMaskIntoConstraints = false
         badgeContainer.wantsLayer = true
-        badgeContainer.layer?.backgroundColor = BoardColors.textWhite(alpha: 0.16).cgColor
         badgeContainer.layer?.cornerRadius = 6
 
-        let mult = CGFloat(fontMultiplier)
-        let badgeLabel = NSTextField(labelWithString: "BOT \(totalCount)건")
         badgeLabel.translatesAutoresizingMaskIntoConstraints = false
-        badgeLabel.font = NSFont.systemFont(ofSize: round(10 * mult), weight: .bold)
         badgeLabel.textColor = BoardColors.textWhite(alpha: 0.90)
         badgeLabel.setContentHuggingPriority(.required, for: .horizontal)
         badgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -68,29 +60,13 @@ public final class BotTickerBarView: AccessibleCardContainerView {
         badgeContainer.setContentHuggingPriority(.required, for: .horizontal)
         badgeContainer.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let summaryParts = botCards.prefix(4).map { card -> String in
-            let latest = card.messages.first
-            let snippet = (latest?.cleanBody ?? "").replacingOccurrences(of: "\n", with: " ")
-            let attTitle = (latest?.attachment?.title ?? "").replacingOccurrences(of: "\n", with: " ")
-            if !attTitle.isEmpty && !snippet.isEmpty {
-                return "[\(card.title)] \(snippet) — \(attTitle)"
-            }
-            if !attTitle.isEmpty {
-                return "[\(card.title)] \(attTitle)"
-            }
-            if snippet.isEmpty { return "[\(card.title)]" }
-            return "[\(card.title)] \(snippet)"
-        }
-        let summaryText = summaryParts.joined(separator: "   ·   ")
-
-        let summaryLabel = NSTextField(labelWithString: summaryText)
-        summaryLabel.font = NSFont.systemFont(ofSize: round(12.5 * mult), weight: .regular)
-        summaryLabel.textColor = BoardColors.textWhite(alpha: 0.76)
+        summaryLabel.textColor = BoardColors.textWhite(alpha: 0.78)
         summaryLabel.lineBreakMode = .byTruncatingTail
         summaryLabel.maximumNumberOfLines = 1
         summaryLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
         summaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
+        let mult = CGFloat(fontMultiplier)
         closeButton = PillActionButton(
             leadingSymbol: "xmark",
             iconSize: round(10 * mult),
@@ -113,38 +89,91 @@ public final class BotTickerBarView: AccessibleCardContainerView {
         row.distribution = .fill
         row.spacing = 10
 
-        var rowHost: NSView = self
-        #if canImport(FoundationModels)
-        if !motionInput.reduceTransparency, #available(macOS 26.0, *) {
-            let surface = GlassSurfaceFactory.makeSurface(
-                frame: bounds,
-                cornerRadius: 10,
-                tintColor: NSColor.black.withAlphaComponent(0.28),
-                reduceTransparency: false
-            )
-            addSubview(surface.container)
-            rowHost = surface.contentHost
-        }
-        #else
-        _ = motionInput
-        #endif
-
         hoverOverlayView.translatesAutoresizingMaskIntoConstraints = false
         hoverOverlayView.wantsLayer = true
         hoverOverlayView.layer?.backgroundColor = NSColor.clear.cgColor
-        rowHost.addSubview(hoverOverlayView)
-        rowHost.addSubview(row)
+        addSubview(hoverOverlayView)
+        addSubview(row)
 
         NSLayoutConstraint.activate([
-            hoverOverlayView.leadingAnchor.constraint(equalTo: rowHost.leadingAnchor),
-            hoverOverlayView.trailingAnchor.constraint(equalTo: rowHost.trailingAnchor),
-            hoverOverlayView.topAnchor.constraint(equalTo: rowHost.topAnchor),
-            hoverOverlayView.bottomAnchor.constraint(equalTo: rowHost.bottomAnchor),
+            hoverOverlayView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            hoverOverlayView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            hoverOverlayView.topAnchor.constraint(equalTo: topAnchor),
+            hoverOverlayView.bottomAnchor.constraint(equalTo: bottomAnchor),
 
-            row.leadingAnchor.constraint(equalTo: rowHost.leadingAnchor, constant: 12),
-            row.trailingAnchor.constraint(equalTo: rowHost.trailingAnchor, constant: -10),
-            row.centerYAnchor.constraint(equalTo: rowHost.centerYAnchor),
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            row.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
+
+        configure(
+            frame: frame,
+            botCards: botCards,
+            fontMultiplier: fontMultiplier,
+            motionInput: motionInput,
+            onActivate: onActivate,
+            onDismissAll: onDismissAll
+        )
+    }
+
+    public func configure(
+        frame: NSRect,
+        botCards: [ChannelCard],
+        fontMultiplier: Double = 1.0,
+        motionInput: AccessibilityMotionInput = AccessibilityMotionInput(),
+        onActivate: @escaping (NSView) -> Void,
+        onDismissAll: @escaping () -> Void
+    ) {
+        if self.frame != frame {
+            self.frame = frame
+        }
+        self.motionInput = motionInput
+        self.onActivate = onActivate
+        self.onDismissAll = onDismissAll
+
+        let totalCount = botCards.reduce(0) { $0 + $1.messages.count }
+        self.accessibilitySummary = "봇 및 뉴스 알림 \(botCards.count)개 대화방, 총 \(totalCount)건"
+
+        let mult = CGFloat(fontMultiplier)
+        badgeLabel.stringValue = "BOT \(totalCount)건"
+        badgeLabel.font = NSFont.systemFont(ofSize: round(10 * mult), weight: .bold)
+
+        var summaryParts = botCards.prefix(4).map { card -> String in
+            let latest = card.messages.first
+            let snippet = (latest?.cleanBody ?? "").replacingOccurrences(of: "\n", with: " ")
+            let attTitle = (latest?.attachment?.title ?? "").replacingOccurrences(of: "\n", with: " ")
+            if !attTitle.isEmpty && !snippet.isEmpty {
+                return "[\(card.title)] \(snippet) — \(attTitle)"
+            }
+            if !attTitle.isEmpty {
+                return "[\(card.title)] \(attTitle)"
+            }
+            if snippet.isEmpty { return "[\(card.title)]" }
+            return "[\(card.title)] \(snippet)"
+        }
+        if botCards.count > 4 {
+            summaryParts.append("+\(botCards.count - 4)개 더")
+        }
+        summaryLabel.stringValue = summaryParts.joined(separator: "   ·   ")
+        summaryLabel.font = NSFont.systemFont(ofSize: round(12.5 * mult), weight: .regular)
+        summaryLabel.textColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.90 : 0.78)
+        updateSurfaceColors()
+        syncHoverFromCursor()
+    }
+
+    private func updateSurfaceColors() {
+        let baseAlpha: CGFloat = motionInput.reduceTransparency
+            ? (isHovered ? 0.16 : 0.10)
+            : (isHovered ? 0.11 : 0.06)
+        let borderAlpha: CGFloat = motionInput.increaseContrast
+            ? (isHovered ? 0.40 : 0.28)
+            : (isHovered ? 0.24 : 0.13)
+        hoverOverlayView.layer?.backgroundColor = isHovered
+            ? BoardColors.textWhite(alpha: 0.08).cgColor
+            : NSColor.clear.cgColor
+        layer?.backgroundColor = BoardColors.textWhite(alpha: baseAlpha).cgColor
+        layer?.borderColor = BoardColors.textWhite(alpha: borderAlpha).cgColor
+        badgeContainer.layer?.backgroundColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.24 : 0.16).cgColor
     }
 
     @available(*, unavailable)

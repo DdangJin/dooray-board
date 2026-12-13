@@ -362,24 +362,32 @@ public enum BoardFormatters {
         private let lock = NSLock()
         private var storage: [String: DateFormatter] = [:]
 
-        func formatter(format: String, localeIdentifier: String?, calendar: Calendar) -> DateFormatter {
+        func format(
+            date: Date,
+            format: String,
+            localeIdentifier: String?,
+            calendar: Calendar
+        ) -> String {
             let key = "\(format)|\(calendar.timeZone.identifier)|\(localeIdentifier ?? "")|\(calendar.identifier)"
             return lock.withLock {
+                let df: DateFormatter
                 if let existing = storage[key] {
-                    return existing
+                    df = existing
+                } else {
+                    if storage.count >= 16 {
+                        storage.removeAll()
+                    }
+                    let created = DateFormatter()
+                    created.dateFormat = format
+                    if let localeIdentifier {
+                        created.locale = Locale(identifier: localeIdentifier)
+                    }
+                    created.calendar = calendar
+                    created.timeZone = calendar.timeZone
+                    storage[key] = created
+                    df = created
                 }
-                if storage.count >= 16 {
-                    storage.removeAll()
-                }
-                let df = DateFormatter()
-                df.dateFormat = format
-                if let localeIdentifier {
-                    df.locale = Locale(identifier: localeIdentifier)
-                }
-                df.calendar = calendar
-                df.timeZone = calendar.timeZone
-                storage[key] = df
-                return df
+                return df.string(from: date)
             }
         }
     }
@@ -387,6 +395,7 @@ public enum BoardFormatters {
     private static let formatterCache = FormatterCache()
     @MainActor private static var cachedBaseDoorayIcon: NSImage?
     @MainActor private static var cachedDoorayAppExists: Bool?
+    @MainActor private static var cachedSizedDoorayIcons: [String: NSImage] = [:]
 
     public static func formatTime(_ date: Date, calendar: Calendar = .autoupdatingCurrent) -> String {
         let comps = calendar.dateComponents([.hour, .minute], from: date)
@@ -405,15 +414,11 @@ public enum BoardFormatters {
     }
 
     public static func formatFullDateTime(_ date: Date, calendar: Calendar = .autoupdatingCurrent) -> String {
-        formatterCache
-            .formatter(format: "yyyy-MM-dd HH:mm:ss", localeIdentifier: nil, calendar: calendar)
-            .string(from: date)
+        formatterCache.format(date: date, format: "yyyy-MM-dd HH:mm:ss", localeIdentifier: nil, calendar: calendar)
     }
 
     public static func formatKoreanDate(_ date: Date, calendar: Calendar = .autoupdatingCurrent) -> String {
-        formatterCache
-            .formatter(format: "M월 d일 (E)", localeIdentifier: "ko_KR", calendar: calendar)
-            .string(from: date)
+        formatterCache.format(date: date, format: "M월 d일 (E)", localeIdentifier: "ko_KR", calendar: calendar)
     }
 
     public static func formatWakeTime(
@@ -433,6 +438,10 @@ public enum BoardFormatters {
 
     @MainActor
     public static func doorayAppIcon(size: NSSize) -> NSImage {
+        let sizeKey = "\(Int(round(size.width)))x\(Int(round(size.height)))"
+        if let cachedSized = cachedSizedDoorayIcons[sizeKey] {
+            return cachedSized
+        }
         let base: NSImage
         let exists: Bool = {
             if let cached = cachedDoorayAppExists {
@@ -453,6 +462,10 @@ public enum BoardFormatters {
         }
         let copy = (base.copy() as? NSImage) ?? base
         copy.size = size
+        if cachedSizedDoorayIcons.count >= 16 {
+            cachedSizedDoorayIcons.removeAll()
+        }
+        cachedSizedDoorayIcons[sizeKey] = copy
         return copy
     }
 }

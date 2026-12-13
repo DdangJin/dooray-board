@@ -455,6 +455,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 guard let self else { return }
                 self.logger.log("[app] accessibility display options changed; refreshing appearance")
                 self.overlayCoordinator.refreshAppearance()
+                self.refreshControlSurfacesIfVisible()
             }
         }
 

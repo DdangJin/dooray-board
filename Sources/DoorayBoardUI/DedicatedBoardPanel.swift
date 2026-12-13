@@ -4,6 +4,28 @@ import Foundation
 
 @MainActor
 public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDelegate {
+    private final class ScrollObserverCleanupBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var tokens: [NSObjectProtocol] = []
+
+        func replace(with newTokens: [NSObjectProtocol]) {
+            lock.lock()
+            let old = tokens
+            tokens = newTokens
+            lock.unlock()
+            for token in old {
+                NotificationCenter.default.removeObserver(token)
+            }
+        }
+
+        func clear() {
+            replace(with: [])
+        }
+
+        deinit {
+            clear()
+        }
+    }
     private static let outerPadding: CGFloat = 16
     private static let cardGap: CGFloat = 12
 
@@ -25,6 +47,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     private weak var gridDocView: FlippedView?
     private weak var activeScrollView: NSScrollView?
     private var savedScrollY: CGFloat = 0
+    private var isUserLiveScrolling = false
+    private let scrollObserverBox = ScrollObserverCleanupBox()
+    private var clockTimerFireInterval: TimeInterval?
     private var expandedCardIds: Set<UUID> = []
     private var isDisplaySleeping = false
     private var isHeaderHovered = false
@@ -123,12 +148,14 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     deinit {
         clockTimer.invalidate()
         undoToastWorkItem.cancel()
+        scrollObserverBox.clear()
     }
 
     override public func close() {
         delegate = nil
         clockTimer.invalidate()
         undoToastWorkItem.cancel()
+        scrollObserverBox.clear()
         super.close()
     }
 
@@ -138,12 +165,17 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var headerRightFrameForTesting: NSRect { headerView.headerRightFrame }
     public var isClockTimerRunningForTesting: Bool { clockTimer.isRunning }
     public var botTickerFrameForTesting: NSRect? { botTickerView?.frame }
+    public var botTickerViewForTesting: BotTickerBarView? { botTickerView }
+    public var clockTimerFireIntervalForTesting: TimeInterval? { clockTimerFireInterval }
     public var cardViewsForTesting: [BoardCardView] { cardViews }
     public var standbyViewForTesting: BoardStandbyView? { standbyView }
     public var backdropEffectStateForTesting: NSVisualEffectView.State? { backgroundEffectView?.state }
     public var isUndoToastVisibleForTesting: Bool { !undoToastBar.isHidden && undoToastBar.alphaValue > 0.01 }
     public var isAmbientP1EdgeVisibleForTesting: Bool { !ambientP1EdgeView.isHidden }
     public var isAmbientP1BreathingForTesting: Bool { ambientP1EdgeView.layer?.animation(forKey: "ambientBreathing") != nil }
+    public var ambientP1RepeatCountForTesting: Float? {
+        ambientP1EdgeView.layer?.animation(forKey: "ambientBreathing")?.repeatCount
+    }
     public var ambientP1EdgeColorForTesting: NSColor? {
         ambientP1EdgeView.layer?.backgroundColor.flatMap { NSColor(cgColor: $0) }
     }
@@ -312,17 +344,24 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             }
         } else {
             clockTimer.invalidate()
+            clockTimerFireInterval = nil
         }
     }
 
     private func startClockTimer() {
         clockTimer.invalidate()
-        let timer = Timer(timeInterval: 15.0, repeats: true) { [weak self] _ in
+        let now = nowProvider()
+        let sec = calendar.component(.second, from: now)
+        let interval = max(0.5, 60.0 - Double(sec) + 0.1)
+        clockTimerFireInterval = interval
+        let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.updateClocks()
+                guard let self else { return }
+                self.updateClocks()
+                self.syncClockTimerState()
             }
         }
-        timer.tolerance = 1.5
+        timer.tolerance = 1.0
         RunLoop.main.add(timer, forMode: .common)
         clockTimer.set(timer)
         updateClockLabelsOnly()
@@ -488,7 +527,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
 
     private func showUndoToast(
         message: String,
-        buttonTitle: String = "되돌리기",
+        buttonTitle: String = "실행 취소",
         duration: TimeInterval = 4.0,
         customAction: (() -> Void)? = nil
     ) {
@@ -523,7 +562,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         if !animated || MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
             undoToastBar.alphaValue = 0
             undoToastBar.isHidden = true
-            undoToastButton.setTitle("되돌리기")
+            undoToastButton.setTitle("실행 취소")
             return
         }
         NSAnimationContext.runAnimationGroup({ ctx in
@@ -534,7 +573,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             MainActor.assumeIsolated {
                 if self?.undoToastBar.alphaValue == 0 {
                     self?.undoToastBar.isHidden = true
-                    self?.undoToastButton.setTitle("되돌리기")
+                    self?.undoToastButton.setTitle("실행 취소")
                 }
             }
         })
@@ -574,7 +613,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 anim.toValue = 0.92
                 anim.duration = 2.4
                 anim.autoreverses = true
-                anim.repeatCount = .infinity
+                anim.repeatCount = 3
+                anim.fillMode = .forwards
+                anim.isRemovedOnCompletion = false
                 anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                 ambientP1EdgeView.layer?.add(anim, forKey: "ambientBreathing")
             }
@@ -789,22 +830,37 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             let tickerH: CGFloat = ceil(38 * CGFloat(settings.fontScale.multiplier))
             let tickerGap: CGFloat = 10
             let tickerFrame = NSRect(x: pad, y: pad, width: canvasW, height: tickerH)
-            botTickerView?.removeFromSuperview()
-            let ticker = BotTickerBarView(
-                frame: tickerFrame,
-                botCards: botCards,
-                fontMultiplier: settings.fontScale.multiplier,
-                motionInput: motionInput,
-                onActivate: { [weak self] anchor in
-                    self?.showBotTickerMenu(from: anchor, botCards: botCards)
-                },
-                onDismissAll: { [weak self] in
-                    self?.showUndoToast(message: "봇 알림을 확인 처리했습니다")
-                    self?.onDismissBotCards?()
-                }
-            )
-            botTickerView = ticker
-            canvasContainer.addSubview(ticker)
+            if let existingTicker = botTickerView {
+                existingTicker.configure(
+                    frame: tickerFrame,
+                    botCards: botCards,
+                    fontMultiplier: settings.fontScale.multiplier,
+                    motionInput: motionInput,
+                    onActivate: { [weak self] anchor in
+                        self?.showBotTickerMenu(from: anchor, botCards: botCards)
+                    },
+                    onDismissAll: { [weak self] in
+                        self?.showUndoToast(message: "봇 알림을 확인 처리했습니다")
+                        self?.onDismissBotCards?()
+                    }
+                )
+            } else {
+                let ticker = BotTickerBarView(
+                    frame: tickerFrame,
+                    botCards: botCards,
+                    fontMultiplier: settings.fontScale.multiplier,
+                    motionInput: motionInput,
+                    onActivate: { [weak self] anchor in
+                        self?.showBotTickerMenu(from: anchor, botCards: botCards)
+                    },
+                    onDismissAll: { [weak self] in
+                        self?.showUndoToast(message: "봇 알림을 확인 처리했습니다")
+                        self?.onDismissBotCards?()
+                    }
+                )
+                botTickerView = ticker
+                canvasContainer.addSubview(ticker)
+            }
 
             displayCards = mainCards
             upperCanvasY = pad + tickerH + tickerGap
@@ -894,6 +950,27 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             gridDocView = dv
             scrollView = sv
             docView = dv
+
+            let startToken = NotificationCenter.default.addObserver(
+                forName: NSScrollView.willStartLiveScrollNotification,
+                object: sv,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.isUserLiveScrolling = true
+                }
+            }
+            let endToken = NotificationCenter.default.addObserver(
+                forName: NSScrollView.didEndLiveScrollNotification,
+                object: sv,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.isUserLiveScrolling = false
+                    self?.savedScrollY = sv.contentView.bounds.origin.y
+                }
+            }
+            scrollObserverBox.replace(with: [startToken, endToken])
         }
 
         let contentW = scrollView.contentSize.width > 0 ? scrollView.contentSize.width : canvasW
@@ -942,18 +1019,23 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             pulseHighPriority: pulseHighPriority
         )
 
-        let maxScrollY = max(0, docH - canvasH)
-        let clampedY = max(0, min(savedScrollY, maxScrollY))
-        var targetY = clampedY
-        if let highlightedRect {
-            if highlightedRect.minY < clampedY {
-                targetY = max(0, highlightedRect.minY)
-            } else if highlightedRect.maxY > clampedY + canvasH {
-                targetY = min(maxScrollY, highlightedRect.maxY - canvasH)
+        if !isUserLiveScrolling {
+            let maxScrollY = max(0, docH - canvasH)
+            let clampedY = max(0, min(savedScrollY, maxScrollY))
+            var targetY = clampedY
+            if let highlightedRect {
+                if highlightedRect.minY < clampedY {
+                    targetY = max(0, highlightedRect.minY)
+                } else if highlightedRect.maxY > clampedY + canvasH {
+                    targetY = min(maxScrollY, highlightedRect.maxY - canvasH)
+                }
+            }
+            let currentY = scrollView.contentView.bounds.origin.y
+            if abs(currentY - targetY) >= 0.5 {
+                scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
+                scrollView.reflectScrolledClipView(scrollView.contentView)
             }
         }
-        scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
-        scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 
     private func reconcileCardViews(
@@ -994,6 +1076,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 if existing.superview !== container {
                     container.addSubview(existing)
                 }
+                let previousFrame = existing.frame
                 existing.configure(
                     frame: item.rect,
                     card: card,
@@ -1007,6 +1090,17 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                     mentionRule: mentionRule,
                     onToggleExpand: toggleExpandHandler
                 )
+                if previousFrame.origin != item.rect.origin,
+                   previousFrame.size == item.rect.size,
+                   !MotionPolicy.shouldReduceMotion(input: motionInputProvider()),
+                   isVisible {
+                    existing.frame = previousFrame
+                    NSAnimationContext.runAnimationGroup { ctx in
+                        ctx.duration = 0.16
+                        ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                        existing.animator().frame = item.rect
+                    }
+                }
                 cardView = existing
             } else {
                 cardView = makeCardView(

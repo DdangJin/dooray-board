@@ -1437,4 +1437,108 @@ final class BannerAndBoardUITests: XCTestCase {
         )
         XCTAssertFalse(header.isHeaderClockHiddenForTesting)
     }
+
+    func testMilestone3GPURenderingCachingInPlaceReuseAndEnergyTimers() throws {
+        // 1. BoardFormatters caches doorayAppIcon per size and formats cleanly across calendar configs
+        let iconA = BoardFormatters.doorayAppIcon(size: NSSize(width: 24, height: 24))
+        let iconB = BoardFormatters.doorayAppIcon(size: NSSize(width: 24, height: 24))
+        let iconC = BoardFormatters.doorayAppIcon(size: NSSize(width: 38, height: 38))
+        XCTAssertTrue(iconA === iconB)
+        XCTAssertFalse(iconA === iconC)
+        _ = BoardFormatters.formatFullDateTime(Date(timeIntervalSince1970: 1_800_000_000), calendar: Calendar(identifier: .gregorian))
+
+        // 2. Ambient P1 breathing animation uses finite 3 cycles (not .infinity), BotTickerBarView reuses instance & shows +N개 더,
+        //    BoardCardView highlight fast-path avoids rebuild, clockTimer aligns to minute boundaries
+        let now = Date(timeIntervalSince1970: 1_800_000_015) // :15 past minute
+        let dmMsg = DoorayNotification(
+            recId: 1001,
+            title: "김개발",
+            subtitle: nil,
+            body: "확인 부탁",
+            priority: .dm,
+            deliveredDate: now,
+            isTest: false,
+            channelId: "ch-dm"
+        )
+        let dmCard = ChannelCard(channelId: "ch-dm", title: "김개발", messages: [dmMsg])
+        let botCards = (1...6).map { idx in
+            let msg = DoorayNotification(
+                recId: Int64(2000 + idx),
+                title: "봇방 \(idx)",
+                subtitle: nil,
+                body: "알림 \(idx)",
+                priority: .bot,
+                deliveredDate: now,
+                isTest: false,
+                channelId: "bot-\(idx)"
+            )
+            return ChannelCard(channelId: "bot-\(idx)", title: "봇방 \(idx)", messages: [msg])
+        }
+
+        @MainActor final class LocalMotionBox { var value = AccessibilityMotionInput() }
+        let motionBox = LocalMotionBox()
+        let board = DedicatedBoardPanel(
+            frame: NSRect(x: -5000, y: -5000, width: 1280, height: 800),
+            settings: SettingsSnapshot(displayMode: .dedicatedBoard),
+            motionInputProvider: { motionBox.value },
+            nowProvider: { now },
+            calendar: Calendar(identifier: .gregorian)
+        )
+        defer { board.close() }
+
+        board.showWithoutActivating()
+        board.update(snapshot: BoardSnapshot(cards: [dmCard] + botCards), settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        if let repeatCount = board.ambientP1RepeatCountForTesting {
+            XCTAssertEqual(repeatCount, 3, accuracy: 0.01)
+            XCTAssertNotEqual(repeatCount, Float.infinity)
+        }
+        if let fireInterval = board.clockTimerFireIntervalForTesting {
+            XCTAssertGreaterThan(fireInterval, 30.0)
+            XCTAssertLessThanOrEqual(fireInterval, 61.0)
+        }
+
+        let firstTicker = try XCTUnwrap(board.botTickerViewForTesting)
+        let firstCardView = try XCTUnwrap(board.cardViewsForTesting.first)
+        let initialRebuildCount = firstCardView.contentRebuildCountForTesting
+
+        let tickerTexts = collectSubviews(ofType: NSTextField.self, in: firstTicker).map(\.stringValue)
+        XCTAssertTrue(tickerTexts.contains(where: { $0.contains("+2개 더") }))
+
+        // Highlight-only update preserves card view AND avoids full rebuildContent()
+        board.update(
+            snapshot: BoardSnapshot(cards: [dmCard] + Array(botCards.prefix(5)), highlightedCardId: dmCard.id),
+            settings: SettingsSnapshot(displayMode: .dedicatedBoard)
+        )
+        let secondTicker = try XCTUnwrap(board.botTickerViewForTesting)
+        XCTAssertTrue(firstTicker === secondTicker)
+        XCTAssertEqual(firstCardView.contentRebuildCountForTesting, initialRebuildCount)
+
+        // 3. BannerPanel GPU progress transform.scale.x + hover pause remaining fraction + runtime Reduce Transparency switch
+        let bannerMotion = LocalMotionBox()
+        let banner = BannerPanel(
+            notification: dmMsg,
+            settings: SettingsSnapshot(displayMode: .banner, toastDuration: 6.0),
+            motionInputProvider: { bannerMotion.value }
+        )
+        defer {
+            banner.markClosing()
+            banner.close()
+        }
+
+        let glassIdBefore = try XCTUnwrap(banner.glassSurfaceIdentifierForTesting)
+        banner.scheduleDismiss(after: 6.0)
+        XCTAssertTrue(banner.hasGPUProgressAnimationForTesting)
+
+        banner.setHoveredForTesting(true)
+        XCTAssertFalse(banner.hasDismissTimerForTesting)
+        XCTAssertGreaterThan(banner.progressRemainingFractionForTesting, 0.0)
+        XCTAssertLessThanOrEqual(banner.progressRemainingFractionForTesting, 1.0)
+        banner.setHoveredForTesting(false)
+        XCTAssertTrue(banner.hasDismissTimerForTesting)
+
+        bannerMotion.value = AccessibilityMotionInput(reduceTransparency: true)
+        banner.updateSettings(SettingsSnapshot(displayMode: .banner, toastDuration: 6.0))
+        let glassIdAfter = try XCTUnwrap(banner.glassSurfaceIdentifierForTesting)
+        XCTAssertNotEqual(glassIdBefore, glassIdAfter)
+    }
 }

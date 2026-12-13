@@ -192,6 +192,13 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
     private let monitorBox = EventMonitorBox()
 
+    private var persistentShellView: NSView?
+    private var persistentSurfaceContainer: NSView?
+    private var persistentSurfaceHost: NSView?
+    private var persistentBgTintView: NSView?
+    private var persistentBodyContainer: NSView?
+    private var lastSurfaceReduceTransparency: Bool?
+
     private var toggleTiles: [QuickControlTile] = []
     private var segmentedRowLabels: [String] = []
     private var recallButton: PillActionButton?
@@ -208,6 +215,9 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     public var closeButtonForTesting: PillActionButton? { closePanelButton }
     public var isUsingScrollFallbackForTesting: Bool { isUsingScrollFallback }
     public var hasOpaqueBgTintForTesting: Bool { hasOpaqueBgTint }
+    public var surfaceIdentifierForTesting: ObjectIdentifier? {
+        persistentSurfaceContainer.map { ObjectIdentifier($0) }
+    }
     public var hasDisconnectedDisplayNoticeForTesting: Bool { switchToCurrentDisplayButton != nil }
 
     public func triggerSwitchToCurrentDisplayForTesting() {
@@ -369,19 +379,6 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         isUsingScrollFallback = needsScrollFallback
 
         let panelSize = NSSize(width: width, height: clampedHeight)
-        let shell = NSView(frame: NSRect(origin: .zero, size: panelSize))
-        shell.wantsLayer = true
-
-        let (surface, contentHost) = GlassSurfaceFactory.makeSurface(
-            frame: NSRect(origin: .zero, size: panelSize),
-            cornerRadius: 14,
-            tintColor: NSColor(calibratedWhite: 0.08, alpha: 0.56),
-            reduceTransparency: motion.reduceTransparency,
-            fallbackMaterial: .popover
-        )
-        surface.translatesAutoresizingMaskIntoConstraints = false
-        shell.addSubview(surface)
-
         let usingNativeGlass: Bool = {
             #if canImport(FoundationModels)
             if !motion.reduceTransparency, #available(macOS 26.0, *) {
@@ -391,12 +388,76 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             return false
         }()
 
-        let bgTint = NSView(frame: NSRect(origin: .zero, size: panelSize))
-        bgTint.translatesAutoresizingMaskIntoConstraints = false
-        bgTint.wantsLayer = true
-        bgTint.layer?.cornerRadius = 14
-        bgTint.layer?.cornerCurve = .continuous
-        bgTint.layer?.masksToBounds = true
+        let shell: NSView
+        let bgTint: NSView
+        let bodyContainer: NSView
+        if let existingShell = persistentShellView,
+           let existingSurface = persistentSurfaceContainer,
+           let existingBg = persistentBgTintView,
+           let existingBody = persistentBodyContainer,
+           lastSurfaceReduceTransparency == motion.reduceTransparency {
+            shell = existingShell
+            bgTint = existingBg
+            bodyContainer = existingBody
+            existingShell.frame = NSRect(origin: .zero, size: panelSize)
+            existingSurface.frame = NSRect(origin: .zero, size: panelSize)
+            for sub in existingBody.subviews {
+                sub.removeFromSuperview()
+            }
+        } else {
+            let newShell = NSView(frame: NSRect(origin: .zero, size: panelSize))
+            newShell.wantsLayer = true
+
+            let (surface, contentHost) = GlassSurfaceFactory.makeSurface(
+                frame: NSRect(origin: .zero, size: panelSize),
+                cornerRadius: 14,
+                tintColor: NSColor(calibratedWhite: 0.08, alpha: 0.56),
+                reduceTransparency: motion.reduceTransparency,
+                fallbackMaterial: .popover
+            )
+            surface.translatesAutoresizingMaskIntoConstraints = false
+            newShell.addSubview(surface)
+
+            let newBgTint = NSView(frame: NSRect(origin: .zero, size: panelSize))
+            newBgTint.translatesAutoresizingMaskIntoConstraints = false
+            newBgTint.wantsLayer = true
+            newBgTint.layer?.cornerRadius = 14
+            newBgTint.layer?.cornerCurve = .continuous
+            newBgTint.layer?.masksToBounds = true
+            contentHost.addSubview(newBgTint)
+
+            let newBody = NSView()
+            newBody.translatesAutoresizingMaskIntoConstraints = false
+            newBgTint.addSubview(newBody)
+
+            NSLayoutConstraint.activate([
+                surface.leadingAnchor.constraint(equalTo: newShell.leadingAnchor),
+                surface.trailingAnchor.constraint(equalTo: newShell.trailingAnchor),
+                surface.topAnchor.constraint(equalTo: newShell.topAnchor),
+                surface.bottomAnchor.constraint(equalTo: newShell.bottomAnchor),
+
+                newBgTint.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
+                newBgTint.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
+                newBgTint.topAnchor.constraint(equalTo: contentHost.topAnchor),
+                newBgTint.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor),
+
+                newBody.leadingAnchor.constraint(equalTo: newBgTint.leadingAnchor, constant: 14),
+                newBody.trailingAnchor.constraint(equalTo: newBgTint.trailingAnchor, constant: -14),
+                newBody.topAnchor.constraint(equalTo: newBgTint.topAnchor, constant: 12),
+                newBody.bottomAnchor.constraint(equalTo: newBgTint.bottomAnchor, constant: -12),
+            ])
+
+            persistentShellView = newShell
+            persistentSurfaceContainer = surface
+            persistentSurfaceHost = contentHost
+            persistentBgTintView = newBgTint
+            persistentBodyContainer = newBody
+            lastSurfaceReduceTransparency = motion.reduceTransparency
+            shell = newShell
+            bgTint = newBgTint
+            bodyContainer = newBody
+        }
+
         if usingNativeGlass {
             // Preserve Liquid Glass depth on macOS 26+; apply crisp 1pt hairline border only.
             bgTint.layer?.backgroundColor = NSColor.clear.cgColor
@@ -412,10 +473,9 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             bgTint.layer?.borderColor = NSColor.white.withAlphaComponent(motion.increaseContrast ? 0.30 : 0.16).cgColor
             hasOpaqueBgTint = true
         }
-        contentHost.addSubview(bgTint)
 
         if needsScrollFallback {
-            let panelScroll = NSScrollView(frame: NSRect(x: 14, y: 12, width: width - 28, height: clampedHeight - 24))
+            let panelScroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: width - 28, height: clampedHeight - 24))
             panelScroll.translatesAutoresizingMaskIntoConstraints = false
             panelScroll.drawsBackground = false
             panelScroll.hasVerticalScroller = true
@@ -427,23 +487,13 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             doc.translatesAutoresizingMaskIntoConstraints = false
             doc.addSubview(rootStack)
             panelScroll.documentView = doc
-            bgTint.addSubview(panelScroll)
+            bodyContainer.addSubview(panelScroll)
 
             NSLayoutConstraint.activate([
-                surface.leadingAnchor.constraint(equalTo: shell.leadingAnchor),
-                surface.trailingAnchor.constraint(equalTo: shell.trailingAnchor),
-                surface.topAnchor.constraint(equalTo: shell.topAnchor),
-                surface.bottomAnchor.constraint(equalTo: shell.bottomAnchor),
-
-                bgTint.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
-                bgTint.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
-                bgTint.topAnchor.constraint(equalTo: contentHost.topAnchor),
-                bgTint.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor),
-
-                panelScroll.leadingAnchor.constraint(equalTo: bgTint.leadingAnchor, constant: 14),
-                panelScroll.trailingAnchor.constraint(equalTo: bgTint.trailingAnchor, constant: -14),
-                panelScroll.topAnchor.constraint(equalTo: bgTint.topAnchor, constant: 12),
-                panelScroll.bottomAnchor.constraint(equalTo: bgTint.bottomAnchor, constant: -12),
+                panelScroll.leadingAnchor.constraint(equalTo: bodyContainer.leadingAnchor),
+                panelScroll.trailingAnchor.constraint(equalTo: bodyContainer.trailingAnchor),
+                panelScroll.topAnchor.constraint(equalTo: bodyContainer.topAnchor),
+                panelScroll.bottomAnchor.constraint(equalTo: bodyContainer.bottomAnchor),
 
                 rootStack.leadingAnchor.constraint(equalTo: doc.leadingAnchor),
                 rootStack.trailingAnchor.constraint(equalTo: doc.trailingAnchor),
@@ -452,27 +502,19 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                 doc.widthAnchor.constraint(equalTo: panelScroll.contentView.widthAnchor),
             ])
         } else {
-            bgTint.addSubview(rootStack)
+            bodyContainer.addSubview(rootStack)
 
             NSLayoutConstraint.activate([
-                surface.leadingAnchor.constraint(equalTo: shell.leadingAnchor),
-                surface.trailingAnchor.constraint(equalTo: shell.trailingAnchor),
-                surface.topAnchor.constraint(equalTo: shell.topAnchor),
-                surface.bottomAnchor.constraint(equalTo: shell.bottomAnchor),
-
-                bgTint.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
-                bgTint.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
-                bgTint.topAnchor.constraint(equalTo: contentHost.topAnchor),
-                bgTint.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor),
-
-                rootStack.leadingAnchor.constraint(equalTo: bgTint.leadingAnchor, constant: 14),
-                rootStack.trailingAnchor.constraint(equalTo: bgTint.trailingAnchor, constant: -14),
-                rootStack.topAnchor.constraint(equalTo: bgTint.topAnchor, constant: 12),
-                rootStack.bottomAnchor.constraint(equalTo: bgTint.bottomAnchor, constant: -12),
+                rootStack.leadingAnchor.constraint(equalTo: bodyContainer.leadingAnchor),
+                rootStack.trailingAnchor.constraint(equalTo: bodyContainer.trailingAnchor),
+                rootStack.topAnchor.constraint(equalTo: bodyContainer.topAnchor),
+                rootStack.bottomAnchor.constraint(equalTo: bodyContainer.bottomAnchor),
             ])
         }
 
-        contentView = shell
+        if contentView !== shell {
+            contentView = shell
+        }
 
         let targetFrame = QuickControlLayout.panelFrame(
             anchorRect: currentAnchorRect,

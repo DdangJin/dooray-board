@@ -434,6 +434,61 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         XCTAssertTrue(controller.isMentionSavedBadgeVisibleForTesting)
     }
 
+    func testMilestone3QuickControlPersistentSurfaceAcrossUpdates() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let cal = Calendar(identifier: .gregorian)
+        let display = DisplayDescriptor(
+            displayId: 22,
+            name: "Main Display",
+            frame: DisplayRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: DisplayRect(x: 0, y: 0, width: 1440, height: 875),
+            isPrimary: true
+        )
+        @MainActor final class FlagBox { var reduceTransparency = false }
+        let motionFlag = FlagBox()
+        let state = QuickControlState(
+            settings: SettingsSnapshot(displayMode: .dedicatedBoard),
+            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            displays: [display],
+            resolvedDisplay: display,
+            targetDisplayName: display.name,
+            highPriorityItems: [],
+            recentItems: [],
+            dismissedHistory: [],
+            snoozedCards: [],
+            recentTitles: [],
+            visibleCount: 2,
+            hasPinnedCards: false,
+            hasUnpinnedCards: true,
+            isSummarizerAvailable: true,
+            updateStatus: .idle,
+            loginItemState: nil,
+            appVersion: "1.11.0",
+            now: now,
+            calendar: cal
+        )
+
+        let panel = QuickControlPanel(
+            callbacks: QuickControlCallbacks(),
+            motionInputProvider: { AccessibilityMotionInput(reduceTransparency: motionFlag.reduceTransparency) }
+        )
+        defer { panel.dismiss() }
+
+        let anchor = NSRect(x: -4000, y: -4240, width: 48, height: 24)
+        let visibleFrame = NSRect(x: -5000, y: -5000, width: 1280, height: 775)
+        panel.show(anchoredTo: anchor, state: state, visibleFrameOverride: visibleFrame)
+        let initialSurfaceId = try XCTUnwrap(panel.surfaceIdentifierForTesting)
+
+        var updated = state
+        updated.visibleCount = 5
+        panel.update(state: updated)
+        XCTAssertEqual(panel.surfaceIdentifierForTesting, initialSurfaceId)
+
+        motionFlag.reduceTransparency = true
+        panel.update(state: updated)
+        XCTAssertNotEqual(panel.surfaceIdentifierForTesting, initialSurfaceId)
+    }
+
     private func collectSubviews<T: NSView>(ofType type: T.Type, in root: NSView) -> [T] {
         var result: [T] = []
         for sub in root.subviews {
