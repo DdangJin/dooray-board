@@ -25,11 +25,17 @@ final class BannerAndBoardUITests: XCTestCase {
         return 0.2126 * srgb.redComponent + 0.7152 * srgb.greenComponent + 0.0722 * srgb.blueComponent
     }
 
-    private func makeMouseUpEvent(in window: NSWindow, at viewPoint: NSPoint, from view: NSView, optionPressed: Bool = false) throws -> NSEvent {
+    private func makeMouseEvent(
+        type: NSEvent.EventType,
+        in window: NSWindow,
+        at viewPoint: NSPoint,
+        from view: NSView,
+        optionPressed: Bool = false
+    ) throws -> NSEvent {
         let winPt = view.convert(viewPoint, to: nil)
         let flags: NSEvent.ModifierFlags = optionPressed ? [.option] : []
         return try XCTUnwrap(NSEvent.mouseEvent(
-            with: .leftMouseUp,
+            with: type,
             location: winPt,
             modifierFlags: flags,
             timestamp: 0,
@@ -39,6 +45,15 @@ final class BannerAndBoardUITests: XCTestCase {
             clickCount: 1,
             pressure: 1.0
         ))
+    }
+
+    private func makeMouseUpEvent(in window: NSWindow, at viewPoint: NSPoint, from view: NSView, optionPressed: Bool = false) throws -> NSEvent {
+        try makeMouseEvent(type: .leftMouseUp, in: window, at: viewPoint, from: view, optionPressed: optionPressed)
+    }
+
+    private func performClick(on view: NSView, in window: NSWindow, at viewPoint: NSPoint, optionPressed: Bool = false) throws {
+        view.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, in: window, at: viewPoint, from: view, optionPressed: optionPressed))
+        view.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, in: window, at: viewPoint, from: view, optionPressed: optionPressed))
     }
 
     // PARITY_MATRIX §1.7 L477-502: BannerPanel & BannerCardView + Light Mode luminance
@@ -396,8 +411,7 @@ final class BannerAndBoardUITests: XCTestCase {
         }
 
         // Click on card body triggers onActivate(optionPressed)
-        let bodyEvent = try makeMouseUpEvent(in: panel, at: NSPoint(x: 40, y: 150), from: cardView, optionPressed: true)
-        cardView.mouseUp(with: bodyEvent)
+        try performClick(on: cardView, in: panel, at: NSPoint(x: 40, y: 150), optionPressed: true)
         XCTAssertEqual(activatedOption, true)
 
         // Contextual snooze menu includes injected option
@@ -407,14 +421,12 @@ final class BannerAndBoardUITests: XCTestCase {
         // Attachment box acceptsFirstMouse and fires onOpenAttachmentLink
         let attBox = try XCTUnwrap(collectSubviews(ofType: ClickableAttachmentBox.self, in: cardView).first)
         XCTAssertTrue(attBox.acceptsFirstMouse(for: nil))
-        let attEvent = try makeMouseUpEvent(in: panel, at: NSPoint(x: attBox.bounds.midX, y: attBox.bounds.midY), from: attBox)
-        attBox.mouseUp(with: attEvent)
+        try performClick(on: attBox, in: panel, at: NSPoint(x: attBox.bounds.midX, y: attBox.bounds.midY))
         XCTAssertEqual(openedURL, link)
 
         // Individual button taps work (skip snoozeButton which runs modal NSMenu.popUp)
         for btn in cardView.actionButtonsForTesting where btn.toolTip != "나중에 다시 보기 (카드 임시 보류)" {
-            let event = try makeMouseUpEvent(in: panel, at: NSPoint(x: btn.bounds.midX, y: btn.bounds.midY), from: btn)
-            btn.mouseUp(with: event)
+            try performClick(on: btn, in: panel, at: NSPoint(x: btn.bounds.midX, y: btn.bounds.midY))
         }
         XCTAssertTrue(dismissed)
         XCTAssertTrue(muted)
@@ -936,11 +948,9 @@ final class BannerAndBoardUITests: XCTestCase {
         cardView.layoutSubtreeIfNeeded()
         let attBox = try XCTUnwrap(collectSubviews(ofType: ClickableAttachmentBox.self, in: cardView).first)
         let attCenter = cardView.convert(NSPoint(x: attBox.bounds.midX, y: attBox.bounds.midY), from: attBox)
-        let upEvt = try makeMouseUpEvent(in: cardHost, at: attCenter, from: cardView)
-        cardView.mouseUp(with: upEvt)
+        try performClick(on: cardView, in: cardHost, at: attCenter)
         XCTAssertFalse(cardActivated)
-        let directEvt = try makeMouseUpEvent(in: cardHost, at: NSPoint(x: attBox.bounds.midX, y: attBox.bounds.midY), from: attBox)
-        attBox.mouseUp(with: directEvt)
+        try performClick(on: attBox, in: cardHost, at: NSPoint(x: attBox.bounds.midX, y: attBox.bounds.midY))
         XCTAssertTrue(attOpened)
     }
 
@@ -1540,5 +1550,149 @@ final class BannerAndBoardUITests: XCTestCase {
         banner.updateSettings(SettingsSnapshot(displayMode: .banner, toastDuration: 6.0))
         let glassIdAfter = try XCTUnwrap(banner.glassSurfaceIdentifierForTesting)
         XCTAssertNotEqual(glassIdBefore, glassIdAfter)
+    }
+
+    func testMilestone4InteractionsSwipeTriageDynamicUndoToastStandbyAndHeaderControls() throws {
+        // 1. CardScale message limits & SwipeTriagePolicy default maxOffset preservation
+        XCTAssertEqual(CardScale.hero.maxMessagesToShow(), 6)
+        XCTAssertEqual(CardScale.large.maxMessagesToShow(), 4)
+        XCTAssertEqual(SwipeTriagePolicy.clampedVisualOffset(for: 200), 24.0)
+
+        let baseNow = Date(timeIntervalSince1970: 1_800_000_000)
+        let dmNotif = DoorayNotification(
+            recId: 501,
+            title: "김개발",
+            subtitle: nil,
+            body: "김개발: PR 리뷰 부탁드려요",
+            sender: "김개발",
+            cleanBody: "PR 리뷰 부탁드려요",
+            priority: .dm,
+            deliveredDate: baseNow,
+            isTest: true,
+            channelId: "ch-501"
+        )
+        let extraMessages = (1...7).map { idx in
+            DoorayNotification(
+                recId: Int64(510 + idx),
+                title: "김개발",
+                subtitle: nil,
+                body: "메시지 \(idx)",
+                sender: "김개발",
+                cleanBody: "메시지 \(idx)",
+                priority: .group,
+                deliveredDate: baseNow.addingTimeInterval(TimeInterval(-idx)),
+                isTest: true,
+                channelId: "ch-501"
+            )
+        }
+        let multiCard = ChannelCard(channelId: "ch-501", title: "김개발", messages: [dmNotif] + extraMessages)
+
+        // 2. mouseUp wasPressed guard + context menu copy/expand + full-card foreground container
+        var activated = 0
+        let cardView = BoardCardView(
+            frame: NSRect(x: 0, y: 0, width: 420, height: 260),
+            card: multiCard,
+            isHighlighted: true,
+            scale: .medium,
+            onActivate: { _ in activated += 1 },
+            onDismiss: {},
+            onMute: {},
+            onTogglePin: {},
+            onSnooze: { _ in },
+            onOpenAttachmentLink: { _ in },
+            onToggleExpand: {}
+        )
+        let dummyWindow = NonActivatingOverlayPanel(
+            contentRect: NSRect(x: -5000, y: -5000, width: 440, height: 280)
+        )
+        defer { dummyWindow.close() }
+        dummyWindow.contentView?.addSubview(cardView)
+        if let syntheticUp = try? makeMouseUpEvent(in: dummyWindow, at: NSPoint(x: 20, y: 20), from: cardView) {
+            cardView.mouseUp(with: syntheticUp)
+        }
+        XCTAssertEqual(activated, 0, "mouseUp without prior mouseDown must not fire onActivate")
+
+        let menuTitles = cardView.contextMenuForTesting().items.map(\.title)
+        XCTAssertTrue(menuTitles.contains("메시지 복사"))
+        XCTAssertTrue(menuTitles.contains(where: { $0.contains("펼치기") }))
+        XCTAssertNotNil(cardView.foregroundContainerForTesting)
+
+        // BannerCardView wasPressed guard + horizontal swipe-to-dismiss
+        let bannerCard = BannerCardView(frame: NSRect(x: 0, y: 0, width: 360, height: 100))
+        var bannerActivated = 0
+        var bannerDismissed = 0
+        bannerCard.onActivate = { _ in bannerActivated += 1 }
+        bannerCard.onDismiss = { bannerDismissed += 1 }
+        dummyWindow.contentView?.addSubview(bannerCard)
+        if let syntheticBannerUp = try? makeMouseUpEvent(in: dummyWindow, at: NSPoint(x: 20, y: 20), from: bannerCard) {
+            bannerCard.mouseUp(with: syntheticBannerUp)
+        }
+        XCTAssertEqual(bannerActivated, 0)
+        bannerCard.simulateSwipeForTesting(deltaX: 90, deltaY: 4)
+        XCTAssertEqual(bannerDismissed, 1)
+
+        // VoiceOver help + SegmentedPillControl radioGroup role
+        let pill = ClickablePillView()
+        pill.toolTip = "도움말 테스트"
+        XCTAssertEqual(pill.accessibilityHelp(), "도움말 테스트")
+        let seg = SegmentedPillControl(segments: [
+            SegmentedPillControl.Segment(title: "A", isSelected: true, onSelect: {}),
+            SegmentedPillControl.Segment(title: "B", isSelected: false, onSelect: {}),
+        ])
+        XCTAssertFalse(seg.isAccessibilityElement())
+        XCTAssertEqual(seg.accessibilityRole(), .radioGroup)
+
+        // 3. StandbyView updateClock refreshes snooze countdown dynamically
+        let snoozedEntry = SnoozedCard(card: multiCard, wakeAt: baseNow.addingTimeInterval(25 * 60))
+        let standby = BoardStandbyView(
+            watcherStatus: .watching(appId: 59, lastRecId: 1),
+            snoozedCards: [snoozedEntry],
+            settings: SettingsSnapshot(),
+            dailySummary: nil,
+            isDimStandby: false,
+            pixelShiftOffset: DisplayPoint(x: 0, y: 0),
+            motionInput: AccessibilityMotionInput(),
+            now: baseNow,
+            calendar: Calendar(identifier: .gregorian)
+        )
+        let beforeTexts = collectSubviews(ofType: NSTextField.self, in: standby).map(\.stringValue)
+        XCTAssertTrue(beforeTexts.contains(where: { $0.contains("약 25분 뒤") }))
+        standby.updateClock(
+            now: baseNow.addingTimeInterval(10 * 60),
+            calendar: Calendar(identifier: .gregorian),
+            dailySummary: nil,
+            isDimStandby: false,
+            pixelShiftOffset: DisplayPoint(x: 0, y: 0),
+            motionInput: AccessibilityMotionInput()
+        )
+        let afterTexts = collectSubviews(ofType: NSTextField.self, in: standby).map(\.stringValue)
+        XCTAssertTrue(afterTexts.contains(where: { $0.contains("약 15분 뒤") }))
+
+        // 4. DedicatedBoardPanel undoToastBar dynamically clears BotTickerBarView + Header Pause/Filter pills across widths
+        let botMsg = DoorayNotification(recId: 601, title: "CI 봇", subtitle: nil, body: "성공", priority: .bot, deliveredDate: baseNow, isTest: true, channelId: "bot-601")
+        let botCard = ChannelCard(channelId: "bot-601", title: "CI 봇", messages: [botMsg])
+        let board = DedicatedBoardPanel(
+            frame: NSRect(x: -5000, y: -5000, width: 1280, height: 800),
+            settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .humanOnly),
+            nowProvider: { baseNow }
+        )
+        defer { board.close() }
+        board.update(snapshot: BoardSnapshot(cards: [multiCard]), settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .humanOnly))
+        let offsetWithoutTicker = board.undoToastBottomOffsetForTesting
+        board.update(snapshot: BoardSnapshot(cards: [multiCard, botCard]), settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .humanOnly))
+        let offsetWithTicker = board.undoToastBottomOffsetForTesting
+        XCTAssertGreaterThan(abs(offsetWithTicker), abs(offsetWithoutTicker) + 10)
+
+        for width in [960.0, 720.0] {
+            let narrowBoard = DedicatedBoardPanel(
+                frame: NSRect(x: -5000, y: -5000, width: width, height: width < 800 ? 1280 : 540),
+                settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .humanOnly),
+                nowProvider: { baseNow }
+            )
+            defer { narrowBoard.close() }
+            narrowBoard.update(snapshot: BoardSnapshot(cards: [multiCard]), settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .humanOnly))
+            narrowBoard.contentView?.layoutSubtreeIfNeeded()
+            XCTAssertLessThanOrEqual(narrowBoard.headerLeftFrameForTesting.maxX, narrowBoard.headerRightFrameForTesting.minX + 0.5)
+        }
     }
 }

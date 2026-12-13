@@ -60,9 +60,11 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     private let canvasContainer = NSView()
 
     private let undoToastBar = NSView()
+    private var undoToastSurface: NSView?
     private let undoToastLabel = NSTextField(labelWithString: "")
     private let undoToastButton: PillActionButton
     private let undoToastWorkItem = WorkItemBox()
+    private var undoToastBottomConstraint: NSLayoutConstraint?
     private var undoToastCustomAction: (() -> Void)?
 
     private weak var standbyView: BoardStandbyView?
@@ -88,6 +90,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var onOpenFullDiskAccess: (() -> Void)?
     public var onTogglePause: (() -> Void)?
     public var onResetFilterToAll: (() -> Void)?
+    public var onCycleFilterMode: (() -> Void)?
     public var onPauseStateTransition: (() -> Void)?
     public var onUndoDismissed: (() -> Void)?
     public var onClearAll: (() -> Void)?
@@ -169,6 +172,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var clockTimerFireIntervalForTesting: TimeInterval? { clockTimerFireInterval }
     public var cardViewsForTesting: [BoardCardView] { cardViews }
     public var standbyViewForTesting: BoardStandbyView? { standbyView }
+    public var undoToastBottomOffsetForTesting: CGFloat {
+        undoToastBottomConstraint?.constant ?? -24
+    }
     public var backdropEffectStateForTesting: NSVisualEffectView.State? { backgroundEffectView?.state }
     public var isUndoToastVisibleForTesting: Bool { !undoToastBar.isHidden && undoToastBar.alphaValue > 0.01 }
     public var isAmbientP1EdgeVisibleForTesting: Bool { !ambientP1EdgeView.isHidden }
@@ -457,6 +463,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         configureUndoToastBar()
         backdropTintView.addSubview(undoToastBar)
 
+        let bottomConstraint = undoToastBar.bottomAnchor.constraint(equalTo: backdropTintView.bottomAnchor, constant: -24)
+        self.undoToastBottomConstraint = bottomConstraint
+
         NSLayoutConstraint.activate([
             headerView.leadingAnchor.constraint(equalTo: backdropTintView.leadingAnchor),
             headerView.trailingAnchor.constraint(equalTo: backdropTintView.trailingAnchor),
@@ -473,22 +482,41 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             ambientP1EdgeView.heightAnchor.constraint(equalToConstant: 3),
 
             undoToastBar.centerXAnchor.constraint(equalTo: backdropTintView.centerXAnchor),
-            undoToastBar.bottomAnchor.constraint(equalTo: backdropTintView.bottomAnchor, constant: -24),
+            bottomConstraint,
         ])
 
         self.contentView = effectView
     }
 
     private func configureUndoToastBar() {
+        let motionInput = motionInputProvider()
         undoToastBar.translatesAutoresizingMaskIntoConstraints = false
         undoToastBar.wantsLayer = true
         undoToastBar.layer?.cornerRadius = 12
         undoToastBar.layer?.cornerCurve = .continuous
-        undoToastBar.layer?.backgroundColor = NSColor(calibratedWhite: 0.14, alpha: 0.94).cgColor
+        undoToastBar.layer?.masksToBounds = true
         undoToastBar.layer?.borderWidth = 1
-        undoToastBar.layer?.borderColor = BoardColors.textWhite(alpha: 0.24).cgColor
+        undoToastBar.layer?.borderColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.36 : 0.24).cgColor
         undoToastBar.isHidden = true
         undoToastBar.alphaValue = 0
+
+        let surface = GlassSurfaceFactory.makeSurface(
+            frame: NSRect(x: 0, y: 0, width: 260, height: 38),
+            cornerRadius: 12,
+            tintColor: NSColor(calibratedWhite: 0.12, alpha: 0.72),
+            reduceTransparency: motionInput.reduceTransparency,
+            fallbackMaterial: .hudWindow
+        )
+        surface.container.translatesAutoresizingMaskIntoConstraints = false
+        undoToastBar.addSubview(surface.container)
+        self.undoToastSurface = surface.container
+
+        NSLayoutConstraint.activate([
+            surface.container.leadingAnchor.constraint(equalTo: undoToastBar.leadingAnchor),
+            surface.container.trailingAnchor.constraint(equalTo: undoToastBar.trailingAnchor),
+            surface.container.topAnchor.constraint(equalTo: undoToastBar.topAnchor),
+            surface.container.bottomAnchor.constraint(equalTo: undoToastBar.bottomAnchor),
+        ])
 
         undoToastLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
         undoToastLabel.textColor = BoardColors.textPrimary
@@ -505,13 +533,13 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 12
-        undoToastBar.addSubview(stack)
+        surface.contentHost.addSubview(stack)
 
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: undoToastBar.leadingAnchor, constant: 14),
-            stack.trailingAnchor.constraint(equalTo: undoToastBar.trailingAnchor, constant: -10),
-            stack.topAnchor.constraint(equalTo: undoToastBar.topAnchor, constant: 7),
-            stack.bottomAnchor.constraint(equalTo: undoToastBar.bottomAnchor, constant: -7),
+            stack.leadingAnchor.constraint(equalTo: surface.contentHost.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: surface.contentHost.trailingAnchor, constant: -10),
+            stack.topAnchor.constraint(equalTo: surface.contentHost.topAnchor, constant: 7),
+            stack.bottomAnchor.constraint(equalTo: surface.contentHost.bottomAnchor, constant: -7),
         ])
     }
 
@@ -632,10 +660,19 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         headerView.onOpenFullDiskAccess = { [weak self] in self?.onOpenFullDiskAccess?() }
         headerView.onTogglePause = { [weak self] in self?.onTogglePause?() }
         headerView.onResetFilterToAll = { [weak self] in self?.onResetFilterToAll?() }
+        headerView.onCycleFilterMode = { [weak self] in self?.onCycleFilterMode?() }
         headerView.onUndoDismissed = { [weak self] in self?.onUndoDismissed?() }
         headerView.onClearAll = { [weak self] in
-            self?.showUndoToast(message: "모든 카드를 확인 처리했습니다")
-            self?.onClearAll?()
+            guard let self else { return }
+            let unpinnedCount = self.snapshot.cards.filter { !$0.isPinned }.count
+            let toastMsg: String
+            if unpinnedCount > 0 && unpinnedCount < self.snapshot.cards.count {
+                toastMsg = "고정 제외 \(unpinnedCount)개 대화방을 확인 처리했습니다"
+            } else {
+                toastMsg = "대화방 \(self.snapshot.cards.count)개를 확인 처리했습니다"
+            }
+            self.showUndoToast(message: toastMsg)
+            self.onClearAll?()
         }
         headerView.onJumpToHighPriority = { [weak self] in
             self?.jumpToFirstHighPriorityCard()
@@ -811,6 +848,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 standby.bottomAnchor.constraint(equalTo: canvasContainer.bottomAnchor),
             ])
             standbyView = standby
+            undoToastBottomConstraint?.constant = -24
             updateBackdropForCurrentState()
             return
         }
@@ -865,12 +903,14 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             displayCards = mainCards
             upperCanvasY = pad + tickerH + tickerGap
             upperCanvasH = max(140, canvasH - tickerH - tickerGap)
+            undoToastBottomConstraint?.constant = -(tickerH + pad + 14)
         } else {
             botTickerView?.removeFromSuperview()
             botTickerView = nil
             displayCards = snapshot.cards
             upperCanvasY = pad
             upperCanvasH = canvasH
+            undoToastBottomConstraint?.constant = -24
         }
 
         let count = displayCards.count
@@ -1394,19 +1434,22 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 self?.onCardActivate?(cardId, optionPressed)
             },
             onDismiss: { [weak self] in
-                self?.showUndoToast(message: "카드를 확인 처리했습니다")
+                self?.showUndoToast(message: "'\(roomTitle)' 확인 처리했습니다")
                 self?.onCardDismiss?(cardId)
             },
             onMute: { [weak self] in
+                self?.showUndoToast(message: "'\(roomTitle)' 숨김 처리했습니다", duration: 2.5)
                 self?.onChannelMute?(roomTitle)
             },
             onMuteTemporarily: { [weak self] duration in
+                self?.showUndoToast(message: "'\(roomTitle)' 일시 알림 끄기 적용됨", duration: 2.5)
                 self?.onChannelMuteTemporarily?(roomTitle, duration)
             },
             onTogglePin: { [weak self] in
                 self?.onCardTogglePin?(cardId)
             },
             onSnooze: { [weak self] duration in
+                self?.showUndoToast(message: "'\(roomTitle)' 나중에 다시 보기 설정됨", duration: 2.5)
                 self?.onCardSnooze?(cardId, duration)
             },
             onOpenAttachmentLink: { [weak self] url in

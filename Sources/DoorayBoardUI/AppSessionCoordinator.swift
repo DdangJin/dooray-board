@@ -159,6 +159,9 @@ public final class AppSessionCoordinator {
         overlayCoordinator.onResetFilterToAll = { [weak self] in
             self?.resetFilterToAll()
         }
+        overlayCoordinator.onCycleFilterMode = { [weak self] in
+            self?.cycleFilterMode()
+        }
         overlayCoordinator.onPauseStateTransition = { [weak self] in
             self?.handlePauseStateTransition()
         }
@@ -845,6 +848,18 @@ public final class AppSessionCoordinator {
         settingsStore.update { $0.filterMode = .priorityAll }
         applyEffects(engine.applyFilterChanges())
         logger?.log("[app] filterMode = priorityAll (via board pill)")
+    }
+
+    public func cycleFilterMode() {
+        let allModes = FilterMode.allCases
+        let current = settingsStore.load().filterMode
+        let next: FilterMode
+        if let idx = allModes.firstIndex(of: current) {
+            next = allModes[(idx + 1) % allModes.count]
+        } else {
+            next = .priorityAll
+        }
+        selectFilterMode(next)
     }
 
     public func toggleChannelMention() {

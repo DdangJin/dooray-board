@@ -47,6 +47,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public var onOpenFullDiskAccess: (() -> Void)?
     public var onTogglePause: (() -> Void)?
     public var onResetFilterToAll: (() -> Void)?
+    public var onCycleFilterMode: (() -> Void)?
     public var onPauseStateTransition: (() -> Void)?
     public var onUndoDismissed: (() -> Void)?
     public var onShowCatchUpArrivals: (() -> Void)?
@@ -315,6 +316,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         panel.onOpenFullDiskAccess = { [weak self] in self?.onOpenFullDiskAccess?() }
         panel.onTogglePause = { [weak self] in self?.onTogglePause?() }
         panel.onResetFilterToAll = { [weak self] in self?.onResetFilterToAll?() }
+        panel.onCycleFilterMode = { [weak self] in self?.onCycleFilterMode?() }
         panel.onPauseStateTransition = { [weak self] in self?.onPauseStateTransition?() }
         panel.onUndoDismissed = { [weak self] in self?.onUndoDismissed?() }
         panel.onClearAll = { [weak self] in self?.onClearAll?() }

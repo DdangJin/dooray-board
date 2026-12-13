@@ -216,11 +216,11 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         panel.simulateRecentDrawerToggleForTesting()
         XCTAssertFalse(panel.isRecentDrawerExpandedForTesting)
 
-        // Adaptive banner mode switches segmented rows to "표시 방식" + "표시 시간"
+        // Adaptive banner mode switches segmented rows to include duration, font scale, and banner position
         var bannerState = boardState
         bannerState.settings.displayMode = .banner
         panel.update(state: bannerState)
-        XCTAssertEqual(panel.segmentedRowLabelsForTesting, ["표시 방식", "표시 시간"])
+        XCTAssertEqual(panel.segmentedRowLabelsForTesting, ["표시 방식", "표시 시간", "글자 크기", "표시 위치"])
         XCTAssertEqual(panel.toggleTileTitlesForTesting, ["일시정지", "배너 모드", "DM·멘션 집중", "AI 요약"])
 
         // P1 quick jump dismisses panel
@@ -487,6 +487,81 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         motionFlag.reduceTransparency = true
         panel.update(state: updated)
         XCTAssertNotEqual(panel.surfaceIdentifierForTesting, initialSurfaceId)
+    }
+
+    func testMilestone4QuickControlDisabledStatesRecoveryGapBannerControlsAndAccessibility() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let cal = Calendar(identifier: .gregorian)
+        let display = DisplayDescriptor(
+            displayId: 22,
+            name: "Main Display",
+            frame: DisplayRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: DisplayRect(x: 0, y: 0, width: 1440, height: 875),
+            isPrimary: true
+        )
+        let highItems = (1...5).map { idx in
+            HighPriorityMenuItem(id: UUID(), title: "중요방 \(idx)", priority: idx == 1 ? .mention : .dm, snippet: "메시지 \(idx)")
+        }
+        let dummyCard = ChannelCard(
+            channelId: "d1",
+            title: "닫은방",
+            messages: [DoorayNotification(recId: 1, title: "닫은방", subtitle: nil, body: "본문", priority: .group, deliveredDate: now, isTest: true, channelId: "d1")]
+        )
+        let state = QuickControlState(
+            settings: SettingsSnapshot(displayMode: .banner),
+            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            displays: [display],
+            resolvedDisplay: display,
+            targetDisplayName: display.name,
+            highPriorityItems: highItems,
+            recentItems: [],
+            dismissedHistory: [dummyCard],
+            snoozedCards: [],
+            recentTitles: [],
+            visibleCount: 0,
+            hasPinnedCards: false,
+            hasUnpinnedCards: false,
+            isSummarizerAvailable: true,
+            updateStatus: .idle,
+            loginItemState: nil,
+            appVersion: "1.11.0",
+            now: now,
+            calendar: cal
+        )
+
+        var selectedPositions: [BannerPosition] = []
+        var callbacks = QuickControlCallbacks()
+        callbacks.onSelectBannerPosition = { selectedPositions.append($0) }
+
+        let panel = QuickControlPanel(
+            callbacks: callbacks,
+            motionInputProvider: { AccessibilityMotionInput() }
+        )
+        defer { panel.dismiss() }
+        panel.show(anchoredTo: NSRect(x: -4000, y: -4240, width: 48, height: 24), state: state, visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 775))
+
+        let content = try XCTUnwrap(panel.contentView)
+        let buttons = collectSubviews(ofType: PillActionButton.self, in: content)
+        let recallBtn = try XCTUnwrap(buttons.first { ($0.accessibilityLabel() ?? "").contains("다시 보기") })
+        let clearBtn = try XCTUnwrap(buttons.first { ($0.accessibilityLabel() ?? "").contains("비우기") })
+        XCTAssertFalse(recallBtn.isEnabled)
+        XCTAssertFalse(recallBtn.isAccessibilityEnabled())
+        XCTAssertFalse(clearBtn.isEnabled)
+
+        let texts = collectSubviews(ofType: NSTextField.self, in: content).map(\.stringValue)
+        XCTAssertTrue(texts.contains(where: { $0.contains("+ 2건 더") || $0.contains("+2건 더") }))
+        XCTAssertEqual(panel.segmentedRowLabelsForTesting, ["표시 방식", "표시 시간", "글자 크기", "표시 위치"])
+
+        let allViews = collectSubviews(ofType: NSView.self, in: content)
+        let firstRow = try XCTUnwrap(allViews.first {
+            $0.isAccessibilityElement()
+                && $0.accessibilityRole() == .button
+                && ($0.accessibilityLabel() ?? "").contains("중요방 1")
+        })
+        let rowA11y = try XCTUnwrap(firstRow.accessibilityLabel())
+        XCTAssertTrue(rowA11y.contains("@멘션"))
+        XCTAssertTrue(rowA11y.contains("중요방 1"))
+        _ = selectedPositions
     }
 
     private func collectSubviews<T: NSView>(ofType type: T.Type, in root: NSView) -> [T] {

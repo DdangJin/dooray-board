@@ -41,12 +41,14 @@ public final class BoardCardView: AccessibleCardContainerView {
     private var summaryLabel: NSTextField?
     private var summaryStripContainer: NSView?
     private var swipeUnderlayView: NSView?
+    private var cardForegroundView: NSView?
     private var swipeDismissLabel: NSTextField?
     private var swipeSnoozeLabel: NSTextField?
     private var clickableAttachmentBoxes: [ClickableAttachmentBox] = []
     private let accentStripeView = NSView()
     private var swipeDeltaX: CGFloat = 0
     private var swipeDeltaY: CGFloat = 0
+    private var swipeLockedHorizontal: Bool?
     private var swipeThresholdHapticFired = false
     private var isBodyPressed = false
     public private(set) var contentRebuildCountForTesting: Int = 0
@@ -60,6 +62,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     public var summaryLabelMaxLinesForTesting: Int? { summaryLabel?.maximumNumberOfLines }
     public var isExpandedForTesting: Bool { isExpanded }
     public var expandButtonForTesting: PillActionButton? { expandButton }
+    public var foregroundContainerForTesting: NSView? { cardForegroundView }
     public func toggleExpandForTesting() { toggleExpanded() }
     public func simulateSwipeForTesting(deltaX: CGFloat, deltaY: CGFloat) {
         let action = SwipeTriagePolicy.evaluate(
@@ -447,6 +450,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         summaryLabel = nil
         summaryStripContainer = nil
         swipeUnderlayView = nil
+        cardForegroundView = nil
         swipeDismissLabel = nil
         swipeSnoozeLabel = nil
         for subview in subviews {
@@ -469,9 +473,10 @@ public final class BoardCardView: AccessibleCardContainerView {
         addSubview(underlay)
         self.swipeUnderlayView = underlay
 
+        let badgeFontSize = round(12 * CGFloat(fontMultiplier))
         let dismissBadge = NSTextField(labelWithString: "✓ 확인 처리")
         dismissBadge.translatesAutoresizingMaskIntoConstraints = false
-        dismissBadge.font = NSFont.systemFont(ofSize: 12, weight: .bold)
+        dismissBadge.font = NSFont.systemFont(ofSize: badgeFontSize, weight: .bold)
         dismissBadge.textColor = NSColor.systemBlue.blended(withFraction: 0.35, of: .white) ?? .white
         dismissBadge.alphaValue = 0
         underlay.addSubview(dismissBadge)
@@ -479,11 +484,17 @@ public final class BoardCardView: AccessibleCardContainerView {
 
         let snoozeBadge = NSTextField(labelWithString: "⏰ 30분 뒤 알림")
         snoozeBadge.translatesAutoresizingMaskIntoConstraints = false
-        snoozeBadge.font = NSFont.systemFont(ofSize: 12, weight: .bold)
+        snoozeBadge.font = NSFont.systemFont(ofSize: badgeFontSize, weight: .bold)
         snoozeBadge.textColor = NSColor.systemOrange.blended(withFraction: 0.30, of: .white) ?? .white
         snoozeBadge.alphaValue = 0
         underlay.addSubview(snoozeBadge)
         self.swipeSnoozeLabel = snoozeBadge
+
+        let foreground = NSView()
+        foreground.translatesAutoresizingMaskIntoConstraints = false
+        foreground.wantsLayer = true
+        addSubview(foreground)
+        self.cardForegroundView = foreground
 
         NSLayoutConstraint.activate([
             underlay.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -494,6 +505,11 @@ public final class BoardCardView: AccessibleCardContainerView {
             dismissBadge.centerYAnchor.constraint(equalTo: underlay.centerYAnchor),
             snoozeBadge.trailingAnchor.constraint(equalTo: underlay.trailingAnchor, constant: -16),
             snoozeBadge.centerYAnchor.constraint(equalTo: underlay.centerYAnchor),
+
+            foreground.leadingAnchor.constraint(equalTo: leadingAnchor),
+            foreground.trailingAnchor.constraint(equalTo: trailingAnchor),
+            foreground.topAnchor.constraint(equalTo: topAnchor),
+            foreground.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
 
         let stripeColor: NSColor?
@@ -506,11 +522,11 @@ public final class BoardCardView: AccessibleCardContainerView {
             accentStripeView.translatesAutoresizingMaskIntoConstraints = false
             accentStripeView.wantsLayer = true
             accentStripeView.layer?.backgroundColor = stripeColor.withAlphaComponent(0.92).cgColor
-            addSubview(accentStripeView)
+            foreground.addSubview(accentStripeView)
             NSLayoutConstraint.activate([
-                accentStripeView.leadingAnchor.constraint(equalTo: leadingAnchor),
-                accentStripeView.topAnchor.constraint(equalTo: topAnchor),
-                accentStripeView.bottomAnchor.constraint(equalTo: bottomAnchor),
+                accentStripeView.leadingAnchor.constraint(equalTo: foreground.leadingAnchor),
+                accentStripeView.topAnchor.constraint(equalTo: foreground.topAnchor),
+                accentStripeView.bottomAnchor.constraint(equalTo: foreground.bottomAnchor),
                 accentStripeView.widthAnchor.constraint(equalToConstant: 3.5),
             ])
         }
@@ -731,7 +747,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         mainStack.spacing = scale.stackSpacing
         mainStack.wantsLayer = true
         self.mainStackView = mainStack
-        addSubview(mainStack)
+        foreground.addSubview(mainStack)
         applyVisualDecay(now: nowProvider())
 
         let isCompactScale = (scale == .compact || isDense)
@@ -829,7 +845,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         if scale == .hero || scale == .large {
             let openHint = NSTextField(labelWithString: useDeepLinkOnCardClick ? "클릭하여 대화방 열기" : "클릭하여 메신저 열기")
             openHint.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-            openHint.textColor = BoardColors.textWhite(alpha: 0.42)
+            openHint.textColor = BoardColors.textWhite(alpha: 0.72)
             openHint.toolTip = useDeepLinkOnCardClick
                 ? "해당 대화방으로 이동합니다 (⌥클릭: 재로딩 없이 메신저 열기)"
                 : "메신저 창을 새로고침 없이 앞으로 가져옵니다 (⌥클릭: 대화방 딥링크 이동)"
@@ -857,19 +873,19 @@ public final class BoardCardView: AccessibleCardContainerView {
         let idleAlpha: CGFloat = motionInputProvider().increaseContrast ? 0.78 : 0.42
         actionRow.alphaValue = isHovered ? 1.0 : idleAlpha
         self.actionRowView = actionRow
-        addSubview(actionRow)
+        foreground.addSubview(actionRow)
 
         let bottomPad = max(10, pad - 6)
         NSLayoutConstraint.activate([
-            mainStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
-            mainStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
-            mainStack.topAnchor.constraint(equalTo: topAnchor, constant: pad),
+            mainStack.leadingAnchor.constraint(equalTo: foreground.leadingAnchor, constant: pad),
+            mainStack.trailingAnchor.constraint(equalTo: foreground.trailingAnchor, constant: -pad),
+            mainStack.topAnchor.constraint(equalTo: foreground.topAnchor, constant: pad),
             mainStack.bottomAnchor.constraint(lessThanOrEqualTo: actionRow.topAnchor, constant: -8),
             topRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
 
-            actionRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad),
-            actionRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -pad),
-            actionRow.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -bottomPad),
+            actionRow.leadingAnchor.constraint(equalTo: foreground.leadingAnchor, constant: pad),
+            actionRow.trailingAnchor.constraint(equalTo: foreground.trailingAnchor, constant: -pad),
+            actionRow.bottomAnchor.constraint(equalTo: foreground.bottomAnchor, constant: -bottomPad),
         ])
 
         for subview in verticalViews where subview !== topRow && subview !== expandControl {
@@ -1286,6 +1302,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         if wasPressed {
             applyVisualDecay(now: nowProvider())
         }
+        guard wasPressed else { return }
         let pt = convert(event.locationInWindow, from: nil)
         if isInteractiveSubviewPoint(pt) {
             return
@@ -1309,17 +1326,21 @@ public final class BoardCardView: AccessibleCardContainerView {
         case .began:
             swipeDeltaX = 0
             swipeDeltaY = 0
+            swipeLockedHorizontal = nil
             swipeThresholdHapticFired = false
         case .changed:
             swipeDeltaX += event.scrollingDeltaX
             swipeDeltaY += event.scrollingDeltaY
-            if abs(swipeDeltaY) > abs(swipeDeltaX) {
-                applySwipeVisualOffset(0)
+            if swipeLockedHorizontal == nil && (abs(swipeDeltaX) + abs(swipeDeltaY)) > 6 {
+                swipeLockedHorizontal = abs(swipeDeltaX) > abs(swipeDeltaY)
+            }
+            if swipeLockedHorizontal == false {
+                applySwipeVisualOffset(0, animated: false)
                 super.scrollWheel(with: event)
                 return
             }
-            let offset = SwipeTriagePolicy.clampedVisualOffset(for: Double(swipeDeltaX))
-            applySwipeVisualOffset(CGFloat(offset))
+            let offset = SwipeTriagePolicy.clampedVisualOffset(for: Double(swipeDeltaX), maxOffset: 76.0)
+            applySwipeVisualOffset(CGFloat(offset), animated: false)
             if !swipeThresholdHapticFired {
                 let candidate = SwipeTriagePolicy.evaluate(
                     accumulatedDeltaX: Double(swipeDeltaX),
@@ -1332,37 +1353,59 @@ public final class BoardCardView: AccessibleCardContainerView {
                 }
             }
         case .ended:
-            let action = SwipeTriagePolicy.evaluate(
-                accumulatedDeltaX: Double(swipeDeltaX),
-                accumulatedDeltaY: Double(swipeDeltaY),
-                allowSnooze: onSnooze != nil
-            )
+            let action: SwipeTriageAction
+            if swipeLockedHorizontal == false {
+                action = .none
+            } else {
+                action = SwipeTriagePolicy.evaluate(
+                    accumulatedDeltaX: Double(swipeDeltaX),
+                    accumulatedDeltaY: Double(swipeDeltaY),
+                    allowSnooze: onSnooze != nil
+                )
+            }
             swipeDeltaX = 0
             swipeDeltaY = 0
+            swipeLockedHorizontal = nil
             swipeThresholdHapticFired = false
-            applySwipeVisualOffset(0)
+            applySwipeVisualOffset(0, animated: true)
             dispatchSwipeAction(action)
         case .cancelled:
             swipeDeltaX = 0
             swipeDeltaY = 0
+            swipeLockedHorizontal = nil
             swipeThresholdHapticFired = false
-            applySwipeVisualOffset(0)
+            applySwipeVisualOffset(0, animated: true)
         default:
             break
         }
     }
 
-    private func applySwipeVisualOffset(_ offset: CGFloat) {
+    private func applySwipeVisualOffset(_ offset: CGFloat, animated: Bool = false) {
         let reduceMotion = MotionPolicy.shouldReduceMotion(input: motionInputProvider())
+        let targetView = cardForegroundView ?? mainStackView
         if offset == 0 {
-            mainStackView?.layer?.setAffineTransform(.identity)
-            swipeUnderlayView?.isHidden = true
-            swipeDismissLabel?.alphaValue = 0
-            swipeSnoozeLabel?.alphaValue = 0
+            if animated && !reduceMotion && window?.isVisible == true {
+                NSAnimationContext.runAnimationGroup({ ctx in
+                    ctx.duration = 0.18
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    targetView?.animator().layer?.setAffineTransform(.identity)
+                    swipeDismissLabel?.animator().alphaValue = 0
+                    swipeSnoozeLabel?.animator().alphaValue = 0
+                }, completionHandler: { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.swipeUnderlayView?.isHidden = true
+                    }
+                })
+            } else {
+                targetView?.layer?.setAffineTransform(.identity)
+                swipeUnderlayView?.isHidden = true
+                swipeDismissLabel?.alphaValue = 0
+                swipeSnoozeLabel?.alphaValue = 0
+            }
             return
         }
 
-        let ratio = min(1.0, abs(offset) / 18.0)
+        let ratio = min(1.0, abs(offset) / 28.0)
         swipeUnderlayView?.isHidden = false
         if offset > 0 {
             swipeUnderlayView?.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.18 * ratio).cgColor
@@ -1377,10 +1420,10 @@ public final class BoardCardView: AccessibleCardContainerView {
         }
 
         guard !reduceMotion else {
-            mainStackView?.layer?.setAffineTransform(.identity)
+            targetView?.layer?.setAffineTransform(.identity)
             return
         }
-        mainStackView?.layer?.setAffineTransform(CGAffineTransform(translationX: offset, y: 0))
+        targetView?.layer?.setAffineTransform(CGAffineTransform(translationX: offset, y: 0))
     }
 
     private func dispatchSwipeAction(_ action: SwipeTriageAction) {
@@ -1405,6 +1448,24 @@ public final class BoardCardView: AccessibleCardContainerView {
         )
         openItem.target = self
         menu.addItem(openItem)
+
+        let copyItem = NSMenuItem(
+            title: "메시지 복사",
+            action: #selector(contextCopyPayload),
+            keyEquivalent: ""
+        )
+        copyItem.target = self
+        menu.addItem(copyItem)
+
+        if expandButton != nil {
+            let expandItem = NSMenuItem(
+                title: isExpanded ? "메시지 접기" : "전체 메시지 펼치기",
+                action: #selector(contextToggleExpand),
+                keyEquivalent: ""
+            )
+            expandItem.target = self
+            menu.addItem(expandItem)
+        }
 
         let pinItem = NSMenuItem(
             title: card.isPinned ? "상단 고정 해제" : "상단 고정",
@@ -1451,6 +1512,14 @@ public final class BoardCardView: AccessibleCardContainerView {
     @objc private func contextOpenCard(_ sender: NSMenuItem) {
         let optionPressed = NSApp.currentEvent?.modifierFlags.contains(.option) == true
         onActivate(optionPressed)
+    }
+
+    @objc private func contextCopyPayload() {
+        copyLatestPayload()
+    }
+
+    @objc private func contextToggleExpand() {
+        toggleExpanded()
     }
 
     @objc private func contextTogglePin() {

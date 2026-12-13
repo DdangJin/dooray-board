@@ -126,6 +126,7 @@ public struct QuickControlCallbacks {
     public var onSelectDisplayMode: (DisplayMode) -> Void = { _ in }
     public var onSelectFontScale: (FontScaleOption) -> Void = { _ in }
     public var onSelectDuration: (Double) -> Void = { _ in }
+    public var onSelectBannerPosition: (BannerPosition) -> Void = { _ in }
     public var onSelectDisplay: (String, UInt32?) -> Void = { _, _ in }
     public var onPromptCustomDisplay: () -> Void = {}
     public var onOpenFullDiskAccess: () -> Void = {}
@@ -350,7 +351,8 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             rootStack.addArrangedSubview(buildRecentDrawer(state: state, increaseContrast: motion.increaseContrast))
         }
 
-        if !state.dismissedHistory.isEmpty || !state.snoozedCards.isEmpty {
+        let hasSecondaryUndo = (state.settings.displayMode == .dedicatedBoard && !state.dismissedHistory.isEmpty)
+        if hasSecondaryUndo || !state.snoozedCards.isEmpty {
             rootStack.addArrangedSubview(buildSecondaryRecoveryRow(state: state))
         }
 
@@ -792,6 +794,12 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             box.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: box.widthAnchor).isActive = true
         }
+        if state.highPriorityItems.count > 3 {
+            let moreLbl = NSTextField(labelWithString: "+\(state.highPriorityItems.count - 3)건 더")
+            moreLbl.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+            moreLbl.textColor = BoardColors.textWhite(alpha: increaseContrast ? 0.80 : 0.56)
+            box.addArrangedSubview(moreLbl)
+        }
         return box
     }
 
@@ -970,6 +978,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                 self?.callbacks.onReplayLatest()
             } : nil
         )
+        recallBtn.isEnabled = hasRecent
         if !hasRecent { recallBtn.alphaValue = 0.45 }
         self.recallButton = recallBtn
 
@@ -991,6 +1000,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                 self.rebuildAndPosition(state: current)
             } : nil
         )
+        drawerBtn.isEnabled = hasRecent
         if !hasRecent { drawerBtn.alphaValue = 0.45 }
         self.recentDrawerButton = drawerBtn
 
@@ -1017,6 +1027,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                 self?.callbacks.onDismissVisible()
             } : nil
         )
+        clearBtn.isEnabled = canClear
         if !canClear { clearBtn.alphaValue = 0.45 }
 
         let spacer = NSView()
@@ -1220,23 +1231,24 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         stack.addArrangedSubview(modeRow)
         modeRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
+        let fontSeg = SegmentedPillControl(
+            segments: [
+                ("85%", FontScaleOption.compact),
+                ("100%", FontScaleOption.normal),
+                ("115%", FontScaleOption.large),
+                ("130%", FontScaleOption.extraLarge),
+            ].map { label, opt in
+                SegmentedPillControl.Segment(
+                    title: label,
+                    isSelected: state.settings.fontScale == opt,
+                    onSelect: { [weak self] in self?.callbacks.onSelectFontScale(opt) }
+                )
+            },
+            increaseContrast: increaseContrast
+        )
+        let fontRow = labeledControlRow(title: "글자 크기", control: fontSeg, increaseContrast: increaseContrast)
+
         if state.settings.displayMode == .dedicatedBoard {
-            let fontSeg = SegmentedPillControl(
-                segments: [
-                    ("85%", FontScaleOption.compact),
-                    ("100%", FontScaleOption.normal),
-                    ("115%", FontScaleOption.large),
-                    ("130%", FontScaleOption.extraLarge),
-                ].map { label, opt in
-                    SegmentedPillControl.Segment(
-                        title: label,
-                        isSelected: state.settings.fontScale == opt,
-                        onSelect: { [weak self] in self?.callbacks.onSelectFontScale(opt) }
-                    )
-                },
-                increaseContrast: increaseContrast
-            )
-            let fontRow = labeledControlRow(title: "글자 크기", control: fontSeg, increaseContrast: increaseContrast)
             segmentedRowLabels.append("글자 크기")
             stack.addArrangedSubview(fontRow)
             fontRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
@@ -1260,6 +1272,30 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             segmentedRowLabels.append("표시 시간")
             stack.addArrangedSubview(durRow)
             durRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+            segmentedRowLabels.append("글자 크기")
+            stack.addArrangedSubview(fontRow)
+            fontRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+            let posSeg = SegmentedPillControl(
+                segments: [
+                    ("우상단", BannerPosition.topRight),
+                    ("좌상단", BannerPosition.topLeft),
+                    ("중앙", BannerPosition.topCenter),
+                    ("우하단", BannerPosition.bottomRight),
+                ].map { label, pos in
+                    SegmentedPillControl.Segment(
+                        title: label,
+                        isSelected: state.settings.bannerPosition == pos,
+                        onSelect: { [weak self] in self?.callbacks.onSelectBannerPosition(pos) }
+                    )
+                },
+                increaseContrast: increaseContrast
+            )
+            let posRow = labeledControlRow(title: "표시 위치", control: posSeg, increaseContrast: increaseContrast)
+            segmentedRowLabels.append("표시 위치")
+            stack.addArrangedSubview(posRow)
+            posRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
         return stack
     }
@@ -1509,6 +1545,7 @@ private final class ClickableActionRow: NSView {
     private var isHovered = false { didSet { updateAppearance() } }
     private var isPressed = false { didSet { updateAppearance() } }
     private let titleLabel = NSTextField(labelWithString: "")
+    private let accessibilityText: String
 
     init(
         badgeText: String,
@@ -1521,6 +1558,11 @@ private final class ClickableActionRow: NSView {
     ) {
         self.increaseContrast = increaseContrast
         self.onTap = onTap
+        var parts = [badgeText, title]
+        if let trailingText, !trailingText.isEmpty {
+            parts.append(trailingText)
+        }
+        self.accessibilityText = parts.joined(separator: ", ")
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
@@ -1633,9 +1675,15 @@ private final class ClickableActionRow: NSView {
         isHovered = false
         isPressed = false
     }
-    override func mouseDown(with event: NSEvent) { isPressed = true }
+    override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(pt) else { return }
+        isPressed = true
+    }
     override func mouseUp(with event: NSEvent) {
+        let wasPressed = isPressed
         isPressed = false
+        guard wasPressed else { return }
         let pt = convert(event.locationInWindow, from: nil)
         if bounds.contains(pt) {
             onTap(event.modifierFlags.contains(.option))
@@ -1643,7 +1691,7 @@ private final class ClickableActionRow: NSView {
     }
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { .button }
-    override func accessibilityLabel() -> String? { titleLabel.stringValue }
+    override func accessibilityLabel() -> String? { accessibilityText }
     override func accessibilityPerformPress() -> Bool {
         onTap(false)
         return true

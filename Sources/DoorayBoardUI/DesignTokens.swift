@@ -104,7 +104,8 @@ public extension CardScale {
     func maxMessagesToShow(isDense: Bool = false) -> Int {
         if isDense { return 1 }
         switch self {
-        case .hero, .large: return 3
+        case .hero: return 6
+        case .large: return 4
         case .medium, .compact: return 2
         }
     }

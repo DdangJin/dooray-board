@@ -272,11 +272,9 @@ public final class PillActionButton: NSView {
     }
 
     override public func mouseUp(with event: NSEvent) {
-        guard isEnabled else {
-            isPressed = false
-            return
-        }
+        let wasPressed = isPressed
         isPressed = false
+        guard isEnabled, wasPressed else { return }
         let pt = convert(event.locationInWindow, from: nil)
         if bounds.contains(pt) {
             onTap?()
@@ -288,6 +286,7 @@ public final class PillActionButton: NSView {
 public final class ClickableAttachmentBox: NSView {
     private let isPrimary: Bool
     private var trackingArea: NSTrackingArea?
+    private var isPressed = false
     public var accessibilitySummary: String?
 
     private var isHovered = false {
@@ -335,6 +334,7 @@ public final class ClickableAttachmentBox: NSView {
     override public func isAccessibilityElement() -> Bool { onTap != nil }
     override public func accessibilityRole() -> NSAccessibility.Role? { onTap != nil ? .link : nil }
     override public func accessibilityLabel() -> String? { accessibilitySummary ?? toolTip }
+    override public func accessibilityHelp() -> String? { toolTip }
 
     override public func accessibilityPerformPress() -> Bool {
         guard let onTap else { return false }
@@ -377,16 +377,22 @@ public final class ClickableAttachmentBox: NSView {
     override public func viewDidHide() {
         super.viewDidHide()
         isHovered = false
+        isPressed = false
     }
 
     override public func mouseDown(with event: NSEvent) {
         if onTap == nil {
             super.mouseDown(with: event)
+        } else {
+            isPressed = true
         }
     }
 
     override public func mouseUp(with event: NSEvent) {
+        let wasPressed = isPressed
+        isPressed = false
         if let onTap {
+            guard wasPressed else { return }
             let pt = convert(event.locationInWindow, from: nil)
             if bounds.contains(pt) {
                 onTap()
@@ -400,6 +406,7 @@ public final class ClickableAttachmentBox: NSView {
 @MainActor
 public final class ClickablePillView: NSView {
     private var trackingArea: NSTrackingArea?
+    private var isPressed = false
     private var isHovered = false {
         didSet { updateHoverBorder() }
     }
@@ -429,6 +436,7 @@ public final class ClickablePillView: NSView {
 
     override public func isAccessibilityElement() -> Bool { onTap != nil }
     override public func accessibilityRole() -> NSAccessibility.Role? { onTap != nil ? .button : nil }
+    override public func accessibilityHelp() -> String? { toolTip }
 
     override public func accessibilityLabel() -> String? {
         if let lbl = subviews.compactMap({ $0 as? NSTextField }).first {
@@ -479,16 +487,22 @@ public final class ClickablePillView: NSView {
     override public func viewDidHide() {
         super.viewDidHide()
         isHovered = false
+        isPressed = false
     }
 
     override public func mouseDown(with event: NSEvent) {
         if onTap == nil {
             super.mouseDown(with: event)
+        } else {
+            isPressed = true
         }
     }
 
     override public func mouseUp(with event: NSEvent) {
+        let wasPressed = isPressed
+        isPressed = false
         if let onTap {
+            guard wasPressed else { return }
             let pt = convert(event.locationInWindow, from: nil)
             if bounds.contains(pt) {
                 onTap()
@@ -839,7 +853,9 @@ public final class SegmentedPillControl: NSView {
         }
         override func mouseDown(with event: NSEvent) { isPressed = true }
         override func mouseUp(with event: NSEvent) {
+            let wasPressed = isPressed
             isPressed = false
+            guard wasPressed else { return }
             let pt = convert(event.locationInWindow, from: nil)
             if bounds.contains(pt) { onSelect() }
         }
@@ -886,4 +902,6 @@ public final class SegmentedPillControl: NSView {
     }
 
     override public func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override public func isAccessibilityElement() -> Bool { false }
+    override public func accessibilityRole() -> NSAccessibility.Role? { .radioGroup }
 }

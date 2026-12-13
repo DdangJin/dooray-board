@@ -330,4 +330,31 @@ struct PresenterTests {
         #expect(BoardFormatters.formatKoreanDate(instant, calendar: kstCal).hasPrefix("12월 7일"))
         #expect(BoardFormatters.formatKoreanDate(instant, calendar: pstCal).hasPrefix("12월 6일"))
     }
+
+    @Test("DefaultBoardPresenter.cardAccessibilitySummary includes pinned state and AI summary")
+    func cardAccessibilitySummaryIncludesPinAndSummary() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let msg = DoorayNotification(
+            recId: 77,
+            title: "플랫폼팀",
+            subtitle: nil,
+            body: "이디자인: 배포 진행할까요?",
+            sender: "이디자인",
+            cleanBody: "배포 진행할까요?",
+            priority: .mention,
+            deliveredDate: now,
+            isTest: false,
+            channelId: "ch-77"
+        )
+        let card = ChannelCard(
+            channelId: "ch-77",
+            title: "플랫폼팀",
+            messages: [msg],
+            isPinned: true,
+            summaryText: "배포 승인 요청"
+        )
+        let summary = DefaultBoardPresenter.cardAccessibilitySummary(for: card)
+        #expect(summary.contains("고정됨"))
+        #expect(summary.contains("요약: 배포 승인 요청"))
+    }
 }

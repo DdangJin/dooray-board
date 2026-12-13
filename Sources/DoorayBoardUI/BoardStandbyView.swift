@@ -14,6 +14,10 @@ public final class BoardStandbyView: NSView {
     private var centerXConstraint: NSLayoutConstraint!
     private var centerYConstraint: NSLayoutConstraint!
 
+    private var currentWatcherStatus: WatcherStatus = .initializing
+    private var currentSnoozedCards: [SnoozedCard] = []
+    private var currentSettings: SettingsSnapshot = SettingsSnapshot()
+
     public var onOpenFullDiskAccess: (() -> Void)?
     public var onTogglePause: (() -> Void)?
     public var onWakeAllSnoozed: (() -> Void)?
@@ -88,48 +92,17 @@ public final class BoardStandbyView: NSView {
         dateLabel.stringValue = BoardFormatters.formatKoreanDate(now, calendar: calendar)
         dateLabel.font = NSFont.systemFont(ofSize: 18, weight: .regular)
 
+        self.currentWatcherStatus = watcherStatus
+        self.currentSnoozedCards = snoozedCards
+        self.currentSettings = settings
         let isPaused = settings.isEffectivelyPaused(at: now, calendar: calendar)
-        let statusMsg: String
-        let statusColor: NSColor
-        if watcherStatus.isPermissionDenied {
-            statusMsg = "전체 디스크 접근 권한을 허용해 주세요"
-            statusColor = NSColor.systemYellow
-        } else if case .error(let msg) = watcherStatus {
-            statusMsg = "알림 감시 오류: \(msg)"
-            statusColor = NSColor.systemRed
-        } else if isPaused {
-            switch settings.pauseState(at: now, calendar: calendar) {
-            case .manualPaused:
-                statusMsg = "알림이 일시정지되었습니다"
-            case .pausedUntil(let until):
-                statusMsg = "\(BoardFormatters.formatTime(until, calendar: calendar))까지 알림이 일시정지되었습니다"
-            case .focusSyncPaused:
-                statusMsg = "macOS 집중 모드가 활성화되어 알림이 일시정지되었습니다"
-            case .quietHoursPaused:
-                statusMsg = "방해 금지 시간 중입니다 (\(settings.quietHoursOption.displayTitle))"
-            case .active:
-                statusMsg = "알림이 일시정지되었습니다"
-            }
-            statusColor = NSColor.systemYellow
-        } else if watcherStatus == .appNotFound {
-            statusMsg = "두레이 앱 알림 기록 대기 중"
-            statusColor = BoardColors.textWhite(alpha: 0.55)
-        } else if !snoozedCards.isEmpty, let earliest = snoozedCards.map(\.wakeAt).min() {
-            let wakeText = BoardFormatters.formatWakeTime(earliest, relativeTo: now, calendar: calendar)
-            let mins = max(1, Int(ceil(earliest.timeIntervalSince(now) / 60.0)))
-            if mins <= 180 {
-                statusMsg = "임시 보류 중인 알림 \(snoozedCards.count)건 (약 \(mins)분 뒤 · \(wakeText) 복귀)"
-            } else {
-                statusMsg = "임시 보류 중인 알림 \(snoozedCards.count)건 (\(wakeText) 복귀)"
-            }
-            statusColor = NSColor.systemIndigo.blended(withFraction: 0.45, of: .white) ?? BoardColors.textPrimary
-        } else if settings.filterMode == .dmAndMentionOnly {
-            statusMsg = "1:1 DM · @멘션 알림 대기 중"
-            statusColor = BoardColors.textWhite(alpha: 0.55)
-        } else {
-            statusMsg = "새로운 두레이 알림 대기 중"
-            statusColor = BoardColors.textWhite(alpha: 0.50)
-        }
+        let (statusMsg, statusColor) = Self.resolvedStatusTextAndColor(
+            watcherStatus: watcherStatus,
+            snoozedCards: snoozedCards,
+            settings: settings,
+            now: now,
+            calendar: calendar
+        )
 
         subtitleLabel.stringValue = statusMsg
         subtitleLabel.font = NSFont.systemFont(ofSize: 15, weight: .medium)
@@ -137,7 +110,7 @@ public final class BoardStandbyView: NSView {
 
         summaryLabel.stringValue = dailySummary ?? ""
         summaryLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
-        summaryLabel.textColor = BoardColors.textWhite(alpha: 0.36)
+        summaryLabel.textColor = BoardColors.textWhite(alpha: 0.55)
         summaryLabel.isHidden = (dailySummary ?? "").isEmpty
 
         var stackViews: [NSView] = [iconView, clockLabel, dateLabel, subtitleLabel, summaryLabel]
@@ -221,6 +194,51 @@ public final class BoardStandbyView: NSView {
         applyDimAndShift(isDimStandby: isDimStandby, pixelShiftOffset: pixelShiftOffset, motionInput: motionInput)
     }
 
+    private static func resolvedStatusTextAndColor(
+        watcherStatus: WatcherStatus,
+        snoozedCards: [SnoozedCard],
+        settings: SettingsSnapshot,
+        now: Date,
+        calendar: Calendar
+    ) -> (String, NSColor) {
+        let isPaused = settings.isEffectivelyPaused(at: now, calendar: calendar)
+        if watcherStatus.isPermissionDenied {
+            return ("전체 디스크 접근 권한을 허용해 주세요", .systemYellow)
+        } else if case .error(let msg) = watcherStatus {
+            return ("알림 감시 오류: \(msg)", .systemRed)
+        } else if isPaused {
+            let statusMsg: String
+            switch settings.pauseState(at: now, calendar: calendar) {
+            case .manualPaused:
+                statusMsg = "알림이 일시정지되었습니다"
+            case .pausedUntil(let until):
+                statusMsg = "\(BoardFormatters.formatTime(until, calendar: calendar))까지 알림이 일시정지되었습니다"
+            case .focusSyncPaused:
+                statusMsg = "macOS 집중 모드가 활성화되어 알림이 일시정지되었습니다"
+            case .quietHoursPaused:
+                statusMsg = "방해 금지 시간 중입니다 (\(settings.quietHoursOption.displayTitle))"
+            case .active:
+                statusMsg = "알림이 일시정지되었습니다"
+            }
+            return (statusMsg, .systemYellow)
+        } else if watcherStatus == .appNotFound {
+            return ("두레이 앱 알림 기록 대기 중", BoardColors.textWhite(alpha: 0.58))
+        } else if !snoozedCards.isEmpty, let earliest = snoozedCards.map(\.wakeAt).min() {
+            let wakeText = BoardFormatters.formatWakeTime(earliest, relativeTo: now, calendar: calendar)
+            let mins = max(1, Int(ceil(earliest.timeIntervalSince(now) / 60.0)))
+            let statusMsg = mins <= 180
+                ? "임시 보류 중인 알림 \(snoozedCards.count)건 (약 \(mins)분 뒤 · \(wakeText) 복귀)"
+                : "임시 보류 중인 알림 \(snoozedCards.count)건 (\(wakeText) 복귀)"
+            return (statusMsg, NSColor.systemIndigo.blended(withFraction: 0.45, of: .white) ?? BoardColors.textPrimary)
+        } else if settings.filterMode == .humanOnly {
+            return ("사람 대화 알림 대기 중 (BOT 제외)", BoardColors.textWhite(alpha: 0.58))
+        } else if settings.filterMode == .dmAndMentionOnly {
+            return ("1:1 DM · @멘션 알림 대기 중", BoardColors.textWhite(alpha: 0.58))
+        } else {
+            return ("새로운 두레이 알림 대기 중", BoardColors.textWhite(alpha: 0.55))
+        }
+    }
+
     public func updateClock(
         now: Date,
         calendar: Calendar = .autoupdatingCurrent,
@@ -231,6 +249,15 @@ public final class BoardStandbyView: NSView {
     ) {
         clockLabel.stringValue = BoardFormatters.formatTime(now, calendar: calendar)
         dateLabel.stringValue = BoardFormatters.formatKoreanDate(now, calendar: calendar)
+        let (statusMsg, statusColor) = Self.resolvedStatusTextAndColor(
+            watcherStatus: currentWatcherStatus,
+            snoozedCards: currentSnoozedCards,
+            settings: currentSettings,
+            now: now,
+            calendar: calendar
+        )
+        subtitleLabel.stringValue = statusMsg
+        subtitleLabel.textColor = statusColor
         if let dailySummary, !dailySummary.isEmpty {
             summaryLabel.stringValue = dailySummary
             summaryLabel.isHidden = false
@@ -262,7 +289,7 @@ public final class BoardStandbyView: NSView {
             iconView.alphaValue = 1.0
             clockLabel.textColor = BoardColors.textPrimary
             dateLabel.textColor = BoardColors.textWhite(alpha: 0.65)
-            summaryLabel.textColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.68 : 0.36)
+            summaryLabel.textColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.72 : 0.55)
         }
 
         if isDimStandby && !MotionPolicy.shouldReduceMotion(input: motionInput) {

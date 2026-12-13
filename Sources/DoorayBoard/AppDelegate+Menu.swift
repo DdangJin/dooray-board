@@ -318,6 +318,9 @@ extension AppDelegate {
         callbacks.onSelectDuration = { [weak self] seconds in
             self?.performControlAction { self?.sessionCoordinator.selectDuration(seconds) }
         }
+        callbacks.onSelectBannerPosition = { [weak self] position in
+            self?.performControlAction { self?.sessionCoordinator.selectPosition(position) }
+        }
         callbacks.onSelectDisplay = { [weak self] name, displayId in
             self?.performControlAction {
                 self?.sessionCoordinator.applyDisplaySelection(name, displayId: displayId)
@@ -392,6 +395,9 @@ extension AppDelegate {
         }
         callbacks.onSelectDuration = { [weak self] seconds in
             self?.performControlAction { self?.sessionCoordinator.selectDuration(seconds) }
+        }
+        callbacks.onSelectBannerPosition = { [weak self] position in
+            self?.performControlAction { self?.sessionCoordinator.selectPosition(position) }
         }
         callbacks.onSelectBannerPosition = { [weak self] position in
             self?.performControlAction { self?.sessionCoordinator.selectPosition(position) }

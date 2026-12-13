@@ -106,15 +106,24 @@ public struct DefaultBoardPresenter: BoardPresenterProtocol {
 
     public static func cardAccessibilitySummary(for card: ChannelCard) -> String {
         let prioLabel = card.highestPriority.badgeText ?? "일반"
+        var parts: [String] = []
+        if card.isPinned {
+            parts.append("고정됨")
+        }
+        parts.append(card.title)
+        parts.append("\(prioLabel) 알림 \(card.messages.count)건")
         let latest = card.messages.first
         let snippetRaw = latest?.attachment?.title ?? latest?.cleanBody ?? ""
         let snippet = snippetRaw
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if snippet.isEmpty {
-            return "\(card.title), \(prioLabel) 알림 \(card.messages.count)건"
+        if !snippet.isEmpty {
+            parts.append(String(snippet.prefix(80)))
         }
-        return "\(card.title), \(prioLabel) 알림 \(card.messages.count)건, \(String(snippet.prefix(80)))"
+        if let summary = card.summaryText?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+            parts.append("요약: \(summary)")
+        }
+        return parts.joined(separator: ", ")
     }
 }
 

@@ -24,6 +24,8 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     private let filterPillLabel = NSTextField(labelWithString: "")
     private let headerClockLabel = NSTextField(labelWithString: "")
 
+    private var pauseButton: PillActionButton!
+    private var filterCycleButton: PillActionButton!
     private var hideBoardButton: PillActionButton!
     private var displayButton: PillActionButton!
     private var displayButtonMaxWidthConstraint: NSLayoutConstraint?
@@ -46,6 +48,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     public var onOpenFullDiskAccess: (() -> Void)?
     public var onTogglePause: (() -> Void)?
     public var onResetFilterToAll: (() -> Void)?
+    public var onCycleFilterMode: (() -> Void)?
     public var onUndoDismissed: (() -> Void)?
     public var onClearAll: (() -> Void)?
     public var onJumpToHighPriority: (() -> Void)?
@@ -120,6 +123,38 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         headerClockLabel.textColor = BoardColors.textWhite(alpha: 0.78)
         headerClockLabel.setContentHuggingPriority(.required, for: .horizontal)
         headerClockLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        pauseButton = PillActionButton(
+            leadingSymbol: "pause.fill",
+            fontSize: 12,
+            iconSize: 11,
+            height: 24,
+            horizontalPadding: 8,
+            cornerRadius: 11,
+            baseAlpha: 0.14,
+            hoverAlpha: 0.26,
+            borderAlpha: 0.24,
+            toolTip: "알림 일시정지 (⌃⌥⌘P)",
+            onTap: { [weak self] in
+                self?.onTogglePause?()
+            }
+        )
+
+        filterCycleButton = PillActionButton(
+            leadingSymbol: "line.3.horizontal.decrease.circle",
+            fontSize: 12,
+            iconSize: 12,
+            height: 24,
+            horizontalPadding: 8,
+            cornerRadius: 11,
+            baseAlpha: 0.14,
+            hoverAlpha: 0.26,
+            borderAlpha: 0.24,
+            toolTip: "필터 모드 순환 (전체 → 사람 대화만 → DM·멘션)",
+            onTap: { [weak self] in
+                self?.onCycleFilterMode?()
+            }
+        )
 
         hideBoardButton = PillActionButton(
             leadingSymbol: "eye.slash",
@@ -217,6 +252,8 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         ])
 
         let headerRight = NSStackView(views: [
+            pauseButton,
+            filterCycleButton,
             hideBoardButton,
             displayButton,
             settingsButton,
@@ -347,6 +384,16 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         }
 
         let isPausedNow = settings.isEffectivelyPaused(at: now, calendar: calendar)
+        pauseButton.isHidden = isPausedNow
+        let filterHint: String = switch settings.filterMode {
+        case .priorityAll: "현재 전체 표시 — 클릭하여 사람 대화만 보기"
+        case .humanOnly: "현재 사람 대화만 — 클릭하여 DM·멘션만 보기"
+        case .dmAndMentionOnly: "현재 DM·멘션만 — 클릭하여 전체 보기"
+        }
+        filterCycleButton.toolTip = filterHint
+        filterCycleButton.setLeadingSymbol(
+            settings.filterMode == .priorityAll ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill"
+        )
         if !cards.isEmpty {
             let totalMsgs = cards.reduce(0) { $0 + $1.messages.count }
             statusPill.isHidden = false
@@ -453,7 +500,21 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             priorityPill.toolTip = nil
         }
 
-        if settings.filterMode == .dmAndMentionOnly {
+        switch settings.filterMode {
+        case .priorityAll:
+            filterPill.isHidden = true
+            filterPill.onTap = nil
+            filterPill.toolTip = nil
+        case .humanOnly:
+            filterPill.isHidden = false
+            filterPill.onTap = { [weak self] in
+                self?.onResetFilterToAll?()
+            }
+            filterPill.toolTip = "클릭하여 전체 알림 보기로 전환"
+            filterPill.layer?.backgroundColor = NSColor.systemTeal.withAlphaComponent(0.38).cgColor
+            filterPillLabel.textColor = BoardColors.textPrimary
+            filterPillLabel.stringValue = isNarrowHeader ? "사람만" : "사람 대화만"
+        case .dmAndMentionOnly:
             filterPill.isHidden = false
             filterPill.onTap = { [weak self] in
                 self?.onResetFilterToAll?()
@@ -462,10 +523,6 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             filterPill.layer?.backgroundColor = NSColor.systemPurple.withAlphaComponent(0.45).cgColor
             filterPillLabel.textColor = BoardColors.textPrimary
             filterPillLabel.stringValue = isNarrowHeader ? "DM·멘션" : "DM·멘션 집중"
-        } else {
-            filterPill.isHidden = true
-            filterPill.onTap = nil
-            filterPill.toolTip = nil
         }
 
         if !currentSnoozedSummaries.isEmpty {
@@ -495,6 +552,8 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     }
 
     public func syncControlsHoverFromCursor() {
+        pauseButton.syncHoverFromCursor()
+        filterCycleButton.syncHoverFromCursor()
         hideBoardButton.syncHoverFromCursor()
         displayButton.syncHoverFromCursor()
         settingsButton.syncHoverFromCursor()

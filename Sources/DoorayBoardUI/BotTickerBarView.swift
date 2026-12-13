@@ -13,6 +13,7 @@ public final class BotTickerBarView: AccessibleCardContainerView {
     private var onActivate: (NSView) -> Void
     private var onDismissAll: () -> Void
     private var trackingArea: NSTrackingArea?
+    private var isBodyPressed = false
 
     public var closeButtonForTesting: PillActionButton { closeButton }
 
@@ -209,6 +210,7 @@ public final class BotTickerBarView: AccessibleCardContainerView {
     override public func viewDidHide() {
         super.viewDidHide()
         isHovered = false
+        isBodyPressed = false
     }
 
     override public func accessibilityPerformPress() -> Bool {
@@ -216,9 +218,17 @@ public final class BotTickerBarView: AccessibleCardContainerView {
         return true
     }
 
-    override public func mouseDown(with event: NSEvent) {}
+    override public func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let closeRect = convert(closeButton.bounds, from: closeButton)
+        guard bounds.contains(pt), !closeRect.contains(pt) else { return }
+        isBodyPressed = true
+    }
 
     override public func mouseUp(with event: NSEvent) {
+        let wasPressed = isBodyPressed
+        isBodyPressed = false
+        guard wasPressed else { return }
         let pt = convert(event.locationInWindow, from: nil)
         let closeRect = convert(closeButton.bounds, from: closeButton)
         if closeRect.contains(pt) {
