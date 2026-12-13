@@ -162,7 +162,8 @@ public enum CardSummaryPolicy {
         for msg in card.messages {
             let attTitleCount = msg.attachment?.title?.count ?? 0
             let attTextCount = msg.attachment?.text?.count ?? 0
-            parts.append("\(msg.id.uuidString):\(msg.cleanBody.count):\(attTitleCount):\(attTextCount)")
+            let priorityKind = msg.priority == .bot ? "B" : "H"
+            parts.append("\(msg.id.uuidString):\(priorityKind):\(msg.cleanBody.count):\(attTitleCount):\(attTextCount)")
         }
         return parts.joined(separator: "|")
     }
@@ -191,7 +192,11 @@ public enum CardSummaryPolicy {
             .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters).union(.symbols))
         guard !cleaned.isEmpty else { return nil }
         let lower = cleaned.lowercased()
-        if lower == "없음" || lower == "none" || lower == "n/a" || lower == "null" {
+        let ignoredTags: Set<String> = [
+            "없음", "해당 없음", "해당없음", "빈 문자열", "빈문자열",
+            "none", "n/a", "null", "unknown"
+        ]
+        if ignoredTags.contains(lower) {
             return nil
         }
         if cleaned.count > 14 {

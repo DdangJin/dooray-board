@@ -1551,4 +1551,16 @@ public final class BoardCardView: AccessibleCardContainerView {
         menu.popUp(positioning: nil, at: pt, in: self)
         syncHoverFromCursor()
     }
+
+    public func performMuteForTesting() {
+        onMute()
+    }
+
+    public func performMuteTemporarilyForTesting(_ duration: TimeInterval) {
+        onMuteTemporarily?(duration)
+    }
+
+    public func performSnoozeForTesting(_ duration: TimeInterval) {
+        onSnooze?(duration)
+    }
 }

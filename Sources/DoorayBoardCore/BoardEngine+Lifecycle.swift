@@ -284,6 +284,7 @@ extension BoardEngine {
         defer { lock.unlock() }
 
         guard maxCount > 0 else { return [] }
+        pausedArrivalIds.removeAll()
         _snapshot.pausedArrivalCount = 0
         let initialSettings = settingsStore.load()
         let candidates = mergedRecentCandidatesLocked(fallbackCandidates: fallbackCandidates, settings: initialSettings)
@@ -323,8 +324,53 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
         let count = _snapshot.pausedArrivalCount
+        pausedArrivalIds.removeAll()
         _snapshot.pausedArrivalCount = 0
         return count
+    }
+
+    @discardableResult
+    public func openPausedArrivals() -> [BoardEffect] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let targetIds = Set(pausedArrivalIds)
+        pausedArrivalIds.removeAll()
+        _snapshot.pausedArrivalCount = 0
+        guard !targetIds.isEmpty else { return [] }
+
+        let initialSettings = settingsStore.load()
+        let now = clock.now()
+        let candidates = _snapshot.recentNotifications.filter { item in
+            guard targetIds.contains(item.id) else { return false }
+            if isChannelMutedLocked(item.title, settings: initialSettings, now: now) {
+                return false
+            }
+            if !initialSettings.filterMode.allows(item.priority) {
+                return false
+            }
+            if let readSyncWatcher,
+               readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate) {
+                return false
+            }
+            return true
+        }
+        guard !candidates.isEmpty else { return [] }
+
+        let settings = settingsStore.update { current in
+            if current.displayMode == .dedicatedBoard && current.isBoardHidden {
+                current.isBoardHidden = false
+            }
+        }
+        _snapshot.displayMode = settings.displayMode
+        _snapshot.isBoardHidden = settings.isBoardHidden
+
+        let prepared = candidates.map { prepareForReplayLocked($0, settings: settings) }
+        let effects = showBatchLocked(Array(prepared.reversed()), bypassFilter: true, recordInRecentHistory: false)
+        if settings.displayMode == .dedicatedBoard {
+            grantReplayGraceLocked(for: prepared)
+        }
+        return effects
     }
 
     @discardableResult

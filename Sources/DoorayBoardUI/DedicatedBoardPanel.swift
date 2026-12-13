@@ -77,6 +77,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var onCardDismiss: ((UUID) -> Void)?
     public var onChannelMute: ((String) -> Void)?
     public var onChannelMuteTemporarily: ((String, TimeInterval) -> Void)?
+    public var onChannelUnmute: ((String) -> Void)?
+    public var onChannelUnmuteTemporary: ((String) -> Void)?
     public var onCardTogglePin: ((UUID) -> Void)?
     public var onCardSnooze: ((UUID, TimeInterval) -> Void)?
     public var onWakeSnoozedCard: ((UUID) -> Void)?
@@ -1438,18 +1440,36 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 self?.onCardDismiss?(cardId)
             },
             onMute: { [weak self] in
-                self?.showUndoToast(message: "'\(roomTitle)' 숨김 처리했습니다", duration: 2.5)
+                self?.showUndoToast(
+                    message: "'\(roomTitle)' 숨김 처리했습니다",
+                    duration: 3.5,
+                    customAction: { [weak self] in
+                        self?.onChannelUnmute?(roomTitle)
+                    }
+                )
                 self?.onChannelMute?(roomTitle)
             },
             onMuteTemporarily: { [weak self] duration in
-                self?.showUndoToast(message: "'\(roomTitle)' 일시 알림 끄기 적용됨", duration: 2.5)
+                self?.showUndoToast(
+                    message: "'\(roomTitle)' 일시 알림 끄기 적용됨",
+                    duration: 3.5,
+                    customAction: { [weak self] in
+                        self?.onChannelUnmuteTemporary?(roomTitle)
+                    }
+                )
                 self?.onChannelMuteTemporarily?(roomTitle, duration)
             },
             onTogglePin: { [weak self] in
                 self?.onCardTogglePin?(cardId)
             },
             onSnooze: { [weak self] duration in
-                self?.showUndoToast(message: "'\(roomTitle)' 나중에 다시 보기 설정됨", duration: 2.5)
+                self?.showUndoToast(
+                    message: "'\(roomTitle)' 나중에 다시 보기 설정됨",
+                    duration: 3.5,
+                    customAction: { [weak self] in
+                        self?.onWakeSnoozedCard?(cardId)
+                    }
+                )
                 self?.onCardSnooze?(cardId, duration)
             },
             onOpenAttachmentLink: { [weak self] url in
@@ -1469,6 +1489,24 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             ctx.duration = 0.18
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
             cardView.animator().alphaValue = 1.0
+        }
+    }
+
+    public enum CardActionForTesting {
+        case mute
+        case muteTemporarily(TimeInterval)
+        case snooze(TimeInterval)
+    }
+
+    public func triggerCardActionForTesting(_ action: CardActionForTesting, cardId: UUID) {
+        guard let cardView = cardViewsById[cardId] else { return }
+        switch action {
+        case .mute:
+            cardView.performMuteForTesting()
+        case .muteTemporarily(let duration):
+            cardView.performMuteTemporarilyForTesting(duration)
+        case .snooze(let duration):
+            cardView.performSnoozeForTesting(duration)
         }
     }
 }

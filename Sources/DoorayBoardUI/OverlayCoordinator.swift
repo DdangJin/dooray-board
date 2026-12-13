@@ -34,6 +34,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public var onCardDismiss: ((UUID) -> Void)?
     public var onChannelMute: ((String) -> Void)?
     public var onChannelMuteTemporarily: ((String, TimeInterval) -> Void)?
+    public var onChannelUnmute: ((String) -> Void)?
+    public var onChannelUnmuteTemporary: ((String) -> Void)?
     public var onCardTogglePin: ((UUID) -> Void)?
     public var onCardSnooze: ((UUID, TimeInterval) -> Void)?
     public var onWakeSnoozedCard: ((UUID) -> Void)?
@@ -303,6 +305,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         panel.onCardDismiss = { [weak self] id in self?.onCardDismiss?(id) }
         panel.onChannelMute = { [weak self] title in self?.onChannelMute?(title) }
         panel.onChannelMuteTemporarily = { [weak self] title, dur in self?.onChannelMuteTemporarily?(title, dur) }
+        panel.onChannelUnmute = { [weak self] title in self?.onChannelUnmute?(title) }
+        panel.onChannelUnmuteTemporary = { [weak self] title in self?.onChannelUnmuteTemporary?(title) }
         panel.onCardTogglePin = { [weak self] id in self?.onCardTogglePin?(id) }
         panel.onCardSnooze = { [weak self] id, dur in self?.onCardSnooze?(id, dur) }
         panel.onWakeSnoozedCard = { [weak self] id in self?.onWakeSnoozedCard?(id) }

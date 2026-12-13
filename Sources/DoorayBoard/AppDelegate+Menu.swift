@@ -17,11 +17,13 @@ extension AppDelegate {
         } else {
             availableUpdateVersion = nil
         }
+        let snapshot = engine.snapshot
         let viewState = StatusIconPresenter.build(
             settings: settingsStore.load(),
-            watcherStatus: engine.snapshot.watcherStatus,
+            watcherStatus: snapshot.watcherStatus,
             visibleCount: engine.visibleCount,
             visibleHighPriorityCount: engine.visibleHighPriorityCount,
+            pausedArrivalCount: snapshot.pausedArrivalCount,
             now: clock.now(),
             calendar: calendar.calendar,
             availableUpdateVersion: availableUpdateVersion
@@ -395,9 +397,6 @@ extension AppDelegate {
         }
         callbacks.onSelectDuration = { [weak self] seconds in
             self?.performControlAction { self?.sessionCoordinator.selectDuration(seconds) }
-        }
-        callbacks.onSelectBannerPosition = { [weak self] position in
-            self?.performControlAction { self?.sessionCoordinator.selectPosition(position) }
         }
         callbacks.onSelectBannerPosition = { [weak self] position in
             self?.performControlAction { self?.sessionCoordinator.selectPosition(position) }

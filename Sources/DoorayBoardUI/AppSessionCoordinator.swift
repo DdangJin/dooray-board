@@ -114,6 +114,12 @@ public final class AppSessionCoordinator {
         overlayCoordinator.onChannelMuteTemporarily = { [weak self] title, duration in
             self?.muteRoomTemporarily(title: title, duration: duration)
         }
+        overlayCoordinator.onChannelUnmute = { [weak self] title in
+            self?.undoMuteRoom(title: title)
+        }
+        overlayCoordinator.onChannelUnmuteTemporary = { [weak self] title in
+            self?.undoTemporaryMuteRoom(title: title)
+        }
         overlayCoordinator.onCardTogglePin = { [weak self] id in
             guard let self else { return }
             self.applyEffects(self.engine.togglePin(cardId: id))
@@ -737,9 +743,14 @@ public final class AppSessionCoordinator {
     }
 
     public func showPausedArrivals() {
-        let count = engine.consumePausedArrivalCount()
-        unhideBoardIfNeeded()
-        applyEffects([.renderBoard(engine.snapshot)])
+        let count = engine.snapshot.pausedArrivalCount
+        let effects = engine.openPausedArrivals()
+        if !effects.isEmpty {
+            applyEffects(effects)
+        } else {
+            unhideBoardIfNeeded()
+            applyEffects([.renderBoard(engine.snapshot)])
+        }
         onStatusIconNeedsUpdate?()
         if count > 0 {
             logger?.log("[app] opened paused catch-up arrivals (\(count))")
@@ -896,6 +907,18 @@ public final class AppSessionCoordinator {
         settingsStore.update { _ = $0.hiddenChannelTitles.remove(title) }
         overlayCoordinator.relayoutIfNeeded()
         logger?.log("[app] unmuted room '\(title)'")
+    }
+
+    public func undoMuteRoom(title: String) {
+        applyEffects(engine.undoMuteChannel(title: title))
+        overlayCoordinator.relayoutIfNeeded()
+        logger?.log("[app] undid mute for room '\(title)'")
+    }
+
+    public func undoTemporaryMuteRoom(title: String) {
+        applyEffects(engine.undoTemporaryMuteChannel(title: title))
+        overlayCoordinator.relayoutIfNeeded()
+        logger?.log("[app] undid temporary mute for room '\(title)'")
     }
 
     public func selectDisplayMode(_ mode: DisplayMode) {

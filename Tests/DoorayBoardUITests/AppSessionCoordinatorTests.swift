@@ -482,7 +482,19 @@ final class AppSessionCoordinatorTests: XCTestCase {
         )
         XCTAssertEqual(focusPause.symbolName, "moon.zzz")
 
-        // 7. Update availability tooltip badge
+        // 7. Paused catch-up count is surfaced in status tooltip
+        let pausedWithArrivals = StatusIconPresenter.build(
+            settings: SettingsSnapshot(displayMode: .dedicatedBoard, isPaused: true),
+            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            visibleCount: 0,
+            visibleHighPriorityCount: 0,
+            pausedArrivalCount: 3,
+            now: now,
+            calendar: cal
+        )
+        XCTAssertTrue(pausedWithArrivals.tooltip.contains("도착 3건"))
+
+        // 8. Update availability tooltip badge
         let withUpdate = StatusIconPresenter.build(
             settings: SettingsSnapshot(displayMode: .dedicatedBoard),
             watcherStatus: .watching(appId: 59, lastRecId: 10),
@@ -1145,11 +1157,60 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(catchUpCounts, [1])
 
         // Temporary mute from coordinator removes visible card and records mutedUntilByTitle
-        h.coordinator.replayAllDisappeared()
+        h.coordinator.showPausedArrivals()
         XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 0)
         XCTAssertEqual(h.engine.snapshot.cards.count, 1)
         h.coordinator.muteRoomTemporarily(title: "정지중방", duration: 3600)
         XCTAssertEqual(h.engine.snapshot.cards.count, 0)
         XCTAssertNotNil(h.settings.load().mutedUntilByTitle["정지중방"])
+    }
+
+    @MainActor
+    func testDedicatedBoardPanelSnoozeAndMuteUndoToastsUseSpecificActions() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let msg = NotificationClassifier.makeNotification(
+            recId: 901,
+            title: "리뷰방",
+            subtitle: nil,
+            body: "김개발: 확인 요청",
+            deliveredDate: now,
+            isTest: false,
+            channelId: "ch-undo-toast",
+            rule: MentionRule()
+        )
+        let card = ChannelCard(id: UUID(), channelId: "ch-undo-toast", title: "리뷰방", messages: [msg], isPinned: false)
+        let snapshot = BoardSnapshot(cards: [card], watcherStatus: .watching(appId: 59, lastRecId: 901), displayMode: .dedicatedBoard)
+        let panel = DedicatedBoardPanel(
+            frame: NSRect(x: 0, y: 0, width: 340, height: 600),
+            settings: SettingsSnapshot(displayMode: .dedicatedBoard),
+            nowProvider: { now }
+        )
+        var wokeIds: [UUID] = []
+        var unmutedRooms: [String] = []
+        var untempMutedRooms: [String] = []
+        var undoDismissCalls = 0
+        panel.onWakeSnoozedCard = { wokeIds.append($0) }
+        panel.onChannelUnmute = { unmutedRooms.append($0) }
+        panel.onChannelUnmuteTemporary = { untempMutedRooms.append($0) }
+        panel.onUndoDismissed = { undoDismissCalls += 1 }
+        panel.update(snapshot: snapshot, settings: SettingsSnapshot(displayMode: .dedicatedBoard), highlightedCardId: nil, pulseHighPriority: false)
+
+        // Snooze -> undo invokes onWakeSnoozedCard
+        panel.triggerCardActionForTesting(.snooze(3600), cardId: card.id)
+        panel.triggerUndoToastTapForTesting()
+        XCTAssertEqual(wokeIds, [card.id])
+        XCTAssertEqual(undoDismissCalls, 0)
+
+        // Mute -> undo invokes onChannelUnmute
+        panel.triggerCardActionForTesting(.mute, cardId: card.id)
+        panel.triggerUndoToastTapForTesting()
+        XCTAssertEqual(unmutedRooms, ["리뷰방"])
+        XCTAssertEqual(undoDismissCalls, 0)
+
+        // Temporary mute -> undo invokes onChannelUnmuteTemporary
+        panel.triggerCardActionForTesting(.muteTemporarily(3600), cardId: card.id)
+        panel.triggerUndoToastTapForTesting()
+        XCTAssertEqual(untempMutedRooms, ["리뷰방"])
+        XCTAssertEqual(undoDismissCalls, 0)
     }
 }

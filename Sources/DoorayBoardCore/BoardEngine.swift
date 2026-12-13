@@ -82,6 +82,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var pendingFilteredForEnrichment: [UUID: DoorayNotification] = [:]
     var pendingFilteredOrder: [UUID] = []
     var autoExpireGraceByCardId: [UUID: Date] = [:]
+    var pausedArrivalIds: [UUID] = []
+    var mutedCardRestoreBuffer: [ChannelCard] = []
     struct StandaloneBodyObservation {
         let body: String
         let channelKey: String
@@ -278,12 +280,16 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 }
                 if recordInRecentHistory {
                     recordRecentNotificationLocked(item, insertAtFront: true)
-                    recordedCount += 1
+                    if !pausedArrivalIds.contains(item.id) {
+                        pausedArrivalIds.append(item.id)
+                        if pausedArrivalIds.count > maxRecentNotifications {
+                            pausedArrivalIds.removeFirst()
+                        }
+                        recordedCount += 1
+                    }
                 }
             }
-            if recordedCount > 0 {
-                _snapshot.pausedArrivalCount += recordedCount
-            }
+            _snapshot.pausedArrivalCount = pausedArrivalIds.count
             logger?.log("[app] paused; archived \(recordedCount)/\(notifications.count) notification(s) for catch-up")
             return []
         }
@@ -298,6 +304,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             )
         }
 
+        var effects: [BoardEffect] = []
         var acceptedCount = 0
         var lastTargetCardId: UUID?
         var anyHighPriority = false
@@ -317,7 +324,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 now: now,
                 enrichmentRequests: &enrichmentRequests,
                 updatedBannerNotifications: &updatedBannerNotifications,
-                boardDirty: &boardDirty
+                boardDirty: &boardDirty,
+                effects: &effects
             )
 
             if item.attachment == nil, let cachedAtt = attachmentCache[item.id] {
@@ -359,7 +367,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 wokeSnoozed = true
             }
 
-            let (cardId, _) = upsertBoardNotificationLocked(item, rule: settings.mentionRule)
+            let (cardId, _) = upsertBoardNotificationLocked(item, rule: settings.mentionRule, effects: &effects)
             acceptedCount += 1
             lastTargetCardId = cardId
             if item.priority.isHighPriority {
@@ -373,7 +381,6 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             }
         }
 
-        var effects: [BoardEffect] = []
         if wokeSnoozed {
             let nextWake = rescheduleSnoozeWakeLocked()
             effects.append(.scheduleNextSnoozeWake(at: nextWake))
@@ -400,10 +407,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
         bannerNotifications.removeAll()
         if boardDirty && settings.filterMode != .priorityAll {
-            _ = applyFilterChangesLocked()
-        } else {
-            sortAndCapCardsLocked()
+            effects.append(contentsOf: pruneStateForFilterLocked())
         }
+        sortAndCapCardsLocked()
         _snapshot.highlightedCardId = lastTargetCardId
         _snapshot.pulseHighPriority = anyHighPriority
 
@@ -445,7 +451,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 now: now,
                 enrichmentRequests: &enrichmentRequests,
                 updatedBannerNotifications: &updatedBannerNotifications,
-                boardDirty: &boardDirty
+                boardDirty: &boardDirty,
+                effects: &effects
             )
 
             if item.attachment == nil, let cachedAtt = attachmentCache[item.id] {
@@ -652,6 +659,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             recordHandledMessagesLocked(bannerNotifications)
             bannerNotifications.removeAll()
         }
+        pausedArrivalIds.removeAll()
         _snapshot.pausedArrivalCount = 0
         effects.append(contentsOf: [
             .dismissAllBanners,

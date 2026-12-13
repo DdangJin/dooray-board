@@ -1349,4 +1349,108 @@ struct BoardEngineTests {
         #expect(sumCard?.summaryText == "API 지연 핫픽스 승인 필요")
         #expect(sumCard?.summaryActionTag == "승인 요청")
     }
+
+    @Test
+    func milestone7PausedCatchUpUndoMuteAndSummaryCorrectness() {
+        let h = makeHarness(
+            settings: SettingsSnapshot(
+                displayMode: .dedicatedBoard,
+                filterMode: .priorityAll,
+                enableOnDeviceSummary: true
+            )
+        )
+
+        // 1. Paused arrivals are tracked by ID, pruned on read/hide, and replayed via openPausedArrivals
+        _ = h.store.update { $0.isPaused = true }
+        let msgA = makeNotif(recId: 3001, title: "알림방A", body: "김개발: 안건 공유", deliveredDate: h.clock.now(), channelId: "ch-a")
+        let msgB = makeNotif(recId: 3002, title: "알림방B", body: "박리드: 검토 요청", deliveredDate: h.clock.now().addingTimeInterval(1), channelId: "ch-b")
+        _ = h.engine.showBatch([msgA, msgB])
+        #expect(h.engine.snapshot.pausedArrivalCount == 2)
+        #expect(h.engine.snapshot.cards.isEmpty)
+
+        _ = h.engine.markChannelRead(channelId: "ch-a", knownTitles: ["알림방A"])
+        #expect(h.engine.snapshot.pausedArrivalCount == 1)
+
+        _ = h.store.update { $0.isPaused = false }
+        let replayEffects = h.engine.openPausedArrivals()
+        #expect(h.engine.snapshot.pausedArrivalCount == 0)
+        #expect(h.engine.snapshot.cards.count == 1)
+        #expect(h.engine.snapshot.cards.first?.title == "알림방B")
+        #expect(replayEffects.contains(where: {
+            if case .renderBoard(let snap) = $0 { return snap.cards.count == 1 }
+            return false
+        }))
+
+        // Banner mode openPausedArrivals emits .showBanner
+        _ = h.store.update { $0.displayMode = .banner; $0.isPaused = true }
+        let msgC = makeNotif(recId: 3003, title: "배너방", body: "이디자인: 확인", deliveredDate: h.clock.now().addingTimeInterval(2), channelId: "ch-c")
+        _ = h.engine.show(msgC)
+        #expect(h.engine.snapshot.pausedArrivalCount == 1)
+        _ = h.store.update { $0.isPaused = false }
+        let bannerReplay = h.engine.openPausedArrivals()
+        #expect(h.engine.snapshot.pausedArrivalCount == 0)
+        #expect(bannerReplay.contains(where: {
+            if case .showBanner(let n) = $0 { return n.title == "배너방" }
+            return false
+        }))
+
+        // 2. undoMuteChannel & undoTemporaryMuteChannel normalize tenant prefix via titlesMatch & restore cards
+        _ = h.store.update { $0.displayMode = .dedicatedBoard }
+        let prefixedMsg = makeNotif(recId: 3004, title: "개발팀", body: "김개발: PR 리뷰", deliveredDate: h.clock.now().addingTimeInterval(3), channelId: "ch-prefixed")
+        _ = h.engine.show(prefixedMsg)
+        _ = h.engine.hideChannel(title: "[TENANT] 개발팀")
+        #expect(!h.engine.snapshot.cards.contains(where: { $0.title == "개발팀" }))
+        _ = h.engine.undoMuteChannel(title: "개발팀")
+        #expect(h.store.load().hiddenChannelTitles.isEmpty)
+        #expect(h.engine.snapshot.cards.contains(where: { $0.title == "개발팀" }))
+
+        _ = h.engine.muteChannelTemporarily(title: "[TENANT] 개발팀", duration: 3600)
+        #expect(!h.engine.snapshot.cards.contains(where: { $0.title == "개발팀" }))
+        _ = h.engine.undoTemporaryMuteChannel(title: "개발팀")
+        #expect(h.store.load().mutedUntilByTitle.isEmpty)
+        #expect(h.engine.snapshot.cards.contains(where: { $0.title == "개발팀" }))
+
+        // 3. Broadcast-bot downgrade in humanOnly filter keeps valid human card summary requests intact
+        _ = h.store.update { $0.filterMode = .humanOnly }
+        let longHuman = makeNotif(
+            recId: 3005,
+            title: "휴먼긴방",
+            body: "김개발: " + String(repeating: "배포 일정 조율 및 QA 테스트 확인 요청합니다. ", count: 5),
+            deliveredDate: h.clock.now().addingTimeInterval(4),
+            channelId: "ch-human"
+        )
+        let firstHook = makeNotif(recId: 3006, title: "웹훅방", body: "시스템 알림: 빌드 시작", deliveredDate: h.clock.now().addingTimeInterval(5), channelId: "ch-hook")
+        _ = h.engine.show(firstHook)
+        let secondHook = makeNotif(recId: 3007, title: "웹훅방", body: "시스템 알림: 빌드 성공", deliveredDate: h.clock.now().addingTimeInterval(6), channelId: "ch-hook")
+        let mixedEffects = h.engine.showBatch([secondHook, longHuman])
+        #expect(mixedEffects.contains(where: {
+            if case .requestCardSummary(let card, _) = $0 { return card.channelId == "ch-human" }
+            return false
+        }))
+
+        // 4. Fingerprint includes bot/human priority, sanitizeActionTag rejects placeholders, dismissCard cancels summary
+        let botMsg = NotificationClassifier.makeNotification(
+            recId: 3008, title: "봇카드", subtitle: nil, body: "GitHub: " + String(repeating: "deploy log ", count: 12),
+            deliveredDate: h.clock.now().addingTimeInterval(7), isTest: false, channelId: "ch-fp", rule: MentionRule()
+        )
+        var groupMsg = botMsg
+        groupMsg = DoorayNotification(
+            id: botMsg.id, recId: botMsg.recId, title: botMsg.title, subtitle: botMsg.subtitle,
+            body: botMsg.body, sender: botMsg.sender, cleanBody: botMsg.cleanBody, priority: .group,
+            deliveredDate: botMsg.deliveredDate, isTest: false, channelId: botMsg.channelId, attachment: botMsg.attachment
+        )
+        let botCard = ChannelCard(id: UUID(), channelId: "ch-fp", title: "봇카드", messages: [botMsg], isPinned: false)
+        let groupCard = ChannelCard(id: botCard.id, channelId: "ch-fp", title: "봇카드", messages: [groupMsg], isPinned: false)
+        #expect(CardSummaryPolicy.fingerprint(for: botCard) != CardSummaryPolicy.fingerprint(for: groupCard))
+        #expect(CardSummaryPolicy.sanitizeActionTag("해당 없음") == nil)
+        #expect(CardSummaryPolicy.sanitizeActionTag("빈 문자열") == nil)
+
+        if let humanCard = h.engine.snapshot.cards.first(where: { $0.channelId == "ch-human" }) {
+            let dismissEffects = h.engine.dismissCard(cardId: humanCard.id)
+            #expect(dismissEffects.contains(where: {
+                if case .cancelCardSummary(let id) = $0 { return id == humanCard.id }
+                return false
+            }))
+        }
+    }
 }

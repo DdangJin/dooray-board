@@ -313,6 +313,47 @@ extension BoardEngine {
         _snapshot.lastHandledAt = now
     }
 
+    func prunePausedArrivalsLocked(where shouldRemove: (DoorayNotification) -> Bool) {
+        guard !pausedArrivalIds.isEmpty else {
+            _snapshot.pausedArrivalCount = 0
+            return
+        }
+        let recentById = Dictionary(uniqueKeysWithValues: _snapshot.recentNotifications.map { ($0.id, $0) })
+        pausedArrivalIds.removeAll { id in
+            guard let notif = recentById[id] else { return true }
+            return shouldRemove(notif)
+        }
+        _snapshot.pausedArrivalCount = pausedArrivalIds.count
+    }
+
+    func recordMutedCardForUndoLocked(_ card: ChannelCard) {
+        mutedCardRestoreBuffer.removeAll { ChannelTitleMatcher.titlesMatch($0.title, card.title) }
+        mutedCardRestoreBuffer.insert(card, at: 0)
+        if mutedCardRestoreBuffer.count > 10 {
+            mutedCardRestoreBuffer = Array(mutedCardRestoreBuffer.prefix(10))
+        }
+    }
+
+    func restoreMutedCardsFromBufferLocked(matchingTitle title: String, to effects: inout [BoardEffect]) -> Bool {
+        let matching = mutedCardRestoreBuffer.filter { ChannelTitleMatcher.titlesMatch($0.title, title) }
+        guard !matching.isEmpty else { return false }
+        mutedCardRestoreBuffer.removeAll { ChannelTitleMatcher.titlesMatch($0.title, title) }
+        var restoredId: UUID?
+        for card in matching.reversed() {
+            restoredId = mergeRestoredOrWokenCardLocked(card)
+        }
+        sortAndCapCardsLocked()
+        _snapshot.highlightedCardId = restoredId
+        _snapshot.pulseHighPriority = false
+        let settings = settingsStore.load()
+        if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
+            syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
+        }
+        effects.append(.notifyActiveCountChanged(visibleCountLocked))
+        effects.append(.renderBoard(_snapshot))
+        return true
+    }
+
     func cancelInFlightSummaryIfNeededLocked(for card: ChannelCard, to effects: inout [BoardEffect]) {
         let fp = CardSummaryPolicy.fingerprint(for: card)
         let wasInFlight = inFlightSummaryFingerprints.remove(fp) != nil
@@ -346,8 +387,13 @@ extension BoardEngine {
         })
     }
 
-    func upsertBoardNotificationLocked(_ notification: DoorayNotification, rule: MentionRule) -> (UUID, Int) {
+    func upsertBoardNotificationLocked(
+        _ notification: DoorayNotification,
+        rule: MentionRule,
+        effects: inout [BoardEffect]
+    ) -> (UUID, Int) {
         if let existingIdx = findCardIndexLocked(channelId: notification.channelId, title: notification.title) {
+            cancelInFlightSummaryIfNeededLocked(for: _snapshot.cards[existingIdx], to: &effects)
             var incoming = notification
             if let dupIdx = _snapshot.cards[existingIdx].messages.firstIndex(where: { $0.id == incoming.id }) {
                 let prev = _snapshot.cards[existingIdx].messages[dupIdx]
@@ -547,6 +593,8 @@ extension BoardEngine {
         }
         if _snapshot.cards.count > maxBoardCards {
             _snapshot.cards = Array(_snapshot.cards.prefix(maxBoardCards))
+            let liveIds = Set(_snapshot.cards.map(\.id))
+            autoExpireGraceByCardId = autoExpireGraceByCardId.filter { liveIds.contains($0.key) }
         }
     }
 
@@ -638,7 +686,8 @@ extension BoardEngine {
         now: Date,
         enrichmentRequests: inout [(DoorayNotification, String)],
         updatedBannerNotifications: inout [DoorayNotification],
-        boardDirty: inout Bool
+        boardDirty: inout Bool,
+        effects: inout [BoardEffect]
     ) {
         guard !item.isTest,
               item.sender == nil,
@@ -669,7 +718,8 @@ extension BoardEngine {
                 matchingIds: priorIds,
                 enrichmentRequests: &enrichmentRequests,
                 updatedBannerNotifications: &updatedBannerNotifications,
-                boardDirty: &boardDirty
+                boardDirty: &boardDirty,
+                effects: &effects
             )
         }
 
@@ -694,9 +744,11 @@ extension BoardEngine {
         matchingIds: Set<UUID>,
         enrichmentRequests: inout [(DoorayNotification, String)],
         updatedBannerNotifications: inout [DoorayNotification],
-        boardDirty: inout Bool
+        boardDirty: inout Bool,
+        effects: inout [BoardEffect]
     ) {
         for cIdx in _snapshot.cards.indices {
+            let beforeCard = _snapshot.cards[cIdx]
             var cardChanged = false
             for mIdx in _snapshot.cards[cIdx].messages.indices
             where matchingIds.contains(_snapshot.cards[cIdx].messages[mIdx].id) {
@@ -714,6 +766,7 @@ extension BoardEngine {
                 }
             }
             if cardChanged {
+                cancelInFlightSummaryIfNeededLocked(for: beforeCard, to: &effects)
                 _snapshot.cards[cIdx].summaryText = nil
                 _snapshot.cards[cIdx].summaryActionTag = nil
                 _snapshot.cards[cIdx].isSummarizing = false

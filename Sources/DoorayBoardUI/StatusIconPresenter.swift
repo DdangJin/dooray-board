@@ -19,6 +19,7 @@ public enum StatusIconPresenter {
         watcherStatus: WatcherStatus,
         visibleCount: Int,
         visibleHighPriorityCount: Int,
+        pausedArrivalCount: Int = 0,
         now: Date,
         calendar: Calendar,
         availableUpdateVersion: String? = nil
@@ -28,6 +29,7 @@ public enum StatusIconPresenter {
             watcherStatus: watcherStatus,
             visibleCount: visibleCount,
             visibleHighPriorityCount: visibleHighPriorityCount,
+            pausedArrivalCount: pausedArrivalCount,
             now: now,
             calendar: calendar
         )
@@ -46,6 +48,7 @@ public enum StatusIconPresenter {
         watcherStatus: WatcherStatus,
         visibleCount: Int,
         visibleHighPriorityCount: Int,
+        pausedArrivalCount: Int,
         now: Date,
         calendar: Calendar
     ) -> StatusIconViewState {
@@ -57,19 +60,20 @@ public enum StatusIconPresenter {
                 && (settings.isQuietHoursActive(at: now, calendar: calendar) || settings.isFocusSyncPauseActive(at: now))
             let symbolName = onlyQuietOrFocus ? "moon.zzz" : "bell.slash"
             let baseText = settings.pauseStatusText(at: now, calendar: calendar) ?? "일시정지됨"
+            let arrivalSuffix = pausedArrivalCount > 0 ? " · 도착 \(pausedArrivalCount)건" : ""
             if visibleCount > 0 {
                 let countTitle = " \(visibleCount)"
                 let countDesc = isBoardMode ? "대화방 \(visibleCount)개" : "미확인 \(visibleCount)건"
                 return StatusIconViewState(
                     symbolName: symbolName,
                     countTitle: countTitle,
-                    tooltip: "DoorayBoard (\(baseText) · \(countDesc))"
+                    tooltip: "DoorayBoard (\(baseText) · \(countDesc)\(arrivalSuffix))"
                 )
             }
             return StatusIconViewState(
                 symbolName: symbolName,
-                countTitle: "",
-                tooltip: "DoorayBoard (\(baseText))"
+                countTitle: pausedArrivalCount > 0 ? " \(pausedArrivalCount)" : "",
+                tooltip: "DoorayBoard (\(baseText)\(arrivalSuffix))"
             )
         }
 

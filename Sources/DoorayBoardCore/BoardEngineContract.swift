@@ -140,6 +140,12 @@ public protocol BoardEngineProtocol: AnyObject {
     @discardableResult
     func hideChannel(title: String) -> [BoardEffect]
     @discardableResult
+    func undoMuteChannel(title: String) -> [BoardEffect]
+    @discardableResult
+    func undoTemporaryMuteChannel(title: String) -> [BoardEffect]
+    @discardableResult
+    func openPausedArrivals() -> [BoardEffect]
+    @discardableResult
     func applyFilterChanges() -> [BoardEffect]
     @discardableResult
     func reclassifyAll() -> [BoardEffect]
