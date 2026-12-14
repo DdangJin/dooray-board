@@ -1,0 +1,423 @@
+import Darwin
+import DoorayBoardAdapters
+import DoorayBoardCore
+import Foundation
+import SQLite3
+import Testing
+
+@Suite("Wave 4 Adapters & Energy Hardening", .serialized)
+struct Wave4AdaptersTests {
+    private struct StubDeepLinkResolver: DeepLinkResolverPort {
+        let apiHost: String?
+        func buildChannelURL(channelId: String?, memberId: String?) -> URL? { nil }
+    }
+
+    private struct StubCalendar: CalendarPort {
+        let calendar: Calendar = {
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = TimeZone(identifier: "Asia/Seoul") ?? .current
+            return cal
+        }()
+    }
+
+    private final class CountingLogsFetcher: @unchecked Sendable, ChannelLogsFetching {
+        private let lock = NSLock()
+        private var pagesByChannel: [String: DoorayChannelLogsPage] = [:]
+        private var fetchCountByChannel: [String: Int] = [:]
+
+        func setPage(_ page: DoorayChannelLogsPage?, for channelId: String) {
+            lock.lock()
+            if let page {
+                pagesByChannel[channelId] = page
+            } else {
+                pagesByChannel.removeValue(forKey: channelId)
+            }
+            lock.unlock()
+        }
+
+        func fetchCount(for channelId: String) -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return fetchCountByChannel[channelId] ?? 0
+        }
+
+        func fetchRecentChannelLogs(
+            channelId: String,
+            limit: Int,
+            bypassLogCache: Bool,
+            completion: @escaping @Sendable (DoorayChannelLogsPage?) -> Void
+        ) {
+            _ = (limit, bypassLogCache)
+            lock.lock()
+            fetchCountByChannel[channelId, default: 0] += 1
+            let page = pagesByChannel[channelId]
+            lock.unlock()
+            completion(page)
+        }
+    }
+
+    @Test("FocusModeWatcher stays in kqueue mode when Assertions.json is absent, honors display sleep, and detects expired endDate when stat is unchanged")
+    func focusKqueueAbsentFileSleepAndExpiryOnUnchangedStat() throws {
+        try withTempDirectory { dir in
+            let assertionsURL = dir.appendingPathComponent("Assertions.json")
+            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+            let scheduler = FakeScheduler(clock: clock)
+
+            let watcher = FocusModeWatcher(
+                dndDirPath: dir.path,
+                assertionsPath: assertionsURL.path,
+                clock: clock,
+                scheduler: scheduler,
+                callbackQueue: nil
+            )
+            let states = LockedArray<Bool>()
+            watcher.onFocusStateChanged = { states.append($0) }
+            watcher.startForTesting()
+
+            // Directory exists even though Assertions.json is absent -> stay in kqueue mode (NO 30s polling timer)
+            #expect(watcher.isUsingKqueueModeForTesting == true)
+            #expect(!scheduler.repeatingIntervals.contains(30.0))
+
+            // Write an active focus assertion ending in 600s, cancel internal expiry timer via sleep, advance clock past endDate, wake & checkIfChanged
+            let endRef = clock.now().addingTimeInterval(600.0).timeIntervalSinceReferenceDate
+            let activeJSON = """
+            {"data":[{"storeAssertionRecords":[{"assertionDetails":{"assertionDetailsUserVisibleEndDate":\(endRef)}}]}]}
+            """
+            try activeJSON.write(to: assertionsURL, atomically: true, encoding: .utf8)
+            watcher.checkNowForTesting()
+            #expect(watcher.isFocusActive == true)
+
+            watcher.setDisplaySleeping(true)
+            watcher.syncForTesting()
+
+            clock.advance(by: 700.0)
+            // Unchanged stat must still re-evaluate because cached activeEndDate <= now
+            watcher.setDisplaySleeping(false)
+            watcher.syncForTesting()
+            #expect(watcher.isFocusActive == false)
+            #expect(states.elements == [false, true, false])
+            watcher.stop()
+        }
+    }
+
+    @Test("UserNotedWatcher & DoorayLogWatcher keep kqueue cadence when WAL/log file is temporarily absent")
+    func watchersKeepKqueueWhenWalOrLogAbsent() throws {
+        try withTempDirectory { dir in
+            let dbPath = dir.appendingPathComponent("db").path
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let schemaSQL = """
+            CREATE TABLE IF NOT EXISTS app (app_id INTEGER PRIMARY KEY, identifier TEXT);
+            CREATE TABLE IF NOT EXISTS record (rec_id INTEGER PRIMARY KEY, app_id INTEGER, delivered_date REAL, data BLOB);
+            """
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, schemaSQL)
+                execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (1, 'com.dooray.messenger');")
+            }
+
+            let unWatcher = UserNotedWatcher(dbDirPath: dir.path, clock: clock, scheduler: scheduler, callbackQueue: nil)
+            unWatcher.start()
+            unWatcher.syncForTesting()
+            // db exists, db-wal does not exist (checkpointed), dirMonitor is watching -> must NOT drop to 2.0s aggressive poll
+            #expect(unWatcher.isUsingKqueueModeForTesting == true)
+            #expect(!scheduler.repeatingIntervals.contains(2.0))
+            unWatcher.stop()
+
+            let logDir = dir.appendingPathComponent("dooray-logs", isDirectory: true)
+            try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+            let logPath = logDir.appendingPathComponent("log.log").path
+            let logScheduler = FakeScheduler(clock: clock)
+            let logWatcher = DoorayLogWatcher(logDirPath: logDir.path, logFilePath: logPath, clock: clock, scheduler: logScheduler, callbackQueue: nil)
+            logWatcher.start()
+            logWatcher.syncForTesting()
+            #expect(logWatcher.isUsingKqueueModeForTesting == true)
+            #expect(!logScheduler.repeatingIntervals.contains(2.0))
+            logWatcher.stop()
+        }
+    }
+
+    @Test("AppleIntelligenceSummarizer non-blocking timeout unblocks hung XPC task and fans out duplicate callers")
+    func summarizerNonBlockingTimeoutAndDedupFanOut() async {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var count = 0
+            func inc() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                count += 1
+                return count
+            }
+        }
+
+        let callCounter = Counter()
+        let summarizer = AppleIntelligenceSummarizer(
+            timeoutSeconds: 0.08,
+            debounceSeconds: 0,
+            availabilityOverride: .available,
+            structuredInferencer: { request, _ in
+                let idx = callCounter.inc()
+                if request.prompt.contains("HungRoom") {
+                    // Simulate uncooperative cancellation in XPC call (ignores Task.isCancelled)
+                    await withCheckedContinuation { cont in
+                        DispatchQueue.global().asyncAfter(deadline: .now() + 0.45) {
+                            cont.resume()
+                        }
+                    }
+                    return CardSummaryResult(text: "늦은 요약", actionTag: nil)
+                }
+                return CardSummaryResult(text: "정상 요약 #\(idx)", actionTag: "확인")
+            }
+        )
+
+        let msgHung = DoorayNotification(recId: 1, title: "HungRoom", subtitle: nil, body: String(repeating: "긴본문", count: 50), deliveredDate: Date(), isTest: false)
+        let hungCard = ChannelCard(channelId: "1", title: "HungRoom", messages: [msgHung])
+        let msgOk = DoorayNotification(recId: 2, title: "HealthyRoom", subtitle: nil, body: String(repeating: "정상본문", count: 50), deliveredDate: Date(), isTest: false)
+        let okCard = ChannelCard(channelId: "2", title: "HealthyRoom", messages: [msgOk])
+
+        let start = Date()
+        let outcomes = LockedArray<(UUID, CardSummaryOutcome)>()
+        let done = DispatchGroup()
+        done.enter()
+        done.enter()
+        done.enter()
+
+        summarizer.summarizeWithOutcome(card: hungCard, fingerprint: "fp-hung") { id, _, outcome in
+            outcomes.append((id, outcome))
+            done.leave()
+        }
+        summarizer.summarizeWithOutcome(card: okCard, fingerprint: "fp-ok") { id, _, outcome in
+            outcomes.append((id, outcome))
+            done.leave()
+        }
+        // Duplicate caller for same (okCard.id, "fp-ok") must ALSO receive completion!
+        summarizer.summarizeWithOutcome(card: okCard, fingerprint: "fp-ok") { id, _, outcome in
+            outcomes.append((id, outcome))
+            done.leave()
+        }
+
+        let waitResult = await withCheckedContinuation { cont in
+            DispatchQueue.global().async {
+                cont.resume(returning: done.wait(timeout: .now() + 2.0))
+            }
+        }
+        let elapsed = Date().timeIntervalSince(start)
+        #expect(waitResult == .success)
+        // Must NOT wait for the 0.45s hung sleep to finish!
+        #expect(elapsed < 0.35)
+
+        let hungOutcomes = outcomes.elements.filter { $0.0 == hungCard.id }.map(\.1)
+        let okOutcomes = outcomes.elements.filter { $0.0 == okCard.id }.map(\.1)
+        #expect(hungOutcomes == [.failed])
+        #expect(okOutcomes.count == 2)
+        for out in okOutcomes {
+            if case .success(let res) = out {
+                #expect(res.text.hasPrefix("정상 요약"))
+            } else {
+                Issue.record("Expected duplicate fan-out .success, got \(out)")
+            }
+        }
+    }
+
+    @Test("DoorayThreadReplyWatcher does not falsely suppress replies from empty-body OS signal and skips redundant unread WAPI poll when OS alert delivered")
+    func threadWatcherSuppressionAndUnreadCorrelation() throws {
+        let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+        let scheduler = FakeScheduler(clock: clock)
+        let fetcher = CountingLogsFetcher()
+        let settings = InMemorySettingsStore(initial: SettingsSnapshot())
+        let watcher = DoorayThreadReplyWatcher(
+            logsFetcher: fetcher,
+            settingsStore: settings,
+            memberIdProvider: { "me" },
+            activeChannelIdProvider: { "888002" },
+            clock: clock,
+            calendar: StubCalendar(),
+            scheduler: scheduler,
+            callbackQueue: nil
+        )
+        let emitted = LockedArray<DoorayNotification>()
+        watcher.onNotifications = { batch in
+            for item in batch { emitted.append(item) }
+        }
+
+        let transition = ChannelTransitionRecord(
+            fromChannelId: AppConstants.doorayThreadsOverviewChannelId,
+            toChannelId: "888001",
+            fromTitle: nil,
+            toKnownTitles: []
+        )
+        fetcher.setPage(
+            DoorayChannelLogsPage(entries: [
+                DoorayChannelLogEntry(id: "m1", channelId: "888001", seq: 1, type: 0, senderId: "other", senderName: "김개발", sentAt: clock.now(), text: "첫 댓글", isBotMessage: false, attachment: nil),
+            ], hasPrev: true),
+            for: "888001"
+        )
+        watcher.start()
+        watcher.recordChannelTransition(transition, activeChannelId: "888001")
+        watcher.flushForTesting()
+        #expect(fetcher.fetchCount(for: "888001") == 1)
+
+        // Move away from 888001 so it becomes eligible
+        watcher.recordChannelTransition(
+            ChannelTransitionRecord(fromChannelId: "888001", toChannelId: "888002", fromTitle: nil, toKnownTitles: []),
+            activeChannelId: "888002"
+        )
+        watcher.flushForTesting()
+
+        // Empty-body record (like old channelMappingDiscovered) 5s ago MUST NOT suppress a real reply!
+        watcher.recordOSNotificationDelivered(channelId: "888001", title: "글타래", cleanBody: "", deliveredDate: clock.now())
+        clock.advance(by: 5.0)
+        fetcher.setPage(
+            DoorayChannelLogsPage(entries: [
+                DoorayChannelLogEntry(id: "m2", channelId: "888001", seq: 2, type: 0, senderId: "peer", senderName: "이영희", sentAt: clock.now(), text: "API 배포 이상 무", isBotMessage: false, attachment: nil),
+            ], hasPrev: true),
+            for: "888001"
+        )
+
+        let baselineFetches = fetcher.fetchCount(for: "888001")
+        // 1. Unread bump WITH matching OS alert during 8s window suppresses WAPI fan-out poll
+        watcher.recordUnreadCountIncreased(activeChannelId: "888002")
+        watcher.flushForTesting()
+        watcher.recordOSNotificationDelivered(channelId: "888002", title: "Other", cleanBody: "일반방 메시지", deliveredDate: clock.now())
+        watcher.flushForTesting()
+        scheduler.advance(by: 9.0)
+        watcher.flushForTesting()
+        #expect(fetcher.fetchCount(for: "888001") == baselineFetches)
+
+        // 2. Unread bump WITHOUT matching OS alert DOES trigger WAPI poll and emits seq=2 reply despite earlier empty-body signal!
+        clock.advance(by: 1.0)
+        watcher.recordUnreadCountIncreased(activeChannelId: "888002")
+        watcher.flushForTesting()
+        scheduler.advance(by: 9.0)
+        watcher.flushForTesting()
+        #expect(fetcher.fetchCount(for: "888001") == baselineFetches + 1)
+        #expect(emitted.elements.map(\.cleanBody) == ["API 배포 이상 무"])
+        watcher.stop()
+    }
+
+    @Test("DoorayAttachmentEnricher caches unchanged cookie beyond 60s, backs off 401/403 retries, preserves fields with text, and tracks cache limit")
+    func enricherCookieTTLBackoffFieldsAndLimit() async throws {
+        try await withTempDirectoryAsync { dir in
+            let cookiePath = dir.appendingPathComponent("Cookies").path
+            let host = "wave4-\(UUID().uuidString.lowercased()).example.invalid"
+            withTempSQLiteDB(at: cookiePath) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies (host_key, name, value, last_access_utc, creation_utc) VALUES ('\(host)', 'SESSION', 'expired-session', 200, 100);")
+            }
+
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let requestCount = LockedArray<Int>()
+            StubURLProtocol.register(host: host) { req in
+                requestCount.append(req.url?.query?.contains("limit=10") == true ? 10 : 5)
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!
+                return (resp, Data())
+            }
+            defer { StubURLProtocol.unregister(host: host) }
+
+            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookiePath,
+                deepLinkResolver: StubDeepLinkResolver(apiHost: host),
+                session: URLSession(configuration: config),
+                clock: clock,
+                scheduler: FakeScheduler(clock: clock),
+                callbackQueue: nil
+            )
+
+            // 1. Cookie cache reuses unchanged signature beyond 60s (e.g. +120s)
+            #expect(enricher.readSessionCookieForTesting(host: host) == "expired-session")
+            clock.advance(by: 120.0)
+            #expect(enricher.readSessionCookieForTesting(host: host) == "expired-session")
+            #expect(enricher.cookieSQLiteReadCountForTesting == 1)
+
+            // 2. HTTP 401 records rejected-cookie backoff for 60s so 2nd enrich does NOT repeat 401 HTTPS call
+            let n1 = DoorayNotification(recId: 1, title: "Alerts", subtitle: nil, body: "Alert 1", priority: .bot, deliveredDate: clock.now(), isTest: false, channelId: "7001")
+            let n2 = DoorayNotification(recId: 2, title: "Alerts", subtitle: nil, body: "Alert 2", priority: .bot, deliveredDate: clock.now(), isTest: false, channelId: "7002")
+
+            await withCheckedContinuation { cont in
+                enricher.enrich(notification: n1, channelId: "7001") { _, _ in cont.resume() }
+            }
+            await withCheckedContinuation { cont in
+                enricher.enrich(notification: n2, channelId: "7002") { _, _ in cont.resume() }
+            }
+            #expect(requestCount.elements.count == 1)
+
+            // 3. extractAttachment preserves fields alongside text and captures searchableText across attachments
+            let richLog: [String: Any] = [
+                "attachments": [
+                    [
+                        "title": "SEV1 알람",
+                        "text": "CPU 99%",
+                        "fields": [
+                            ["title": "호스트", "value": "api-01"],
+                            ["title": "담당", "value": "@alice"],
+                        ],
+                    ],
+                    [
+                        "title": "상세 링크",
+                        "text": "@bob 추가 확인",
+                    ],
+                ],
+            ]
+            let extracted = enricher.extractAttachment(from: richLog)
+            #expect(extracted?.text?.contains("CPU 99%") == true)
+            #expect(extracted?.text?.contains("호스트: api-01") == true)
+            #expect(extracted?.extraSearchableText?.contains("@bob") == true)
+        }
+    }
+
+    @Test("DoorayLogWatcher tolerates interleaved pendingBlock line, skips threads-overview unread decrease, and timestamps allRead")
+    func logWatcherPendingBlockThreadsOverviewAndTimestampedAllRead() throws {
+        try withTempDirectory { dir in
+            let logPath = dir.appendingPathComponent("log.log").path
+            FileManager.default.createFile(atPath: logPath, contents: Data())
+
+            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path,
+                logFilePath: logPath,
+                clock: clock,
+                scheduler: scheduler,
+                callbackQueue: nil
+            )
+            let events = LockedArray<ReadSyncEvent>()
+            watcher.onEvent = { events.append($0) }
+            watcher.seedForTesting()
+
+            // Interleaved heartbeat line between TenantDataStore.data :: Set and value transition
+            let payload = """
+            [2026-12-02 10:00:00.000] [info] TenantDataStore.data :: Set
+            [2026-12-02 10:00:00.001] [debug] unrelated heartbeat line
+              "old" -> "\(AppConstants.doorayThreadsOverviewChannelId)"
+            [2026-12-02 10:00:00.002] [info] CountStore.data :: Set
+              2 -> 1
+            [2026-12-02 10:00:00.003] [info] CountStore.data :: Set
+              1 -> 0
+
+            """
+            let fh = try #require(FileHandle(forWritingAtPath: logPath))
+            try fh.write(contentsOf: Data(payload.utf8))
+            try fh.close()
+
+            let tZero = clock.now()
+            watcher.readIncrementalForTesting(emitEvents: true)
+
+            // Must NOT emit channelRead for AppConstants.doorayThreadsOverviewChannelId on 2 -> 1
+            let overviewRead = events.elements.contains {
+                if case .channelRead(let chId, _) = $0 {
+                    return chId == AppConstants.doorayThreadsOverviewChannelId
+                }
+                return false
+            }
+            #expect(!overviewRead)
+
+            scheduler.advance(by: 5.0)
+            let allReadBefore = events.elements.compactMap { event -> Date? in
+                if case .allReadBefore(let before) = event { return before }
+                return nil
+            }.first
+            #expect(allReadBefore == tZero)
+        }
+    }
+}

@@ -160,6 +160,10 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         }
     }
 
+    public var isUsingKqueueModeForTesting: Bool {
+        watchQueue.sync { isUsingKqueueMode }
+    }
+
     public func syncForTesting() {
         watchQueue.sync {}
     }
@@ -169,9 +173,9 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             guard let self else { return }
             self.isRunning = true
             self.lastRetryDate = self.clock.now()
-            self.checkNow(force: true)
             self.dirMonitor.start()
             self.walMonitor.start()
+            self.checkNow(force: true)
             self.schedulePollTimerLocked()
         }
     }
@@ -271,7 +275,8 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         pollToken?.cancel()
         pollToken = nil
         guard isRunning else { return }
-        let hasKqueue = currentStatus.isHealthy && dirMonitor.isWatching && walMonitor.isWatching
+        let walExists = StatSnapshot.capture(path: walPath).exists
+        let hasKqueue = currentStatus.isHealthy && dirMonitor.isWatching && (walMonitor.isWatching || !walExists)
         isUsingKqueueMode = hasKqueue
         if isDisplaySleeping && hasKqueue {
             return
@@ -312,10 +317,11 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         if !dirMonitor.isWatching {
             dirMonitor.ensureWatching()
         }
-        if !walMonitor.isWatching {
+        let walExists = StatSnapshot.capture(path: walPath).exists
+        if walExists && !walMonitor.isWatching {
             walMonitor.ensureWatching()
         }
-        let nowKqueue = currentStatus.isHealthy && dirMonitor.isWatching && walMonitor.isWatching
+        let nowKqueue = currentStatus.isHealthy && dirMonitor.isWatching && (walMonitor.isWatching || !walExists)
         if nowKqueue != isUsingKqueueMode {
             schedulePollTimerLocked()
         }

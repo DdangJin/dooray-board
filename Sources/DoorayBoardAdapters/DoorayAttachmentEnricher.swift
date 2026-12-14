@@ -117,13 +117,16 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
     private var cachedCookie: (host: String, value: String, sig: CookieFileSignature, fetchedAt: Date)?
     private var cachedCookieMiss: (host: String, sig: CookieFileSignature, fetchedAt: Date)?
+    private var rejectedCookieCache: [String: (cookie: String, sig: CookieFileSignature, failedAt: Date)] = [:]
+    private var _cookieSQLiteReadCount: Int = 0
     private var lastCookieMissLogDate: Date = .distantPast
-    private let cookieCacheTTL: TimeInterval = 60.0
+    private let cookieCacheTTL: TimeInterval = 900.0
     private let cookieMissCacheTTL: TimeInterval = 30.0
+    private let rejectedCookieCooldown: TimeInterval = 60.0
     private let channelLogsCacheTTL: TimeInterval = 2.5
     private var inFlightIds: Set<UUID> = []
     private var inFlightByChannel: [String: [(_ logs: [[String: Any]]?, _ hasPrev: Bool, _ didSucceed: Bool) -> Void]] = [:]
-    private var channelLogsCache: [String: (logs: [[String: Any]], hasPrev: Bool, fetchedAt: Date)] = [:]
+    private var channelLogsCache: [String: (logs: [[String: Any]], hasPrev: Bool, limit: Int, fetchedAt: Date)] = [:]
     private var purgeGeneration: UInt64 = 0
     private var attemptedIds: [UUID] = []
     private var attemptedIdSet: Set<UUID> = []
@@ -136,6 +139,12 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         cookieLock.lock()
         defer { cookieLock.unlock() }
         return cachedCookie != nil
+    }
+
+    public var cookieSQLiteReadCountForTesting: Int {
+        cookieLock.lock()
+        defer { cookieLock.unlock() }
+        return _cookieSQLiteReadCount
     }
 
     public var hasPendingRetryForTesting: Bool {
@@ -206,6 +215,11 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             for cb in callbacks {
                 Self.deliverCompletion(cb, on: callbackQueue, id: id, attachment: nil)
             }
+        }
+        let leftoverChannelWaiters = Array(inFlightByChannel.values.joined())
+        inFlightByChannel.removeAll()
+        for waiter in leftoverChannelWaiters {
+            waiter(nil, false, false)
         }
     }
 
@@ -392,31 +406,32 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let retryTokensToCancel = cookieLock.withLock { () -> [any SchedulerToken] in
             cachedCookie = nil
             cachedCookieMiss = nil
+            rejectedCookieCache.removeAll()
             guard critical else { return [] }
             let tokens = Array(pendingRetryTokens.values)
             pendingRetryTokens.removeAll()
             return tokens
         }
-        let leftoverCompletions: [UUID: [@Sendable (UUID, NotificationAttachment?) -> Void]] = critical ? cookieLock.withLock {
-            let entries = pendingCompletions
-            pendingCompletions.removeAll()
-            return entries
-        } : [:]
         for token in retryTokensToCancel {
             token.cancel()
-        }
-        for (id, callbacks) in leftoverCompletions {
-            for cb in callbacks {
-                Self.deliverCompletion(cb, on: callbackQueue, id: id, attachment: nil)
-            }
         }
         enrichQueue.async { [weak self] in
             guard let self else { return }
             self.purgeGeneration &+= 1
             self.channelLogsCache.removeAll()
             if critical {
+                let leftoverCompletions = self.cookieLock.withLock {
+                    let entries = self.pendingCompletions
+                    self.pendingCompletions.removeAll()
+                    return entries
+                }
                 self.pendingRetryIds.removeAll()
                 self.inFlightIds.removeAll()
+                for (id, callbacks) in leftoverCompletions {
+                    for cb in callbacks {
+                        Self.deliverCompletion(cb, on: self.callbackQueue, id: id, attachment: nil)
+                    }
+                }
                 if self.attemptedIds.count > 100 {
                     let excess = self.attemptedIds.count - 100
                     for oldId in self.attemptedIds.prefix(excess) {
@@ -472,13 +487,14 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         guard let attachments = log["attachments"] as? [[String: Any]] else { return nil }
         var firstValid: NotificationAttachment?
         var fallbackBodyText: String?
+        var extraParts: [String] = []
         var validCount = 0
 
         for item in attachments {
             var title = cleanAttachmentText(item["title"] as? String)
             var text = cleanAttachmentText(item["text"] as? String)
-            if text == nil, let fields = item["fields"] as? [[String: Any]], !fields.isEmpty {
-                let fieldLines = fields.compactMap { field -> String? in
+            if let fields = item["fields"] as? [[String: Any]], !fields.isEmpty {
+                let fieldLines = fields.prefix(4).compactMap { field -> String? in
                     let fTitle = (field["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     let fValue = (field["value"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     if !fTitle.isEmpty && !fValue.isEmpty {
@@ -490,8 +506,12 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                     }
                     return nil
                 }
-                if !fieldLines.isEmpty {
-                    text = cleanAttachmentText(fieldLines.joined(separator: "\n"))
+                if let formattedFields = cleanAttachmentText(fieldLines.joined(separator: "\n")) {
+                    if let existingText = text, !existingText.isEmpty {
+                        text = "\(existingText)\n\(formattedFields)"
+                    } else {
+                        text = formattedFields
+                    }
                 }
             }
             let pretext = cleanAttachmentText(item["pretext"] as? String)
@@ -513,24 +533,31 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 validCount += 1
                 if firstValid == nil {
                     firstValid = candidate
-                } else if (firstValid?.text ?? "").isEmpty, fallbackBodyText == nil {
+                } else {
                     let parts = [candidate.title, candidate.text]
                         .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                         .filter { !$0.isEmpty }
                     if !parts.isEmpty {
-                        fallbackBodyText = parts.joined(separator: "\n")
+                        let joined = parts.joined(separator: "\n")
+                        if (firstValid?.text ?? "").isEmpty, fallbackBodyText == nil {
+                            fallbackBodyText = joined
+                        } else {
+                            extraParts.append(joined)
+                        }
                     }
                 }
             }
         }
         guard let firstValid else { return nil }
         let extra = max(0, validCount - 1)
+        let extraSearchable = extraParts.isEmpty ? nil : extraParts.joined(separator: "\n")
         return NotificationAttachment(
             title: firstValid.title,
             text: (firstValid.text?.isEmpty == false) ? firstValid.text : fallbackBodyText,
             titleLink: firstValid.titleLink,
             colorHex: firstValid.colorHex,
-            extraCount: extra
+            extraCount: extra,
+            extraSearchableText: extraSearchable
         )
     }
 
@@ -546,7 +573,6 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         var candidates: [Candidate] = []
 
         for log in logs {
-            guard let att = extractAttachment(from: log) else { continue }
             let sentMs: Double
             if let d = log["sentAt"] as? Double {
                 sentMs = d
@@ -560,6 +586,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             let sentDate = Date(timeIntervalSince1970: sentMs / 1000.0)
             let delta = abs(sentDate.timeIntervalSince(notification.deliveredDate))
             guard delta <= 120.0 else { continue }
+            guard let att = extractAttachment(from: log) else { continue }
             let normText = cleanAttachmentText(log["text"] as? String)
                 ?? cleanAttachmentText((log["bot"] as? [String: Any])?["name"] as? String)
                 ?? cleanAttachmentText(((log["sender"] as? [String: Any])?["bot"] as? [String: Any])?["name"] as? String)
@@ -659,6 +686,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
         defer { sqlite3_close(srcDb) }
         sqlite3_busy_timeout(srcDb, 500)
+        cookieLock.withLock { _cookieSQLiteReadCount += 1 }
 
         var memDb: OpaquePointer?
         guard sqlite3_open(":memory:", &memDb) == SQLITE_OK, let memDb else {
@@ -670,7 +698,16 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         guard let backup = sqlite3_backup_init(memDb, "main", srcDb, "main") else {
             return nil
         }
-        let stepRC = sqlite3_backup_step(backup, -1)
+        var stepRC = SQLITE_OK
+        var busyRetries = 0
+        repeat {
+            stepRC = sqlite3_backup_step(backup, 64)
+            if stepRC == SQLITE_BUSY || stepRC == SQLITE_LOCKED {
+                busyRetries += 1
+                if busyRetries > 8 { break }
+                usleep(2_000)
+            }
+        } while stepRC == SQLITE_OK || stepRC == SQLITE_BUSY || stepRC == SQLITE_LOCKED
         let finishRC = sqlite3_backup_finish(backup)
         guard stepRC == SQLITE_DONE && finishRC == SQLITE_OK else {
             return nil
@@ -726,8 +763,34 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         cookieLock.lock()
         cachedCookieMiss = nil
         cachedCookie = (host: normalizedHost, value: value, sig: currentSig, fetchedAt: clock.now())
+        if let rejected = rejectedCookieCache[normalizedHost],
+           rejected.cookie != value || rejected.sig != currentSig {
+            rejectedCookieCache.removeValue(forKey: normalizedHost)
+        }
         cookieLock.unlock()
         return value
+    }
+
+    private func isCookieRejected(host rawHost: String?, cookie: String, now: Date) -> Bool {
+        guard let normalizedHost = DoorayDeepLinkResolver.sanitizeDomain(rawHost)?.lowercased() else { return false }
+        let currentSig = CookieFileSignature.capture(dbPath: cookieDBPath)
+        return cookieLock.withLock {
+            guard let rejected = rejectedCookieCache[normalizedHost] else { return false }
+            guard rejected.cookie == cookie,
+                  rejected.sig == currentSig,
+                  now.timeIntervalSince(rejected.failedAt) < rejectedCookieCooldown else {
+                return false
+            }
+            return true
+        }
+    }
+
+    private func recordRejectedCookie(host rawHost: String?, cookie: String, now: Date) {
+        guard let normalizedHost = DoorayDeepLinkResolver.sanitizeDomain(rawHost)?.lowercased() else { return }
+        let currentSig = CookieFileSignature.capture(dbPath: cookieDBPath)
+        cookieLock.withLock {
+            rejectedCookieCache[normalizedHost] = (cookie: cookie, sig: currentSig, failedAt: now)
+        }
     }
 
     private func invalidateCachedCookie(matching cookie: String) {
@@ -870,6 +933,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let now = clock.now()
         if !bypassLogCache,
            let cached = channelLogsCache[channelId],
+           cached.limit >= limit,
            now.timeIntervalSince(cached.fetchedAt) < channelLogsCacheTTL {
             completion(cached.logs, cached.hasPrev, true)
             return
@@ -897,7 +961,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                         let cutoff = self.clock.now().addingTimeInterval(-self.channelLogsCacheTTL)
                         self.channelLogsCache = self.channelLogsCache.filter { $0.value.fetchedAt >= cutoff }
                     }
-                    self.channelLogsCache[channelId] = (logs: parsedLogs, hasPrev: hasPrev, fetchedAt: self.clock.now())
+                    self.channelLogsCache[channelId] = (logs: parsedLogs, hasPrev: hasPrev, limit: limit, fetchedAt: self.clock.now())
                 } else if didSucceed && data != nil && parsedLogs == nil {
                     self.logger?.log("[enrich] WAPI JSON missing result.content.logs for channel \(channelId)")
                 }
@@ -915,6 +979,11 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     ) {
         let host = deepLinkResolver.apiHost
         guard let initialCookie = readSessionCookie(forHost: host) else {
+            completion(nil, false)
+            return
+        }
+        if isCookieRejected(host: host, cookie: initialCookie, now: clock.now()) {
+            invalidateCachedCookie(matching: initialCookie)
             completion(nil, false)
             return
         }
@@ -936,11 +1005,13 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                         self.performLogsRequestAsync(host: retryHost, channelId: channelId, limit: limit, cookie: freshCookie) { [weak self] retryData, retryCode, retrySucceed in
                             if Self.authFailureStatusCodes.contains(retryCode) {
                                 self?.invalidateCachedCookie(matching: freshCookie)
+                                self?.recordRejectedCookie(host: retryHost, cookie: freshCookie, now: self?.clock.now() ?? Date())
                             }
                             completion(retryData, retrySucceed)
                         }
                     } else {
                         self.invalidateCachedCookie(matching: initialCookie)
+                        self.recordRejectedCookie(host: retryHost, cookie: initialCookie, now: self.clock.now())
                         completion(nil, false)
                     }
                 }

@@ -603,7 +603,7 @@ public enum NotificationClassifier {
             rule: rule
         )
         if let attachment, resolvedPriority != .mention {
-            let combined = [attachment.title ?? "", attachment.text ?? ""].joined(separator: "\n")
+            let combined = [attachment.title ?? "", attachment.text ?? "", attachment.extraSearchableText ?? ""].joined(separator: "\n")
             if containsMentionKeyword(in: combined, rule: rule) {
                 resolvedPriority = .mention
             } else if resolvedPriority == .dm,

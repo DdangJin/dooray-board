@@ -112,7 +112,7 @@ extension BoardEngine {
 
         let settings = settingsStore.load()
         let now = clock.now()
-        let combined = [attachment.title ?? "", attachment.text ?? ""].joined(separator: "\n")
+        let combined = [attachment.title ?? "", attachment.text ?? "", attachment.extraSearchableText ?? ""].joined(separator: "\n")
         let mentionsUser = NotificationClassifier.containsMentionKeyword(in: combined, rule: settings.mentionRule)
 
         updateAttachmentInDismissedHistoryLocked(notificationId: notificationId, attachment: attachment, mentionsUser: mentionsUser)

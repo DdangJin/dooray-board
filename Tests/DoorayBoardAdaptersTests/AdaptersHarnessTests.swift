@@ -47,7 +47,9 @@ struct AdaptersHarnessTests {
             hideFromScreenSharing: true,
             enableGlobalHotKeys: false,
             useDeepLinkOnCardClick: false,
-            enableOnDeviceSummary: true
+            enableOnDeviceSummary: true,
+            vipChannelTitles: ["장애 대응방"],
+            privacyModeEnabled: true
         )
         store.save(input)
 

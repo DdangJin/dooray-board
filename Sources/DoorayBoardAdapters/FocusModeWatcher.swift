@@ -31,9 +31,15 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
     private var parseRetryToken: (any SchedulerToken)?
     private var fallbackPollToken: (any SchedulerToken)?
     private var lastAssertionsStat: StatSnapshot?
+    private var activeEndDate: Date?
     private var isRunning = false
+    private var isDisplaySleeping = false
     private var isUsingKqueueMode = false
     private var hasConfirmedInitialState = false
+
+    public var isUsingKqueueModeForTesting: Bool {
+        focusQueue.sync { isUsingKqueueMode }
+    }
 
     private let stateLock = NSLock()
     private var _isFocusActive = false
@@ -172,14 +178,14 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
             fallbackPollToken = nil
             return
         }
-        let hasKqueue = dirMonitor.isWatching && fileMonitor.isWatching
-        if hasKqueue {
-            isUsingKqueueMode = true
+        let fileExists = StatSnapshot.capture(path: assertionsPath).exists
+        let hasKqueue = dirMonitor.isWatching && (fileMonitor.isWatching || !fileExists)
+        isUsingKqueueMode = hasKqueue
+        if hasKqueue || isDisplaySleeping {
             fallbackPollToken?.cancel()
             fallbackPollToken = nil
             return
         }
-        isUsingKqueueMode = false
         guard fallbackPollToken == nil else { return }
         fallbackPollToken = scheduler.scheduleRepeating(interval: 30.0) { [weak self] in
             guard let self else { return }
@@ -189,6 +195,18 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
                 self.focusQueue.async { [weak self] in
                     self?.checkNowLocked(forceRead: false)
                 }
+            }
+        }
+    }
+
+    public func setDisplaySleeping(_ sleeping: Bool) {
+        focusQueue.async { [weak self] in
+            guard let self, self.isDisplaySleeping != sleeping else { return }
+            self.isDisplaySleeping = sleeping
+            guard self.isRunning else { return }
+            self.scheduleFallbackTimerIfNeededLocked()
+            if !sleeping {
+                self.checkNowLocked(forceRead: false)
             }
         }
     }
@@ -218,6 +236,7 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
     private func scheduleExpiryTimerLocked(for endDate: Date?) {
         expiryToken?.cancel()
         expiryToken = nil
+        activeEndDate = endDate
         guard isRunning, let endDate else { return }
         let delay = max(0.2, endDate.timeIntervalSince(clock.now()) + 0.5)
         expiryToken = scheduler.scheduleOnce(after: delay) { [weak self] in
@@ -234,18 +253,20 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
 
     private func checkNowLocked(allowRetry: Bool = true, forceRead: Bool = false) {
         guard isRunning else { return }
+        let currentStat = StatSnapshot.capture(path: assertionsPath)
         if !dirMonitor.isWatching {
             dirMonitor.ensureWatching()
         }
-        if !fileMonitor.isWatching {
+        if currentStat.exists && !fileMonitor.isWatching {
             fileMonitor.ensureWatching()
         }
-        let nowKqueue = dirMonitor.isWatching && fileMonitor.isWatching
+        let nowKqueue = dirMonitor.isWatching && (fileMonitor.isWatching || !currentStat.exists)
         if nowKqueue != isUsingKqueueMode {
             scheduleFallbackTimerIfNeededLocked()
         }
-        let currentStat = StatSnapshot.capture(path: assertionsPath)
+        let endDateExpired = activeEndDate.map { clock.now() >= $0 } ?? false
         if !forceRead,
+           !endDateExpired,
            hasConfirmedInitialState,
            let lastAssertionsStat,
            lastAssertionsStat == currentStat,

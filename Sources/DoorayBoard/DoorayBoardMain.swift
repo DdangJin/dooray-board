@@ -42,7 +42,18 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore) {
 
     let appLogPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.appLogFileRelativePath)
     let lastWatcherLine: String = {
-        guard let data = FileManager.default.contents(atPath: appLogPath) else {
+        guard let fh = FileHandle(forReadingAtPath: appLogPath) else {
+            return "(log unavailable)"
+        }
+        defer { try? fh.close() }
+        let fileSize = (try? fh.seekToEnd()) ?? 0
+        let tailBytes: UInt64 = 64 * 1024
+        if fileSize > tailBytes {
+            try? fh.seek(toOffset: fileSize - tailBytes)
+        } else {
+            try? fh.seek(toOffset: 0)
+        }
+        guard let data = try? fh.readToEnd(), !data.isEmpty else {
             return "(log unavailable)"
         }
         let text = String(decoding: data, as: UTF8.self)
@@ -80,6 +91,8 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore) {
     print("filterMode: \(settings.filterMode.rawValue) (includeChannelMention=\(settings.includeChannelMention))")
     print("mentionKeywordsCount: \(settings.mentionKeywords.count)")
     print("mutedRoomsCount: \(settings.hiddenChannelTitles.count)")
+    print("vipRoomsCount: \(settings.vipChannelTitles.count)")
+    print("privacyMode: \(settings.privacyModeEnabled)")
     print("temporaryMutedRooms: \(activeTempMutes.count)")
     print("pauseState: \(pauseLabel)")
     print("quietHours: \(settings.quietHoursOption.rawValue) (active=\(settings.isQuietHoursActive(at: now, calendar: cal)))")

@@ -120,19 +120,22 @@ public struct NotificationAttachment: Equatable, Sendable {
     public let titleLink: String?
     public let colorHex: String?
     public let extraCount: Int
+    public let extraSearchableText: String?
 
     public init(
         title: String?,
         text: String?,
         titleLink: String?,
         colorHex: String?,
-        extraCount: Int = 0
+        extraCount: Int = 0,
+        extraSearchableText: String? = nil
     ) {
         self.title = title
         self.text = text
         self.titleLink = titleLink
         self.colorHex = colorHex
         self.extraCount = extraCount
+        self.extraSearchableText = extraSearchableText
     }
 
     public var hasContent: Bool {

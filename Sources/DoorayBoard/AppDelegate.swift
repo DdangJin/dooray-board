@@ -42,6 +42,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var sessionBecomeObserver: NSObjectProtocol?
     private var accessibilityObserver: NSObjectProtocol?
     private var powerObserver: NSObjectProtocol?
+    private var thermalObserver: NSObjectProtocol?
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var distObserver: NSObjectProtocol?
     private var clearObserver: NSObjectProtocol?
@@ -50,7 +51,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var autoExpireTimer: Timer?
     private var updateCheckTimer: Timer?
     private var initialUpdateCheckWorkItem: DispatchWorkItem?
-    private var autoExpireTickCount = 0
+    private var lastLogRotationAt: Date = Date()
 
     public init(
         settingsStore: UserDefaultsSettingsStore = UserDefaultsSettingsStore(),
@@ -317,6 +318,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if let sessionBecomeObserver { NSWorkspace.shared.notificationCenter.removeObserver(sessionBecomeObserver) }
         if let accessibilityObserver { NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver) }
         if let powerObserver { NotificationCenter.default.removeObserver(powerObserver) }
+        if let thermalObserver { NotificationCenter.default.removeObserver(thermalObserver) }
         if let distObserver { DistributedNotificationCenter.default().removeObserver(distObserver) }
         if let clearObserver { DistributedNotificationCenter.default().removeObserver(clearObserver) }
         if let simulateReadObserver { DistributedNotificationCenter.default().removeObserver(simulateReadObserver) }
@@ -482,6 +484,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
         }
 
+        thermalObserver = NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.sessionCoordinator.handleThermalStateChanged()
+            }
+        }
+
         let pressureSource = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
         pressureSource.setEventHandler { [weak self, weak pressureSource] in
             MainActor.assumeIsolated {
@@ -555,23 +567,25 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func startAutoExpireTimer() {
         autoExpireTimer?.invalidate()
-        autoExpireTickCount = 0
-        let timer = Timer(timeInterval: 60.0, repeats: true) { [weak self] _ in
+        autoExpireTimer = nil
+        let now = clock.now()
+        if now.timeIntervalSince(lastLogRotationAt) >= 3600.0 {
+            lastLogRotationAt = now
+            let logPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.appLogFileRelativePath)
+            let logger = self.logger
+            DispatchQueue.global(qos: .utility).async {
+                AppLogRotator.rotateIfNeeded(path: logPath, logger: logger)
+            }
+        }
+        let nextDelay = max(5.0, sessionCoordinator.nextMaintenanceWakeDelay(now: now))
+        let timer = Timer(timeInterval: nextDelay, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.sessionCoordinator.handleAutoExpireTick()
-                self.autoExpireTickCount += 1
-                if self.autoExpireTickCount >= 60 {
-                    self.autoExpireTickCount = 0
-                    let logPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.appLogFileRelativePath)
-                    let logger = self.logger
-                    DispatchQueue.global(qos: .utility).async {
-                        AppLogRotator.rotateIfNeeded(path: logPath, logger: logger)
-                    }
-                }
+                self.startAutoExpireTimer()
             }
         }
-        timer.tolerance = 5.0
+        timer.tolerance = min(30.0, max(2.0, nextDelay * 0.1))
         RunLoop.main.add(timer, forMode: .common)
         autoExpireTimer = timer
     }

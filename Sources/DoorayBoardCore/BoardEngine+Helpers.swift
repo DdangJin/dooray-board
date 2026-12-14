@@ -412,7 +412,7 @@ extension BoardEngine {
                 if incoming.attachment == nil { incoming.attachment = prev.attachment }
                 if incoming.channelId == nil { incoming.channelId = prev.channelId }
                 if incoming.priority != .mention, let att = incoming.attachment {
-                    let combined = [att.title ?? "", att.text ?? ""].joined(separator: "\n")
+                    let combined = [att.title ?? "", att.text ?? "", att.extraSearchableText ?? ""].joined(separator: "\n")
                     if NotificationClassifier.containsMentionKeyword(in: combined, rule: rule) {
                         incoming.priority = .mention
                     }
@@ -688,7 +688,7 @@ extension BoardEngine {
             rule: rule
         )
         if let att = updated.attachment, prio != .mention {
-            let combined = [att.title ?? "", att.text ?? ""].joined(separator: "\n")
+            let combined = [att.title ?? "", att.text ?? "", att.extraSearchableText ?? ""].joined(separator: "\n")
             if NotificationClassifier.containsMentionKeyword(in: combined, rule: rule) {
                 prio = .mention
             } else if prio == .dm,

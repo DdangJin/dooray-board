@@ -9,9 +9,15 @@ public final class GlobalHotKeyManager: @unchecked Sendable, HotKeyPort {
     private let logger: (any LoggerPort)?
     private let isScreenLocked: @Sendable () -> Bool
 
+    private final class CallbackBox: @unchecked Sendable {
+        weak var manager: GlobalHotKeyManager?
+        init(_ manager: GlobalHotKeyManager) { self.manager = manager }
+    }
+
     private let lock = NSLock()
     private var hotKeyRefs: [EventHotKeyRef] = []
     private var eventHandler: EventHandlerRef?
+    private var callbackBox: CallbackBox?
     private var _onAction: (@Sendable (HotKeyAction) -> Void)?
 
     public var onAction: (@Sendable (HotKeyAction) -> Void)? {
@@ -48,7 +54,8 @@ public final class GlobalHotKeyManager: @unchecked Sendable, HotKeyPort {
             eventClass: OSType(kEventClassKeyboard),
             eventKind: UInt32(kEventHotKeyPressed)
         )
-        let userData = Unmanaged.passUnretained(self).toOpaque()
+        let box = CallbackBox(self)
+        let userData = Unmanaged.passRetained(box).toOpaque()
         var installedHandler: EventHandlerRef?
         let installStatus = InstallEventHandler(
             GetApplicationEventTarget(),
@@ -67,10 +74,10 @@ public final class GlobalHotKeyManager: @unchecked Sendable, HotKeyPort {
                 guard status == noErr, hotKeyID.signature == GlobalHotKeyManager.signature else {
                     return OSStatus(eventNotHandledErr)
                 }
-                let manager = Unmanaged<GlobalHotKeyManager>.fromOpaque(userData).takeUnretainedValue()
+                let box = Unmanaged<CallbackBox>.fromOpaque(userData).takeUnretainedValue()
                 let id = hotKeyID.id
                 DispatchQueue.main.async {
-                    manager.handleHotKey(id: id)
+                    box.manager?.handleHotKey(id: id)
                 }
                 return noErr
             },
@@ -80,12 +87,14 @@ public final class GlobalHotKeyManager: @unchecked Sendable, HotKeyPort {
             &installedHandler
         )
         guard installStatus == noErr else {
+            Unmanaged.passUnretained(box).release()
             logger?.log("[hotkey] failed to install Carbon event handler: \(installStatus)")
             return
         }
 
         lock.lock()
         eventHandler = installedHandler
+        callbackBox = box
         lock.unlock()
 
         let modifiers = UInt32(cmdKey | optionKey | controlKey)
@@ -130,8 +139,10 @@ public final class GlobalHotKeyManager: @unchecked Sendable, HotKeyPort {
         lock.lock()
         let refs = hotKeyRefs
         let handler = eventHandler
+        let box = callbackBox
         hotKeyRefs.removeAll()
         eventHandler = nil
+        callbackBox = nil
         lock.unlock()
 
         for ref in refs {
@@ -139,6 +150,9 @@ public final class GlobalHotKeyManager: @unchecked Sendable, HotKeyPort {
         }
         if let handler {
             RemoveEventHandler(handler)
+            if let box {
+                Unmanaged.passUnretained(box).release()
+            }
         }
     }
 

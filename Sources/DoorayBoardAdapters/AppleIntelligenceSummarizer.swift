@@ -35,12 +35,47 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         let fingerprint: String
         let enqueuedAt: Date
         let readyAt: Date
-        let completion: @Sendable (_ cardId: UUID, _ fingerprint: String, _ outcome: CardSummaryOutcome) -> Void
+        var completions: [@Sendable (_ cardId: UUID, _ fingerprint: String, _ outcome: CardSummaryOutcome) -> Void]
     }
 
     private final class StandbySessionBox: @unchecked Sendable {
         let value: AnyObject
         init(_ value: AnyObject) { self.value = value }
+    }
+
+    private final class TimeoutRaceState<Value: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Value, any Error>?
+        private var resolved = false
+        private var tasks: [Task<Void, Never>] = []
+
+        func install(continuation: CheckedContinuation<Value, any Error>, tasks: [Task<Void, Never>]) {
+            var tasksToCancel: [Task<Void, Never>] = []
+            lock.lock()
+            self.continuation = continuation
+            self.tasks = tasks
+            if resolved {
+                tasksToCancel = tasks
+            }
+            lock.unlock()
+            for t in tasksToCancel { t.cancel() }
+        }
+
+        func resolve(_ result: Result<Value, any Error>) {
+            var cont: CheckedContinuation<Value, any Error>?
+            var tasksToCancel: [Task<Void, Never>] = []
+            lock.lock()
+            if !resolved {
+                resolved = true
+                cont = continuation
+                continuation = nil
+                tasksToCancel = tasks
+                tasks.removeAll()
+            }
+            lock.unlock()
+            for t in tasksToCancel { t.cancel() }
+            cont?.resume(with: result)
+        }
     }
 
     private struct SummaryTimeoutError: Error {}
@@ -49,6 +84,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         let cardId: UUID
         let fingerprint: String
         let task: Task<Void, Never>
+        var completions: [@Sendable (_ cardId: UUID, _ fingerprint: String, _ outcome: CardSummaryOutcome) -> Void]
         var cancelled: Bool = false
     }
 
@@ -70,6 +106,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
     private var recentCardSummaryAt: [UUID: Date] = [:]
     private var standbySessionObj: AnyObject?
     private var isPrewarming = false
+    private var purgeGeneration: UInt64 = 0
 
     public init(logger: (any LoggerPort)? = nil) {
         self.logger = logger
@@ -140,19 +177,20 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         guard availability.isAvailable, !Self.shouldThrottleInference() else { return }
         #if canImport(FoundationModels)
         if #available(macOS 26.0, *), customInferencer == nil, structuredInferencer == nil {
-            let shouldStart = lock.withLock { () -> Bool in
-                guard standbySessionObj == nil, !isPrewarming else { return false }
+            let startInfo: (Bool, UInt64) = lock.withLock {
+                guard standbySessionObj == nil, !isPrewarming else { return (false, purgeGeneration) }
                 isPrewarming = true
-                return true
+                return (true, purgeGeneration)
             }
-            guard shouldStart else { return }
+            guard startInfo.0 else { return }
+            let genAtStart = startInfo.1
             Task(priority: .background) { [weak self] in
                 let session = LanguageModelSession(instructions: Self.humanInstructions)
                 session.prewarm(promptPrefix: Prompt("대화방:"))
                 guard let self else { return }
                 self.lock.withLock {
                     self.isPrewarming = false
-                    if self.standbySessionObj == nil {
+                    if self.purgeGeneration == genAtStart, self.standbySessionObj == nil {
                         self.standbySessionObj = session
                     }
                 }
@@ -174,7 +212,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         if rawChronological.count > 1 {
             let meaningful = rawChronological.filter { msg in
                 if msg.attachment?.hasContent == true { return true }
-                return !isTrivialAckBody(msg.cleanBody)
+                return !CardSummaryPolicy.isTrivialAcknowledgment(msg.cleanBody)
             }
             filteredChronological = meaningful.isEmpty ? rawChronological : meaningful
         } else {
@@ -189,6 +227,9 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             let rawBody = CardSummaryPolicy.sanitizeForPrompt(msg.cleanBody)
             let clippedBody = rawBody.count > maxBodyChars ? String(rawBody.prefix(maxBodyChars - 1)) + "…" : rawBody
             var entry = "- \(sender): \(clippedBody)"
+            if msg.repeatCount > 1 {
+                entry += " (×\(msg.repeatCount)회 반복)"
+            }
             if !compact || card.messages.count == 1, let att = msg.attachment, att.hasContent {
                 let attParts = [att.title, att.text]
                     .compactMap { $0.map(CardSummaryPolicy.sanitizeForPrompt) }
@@ -199,6 +240,11 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
                     entry += " [첨부: \(clippedAtt)]"
                 }
             }
+            if msg.priority == .mention {
+                entry += " [멘션]"
+            } else if rawBody.contains("장애") || rawBody.contains("오류") || rawBody.localizedCaseInsensitiveContains("error") || rawBody.localizedCaseInsensitiveContains("sev1") {
+                entry += " [장애/오류]"
+            }
             lines.append(entry)
         }
         if isBotCard {
@@ -207,19 +253,6 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             lines.append("위 대화를 한국어 한 줄(최대 75자)로 핵심 행동/이슈만 요약하세요.")
         }
         return lines.joined(separator: "\n")
-    }
-
-    private static let trivialAckBodies: Set<String> = [
-        "네", "넵", "네네", "ㅇㅇ", "웅", "응", "ok", "okay", "confirmed",
-        "확인", "확인했습니다", "확인했어요", "확인요", "감사합니다", "감사해요", "고맙습니다", "수고하셨습니다"
-    ]
-
-    private static func isTrivialAckBody(_ body: String) -> Bool {
-        let trimmed = body
-            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters).union(.symbols))
-            .lowercased()
-        guard !trimmed.isEmpty, trimmed.count <= 14 else { return false }
-        return trivialAckBodies.contains(trimmed)
     }
 
     public func summarize(
@@ -259,13 +292,15 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         lock.lock()
         if let active = activeWork, active.cardId == cardId {
             if active.fingerprint == fingerprint {
+                activeWork?.completions.append(completion)
                 lock.unlock()
                 return
             }
             activeWork?.cancelled = true
             taskToCancel = active.task
         }
-        if pendingQueue.contains(where: { $0.card.id == cardId && $0.fingerprint == fingerprint }) {
+        if let existingPendingIdx = pendingQueue.firstIndex(where: { $0.card.id == cardId && $0.fingerprint == fingerprint }) {
+            pendingQueue[existingPendingIdx].completions.append(completion)
             lock.unlock()
             return
         }
@@ -291,7 +326,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
                 fingerprint: fingerprint,
                 enqueuedAt: now,
                 readyAt: readyAt,
-                completion: completion
+                completions: [completion]
             )
         )
         pendingQueue.sort { lhs, rhs in
@@ -305,7 +340,9 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
 
         taskToCancel?.cancel()
         for entry in superseded {
-            entry.completion(entry.card.id, entry.fingerprint, .transientSkip)
+            for cb in entry.completions {
+                cb(entry.card.id, entry.fingerprint, .transientSkip)
+            }
         }
     }
 
@@ -329,7 +366,9 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
 
         activeTaskToCancel?.cancel()
         for entry in cancelledPending {
-            entry.completion(entry.card.id, entry.fingerprint, .transientSkip)
+            for cb in entry.completions {
+                cb(entry.card.id, entry.fingerprint, .transientSkip)
+            }
         }
     }
 
@@ -339,6 +378,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         var debounceToCancel: DispatchWorkItem?
 
         lock.lock()
+        purgeGeneration &+= 1
         standbySessionObj = nil
         if critical {
             droppedPending = pendingQueue
@@ -356,7 +396,9 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         debounceToCancel?.cancel()
         activeTaskToCancel?.cancel()
         for entry in droppedPending {
-            entry.completion(entry.card.id, entry.fingerprint, .transientSkip)
+            for cb in entry.completions {
+                cb(entry.card.id, entry.fingerprint, .transientSkip)
+            }
         }
     }
 
@@ -435,25 +477,37 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             }
 
             guard let self else {
-                next.completion(next.card.id, next.fingerprint, .transientSkip)
+                for cb in next.completions {
+                    cb(next.card.id, next.fingerprint, .transientSkip)
+                }
                 return
             }
             var shouldReplenishStandby = false
-            let wasCancelled: Bool = self.lock.withLock {
-                let cancelled = (self.activeWork?.fingerprint == next.fingerprint && self.activeWork?.cancelled == true)
+            let (wasCancelled, completions): (Bool, [@Sendable (UUID, String, CardSummaryOutcome) -> Void]) = self.lock.withLock {
+                let matchingActive = (self.activeWork?.fingerprint == next.fingerprint && self.activeWork?.cardId == next.card.id)
+                let cancelled = matchingActive && (self.activeWork?.cancelled == true)
+                let cbs = matchingActive ? (self.activeWork?.completions ?? next.completions) : next.completions
                 self.activeWork = nil
                 self.startNextIfIdleLocked(now: Date())
                 if self.activeWork == nil && self.pendingQueue.isEmpty && self.standbySessionObj == nil {
                     shouldReplenishStandby = true
                 }
-                return cancelled
+                return (cancelled, cbs)
             }
             if shouldReplenishStandby {
                 self.prewarm()
             }
-            next.completion(next.card.id, next.fingerprint, wasCancelled ? .transientSkip : outcome)
+            let finalOutcome: CardSummaryOutcome = wasCancelled ? .transientSkip : outcome
+            for cb in completions {
+                cb(next.card.id, next.fingerprint, finalOutcome)
+            }
         }
-        activeWork = ActiveWork(cardId: next.card.id, fingerprint: next.fingerprint, task: task)
+        activeWork = ActiveWork(
+            cardId: next.card.id,
+            fingerprint: next.fingerprint,
+            task: task,
+            completions: next.completions
+        )
     }
 
     private func scheduleDebounceWakeLocked(at targetDate: Date, now: Date) {
@@ -480,19 +534,29 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         nanoseconds: UInt64,
         operation: @escaping @Sendable () async throws -> T
     ) async throws -> T {
-        try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask {
-                try await operation()
+        let race = TimeoutRaceState<T>()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let opTask = Task.detached(priority: .utility) {
+                    do {
+                        let val = try await operation()
+                        race.resolve(.success(val))
+                    } catch {
+                        race.resolve(.failure(error))
+                    }
+                }
+                let timeoutTask = Task.detached(priority: .utility) {
+                    do {
+                        try await Task.sleep(nanoseconds: nanoseconds)
+                        race.resolve(.failure(SummaryTimeoutError()))
+                    } catch {
+                        // Cancelled cleanly when operation won or caller cancelled.
+                    }
+                }
+                race.install(continuation: continuation, tasks: [opTask, timeoutTask])
             }
-            group.addTask {
-                try await Task.sleep(nanoseconds: nanoseconds)
-                throw SummaryTimeoutError()
-            }
-            guard let first = try await group.next() else {
-                throw CancellationError()
-            }
-            group.cancelAll()
-            return first
+        } onCancel: {
+            race.resolve(.failure(CancellationError()))
         }
     }
 

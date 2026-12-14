@@ -248,10 +248,31 @@ struct UserNotedWatcherTests {
             watcher.syncForTesting()
             watcher.setDisplaySleeping(true)
             watcher.syncForTesting()
-            #expect(scheduler.repeatingIntervals.contains(2.0))
-            #expect(scheduler.repeatingIntervals.contains(4.0))
-            #expect(scheduler.repeatingIntervals.contains(6.0))
+            #expect(scheduler.repeatingIntervals.contains(15.0))
+            #expect(scheduler.repeatingIntervals.contains(30.0))
+            #expect(scheduler.pendingCount == 0)
             watcher.stop()
+
+            // Missing dir cannot attach kqueue -> verify 2.0s / 4.0s / 6.0s fallback polling intervals
+            let fallbackScheduler = FakeScheduler(clock: clock)
+            let missingDirWatcher = UserNotedWatcher(
+                dbDirPath: dir.appendingPathComponent("missing-dir").path,
+                clock: clock,
+                scheduler: fallbackScheduler,
+                callbackQueue: nil
+            )
+            missingDirWatcher.setLowPowerMode(false)
+            missingDirWatcher.setDisplaySleeping(false)
+            missingDirWatcher.start()
+            missingDirWatcher.syncForTesting()
+            missingDirWatcher.setLowPowerMode(true)
+            missingDirWatcher.syncForTesting()
+            missingDirWatcher.setDisplaySleeping(true)
+            missingDirWatcher.syncForTesting()
+            #expect(fallbackScheduler.repeatingIntervals.contains(2.0))
+            #expect(fallbackScheduler.repeatingIntervals.contains(4.0))
+            #expect(fallbackScheduler.repeatingIntervals.contains(6.0))
+            missingDirWatcher.stop()
         }
     }
 

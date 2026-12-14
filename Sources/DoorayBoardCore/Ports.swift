@@ -89,6 +89,7 @@ public enum ReadSyncEvent: Equatable, Sendable {
     case channelMappingDiscovered(title: String, channelId: String)
     case channelRead(channelId: String, knownTitles: Set<String>)
     case allRead
+    case allReadBefore(Date)
     case channelTransition(ChannelTransitionRecord)
     case unreadCountIncreased(oldCount: Int, newCount: Int)
 }
@@ -129,12 +130,14 @@ public protocol FocusModeWatcherPort: AnyObject {
     func stop()
     func checkNow()
     func checkIfChanged()
+    func setDisplaySleeping(_ sleeping: Bool)
 }
 
 public extension FocusModeWatcherPort {
     func checkIfChanged() {
         checkNow()
     }
+    func setDisplaySleeping(_ sleeping: Bool) {}
 }
 
 public protocol DeepLinkResolverPort: Sendable {

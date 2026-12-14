@@ -10,6 +10,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         var visitedViaOverview: Bool
         var lastSeenSeq: Int64?
         var lastActivityAt: Date
+        var lastPolledAt: Date
         var inFlight: Bool
     }
 
@@ -46,6 +47,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private var isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
     private var safetyTimerToken: (any SchedulerToken)?
     private var unreadCheckToken: (any SchedulerToken)?
+    private var pendingUnreadObservedAt: Date?
+    private var osDeliveredDuringUnreadWindow = 0
     private var lastPollAt: Date = .distantPast
     private var trackedThreads: [String: TrackedThread] = [:]
     private var lastReadAtByChannel: [String: Date] = [:]
@@ -188,19 +191,28 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         watchQueue.async { [weak self] in
             guard let self, self.isRunning, !self.trackedThreads.isEmpty else { return }
             guard self.unreadCheckToken == nil else { return }
-            let elapsed = self.clock.now().timeIntervalSince(self.lastPollAt)
+            let now = self.clock.now()
+            self.pendingUnreadObservedAt = now
+            self.osDeliveredDuringUnreadWindow = 0
+            let elapsed = now.timeIntervalSince(self.lastPollAt)
             let cooldownRemaining = (self.lastPollAt == .distantPast) ? 0 : max(0, self.minPollCooldown - elapsed)
             let delay = max(self.unreadCheckDelay, cooldownRemaining)
             self.unreadCheckToken = self.scheduler.scheduleOnce(after: delay) { [weak self] in
                 guard let self else { return }
-                if DispatchQueue.getSpecific(key: self.watchQueueKey) == true {
+                let runBlock: @Sendable () -> Void = { [weak self] in
+                    guard let self else { return }
                     self.unreadCheckToken = nil
-                    self.pollTrackedThreadsLocked(respectCooldown: true)
+                    let coveredByOS = self.osDeliveredDuringUnreadWindow > 0
+                    self.pendingUnreadObservedAt = nil
+                    self.osDeliveredDuringUnreadWindow = 0
+                    guard !coveredByOS else { return }
+                    self.pollTrackedThreadsLocked(respectCooldown: true, forceAllActive: true)
+                }
+                if DispatchQueue.getSpecific(key: self.watchQueueKey) == true {
+                    runBlock()
                 } else {
-                    self.watchQueue.async { [weak self] in
-                        guard let self else { return }
-                        self.unreadCheckToken = nil
-                        self.pollTrackedThreadsLocked(respectCooldown: true)
+                    self.watchQueue.async {
+                        runBlock()
                     }
                 }
             }
@@ -210,12 +222,20 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     public func recordOSNotificationDelivered(channelId: String?, title: String, cleanBody: String, deliveredDate: Date) {
         watchQueue.async { [weak self] in
             guard let self else { return }
+            let trimmedBody = cleanBody.trimmingCharacters(in: .whitespacesAndNewlines)
+            if self.unreadCheckToken != nil,
+               !trimmedBody.isEmpty,
+               let pendingAt = self.pendingUnreadObservedAt,
+               deliveredDate >= pendingAt.addingTimeInterval(-1.0) {
+                self.osDeliveredDuringUnreadWindow += 1
+            }
+            guard !trimmedBody.isEmpty else { return }
             let now = self.clock.now()
             self.recentOSNotifications.append(
                 RecentOSNotification(
                     channelId: channelId,
                     title: title,
-                    cleanBody: cleanBody,
+                    cleanBody: trimmedBody,
                     deliveredDate: deliveredDate
                 )
             )
@@ -299,6 +319,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                         visitedViaOverview: true,
                         lastSeenSeq: nil,
                         lastActivityAt: now,
+                        lastPolledAt: .distantPast,
                         inFlight: false
                     )
                     baselineTargets.insert(fromId)
@@ -317,6 +338,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                     visitedViaOverview: false,
                     lastSeenSeq: nil,
                     lastActivityAt: now,
+                    lastPolledAt: .distantPast,
                     inFlight: false
                 )
                 existing.verifiedAsThread = true
@@ -344,6 +366,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                     visitedViaOverview: viaOverview,
                     lastSeenSeq: nil,
                     lastActivityAt: now,
+                    lastPolledAt: .distantPast,
                     inFlight: false
                 )
                 if existing.parentTitle == nil, let parentCandidate {
@@ -458,7 +481,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         return snippet.isEmpty ? "글타래" : "글타래 | \(snippet)"
     }
 
-    private func pollTrackedThreadsLocked(respectCooldown: Bool) {
+    private func pollTrackedThreadsLocked(respectCooldown: Bool, forceAllActive: Bool = false) {
         guard isRunning, !isDisplaySleeping, !isLowPowerMode else { return }
         let now = clock.now()
         pruneThreadsLocked(now: now, keepActiveId: activeChannelIdProvider())
@@ -474,7 +497,21 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
 
         let activeChannel = activeChannelIdProvider()
         let eligibleIds = trackedThreads.values
-            .filter { !$0.inFlight && $0.channelId != activeChannel }
+            .filter { thread in
+                guard !thread.inFlight, thread.channelId != activeChannel else { return false }
+                guard !forceAllActive else { return true }
+                // Tiered background safety cadence to avoid waking older quiet threads every 60s
+                let idleAge = max(0, now.timeIntervalSince(thread.lastActivityAt))
+                let requiredGap: TimeInterval
+                if idleAge < 900 {
+                    requiredGap = 0
+                } else if idleAge < 3600 {
+                    requiredGap = 180
+                } else {
+                    requiredGap = 600
+                }
+                return now.timeIntervalSince(thread.lastPolledAt) >= requiredGap
+            }
             .map(\.channelId)
         guard !eligibleIds.isEmpty else { return }
 
@@ -482,6 +519,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         for cid in eligibleIds {
             guard var thread = trackedThreads[cid] else { continue }
             thread.inFlight = true
+            thread.lastPolledAt = now
             trackedThreads[cid] = thread
 
             logsFetcher.fetchRecentChannelLogs(channelId: cid, limit: 10, bypassLogCache: true) { [weak self] page in
@@ -585,8 +623,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
 
     private func wasAlreadyDeliveredByOSLocked(channelId: String, entryText: String, sentAt: Date) -> Bool {
         for os in recentOSNotifications {
+            guard !os.cleanBody.isEmpty else { continue }
             let bodiesOverlap = entryText.isEmpty
-                || os.cleanBody.isEmpty
                 || os.cleanBody == entryText
                 || os.cleanBody.contains(entryText)
                 || entryText.contains(os.cleanBody)
@@ -597,7 +635,6 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             }
             if (os.channelId == nil || os.channelId == channelId),
                !entryText.isEmpty,
-               !os.cleanBody.isEmpty,
                min(entryText.count, os.cleanBody.count) >= 12,
                abs(os.deliveredDate.timeIntervalSince(sentAt)) <= 30.0,
                (os.cleanBody == entryText || os.cleanBody.contains(entryText) || entryText.contains(os.cleanBody)) {

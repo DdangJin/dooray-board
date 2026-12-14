@@ -322,12 +322,6 @@ public final class AppSessionCoordinator {
     public func handleReadSyncEvent(_ event: ReadSyncEvent) {
         switch event {
         case .channelMappingDiscovered(let title, let channelId):
-            threadReplyWatcher?.recordOSNotificationDelivered(
-                channelId: channelId,
-                title: title,
-                cleanBody: "",
-                deliveredDate: clock.now()
-            )
             let (_, effects) = engine.backfillChannelId(title: title, channelId: channelId)
             applyEffects(effects)
         case .channelRead(let channelId, let knownTitles):
@@ -335,6 +329,8 @@ public final class AppSessionCoordinator {
             applyEffects(engine.markChannelRead(channelId: channelId, knownTitles: knownTitles))
         case .allRead:
             applyEffects(engine.markAllRead(includeTest: false))
+        case .allReadBefore(let before):
+            applyEffects(engine.markAllRead(includeTest: false, before: before))
         case .channelTransition(let transition):
             threadReplyWatcher?.recordChannelTransition(transition, activeChannelId: doorayLogWatcher.activeChannelId)
         case .unreadCountIncreased:
@@ -405,6 +401,7 @@ public final class AppSessionCoordinator {
         watcher.setDisplaySleeping(true)
         doorayLogWatcher.setDisplaySleeping(true)
         threadReplyWatcher?.setDisplaySleeping(true)
+        focusWatcher.setDisplaySleeping(true)
         applyEffects(engine.setDisplaySleeping(true))
         overlayCoordinator.setDisplaySleeping(true)
     }
@@ -413,6 +410,7 @@ public final class AppSessionCoordinator {
         watcher.setDisplaySleeping(false)
         doorayLogWatcher.setDisplaySleeping(false)
         threadReplyWatcher?.setDisplaySleeping(false)
+        focusWatcher.setDisplaySleeping(false)
         overlayCoordinator.setDisplaySleeping(false)
         applyEffects(engine.setDisplaySleeping(false))
         if settingsStore.load().syncWithMacOSFocus {
@@ -449,6 +447,50 @@ public final class AppSessionCoordinator {
             }
         }
         logger?.log("[app] low power mode = \(isLowPower)")
+    }
+
+    public func handleThermalStateChanged() {
+        let info = ProcessInfo.processInfo
+        guard !info.isLowPowerModeEnabled else { return }
+        let thermal = info.thermalState
+        guard thermal == .nominal || thermal == .fair else { return }
+        prewarmSummarizerIfEligible()
+        let settings = settingsStore.load()
+        if settings.enableOnDeviceSummary && settings.displayMode == .dedicatedBoard {
+            applyEffects(engine.refreshSummariesForSettingsChange())
+        }
+        logger?.log("[app] thermal state cooled to \(thermal.rawValue); refreshed summaries")
+    }
+
+    public func nextMaintenanceWakeDelay(now: Date? = nil) -> TimeInterval {
+        let current = now ?? clock.now()
+        let cal = calendar.calendar
+        let settings = settingsStore.load()
+        let snap = engine.snapshot
+
+        var candidates: [Date] = []
+        if settings.autoExpireOption != .off {
+            let expireSecs = settings.autoExpireOption.seconds
+            let keepP1 = settings.keepHighPriorityOnAutoExpire
+            for card in snap.cards {
+                if card.isPinned { continue }
+                if keepP1 && (card.isVIP || settings.isVIPChannel(title: card.title)) { continue }
+                for msg in card.messages where !msg.isTest {
+                    if keepP1 && msg.priority.isHighPriority { continue }
+                    candidates.append(msg.deliveredDate.addingTimeInterval(expireSecs + 1.0))
+                }
+            }
+        }
+        for until in settings.mutedUntilByTitle.values {
+            candidates.append(until)
+        }
+        if let tomorrow = cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: current)) {
+            candidates.append(tomorrow.addingTimeInterval(1.0))
+        }
+        let earliest = candidates
+            .map { max(1.0, $0.timeIntervalSince(current)) }
+            .min() ?? 3600.0
+        return min(3600.0, earliest)
     }
 
     public func handleMemoryPressure(critical: Bool) {

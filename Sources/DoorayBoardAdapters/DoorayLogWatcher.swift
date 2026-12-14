@@ -5,7 +5,12 @@ import Foundation
 public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private static let lineTrimChars = CharacterSet(charactersIn: "\r\n")
     private static let quoteTrimChars = CharacterSet(charactersIn: "\"")
-    private static let markerColonBytes = Data("::".utf8)
+    private static let markerTenantDataBytes = Data("TenantDataStore.data :: Set".utf8)
+    private static let markerCountStoreBytes = Data("CountStore.data :: Set".utf8)
+    private static let markerNotiBytes = Data("노티 :: {".utf8)
+    private static let markerDeepLinkBytes = Data("DEEP LINK ::".utf8)
+    private static let markerViewUrlBytes = Data("ViewUrlStore.data :: Set".utf8)
+    private static let markerViewActionBytes = Data("ViewAction :: URL 이동 완료".utf8)
     private static let markerErrorBytes = Data("에러".utf8)
 
     private enum PendingBlock {
@@ -58,6 +63,15 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private var isSeedingRotatedFile = false
     private var partialDataBuffer = Data()
     private var pendingBlock: PendingBlock?
+    private var pendingBlockRemainingLines: Int = 0
+
+    public var isUsingKqueueModeForTesting: Bool {
+        watchQueue.sync { isUsingKqueueMode }
+    }
+
+    public func syncForTesting() {
+        watchQueue.sync {}
+    }
 
     private let mapLock = NSLock()
     private var titleToChannelId: [String: String] = [:]
@@ -273,12 +287,28 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             }
         }
 
-        if title.utf16.count > 120 || !longTitleKeys.isEmpty {
-            return ChannelTitleMatcher.lookupChannelId(
-                forTitle: title,
-                in: titleToChannelId,
-                lastSeenAt: titleLastSeenAt
-            )
+        if !longTitleKeys.isEmpty {
+            let candidateDict = longTitleKeys.reduce(into: [String: String]()) { dict, key in
+                if let val = titleToChannelId[key] { dict[key] = val }
+            }
+            if !candidateDict.isEmpty,
+               let match = ChannelTitleMatcher.lookupChannelId(
+                   forTitle: title,
+                   in: candidateDict,
+                   lastSeenAt: titleLastSeenAt
+               ) {
+                return match
+            }
+        }
+        if title.utf16.count > 120 {
+            let longEnoughKeys = titleToChannelId.filter { $0.key.utf16.count >= 80 }
+            if !longEnoughKeys.isEmpty {
+                return ChannelTitleMatcher.lookupChannelId(
+                    forTitle: title,
+                    in: longEnoughKeys,
+                    lastSeenAt: titleLastSeenAt
+                )
+            }
         }
         return nil
     }
@@ -340,8 +370,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
     }
 
-    private func pruneMappingsLocked(limit: Int = 500) {
-        guard titleToChannelId.count > limit else { return }
+    private func pruneMappingsLocked(highWater: Int = 550, targetLimit: Int = 450) {
+        guard titleToChannelId.count > highWater else { return }
         let sortedOldestFirst = titleToChannelId.keys.sorted { lhs, rhs in
             if lhs == "Dooray! News" { return false }
             if rhs == "Dooray! News" { return true }
@@ -350,7 +380,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             if lDate != rDate { return lDate < rDate }
             return lhs < rhs
         }
-        let excess = titleToChannelId.count - limit
+        let excess = max(0, titleToChannelId.count - targetLimit)
         for key in sortedOldestFirst.prefix(excess) {
             if let chId = titleToChannelId.removeValue(forKey: key) {
                 channelIdToTitles[chId]?.remove(key)
@@ -363,7 +393,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
     }
 
-    private func recordMapping(title: String, channelId: String, persist: Bool) {
+    private func recordMapping(title: String, channelId: String, persist: Bool, pruneNow: Bool = true) {
         let now = clock.now()
         mapLock.lock()
         let prev = titleToChannelId[title]
@@ -377,8 +407,12 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         titleToChannelId[title] = channelId
         channelIdToTitles[channelId, default: []].insert(title)
         titleLastSeenAt[title] = now
-        indexTitleKeyLocked(title)
-        pruneMappingsLocked(limit: 500)
+        if prev == nil {
+            indexTitleKeyLocked(title)
+        }
+        if pruneNow {
+            pruneMappingsLocked(highWater: 500, targetLimit: 500)
+        }
         if persist && changed {
             hasPendingMappingPersist = true
         }
@@ -445,15 +479,16 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             self.mapLock.lock()
             self.pendingAllReadToken = nil
             let isZero = (self.currentUnreadCount == 0)
+            let beforeDate = self.zeroObservedAt ?? self.clock.now()
             if isZero {
-                self.lastAllReadAt = self.zeroObservedAt ?? self.clock.now()
+                self.lastAllReadAt = beforeDate
                 self.zeroObservedAt = nil
             }
             self.mapLock.unlock()
 
             guard isZero else { return }
             self.logger?.log("[dooray-log] unread count 0 confirmed -> allRead")
-            self.emit(.allRead)
+            self.emit(.allReadBefore(beforeDate))
         }
 
         if delay <= 0 {
@@ -491,7 +526,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 titleLastSeenAt[t] = Date.distantPast
                 indexTitleKeyLocked(t)
             }
-            pruneMappingsLocked(limit: 500)
+            pruneMappingsLocked(highWater: 500, targetLimit: 500)
             mapLock.unlock()
         }
 
@@ -514,7 +549,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
 
         mapLock.lock()
-        pruneMappingsLocked(limit: 500)
+        pruneMappingsLocked(highWater: 500, targetLimit: 500)
         let snapshot = titleToChannelId
         let titleCount = snapshot.count
         let activeSnapshot = currentActiveChannelId
@@ -569,7 +604,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             var lineStart = buffer.startIndex
             while let nlIdx = buffer[lineStart...].firstIndex(of: newlineByte) {
                 let lineData = buffer[lineStart..<nlIdx]
-                if shouldDecodeLineData(lineData) {
+                if shouldDecodeLineData(lineData, emitEvents: false) {
                     processLine(String(decoding: lineData, as: UTF8.self), emitEvents: false)
                 }
                 lineStart = buffer.index(after: nlIdx)
@@ -612,7 +647,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             var lineStart = buffer.startIndex
             while let nlIdx = buffer[lineStart...].firstIndex(of: newlineByte) {
                 let lineData = buffer[lineStart..<nlIdx]
-                if shouldDecodeLineData(lineData) {
+                if shouldDecodeLineData(lineData, emitEvents: false) {
                     let line = String(decoding: lineData, as: UTF8.self)
                     processLine(line, emitEvents: false)
                 }
@@ -625,7 +660,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 buffer.removeAll(keepingCapacity: true)
             }
         }
-        if !buffer.isEmpty, shouldDecodeLineData(buffer) {
+        if !buffer.isEmpty, shouldDecodeLineData(buffer, emitEvents: false) {
             processLine(String(decoding: buffer, as: UTF8.self), emitEvents: false)
         }
         pendingBlock = nil
@@ -649,7 +684,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         pollToken?.cancel()
         pollToken = nil
         guard isRunning else { return }
-        let hasKqueue = dirMonitor.isWatching && fileMonitor.isWatching
+        let fileExists = StatSnapshot.capture(path: logFilePath).exists
+        let hasKqueue = dirMonitor.isWatching && (fileMonitor.isWatching || !fileExists)
         isUsingKqueueMode = hasKqueue
         if isDisplaySleeping && hasKqueue {
             return
@@ -672,9 +708,17 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
     }
 
-    private func shouldDecodeLineData(_ lineData: Data) -> Bool {
+    private func shouldDecodeLineData(_ lineData: Data, emitEvents: Bool) -> Bool {
         if pendingBlock != nil { return true }
-        return lineData.range(of: Self.markerColonBytes) != nil
+        if lineData.range(of: Self.markerTenantDataBytes) != nil
+            || lineData.range(of: Self.markerCountStoreBytes) != nil
+            || lineData.range(of: Self.markerNotiBytes) != nil {
+            return true
+        }
+        guard emitEvents else { return false }
+        return lineData.range(of: Self.markerDeepLinkBytes) != nil
+            || lineData.range(of: Self.markerViewUrlBytes) != nil
+            || lineData.range(of: Self.markerViewActionBytes) != nil
             || lineData.range(of: Self.markerErrorBytes) != nil
     }
 
@@ -684,10 +728,11 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             if !dirMonitor.isWatching {
                 dirMonitor.ensureWatching()
             }
-            if !fileMonitor.isWatching {
+            let fileExists = StatSnapshot.capture(path: logFilePath).exists
+            if fileExists && !fileMonitor.isWatching {
                 fileMonitor.ensureWatching()
             }
-            let hasKqueue = dirMonitor.isWatching && fileMonitor.isWatching
+            let hasKqueue = dirMonitor.isWatching && (fileMonitor.isWatching || !fileExists)
             if hasKqueue != isUsingKqueueMode {
                 schedulePollTimerLocked()
             }
@@ -750,12 +795,38 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
 
         do {
             try fh.seek(toOffset: currentOffset)
-            let data = try fh.readToEnd() ?? Data()
-            guard !data.isEmpty else {
+            let chunkSize = 256 * 1024
+            let newlineByte: UInt8 = 0x0A
+            var totalBytesRead = 0
+            while true {
+                let data = try fh.read(upToCount: chunkSize) ?? Data()
+                if data.isEmpty { break }
+                totalBytesRead += data.count
+                currentOffset += UInt64(data.count)
+                partialDataBuffer.append(data)
+
+                var lineStart = partialDataBuffer.startIndex
+                while let nlIdx = partialDataBuffer[lineStart...].firstIndex(of: newlineByte) {
+                    let lineData = partialDataBuffer[lineStart..<nlIdx]
+                    if shouldDecodeLineData(lineData, emitEvents: emitEvents) {
+                        let line = String(decoding: lineData, as: UTF8.self)
+                        processLine(line, emitEvents: emitEvents)
+                    }
+                    lineStart = partialDataBuffer.index(after: nlIdx)
+                }
+                if lineStart < partialDataBuffer.endIndex {
+                    let remaining = Data(partialDataBuffer[lineStart...])
+                    partialDataBuffer = remaining.count > 1_048_576 ? Data() : remaining
+                } else if data.count > 65_536 {
+                    partialDataBuffer = Data()
+                } else {
+                    partialDataBuffer.removeAll(keepingCapacity: true)
+                }
+            }
+            guard totalBytesRead > 0 else {
                 lastLogStat = fdStat
                 return
             }
-            currentOffset += UInt64(data.count)
             lastLogStat = StatSnapshot(
                 exists: true,
                 mtimeSec: fdStat.mtimeSec,
@@ -763,27 +834,6 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 size: Int64(currentOffset),
                 inode: currentInode
             )
-
-            partialDataBuffer.append(data)
-            let newlineByte: UInt8 = 0x0A
-            var lineStart = partialDataBuffer.startIndex
-            while let nlIdx = partialDataBuffer[lineStart...].firstIndex(of: newlineByte) {
-                let lineData = partialDataBuffer[lineStart..<nlIdx]
-                if shouldDecodeLineData(lineData) {
-                    let line = String(decoding: lineData, as: UTF8.self)
-                    processLine(line, emitEvents: emitEvents)
-                }
-                lineStart = partialDataBuffer.index(after: nlIdx)
-            }
-            if lineStart < partialDataBuffer.endIndex {
-                let remaining = Data(partialDataBuffer[lineStart...])
-                partialDataBuffer = remaining.count > 1_048_576 ? Data() : remaining
-            } else if data.count > 65_536 {
-                // Release large startup/burst buffer instead of holding multi-MB backing store forever.
-                partialDataBuffer = Data()
-            } else {
-                partialDataBuffer.removeAll(keepingCapacity: true)
-            }
             if emitEvents {
                 scheduleMappingPersistLocked()
             }
@@ -798,9 +848,14 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         let line = rawLine.trimmingCharacters(in: Self.lineTrimChars)
 
         if let block = pendingBlock {
-            pendingBlock = nil
             if handlePendingBlock(block, line: line, emitEvents: emitEvents) {
+                pendingBlock = nil
+                pendingBlockRemainingLines = 0
                 return
+            }
+            pendingBlockRemainingLines -= 1
+            if pendingBlockRemainingLines <= 0 {
+                pendingBlock = nil
             }
         }
 
@@ -820,11 +875,13 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
 
         if line.contains("TenantDataStore.data :: Set") {
             pendingBlock = .tenantData
+            pendingBlockRemainingLines = 3
             return
         }
 
         if line.contains("CountStore.data :: Set") {
             pendingBlock = .countStore
+            pendingBlockRemainingLines = 3
             return
         }
 
@@ -840,7 +897,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !title.isEmpty else { return }
 
-            recordMapping(title: title, channelId: channelId, persist: emitEvents)
+            recordMapping(title: title, channelId: channelId, persist: emitEvents, pruneNow: emitEvents)
             if emitEvents {
                 emit(.channelMappingDiscovered(title: title, channelId: channelId))
             }
@@ -918,7 +975,9 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
 
             if newCount > 0 {
                 cancelPendingAllRead()
-                if emitEvents && newCount < oldCount, let active = activeChannelId {
+                if emitEvents && newCount < oldCount,
+                   let active = activeChannelId,
+                   active != AppConstants.doorayThreadsOverviewChannelId {
                     recordChannelReadTime(active)
                     let titles = titlesForChannel(active)
                     logger?.log("[dooray-log] unread decreased (\(oldCount)->\(newCount)) on active channel \(active)")
