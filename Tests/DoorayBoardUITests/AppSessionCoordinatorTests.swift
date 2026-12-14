@@ -1273,4 +1273,56 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.coordinator.handleLowPowerModeChanged(false)
         XCTAssertEqual(h.summarizer.prewarmCalls, 1)
     }
+
+    func testDedicatedBoardHeaderButtonsUpdateRenderedUIEndToEnd() throws {
+        let h = makeHarness(
+            initialSettings: SettingsSnapshot(
+                displayMode: .dedicatedBoard,
+                hiddenChannelTitles: ["숨긴 테스트방"],
+                targetDisplayName: "Offscreen Display",
+                targetDisplayId: 1
+            )
+        )
+        defer { h.overlay.stop() }
+        h.coordinator.wire()
+        h.overlay.refreshBoardIfEligible()
+
+        let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        let header = panel.headerViewForTesting
+
+        // 1. Icon semantic contract: hide-board uses eye.slash, privacy mode uses lock.open/lock.fill
+        XCTAssertEqual(header.hideBoardButtonForTesting.leadingSymbolNameForTesting, "eye.slash")
+        XCTAssertEqual(header.privacyButtonForTesting.leadingSymbolNameForTesting, "lock.open")
+        XCTAssertFalse(header.isPrivacyPillVisibleForTesting)
+        XCTAssertTrue(header.settingsButtonTitleForTesting.contains("숨김 1"))
+
+        // 2. Clicking privacy button in Standby (0 cards) immediately updates rendered header button & privacyPill
+        _ = header.privacyButtonForTesting.accessibilityPerformPress()
+        XCTAssertTrue(h.settings.load().privacyModeEnabled)
+        XCTAssertEqual(header.privacyButtonForTesting.leadingSymbolNameForTesting, "lock.fill")
+        XCTAssertTrue(header.privacyButtonForTesting.hasAccentTintForTesting)
+        XCTAssertTrue(header.isPrivacyPillVisibleForTesting)
+
+        // 3. Clicking the visible header privacyPill toggles privacy mode back OFF cleanly
+        _ = header.privacyPillForTesting.accessibilityPerformPress()
+        XCTAssertFalse(h.settings.load().privacyModeEnabled)
+        XCTAssertEqual(header.privacyButtonForTesting.leadingSymbolNameForTesting, "lock.open")
+        XCTAssertFalse(header.privacyButtonForTesting.hasAccentTintForTesting)
+        XCTAssertFalse(header.isPrivacyPillVisibleForTesting)
+
+        // 4. Filter cycle button updates persisted filterMode and header accent tint
+        _ = header.filterCycleButtonForTesting.accessibilityPerformPress()
+        XCTAssertEqual(h.settings.load().filterMode, .humanOnly)
+        XCTAssertTrue(header.filterCycleButtonForTesting.hasAccentTintForTesting)
+
+        // 5. unmuteAllRooms updates rendered header settings badge immediately
+        h.coordinator.unmuteAllRooms()
+        XCTAssertTrue(h.settings.load().hiddenChannelTitles.isEmpty)
+        XCTAssertEqual(header.settingsButtonTitleForTesting, "설정")
+
+        // 6. Clicking eye.slash hide-board button hides the dedicated board panel end-to-end
+        _ = header.hideBoardButtonForTesting.accessibilityPerformPress()
+        XCTAssertTrue(h.settings.load().isBoardHidden)
+        XCTAssertNil(h.overlay.boardPanelForTesting)
+    }
 }

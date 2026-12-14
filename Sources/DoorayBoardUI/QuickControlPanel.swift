@@ -1587,7 +1587,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
         let privacyBtn = PillActionButton(
             title: state.settings.privacyModeEnabled ? "가림 켜짐" : "프라이버시",
-            leadingSymbol: state.settings.privacyModeEnabled ? "eye.slash.fill" : "eye",
+            leadingSymbol: state.settings.privacyModeEnabled ? "lock.fill" : "lock.open",
             fontSize: 11.5,
             iconSize: 11,
             height: 26,

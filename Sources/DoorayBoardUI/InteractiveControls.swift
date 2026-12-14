@@ -65,6 +65,7 @@ public final class PillActionButton: NSView {
     private var heightConstraint: NSLayoutConstraint?
 
     public var title: String { titleLabel.isHidden ? "" : titleLabel.stringValue }
+    public var leadingSymbolNameForTesting: String? { currentSymbolName }
 
     public var isEnabled: Bool = true {
         didSet {

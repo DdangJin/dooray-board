@@ -1038,10 +1038,12 @@ public final class AppSessionCoordinator {
 
     public func unmuteTemporaryRoom(title: String) {
         applyEffects(engine.unmuteTemporaryChannel(title: title))
+        overlayCoordinator.refreshAppearance()
     }
 
     public func unmuteAllRooms() {
         applyEffects(engine.unmuteAllChannels())
+        overlayCoordinator.refreshAppearance()
     }
 
     public func unmuteRoom(title: String) {

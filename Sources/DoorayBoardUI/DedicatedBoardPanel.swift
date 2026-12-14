@@ -240,6 +240,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var headerStatusTextForTesting: String {
         headerView.statusTextForTesting
     }
+    public var headerViewForTesting: BoardHeaderView {
+        headerView
+    }
     public var filterCycleButtonHasActiveTintForTesting: Bool {
         headerView.filterCycleButtonHasActiveTintForTesting
     }
@@ -398,6 +401,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         }
         rebuildUndoToastSurfaceIfNeeded(motionInput: motionInputProvider())
         updateBackdropForCurrentState()
+        refreshHeaderControls()
         rebuildCanvas(highlightedCardId: nil, pulseHighPriority: false)
         updateAmbientP1Edge()
     }

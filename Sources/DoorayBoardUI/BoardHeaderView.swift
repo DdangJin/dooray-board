@@ -23,6 +23,8 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     private let priorityPillLabel = NSTextField(labelWithString: "")
     private let filterPill = ClickablePillView()
     private let filterPillLabel = NSTextField(labelWithString: "")
+    private let privacyPill = ClickablePillView()
+    private let privacyPillLabel = NSTextField(labelWithString: "")
     private let headerClockLabel = NSTextField(labelWithString: "")
 
     private var pauseButton: PillActionButton!
@@ -46,7 +48,12 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     public var isHeaderClockHiddenForTesting: Bool { headerClockLabel.isHidden }
     public var statusTextForTesting: String { statusPillLabel.stringValue }
     public var filterCycleButtonHasActiveTintForTesting: Bool { filterCycleButton.hasAccentTintForTesting }
+    public var filterCycleButtonForTesting: PillActionButton { filterCycleButton }
+    public var hideBoardButtonForTesting: PillActionButton { hideBoardButton }
     public var privacyButtonForTesting: PillActionButton { privacyButton }
+    public var privacyPillForTesting: ClickablePillView { privacyPill }
+    public var isPrivacyPillVisibleForTesting: Bool { !privacyPill.isHidden }
+    public var settingsButtonTitleForTesting: String { settingsButton.title }
 
     public var onHideBoard: (() -> Void)?
     public var onDisplayButtonTapped: ((NSView) -> Void)?
@@ -106,9 +113,11 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         configureHeaderPill(snoozedPill, label: snoozedPillLabel)
         configureHeaderPill(priorityPill, label: priorityPillLabel)
         configureHeaderPill(filterPill, label: filterPillLabel)
+        configureHeaderPill(privacyPill, label: privacyPillLabel)
 
         statusPillLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         filterPillLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(rawValue: 680), for: .horizontal)
+        privacyPillLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(rawValue: 690), for: .horizontal)
         pausedPillLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(rawValue: 700), for: .horizontal)
         priorityPillLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         snoozedPillLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
@@ -123,6 +132,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             snoozedPill,
             priorityPill,
             filterPill,
+            privacyPill,
         ])
         headerLeft.translatesAutoresizingMaskIntoConstraints = false
         headerLeft.orientation = .horizontal
@@ -162,7 +172,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         )
 
         privacyButton = PillActionButton(
-            leadingSymbol: "eye",
+            leadingSymbol: "lock.open",
             fontSize: 12,
             iconSize: 12,
             height: 24,
@@ -171,7 +181,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             baseAlpha: 0.14,
             hoverAlpha: 0.26,
             borderAlpha: 0.24,
-            toolTip: "프라이버시 모드 (메시지 내용 가리기)",
+            toolTip: "프라이버시 모드 켜기 (메시지 내용 가리기)",
             onTap: { [weak self] in
                 self?.onTogglePrivacyMode?()
             }
@@ -194,7 +204,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         )
 
         hideBoardButton = PillActionButton(
-            leadingSymbol: "minus.rectangle",
+            leadingSymbol: "eye.slash",
             fontSize: 12,
             iconSize: 12,
             height: 24,
@@ -203,7 +213,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             baseAlpha: 0.14,
             hoverAlpha: 0.26,
             borderAlpha: 0.24,
-            toolTip: "보드 일시 숨기기 (메뉴 막대에서 다시 보이기)",
+            toolTip: "보드 일시 숨기기 (⌃⌥⌘B · 메뉴 막대에서 다시 보이기)",
             onTap: { [weak self] in
                 self?.onHideBoard?()
             }
@@ -418,11 +428,27 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         let motion = motionInputProvider()
         let highContrast = motion.increaseContrast
         headerClockLabel.textColor = BoardColors.textWhite(alpha: highContrast ? 0.90 : 0.78)
-        privacyButton.setLeadingSymbol(settings.privacyModeEnabled ? "eye.slash.fill" : "eye", animated: false)
+        privacyButton.setLeadingSymbol(settings.privacyModeEnabled ? "lock.fill" : "lock.open", animated: false)
         privacyButton.setAccentTint(settings.privacyModeEnabled ? .systemIndigo : nil)
         privacyButton.toolTip = settings.privacyModeEnabled
             ? "프라이버시 모드 끄기 (메시지 내용 표시)"
             : "프라이버시 모드 켜기 (메시지 내용 가리기)"
+        if settings.privacyModeEnabled {
+            privacyPill.isHidden = false
+            privacyPill.onTap = { [weak self] in
+                self?.onTogglePrivacyMode?()
+            }
+            privacyPill.toolTip = "프라이버시 모드 켜짐 — 클릭하여 메시지 내용 다시 표시"
+            privacyPill.layer?.backgroundColor = NSColor.systemIndigo.withAlphaComponent(highContrast ? 0.54 : 0.38).cgColor
+            privacyPillLabel.textColor = BoardColors.textPrimary
+            privacyPillLabel.stringValue = isNarrowHeader ? "가림" : "내용 가림"
+            privacyPill.accessibilityTitleOverride = "프라이버시 모드 켜짐"
+        } else {
+            privacyPill.isHidden = true
+            privacyPill.onTap = nil
+            privacyPill.toolTip = nil
+            privacyPill.accessibilityTitleOverride = nil
+        }
 
         if watcherStatus.isPermissionDenied {
             watcherErrorPill.isHidden = false
@@ -686,6 +712,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         snoozedPill.syncHoverFromCursor()
         priorityPill.syncHoverFromCursor()
         filterPill.syncHoverFromCursor()
+        privacyPill.syncHoverFromCursor()
         syncHoverFromCursor()
     }
 
