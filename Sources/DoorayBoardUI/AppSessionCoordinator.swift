@@ -23,6 +23,7 @@ public final class AppSessionCoordinator {
 
     public var onStatusIconNeedsUpdate: (() -> Void)?
     public var onRescheduleSnoozeTimer: (() -> Void)?
+    public var onMaintenanceScheduleNeedsUpdate: (() -> Void)?
     public var onOpenSettingsMenu: ((NSView) -> Void)?
     public var onPromptCustomDisplay: (() -> Void)?
     public var onUpdateStatusChanged: ((AppUpdateStatus) -> Void)?
@@ -235,6 +236,7 @@ public final class AppSessionCoordinator {
         var summaryRequestsToMark: [(cardId: UUID, fingerprint: String)] = []
         var queuedSummaries: [(card: ChannelCard, fingerprint: String)] = []
         let summarizerAvailable = (summarizer?.isAvailable == true)
+        var didChangeBoardOrBanners = false
 
         for effect in effects {
             switch effect {
@@ -260,9 +262,14 @@ public final class AppSessionCoordinator {
                 summarizer?.cancelSummary(forCardId: cardId)
             case .notifyActiveCountChanged, .notifyPromotedToMention:
                 onStatusIconNeedsUpdate?()
-            case .renderBoard, .showBanner, .dismissBanner, .dismissAllBanners, .executeActivation, .playHighPrioritySound, .scheduleNextSnoozeWake:
+            case .renderBoard, .showBanner, .dismissBanner, .dismissAllBanners:
+                didChangeBoardOrBanners = true
+            case .executeActivation, .playHighPrioritySound, .scheduleNextSnoozeWake:
                 break
             }
+        }
+        if didChangeBoardOrBanners {
+            onMaintenanceScheduleNeedsUpdate?()
         }
 
         if let summarizer, summarizerAvailable, !queuedSummaries.isEmpty {
@@ -479,20 +486,10 @@ public final class AppSessionCoordinator {
         let current = now ?? clock.now()
         let cal = calendar.calendar
         let settings = settingsStore.load()
-        let snap = engine.snapshot
 
         var candidates: [Date] = []
-        if settings.autoExpireOption != .off {
-            let expireSecs = settings.autoExpireOption.seconds
-            let keepP1 = settings.keepHighPriorityOnAutoExpire
-            for card in snap.cards {
-                if card.isPinned { continue }
-                if keepP1 && (card.isVIP || settings.isVIPChannel(title: card.title)) { continue }
-                for msg in card.messages where !msg.isTest {
-                    if keepP1 && msg.priority.isHighPriority { continue }
-                    candidates.append(msg.deliveredDate.addingTimeInterval(expireSecs + 1.0))
-                }
-            }
+        if let autoExpireDate = engine.nextAutoExpireDate(settings: settings, now: current) {
+            candidates.append(autoExpireDate.addingTimeInterval(1.0))
         }
         for until in settings.mutedUntilByTitle.values {
             candidates.append(until)
@@ -933,12 +930,14 @@ public final class AppSessionCoordinator {
     public func selectAutoExpire(_ opt: AutoExpireOption) {
         settingsStore.update { $0.autoExpireOption = opt }
         applyEffects(engine.pruneExpiredNotifications())
+        onMaintenanceScheduleNeedsUpdate?()
         logger?.log("[app] autoExpireMinutes = \(opt.rawValue)")
     }
 
     public func toggleKeepHighPriorityOnAutoExpire() {
         let updated = settingsStore.update { $0.keepHighPriorityOnAutoExpire.toggle() }
         applyEffects(engine.pruneExpiredNotifications())
+        onMaintenanceScheduleNeedsUpdate?()
         logger?.log("[app] keepHighPriorityOnAutoExpire = \(updated.keepHighPriorityOnAutoExpire)")
     }
 
@@ -1183,6 +1182,41 @@ public final class AppSessionCoordinator {
             logger?.log("[cli] simulate-read-channel received channelId=\(channelId)")
             doorayLogWatcher.recordSimulatedRead(channelId: channelId)
             applyEffects(engine.markChannelRead(channelId: channelId, knownTitles: []))
+        }
+    }
+
+    public func handleRemoteCommand(_ command: String) {
+        switch command {
+        case "pause":
+            pause(minutes: -1)
+        case "resume":
+            resumePause()
+        case "hide":
+            if settingsStore.load().displayMode == .dedicatedBoard {
+                applyEffects(engine.setBoardHidden(true))
+                onStatusIconNeedsUpdate?()
+                logger?.log("[remote] board hidden")
+            }
+        case "show":
+            if settingsStore.load().displayMode == .dedicatedBoard {
+                applyEffects(engine.setBoardHidden(false))
+                onStatusIconNeedsUpdate?()
+                logger?.log("[remote] board shown")
+            }
+        case "privacy:on":
+            settingsStore.update { $0.privacyModeEnabled = true }
+            overlayCoordinator.refreshAppearance()
+            onStatusIconNeedsUpdate?()
+            logger?.log("[remote] privacyModeEnabled = true")
+        case "privacy:off":
+            settingsStore.update { $0.privacyModeEnabled = false }
+            overlayCoordinator.refreshAppearance()
+            onStatusIconNeedsUpdate?()
+            logger?.log("[remote] privacyModeEnabled = false")
+        case "privacy:toggle":
+            togglePrivacyMode()
+        default:
+            logger?.log("[remote] unknown command ignored: \(command)")
         }
     }
 }

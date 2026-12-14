@@ -48,6 +48,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var distObserver: NSObjectProtocol?
     private var clearObserver: NSObjectProtocol?
     private var simulateReadObserver: NSObjectProtocol?
+    private var remoteControlObserver: NSObjectProtocol?
     private var snoozeTimer: Timer?
     private var autoExpireTimer: Timer?
     private var updateCheckTimer: Timer?
@@ -132,7 +133,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 }
             },
             onPlayHighPrioritySound: {
-                workspace.playHighPrioritySound()
+                workspace.playHighPrioritySound(named: settingsStore.load().alertSoundName)
             }
         )
         let sessionCoordinator = AppSessionCoordinator(
@@ -255,6 +256,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         sessionCoordinator.onRescheduleSnoozeTimer = { [weak self] in
             self?.rescheduleSnoozeTimerIfNeeded()
         }
+        sessionCoordinator.onMaintenanceScheduleNeedsUpdate = { [weak self] in
+            self?.startAutoExpireTimer()
+        }
         sessionCoordinator.onOpenSettingsMenu = { [weak self] anchor in
             self?.openBoardSettingsMenu(from: anchor)
         }
@@ -323,6 +327,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if let distObserver { DistributedNotificationCenter.default().removeObserver(distObserver) }
         if let clearObserver { DistributedNotificationCenter.default().removeObserver(clearObserver) }
         if let simulateReadObserver { DistributedNotificationCenter.default().removeObserver(simulateReadObserver) }
+        if let remoteControlObserver { DistributedNotificationCenter.default().removeObserver(remoteControlObserver) }
 
         quickControlPanel?.dismiss()
         settingsWindowController?.close()
@@ -560,6 +565,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             let channelId = note.userInfo?["channelId"] as? String
             MainActor.assumeIsolated {
                 self?.sessionCoordinator.handleSimulateRead(all: all, channelId: channelId)
+            }
+        }
+
+        remoteControlObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name(AppConstants.remoteControlNotificationName),
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let command = note.userInfo?["command"] as? String ?? ""
+            MainActor.assumeIsolated {
+                self?.sessionCoordinator.handleRemoteCommand(command)
             }
         }
     }

@@ -223,7 +223,7 @@ public enum AppUpdatePolicy {
             return nil
         }
 
-        let assets = payload.assets ?? []
+        let assets = (payload.assets ?? []).filter { isSafeAssetFilename($0.name) }
         let universalAsset = assets.first(where: { $0.name.lowercased().hasSuffix("-universal.dmg") })
         let fallbackDmgAsset = assets.first(where: { $0.name.lowercased().hasSuffix(".dmg") })
         let chosenDmg = universalAsset ?? fallbackDmgAsset
@@ -257,6 +257,18 @@ public enum AppUpdatePolicy {
             sha256SumsURL: sumsURL,
             releaseNotes: payload.body ?? ""
         )
+    }
+
+    public static func isSafeAssetFilename(_ name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("."),
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains("..") else {
+            return false
+        }
+        return true
     }
 
     public static func parseExpectedSHA256(from sumsText: String, filename: String) -> String? {

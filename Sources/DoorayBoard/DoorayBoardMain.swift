@@ -6,7 +6,7 @@ import DoorayBoardUI
 import Foundation
 
 @MainActor
-private func printStatus(settingsStore: UserDefaultsSettingsStore) {
+private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: Bool) {
     let clock = SystemClock()
     let cal = SystemCalendar().calendar
     let now = clock.now()
@@ -82,6 +82,65 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore) {
     let hasSessionCookie = DoorayAttachmentEnricher().hasSessionCookie(forHost: deepLinkHost)
     let activeTempMutes = settings.activeTemporaryMutes(at: now)
 
+    let loginManager = ServiceManagementLoginItemManager()
+    let pidValues = running.map { Int($0.processIdentifier) }
+
+    if jsonOutput {
+        let payload: [String: Any] = [
+            "version": AppConstants.appVersion,
+            "runningPids": pidValues,
+            "isRunning": !pidValues.isEmpty,
+            "displayStyle": settings.displayMode.rawValue,
+            "boardHidden": settings.isBoardHidden,
+            "targetDisplay": targetName,
+            "resolvedDisplay": resolved?.name ?? NSNull(),
+            "connectedDisplays": displays.map { d in
+                [
+                    "name": d.name,
+                    "width": Int(d.frame.width),
+                    "height": Int(d.frame.height),
+                    "isPrimary": d.isPrimary,
+                ]
+            },
+            "filterMode": settings.filterMode.rawValue,
+            "includeChannelMention": settings.includeChannelMention,
+            "mentionKeywordsCount": settings.mentionKeywords.count,
+            "mutedKeywordsCount": settings.mutedKeywords.count,
+            "mutedRoomsCount": settings.hiddenChannelTitles.count,
+            "vipRoomsCount": settings.vipChannelTitles.count,
+            "privacyMode": settings.privacyModeEnabled,
+            "temporaryMutedRooms": activeTempMutes.count,
+            "pauseState": pauseLabel,
+            "isEffectivelyPaused": settings.isEffectivelyPaused(at: now, calendar: cal),
+            "quietHours": settings.quietHoursOption.rawValue,
+            "quietHoursActive": settings.isQuietHoursActive(at: now, calendar: cal),
+            "autoExpire": settings.autoExpireOption.displayTitle,
+            "keepHighPriorityOnAutoExpire": settings.keepHighPriorityOnAutoExpire,
+            "alertSoundName": settings.alertSoundName,
+            "fontScale": settings.fontScale.rawValue,
+            "backdropOpacity": settings.backdropOpacity.rawValue,
+            "dimStandby": settings.dimStandbyMode,
+            "focusSync": settings.syncWithMacOSFocus,
+            "macOSFocusActive": settings.isMacOSFocusActive,
+            "hideFromScreenSharing": settings.hideFromScreenSharing,
+            "globalHotKeys": settings.enableGlobalHotKeys,
+            "lowPowerMode": ProcessInfo.processInfo.isLowPowerModeEnabled,
+            "playSoundOnHighPriority": settings.playSoundOnHighPriority,
+            "onDeviceSummary": settings.enableOnDeviceSummary,
+            "summarizerAvailable": summarizerAvailability.isAvailable,
+            "wapiHost": deepLinkHost == nil ? "missing" : "configured",
+            "sessionCookie": hasSessionCookie ? "present" : "missing",
+            "launchAtLogin": loginManager.status.rawValue,
+            "usernotedReadOnly": userNotedStatus,
+            "lastWatcherStatus": lastWatcherLine,
+        ]
+        if let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+           let jsonText = String(data: jsonData, encoding: .utf8) {
+            print(jsonText)
+        }
+        return
+    }
+
     print("DoorayBoard \(AppConstants.appVersion)")
     print("runningPids: \(pidsText)")
     print("displayStyle: \(settings.displayMode.rawValue)")
@@ -90,6 +149,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore) {
     print("connectedDisplays: \(screens.isEmpty ? "none" : screens.joined(separator: "; "))")
     print("filterMode: \(settings.filterMode.rawValue) (includeChannelMention=\(settings.includeChannelMention))")
     print("mentionKeywordsCount: \(settings.mentionKeywords.count)")
+    print("mutedKeywordsCount: \(settings.mutedKeywords.count)")
     print("mutedRoomsCount: \(settings.hiddenChannelTitles.count)")
     print("vipRoomsCount: \(settings.vipChannelTitles.count)")
     print("privacyMode: \(settings.privacyModeEnabled)")
@@ -97,6 +157,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore) {
     print("pauseState: \(pauseLabel)")
     print("quietHours: \(settings.quietHoursOption.rawValue) (active=\(settings.isQuietHoursActive(at: now, calendar: cal)))")
     print("autoExpire: \(settings.autoExpireOption.displayTitle) (keepP1=\(settings.keepHighPriorityOnAutoExpire))")
+    print("alertSound: \(settings.alertSoundName)")
     print("appearance: fontScale=\(settings.fontScale.rawValue), backdropOpacity=\(settings.backdropOpacity.rawValue), dimStandby=\(settings.dimStandbyMode)")
     print("focusSync: \(settings.syncWithMacOSFocus) (macOSFocus=\(settings.isMacOSFocusActive))")
     print("hideFromScreenSharing: \(settings.hideFromScreenSharing)")
@@ -108,7 +169,6 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore) {
     print("summarizerDetail: \(summarizerAvailability.userDescription)")
     print("wapiHost: \(deepLinkHost == nil ? "missing" : "configured")")
     print("sessionCookie: \(hasSessionCookie ? "present" : "missing")")
-    let loginManager = ServiceManagementLoginItemManager()
     print("launchAtLogin: \(loginManager.status.rawValue) (legacyLaunchAgent=\(loginManager.legacyLaunchAgentPath != nil))")
     print("usernotedReadOnly: \(userNotedStatus)")
     print("lastWatcherStatus: \(lastWatcherLine)")
@@ -144,7 +204,29 @@ struct DoorayBoardMain {
         let settingsStore = UserDefaultsSettingsStore()
 
         if cli.showStatus {
-            printStatus(settingsStore: settingsStore)
+            printStatus(settingsStore: settingsStore, jsonOutput: cli.jsonOutput)
+            exit(0)
+        }
+
+        var remoteCommands: [String] = []
+        if cli.pause { remoteCommands.append("pause") }
+        if cli.resume { remoteCommands.append("resume") }
+        if cli.hide { remoteCommands.append("hide") }
+        if cli.show { remoteCommands.append("show") }
+        if let privacy = cli.privacyAction {
+            remoteCommands.append("privacy:\(privacy.rawValue)")
+        }
+        if !remoteCommands.isEmpty {
+            for cmd in remoteCommands {
+                DistributedNotificationCenter.default().postNotificationName(
+                    Notification.Name(AppConstants.remoteControlNotificationName),
+                    object: nil,
+                    userInfo: ["command": cmd],
+                    deliverImmediately: true
+                )
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+            print("Sent remote command(s) [\(remoteCommands.joined(separator: ", "))] to running DoorayBoard instance.")
             exit(0)
         }
 

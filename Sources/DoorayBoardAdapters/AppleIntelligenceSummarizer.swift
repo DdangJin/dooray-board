@@ -47,18 +47,26 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         private let lock = NSLock()
         private var continuation: CheckedContinuation<Value, any Error>?
         private var resolved = false
+        private var pendingResult: Result<Value, any Error>?
         private var tasks: [Task<Void, Never>] = []
 
         func install(continuation: CheckedContinuation<Value, any Error>, tasks: [Task<Void, Never>]) {
             var tasksToCancel: [Task<Void, Never>] = []
+            var immediateResult: Result<Value, any Error>?
             lock.lock()
-            self.continuation = continuation
-            self.tasks = tasks
             if resolved {
                 tasksToCancel = tasks
+                immediateResult = pendingResult
+                pendingResult = nil
+            } else {
+                self.continuation = continuation
+                self.tasks = tasks
             }
             lock.unlock()
             for t in tasksToCancel { t.cancel() }
+            if let immediateResult {
+                continuation.resume(with: immediateResult)
+            }
         }
 
         func resolve(_ result: Result<Value, any Error>) {
@@ -67,8 +75,12 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             lock.lock()
             if !resolved {
                 resolved = true
-                cont = continuation
-                continuation = nil
+                if let existingCont = continuation {
+                    cont = existingCont
+                    continuation = nil
+                } else {
+                    pendingResult = result
+                }
                 tasksToCancel = tasks
                 tasks.removeAll()
             }

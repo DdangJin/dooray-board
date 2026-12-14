@@ -54,7 +54,12 @@ public final class DispatchScheduler: @unchecked Sendable, SchedulerPort {
         action: @escaping @Sendable () -> Void
     ) -> any SchedulerToken {
         let item = DispatchWorkItem(block: action)
-        queue.asyncAfter(deadline: .now() + max(0, delay), execute: item)
+        let clampedDelay = max(0, delay)
+        if clampedDelay >= 30.0 {
+            queue.asyncAfter(wallDeadline: .now() + clampedDelay, execute: item)
+        } else {
+            queue.asyncAfter(deadline: .now() + clampedDelay, execute: item)
+        }
         return DispatchSchedulerToken(workItem: item)
     }
 
@@ -121,11 +126,11 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
     }
 
     public func log(_ message: String) {
-        let safeMessage = Self.redactSensitiveTokens(message)
-        let category = Self.extractCategory(from: safeMessage)
         let timestamp = Date()
         logQueue.async { [weak self] in
             guard let self else { return }
+            let safeMessage = Self.redactSensitiveTokens(message)
+            let category = Self.extractCategory(from: safeMessage)
             let ts = self.formatter.string(from: timestamp)
             let osLogger: os.Logger
             if let existing = self.osLoggers[category] {

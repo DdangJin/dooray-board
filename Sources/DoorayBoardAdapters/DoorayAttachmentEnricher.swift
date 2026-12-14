@@ -263,6 +263,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         channelId: String,
         attempt: Int,
         bypassAttemptCache: Bool,
+        expectedPurgeGeneration: UInt64? = nil,
         completion: @escaping @Sendable (UUID, NotificationAttachment?) -> Void
     ) {
         let cbQueue = callbackQueue
@@ -276,6 +277,11 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             self.pendingRetryIds.remove(notification.id)
             self.cookieLock.withLock {
                 _ = self.pendingRetryTokens.removeValue(forKey: notification.id)
+            }
+            if let expectedGen = expectedPurgeGeneration, self.purgeGeneration != expectedGen {
+                self.inFlightIds.remove(notification.id)
+                self.deliverPendingCompletions(for: notification.id, on: cbQueue, attachment: nil)
+                return
             }
             if attempt == 1 {
                 if self.inFlightIds.contains(notification.id) {
@@ -323,6 +329,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 }
 
                 if attempt == 1 && didSucceed {
+                    let capturedPurgeGen = self.purgeGeneration
                     self.pendingRetryIds.insert(notification.id)
                     let token = self.scheduler.scheduleOnce(after: 1.0) { [weak self] in
                         guard let self else { return }
@@ -331,6 +338,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                             channelId: channelId,
                             attempt: 2,
                             bypassAttemptCache: false,
+                            expectedPurgeGeneration: capturedPurgeGen,
                             completion: completion
                         )
                     }
@@ -606,6 +614,14 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             if targetClean.count >= 3 && logText.range(of: targetClean, options: .caseInsensitive) != nil {
                 return true
             }
+            let attTitle = cand.attachment.title ?? ""
+            let attText = cand.attachment.text ?? ""
+            if targetClean.count >= 3 && (
+                attTitle.range(of: targetClean, options: .caseInsensitive) != nil
+                    || attText.range(of: targetClean, options: .caseInsensitive) != nil
+            ) {
+                return true
+            }
             return false
         }
 
@@ -773,6 +789,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
     private func isCookieRejected(host rawHost: String?, cookie: String, now: Date) -> Bool {
         guard let normalizedHost = DoorayDeepLinkResolver.sanitizeDomain(rawHost)?.lowercased() else { return false }
+        let hasRejected = cookieLock.withLock {
+            rejectedCookieCache[normalizedHost] != nil
+        }
+        guard hasRejected else { return false }
         let currentSig = CookieFileSignature.capture(dbPath: cookieDBPath)
         return cookieLock.withLock {
             guard let rejected = rejectedCookieCache[normalizedHost] else { return false }

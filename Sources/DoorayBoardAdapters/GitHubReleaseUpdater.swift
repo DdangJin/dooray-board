@@ -344,6 +344,10 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         guard http.statusCode == 200, let data = box.data else {
             return .failure(.network("HTTP \(http.statusCode)"))
         }
+        if http.expectedContentLength > 0 && http.expectedContentLength > Int64(maxBytes) {
+            logger?.log("[updater] expectedContentLength too large (\(http.expectedContentLength) > \(maxBytes))")
+            return .failure(.invalidResponse)
+        }
         guard data.count <= maxBytes else {
             logger?.log("[updater] payload too large (\(data.count) bytes > \(maxBytes))")
             return .failure(.invalidResponse)
@@ -401,6 +405,10 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         guard http.statusCode == 200, box.tempURL != nil else {
             return .failure(.network("HTTP \(http.statusCode)"))
         }
+        if http.expectedContentLength > 0 && http.expectedContentLength > Int64(maxBytes) {
+            logger?.log("[updater] expectedContentLength too large (\(http.expectedContentLength) > \(maxBytes))")
+            return .failure(.invalidResponse)
+        }
 
         // Incremental SHA-256 & byte cap verification without loading the entire DMG into memory.
         guard let fh = try? FileHandle(forReadingFrom: destinationURL) else {
@@ -442,8 +450,27 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         proc.standardError = errPipe
 
         final class OutputBox: @unchecked Sendable {
-            var outData = Data()
-            var errData = Data()
+            private let lock = NSLock()
+            private var outData = Data()
+            private var errData = Data()
+
+            func setOut(_ data: Data) {
+                lock.lock()
+                outData = data
+                lock.unlock()
+            }
+
+            func setErr(_ data: Data) {
+                lock.lock()
+                errData = data
+                lock.unlock()
+            }
+
+            func readAll() -> (out: Data, err: Data) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (outData, errData)
+            }
         }
         let box = OutputBox()
         let ioGroup = DispatchGroup()
@@ -460,12 +487,12 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
 
         ioGroup.enter()
         DispatchQueue.global(qos: .utility).async {
-            box.outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            box.setOut(outPipe.fileHandleForReading.readDataToEndOfFile())
             ioGroup.leave()
         }
         ioGroup.enter()
         DispatchQueue.global(qos: .utility).async {
-            box.errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            box.setErr(errPipe.fileHandleForReading.readDataToEndOfFile())
             ioGroup.leave()
         }
 
@@ -476,10 +503,11 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
             return (-1, "", "프로세스 실행 시간 초과 (\(Int(timeout))초)")
         }
         _ = ioGroup.wait(timeout: .now() + 5.0)
+        let collected = box.readAll()
         return (
             proc.terminationStatus,
-            String(decoding: box.outData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines),
-            String(decoding: box.errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            String(decoding: collected.out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines),
+            String(decoding: collected.err, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         )
     }
 }

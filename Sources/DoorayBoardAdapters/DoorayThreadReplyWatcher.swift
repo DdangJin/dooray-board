@@ -48,6 +48,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private var safetyTimerToken: (any SchedulerToken)?
     private var unreadCheckToken: (any SchedulerToken)?
     private var pendingUnreadObservedAt: Date?
+    private var pendingUnreadDelta = 0
     private var osDeliveredDuringUnreadWindow = 0
     private var lastPollAt: Date = .distantPast
     private var trackedThreads: [String: TrackedThread] = [:]
@@ -189,7 +190,12 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
 
     public func recordUnreadCountIncreased(activeChannelId: String?) {
         watchQueue.async { [weak self] in
-            guard let self, self.isRunning, !self.trackedThreads.isEmpty else { return }
+            guard let self,
+                  self.isRunning,
+                  !self.isDisplaySleeping,
+                  !self.isLowPowerMode,
+                  !self.trackedThreads.isEmpty else { return }
+            self.pendingUnreadDelta += 1
             guard self.unreadCheckToken == nil else { return }
             let now = self.clock.now()
             self.pendingUnreadObservedAt = now
@@ -202,8 +208,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 let runBlock: @Sendable () -> Void = { [weak self] in
                     guard let self else { return }
                     self.unreadCheckToken = nil
-                    let coveredByOS = self.osDeliveredDuringUnreadWindow > 0
+                    let coveredByOS = self.osDeliveredDuringUnreadWindow >= max(1, self.pendingUnreadDelta)
                     self.pendingUnreadObservedAt = nil
+                    self.pendingUnreadDelta = 0
                     self.osDeliveredDuringUnreadWindow = 0
                     guard !coveredByOS else { return }
                     self.pollTrackedThreadsLocked(respectCooldown: true, forceAllActive: true)
@@ -589,7 +596,15 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             }
             guard !formattedBody.isEmpty else { continue }
 
-            if entry.isBotMessage && !NotificationClassifier.containsMentionKeyword(in: formattedBody, rule: mentionRule) {
+            let attachmentSearchText = [
+                entry.attachment?.title ?? "",
+                entry.attachment?.text ?? "",
+                entry.attachment?.extraSearchableText ?? "",
+            ].joined(separator: "\n")
+            let combinedMentionText = attachmentSearchText.isEmpty
+                ? formattedBody
+                : "\(formattedBody)\n\(attachmentSearchText)"
+            if entry.isBotMessage && !NotificationClassifier.containsMentionKeyword(in: combinedMentionText, rule: mentionRule) {
                 continue
             }
 

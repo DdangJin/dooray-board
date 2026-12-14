@@ -27,11 +27,26 @@ public struct MacWorkspaceAdapter: WorkspacePort {
             reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
             lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
             increaseContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast,
-            reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
+            differentiateWithoutColor: NSWorkspace.shared.accessibilityDisplayShouldDifferentiateWithoutColor
         )
     }
 
     public func playHighPrioritySound() {
-        NSSound(named: NSSound.Name("Glass"))?.play()
+        playHighPrioritySound(named: "Glass")
+    }
+
+    public func playHighPrioritySound(named soundName: String) {
+        let trimmed = soundName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if lower == "none" || lower == "무음" || lower == "silent" {
+            return
+        }
+        let resolvedName = trimmed.isEmpty ? "Glass" : trimmed
+        if let sound = NSSound(named: NSSound.Name(resolvedName)) {
+            sound.play()
+        } else {
+            NSSound(named: NSSound.Name("Glass"))?.play()
+        }
     }
 }

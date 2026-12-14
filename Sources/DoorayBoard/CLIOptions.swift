@@ -1,12 +1,24 @@
 import DoorayBoardCore
 import Foundation
 
+public enum CLIPrivacyAction: String, Equatable, Sendable {
+    case on
+    case off
+    case toggle
+}
+
 public struct CLIOptions: Equatable, Sendable {
     public var showHelp = false
     public var showVersion = false
     public var showStatus = false
+    public var jsonOutput = false
     public var sendTest = false
     public var clear = false
+    public var pause = false
+    public var resume = false
+    public var hide = false
+    public var show = false
+    public var privacyAction: CLIPrivacyAction?
     public var title: String?
     public var body: String?
     public var channelId: String?
@@ -24,12 +36,18 @@ public struct CLIOptions: Equatable, Sendable {
 
 public enum CLIParseError: Error, Equatable, Sendable {
     case missingValue(flag: String)
+    case invalidValue(flag: String, value: String)
+    case invalidCombination(message: String)
     case unknownOption(flag: String)
 
     public var message: String {
         switch self {
         case .missingValue(let flag):
             return "Error: Missing value for \(flag)"
+        case .invalidValue(let flag, let value):
+            return "Error: Invalid value '\(value)' for \(flag)"
+        case .invalidCombination(let message):
+            return "Error: \(message)"
         case .unknownOption(let flag):
             return "Error: Unknown option '\(flag)'. Run with --help for usage."
         }
@@ -54,10 +72,15 @@ public enum CLIParser {
         --attachment-color <hex>   Attachment accent color (e.g. #6a7dd0)
         --attachment-link <url>    Attachment clickable URL (http/https)
       --clear                      Clear all cards from the board
+      --pause                      Pause incoming notifications on the running instance
+      --resume                     Resume incoming notifications on the running instance
+      --hide                       Hide the dedicated board panel on the running instance
+      --show                       Show the dedicated board panel on the running instance
+      --privacy [on|off|toggle]    Set or toggle privacy mode on the running instance
       --simulate-read-channel <id> Simulate reading a channel (auto-dismiss test)
       --simulate-read-all          Simulate marking all channels read
       --probe-enrich <channelId>   Probe latest attachment block via Dooray WAPI
-      --status                     Print diagnostic summary (no PII/cookies) and exit
+      --status [--json]            Print diagnostic summary (no PII/cookies) and exit
       -v, --version                Print version and exit
       -h, --help                   Show this help message and exit
     """
@@ -83,10 +106,31 @@ public enum CLIParser {
                 opts.showVersion = true
             case "--status":
                 opts.showStatus = true
+            case "--json":
+                opts.jsonOutput = true
             case "--send-test":
                 opts.sendTest = true
             case "--clear":
                 opts.clear = true
+            case "--pause":
+                opts.pause = true
+            case "--resume":
+                opts.resume = true
+            case "--hide":
+                opts.hide = true
+            case "--show":
+                opts.show = true
+            case "--privacy":
+                if i + 1 < arguments.count, !arguments[i + 1].hasPrefix("-") {
+                    i += 1
+                    let raw = arguments[i].lowercased()
+                    guard let action = CLIPrivacyAction(rawValue: raw) else {
+                        return .failure(.invalidValue(flag: "--privacy", value: arguments[i]))
+                    }
+                    opts.privacyAction = action
+                } else {
+                    opts.privacyAction = .toggle
+                }
             case "--title":
                 switch requireValue(for: arg) {
                 case .success(let value): opts.title = value
@@ -145,6 +189,15 @@ public enum CLIParser {
                 return .failure(.unknownOption(flag: arg))
             }
             i += 1
+        }
+        if opts.pause && opts.resume {
+            return .failure(.invalidCombination(message: "--pause and --resume cannot be used together."))
+        }
+        if opts.hide && opts.show {
+            return .failure(.invalidCombination(message: "--hide and --show cannot be used together."))
+        }
+        if opts.jsonOutput && !opts.showStatus {
+            return .failure(.invalidCombination(message: "--json can only be used with --status."))
         }
         return .success(opts)
     }

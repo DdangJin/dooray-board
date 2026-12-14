@@ -11,6 +11,7 @@ public enum AppConstants {
     public static let testNotificationName = "io.github.ddangjin.dooray-board.test"
     public static let clearNotificationName = "io.github.ddangjin.dooray-board.clear"
     public static let simulateReadNotificationName = "io.github.ddangjin.dooray-board.simulate-read"
+    public static let remoteControlNotificationName = "io.github.ddangjin.dooray-board.remote-control"
 
     public static let readSuppressionWindowSeconds: TimeInterval = 1.5
     public static let doorayThreadsOverviewChannelId = "1000000000000000001"
