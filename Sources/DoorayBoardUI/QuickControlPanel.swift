@@ -183,7 +183,9 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     private var currentVisibleFrameOverride: NSRect?
     private var isRecentDrawerExpanded = false
     private var savedRecentDrawerScrollY: CGFloat = 0
+    private var savedPanelScrollY: CGFloat = 0
     private weak var recentDrawerScrollView: NSScrollView?
+    private weak var panelFallbackScrollView: NSScrollView?
     private weak var monitorButton: PillActionButton?
     private weak var snoozedMenuButton: PillActionButton?
     private var isPopupMenuOpen = false
@@ -292,7 +294,9 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     public func dismiss() {
         removeDismissMonitors()
         savedRecentDrawerScrollY = 0
+        savedPanelScrollY = 0
         recentDrawerScrollView = nil
+        panelFallbackScrollView = nil
         guard isShown else { return }
         isShown = false
         orderOut(nil)
@@ -305,7 +309,11 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         if let sv = recentDrawerScrollView {
             savedRecentDrawerScrollY = sv.contentView.bounds.origin.y
         }
+        if let panelSV = panelFallbackScrollView {
+            savedPanelScrollY = panelSV.contentView.bounds.origin.y
+        }
         recentDrawerScrollView = nil
+        panelFallbackScrollView = nil
 
         let motion = motionInputProvider()
         let width = QuickControlLayout.defaultPanelWidth
@@ -334,7 +342,12 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         }
 
         if state.pausedArrivalCount > 0 {
-            rootStack.addArrangedSubview(buildPausedCatchUpNotice(count: state.pausedArrivalCount))
+            rootStack.addArrangedSubview(
+                buildPausedCatchUpNotice(
+                    count: state.pausedArrivalCount,
+                    displayMode: state.settings.displayMode
+                )
+            )
         }
 
         if !state.highPriorityItems.isEmpty {
@@ -503,7 +516,11 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                 rootStack.bottomAnchor.constraint(equalTo: doc.bottomAnchor),
                 doc.widthAnchor.constraint(equalTo: panelScroll.contentView.widthAnchor),
             ])
+            panelScroll.contentView.scroll(to: NSPoint(x: 0, y: min(savedPanelScrollY, max(0, (naturalHeight - clampedHeight)))))
+            panelScroll.reflectScrolledClipView(panelScroll.contentView)
+            panelFallbackScrollView = panelScroll
         } else {
+            savedPanelScrollY = 0
             bodyContainer.addSubview(rootStack)
 
             NSLayoutConstraint.activate([
@@ -713,7 +730,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         return box
     }
 
-    private func buildPausedCatchUpNotice(count: Int) -> NSView {
+    private func buildPausedCatchUpNotice(count: Int, displayMode: DisplayMode) -> NSView {
         let box = NSView()
         box.translatesAutoresizingMaskIntoConstraints = false
         box.wantsLayer = true
@@ -738,7 +755,9 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             baseAlpha: 0.22,
             hoverAlpha: 0.36,
             borderAlpha: 0.36,
-            toolTip: "일시정지 중 도착한 알림을 보드에서 바로 확인합니다",
+            toolTip: displayMode == .dedicatedBoard
+                ? "일시정지 중 도착한 알림을 보드에서 바로 확인합니다"
+                : "일시정지 중 도착한 알림을 배너로 다시 확인합니다",
             onTap: { [weak self] in
                 self?.dismiss()
                 self?.callbacks.onShowPausedArrivals()
@@ -839,21 +858,31 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
         let currentFilter = state.settings.filterMode
         let isFiltered = (currentFilter != .priorityAll)
+        let filterTitle: String = switch currentFilter {
+        case .priorityAll: "알림 필터"
+        case .humanOnly: "사람 대화만"
+        case .dmAndMentionOnly: "DM·멘션 집중"
+        }
         let filterSubtitle: String = switch currentFilter {
         case .priorityAll: "전체 알림 표시"
         case .humanOnly: "켜짐 · 사람 대화만"
         case .dmAndMentionOnly: "켜짐 · P1만 표시"
         }
+        let nextFilter: FilterMode = switch currentFilter {
+        case .priorityAll: .humanOnly
+        case .humanOnly: .dmAndMentionOnly
+        case .dmAndMentionOnly: .priorityAll
+        }
         let filterTile = QuickControlTile(
-            title: currentFilter == .humanOnly ? "사람 대화만" : "DM·멘션 집중",
+            title: filterTitle,
             subtitle: filterSubtitle,
             symbolName: "line.3.horizontal.decrease.circle.fill",
             isActive: isFiltered,
-            accentColor: .systemIndigo,
+            accentColor: currentFilter == .humanOnly ? .systemTeal : .systemIndigo,
             increaseContrast: increaseContrast,
-            toolTip: "1:1 DM과 @멘션만 보드에 표시합니다",
+            toolTip: "전체 → 사람 대화만 → DM·멘션 집중 순으로 전환합니다",
             onTap: { [weak self] in
-                self?.callbacks.onSelectFilterMode(isFiltered ? .priorityAll : .dmAndMentionOnly)
+                self?.callbacks.onSelectFilterMode(nextFilter)
             }
         )
 

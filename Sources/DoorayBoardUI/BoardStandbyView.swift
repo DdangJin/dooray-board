@@ -10,6 +10,7 @@ public final class BoardStandbyView: NSView {
     private let subtitleLabel = NSTextField(labelWithString: "")
     private let summaryLabel = NSTextField(labelWithString: "")
     private let stack = NSStackView()
+    private weak var actionButton: PillActionButton?
 
     private var centerXConstraint: NSLayoutConstraint!
     private var centerYConstraint: NSLayoutConstraint!
@@ -132,6 +133,7 @@ public final class BoardStandbyView: NSView {
                 }
             )
             stackViews.append(fdaButton)
+            actionButton = fdaButton
         } else if isPaused {
             let autoQuiet = settings.isQuietHoursActive(at: now, calendar: calendar)
                 || settings.isFocusSyncPauseActive(at: now)
@@ -152,6 +154,7 @@ public final class BoardStandbyView: NSView {
                 }
             )
             stackViews.append(resumeButton)
+            actionButton = resumeButton
         } else if !snoozedCards.isEmpty {
             let wakeAllButton = PillActionButton(
                 title: "보류 알림 모두 지금 보기",
@@ -170,6 +173,7 @@ public final class BoardStandbyView: NSView {
                 }
             )
             stackViews.append(wakeAllButton)
+            actionButton = wakeAllButton
         }
 
         for view in stackViews {
@@ -278,18 +282,24 @@ public final class BoardStandbyView: NSView {
                 iconView.alphaValue = 0.72
                 clockLabel.textColor = BoardColors.textWhite(alpha: 0.76)
                 dateLabel.textColor = BoardColors.textWhite(alpha: 0.72)
+                subtitleLabel.alphaValue = 0.78
                 summaryLabel.textColor = BoardColors.textWhite(alpha: 0.72)
+                actionButton?.alphaValue = 0.78
             } else {
                 iconView.alphaValue = 0.45
                 clockLabel.textColor = BoardColors.textWhite(alpha: 0.42)
                 dateLabel.textColor = BoardColors.textWhite(alpha: 0.30)
+                subtitleLabel.alphaValue = 0.48
                 summaryLabel.textColor = BoardColors.textWhite(alpha: 0.36)
+                actionButton?.alphaValue = 0.52
             }
         } else {
             iconView.alphaValue = 1.0
             clockLabel.textColor = BoardColors.textPrimary
             dateLabel.textColor = BoardColors.textWhite(alpha: 0.65)
+            subtitleLabel.alphaValue = 1.0
             summaryLabel.textColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.72 : 0.55)
+            actionButton?.alphaValue = 1.0
         }
 
         if isDimStandby && !MotionPolicy.shouldReduceMotion(input: motionInput) {

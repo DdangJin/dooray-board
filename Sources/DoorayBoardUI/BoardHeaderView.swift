@@ -41,6 +41,8 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     public var headerRightFrame: NSRect { headerRightStack.frame }
     public var isPausedPillVisible: Bool { !pausedPill.isHidden }
     public var isHeaderClockHiddenForTesting: Bool { headerClockLabel.isHidden }
+    public var statusTextForTesting: String { statusPillLabel.stringValue }
+    public var filterCycleButtonHasActiveTintForTesting: Bool { filterCycleButton.hasAccentTintForTesting }
 
     public var onHideBoard: (() -> Void)?
     public var onDisplayButtonTapped: ((NSView) -> Void)?
@@ -394,6 +396,12 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         filterCycleButton.setLeadingSymbol(
             settings.filterMode == .priorityAll ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill"
         )
+        let activeFilterTint: NSColor? = switch settings.filterMode {
+        case .priorityAll: nil
+        case .humanOnly: .systemTeal
+        case .dmAndMentionOnly: .systemPurple
+        }
+        filterCycleButton.setAccentTint(activeFilterTint)
         if !cards.isEmpty {
             let totalMsgs = cards.reduce(0) { $0 + $1.messages.count }
             statusPill.isHidden = false
@@ -401,15 +409,9 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             statusPill.toolTip = nil
             statusPill.layer?.backgroundColor = BoardColors.textWhite(alpha: 0.14).cgColor
             statusPillLabel.textColor = BoardColors.textPrimary
-            if isNarrowHeader {
-                statusPillLabel.stringValue = totalMsgs > cards.count
-                    ? "\(cards.count)개 · \(totalMsgs)건"
-                    : "대화방 \(cards.count)개"
-            } else {
-                statusPillLabel.stringValue = totalMsgs > cards.count
-                    ? "대화방 \(cards.count)개 · \(totalMsgs)건"
-                    : "대화방 \(cards.count)개"
-            }
+            statusPillLabel.stringValue = totalMsgs > cards.count
+                ? "대화방 \(cards.count)개 · \(totalMsgs)건"
+                : "대화방 \(cards.count)개"
             clearAllButton.isHidden = false
             let hasPinned = cards.contains { $0.isPinned }
             let hasUnpinned = cards.contains { !$0.isPinned }

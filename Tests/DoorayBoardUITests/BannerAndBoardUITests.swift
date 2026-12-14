@@ -1695,4 +1695,185 @@ final class BannerAndBoardUITests: XCTestCase {
             XCTAssertLessThanOrEqual(narrowBoard.headerLeftFrameForTesting.maxX, narrowBoard.headerRightFrameForTesting.minX + 0.5)
         }
     }
+
+    func testMilestone9BoardCardExpandedFillForegroundAndAnimationsPause() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var msgs: [DoorayNotification] = []
+        for i in 1...6 {
+            msgs.append(NotificationClassifier.makeNotification(
+                recId: Int64(700 + i),
+                title: "스펙방",
+                subtitle: nil,
+                body: "김개발: 메시지 라인 \(i) 상세 내용입니다",
+                deliveredDate: now.addingTimeInterval(Double(i)),
+                isTest: false,
+                channelId: "ch-m9",
+                rule: MentionRule()
+            ))
+        }
+        var card = ChannelCard(channelId: "ch-m9", title: "스펙방", messages: Array(msgs.reversed()))
+        card.isSummarizing = true
+        let motionBox = LockedBool(false)
+
+        let cardView = BoardCardView(
+            frame: NSRect(x: 0, y: 0, width: 340, height: 300),
+            card: card,
+            isHighlighted: true,
+            scale: .medium,
+            isDense: false,
+            isExpanded: true,
+            fontMultiplier: 1.0,
+            useDeepLinkOnCardClick: true,
+            mentionMatcher: DefaultMentionRangeMatcher(),
+            mentionRule: MentionRule(),
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: motionBox.value) },
+            nowProvider: { now },
+            onActivate: { _ in },
+            onDismiss: {},
+            onMute: {},
+            onTogglePin: {},
+            onOpenAttachmentLink: { _ in }
+        )
+        cardView.layoutSubtreeIfNeeded()
+
+        let scrollViews = collectSubviews(ofType: NSScrollView.self, in: cardView)
+        let expandedScroll = try XCTUnwrap(scrollViews.first)
+        XCTAssertGreaterThan(expandedScroll.frame.height, 140)
+
+        let foreground = try XCTUnwrap(cardView.foregroundContainerForTesting)
+        let fgAlpha = foreground.layer?.backgroundColor.flatMap { NSColor(cgColor: $0)?.alphaComponent } ?? 0
+        XCTAssertGreaterThanOrEqual(fgAlpha, 0.75)
+
+        // setAnimationsPaused stops active pulse / shimmer animations
+        cardView.triggerBorderPulse()
+        cardView.setAnimationsPaused(true)
+        XCTAssertNil(cardView.layer?.animation(forKey: "priorityPulse"))
+        XCTAssertFalse(cardView.hasActiveShimmerAnimationForTesting)
+
+        // viewDidHide resets swipe/hover state cleanly
+        cardView.applySwipeOffsetForTesting(70)
+        cardView.viewDidHide()
+        XCTAssertEqual(foreground.layer?.affineTransform().tx ?? -1, 0, accuracy: 0.1)
+    }
+
+    func testMilestone9DedicatedBoardUndoToastBannerProgressAndHeaderStandby() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        @MainActor final class Flag {
+            var reduceTransparency = false
+            var reduceMotion = false
+        }
+        let flags = Flag()
+        let board = DedicatedBoardPanel(
+            frame: NSRect(x: -5000, y: -5000, width: 920, height: 640),
+            settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .humanOnly),
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: flags.reduceMotion, reduceTransparency: flags.reduceTransparency) },
+            nowProvider: { now }
+        )
+        defer { board.close() }
+
+        var manyCards: [ChannelCard] = []
+        for i in 1...8 {
+            let msg = NotificationClassifier.makeNotification(
+                recId: Int64(800 + i),
+                title: "방\(i)",
+                subtitle: nil,
+                body: i == 1 ? "@김개발 멘션 확인" : "박리드: 일반 알림 \(i)",
+                deliveredDate: now.addingTimeInterval(Double(i)),
+                isTest: false,
+                channelId: "ch-\(i)",
+                rule: MentionRule(keywords: ["@김개발"])
+            )
+            manyCards.append(ChannelCard(channelId: "ch-\(i)", title: "방\(i)", messages: [msg]))
+        }
+        let multiMsgsCard = ChannelCard(
+            channelId: "ch-1",
+            title: "방1",
+            messages: manyCards[0].messages + [
+                NotificationClassifier.makeNotification(
+                    recId: 899, title: "방1", subtitle: nil, body: "김개발: 두번째",
+                    deliveredDate: now.addingTimeInterval(20), isTest: false, channelId: "ch-1", rule: MentionRule()
+                ),
+            ]
+        )
+
+        board.update(snapshot: BoardSnapshot(cards: manyCards), settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .humanOnly))
+        XCTAssertEqual(board.ambientEdgeRemovedOnCompletionForTesting, true)
+        XCTAssertGreaterThan(board.scrollObserverCountForTesting, 0)
+
+        // Switching to flat grid (<7 cards) clears scroll observers and live scrolling flag
+        board.update(snapshot: BoardSnapshot(cards: [multiMsgsCard]), settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .humanOnly))
+        XCTAssertEqual(board.scrollObserverCountForTesting, 0)
+
+        // Runtime reduceTransparency toggle rebuilds undoToastSurface
+        let beforeGlass = board.isUndoToastOpaqueSurfaceForTesting
+        flags.reduceTransparency = true
+        board.refreshAppearance(settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .humanOnly))
+        XCTAssertNotEqual(beforeGlass, board.isUndoToastOpaqueSurfaceForTesting)
+
+        // Narrow header retains natural Korean counter ("대화방 N개 · M건")
+        XCTAssertTrue(board.headerStatusTextForTesting.contains("대화방 1개"))
+        XCTAssertTrue(board.filterCycleButtonHasActiveTintForTesting)
+
+        // BannerCardView custom actions & live horizontal drag snap
+        let bannerCard = BannerCardView(frame: NSRect(x: 0, y: 0, width: 340, height: 100))
+        let actions = bannerCard.accessibilityCustomActions() ?? []
+        XCTAssertEqual(actions.map(\.name), ["대화방 열기", "닫기"])
+        bannerCard.applyDragVisualForTesting(deltaX: 70)
+        XCTAssertLessThan(bannerCard.alphaValue, 1.0)
+        bannerCard.resetDragVisualForTesting()
+        XCTAssertEqual(bannerCard.alphaValue, 1.0, accuracy: 0.01)
+
+        // BannerPanel.updateSettings preserves remaining timer progress when toastDuration is unchanged & dims fill on hover
+        let bannerPanel = BannerPanel(
+            notification: manyCards[0].messages[0],
+            settings: SettingsSnapshot(displayMode: .banner, toastDuration: 10.0),
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) }
+        )
+        defer { bannerPanel.close() }
+        bannerPanel.setHoveredForTesting(true)
+        bannerPanel.updateSettings(SettingsSnapshot(displayMode: .banner, toastDuration: 10.0, fontScale: .large))
+        XCTAssertLessThan(bannerPanel.progressFillAlphaForTesting, 0.9)
+
+        // BoardStandbyView dims CTA and subtitle during dimStandby
+        let pausedSettings = SettingsSnapshot(isPaused: true, dimStandbyMode: true)
+        let standby = BoardStandbyView(
+            watcherStatus: .watching(appId: 59, lastRecId: 1),
+            snoozedCards: [],
+            settings: pausedSettings,
+            dailySummary: nil,
+            isDimStandby: true,
+            pixelShiftOffset: DisplayPoint(x: 0, y: 0),
+            motionInput: AccessibilityMotionInput(),
+            now: now,
+            calendar: Calendar(identifier: .gregorian)
+        )
+        let resumeBtn = try XCTUnwrap(collectSubviews(ofType: PillActionButton.self, in: standby).first)
+        XCTAssertLessThan(resumeBtn.alphaValue, 0.8)
+
+        // BotTickerBarView updates closeButton height across fontScale changes cleanly
+        let botMsg = DoorayNotification(recId: 901, title: "CI", subtitle: nil, body: "완료", priority: .bot, deliveredDate: now, isTest: true, channelId: "b-1")
+        let ticker = BotTickerBarView(
+            frame: NSRect(x: 0, y: 0, width: 500, height: 38),
+            botCards: [ChannelCard(channelId: "b-1", title: "CI", messages: [botMsg])],
+            fontMultiplier: 1.0,
+            onActivate: { _ in },
+            onDismissAll: {}
+        )
+        let h1 = ticker.closeButtonForTesting.fittingSize.height
+        ticker.configure(
+            frame: NSRect(x: 0, y: 0, width: 500, height: 48),
+            botCards: [ChannelCard(channelId: "b-1", title: "CI", messages: [botMsg])],
+            fontMultiplier: 1.25,
+            motionInput: AccessibilityMotionInput(),
+            onActivate: { _ in },
+            onDismissAll: {}
+        )
+        let h2 = ticker.closeButtonForTesting.fittingSize.height
+        XCTAssertGreaterThan(h2, h1)
+    }
+
+    private final class LockedBool: @unchecked Sendable {
+        var value: Bool
+        init(_ value: Bool) { self.value = value }
+    }
 }

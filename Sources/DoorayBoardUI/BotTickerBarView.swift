@@ -4,7 +4,6 @@ import Foundation
 
 @MainActor
 public final class BotTickerBarView: AccessibleCardContainerView {
-    private let hoverOverlayView = NSView()
     private let badgeContainer = NSView()
     private let badgeLabel = NSTextField(labelWithString: "")
     private let summaryLabel = NSTextField(labelWithString: "")
@@ -90,18 +89,9 @@ public final class BotTickerBarView: AccessibleCardContainerView {
         row.distribution = .fill
         row.spacing = 10
 
-        hoverOverlayView.translatesAutoresizingMaskIntoConstraints = false
-        hoverOverlayView.wantsLayer = true
-        hoverOverlayView.layer?.backgroundColor = NSColor.clear.cgColor
-        addSubview(hoverOverlayView)
         addSubview(row)
 
         NSLayoutConstraint.activate([
-            hoverOverlayView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            hoverOverlayView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            hoverOverlayView.topAnchor.constraint(equalTo: topAnchor),
-            hoverOverlayView.bottomAnchor.constraint(equalTo: bottomAnchor),
-
             row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
             row.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -138,6 +128,7 @@ public final class BotTickerBarView: AccessibleCardContainerView {
         let mult = CGFloat(fontMultiplier)
         badgeLabel.stringValue = "BOT \(totalCount)건"
         badgeLabel.font = NSFont.systemFont(ofSize: round(10 * mult), weight: .bold)
+        closeButton.updateHeight(round(22 * mult), iconSize: round(10 * mult))
 
         var summaryParts = botCards.prefix(4).map { card -> String in
             let latest = card.messages.first
@@ -169,9 +160,6 @@ public final class BotTickerBarView: AccessibleCardContainerView {
         let borderAlpha: CGFloat = motionInput.increaseContrast
             ? (isHovered ? 0.40 : 0.28)
             : (isHovered ? 0.24 : 0.13)
-        hoverOverlayView.layer?.backgroundColor = isHovered
-            ? BoardColors.textWhite(alpha: 0.08).cgColor
-            : NSColor.clear.cgColor
         layer?.backgroundColor = BoardColors.textWhite(alpha: baseAlpha).cgColor
         layer?.borderColor = BoardColors.textWhite(alpha: borderAlpha).cgColor
         badgeContainer.layer?.backgroundColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.24 : 0.16).cgColor

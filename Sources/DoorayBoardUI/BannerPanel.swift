@@ -56,6 +56,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var pausedProgressFraction: Double = 1.0
     private let copyFeedbackWorkItem = WorkItemBox()
     private var isHovered = false
+    private var hoverPinnedForTesting = false
     private var isClosing = false
 
     public var isCopyFeedbackPendingForTesting: Bool { copyFeedbackWorkItem.isPending }
@@ -65,11 +66,15 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         progressFillView?.layer?.animation(forKey: "countdownScale") != nil
     }
     public var progressRemainingFractionForTesting: Double { pausedProgressFraction }
+    public var progressFillAlphaForTesting: CGFloat { progressFillView?.alphaValue ?? 1.0 }
     public var glassSurfaceIdentifierForTesting: ObjectIdentifier? {
         persistentSurfaceContainer.map { ObjectIdentifier($0) }
     }
     public func triggerCopyForTesting() { copyNotificationPayload() }
-    public func setHoveredForTesting(_ hovered: Bool) { handleHoverChanged(hovered) }
+    public func setHoveredForTesting(_ hovered: Bool) {
+        hoverPinnedForTesting = hovered
+        handleHoverChanged(hovered)
+    }
 
     public var onDismissRequested: ((BannerPanel) -> Void)?
     public var onActivateRequested: ((BannerPanel, Bool) -> Void)?
@@ -120,10 +125,24 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     public func updateSettings(_ newSettings: SettingsSnapshot) {
+        let previousDuration = self.settings.toastDuration
+        if !isHovered, let started = dismissStartedAt, totalDismissDuration > 0 {
+            let elapsed = max(0, Date().timeIntervalSince(started))
+            let nextRemaining = max(0.25, remainingDismissDuration - elapsed)
+            remainingDismissDuration = nextRemaining
+            pausedProgressFraction = min(1.0, max(0.05, nextRemaining / totalDismissDuration))
+        }
         self.settings = newSettings
         updateSharingType(hideFromScreenSharing: newSettings.hideFromScreenSharing)
         update(with: notification, settings: newSettings)
-        scheduleDismiss(after: newSettings.toastDuration)
+        if abs(previousDuration - newSettings.toastDuration) > 0.001 || totalDismissDuration <= 0 {
+            scheduleDismiss(after: newSettings.toastDuration)
+        } else if isHovered || isClosing {
+            updateProgressBarForState(duration: totalDismissDuration, pausedOrDisabled: true)
+        } else {
+            let resumeDur = max(0.25, remainingDismissDuration)
+            startResumedDismiss(after: resumeDur, fromFraction: pausedProgressFraction)
+        }
     }
 
     public func update(with notification: DoorayNotification, settings: SettingsSnapshot? = nil) {
@@ -149,9 +168,11 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         )
         setFrame(updatedFrame, display: true)
 
-        let insideUpdated = updatedFrame.contains(NSEvent.mouseLocation)
-        if isHovered != insideUpdated {
-            handleHoverChanged(insideUpdated)
+        if !hoverPinnedForTesting {
+            let insideUpdated = updatedFrame.contains(NSEvent.mouseLocation)
+            if isHovered != insideUpdated {
+                handleHoverChanged(insideUpdated)
+            }
         }
     }
 
@@ -202,6 +223,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             return
         }
         progressTrackView.isHidden = false
+        progressTrackView.alphaValue = 1.0
+        progressFillView.alphaValue = pausedOrDisabled ? 0.45 : 1.0
         progressFillView.layer?.removeAnimation(forKey: "countdownScale")
         if pausedOrDisabled {
             CATransaction.begin()
@@ -216,6 +239,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             return
         }
         progressTrackView.isHidden = false
+        progressFillView.alphaValue = 1.0
+        contentView?.layoutSubtreeIfNeeded()
         progressTrackView.layoutSubtreeIfNeeded()
         progressFillView.layer?.removeAnimation(forKey: "countdownScale")
 
@@ -359,6 +384,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         } else {
             let created = BannerCardView(frame: rootRect)
             created.wantsLayer = true
+            created.motionInputProvider = { [weak self] in
+                self?.motionInputProvider() ?? AccessibilityMotionInput()
+            }
             created.onActivate = { [weak self] optionPressed in
                 guard let self, !self.isClosing else { return }
                 self.onActivateRequested?(self, optionPressed)

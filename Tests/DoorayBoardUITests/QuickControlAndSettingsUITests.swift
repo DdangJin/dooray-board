@@ -131,7 +131,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         XCTAssertEqual(panel.level, NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2))
 
         // 2x2 grid titles
-        XCTAssertEqual(panel.toggleTileTitlesForTesting, ["일시정지", "보드 표시 중", "DM·멘션 집중", "AI 요약"])
+        XCTAssertEqual(panel.toggleTileTitlesForTesting, ["일시정지", "보드 표시 중", "알림 필터", "AI 요약"])
         // Dedicated board shows displayMode + fontScale (no banner duration)
         XCTAssertEqual(panel.segmentedRowLabelsForTesting, ["표시 방식", "글자 크기"])
 
@@ -177,8 +177,23 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         XCTAssertTrue(panel.isPanelVisibleForTesting)
 
         panel.simulateTileTapForTesting(index: 2)
-        XCTAssertEqual(selectedFilters, [.dmAndMentionOnly])
+        XCTAssertEqual(selectedFilters, [.humanOnly])
         XCTAssertTrue(panel.isPanelVisibleForTesting)
+
+        var humanState = boardState
+        humanState.settings.filterMode = .humanOnly
+        panel.update(state: humanState)
+        XCTAssertEqual(panel.toggleTileTitlesForTesting, ["일시정지", "보드 표시 중", "사람 대화만", "AI 요약"])
+        panel.simulateTileTapForTesting(index: 2)
+        XCTAssertEqual(selectedFilters, [.humanOnly, .dmAndMentionOnly])
+
+        var dmOnlyState = boardState
+        dmOnlyState.settings.filterMode = .dmAndMentionOnly
+        panel.update(state: dmOnlyState)
+        XCTAssertEqual(panel.toggleTileTitlesForTesting, ["일시정지", "보드 표시 중", "DM·멘션 집중", "AI 요약"])
+        panel.simulateTileTapForTesting(index: 2)
+        XCTAssertEqual(selectedFilters, [.humanOnly, .dmAndMentionOnly, .priorityAll])
+        panel.update(state: boardState)
 
         panel.simulateTileTapForTesting(index: 3)
         XCTAssertEqual(toggledSummary, 1)
@@ -219,9 +234,13 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         // Adaptive banner mode switches segmented rows to include duration, font scale, and banner position
         var bannerState = boardState
         bannerState.settings.displayMode = .banner
+        bannerState.pausedArrivalCount = 2
         panel.update(state: bannerState)
         XCTAssertEqual(panel.segmentedRowLabelsForTesting, ["표시 방식", "표시 시간", "글자 크기", "표시 위치"])
-        XCTAssertEqual(panel.toggleTileTitlesForTesting, ["일시정지", "배너 모드", "DM·멘션 집중", "AI 요약"])
+        XCTAssertEqual(panel.toggleTileTitlesForTesting, ["일시정지", "배너 모드", "알림 필터", "AI 요약"])
+        let bannerShowBtn = collectSubviews(ofType: PillActionButton.self, in: panel.contentView!)
+            .first(where: { ($0.toolTip ?? "").contains("배너") })
+        XCTAssertNotNil(bannerShowBtn)
 
         // P1 quick jump dismisses panel
         panel.simulateHighPriorityTapForTesting(index: 0)

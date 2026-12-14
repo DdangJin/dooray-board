@@ -41,7 +41,7 @@ public final class PillActionButton: NSView {
     private let hoverAlpha: CGFloat
     private let borderAlpha: CGFloat
     private let buttonFontSize: CGFloat
-    private let buttonIconSize: CGFloat
+    private var buttonIconSize: CGFloat
     private var trackingArea: NSTrackingArea?
 
     private var isHovered = false {
@@ -50,6 +50,8 @@ public final class PillActionButton: NSView {
     private var isPressed = false {
         didSet { updateColors() }
     }
+    private var accentTintColor: NSColor?
+    private var heightConstraint: NSLayoutConstraint?
 
     public var isEnabled: Bool = true {
         didSet {
@@ -134,8 +136,10 @@ public final class PillActionButton: NSView {
             stack.addArrangedSubview(trailingImageView)
         }
 
+        let hc = heightAnchor.constraint(equalToConstant: height)
+        self.heightConstraint = hc
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: height),
+            hc,
             stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: horizontalPadding),
             stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -horizontalPadding),
             stack.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -182,6 +186,24 @@ public final class PillActionButton: NSView {
         leadingImageView.addSymbolEffect(.bounce)
     }
 
+    public func setAccentTint(_ color: NSColor?) {
+        guard accentTintColor != color else { return }
+        accentTintColor = color
+        updateColors()
+    }
+
+    public func updateHeight(_ height: CGFloat, iconSize: CGFloat) {
+        buttonIconSize = iconSize
+        heightConstraint?.constant = height
+        layer?.cornerRadius = round(height / 2)
+        if let currentImg = leadingImageView.image {
+            let cfg = NSImage.SymbolConfiguration(pointSize: iconSize, weight: .semibold)
+            leadingImageView.image = currentImg.withSymbolConfiguration(cfg) ?? currentImg
+        }
+    }
+
+    public var hasAccentTintForTesting: Bool { accentTintColor != nil }
+
     public func syncHoverFromCursor() {
         let inside = isCursorInsideVisibleRect()
         if isHovered != inside {
@@ -205,10 +227,16 @@ public final class PillActionButton: NSView {
         } else {
             bgAlpha = isHovered ? hoverAlpha : baseAlpha
         }
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(bgAlpha).cgColor
-        layer?.borderColor = NSColor.white.withAlphaComponent(
-            (isHovered || isPressed) ? min(1.0, borderAlpha + 0.16) : borderAlpha
-        ).cgColor
+        if let accentTintColor {
+            let fillAlpha = isPressed ? min(1.0, hoverAlpha + 0.14) : (isHovered ? min(1.0, hoverAlpha + 0.08) : max(0.28, baseAlpha))
+            layer?.backgroundColor = accentTintColor.withAlphaComponent(fillAlpha).cgColor
+            layer?.borderColor = accentTintColor.withAlphaComponent(min(1.0, borderAlpha + 0.25)).cgColor
+        } else {
+            layer?.backgroundColor = NSColor.white.withAlphaComponent(bgAlpha).cgColor
+            layer?.borderColor = NSColor.white.withAlphaComponent(
+                (isHovered || isPressed) ? min(1.0, borderAlpha + 0.16) : borderAlpha
+            ).cgColor
+        }
     }
 
     override public func updateTrackingAreas() {

@@ -1,4 +1,5 @@
 import AppKit
+import DoorayBoardCore
 import Foundation
 
 @MainActor
@@ -14,11 +15,20 @@ public final class BannerCardView: AccessibleCardContainerView {
     private var isBodyPressed = false
     private var swipeDeltaX: CGFloat = 0
     private var swipeDeltaY: CGFloat = 0
+    public var motionInputProvider: @MainActor () -> AccessibilityMotionInput = { AccessibilityMotionInput() }
 
     public func simulateSwipeForTesting(deltaX: CGFloat, deltaY: CGFloat) {
         if abs(deltaX) > abs(deltaY) && abs(deltaX) >= 64 {
             onDismiss?()
         }
+    }
+
+    public func applyDragVisualForTesting(deltaX: CGFloat) {
+        applyDragVisual(deltaX: deltaX)
+    }
+
+    public func resetDragVisualForTesting() {
+        resetDragVisual(animated: false)
     }
 
     override public func updateTrackingAreas() {
@@ -45,10 +55,31 @@ public final class BannerCardView: AccessibleCardContainerView {
     override public func viewDidHide() {
         super.viewDidHide()
         isBodyPressed = false
+        swipeDeltaX = 0
+        swipeDeltaY = 0
+        resetDragVisual(animated: false)
         if isCursorInside {
             isCursorInside = false
             onHoverChanged?(false)
         }
+    }
+
+    override public func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override public func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        [
+            NSAccessibilityCustomAction(name: "대화방 열기") { [weak self] in
+                self?.onActivate?(false)
+                return true
+            },
+            NSAccessibilityCustomAction(name: "닫기") { [weak self] in
+                self?.onDismiss?()
+                return true
+            },
+        ]
     }
 
     override public func accessibilityLabel() -> String? {
@@ -95,18 +126,62 @@ public final class BannerCardView: AccessibleCardContainerView {
         case .changed:
             swipeDeltaX += event.scrollingDeltaX
             swipeDeltaY += event.scrollingDeltaY
+            if abs(swipeDeltaX) > abs(swipeDeltaY) {
+                applyDragVisual(deltaX: swipeDeltaX)
+            }
         case .ended:
             if abs(swipeDeltaX) > abs(swipeDeltaY) && abs(swipeDeltaX) >= 64 {
                 NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
                 onDismiss?()
+            } else {
+                resetDragVisual(animated: true)
             }
             swipeDeltaX = 0
             swipeDeltaY = 0
         case .cancelled:
             swipeDeltaX = 0
             swipeDeltaY = 0
+            resetDragVisual(animated: true)
         default:
             break
+        }
+    }
+
+    private func applyDragVisual(deltaX: CGFloat) {
+        let clamped = max(-140.0, min(140.0, deltaX))
+        alphaValue = max(0.28, 1.0 - abs(clamped) / 140.0)
+        guard !MotionPolicy.shouldReduceMotion(input: motionInputProvider()) else { return }
+        wantsLayer = true
+        layer?.setAffineTransform(CGAffineTransform(translationX: clamped, y: 0))
+    }
+
+    private func resetDragVisual(animated: Bool) {
+        let reduceMotion = MotionPolicy.shouldReduceMotion(input: motionInputProvider())
+        let startTx = layer?.presentation()?.affineTransform().tx ?? layer?.affineTransform().tx ?? 0
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.removeAnimation(forKey: "bannerSwipeSnap")
+        layer?.setAffineTransform(.identity)
+        CATransaction.commit()
+
+        if animated && !reduceMotion && window?.isVisible == true {
+            if abs(startTx) > 0.5 {
+                let spring = CASpringAnimation(keyPath: "transform.translation.x")
+                spring.fromValue = startTx
+                spring.toValue = 0
+                spring.mass = 1.0
+                spring.stiffness = 380
+                spring.damping = 26
+                spring.duration = spring.settlingDuration
+                spring.isRemovedOnCompletion = true
+                layer?.add(spring, forKey: "bannerSwipeSnap")
+            }
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.16
+                animator().alphaValue = 1.0
+            }
+        } else {
+            alphaValue = 1.0
         }
     }
 

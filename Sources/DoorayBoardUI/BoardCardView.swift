@@ -38,6 +38,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     private var mainStackView: NSStackView?
     private var actionRowView: NSStackView?
     private var summaryBadgeLabel: NSTextField?
+    private var summaryBadgePill: NSView?
     private var summaryLabel: NSTextField?
     private var summaryStripContainer: NSView?
     private var swipeUnderlayView: NSView?
@@ -45,7 +46,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     private var swipeDismissLabel: NSTextField?
     private var swipeSnoozeLabel: NSTextField?
     private var clickableAttachmentBoxes: [ClickableAttachmentBox] = []
-    private let accentStripeView = NSView()
+    private var accentStripeView: NSView?
     private var swipeDeltaX: CGFloat = 0
     private var swipeDeltaY: CGFloat = 0
     private var swipeLockedHorizontal: Bool?
@@ -63,6 +64,18 @@ public final class BoardCardView: AccessibleCardContainerView {
     public var isExpandedForTesting: Bool { isExpanded }
     public var expandButtonForTesting: PillActionButton? { expandButton }
     public var foregroundContainerForTesting: NSView? { cardForegroundView }
+    public var hasActiveShimmerAnimationForTesting: Bool {
+        summaryBadgePill?.layer?.animation(forKey: "summaryShimmer") != nil
+    }
+    public func applySwipeOffsetForTesting(_ offset: CGFloat) {
+        applySwipeVisualOffset(offset, animated: false)
+    }
+    public func setAnimationsPaused(_ paused: Bool) {
+        if paused {
+            layer?.removeAnimation(forKey: "priorityPulse")
+            summaryBadgePill?.layer?.removeAnimation(forKey: "summaryShimmer")
+        }
+    }
     public func toggleExpandForTesting() { toggleExpanded() }
     public func simulateSwipeForTesting(deltaX: CGFloat, deltaY: CGFloat) {
         let action = SwipeTriagePolicy.evaluate(
@@ -400,34 +413,56 @@ public final class BoardCardView: AccessibleCardContainerView {
 
     private func updateAppearance() {
         let prio = card.highestPriority
-        let contrastBoost: CGFloat = motionInputProvider().increaseContrast ? 0.15 : 0
+        let motionInput = motionInputProvider()
+        let contrastBoost: CGFloat = motionInput.increaseContrast ? 0.15 : 0
         layer?.borderWidth = baseBorderWidth()
+        let tintColor: NSColor?
+        let tintWeight: CGFloat
         switch prio {
         case .mention:
             layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(isHovered ? 0.22 : 0.13).cgColor
             layer?.borderColor = NSColor.systemOrange.withAlphaComponent(min(1.0, (isHovered ? 0.95 : 0.85) + contrastBoost)).cgColor
+            tintColor = .systemOrange
+            tintWeight = isHovered ? 0.20 : 0.13
         case .dm:
             layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(isHovered ? 0.20 : 0.12).cgColor
             layer?.borderColor = NSColor.systemBlue.withAlphaComponent(min(1.0, (isHovered ? 0.95 : 0.82) + contrastBoost)).cgColor
+            tintColor = .systemBlue
+            tintWeight = isHovered ? 0.18 : 0.12
         case .group:
             if card.isPinned {
                 layer?.backgroundColor = NSColor.systemYellow.withAlphaComponent(isHovered ? 0.14 : 0.08).cgColor
                 layer?.borderColor = NSColor.systemYellow.withAlphaComponent(min(1.0, (isHovered ? 0.85 : 0.58) + contrastBoost)).cgColor
+                tintColor = .systemYellow
+                tintWeight = isHovered ? 0.14 : 0.08
             } else if isHighlighted {
                 layer?.backgroundColor = BoardColors.textWhite(alpha: isHovered ? 0.15 : 0.10).cgColor
                 layer?.borderColor = BoardColors.textWhite(alpha: min(1.0, (isHovered ? 0.42 : 0.30) + contrastBoost)).cgColor
+                tintColor = .white
+                tintWeight = isHovered ? 0.10 : 0.06
             } else {
                 layer?.backgroundColor = BoardColors.textWhite(alpha: isHovered ? 0.12 : 0.08).cgColor
                 layer?.borderColor = BoardColors.textWhite(alpha: min(1.0, (isHovered ? 0.26 : 0.15) + contrastBoost)).cgColor
+                tintColor = .white
+                tintWeight = isHovered ? 0.08 : 0.04
             }
         case .bot:
             if card.isPinned {
                 layer?.backgroundColor = NSColor.systemYellow.withAlphaComponent(isHovered ? 0.12 : 0.065).cgColor
                 layer?.borderColor = NSColor.systemYellow.withAlphaComponent(min(1.0, (isHovered ? 0.80 : 0.52) + contrastBoost)).cgColor
+                tintColor = .systemYellow
+                tintWeight = isHovered ? 0.12 : 0.07
             } else {
                 layer?.backgroundColor = BoardColors.textWhite(alpha: isHovered ? 0.09 : 0.045).cgColor
                 layer?.borderColor = BoardColors.textWhite(alpha: min(1.0, (isHovered ? 0.18 : 0.09) + contrastBoost)).cgColor
+                tintColor = .white
+                tintWeight = isHovered ? 0.06 : 0.03
             }
+        }
+        if let cardForegroundView {
+            let baseFill = NSColor(calibratedWhite: 0.11, alpha: motionInput.reduceTransparency ? 0.96 : 0.88)
+            let resolvedFill = tintColor.flatMap { baseFill.blended(withFraction: tintWeight, of: $0) } ?? baseFill
+            cardForegroundView.layer?.backgroundColor = resolvedFill.cgColor
         }
     }
 
@@ -447,12 +482,14 @@ public final class BoardCardView: AccessibleCardContainerView {
         mainStackView = nil
         actionRowView = nil
         summaryBadgeLabel = nil
+        summaryBadgePill = nil
         summaryLabel = nil
         summaryStripContainer = nil
         swipeUnderlayView = nil
         cardForegroundView = nil
         swipeDismissLabel = nil
         swipeSnoozeLabel = nil
+        accentStripeView = nil
         for subview in subviews {
             subview.removeFromSuperview()
         }
@@ -493,8 +530,12 @@ public final class BoardCardView: AccessibleCardContainerView {
         let foreground = NSView()
         foreground.translatesAutoresizingMaskIntoConstraints = false
         foreground.wantsLayer = true
+        foreground.layer?.cornerRadius = 14
+        foreground.layer?.cornerCurve = .continuous
+        foreground.layer?.masksToBounds = true
         addSubview(foreground)
         self.cardForegroundView = foreground
+        updateAppearance()
 
         NSLayoutConstraint.activate([
             underlay.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -519,15 +560,17 @@ public final class BoardCardView: AccessibleCardContainerView {
         case .group, .bot: stripeColor = card.isPinned ? NSColor.systemYellow : nil
         }
         if let stripeColor {
-            accentStripeView.translatesAutoresizingMaskIntoConstraints = false
-            accentStripeView.wantsLayer = true
-            accentStripeView.layer?.backgroundColor = stripeColor.withAlphaComponent(0.92).cgColor
-            foreground.addSubview(accentStripeView)
+            let stripe = NSView()
+            stripe.translatesAutoresizingMaskIntoConstraints = false
+            stripe.wantsLayer = true
+            stripe.layer?.backgroundColor = stripeColor.withAlphaComponent(0.92).cgColor
+            foreground.addSubview(stripe)
+            self.accentStripeView = stripe
             NSLayoutConstraint.activate([
-                accentStripeView.leadingAnchor.constraint(equalTo: foreground.leadingAnchor),
-                accentStripeView.topAnchor.constraint(equalTo: foreground.topAnchor),
-                accentStripeView.bottomAnchor.constraint(equalTo: foreground.bottomAnchor),
-                accentStripeView.widthAnchor.constraint(equalToConstant: 3.5),
+                stripe.leadingAnchor.constraint(equalTo: foreground.leadingAnchor),
+                stripe.topAnchor.constraint(equalTo: foreground.topAnchor),
+                stripe.bottomAnchor.constraint(equalTo: foreground.bottomAnchor),
+                stripe.widthAnchor.constraint(equalToConstant: 3.5),
             ])
         }
 
@@ -715,6 +758,7 @@ public final class BoardCardView: AccessibleCardContainerView {
             scrollView.autohidesScrollers = true
             scrollView.borderType = .noBorder
             scrollView.documentView = docContainer
+            scrollView.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .vertical)
             scrollView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
             let minHeightConstraint = scrollView.heightAnchor.constraint(greaterThanOrEqualToConstant: 60)
             minHeightConstraint.priority = .defaultHigh
@@ -876,11 +920,14 @@ public final class BoardCardView: AccessibleCardContainerView {
         foreground.addSubview(actionRow)
 
         let bottomPad = max(10, pad - 6)
+        let mainBottomConstraint = expandedScrollView != nil
+            ? mainStack.bottomAnchor.constraint(equalTo: actionRow.topAnchor, constant: -8)
+            : mainStack.bottomAnchor.constraint(lessThanOrEqualTo: actionRow.topAnchor, constant: -8)
         NSLayoutConstraint.activate([
             mainStack.leadingAnchor.constraint(equalTo: foreground.leadingAnchor, constant: pad),
             mainStack.trailingAnchor.constraint(equalTo: foreground.trailingAnchor, constant: -pad),
             mainStack.topAnchor.constraint(equalTo: foreground.topAnchor, constant: pad),
-            mainStack.bottomAnchor.constraint(lessThanOrEqualTo: actionRow.topAnchor, constant: -8),
+            mainBottomConstraint,
             topRow.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
 
             actionRow.leadingAnchor.constraint(equalTo: foreground.leadingAnchor, constant: pad),
@@ -890,9 +937,6 @@ public final class BoardCardView: AccessibleCardContainerView {
 
         for subview in verticalViews where subview !== topRow && subview !== expandControl {
             subview.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
-        }
-        if let expandedScrollView {
-            expandedScrollView.bottomAnchor.constraint(lessThanOrEqualTo: actionRow.topAnchor, constant: -8).isActive = true
         }
     }
 
@@ -928,6 +972,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         badgeLabel.setContentHuggingPriority(.required, for: .horizontal)
         badgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         self.summaryBadgeLabel = badgeLabel
+        self.summaryBadgePill = badgePill
         badgePill.addSubview(badgeLabel)
         NSLayoutConstraint.activate([
             badgeLabel.leadingAnchor.constraint(equalTo: badgePill.leadingAnchor, constant: 6),
@@ -1226,6 +1271,12 @@ public final class BoardCardView: AccessibleCardContainerView {
     override public func viewDidHide() {
         super.viewDidHide()
         isHovered = false
+        isBodyPressed = false
+        swipeDeltaX = 0
+        swipeDeltaY = 0
+        swipeLockedHorizontal = nil
+        swipeThresholdHapticFired = false
+        applySwipeVisualOffset(0, animated: false)
     }
 
     override public func resetCursorRects() {
@@ -1384,11 +1435,32 @@ public final class BoardCardView: AccessibleCardContainerView {
         let reduceMotion = MotionPolicy.shouldReduceMotion(input: motionInputProvider())
         let targetView = cardForegroundView ?? mainStackView
         if offset == 0 {
-            if animated && !reduceMotion && window?.isVisible == true {
+            if animated && !reduceMotion && window?.isVisible == true, let targetView {
+                let startTx = targetView.layer?.presentation()?.affineTransform().tx
+                    ?? targetView.layer?.affineTransform().tx
+                    ?? 0
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                targetView.layer?.removeAnimation(forKey: "swipeSnap")
+                targetView.layer?.setAffineTransform(.identity)
+                CATransaction.commit()
+
+                if abs(startTx) > 0.5 {
+                    let spring = CASpringAnimation(keyPath: "transform.translation.x")
+                    spring.fromValue = startTx
+                    spring.toValue = 0
+                    spring.mass = 1.0
+                    spring.stiffness = 380
+                    spring.damping = 26
+                    spring.initialVelocity = 0
+                    spring.duration = spring.settlingDuration
+                    spring.isRemovedOnCompletion = true
+                    targetView.layer?.add(spring, forKey: "swipeSnap")
+                }
+
                 NSAnimationContext.runAnimationGroup({ ctx in
                     ctx.duration = 0.18
                     ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                    targetView?.animator().layer?.setAffineTransform(.identity)
                     swipeDismissLabel?.animator().alphaValue = 0
                     swipeSnoozeLabel?.animator().alphaValue = 0
                 }, completionHandler: { [weak self] in
@@ -1397,6 +1469,7 @@ public final class BoardCardView: AccessibleCardContainerView {
                     }
                 })
             } else {
+                targetView?.layer?.removeAnimation(forKey: "swipeSnap")
                 targetView?.layer?.setAffineTransform(.identity)
                 swipeUnderlayView?.isHidden = true
                 swipeDismissLabel?.alphaValue = 0

@@ -86,11 +86,17 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     }
 
     public func apply(_ effects: [BoardEffect]) {
-        for effect in effects {
+        let lastRenderIdx = effects.lastIndex {
+            if case .renderBoard = $0 { return true }
+            return false
+        }
+        for (idx, effect) in effects.enumerated() {
             switch effect {
             case .renderBoard(let snapshot):
                 latestSnapshot = snapshot
-                renderBoardIfEligible(snapshot)
+                if idx == lastRenderIdx {
+                    renderBoardIfEligible(snapshot)
+                }
 
             case .showBanner(let notification):
                 showBanner(notification)
