@@ -98,7 +98,7 @@ extension BoardEngine {
         } else if let liveMember = readSyncWatcher?.lookupChannelId(forTitle: "Dooray! News") {
             memberId = liveMember
         } else {
-            memberId = settings.cachedTitleToChannelId["Dooray! News"]
+            memberId = ChannelTitleMatcher.lookupChannelId(forTitle: "Dooray! News", in: settings.cachedTitleToChannelId)
         }
 
         return ActivationContext(
@@ -383,6 +383,9 @@ extension BoardEngine {
                 return false
             }
             let isVIP = initialSettings.isVIPChannel(title: item.title)
+            if isNotificationMutedByKeywordLocked(item, settings: initialSettings, isVIP: isVIP) {
+                return false
+            }
             if !isVIP && !initialSettings.filterMode.allows(item.priority) {
                 return false
             }

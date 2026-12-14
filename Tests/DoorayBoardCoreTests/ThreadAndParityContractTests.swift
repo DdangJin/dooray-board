@@ -1,0 +1,541 @@
+import DoorayBoardCore
+import Foundation
+import Testing
+
+private struct ContractDeepLinkResolver: DeepLinkResolverPort {
+    let apiHost: String?
+    func buildChannelURL(channelId: String?, memberId: String?) -> URL? {
+        guard let apiHost, let channelId, DeepLinkValidator.isStrictAsciiDigits(channelId) else { return nil }
+        var urlStr = "dooray-messenger-pubo://\(apiHost)/messenger/channel/\(channelId)"
+        if let memberId, !memberId.isEmpty {
+            urlStr += "?memberId=\(memberId)"
+        }
+        return URL(string: urlStr)
+    }
+}
+
+private final class ContractWorkspace: @unchecked Sendable, WorkspacePort {
+    var openedURLs: [URL] = []
+    func isDoorayMessengerRunning() -> Bool { true }
+    func activateDoorayMessenger() {}
+    func openURL(_ url: URL) -> Bool {
+        openedURLs.append(url)
+        return true
+    }
+    func accessibilityMotionInput() -> AccessibilityMotionInput { AccessibilityMotionInput() }
+    func playHighPrioritySound() {}
+}
+
+@Suite("Thread & Core Parity Contract Tests")
+struct ThreadAndParityContractTests {
+    private func makeHarness(
+        settings: SettingsSnapshot = SettingsSnapshot(),
+        startNow: Date = Date(timeIntervalSince1970: 1_800_000_000),
+        workspace: ContractWorkspace = ContractWorkspace(),
+        deepLinkResolver: (any DeepLinkResolverPort)? = nil
+    ) -> (
+        engine: BoardEngine,
+        clock: FakeClock,
+        cal: FakeCalendar,
+        store: InMemorySettingsStore,
+        scheduler: FakeScheduler,
+        workspace: ContractWorkspace
+    ) {
+        let clock = FakeClock(initialDate: startNow)
+        let cal = FakeCalendar()
+        let store = InMemorySettingsStore(initial: settings)
+        let scheduler = FakeScheduler(clock: clock)
+        let engine = BoardEngine(
+            clock: clock,
+            calendar: cal,
+            settingsStore: store,
+            scheduler: scheduler,
+            deepLinkResolver: deepLinkResolver,
+            workspace: workspace,
+            readSyncWatcher: nil,
+            logger: StubLogger()
+        )
+        return (engine, clock, cal, store, scheduler, workspace)
+    }
+
+    private func makeMsg(
+        id: UUID = UUID(),
+        recId: Int64,
+        title: String,
+        subtitle: String? = nil,
+        body: String,
+        sender: String? = nil,
+        cleanBody: String? = nil,
+        priority: PriorityTier = .group,
+        deliveredDate: Date,
+        isTest: Bool = false,
+        channelId: String? = nil
+    ) -> DoorayNotification {
+        DoorayNotification(
+            id: id,
+            recId: recId,
+            title: title,
+            subtitle: subtitle,
+            body: body,
+            sender: sender,
+            cleanBody: cleanBody ?? body,
+            priority: priority,
+            deliveredDate: deliveredDate,
+            isTest: isTest,
+            channelId: channelId
+        )
+    }
+
+    @Test("Parent-room permanent and temporary mute inherit to child threads and undo restores both")
+    func parentRoomMuteAndTempMuteInheritToThreads() {
+        let h = makeHarness()
+        let now = h.clock.now()
+        let parentRoom = "[팀] 백엔드"
+        let threadTitle = "[팀] 백엔드 | 배포 이슈"
+        let siblingThreadTitle = "[팀] 백엔드 | 장애 대응"
+        let unrelatedTitle = "[팀] 프론트"
+
+        let parentMsg = makeMsg(
+            recId: 1,
+            title: parentRoom,
+            body: "박리드: 배포 확인",
+            sender: "박리드",
+            cleanBody: "배포 확인",
+            priority: .group,
+            deliveredDate: now,
+            channelId: "100"
+        )
+        let childThreadMsg = makeMsg(
+            recId: 0,
+            title: threadTitle,
+            body: "김개발: 패치 완료",
+            sender: "김개발",
+            cleanBody: "패치 완료",
+            priority: .group,
+            deliveredDate: now.addingTimeInterval(1),
+            channelId: "9001"
+        )
+        let otherRoomMsg = makeMsg(
+            recId: 2,
+            title: unrelatedTitle,
+            body: "이디자인: 시안 공유",
+            sender: "이디자인",
+            cleanBody: "시안 공유",
+            priority: .group,
+            deliveredDate: now.addingTimeInterval(2),
+            channelId: "200"
+        )
+        _ = h.engine.showBatch([parentMsg, childThreadMsg, otherRoomMsg], bypassFilter: false)
+        #expect(h.engine.snapshot.cards.count == 3)
+
+        // Permanent hide on parent room removes BOTH parent and child thread cards
+        _ = h.engine.hideChannel(title: parentRoom)
+        #expect(h.engine.snapshot.cards.map(\.title) == [unrelatedTitle])
+        #expect(h.store.load().isChannelMuted(threadTitle, at: now))
+
+        // New child thread reply arrives from sibling thread under same parent -> blocked
+        let blockedSibling = makeMsg(
+            recId: 0,
+            title: siblingThreadTitle,
+            body: "최테스터: 확인",
+            sender: "최테스터",
+            cleanBody: "확인",
+            priority: .group,
+            deliveredDate: now.addingTimeInterval(3),
+            channelId: "9002"
+        )
+        _ = h.engine.showBatch([blockedSibling], bypassFilter: false)
+        #expect(h.engine.snapshot.cards.map(\.title) == [unrelatedTitle])
+
+        // Undo mute on parent room restores both parent and child thread cards
+        _ = h.engine.undoMuteChannel(title: parentRoom)
+        let restoredTitles = Set(h.engine.snapshot.cards.map(\.title))
+        #expect(restoredTitles.contains(parentRoom))
+        #expect(restoredTitles.contains(threadTitle))
+
+        // Temporary mute on parent room also removes & blocks child thread, then undo restores both
+        _ = h.engine.muteChannelTemporarily(title: parentRoom, duration: 3600)
+        #expect(h.engine.snapshot.cards.map(\.title) == [unrelatedTitle])
+        #expect(h.store.load().isChannelMuted(siblingThreadTitle, at: now.addingTimeInterval(10)))
+        _ = h.engine.undoTemporaryMuteChannel(title: parentRoom)
+        #expect(Set(h.engine.snapshot.cards.map(\.title)).contains(threadTitle))
+
+        // Muting ONLY a specific thread leaves parent room and sibling thread unmuted
+        _ = h.engine.hideChannel(title: threadTitle)
+        #expect(h.store.load().isChannelMuted(threadTitle, at: now))
+        #expect(!h.store.load().isChannelMuted(parentRoom, at: now))
+        #expect(!h.store.load().isChannelMuted(siblingThreadTitle, at: now))
+    }
+
+    @Test("Parent-room VIP propagates to child thread cards, passes dmAndMentionOnly, and survives auto-expire")
+    func parentRoomVIPInheritsToThreads() {
+        let h = makeHarness(
+            settings: SettingsSnapshot(
+                filterMode: .dmAndMentionOnly,
+                autoExpireOption: .hour1,
+                keepHighPriorityOnAutoExpire: true,
+                vipChannelTitles: ["[팀] 백엔드"]
+            )
+        )
+        let now = h.clock.now()
+        let threadReply = makeMsg(
+            recId: 0,
+            title: "[팀] 백엔드 | 긴급 핫픽스",
+            body: "김개발: 롤백 준비",
+            sender: "김개발",
+            cleanBody: "롤백 준비",
+            priority: .group,
+            deliveredDate: now,
+            channelId: "9100"
+        )
+        _ = h.engine.showBatch([threadReply], bypassFilter: false)
+        #expect(h.engine.snapshot.cards.count == 1)
+        #expect(h.engine.snapshot.cards.first?.isVIP == true)
+
+        // Advance past auto-expire (2 hours): VIP child thread card must survive
+        h.clock.advance(by: 7200)
+        _ = h.engine.pruneExpiredNotifications()
+        #expect(h.engine.snapshot.cards.count == 1)
+
+        // Toggling parent VIP off updates child thread card live and prunes under dmAndMentionOnly
+        _ = h.engine.toggleVIPChannel(title: "[팀] 백엔드")
+        #expect(h.engine.snapshot.cards.isEmpty)
+    }
+
+    @Test("Dual-source thread arrivals (recId == 0 then OS recId > 0) merge without duplicating card, message, or recent history")
+    func dualSourceThreadDeduplication() {
+        let h = makeHarness()
+        let now = h.clock.now()
+        let threadTitle = "[팀] 플랫폼 | 배포 점검"
+
+        let fromThreadWatcher = makeMsg(
+            recId: 0,
+            title: threadTitle,
+            body: "김개발: 확인했습니다",
+            sender: "김개발",
+            cleanBody: "확인했습니다",
+            priority: .group,
+            deliveredDate: now,
+            channelId: "9200"
+        )
+        _ = h.engine.showBatch([fromThreadWatcher], bypassFilter: false)
+        #expect(h.engine.snapshot.cards.count == 1)
+        #expect(h.engine.snapshot.cards[0].messages.count == 1)
+
+        // 2s later, OS usernoted notification arrives with recId > 0 and potentially nil channelId
+        let fromUserNoted = makeMsg(
+            recId: 501,
+            title: threadTitle,
+            body: "김개발: 확인했습니다",
+            sender: "김개발",
+            cleanBody: "확인했습니다",
+            priority: .group,
+            deliveredDate: now.addingTimeInterval(2.0),
+            channelId: nil
+        )
+        _ = h.engine.showBatch([fromUserNoted], bypassFilter: false)
+        #expect(h.engine.snapshot.cards.count == 1)
+        #expect(h.engine.snapshot.cards[0].messages.count == 1)
+        #expect(h.engine.snapshot.cards[0].messages[0].recId == 501)
+
+        // mergedRecentCandidatesLocked must also deduplicate OS fallback vs thread-watcher recent notification
+        let merged = h.engine.recentHistory(fallbackCandidates: [fromUserNoted, fromThreadWatcher])
+        let threadRecents = merged.filter { $0.title == threadTitle }
+        #expect(threadRecents.count == 1)
+    }
+
+    @Test("Custom Quiet Hours with weekdaysOnly daytime window emits Sat 00:00 and Mon 00:00 weekend boundaries")
+    func customQuietHoursWeekdaysDaytimeTransitions() {
+        let cal = FakeCalendar().calendar
+        // Friday 2026-11-27 14:00 KST (weekday 6)
+        let fridayAfternoon = cal.date(from: DateComponents(
+            timeZone: cal.timeZone, year: 2026, month: 11, day: 27, hour: 14, minute: 0
+        ))!
+        let nextFromFri = QuietHoursOption.custom.nextTransitionDate(
+            after: fridayAfternoon,
+            calendar: cal,
+            customStartMinute: 12 * 60,
+            customEndMinute: 13 * 60,
+            customWeekdaysOnly: true
+        )
+        let satMidnight = cal.date(from: DateComponents(
+            timeZone: cal.timeZone, year: 2026, month: 11, day: 28, hour: 0, minute: 0, second: 1
+        ))!
+        let isFriQuiet = QuietHoursOption.custom.isQuiet(
+            at: fridayAfternoon,
+            calendar: cal,
+            customStartMinute: 12 * 60,
+            customEndMinute: 13 * 60,
+            customWeekdaysOnly: true
+        )
+        let isSatQuiet = QuietHoursOption.custom.isQuiet(
+            at: satMidnight,
+            calendar: cal,
+            customStartMinute: 12 * 60,
+            customEndMinute: 13 * 60,
+            customWeekdaysOnly: true
+        )
+        #expect(!isFriQuiet)
+        #expect(isSatQuiet)
+        #expect(nextFromFri == satMidnight)
+
+        // From Saturday 10:00 (isQuiet = true), next transition must be Monday 00:00:01 (isQuiet = false)
+        let satMorning = cal.date(from: DateComponents(
+            timeZone: cal.timeZone, year: 2026, month: 11, day: 28, hour: 10, minute: 0
+        ))!
+        let monMidnight = cal.date(from: DateComponents(
+            timeZone: cal.timeZone, year: 2026, month: 11, day: 30, hour: 0, minute: 0, second: 1
+        ))!
+        let nextFromSat = QuietHoursOption.custom.nextTransitionDate(
+            after: satMorning,
+            calendar: cal,
+            customStartMinute: 12 * 60,
+            customEndMinute: 13 * 60,
+            customWeekdaysOnly: true
+        )
+        #expect(nextFromSat == monMidnight)
+    }
+
+    @Test("mutedKeywords immediately prunes existing cards in priorityAll, evaluates on WAPI attachment, and filters paused catch-up & recent history")
+    func mutedKeywordsFullParity() {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll))
+        let now = h.clock.now()
+
+        let noisyMsg = makeMsg(
+            recId: 10,
+            title: "[알림] CI 채널",
+            body: "빌드봇: [광고] 정기 점검 안내",
+            sender: "빌드봇",
+            cleanBody: "[광고] 정기 점검 안내",
+            priority: .group,
+            deliveredDate: now,
+            channelId: "300"
+        )
+        let mentionOverrideMsg = makeMsg(
+            recId: 11,
+            title: "[팀] 백엔드",
+            body: "박리드: [광고] @김개발 확인 필요",
+            sender: "박리드",
+            cleanBody: "[광고] @김개발 확인 필요",
+            priority: .mention,
+            deliveredDate: now.addingTimeInterval(1),
+            channelId: "301"
+        )
+        _ = h.engine.showBatch([noisyMsg, mentionOverrideMsg], bypassFilter: false)
+        #expect(h.engine.snapshot.cards.count == 2)
+
+        // Updating mutedKeywords in Settings must prune noisyMsg immediately even in .priorityAll, while preserving .mention
+        h.store.update { $0.mutedKeywords = ["[광고]"] }
+        _ = h.engine.applyFilterChanges()
+        #expect(h.engine.snapshot.cards.map(\.channelId) == ["301"])
+
+        // Attachment-delivered keyword on a new group message prunes the card cleanly
+        let attCandidate = makeMsg(
+            recId: 12,
+            title: "[팀] 디자인",
+            body: "새 게시물",
+            sender: nil,
+            cleanBody: "새 게시물",
+            priority: .group,
+            deliveredDate: now.addingTimeInterval(2),
+            channelId: "302"
+        )
+        _ = h.engine.showBatch([attCandidate], bypassFilter: false)
+        #expect(h.engine.snapshot.cards.contains(where: { $0.channelId == "302" }))
+        _ = h.engine.applyAttachment(
+            notificationId: attCandidate.id,
+            attachment: NotificationAttachment(title: "[광고] 프로모션", text: "상세 내용", titleLink: nil, colorHex: nil)
+        )
+        #expect(!h.engine.snapshot.cards.contains(where: { $0.channelId == "302" }))
+
+        // Recent history excludes muted keyword item once mutedKeywords updated
+        let recents = h.engine.recentHistory(fallbackCandidates: [noisyMsg])
+        #expect(!recents.contains(where: { $0.title == "[알림] CI 채널" }))
+
+        // Paused arrival recorded BEFORE keyword added, then openPausedArrivals AFTER keyword added must filter it
+        h.store.update {
+            $0.mutedKeywords = []
+            $0.isPaused = true
+        }
+        let pausedMsg = makeMsg(
+            recId: 13,
+            title: "[팀] 공지",
+            body: "이디자인: [스팸성] 안내",
+            sender: "이디자인",
+            cleanBody: "[스팸성] 안내",
+            priority: .group,
+            deliveredDate: now.addingTimeInterval(3),
+            channelId: "303"
+        )
+        _ = h.engine.showBatch([pausedMsg], bypassFilter: false)
+        h.store.update {
+            $0.isPaused = false
+            $0.mutedKeywords = ["[스팸성]"]
+        }
+        _ = h.engine.openPausedArrivals()
+        #expect(!h.engine.snapshot.cards.contains(where: { $0.channelId == "303" }))
+    }
+
+    @Test("Waking snoozed card in banner mode does not leak card into board cards when dismissed")
+    func bannerModeSnoozeWakeDoesNotLeakIntoBoardCards() {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let now = h.clock.now()
+        let msg = makeMsg(
+            recId: 20,
+            title: "이디자인",
+            body: "확인 부탁",
+            sender: "이디자인",
+            cleanBody: "확인 부탁",
+            priority: .dm,
+            deliveredDate: now,
+            channelId: "400"
+        )
+        _ = h.engine.showBatch([msg], bypassFilter: false)
+        let snoozeEffects = h.engine.snoozeCard(cardId: msg.id, duration: 1800)
+        #expect(snoozeEffects.contains(.dismissBanner(msg.id)))
+        let snoozedId = h.engine.snapshot.snoozedCards[0].id
+
+        h.clock.advance(by: 1801)
+        let wakeEffects = h.engine.wakeDueSnoozedCards()
+        #expect(wakeEffects.contains(.showBanner(msg)))
+        _ = h.engine.dismissBanner(notificationId: msg.id)
+        _ = h.engine.setDisplayMode(.dedicatedBoard)
+        #expect(h.engine.snapshot.cards.isEmpty)
+
+        // Manual wakeSnoozedCard in banner mode + dismissBanner also leaves board cards empty
+        _ = h.engine.setDisplayMode(.banner)
+        _ = h.engine.showBatch([msg], bypassFilter: false)
+        _ = h.engine.snoozeCard(cardId: msg.id, duration: 600)
+        let manualWakeId = h.engine.snapshot.snoozedCards.first?.id ?? snoozedId
+        let manualWakeEffects = h.engine.wakeSnoozedCard(cardId: manualWakeId)
+        #expect(manualWakeEffects.contains(.showBanner(msg)))
+        _ = h.engine.dismissBanner(notificationId: msg.id)
+        _ = h.engine.setDisplayMode(.dedicatedBoard)
+        #expect(h.engine.snapshot.cards.isEmpty)
+    }
+
+    @Test("Banner-mode broadcast-bot downgrade preserves VIP rooms; dismissAll clears pending enrichment; thread bot omits redundant enrich; multi-tenant Dooray! News resolves memberId")
+    func remainingCoreEdgeCasesParity() {
+        // 1. Broadcast-bot downgrade in .banner mode honors VIP
+        let h = makeHarness(settings: SettingsSnapshot(
+            displayMode: .banner,
+            filterMode: .humanOnly,
+            vipChannelTitles: ["장애 알림방"]
+        ))
+        let now = h.clock.now()
+        let first = makeMsg(
+            recId: 30,
+            title: "장애 알림방",
+            body: "[배포] v1.0 완료",
+            sender: nil,
+            cleanBody: "[배포] v1.0 완료",
+            priority: .dm,
+            deliveredDate: now,
+            channelId: "500"
+        )
+        let second = makeMsg(
+            recId: 31,
+            title: "장애 알림방",
+            body: "[경고] 디스크 90%",
+            sender: nil,
+            cleanBody: "[경고] 디스크 90%",
+            priority: .dm,
+            deliveredDate: now.addingTimeInterval(1),
+            channelId: "500"
+        )
+        _ = h.engine.showBatch([first], bypassFilter: false)
+        let secondEffects = h.engine.showBatch([second], bypassFilter: false)
+        #expect(!secondEffects.contains(.dismissBanner(first.id)))
+        #expect(secondEffects.contains(where: { if case .showBanner(let n) = $0 { return n.id == second.id }; return false }))
+
+        // 2. dismissAll clears pendingFilteredForEnrichment so late attachment cannot resurrect card
+        h.store.update {
+            $0.displayMode = .dedicatedBoard
+            $0.filterMode = .dmAndMentionOnly
+            $0.mentionKeywords = ["@김개발"]
+        }
+        let filteredBot = makeMsg(
+            recId: 32,
+            title: "Dooray! News",
+            body: "새 댓글",
+            sender: nil,
+            cleanBody: "새 댓글",
+            priority: .bot,
+            deliveredDate: now.addingTimeInterval(2),
+            channelId: "501"
+        )
+        _ = h.engine.showBatch([filteredBot], bypassFilter: false)
+        _ = h.engine.dismissAll()
+        let (appliedAfterClear, _) = h.engine.applyAttachment(
+            notificationId: filteredBot.id,
+            attachment: NotificationAttachment(title: "업무", text: "@김개발 확인", titleLink: nil, colorHex: nil)
+        )
+        #expect(!appliedAfterClear)
+        #expect(h.engine.snapshot.cards.isEmpty)
+
+        // 3. Thread WAPI bot reply (recId == 0 && isThread && attachment == nil) does not request redundant enrichment
+        h.store.update { $0.filterMode = .priorityAll }
+        let threadBot = makeMsg(
+            recId: 0,
+            title: "[팀] 개발 | CI 알람",
+            body: "Deploy Bot: Success",
+            sender: "Deploy Bot",
+            cleanBody: "Success",
+            priority: .bot,
+            deliveredDate: now.addingTimeInterval(3),
+            channelId: "9500"
+        )
+        let threadEffects = h.engine.showBatch([threadBot], bypassFilter: false)
+        let requestedThreadEnrich = threadEffects.contains {
+            if case .requestAttachmentEnrichment(let n, _) = $0 { return n.id == threadBot.id }
+            return false
+        }
+        #expect(!requestedThreadEnrich)
+
+        // 4. Multi-tenant '[TENANT] Dooray! News' fallback resolves memberId for deep link
+        let resolver = ContractDeepLinkResolver(apiHost: "example.dooray.com")
+        let hMT = makeHarness(
+            settings: SettingsSnapshot(
+                cachedTitleToChannelId: ["[TENANT] Dooray! News": "777888"],
+                useDeepLinkOnCardClick: true
+            ),
+            deepLinkResolver: resolver
+        )
+        let cardMsg = makeMsg(
+            recId: 40,
+            title: "이디자인",
+            body: "링크 테스트",
+            sender: "이디자인",
+            cleanBody: "링크 테스트",
+            priority: .dm,
+            deliveredDate: now,
+            channelId: "888999"
+        )
+        _ = hMT.engine.showBatch([cardMsg], bypassFilter: false)
+        let cardId = hMT.engine.snapshot.cards[0].id
+        let activateEffects = hMT.engine.activateCard(cardId: cardId, optionPressed: false)
+        let openedURL = activateEffects.compactMap { effect -> URL? in
+            if case .executeActivation(.openDeepLink(let url)) = effect { return url }
+            return nil
+        }.first
+        #expect(openedURL?.absoluteString.contains("memberId=777888") == true)
+
+        // 5. Paused showBatch records pausedArrivalCount & summary cleanly without spurious effects
+        hMT.store.update { $0.isPaused = true }
+        let pausedEffects = hMT.engine.showBatch([
+            makeMsg(
+                recId: 41,
+                title: "이디자인",
+                body: "일시정지 도착",
+                sender: "이디자인",
+                cleanBody: "일시정지 도착",
+                priority: .dm,
+                deliveredDate: now.addingTimeInterval(5),
+                channelId: "888999"
+            )
+        ], bypassFilter: false)
+        #expect(pausedEffects.isEmpty)
+        #expect(hMT.engine.snapshot.pausedArrivalCount == 1)
+        #expect(hMT.engine.snapshot.pausedCatchUpSummary?.contains("1건") == true)
+    }
+}

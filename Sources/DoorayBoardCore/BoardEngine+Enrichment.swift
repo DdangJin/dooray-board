@@ -138,12 +138,38 @@ extension BoardEngine {
                     mentionsUser: mentionsUser
                 )
                 let updatedMsg = _snapshot.cards[cIdx].messages[mIdx]
+                let cardId = _snapshot.cards[cIdx].id
+                var effects: [BoardEffect] = []
+                let cardIsVIP = _snapshot.cards[cIdx].isVIP || settings.isVIPChannel(title: _snapshot.cards[cIdx].title)
+                if !_snapshot.cards[cIdx].isPinned
+                    && isNotificationMutedByKeywordLocked(updatedMsg, settings: settings, isVIP: cardIsVIP) {
+                    let beforeCard = _snapshot.cards[cIdx]
+                    cancelInFlightSummaryIfNeededLocked(for: beforeCard, to: &effects)
+                    _snapshot.cards[cIdx].messages.remove(at: mIdx)
+                    _snapshot.cards[cIdx].summaryText = nil
+                    _snapshot.cards[cIdx].summaryActionTag = nil
+                    _snapshot.cards[cIdx].isSummarizing = false
+                    _snapshot.cards[cIdx].overflowMessageCount = 0
+                    if _snapshot.cards[cIdx].messages.isEmpty {
+                        _snapshot.cards.remove(at: cIdx)
+                        autoExpireGraceByCardId.removeValue(forKey: cardId)
+                    }
+                    if bannerNotifications.contains(where: { $0.id == notificationId }) {
+                        bannerNotifications.removeAll { $0.id == notificationId }
+                        effects.append(.dismissBanner(notificationId))
+                    }
+                    sortAndCapCardsLocked(effects: &effects)
+                    effects.append(.notifyActiveCountChanged(visibleCountLocked))
+                    if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
+                        syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
+                        effects.append(.renderBoard(_snapshot))
+                    }
+                    return (true, effects)
+                }
                 if let bIdx = bannerNotifications.firstIndex(where: { $0.id == notificationId }) {
                     bannerNotifications[bIdx] = updatedMsg
                 }
                 let isTest = updatedMsg.isTest
-                let cardId = _snapshot.cards[cIdx].id
-                var effects: [BoardEffect] = []
                 let afterPriority = _snapshot.cards[cIdx].highestPriority
                 if afterPriority != beforePriority {
                     sortAndCapCardsLocked(effects: &effects)
@@ -184,6 +210,17 @@ extension BoardEngine {
                 let isTest = promotedMsg.isTest
 
                 var effects: [BoardEffect] = []
+                let cardIsVIP = _snapshot.snoozedCards[sIdx].card.isVIP || settings.isVIPChannel(title: _snapshot.snoozedCards[sIdx].card.title)
+                if !_snapshot.snoozedCards[sIdx].card.isPinned
+                    && isNotificationMutedByKeywordLocked(promotedMsg, settings: settings, isVIP: cardIsVIP) {
+                    _snapshot.snoozedCards[sIdx].card.messages.remove(at: mIdx)
+                    if _snapshot.snoozedCards[sIdx].card.messages.isEmpty {
+                        _snapshot.snoozedCards.remove(at: sIdx)
+                        let nextWake = rescheduleSnoozeWakeLocked()
+                        effects.append(.scheduleNextSnoozeWake(at: nextWake))
+                    }
+                    return (true, effects)
+                }
                 if upgradedToMention {
                     let entry = _snapshot.snoozedCards.remove(at: sIdx)
                     let nextWake = rescheduleSnoozeWakeLocked()
@@ -220,7 +257,9 @@ extension BoardEngine {
             )
             let updated = bannerNotifications[bIdx]
             var effects: [BoardEffect] = []
-            if !settings.isVIPChannel(title: updated.title) && !settings.filterMode.allows(updated.priority) && !updated.isTest {
+            let isVIP = settings.isVIPChannel(title: updated.title)
+            if isNotificationMutedByKeywordLocked(updated, settings: settings, isVIP: isVIP)
+                || (!isVIP && !settings.filterMode.allows(updated.priority) && !updated.isTest) {
                 bannerNotifications.remove(at: bIdx)
                 effects.append(.dismissBanner(updated.id))
                 effects.append(.notifyActiveCountChanged(visibleCountLocked))

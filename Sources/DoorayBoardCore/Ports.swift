@@ -107,9 +107,11 @@ public protocol ThreadReplyWatcherPort: AnyObject {
     func seedRecentTransitions(_ transitions: [ChannelTransitionRecord], activeChannelId: String?)
     func recordChannelTransition(_ transition: ChannelTransitionRecord, activeChannelId: String?)
     func recordUnreadCountIncreased(activeChannelId: String?)
+    func recordUnreadCountIncreased(delta: Int, activeChannelId: String?)
     func recordThreadsOverviewUnreadDecreased()
     func recordOSNotificationDelivered(channelId: String?, title: String, cleanBody: String, deliveredDate: Date)
     func recordChannelRead(channelId: String)
+    func recordAllRead()
     func purgeCachesOnMemoryPressure(critical: Bool)
 }
 
@@ -121,7 +123,13 @@ public extension ThreadReplyWatcherPort {
         set {}
     }
 
+    func recordUnreadCountIncreased(delta: Int, activeChannelId: String?) {
+        _ = delta
+        recordUnreadCountIncreased(activeChannelId: activeChannelId)
+    }
+
     func recordThreadsOverviewUnreadDecreased() {}
+    func recordAllRead() {}
 }
 
 public protocol ReadSyncWatcherPort: AnyObject {
@@ -146,6 +154,7 @@ public protocol FocusModeWatcherPort: AnyObject {
     func checkNow()
     func checkIfChanged()
     func setDisplaySleeping(_ sleeping: Bool)
+    func setSyncEnabled(_ enabled: Bool)
 }
 
 public extension FocusModeWatcherPort {
@@ -153,6 +162,7 @@ public extension FocusModeWatcherPort {
         checkNow()
     }
     func setDisplaySleeping(_ sleeping: Bool) {}
+    func setSyncEnabled(_ enabled: Bool) {}
 }
 
 public protocol DeepLinkResolverPort: Sendable {

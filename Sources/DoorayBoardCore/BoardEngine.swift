@@ -316,6 +316,10 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             for (reqItem, chId) in pausedEnrichmentRequests {
                 pausedEffects.append(.requestAttachmentEnrichment(notification: reqItem, channelId: chId))
             }
+            if dummyDirty && settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
+                pausedEffects.append(.notifyActiveCountChanged(visibleCountLocked))
+                pausedEffects.append(.renderBoard(_snapshot))
+            }
             return pausedEffects
         }
 
@@ -406,7 +410,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     hasNonTestHighPriority = true
                 }
             }
-            if !wasCoalesced, NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
+            let isWAPIParsedThread = (item.recId == 0 && item.isThread && item.attachment == nil)
+            if !wasCoalesced, !isWAPIParsedThread, NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
                 enrichmentRequests.append((item, chId))
             }
         }
@@ -502,7 +507,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     continue
                 }
                 if !isVIP && !settings.filterMode.allows(item.priority) {
-                    if canQueueForMentionPromotionLocked(item, settings: settings),
+                    if !_snapshot.isScreenLocked,
+                       canQueueForMentionPromotionLocked(item, settings: settings),
                        let chId = item.channelId {
                         enqueuePendingEnrichmentLocked(item)
                         enrichmentRequests.append((item, chId))
@@ -526,7 +532,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
             guard !_snapshot.isScreenLocked else { continue }
 
-            if wakeMatchingSnoozedCardIfNeededLocked(channelId: item.channelId, title: item.title, to: &effects) {
+            if wakeMatchingSnoozedCardIfNeededLocked(channelId: item.channelId, title: item.title, mergeIntoBoard: false, to: &effects) {
                 wokeSnoozed = true
             }
 
@@ -534,7 +540,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             if item.priority.isHighPriority && !item.isTest {
                 hasNonTestHighPriority = true
             }
-            if NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
+            let isWAPIParsedThread = (item.recId == 0 && item.isThread && item.attachment == nil)
+            if !isWAPIParsedThread, NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
                 enrichmentRequests.append((item, chId))
             }
 
@@ -555,8 +562,18 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         if !updatedBannerNotifications.isEmpty {
             if settings.filterMode != .priorityAll {
                 let updatedIds = Set(updatedBannerNotifications.map(\.id))
-                let removed = bannerNotifications.filter { updatedIds.contains($0.id) && !settings.filterMode.allows($0.priority) && !$0.isTest }
-                bannerNotifications.removeAll { updatedIds.contains($0.id) && !settings.filterMode.allows($0.priority) && !$0.isTest }
+                let removed = bannerNotifications.filter {
+                    updatedIds.contains($0.id)
+                        && !settings.isVIPChannel(title: $0.title)
+                        && !settings.filterMode.allows($0.priority)
+                        && !$0.isTest
+                }
+                bannerNotifications.removeAll {
+                    updatedIds.contains($0.id)
+                        && !settings.isVIPChannel(title: $0.title)
+                        && !settings.filterMode.allows($0.priority)
+                        && !$0.isTest
+                }
                 for r in removed {
                     effects.append(.dismissBanner(r.id))
                 }
@@ -623,6 +640,20 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         guard let idx = bannerNotifications.firstIndex(where: { $0.id == notificationId }) else { return [] }
         let removed = bannerNotifications.remove(at: idx)
         recordHandledMessagesLocked([removed])
+        // Ensure a banner that was also merged into board cards (e.g. snooze wake in banner mode) does not resurrect when switching to dedicatedBoard.
+        var cardsMutated = false
+        for cIdx in _snapshot.cards.indices {
+            let before = _snapshot.cards[cIdx].messages.count
+            _snapshot.cards[cIdx].messages.removeAll { $0.id == notificationId }
+            if _snapshot.cards[cIdx].messages.count != before {
+                cardsMutated = true
+            }
+        }
+        if cardsMutated {
+            _snapshot.cards.removeAll { $0.messages.isEmpty }
+            let liveIds = Set(_snapshot.cards.map(\.id))
+            autoExpireGraceByCardId = autoExpireGraceByCardId.filter { liveIds.contains($0.key) }
+        }
         return [.notifyActiveCountChanged(visibleCountLocked)]
     }
 
@@ -694,6 +725,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             recordHandledMessagesLocked(bannerNotifications)
             bannerNotifications.removeAll()
         }
+        pendingFilteredForEnrichment.removeAll()
+        pendingFilteredOrder.removeAll()
         pausedArrivals.removeAll()
         updatePausedCatchUpSnapshotLocked()
         effects.append(contentsOf: [

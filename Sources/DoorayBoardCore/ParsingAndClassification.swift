@@ -854,6 +854,19 @@ public enum ChannelTitleMatcher {
         splitThreadTitle(title)?.parentRoom
     }
 
+    /// True if `candidateTitle` matches `targetTitle` directly, OR `targetTitle` is a non-thread room
+    /// matching the parent room of a thread `candidateTitle`.
+    public static func matchesRoomOrParent(candidateTitle: String, targetTitle: String) -> Bool {
+        if candidateTitle == targetTitle || titlesMatch(candidateTitle, targetTitle) {
+            return true
+        }
+        guard splitThreadTitle(targetTitle) == nil,
+              let parent = parentRoomTitle(fromThreadTitle: candidateTitle) else {
+            return false
+        }
+        return titlesMatch(parent, targetTitle)
+    }
+
     public static func titlesMatch(_ lhs: String, _ rhs: String) -> Bool {
         if lhs == rhs { return true }
         let normA = normalize(lhs)
