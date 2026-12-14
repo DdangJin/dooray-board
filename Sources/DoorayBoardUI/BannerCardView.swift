@@ -6,6 +6,8 @@ import Foundation
 public final class BannerCardView: AccessibleCardContainerView {
     public var onActivate: ((Bool) -> Void)?
     public var onDismiss: (() -> Void)?
+    public var onSnooze: (() -> Void)?
+    public var onCopy: (() -> Void)?
     public var onHoverChanged: ((Bool) -> Void)?
     public var actionButtons: [NSView] = []
     public var attachmentBoxes: [NSView] = []
@@ -71,16 +73,31 @@ public final class BannerCardView: AccessibleCardContainerView {
     }
 
     override public func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
-        [
+        var actions: [NSAccessibilityCustomAction] = [
             NSAccessibilityCustomAction(name: "대화방 열기") { [weak self] in
                 self?.onActivate?(false)
                 return true
             },
-            NSAccessibilityCustomAction(name: "닫기") { [weak self] in
-                self?.onDismiss?()
-                return true
-            },
         ]
+        if onCopy != nil {
+            actions.append(NSAccessibilityCustomAction(name: "메시지 복사") { [weak self] in
+                guard let self, let onCopy = self.onCopy else { return false }
+                onCopy()
+                return true
+            })
+        }
+        if onSnooze != nil {
+            actions.append(NSAccessibilityCustomAction(name: "30분 뒤 다시 알림") { [weak self] in
+                guard let self, let onSnooze = self.onSnooze else { return false }
+                onSnooze()
+                return true
+            })
+        }
+        actions.append(NSAccessibilityCustomAction(name: "닫기") { [weak self] in
+            self?.onDismiss?()
+            return true
+        })
+        return actions
     }
 
     override public func accessibilityLabel() -> String? {

@@ -131,12 +131,18 @@ public enum StatusIconPresenter {
             var tooltip = visibleHighPriorityCount > 0
                 ? "DoorayBoard (\(countDesc) · 중요 \(visibleHighPriorityCount)건)"
                 : "DoorayBoard (\(countDesc))"
-            let trimmedTitles = topUnreadTitles
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-                .prefix(2)
-            if !trimmedTitles.isEmpty {
-                tooltip += "\n" + trimmedTitles.joined(separator: ", ")
+            if settings.privacyModeEnabled {
+                tooltip = visibleHighPriorityCount > 0
+                    ? "DoorayBoard (\(countDesc) · 중요 \(visibleHighPriorityCount)건 · 내용 가림)"
+                    : "DoorayBoard (\(countDesc) · 내용 가림)"
+            } else {
+                let trimmedTitles = topUnreadTitles
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .prefix(2)
+                if !trimmedTitles.isEmpty {
+                    tooltip += "\n" + trimmedTitles.joined(separator: ", ")
+                }
             }
             let badgeTint: StatusBadgeTint
             if let highestPriority, visibleHighPriorityCount > 0 {

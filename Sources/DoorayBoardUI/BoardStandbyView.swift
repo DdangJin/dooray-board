@@ -319,7 +319,18 @@ public final class BoardStandbyView: NSView {
             case .focusSyncPaused:
                 statusMsg = "macOS 집중 모드가 활성화되어 알림이 일시정지되었습니다"
             case .quietHoursPaused:
-                statusMsg = "방해 금지 시간 중입니다 (\(settings.quietHoursOption.displayTitle))"
+                let quietText: String
+                if settings.quietHoursOption == .custom {
+                    let sH = String(format: "%02d", settings.customQuietStartMinute / 60)
+                    let sM = String(format: "%02d", settings.customQuietStartMinute % 60)
+                    let eH = String(format: "%02d", settings.customQuietEndMinute / 60)
+                    let eM = String(format: "%02d", settings.customQuietEndMinute % 60)
+                    let weekdaySuffix = settings.customQuietWeekdaysOnly ? " 평일" : ""
+                    quietText = "\(sH):\(sM)~\(eH):\(eM)\(weekdaySuffix)"
+                } else {
+                    quietText = settings.quietHoursOption.displayTitle
+                }
+                statusMsg = "방해 금지 시간 중입니다 (\(quietText))"
             case .active:
                 statusMsg = "알림이 일시정지되었습니다"
             }

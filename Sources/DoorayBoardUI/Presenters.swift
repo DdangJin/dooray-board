@@ -57,7 +57,7 @@ public struct DefaultBoardPresenter: BoardPresenterProtocol {
                 relativeTimeText: relativeTimeText,
                 visualDecayAlpha: decayAlpha,
                 unreadCount: card.messages.count,
-                accessibilityLabel: Self.cardAccessibilitySummary(for: card),
+                accessibilityLabel: Self.cardAccessibilitySummary(for: card, privacyModeEnabled: settings.privacyModeEnabled),
                 summaryText: card.summaryText,
                 summaryActionTag: card.summaryActionTag,
                 isSummarizing: card.isSummarizing
@@ -104,11 +104,25 @@ public struct DefaultBoardPresenter: BoardPresenterProtocol {
         )
     }
 
-    public static func cardAccessibilitySummary(for card: ChannelCard) -> String {
+    public static func cardAccessibilitySummary(
+        for card: ChannelCard,
+        privacyModeEnabled: Bool = false
+    ) -> String {
         let prioLabel = card.highestPriority.badgeText ?? "일반"
         var parts: [String] = []
         if card.isPinned {
             parts.append("고정됨")
+        }
+        if privacyModeEnabled {
+            if let threadParts = card.threadComponents {
+                parts.append("글타래")
+                parts.append(threadParts.parentRoom)
+            } else {
+                parts.append(card.title)
+            }
+            parts.append("\(prioLabel) 알림 \(card.messages.count)건")
+            parts.append("내용 가림 적용됨")
+            return parts.joined(separator: ", ")
         }
         if let threadParts = card.threadComponents {
             parts.append("글타래")
@@ -150,12 +164,24 @@ public struct DefaultBannerPresenter: BannerPresenterProtocol {
             body: notification.cleanBody,
             priority: notification.priority,
             attachment: notification.attachment,
-            accessibilityLabel: Self.accessibilitySummary(for: notification),
+            accessibilityLabel: Self.accessibilitySummary(
+                for: notification,
+                privacyModeEnabled: settings.privacyModeEnabled
+            ),
             displayDuration: settings.toastDuration
         )
     }
 
-    public static func accessibilitySummary(for notification: DoorayNotification) -> String {
+    public static func accessibilitySummary(
+        for notification: DoorayNotification,
+        privacyModeEnabled: Bool = false
+    ) -> String {
+        if privacyModeEnabled {
+            if let threadParts = notification.threadComponents {
+                return "글타래, \(threadParts.parentRoom), 새 알림, 내용 가림 적용됨"
+            }
+            return "\(notification.title), 새 알림, 내용 가림 적용됨"
+        }
         let titlePart: String
         if let threadParts = notification.threadComponents {
             titlePart = "글타래, \(threadParts.parentRoom), \(threadParts.threadTopic)"

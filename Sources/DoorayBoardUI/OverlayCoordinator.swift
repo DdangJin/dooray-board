@@ -159,10 +159,11 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public func refreshAppearance() {
         let settings = settingsProvider()
         boardPanel?.refreshAppearance(settings: settings)
+        let hasBanners = !activeBanners.isEmpty
         for panel in activeBanners {
-            panel.updateSettings(settings)
+            panel.updateSettings(settings, updateFrameImmediately: !hasBanners)
         }
-        if !activeBanners.isEmpty {
+        if hasBanners {
             relayoutIfNeeded()
         }
     }
@@ -384,6 +385,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             mentionMatcher: mentionMatcher,
             motionInputProvider: motionInputProvider,
             presenter: bannerPresenter,
+            nowProvider: nowProvider,
+            calendar: calendar,
             onSnoozeRequested: snoozeHandler
         )
         panel.onDismissRequested = { [weak self] p in

@@ -637,6 +637,9 @@ public final class QuickControlTile: NSView {
     private var isPressed = false { didSet { updateAppearance() } }
 
     public var tileTitleText: String { titleLabel.stringValue }
+    public var tileSubtitleText: String { subtitleLabel.stringValue }
+    public let symbolNameForTesting: String
+    public var accentColorForTesting: NSColor { accentColor }
     public var onTap: (() -> Void)?
 
     public init(
@@ -654,6 +657,7 @@ public final class QuickControlTile: NSView {
         self.isEnabled = isEnabled
         self.accentColor = accentColor
         self.increaseContrast = increaseContrast
+        self.symbolNameForTesting = symbolName
         self.onTap = onTap
         super.init(frame: .zero)
 
@@ -788,8 +792,9 @@ public final class QuickControlTile: NSView {
     }
 
     override public func mouseUp(with event: NSEvent) {
+        let wasPressed = isPressed
         isPressed = false
-        guard isEnabled else { return }
+        guard wasPressed, isEnabled else { return }
         let pt = convert(event.locationInWindow, from: nil)
         if bounds.contains(pt) {
             onTap?()
@@ -919,6 +924,7 @@ public final class SegmentedPillControl: NSView {
         override func accessibilityRole() -> NSAccessibility.Role? { .radioButton }
         override func accessibilityValue() -> Any? { isSelected ? 1 : 0 }
         override func accessibilityLabel() -> String? { label.stringValue }
+        override func accessibilityHelp() -> String? { toolTip }
         override func accessibilityPerformPress() -> Bool {
             onSelect()
             return true

@@ -174,6 +174,14 @@ extension AppDelegate {
         hideItem.isEnabled = (settings.displayMode == .dedicatedBoard)
         menu.addItem(hideItem)
 
+        let privacyTitle = settings.privacyModeEnabled ? "프라이버시 모드 끄기" : "프라이버시 모드 켜기"
+        let privacyItem = makeSymbolMenuItem(
+            title: privacyTitle,
+            symbolName: settings.privacyModeEnabled ? "lock.fill" : "lock.open",
+            action: #selector(togglePrivacyMode)
+        )
+        menu.addItem(privacyItem)
+
         let replayBadge = disappearedCount > 0 ? NSMenuItemBadge(count: disappearedCount) : nil
         let replayItem = makeSymbolMenuItem(
             title: "최근 알림 다시 보기",
@@ -184,9 +192,24 @@ extension AppDelegate {
         replayItem.isEnabled = !recentItems.isEmpty
         menu.addItem(replayItem)
 
+        let cards = engine.snapshot.cards
+        let hasPinned = cards.contains(where: { $0.isPinned })
+        let hasUnpinned = cards.contains(where: { !$0.isPinned })
+        let clearTitle: String
+        let clearSymbol: String
+        if settings.displayMode == .dedicatedBoard && hasPinned && hasUnpinned {
+            clearTitle = "고정 제외 지우기"
+            clearSymbol = "checkmark.circle"
+        } else if settings.displayMode == .dedicatedBoard && hasPinned {
+            clearTitle = "고정 포함 지우기"
+            clearSymbol = "trash"
+        } else {
+            clearTitle = "표시 중인 알림 지우기"
+            clearSymbol = "xmark.circle"
+        }
         let clearItem = makeSymbolMenuItem(
-            title: "표시 중인 알림 지우기",
-            symbolName: "xmark.circle",
+            title: clearTitle,
+            symbolName: clearSymbol,
             action: #selector(dismissAllToasts)
         )
         clearItem.isEnabled = engine.visibleCount > 0
@@ -202,7 +225,7 @@ extension AppDelegate {
         }
         let settingsItem = makeSymbolMenuItem(
             title: "세부 설정…",
-            symbolName: "slider.horizontal.3",
+            symbolName: "gearshape.fill",
             action: #selector(openSettingsWindow),
             keyEquivalent: ",",
             badge: updateBadge
@@ -246,46 +269,43 @@ extension AppDelegate {
 
     // MARK: - State & Callback Builders
 
-    func buildQuickControlState() -> QuickControlState {
-        let settings = settingsStore.load()
-        let now = clock.now()
-        let cal = calendar.calendar
-        let snapshot = engine.snapshot
-        let displays = ScreenBridge.descriptors()
-        let targetName = settings.cliDisplayOverride
-            ?? settings.targetDisplayName
-            ?? ScreenMatcher.defaultDisplayName(from: displays)
-        let resolvedDisplay = ScreenMatcher.resolveTargetDisplay(
-            named: targetName,
-            preferredDisplayId: settings.effectiveTargetDisplayId,
-            in: displays
+    private func makeControlSurfaceHostActions() -> ControlSurfaceHostActions {
+        ControlSurfaceHostActions(
+            onPromptCustomDisplay: { [weak self] in
+                self?.promptCustomDisplayName()
+            },
+            onOpenSettingsWindow: { [weak self] in
+                self?.openSettingsWindow()
+            },
+            onPresentUpdate: { [weak self] in
+                self?.presentAvailableUpdatePrompt()
+            },
+            onToggleLaunchAtLogin: { [weak self] in
+                self?.toggleLaunchAtLogin()
+            },
+            onCheckForUpdates: { [weak self] in
+                self?.checkForUpdatesManually()
+            },
+            onOpenFullDiskAccess: { [weak self] in
+                self?.sessionCoordinator.openFullDiskAccessSettings()
+            },
+            onOpenLogFile: {
+                let logPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.appLogFileRelativePath)
+                let url = URL(fileURLWithPath: logPath)
+                if FileManager.default.fileExists(atPath: logPath) {
+                    NSWorkspace.shared.open(url)
+                } else {
+                    NSWorkspace.shared.open(url.deletingLastPathComponent())
+                }
+            },
+            onQuit: { [weak self] in
+                self?.quitApp()
+            }
         )
+    }
 
-        let summarizerAvailability = summarizer.availability
-        return QuickControlState(
-            settings: settings,
-            watcherStatus: snapshot.watcherStatus,
-            displays: displays,
-            resolvedDisplay: resolvedDisplay,
-            targetDisplayName: targetName,
-            highPriorityItems: engine.activeHighPriorityItems,
-            recentItems: sessionCoordinator.recentNotificationMenuItems(),
-            dismissedHistory: snapshot.dismissedHistory,
-            snoozedCards: snapshot.snoozedCards.sorted { $0.wakeAt < $1.wakeAt },
-            recentTitles: engine.recentTitles,
-            visibleCount: engine.visibleCount,
-            pausedArrivalCount: snapshot.pausedArrivalCount,
-            pausedCatchUpSummary: snapshot.pausedCatchUpSummary,
-            hasPinnedCards: snapshot.cards.contains(where: { $0.isPinned }),
-            hasUnpinnedCards: snapshot.cards.contains(where: { !$0.isPinned }),
-            isSummarizerAvailable: summarizerAvailability.isAvailable,
-            summarizerAvailability: summarizerAvailability,
-            updateStatus: sessionCoordinator.updateStatus,
-            loginItemState: sessionCoordinator.loginItemMenuState(),
-            appVersion: AppConstants.appVersion,
-            now: now,
-            calendar: cal
-        )
+    func buildQuickControlState() -> QuickControlState {
+        sessionCoordinator.buildQuickControlState()
     }
 
     private func performControlAction(_ action: () -> Void) {
@@ -299,203 +319,20 @@ extension AppDelegate {
     }
 
     func buildQuickControlCallbacks() -> QuickControlCallbacks {
-        var callbacks = QuickControlCallbacks()
-        callbacks.onTogglePause = { [weak self] in
-            self?.performControlAction { self?.sessionCoordinator.togglePause() }
-        }
-        callbacks.onResumePause = { [weak self] in
-            self?.performControlAction { self?.sessionCoordinator.resumePause() }
-        }
-        callbacks.onSnoozeMinutes = { [weak self] minutes in
-            self?.performControlAction { self?.sessionCoordinator.snooze(minutes: minutes) }
-        }
-        callbacks.onToggleHideBoard = { [weak self] in
-            self?.performControlAction { self?.sessionCoordinator.toggleHideBoard() }
-        }
-        callbacks.onTogglePrivacyMode = { [weak self] in
-            self?.performControlAction { self?.sessionCoordinator.togglePrivacyMode() }
-        }
-        callbacks.onSelectFilterMode = { [weak self] mode in
-            self?.performControlAction { self?.sessionCoordinator.selectFilterMode(mode) }
-        }
-        callbacks.onToggleOnDeviceSummary = { [weak self] in
-            self?.performControlAction { self?.sessionCoordinator.toggleEnableOnDeviceSummary() }
-        }
-        callbacks.onActivateHighPriority = { [weak self] cardId, optionPressed in
-            self?.performControlAction {
-                self?.sessionCoordinator.activateCardFromMenu(cardId: cardId, optionPressed: optionPressed)
+        sessionCoordinator.buildQuickControlCallbacks(
+            hostActions: makeControlSurfaceHostActions(),
+            performAction: { [weak self] action in
+                self?.performControlAction(action)
             }
-        }
-        callbacks.onReplayLatest = { [weak self] in
-            self?.performControlAction { self?.sessionCoordinator.replayLatest() }
-        }
-        callbacks.onReplayNotification = { [weak self] id in
-            self?.performControlAction { self?.sessionCoordinator.replayNotification(id: id) }
-        }
-        callbacks.onReplayAllDisappeared = { [weak self] in
-            self?.performControlAction { self?.sessionCoordinator.replayAllDisappeared() }
-        }
-        callbacks.onDismissVisible = { [weak self] in
-            self?.performControlAction { self?.sessionCoordinator.dismissVisible() }
-        }
-        callbacks.onRestoreLastDismissed = { [weak self] in
-            self?.performControlAction { self?.sessionCoordinator.restoreLastDismissed() }
-        }
-        callbacks.onWakeSnoozedCard = { [weak self] id in
-            self?.performControlAction { self?.sessionCoordinator.wakeSnoozed(cardId: id) }
-        }
-        callbacks.onWakeAllSnoozed = { [weak self] in
-            self?.performControlAction { self?.sessionCoordinator.wakeAllSnoozed() }
-        }
-        callbacks.onShowPausedArrivals = { [weak self] in
-            self?.performControlAction { self?.sessionCoordinator.showPausedArrivals() }
-        }
-        callbacks.onSelectDisplayMode = { [weak self] mode in
-            self?.performControlAction { self?.sessionCoordinator.selectDisplayMode(mode) }
-        }
-        callbacks.onSelectFontScale = { [weak self] scale in
-            self?.performControlAction { self?.sessionCoordinator.selectFontScale(scale) }
-        }
-        callbacks.onSelectDuration = { [weak self] seconds in
-            self?.performControlAction { self?.sessionCoordinator.selectDuration(seconds) }
-        }
-        callbacks.onSelectBannerPosition = { [weak self] position in
-            self?.performControlAction { self?.sessionCoordinator.selectPosition(position) }
-        }
-        callbacks.onSelectDisplay = { [weak self] name, displayId in
-            self?.performControlAction {
-                self?.sessionCoordinator.applyDisplaySelection(name, displayId: displayId)
-            }
-        }
-        callbacks.onPromptCustomDisplay = { [weak self] in
-            self?.performControlAction { self?.promptCustomDisplayName() }
-        }
-        callbacks.onOpenFullDiskAccess = { [weak self] in
-            self?.sessionCoordinator.openFullDiskAccessSettings()
-        }
-        callbacks.onOpenSettingsWindow = { [weak self] in
-            self?.openSettingsWindow()
-        }
-        callbacks.onPresentUpdate = { [weak self] in
-            self?.presentAvailableUpdatePrompt()
-        }
-        callbacks.onQuit = { [weak self] in
-            self?.quitApp()
-        }
-        return callbacks
+        )
     }
 
     func buildSettingsWindowCallbacks() -> SettingsWindowCallbacks {
-        var callbacks = SettingsWindowCallbacks()
-        callbacks.onSelectFilterMode = { [weak self] mode in
-            self?.performControlAction { self?.sessionCoordinator.selectFilterMode(mode) }
-        }
-        callbacks.onToggleChannelMention = { [weak self] in
-            self?.performControlAction { self?.sessionCoordinator.toggleChannelMention() }
-        }
-        callbacks.onUpdateMentionKeywords = { [weak self] keywords in
-            self?.performControlAction { self?.sessionCoordinator.updateMentionKeywords(keywords) }
-        }
-        callbacks.onUpdateMutedKeywords = { [weak self] keywords in
-            self?.performControlAction { self?.sessionCoordinator.updateMutedKeywords(keywords) }
-        }
-        callbacks.onTogglePlaySound = { [weak self] in
-            self?.performControlAction { self?.sessionCoordinator.togglePlaySoundOnHighPriority() }
-        }
-        callbacks.onSelectAlertSound = { [weak self] soundName in
-            self?.performControlAction { self?.sessionCoordinator.selectAlertSound(soundName) }
-        }
-        callbacks.onToggleOnDeviceSummary = { [weak self] in
-            self?.performControlAction { self?.sessionCoordinator.toggleEnableOnDeviceSummary() }
-        }
-        callbacks.onSelectAutoExpire = { [weak self] option in
-            self?.performControlAction { self?.sessionCoordinator.selectAutoExpire(option) }
-        }
-        callbacks.onToggleKeepP1AutoExpire = { [weak self] in
-            self?.performControlAction { self?.sessionCoordinator.toggleKeepHighPriorityOnAutoExpire() }
-        }
-        callbacks.onSelectQuietHours = { [weak self] option in
-            self?.performControlAction { self?.sessionCoordinator.selectQuietHours(option) }
-        }
-        callbacks.onUpdateCustomQuietHours = { [weak self] start, end, weekdaysOnly in
-            self?.performControlAction {
-                self?.sessionCoordinator.updateCustomQuietHours(startMinute: start, endMinute: end, weekdaysOnly: weekdaysOnly)
+        sessionCoordinator.buildSettingsWindowCallbacks(
+            hostActions: makeControlSurfaceHostActions(),
+            performAction: { [weak self] action in
+                self?.performControlAction(action)
             }
-        }
-        callbacks.onToggleFocusSync = { [weak self] in
-            self?.performControlAction { self?.sessionCoordinator.toggleSyncWithMacOSFocus() }
-        }
-        callbacks.onSelectDisplayMode = { [weak self] mode in
-            self?.performControlAction { self?.sessionCoordinator.selectDisplayMode(mode) }
-        }
-        callbacks.onSelectDisplay = { [weak self] name, displayId in
-            self?.performControlAction {
-                self?.sessionCoordinator.applyDisplaySelection(name, displayId: displayId)
-            }
-        }
-        callbacks.onPromptCustomDisplay = { [weak self] in
-            self?.performControlAction { self?.promptCustomDisplayName() }
-        }
-        callbacks.onSelectFontScale = { [weak self] scale in
-            self?.performControlAction { self?.sessionCoordinator.selectFontScale(scale) }
-        }
-        callbacks.onSelectBackdropOpacity = { [weak self] option in
-            self?.performControlAction { self?.sessionCoordinator.selectBackdropOpacity(option) }
-        }
-        callbacks.onToggleDimStandby = { [weak self] in
-            self?.performControlAction { self?.sessionCoordinator.toggleDimStandbyMode() }
-        }
-        callbacks.onSelectDuration = { [weak self] seconds in
-            self?.performControlAction { self?.sessionCoordinator.selectDuration(seconds) }
-        }
-        callbacks.onSelectBannerPosition = { [weak self] position in
-            self?.performControlAction { self?.sessionCoordinator.selectPosition(position) }
-        }
-        callbacks.onToggleHideFromScreenSharing = { [weak self] in
-            self?.performControlAction { self?.sessionCoordinator.toggleHideFromScreenSharing() }
-        }
-        callbacks.onMuteRoom = { [weak self] title in
-            self?.performControlAction { self?.sessionCoordinator.muteRoom(title: title) }
-        }
-        callbacks.onUnmuteRoom = { [weak self] title in
-            self?.performControlAction { self?.sessionCoordinator.unmuteRoom(title: title) }
-        }
-        callbacks.onUnmuteTemporaryRoom = { [weak self] title in
-            self?.performControlAction { self?.sessionCoordinator.unmuteTemporaryRoom(title: title) }
-        }
-        callbacks.onUnmuteAllRooms = { [weak self] in
-            self?.performControlAction { self?.sessionCoordinator.unmuteAllRooms() }
-        }
-        callbacks.onToggleVIPRoom = { [weak self] title in
-            self?.performControlAction { self?.sessionCoordinator.toggleVIPRoom(title: title) }
-        }
-        callbacks.onToggleGlobalHotKeys = { [weak self] in
-            self?.performControlAction { self?.sessionCoordinator.toggleEnableGlobalHotKeys() }
-        }
-        callbacks.onToggleDeepLinkOnCardClick = { [weak self] in
-            self?.performControlAction { self?.sessionCoordinator.toggleUseDeepLinkOnCardClick() }
-        }
-        callbacks.onToggleLaunchAtLogin = { [weak self] in
-            self?.performControlAction { self?.toggleLaunchAtLogin() }
-        }
-        callbacks.onCheckForUpdates = { [weak self] in
-            self?.performControlAction { self?.checkForUpdatesManually() }
-        }
-        callbacks.onSendTestToast = { [weak self] in
-            self?.performControlAction { self?.sessionCoordinator.sendTestToast() }
-        }
-        callbacks.onOpenFullDiskAccess = { [weak self] in
-            self?.sessionCoordinator.openFullDiskAccessSettings()
-        }
-        callbacks.onOpenLogFile = {
-            let logPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.appLogFileRelativePath)
-            let url = URL(fileURLWithPath: logPath)
-            if FileManager.default.fileExists(atPath: logPath) {
-                NSWorkspace.shared.open(url)
-            } else {
-                NSWorkspace.shared.open(url.deletingLastPathComponent())
-            }
-        }
-        return callbacks
+        )
     }
 }

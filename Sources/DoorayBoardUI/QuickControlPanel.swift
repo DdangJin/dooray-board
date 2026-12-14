@@ -217,6 +217,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         var recentTitles: [String]
         var visibleCount: Int
         var pausedArrivalCount: Int
+        var pausedCatchUpSummary: String?
         var hasPinnedCards: Bool
         var hasUnpinnedCards: Bool
         var isSummarizerAvailable: Bool
@@ -233,6 +234,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         var anchorRect: NSRect
         var visibleFrameOverride: NSRect?
         var calendarId: Calendar.Identifier
+        var timeZoneIdentifier: String
 
         init(
             state: QuickControlState,
@@ -253,6 +255,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             self.recentTitles = state.recentTitles
             self.visibleCount = state.visibleCount
             self.pausedArrivalCount = state.pausedArrivalCount
+            self.pausedCatchUpSummary = state.pausedCatchUpSummary
             self.hasPinnedCards = state.hasPinnedCards
             self.hasUnpinnedCards = state.hasUnpinnedCards
             self.isSummarizerAvailable = state.isSummarizerAvailable
@@ -271,6 +274,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             self.anchorRect = anchorRect
             self.visibleFrameOverride = visibleFrameOverride
             self.calendarId = state.calendar.identifier
+            self.timeZoneIdentifier = state.calendar.timeZone.identifier
         }
     }
     private var persistentBgTintView: NSView?
@@ -287,9 +291,21 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     private var highPriorityRows: [ClickableActionRow] = []
 
     public private(set) var rebuildCountForTesting: Int = 0
+    private var recentRowLabelsForTesting: [String] = []
+    private var highPriorityRowLabelsForTesting: [String] = []
+    private weak var clearActionButton: PillActionButton?
+    private weak var undoRecoveryActionButton: PillActionButton?
+
     public var isPanelVisibleForTesting: Bool { isShown }
     public var isRecentDrawerExpandedForTesting: Bool { isRecentDrawerExpanded }
     public var toggleTileTitlesForTesting: [String] { toggleTiles.map(\.tileTitleText) }
+    public var toggleTileSubtitlesForTesting: [String] { toggleTiles.map(\.tileSubtitleText) }
+    public var toggleTileSymbolNamesForTesting: [String] { toggleTiles.map(\.symbolNameForTesting) }
+    public var toggleTileAccentColorsForTesting: [NSColor] { toggleTiles.map(\.accentColorForTesting) }
+    public var highPriorityRowLabelsListForTesting: [String] { highPriorityRowLabelsForTesting }
+    public var recentDrawerRowLabelsListForTesting: [String] { recentRowLabelsForTesting }
+    public var clearButtonForTesting: PillActionButton? { clearActionButton }
+    public var undoRecoveryButtonForTesting: PillActionButton? { undoRecoveryActionButton }
     public var segmentedRowLabelsForTesting: [String] { segmentedRowLabels }
     public var closeButtonForTesting: PillActionButton? { closePanelButton }
     public var isUsingScrollFallbackForTesting: Bool { isUsingScrollFallback }
@@ -337,6 +353,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         self.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
         self.hasShadow = true
         self.collectionBehavior = [.moveToActiveSpace, .ignoresCycle, .fullScreenAuxiliary]
+        self.sharingType = .none
     }
 
     deinit {
@@ -355,6 +372,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         currentAnchorRect = anchorRectOnScreen
         currentVisibleFrameOverride = visibleFrameOverride
         currentState = state
+        self.sharingType = state.settings.hideFromScreenSharing ? .none : .readOnly
         rebuildAndPosition(state: state)
         installDismissMonitors()
         isShown = true
@@ -363,6 +381,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
     public func update(state: QuickControlState) {
         currentState = state
+        self.sharingType = state.settings.hideFromScreenSharing ? .none : .readOnly
         guard isShown else { return }
         rebuildAndPosition(state: state)
     }
@@ -383,6 +402,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     // MARK: - Layout & Rendering
 
     private func rebuildAndPosition(state: QuickControlState) {
+        self.sharingType = state.settings.hideFromScreenSharing ? .none : .readOnly
         let motion = motionInputProvider()
         let renderKey = RenderKey(
             state: state,
@@ -411,6 +431,8 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         toggleTiles.removeAll()
         segmentedRowLabels.removeAll()
         highPriorityRows.removeAll()
+        highPriorityRowLabelsForTesting.removeAll()
+        recentRowLabelsForTesting.removeAll()
         recallButton = nil
         recentDrawerButton = nil
         openSettingsButton = nil
@@ -418,6 +440,8 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         switchToCurrentDisplayButton = nil
         monitorButton = nil
         snoozedMenuButton = nil
+        clearActionButton = nil
+        undoRecoveryActionButton = nil
 
         let rootStack = NSStackView()
         rootStack.translatesAutoresizingMaskIntoConstraints = false
@@ -442,7 +466,8 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                 buildPausedCatchUpNotice(
                     count: state.pausedArrivalCount,
                     summary: state.pausedCatchUpSummary,
-                    displayMode: state.settings.displayMode
+                    displayMode: state.settings.displayMode,
+                    privacyModeEnabled: state.settings.privacyModeEnabled
                 )
             )
         }
@@ -495,21 +520,30 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         let maxAllowedHeight = max(260, floor(targetVisible.height - 24))
         let needsScrollFallback = naturalHeight > maxAllowedHeight
         isUsingScrollFallback = needsScrollFallback
-        if needsScrollFallback, let built = recentDrawerBuild, let scrollView = built.scrollContainer {
-            // Promote existing listStack directly into outer without rebuilding every Recent row
-            built.listStack.removeFromSuperview()
-            if let svIdx = built.outer.arrangedSubviews.firstIndex(of: scrollView) {
-                built.outer.removeArrangedSubview(scrollView)
-                scrollView.removeFromSuperview()
-                built.outer.insertArrangedSubview(built.listStack, at: svIdx)
-            } else {
-                built.outer.insertArrangedSubview(built.listStack, at: 0)
+        var effectiveNaturalHeight = naturalHeight
+        if needsScrollFallback {
+            if let built = recentDrawerBuild, let scrollView = built.scrollContainer {
+                // Promote existing listStack directly into outer without rebuilding every Recent row
+                built.listStack.removeFromSuperview()
+                if let svIdx = built.outer.arrangedSubviews.firstIndex(of: scrollView) {
+                    built.outer.removeArrangedSubview(scrollView)
+                    scrollView.removeFromSuperview()
+                    built.outer.insertArrangedSubview(built.listStack, at: svIdx)
+                } else {
+                    built.outer.insertArrangedSubview(built.listStack, at: 0)
+                }
+                built.listStack.widthAnchor.constraint(equalTo: built.outer.widthAnchor).isActive = true
+                savedRecentDrawerScrollY = 0
+                recentDrawerScrollView = nil
             }
-            built.listStack.widthAnchor.constraint(equalTo: built.outer.widthAnchor).isActive = true
-            savedRecentDrawerScrollY = 0
-            recentDrawerScrollView = nil
+            measureHost.addSubview(rootStack)
+            wConstraint.isActive = true
+            measureHost.layoutSubtreeIfNeeded()
+            effectiveNaturalHeight = max(naturalHeight, ceil(rootStack.fittingSize.height + 24))
+            wConstraint.isActive = false
+            rootStack.removeFromSuperview()
         }
-        let clampedHeight = min(naturalHeight, maxAllowedHeight)
+        let clampedHeight = min(effectiveNaturalHeight, maxAllowedHeight)
 
         let panelSize = NSSize(width: width, height: clampedHeight)
         let usingNativeGlass: Bool = {
@@ -618,7 +652,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             panelScroll.autohidesScrollers = true
             panelScroll.borderType = .noBorder
 
-            let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: width - 28, height: naturalHeight - 24))
+            let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: width - 28, height: effectiveNaturalHeight - 24))
             doc.translatesAutoresizingMaskIntoConstraints = false
             doc.addSubview(rootStack)
             panelScroll.documentView = doc
@@ -636,7 +670,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                 rootStack.bottomAnchor.constraint(equalTo: doc.bottomAnchor),
                 doc.widthAnchor.constraint(equalTo: panelScroll.contentView.widthAnchor),
             ])
-            panelScroll.contentView.scroll(to: NSPoint(x: 0, y: min(savedPanelScrollY, max(0, (naturalHeight - clampedHeight)))))
+            panelScroll.contentView.scroll(to: NSPoint(x: 0, y: min(savedPanelScrollY, max(0, (effectiveNaturalHeight - clampedHeight)))))
             panelScroll.reflectScrolledClipView(panelScroll.contentView)
             panelFallbackScrollView = panelScroll
         } else {
@@ -902,7 +936,12 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         return box
     }
 
-    private func buildPausedCatchUpNotice(count: Int, summary: String?, displayMode: DisplayMode) -> NSView {
+    private func buildPausedCatchUpNotice(
+        count: Int,
+        summary: String?,
+        displayMode: DisplayMode,
+        privacyModeEnabled: Bool = false
+    ) -> NSView {
         let box = NSView()
         box.translatesAutoresizingMaskIntoConstraints = false
         box.wantsLayer = true
@@ -919,7 +958,19 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         lbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let textCol: NSView
-        if let summary, !summary.isEmpty {
+        if privacyModeEnabled {
+            let subLbl = NSTextField(labelWithString: "프라이버시 모드 켜짐 — 내용 가림")
+            subLbl.font = NSFont.systemFont(ofSize: 10, weight: .regular)
+            subLbl.textColor = BoardColors.textWhite(alpha: 0.78)
+            subLbl.lineBreakMode = .byTruncatingTail
+            subLbl.maximumNumberOfLines = 1
+            subLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let vStack = NSStackView(views: [lbl, subLbl])
+            vStack.orientation = .vertical
+            vStack.alignment = .leading
+            vStack.spacing = 1
+            textCol = vStack
+        } else if let summary, !summary.isEmpty {
             let subLbl = NSTextField(labelWithString: summary)
             subLbl.font = NSFont.systemFont(ofSize: 10, weight: .regular)
             subLbl.textColor = BoardColors.textWhite(alpha: 0.78)
@@ -995,13 +1046,24 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         box.addArrangedSubview(headerRow)
 
         for item in state.highPriorityItems.prefix(3) {
-            let badgeText = item.priority == .mention ? "@멘션" : "DM"
+            let split = ChannelTitleMatcher.splitThreadTitle(item.title)
+            let isThread = (split != nil)
+            let baseBadgeText = item.priority == .mention ? "@멘션" : "DM"
+            let badgeText = isThread ? "\(baseBadgeText) · 글타래" : baseBadgeText
             let badgeColor: NSColor = item.priority == .mention ? .systemOrange : .systemBlue
-            let snippet = item.snippet.isEmpty ? "" : " — \(item.snippet)"
+            let rowTitle: String
+            if state.settings.privacyModeEnabled {
+                rowTitle = split?.parentRoom ?? item.title
+            } else {
+                let displayTitle = split.map { "\($0.parentRoom) · \($0.threadTopic)" } ?? item.title
+                let snippet = item.snippet.isEmpty ? "" : " — \(item.snippet)"
+                rowTitle = "\(displayTitle)\(snippet)"
+            }
+            highPriorityRowLabelsForTesting.append(rowTitle)
             let row = ClickableActionRow(
                 badgeText: badgeText,
                 badgeColor: badgeColor,
-                title: "\(item.title)\(snippet)",
+                title: rowTitle,
                 trailingText: nil,
                 isActiveDot: false,
                 increaseContrast: increaseContrast,
@@ -1043,7 +1105,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         let boardTile = QuickControlTile(
             title: isBoardMode ? (isHidden ? "보드 숨김" : "보드 표시 중") : "배너 모드",
             subtitle: isBoardMode ? (isHidden ? "클릭하여 다시 보이기" : "클릭하여 일시 숨김") : "클릭하여 보드로 전환",
-            symbolName: isBoardMode ? (isHidden ? "eye.slash.fill" : "macwindow") : "rectangle.topthird.inset.filled",
+            symbolName: isBoardMode ? (isHidden ? "eye.slash" : "macwindow") : "rectangle.topthird.inset.filled",
             isActive: isBoardMode ? !isHidden : true,
             accentColor: .systemBlue,
             increaseContrast: increaseContrast,
@@ -1067,7 +1129,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         let filterSubtitle: String = switch currentFilter {
         case .priorityAll: "전체 알림 표시"
         case .humanOnly: "켜짐 · 사람 대화만"
-        case .dmAndMentionOnly: "켜짐 · P1만 표시"
+        case .dmAndMentionOnly: "켜짐 · DM·멘션만"
         }
         let nextFilter: FilterMode = switch currentFilter {
         case .priorityAll: .humanOnly
@@ -1077,9 +1139,9 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         let filterTile = QuickControlTile(
             title: filterTitle,
             subtitle: filterSubtitle,
-            symbolName: "line.3.horizontal.decrease.circle.fill",
+            symbolName: isFiltered ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle",
             isActive: isFiltered,
-            accentColor: currentFilter == .humanOnly ? .systemTeal : .systemIndigo,
+            accentColor: currentFilter == .humanOnly ? .systemTeal : .systemPurple,
             increaseContrast: increaseContrast,
             toolTip: "전체 → 사람 대화만 → DM·멘션 집중 순으로 전환합니다",
             onTap: { [weak self] in
@@ -1090,9 +1152,9 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         let aiOn = state.isSummarizerAvailable && state.settings.enableOnDeviceSummary
         let aiTile = QuickControlTile(
             title: "AI 요약",
-            subtitle: state.isSummarizerAvailable
+            subtitle: state.summarizerAvailability.isAvailable
                 ? (aiOn ? "Apple Intelligence 켜짐" : "끔")
-                : "Apple Intelligence 필요",
+                : state.summarizerAvailability.userDescription,
             symbolName: "sparkles",
             isActive: aiOn,
             isEnabled: state.isSummarizerAvailable,
@@ -1235,15 +1297,11 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         self.recentDrawerButton = drawerBtn
 
         let canClear = state.visibleCount > 0
-        let clearTitle: String
-        if state.settings.displayMode == .dedicatedBoard && state.hasPinnedCards && state.hasUnpinnedCards {
-            clearTitle = "고정 제외"
-        } else {
-            clearTitle = "비우기"
-        }
+        let isPinnedSelectiveClear = (state.settings.displayMode == .dedicatedBoard && state.hasPinnedCards && state.hasUnpinnedCards)
+        let clearTitle: String = isPinnedSelectiveClear ? "고정 제외" : "비우기"
         let clearBtn = PillActionButton(
             title: clearTitle,
-            leadingSymbol: "trash",
+            leadingSymbol: isPinnedSelectiveClear ? "checkmark.circle" : "trash",
             fontSize: 11.5,
             iconSize: 11,
             height: 28,
@@ -1259,6 +1317,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         )
         clearBtn.isEnabled = canClear
         if !canClear { clearBtn.alphaValue = 0.45 }
+        self.clearActionButton = clearBtn
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -1290,33 +1349,45 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         listStack.alignment = .leading
         listStack.spacing = 4
 
-        let entries = Array(state.recentItems.prefix(15))
+        let entries = Array(state.recentItems.prefix(20))
         for entry in entries {
-            let isThread = (ChannelTitleMatcher.splitThreadTitle(entry.title) != nil)
+            let split = ChannelTitleMatcher.splitThreadTitle(entry.title)
+            let isThread = (split != nil)
             let badge: String
             let badgeColor: NSColor
             switch entry.priority {
             case .mention:
-                badge = entry.priority.badgeText ?? "@멘션"
+                let base = entry.priority.badgeText ?? "@멘션"
+                badge = isThread ? "\(base) · 글타래" : base
                 badgeColor = .systemOrange
             case .dm:
-                badge = entry.priority.badgeText ?? "DM"
+                let base = entry.priority.badgeText ?? "DM"
+                badge = isThread ? "\(base) · 글타래" : base
                 badgeColor = .systemBlue
             case .group:
                 badge = isThread ? "글타래" : "일반"
                 badgeColor = isThread ? .systemTeal : .systemGray
             case .bot:
-                badge = entry.priority.badgeText ?? "BOT"
+                let base = entry.priority.badgeText ?? "BOT"
+                badge = isThread ? "\(base) · 글타래" : base
                 badgeColor = .systemTeal
             }
-            let senderPrefix = (entry.sender?.isEmpty == false) ? "\(entry.sender!): " : ""
-            let previewBody = "\(senderPrefix)\(entry.snippet)"
-            let snippet = previewBody.isEmpty ? "" : " — \(String(previewBody.prefix(28)))"
+            let rowTitle: String
+            if state.settings.privacyModeEnabled {
+                rowTitle = split?.parentRoom ?? entry.title
+            } else {
+                let displayTitle = split.map { "\($0.parentRoom) · \($0.threadTopic)" } ?? entry.title
+                let senderPrefix = (entry.sender?.isEmpty == false) ? "\(entry.sender!): " : ""
+                let previewBody = "\(senderPrefix)\(entry.snippet)"
+                let snippet = previewBody.isEmpty ? "" : " — \(String(previewBody.prefix(28)))"
+                rowTitle = "\(displayTitle)\(snippet)"
+            }
+            recentRowLabelsForTesting.append(rowTitle)
             let timeText = BoardFormatters.formatTime(entry.deliveredDate, calendar: state.calendar)
             let row = ClickableActionRow(
                 badgeText: badge,
                 badgeColor: badgeColor,
-                title: "\(entry.title)\(snippet)",
+                title: rowTitle,
                 trailingText: timeText,
                 isActiveDot: entry.isCurrentlyVisible,
                 increaseContrast: increaseContrast,
@@ -1408,9 +1479,14 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     private func buildSecondaryRecoveryRow(state: QuickControlState) -> NSView {
         var views: [NSView] = []
         if state.settings.displayMode == .dedicatedBoard, let latest = state.dismissedHistory.first {
+            let maskedTitle = state.settings.privacyModeEnabled
+                ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: latest.title) ?? latest.title)
+                : latest.title
             let undoBtn = PillActionButton(
-                title: "↩ \(String(latest.title.prefix(14)))",
+                title: String(maskedTitle.prefix(14)),
+                leadingSymbol: "arrow.uturn.backward",
                 fontSize: 11,
+                iconSize: 10.5,
                 height: 24,
                 horizontalPadding: 8,
                 cornerRadius: 7,
@@ -1422,6 +1498,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                     self?.callbacks.onRestoreLastDismissed()
                 }
             )
+            self.undoRecoveryActionButton = undoBtn
             views.append(undoBtn)
         }
         if !state.snoozedCards.isEmpty {
@@ -1695,8 +1772,11 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         let sorted = state.snoozedCards.sorted { $0.wakeAt < $1.wakeAt }
         for entry in sorted {
             let timeStr = ContextualSnoozeHelper.formatWakeTime(entry.wakeAt, relativeTo: state.now, calendar: state.calendar)
+            let displayTitle = state.settings.privacyModeEnabled
+                ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: entry.card.title) ?? entry.card.title)
+                : entry.card.title
             let item = NSMenuItem(
-                title: "\(entry.card.title) (\(timeStr) 복귀 · 지금 보기)",
+                title: "\(displayTitle) (\(timeStr) 복귀 · 지금 보기)",
                 action: #selector(wakeSnoozedMenuItemSelected(_:)),
                 keyEquivalent: ""
             )

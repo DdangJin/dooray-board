@@ -9,12 +9,14 @@ public final class BotTickerBarView: AccessibleCardContainerView {
     private let summaryLabel = NSTextField(labelWithString: "")
     private var closeButton: PillActionButton!
     private var motionInput: AccessibilityMotionInput
+    private var privacyModeEnabled = false
     private var onActivate: (NSView) -> Void
     private var onDismissAll: () -> Void
     private var trackingArea: NSTrackingArea?
     private var isBodyPressed = false
 
     public var closeButtonForTesting: PillActionButton { closeButton }
+    public var summaryTextForTesting: String { summaryLabel.stringValue }
 
     private var isHovered = false {
         didSet {
@@ -26,10 +28,12 @@ public final class BotTickerBarView: AccessibleCardContainerView {
         frame: NSRect,
         botCards: [ChannelCard],
         fontMultiplier: Double = 1.0,
+        privacyModeEnabled: Bool = false,
         motionInput: AccessibilityMotionInput = AccessibilityMotionInput(),
         onActivate: @escaping (NSView) -> Void,
         onDismissAll: @escaping () -> Void
     ) {
+        self.privacyModeEnabled = privacyModeEnabled
         self.motionInput = motionInput
         self.onActivate = onActivate
         self.onDismissAll = onDismissAll
@@ -101,6 +105,7 @@ public final class BotTickerBarView: AccessibleCardContainerView {
             frame: frame,
             botCards: botCards,
             fontMultiplier: fontMultiplier,
+            privacyModeEnabled: privacyModeEnabled,
             motionInput: motionInput,
             onActivate: onActivate,
             onDismissAll: onDismissAll
@@ -111,6 +116,7 @@ public final class BotTickerBarView: AccessibleCardContainerView {
         frame: NSRect,
         botCards: [ChannelCard],
         fontMultiplier: Double = 1.0,
+        privacyModeEnabled: Bool = false,
         motionInput: AccessibilityMotionInput = AccessibilityMotionInput(),
         onActivate: @escaping (NSView) -> Void,
         onDismissAll: @escaping () -> Void
@@ -118,12 +124,15 @@ public final class BotTickerBarView: AccessibleCardContainerView {
         if self.frame != frame {
             self.frame = frame
         }
+        self.privacyModeEnabled = privacyModeEnabled
         self.motionInput = motionInput
         self.onActivate = onActivate
         self.onDismissAll = onDismissAll
 
         let totalCount = botCards.reduce(0) { $0 + $1.messages.count }
-        self.accessibilitySummary = "봇 및 뉴스 알림 \(botCards.count)개 대화방, 총 \(totalCount)건"
+        self.accessibilitySummary = privacyModeEnabled
+            ? "봇 및 뉴스 알림 \(botCards.count)개 대화방, 총 \(totalCount)건, 내용 가림 적용됨"
+            : "봇 및 뉴스 알림 \(botCards.count)개 대화방, 총 \(totalCount)건"
 
         let mult = CGFloat(fontMultiplier)
         badgeLabel.stringValue = "BOT \(totalCount)건"
@@ -131,6 +140,10 @@ public final class BotTickerBarView: AccessibleCardContainerView {
         closeButton.updateHeight(round(22 * mult), iconSize: round(10 * mult))
 
         var summaryParts = botCards.prefix(4).map { card -> String in
+            if privacyModeEnabled {
+                let displayTitle = ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: card.title) ?? card.title
+                return "[\(displayTitle)] (\(card.messages.count)건 · 내용 가림)"
+            }
             let latest = card.messages.first
             let snippet = (latest?.cleanBody ?? "").replacingOccurrences(of: "\n", with: " ")
             let attTitle = (latest?.attachment?.title ?? "").replacingOccurrences(of: "\n", with: " ")

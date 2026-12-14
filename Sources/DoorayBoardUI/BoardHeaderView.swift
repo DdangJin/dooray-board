@@ -40,6 +40,8 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     private var currentSnoozedSummaries: [SnoozedCard] = []
     private var currentWakeTimeNow: Date = Date()
     private var currentCalendar: Calendar = .autoupdatingCurrent
+    private var currentPrivacyModeEnabled = false
+    private var lastReduceTransparency: Bool?
     private let motionInputProvider: @MainActor () -> AccessibilityMotionInput
 
     public var headerLeftFrame: NSRect { headerLeftStack.frame }
@@ -54,6 +56,8 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     public var privacyPillForTesting: ClickablePillView { privacyPill }
     public var isPrivacyPillVisibleForTesting: Bool { !privacyPill.isHidden }
     public var settingsButtonTitleForTesting: String { settingsButton.title }
+    public var undoToolTipForTesting: String? { undoButton.toolTip }
+    public var rightContainerTypeNameForTesting: String { String(describing: type(of: headerRightContainer!)) }
 
     public var onHideBoard: (() -> Void)?
     public var onDisplayButtonTapped: ((NSView) -> Void)?
@@ -100,6 +104,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         iconView.wantsLayer = true
         iconView.layer?.cornerRadius = 6
         iconView.layer?.masksToBounds = true
+        iconView.setAccessibilityElement(false)
 
         let titleLabel = NSTextField(labelWithString: "Dooray 알림")
         titleLabel.font = NSFont.systemFont(ofSize: 15, weight: .bold)
@@ -309,32 +314,17 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             undoButton,
             clearAllButton,
         ])
+        let spacing: CGFloat = boardWidth < 940 ? 6 : 8
         headerRight.translatesAutoresizingMaskIntoConstraints = false
         headerRight.orientation = .horizontal
         headerRight.alignment = .centerY
-        headerRight.spacing = boardWidth < 940 ? 6 : 8
+        headerRight.spacing = spacing
         headerRight.detachesHiddenViews = true
         headerRight.setHuggingPriority(.required, for: .horizontal)
         self.headerRightStack = headerRight
 
-        let rightGroup = GlassSurfaceFactory.makeContainer(
-            frame: .zero,
-            spacing: boardWidth < 940 ? 6 : 8,
-            reduceTransparency: motionInputProvider().reduceTransparency
-        )
-        rightGroup.container.translatesAutoresizingMaskIntoConstraints = false
-        self.headerRightContainer = rightGroup.container
-        headerRight.autoresizingMask = []
-        rightGroup.contentHost.addSubview(headerRight)
-        NSLayoutConstraint.activate([
-            headerRight.leadingAnchor.constraint(equalTo: rightGroup.contentHost.leadingAnchor),
-            headerRight.trailingAnchor.constraint(equalTo: rightGroup.contentHost.trailingAnchor),
-            headerRight.topAnchor.constraint(equalTo: rightGroup.contentHost.topAnchor),
-            headerRight.bottomAnchor.constraint(equalTo: rightGroup.contentHost.bottomAnchor),
-        ])
-
         addSubview(headerLeft)
-        addSubview(rightGroup.container)
+        installHeaderRightContainer(reduceTransparency: motionInputProvider().reduceTransparency, spacing: spacing)
 
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: Self.preferredHeight),
@@ -342,15 +332,36 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             headerLeft.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
             headerLeft.centerYAnchor.constraint(equalTo: centerYAnchor),
 
-            rightGroup.container.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
-            rightGroup.container.centerYAnchor.constraint(equalTo: centerYAnchor),
-
-            headerLeft.trailingAnchor.constraint(lessThanOrEqualTo: rightGroup.container.leadingAnchor, constant: -12),
-
             divider.leadingAnchor.constraint(equalTo: leadingAnchor),
             divider.trailingAnchor.constraint(equalTo: trailingAnchor),
             divider.bottomAnchor.constraint(equalTo: bottomAnchor),
             divider.heightAnchor.constraint(equalToConstant: 1),
+        ])
+    }
+
+    private func installHeaderRightContainer(reduceTransparency: Bool, spacing: CGFloat) {
+        headerRightStack.removeFromSuperview()
+        headerRightContainer?.removeFromSuperview()
+        let rightGroup = GlassSurfaceFactory.makeContainer(
+            frame: .zero,
+            spacing: spacing,
+            reduceTransparency: reduceTransparency
+        )
+        rightGroup.container.translatesAutoresizingMaskIntoConstraints = false
+        self.headerRightContainer = rightGroup.container
+        self.lastReduceTransparency = reduceTransparency
+        headerRightStack.autoresizingMask = []
+        rightGroup.contentHost.addSubview(headerRightStack)
+        addSubview(rightGroup.container)
+        NSLayoutConstraint.activate([
+            headerRightStack.leadingAnchor.constraint(equalTo: rightGroup.contentHost.leadingAnchor),
+            headerRightStack.trailingAnchor.constraint(equalTo: rightGroup.contentHost.trailingAnchor),
+            headerRightStack.topAnchor.constraint(equalTo: rightGroup.contentHost.topAnchor),
+            headerRightStack.bottomAnchor.constraint(equalTo: rightGroup.contentHost.bottomAnchor),
+
+            rightGroup.container.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
+            rightGroup.container.centerYAnchor.constraint(equalTo: centerYAnchor),
+            headerLeftStack.trailingAnchor.constraint(lessThanOrEqualTo: rightGroup.container.leadingAnchor, constant: -12),
         ])
     }
 
@@ -386,13 +397,20 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         self.currentSnoozedSummaries = snoozedCards.sorted { $0.wakeAt < $1.wakeAt }
         self.currentWakeTimeNow = now
         self.currentCalendar = calendar
+        self.currentPrivacyModeEnabled = settings.privacyModeEnabled
+
+        let motion = motionInputProvider()
+        let rightSpacing: CGFloat = boardWidth < 940 ? 6 : 8
+        if lastReduceTransparency != motion.reduceTransparency {
+            installHeaderRightContainer(reduceTransparency: motion.reduceTransparency, spacing: rightSpacing)
+        }
 
         let compactness = HeaderLayoutCompactness.forWidth(Double(boardWidth))
         let isNarrowHeader = (compactness != .full)
         let isUltraNarrowHeader = (compactness == .portrait)
 
-        headerLeftStack.spacing = boardWidth < 940 ? 6 : 8
-        headerRightStack.spacing = boardWidth < 940 ? 6 : 8
+        headerLeftStack.spacing = rightSpacing
+        headerRightStack.spacing = rightSpacing
         headerTitleLabel.isHidden = (compactness == .narrow || compactness == .portrait)
         displayButtonMaxWidthConstraint?.constant = isUltraNarrowHeader ? 96 : (isNarrowHeader ? 140 : 210)
 
@@ -415,17 +433,21 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             )
         }
 
+        let maskTitleForHeader: (String) -> String = { title in
+            guard settings.privacyModeEnabled else { return title }
+            return ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: title) ?? title
+        }
         if let undoTitle, !undoTitle.isEmpty {
             undoButton.isHidden = false
-            undoButton.toolTip = "↩ '\(undoTitle)' 되돌리기"
+            undoButton.toolTip = "'\(maskTitleForHeader(undoTitle))' 되돌리기"
         } else if let recallTitle, !recallTitle.isEmpty {
             undoButton.isHidden = false
-            undoButton.toolTip = "사라진 최근 알림 다시 보기: '\(recallTitle)' (계속 눌러 이전 알림 불러오기)"
+            undoButton.toolTip = "사라진 최근 알림 다시 보기: '\(maskTitleForHeader(recallTitle))' (계속 눌러 이전 알림 불러오기)"
         } else {
             undoButton.isHidden = true
+            undoButton.toolTip = nil
         }
 
-        let motion = motionInputProvider()
         let highContrast = motion.increaseContrast
         headerClockLabel.textColor = BoardColors.textWhite(alpha: highContrast ? 0.90 : 0.78)
         privacyButton.setLeadingSymbol(settings.privacyModeEnabled ? "lock.fill" : "lock.open", animated: false)
@@ -456,14 +478,14 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
                 self?.onOpenFullDiskAccess?()
             }
             watcherErrorPill.toolTip = "클릭하여 전체 디스크 접근 권한 설정 열기"
-            watcherErrorPill.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.28).cgColor
+            watcherErrorPill.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(highContrast ? 0.44 : 0.28).cgColor
             watcherErrorPillLabel.textColor = NSColor.systemYellow
             watcherErrorPillLabel.stringValue = "권한 필요"
         } else if case .error = watcherStatus {
             watcherErrorPill.isHidden = false
             watcherErrorPill.onTap = nil
             watcherErrorPill.toolTip = "usernoted DB 감시 오류"
-            watcherErrorPill.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.28).cgColor
+            watcherErrorPill.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(highContrast ? 0.44 : 0.28).cgColor
             watcherErrorPillLabel.textColor = NSColor.systemRed
             watcherErrorPillLabel.stringValue = "감시 오류"
         } else {
@@ -494,7 +516,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             statusPill.isHidden = false
             statusPill.onTap = nil
             statusPill.toolTip = nil
-            statusPill.layer?.backgroundColor = BoardColors.textWhite(alpha: 0.14).cgColor
+            statusPill.layer?.backgroundColor = BoardColors.textWhite(alpha: highContrast ? 0.24 : 0.14).cgColor
             statusPillLabel.textColor = BoardColors.textPrimary
             statusPillLabel.stringValue = totalMsgs > cards.count
                 ? "대화방 \(cards.count)개 · \(totalMsgs)건"
@@ -550,7 +572,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             let autoQuiet = settings.isQuietHoursActive(at: now, calendar: calendar)
                 || settings.isFocusSyncPauseActive(at: now)
             pausedPill.toolTip = autoQuiet ? "클릭하여 1시간 동안 알림 재개" : "클릭하여 알림 재개"
-            pausedPill.layer?.backgroundColor = NSColor.systemYellow.withAlphaComponent(0.26).cgColor
+            pausedPill.layer?.backgroundColor = NSColor.systemYellow.withAlphaComponent(highContrast ? 0.42 : 0.26).cgColor
             pausedPillLabel.textColor = NSColor.systemYellow
             if isNarrowHeader {
                 switch settings.pauseState(at: now, calendar: calendar) {
@@ -616,24 +638,27 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             filterPill.isHidden = true
             filterPill.onTap = nil
             filterPill.toolTip = nil
+            filterPill.accessibilityTitleOverride = nil
         case .humanOnly:
             filterPill.isHidden = false
             filterPill.onTap = { [weak self] in
                 self?.onResetFilterToAll?()
             }
             filterPill.toolTip = "클릭하여 전체 알림 보기로 전환"
-            filterPill.layer?.backgroundColor = NSColor.systemTeal.withAlphaComponent(0.38).cgColor
+            filterPill.layer?.backgroundColor = NSColor.systemTeal.withAlphaComponent(highContrast ? 0.54 : 0.38).cgColor
             filterPillLabel.textColor = BoardColors.textPrimary
             filterPillLabel.stringValue = isNarrowHeader ? "사람만" : "사람 대화만"
+            filterPill.accessibilityTitleOverride = "필터: 사람 대화만 표시 중"
         case .dmAndMentionOnly:
             filterPill.isHidden = false
             filterPill.onTap = { [weak self] in
                 self?.onResetFilterToAll?()
             }
             filterPill.toolTip = "클릭하여 전체 알림 보기로 전환"
-            filterPill.layer?.backgroundColor = NSColor.systemPurple.withAlphaComponent(0.45).cgColor
+            filterPill.layer?.backgroundColor = NSColor.systemPurple.withAlphaComponent(highContrast ? 0.62 : 0.45).cgColor
             filterPillLabel.textColor = BoardColors.textPrimary
             filterPillLabel.stringValue = isNarrowHeader ? "DM·멘션" : "DM·멘션 집중"
+            filterPill.accessibilityTitleOverride = "필터: DM 및 멘션만 표시 중"
         }
 
         if !currentSnoozedSummaries.isEmpty {
@@ -642,15 +667,17 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
                 self?.showSnoozedMenu()
             }
             snoozedPill.toolTip = "임시 보류 중인 대화방 확인 및 즉시 다시 보기"
-            snoozedPill.layer?.backgroundColor = NSColor.systemIndigo.withAlphaComponent(0.32).cgColor
+            snoozedPill.layer?.backgroundColor = NSColor.systemIndigo.withAlphaComponent(highContrast ? 0.48 : 0.32).cgColor
             snoozedPillLabel.textColor = BoardColors.textPrimary
             snoozedPillLabel.stringValue = isUltraNarrowHeader
                 ? "보류 \(currentSnoozedSummaries.count)"
                 : "보류 \(currentSnoozedSummaries.count)건"
+            snoozedPill.accessibilityTitleOverride = "임시 보류 중인 대화방 \(currentSnoozedSummaries.count)건"
         } else {
             snoozedPill.isHidden = true
             snoozedPill.onTap = nil
             snoozedPill.toolTip = nil
+            snoozedPill.accessibilityTitleOverride = nil
         }
 
         updateClock(now: now, calendar: calendar)
@@ -716,12 +743,19 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         syncHoverFromCursor()
     }
 
-    private func showSnoozedMenu() {
+    public func buildSnoozedMenuForTesting() -> NSMenu {
+        buildSnoozedMenu()
+    }
+
+    private func buildSnoozedMenu() -> NSMenu {
         let menu = NSMenu()
         for entry in currentSnoozedSummaries {
             let timeStr = BoardFormatters.formatWakeTime(entry.wakeAt, relativeTo: currentWakeTimeNow, calendar: currentCalendar)
+            let displayTitle = currentPrivacyModeEnabled
+                ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: entry.card.title) ?? entry.card.title)
+                : entry.card.title
             let item = NSMenuItem(
-                title: "\(entry.card.title) (\(timeStr) 복귀 · 지금 보기)",
+                title: "\(displayTitle) (\(timeStr) 복귀 · 지금 보기)",
                 action: #selector(wakeSnoozedMenuItemTapped(_:)),
                 keyEquivalent: ""
             )
@@ -742,6 +776,11 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             allItem.target = self
             menu.addItem(allItem)
         }
+        return menu
+    }
+
+    private func showSnoozedMenu() {
+        let menu = buildSnoozedMenu()
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: snoozedPill)
         snoozedPill.syncHoverFromCursor()
         syncHoverFromCursor()

@@ -77,6 +77,10 @@ public final class BoardCardView: AccessibleCardContainerView {
         let isPrimary: Bool
         let isBotCard: Bool
         let showTimeCue: Bool
+        let priority: PriorityTier
+        let sender: String
+        let cleanBody: String
+        let timeZoneIdentifier: String
     }
     private var formattedMessageCache: [MessageTextCacheKey: NSAttributedString] = [:]
     public private(set) var contentRebuildCountForTesting: Int = 0
@@ -202,7 +206,10 @@ public final class BoardCardView: AccessibleCardContainerView {
         self.lastIncreaseContrast = initialMotion.increaseContrast
         self.lastReduceTransparency = initialMotion.reduceTransparency
         self.lastDifferentiateWithoutColor = initialMotion.differentiateWithoutColor
-        self.accessibilitySummary = DefaultBoardPresenter.cardAccessibilitySummary(for: card)
+        self.accessibilitySummary = DefaultBoardPresenter.cardAccessibilitySummary(
+            for: card,
+            privacyModeEnabled: privacyModeEnabled
+        )
         wantsLayer = true
         layer?.cornerRadius = 14
         layer?.cornerCurve = .continuous
@@ -272,7 +279,10 @@ public final class BoardCardView: AccessibleCardContainerView {
             self.card = card
             self.isHighlighted = isHighlighted
             if metaChanged {
-                self.accessibilitySummary = DefaultBoardPresenter.cardAccessibilitySummary(for: card)
+                self.accessibilitySummary = DefaultBoardPresenter.cardAccessibilitySummary(
+                    for: card,
+                    privacyModeEnabled: privacyModeEnabled
+                )
                 self.patchDynamicCardState()
             } else {
                 self.updateAppearance()
@@ -295,7 +305,10 @@ public final class BoardCardView: AccessibleCardContainerView {
             self.mentionBuilder = MentionAttributedTextBuilder(matcher: mentionMatcher, rule: mentionRule)
             self.formattedMessageCache.removeAll()
         }
-        self.accessibilitySummary = DefaultBoardPresenter.cardAccessibilitySummary(for: card)
+        self.accessibilitySummary = DefaultBoardPresenter.cardAccessibilitySummary(
+            for: card,
+            privacyModeEnabled: privacyModeEnabled
+        )
         self.updateAppearance()
         self.rebuildContent()
         self.syncHoverFromCursor()
@@ -1101,8 +1114,10 @@ public final class BoardCardView: AccessibleCardContainerView {
             openHint.font = NSFont.systemFont(ofSize: round(11 * CGFloat(fontMultiplier)), weight: .regular)
             openHint.textColor = BoardColors.textWhite(alpha: highContrast ? 0.88 : 0.72)
             openHint.toolTip = useDeepLinkOnCardClick
-                ? "해당 대화방으로 이동합니다 (⌥클릭: 재로딩 없이 메신저 열기)"
-                : "메신저 창을 새로고침 없이 앞으로 가져옵니다 (⌥클릭: 대화방 딥링크 이동)"
+                ? (card.isThread
+                    ? "해당 글타래로 이동합니다 (⌥클릭: 재로딩 없이 메신저 열기)"
+                    : "해당 대화방으로 이동합니다 (⌥클릭: 재로딩 없이 메신저 열기)")
+                : "메신저 창을 새로고침 없이 앞으로 가져옵니다 (⌥클릭: \(card.isThread ? "글타래" : "대화방") 딥링크 이동)"
             openHint.lineBreakMode = .byTruncatingTail
             openHint.maximumNumberOfLines = 1
             openHint.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -1170,6 +1185,7 @@ public final class BoardCardView: AccessibleCardContainerView {
                 weight: .semibold
             )
             let iv = NSImageView(image: sym.withSymbolConfiguration(iconCfg) ?? sym)
+            iv.setAccessibilityElement(false)
             iv.contentTintColor = BoardColors.textWhite(alpha: highContrast ? 0.86 : 0.56)
             iv.translatesAutoresizingMaskIntoConstraints = false
             iv.setContentHuggingPriority(.required, for: .horizontal)
@@ -1235,6 +1251,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         if let sparkImg = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil) {
             let iconCfg = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .bold)
             let iv = NSImageView(image: sparkImg.withSymbolConfiguration(iconCfg) ?? sparkImg)
+            iv.setAccessibilityElement(false)
             iv.contentTintColor = BoardColors.textWhite(alpha: highContrast ? 1.0 : 0.95)
             iv.translatesAutoresizingMaskIntoConstraints = false
             badgeStack.addArrangedSubview(iv)
@@ -1536,6 +1553,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         if let symbolName, let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil) {
             let cfg = NSImage.SymbolConfiguration(pointSize: round(9.5 * CGFloat(fontMultiplier)), weight: .bold)
             let iv = NSImageView(image: img.withSymbolConfiguration(cfg) ?? img)
+            iv.setAccessibilityElement(false)
             iv.contentTintColor = textColor
             iv.translatesAutoresizingMaskIntoConstraints = false
             stack.addArrangedSubview(iv)
@@ -1570,7 +1588,11 @@ public final class BoardCardView: AccessibleCardContainerView {
             fontSizeKey: Int(round(fontSize * 10)),
             isPrimary: isPrimary,
             isBotCard: isBotCard,
-            showTimeCue: showTimeCue
+            showTimeCue: showTimeCue,
+            priority: message.priority,
+            sender: message.sender ?? "",
+            cleanBody: message.cleanBody,
+            timeZoneIdentifier: calendar.timeZone.identifier
         )
         if let cached = formattedMessageCache[key] {
             return cached
@@ -1661,7 +1683,7 @@ public final class BoardCardView: AccessibleCardContainerView {
 
     override public func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
         var actions: [NSAccessibilityCustomAction] = [
-            NSAccessibilityCustomAction(name: "대화방 열기") { [weak self] in
+            NSAccessibilityCustomAction(name: card.isThread ? "글타래 열기" : "대화방 열기") { [weak self] in
                 self?.onActivate(false)
                 return true
             },
@@ -1701,7 +1723,7 @@ public final class BoardCardView: AccessibleCardContainerView {
             }
         )
         actions.append(
-            NSAccessibilityCustomAction(name: "이 대화방 숨기기") { [weak self] in
+            NSAccessibilityCustomAction(name: card.isThread ? "이 글타래 숨기기" : "이 대화방 숨기기") { [weak self] in
                 self?.onMute()
                 return true
             }
@@ -1920,7 +1942,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     private func buildContextMenu() -> NSMenu {
         let menu = NSMenu()
         let openItem = NSMenuItem(
-            title: useDeepLinkOnCardClick ? "대화방 열기" : "Dooray 메신저 열기",
+            title: useDeepLinkOnCardClick ? (card.isThread ? "글타래 열기" : "대화방 열기") : "Dooray 메신저 열기",
             action: #selector(contextOpenCard(_:)),
             keyEquivalent: ""
         )
@@ -1997,12 +2019,20 @@ public final class BoardCardView: AccessibleCardContainerView {
             menu.addItem(snoozeRoot)
         }
 
-        let muteItem = NSMenuItem(title: "이 대화방 숨기기", action: #selector(contextMuteChannel), keyEquivalent: "")
+        let muteItem = NSMenuItem(
+            title: card.isThread ? "이 글타래 숨기기" : "이 대화방 숨기기",
+            action: #selector(contextMuteChannel),
+            keyEquivalent: ""
+        )
         muteItem.target = self
         menu.addItem(muteItem)
 
         if let onMuteTemporarily {
-            let muteRoot = NSMenuItem(title: "이 대화방 일시 알림 끄기", action: nil, keyEquivalent: "")
+            let muteRoot = NSMenuItem(
+                title: card.isThread ? "이 글타래 일시 알림 끄기" : "이 대화방 일시 알림 끄기",
+                action: nil,
+                keyEquivalent: ""
+            )
             let muteSub = NSMenu()
             let mute1h = NSMenuItem(title: "1시간 동안 알림 끄기", action: #selector(contextMute1Hour), keyEquivalent: "")
             mute1h.target = self

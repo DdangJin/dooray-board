@@ -1,0 +1,305 @@
+import AppKit
+import DoorayBoardCore
+import Foundation
+
+/// Host-only actions provided by `AppDelegate` (or test hosts) for platform dialogs and process lifecycle.
+@MainActor
+public struct ControlSurfaceHostActions {
+    public var onPromptCustomDisplay: (() -> Void)?
+    public var onOpenSettingsWindow: (() -> Void)?
+    public var onPresentUpdate: (() -> Void)?
+    public var onToggleLaunchAtLogin: (() -> Void)?
+    public var onCheckForUpdates: (() -> Void)?
+    public var onOpenFullDiskAccess: (() -> Void)?
+    public var onOpenLogFile: (() -> Void)?
+    public var onQuit: (() -> Void)?
+
+    public init(
+        onPromptCustomDisplay: (() -> Void)? = nil,
+        onOpenSettingsWindow: (() -> Void)? = nil,
+        onPresentUpdate: (() -> Void)? = nil,
+        onToggleLaunchAtLogin: (() -> Void)? = nil,
+        onCheckForUpdates: (() -> Void)? = nil,
+        onOpenFullDiskAccess: (() -> Void)? = nil,
+        onOpenLogFile: (() -> Void)? = nil,
+        onQuit: (() -> Void)? = nil
+    ) {
+        self.onPromptCustomDisplay = onPromptCustomDisplay
+        self.onOpenSettingsWindow = onOpenSettingsWindow
+        self.onPresentUpdate = onPresentUpdate
+        self.onToggleLaunchAtLogin = onToggleLaunchAtLogin
+        self.onCheckForUpdates = onCheckForUpdates
+        self.onOpenFullDiskAccess = onOpenFullDiskAccess
+        self.onOpenLogFile = onOpenLogFile
+        self.onQuit = onQuit
+    }
+}
+
+extension AppSessionCoordinator {
+    /// Builds the single authoritative `QuickControlState` consumed by both `QuickControlPanel` and `SettingsWindowController`.
+    public func buildQuickControlState(
+        displays: [DisplayDescriptor] = ScreenBridge.descriptors(),
+        appVersion: String = AppConstants.appVersion
+    ) -> QuickControlState {
+        let settings = settingsStore.load()
+        let now = clock.now()
+        let cal = calendar.calendar
+        let snapshot = engine.snapshot
+        let targetName = settings.cliDisplayOverride
+            ?? settings.targetDisplayName
+            ?? ScreenMatcher.defaultDisplayName(from: displays)
+        let resolvedDisplay = ScreenMatcher.resolveTargetDisplay(
+            named: targetName,
+            preferredDisplayId: settings.effectiveTargetDisplayId,
+            in: displays
+        )
+        let summarizerAvailability = summarizer?.availability ?? .unsupportedOS
+
+        return QuickControlState(
+            settings: settings,
+            watcherStatus: snapshot.watcherStatus,
+            displays: displays,
+            resolvedDisplay: resolvedDisplay,
+            targetDisplayName: targetName,
+            highPriorityItems: engine.activeHighPriorityItems,
+            recentItems: recentNotificationMenuItems(),
+            dismissedHistory: snapshot.dismissedHistory,
+            snoozedCards: snapshot.snoozedCards.sorted { $0.wakeAt < $1.wakeAt },
+            recentTitles: engine.recentTitles,
+            visibleCount: engine.visibleCount,
+            pausedArrivalCount: snapshot.pausedArrivalCount,
+            pausedCatchUpSummary: snapshot.pausedCatchUpSummary,
+            hasPinnedCards: snapshot.cards.contains(where: { $0.isPinned }),
+            hasUnpinnedCards: snapshot.cards.contains(where: { !$0.isPinned }),
+            isSummarizerAvailable: summarizerAvailability.isAvailable,
+            summarizerAvailability: summarizerAvailability,
+            updateStatus: updateStatus,
+            loginItemState: loginItemMenuState(),
+            appVersion: appVersion,
+            now: now,
+            calendar: cal
+        )
+    }
+
+    /// Builds canonical `QuickControlCallbacks` directly wired to this coordinator so production and E2E tests execute the same graph.
+    public func buildQuickControlCallbacks(
+        hostActions: ControlSurfaceHostActions = ControlSurfaceHostActions(),
+        performAction: @escaping (@escaping () -> Void) -> Void = { action in action() }
+    ) -> QuickControlCallbacks {
+        var callbacks = QuickControlCallbacks()
+        callbacks.onTogglePause = { [weak self] in
+            performAction { self?.togglePause() }
+        }
+        callbacks.onResumePause = { [weak self] in
+            performAction { self?.resumePause() }
+        }
+        callbacks.onSnoozeMinutes = { [weak self] minutes in
+            performAction { self?.snooze(minutes: minutes) }
+        }
+        callbacks.onToggleHideBoard = { [weak self] in
+            performAction { self?.toggleHideBoard() }
+        }
+        callbacks.onTogglePrivacyMode = { [weak self] in
+            performAction { self?.togglePrivacyMode() }
+        }
+        callbacks.onSelectFilterMode = { [weak self] mode in
+            performAction { self?.selectFilterMode(mode) }
+        }
+        callbacks.onToggleOnDeviceSummary = { [weak self] in
+            performAction { self?.toggleEnableOnDeviceSummary() }
+        }
+        callbacks.onActivateHighPriority = { [weak self] cardId, optionPressed in
+            performAction { self?.activateCardFromMenu(cardId: cardId, optionPressed: optionPressed) }
+        }
+        callbacks.onReplayLatest = { [weak self] in
+            performAction { self?.replayLatest() }
+        }
+        callbacks.onReplayNotification = { [weak self] id in
+            performAction { self?.replayNotification(id: id) }
+        }
+        callbacks.onReplayAllDisappeared = { [weak self] in
+            performAction { self?.replayAllDisappeared() }
+        }
+        callbacks.onDismissVisible = { [weak self] in
+            performAction { self?.dismissVisible() }
+        }
+        callbacks.onRestoreLastDismissed = { [weak self] in
+            performAction { self?.restoreLastDismissed() }
+        }
+        callbacks.onWakeSnoozedCard = { [weak self] id in
+            performAction { self?.wakeSnoozed(cardId: id) }
+        }
+        callbacks.onWakeAllSnoozed = { [weak self] in
+            performAction { self?.wakeAllSnoozed() }
+        }
+        callbacks.onShowPausedArrivals = { [weak self] in
+            performAction { self?.showPausedArrivals() }
+        }
+        callbacks.onSelectDisplayMode = { [weak self] mode in
+            performAction { self?.selectDisplayMode(mode) }
+        }
+        callbacks.onSelectFontScale = { [weak self] scale in
+            performAction { self?.selectFontScale(scale) }
+        }
+        callbacks.onSelectDuration = { [weak self] seconds in
+            performAction { self?.selectDuration(seconds) }
+        }
+        callbacks.onSelectBannerPosition = { [weak self] position in
+            performAction { self?.selectPosition(position) }
+        }
+        callbacks.onSelectDisplay = { [weak self] name, displayId in
+            performAction { self?.applyDisplaySelection(name, displayId: displayId) }
+        }
+        callbacks.onPromptCustomDisplay = { [weak self] in
+            performAction {
+                if let custom = hostActions.onPromptCustomDisplay {
+                    custom()
+                } else {
+                    self?.onPromptCustomDisplay?()
+                }
+            }
+        }
+        callbacks.onOpenFullDiskAccess = { [weak self] in
+            if let custom = hostActions.onOpenFullDiskAccess {
+                custom()
+            } else {
+                self?.openFullDiskAccessSettings()
+            }
+        }
+        callbacks.onOpenSettingsWindow = hostActions.onOpenSettingsWindow ?? {}
+        callbacks.onPresentUpdate = hostActions.onPresentUpdate ?? {}
+        callbacks.onQuit = hostActions.onQuit ?? {}
+        return callbacks
+    }
+
+    /// Builds canonical `SettingsWindowCallbacks` directly wired to this coordinator.
+    public func buildSettingsWindowCallbacks(
+        hostActions: ControlSurfaceHostActions = ControlSurfaceHostActions(),
+        performAction: @escaping (@escaping () -> Void) -> Void = { action in action() }
+    ) -> SettingsWindowCallbacks {
+        var callbacks = SettingsWindowCallbacks()
+        callbacks.onSelectFilterMode = { [weak self] mode in
+            performAction { self?.selectFilterMode(mode) }
+        }
+        callbacks.onToggleChannelMention = { [weak self] in
+            performAction { self?.toggleChannelMention() }
+        }
+        callbacks.onUpdateMentionKeywords = { [weak self] keywords in
+            performAction { self?.updateMentionKeywords(keywords) }
+        }
+        callbacks.onUpdateMutedKeywords = { [weak self] keywords in
+            performAction { self?.updateMutedKeywords(keywords) }
+        }
+        callbacks.onTogglePlaySound = { [weak self] in
+            performAction { self?.togglePlaySoundOnHighPriority() }
+        }
+        callbacks.onSelectAlertSound = { [weak self] soundName in
+            performAction { self?.selectAlertSound(soundName) }
+        }
+        callbacks.onToggleOnDeviceSummary = { [weak self] in
+            performAction { self?.toggleEnableOnDeviceSummary() }
+        }
+        callbacks.onSelectAutoExpire = { [weak self] option in
+            performAction { self?.selectAutoExpire(option) }
+        }
+        callbacks.onToggleKeepP1AutoExpire = { [weak self] in
+            performAction { self?.toggleKeepHighPriorityOnAutoExpire() }
+        }
+        callbacks.onSelectQuietHours = { [weak self] option in
+            performAction { self?.selectQuietHours(option) }
+        }
+        callbacks.onUpdateCustomQuietHours = { [weak self] start, end, weekdaysOnly in
+            performAction { self?.updateCustomQuietHours(startMinute: start, endMinute: end, weekdaysOnly: weekdaysOnly) }
+        }
+        callbacks.onToggleFocusSync = { [weak self] in
+            performAction { self?.toggleSyncWithMacOSFocus() }
+        }
+        callbacks.onSelectDisplayMode = { [weak self] mode in
+            performAction { self?.selectDisplayMode(mode) }
+        }
+        callbacks.onSelectDisplay = { [weak self] name, displayId in
+            performAction { self?.applyDisplaySelection(name, displayId: displayId) }
+        }
+        callbacks.onPromptCustomDisplay = { [weak self] in
+            performAction {
+                if let custom = hostActions.onPromptCustomDisplay {
+                    custom()
+                } else {
+                    self?.onPromptCustomDisplay?()
+                }
+            }
+        }
+        callbacks.onSelectFontScale = { [weak self] scale in
+            performAction { self?.selectFontScale(scale) }
+        }
+        callbacks.onSelectBackdropOpacity = { [weak self] option in
+            performAction { self?.selectBackdropOpacity(option) }
+        }
+        callbacks.onToggleDimStandby = { [weak self] in
+            performAction { self?.toggleDimStandbyMode() }
+        }
+        callbacks.onSelectDuration = { [weak self] seconds in
+            performAction { self?.selectDuration(seconds) }
+        }
+        callbacks.onSelectBannerPosition = { [weak self] position in
+            performAction { self?.selectPosition(position) }
+        }
+        callbacks.onToggleHideFromScreenSharing = { [weak self] in
+            performAction { self?.toggleHideFromScreenSharing() }
+        }
+        callbacks.onTogglePrivacyMode = { [weak self] in
+            performAction { self?.togglePrivacyMode() }
+        }
+        callbacks.onMuteRoom = { [weak self] title in
+            performAction { self?.muteRoom(title: title) }
+        }
+        callbacks.onUnmuteRoom = { [weak self] title in
+            performAction { self?.unmuteRoom(title: title) }
+        }
+        callbacks.onUnmuteTemporaryRoom = { [weak self] title in
+            performAction { self?.unmuteTemporaryRoom(title: title) }
+        }
+        callbacks.onUnmuteAllRooms = { [weak self] in
+            performAction { self?.unmuteAllRooms() }
+        }
+        callbacks.onToggleVIPRoom = { [weak self] title in
+            performAction { self?.toggleVIPRoom(title: title) }
+        }
+        callbacks.onToggleGlobalHotKeys = { [weak self] in
+            performAction { self?.toggleEnableGlobalHotKeys() }
+        }
+        callbacks.onToggleDeepLinkOnCardClick = { [weak self] in
+            performAction { self?.toggleUseDeepLinkOnCardClick() }
+        }
+        callbacks.onToggleLaunchAtLogin = { [weak self] in
+            performAction {
+                if let custom = hostActions.onToggleLaunchAtLogin {
+                    custom()
+                } else {
+                    _ = self?.toggleLaunchAtLogin()
+                }
+            }
+        }
+        callbacks.onCheckForUpdates = { [weak self] in
+            performAction {
+                if let custom = hostActions.onCheckForUpdates {
+                    custom()
+                } else {
+                    self?.checkForUpdates(userInitiated: true)
+                }
+            }
+        }
+        callbacks.onSendTestToast = { [weak self] in
+            performAction { self?.sendTestToast() }
+        }
+        callbacks.onOpenFullDiskAccess = { [weak self] in
+            if let custom = hostActions.onOpenFullDiskAccess {
+                custom()
+            } else {
+                self?.openFullDiskAccessSettings()
+            }
+        }
+        callbacks.onOpenLogFile = hostActions.onOpenLogFile ?? {}
+        return callbacks
+    }
+}

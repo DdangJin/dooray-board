@@ -124,6 +124,7 @@ public final class AppSessionCoordinator {
         overlayCoordinator.onCardTogglePin = { [weak self] id in
             guard let self else { return }
             self.applyEffects(self.engine.togglePin(cardId: id))
+            self.onStatusIconNeedsUpdate?()
         }
         overlayCoordinator.onCardSnooze = { [weak self] id, duration in
             guard let self else { return }
@@ -218,12 +219,17 @@ public final class AppSessionCoordinator {
         threadReplyWatcher?.onNotifications = { [weak self] items in
             Self.dispatchToMain { [weak self] in
                 guard let self else { return }
+                let beforePaused = self.engine.snapshot.pausedArrivalCount
                 self.applyEffects(self.engine.showBatch(items, bypassFilter: false))
+                if self.engine.snapshot.pausedArrivalCount != beforePaused {
+                    self.onStatusIconNeedsUpdate?()
+                }
             }
         }
         threadReplyWatcher?.onThreadRead = { [weak self] channelId, knownTitles in
             Self.dispatchToMain { [weak self] in
                 guard let self else { return }
+                self.doorayLogWatcher.recordSimulatedRead(channelId: channelId)
                 self.applyEffects(self.engine.markChannelRead(channelId: channelId, knownTitles: knownTitles))
             }
         }
@@ -231,9 +237,16 @@ public final class AppSessionCoordinator {
 
     public func initializeFocusState() {
         let initialFocus = focusWatcher.isFocusActive
-        settingsStore.update { $0.isMacOSFocusActive = initialFocus }
+        let updated = settingsStore.update { $0.isMacOSFocusActive = initialFocus }
+        focusWatcher.setSyncEnabled(updated.syncWithMacOSFocus)
         lastFocusActiveLogState = initialFocus
-        lastEffectivePauseState = settingsStore.load().isEffectivelyPaused(at: clock.now(), calendar: calendar.calendar)
+        let effectivePaused = updated.isEffectivelyPaused(at: clock.now(), calendar: calendar.calendar)
+        lastEffectivePauseState = effectivePaused
+        if initialFocus && updated.syncWithMacOSFocus {
+            overlayCoordinator.refreshPauseState()
+            onRescheduleSnoozeTimer?()
+            onStatusIconNeedsUpdate?()
+        }
     }
 
     public func applyEffects(_ effects: [BoardEffect]) {
@@ -241,7 +254,7 @@ public final class AppSessionCoordinator {
         overlayCoordinator.apply(effects)
         var summaryRequestsToMark: [(cardId: UUID, fingerprint: String)] = []
         var queuedSummaries: [(card: ChannelCard, fingerprint: String)] = []
-        let summarizerAvailable = (summarizer?.isAvailable == true)
+        let summarizerAvailable = (summarizer?.isAvailable == true) && !(summarizer?.isThrottled ?? false)
         var didChangeBoardOrBanners = false
 
         for effect in effects {
@@ -354,13 +367,18 @@ public final class AppSessionCoordinator {
             threadReplyWatcher?.recordChannelRead(channelId: channelId)
             applyEffects(engine.markChannelRead(channelId: channelId, knownTitles: knownTitles))
         case .allRead:
+            threadReplyWatcher?.recordAllRead()
             applyEffects(engine.markAllRead(includeTest: false))
         case .allReadBefore(let before):
+            threadReplyWatcher?.recordAllRead()
             applyEffects(engine.markAllRead(includeTest: false, before: before))
         case .channelTransition(let transition):
             threadReplyWatcher?.recordChannelTransition(transition, activeChannelId: doorayLogWatcher.activeChannelId)
-        case .unreadCountIncreased:
-            threadReplyWatcher?.recordUnreadCountIncreased(activeChannelId: doorayLogWatcher.activeChannelId)
+        case .unreadCountIncreased(let oldCount, let newCount):
+            threadReplyWatcher?.recordUnreadCountIncreased(
+                delta: max(1, newCount - oldCount),
+                activeChannelId: doorayLogWatcher.activeChannelId
+            )
         case .threadsOverviewUnreadDecreased:
             threadReplyWatcher?.recordThreadsOverviewUnreadDecreased()
         }
@@ -612,12 +630,24 @@ public final class AppSessionCoordinator {
         if let threadItems = threadReplyWatcher?.recentNotifications, !threadItems.isEmpty {
             for t in threadItems {
                 let duplicate = items.contains { existing in
-                    existing.id == t.id
-                        || (t.recId > 0 && existing.recId == t.recId)
-                        || (t.channelId != nil
-                            && existing.channelId == t.channelId
-                            && abs(existing.deliveredDate.timeIntervalSince(t.deliveredDate)) <= 2.0
-                            && existing.cleanBody == t.cleanBody)
+                    if existing.id == t.id || (t.recId > 0 && existing.recId == t.recId) {
+                        return true
+                    }
+                    let sameChannel: Bool = {
+                        if let chA = t.channelId, !chA.isEmpty, let chB = existing.channelId, !chB.isEmpty {
+                            return chA == chB
+                        }
+                        return ChannelTitleMatcher.titlesMatch(existing.title, t.title)
+                    }()
+                    guard sameChannel, abs(existing.deliveredDate.timeIntervalSince(t.deliveredDate)) <= 5.0 else {
+                        return false
+                    }
+                    if existing.cleanBody == t.cleanBody { return true }
+                    let isPhotoBoth = (existing.cleanBody.contains("사진을 보냈습니다") || existing.cleanBody.hasPrefix("[사진]"))
+                        && (t.cleanBody.contains("사진을 보냈습니다") || t.cleanBody.hasPrefix("[사진]"))
+                    let isFileBoth = (existing.cleanBody.contains("파일을 보냈습니다") || existing.cleanBody.hasPrefix("[파일]"))
+                        && (t.cleanBody.contains("파일을 보냈습니다") || t.cleanBody.hasPrefix("[파일]"))
+                    return isPhotoBoth || isFileBoth
                 }
                 if !duplicate {
                     items.append(t)
@@ -702,6 +732,7 @@ public final class AppSessionCoordinator {
     public func toggleDimStandbyMode() {
         let updated = settingsStore.update { $0.dimStandbyMode.toggle() }
         overlayCoordinator.refreshAppearance()
+        onStatusIconNeedsUpdate?()
         logger?.log("[app] dimStandbyMode = \(updated.dimStandbyMode)")
     }
 
@@ -712,6 +743,7 @@ public final class AppSessionCoordinator {
                 settings.focusSyncOverrideUntil = nil
             }
         }
+        focusWatcher.setSyncEnabled(updated.syncWithMacOSFocus)
         if updated.syncWithMacOSFocus {
             focusWatcher.checkNow()
         }
@@ -722,6 +754,7 @@ public final class AppSessionCoordinator {
     public func toggleHideFromScreenSharing() {
         let updated = settingsStore.update { $0.hideFromScreenSharing.toggle() }
         overlayCoordinator.refreshSharingType()
+        onStatusIconNeedsUpdate?()
         logger?.log("[app] hideFromScreenSharing = \(updated.hideFromScreenSharing)")
     }
 
@@ -732,12 +765,14 @@ public final class AppSessionCoordinator {
         } else {
             hotKeyManager.unregisterAll()
         }
+        onStatusIconNeedsUpdate?()
         logger?.log("[app] enableGlobalHotKeys = \(updated.enableGlobalHotKeys)")
     }
 
     public func toggleUseDeepLinkOnCardClick() {
         let updated = settingsStore.update { $0.useDeepLinkOnCardClick.toggle() }
         overlayCoordinator.refreshAppearance()
+        onStatusIconNeedsUpdate?()
         logger?.log("[app] useDeepLinkOnCardClick = \(updated.useDeepLinkOnCardClick)")
     }
 
@@ -758,6 +793,7 @@ public final class AppSessionCoordinator {
             summarizer?.prewarm()
         }
         applyEffects(engine.refreshSummariesForSettingsChange())
+        onStatusIconNeedsUpdate?()
         logger?.log("[app] enableOnDeviceSummary = \(updated.enableOnDeviceSummary)")
     }
 
@@ -1024,18 +1060,21 @@ public final class AppSessionCoordinator {
     public func toggleChannelMention() {
         let updated = settingsStore.update { $0.includeChannelMention.toggle() }
         applyEffects(engine.reclassifyAll())
+        overlayCoordinator.refreshAppearance()
         logger?.log("[app] includeChannelMention = \(updated.includeChannelMention)")
     }
 
     public func updateMentionKeywords(_ keywords: [String]) {
         settingsStore.update { $0.mentionKeywords = keywords }
         applyEffects(engine.reclassifyAll())
+        overlayCoordinator.refreshAppearance()
         logger?.log("[app] updated mentionKeywords count=\(keywords.count)")
     }
 
     public func updateMutedKeywords(_ keywords: [String]) {
         settingsStore.update { $0.mutedKeywords = keywords }
         applyEffects(engine.applyFilterChanges())
+        onStatusIconNeedsUpdate?()
         logger?.log("[app] updated mutedKeywords count=\(keywords.count)")
     }
 
@@ -1050,38 +1089,45 @@ public final class AppSessionCoordinator {
     public func muteRoom(title: String) {
         applyEffects(engine.hideChannel(title: title))
         overlayCoordinator.relayoutIfNeeded()
+        onStatusIconNeedsUpdate?()
     }
 
     public func muteRoomTemporarily(title: String, duration: TimeInterval) {
         applyEffects(engine.muteChannelTemporarily(title: title, duration: duration))
         overlayCoordinator.relayoutIfNeeded()
+        onStatusIconNeedsUpdate?()
     }
 
     public func unmuteTemporaryRoom(title: String) {
         applyEffects(engine.unmuteTemporaryChannel(title: title))
         overlayCoordinator.refreshAppearance()
+        onStatusIconNeedsUpdate?()
     }
 
     public func unmuteAllRooms() {
         applyEffects(engine.unmuteAllChannels())
         overlayCoordinator.refreshAppearance()
+        onStatusIconNeedsUpdate?()
     }
 
     public func unmuteRoom(title: String) {
         settingsStore.update { _ = $0.hiddenChannelTitles.remove(title) }
         overlayCoordinator.relayoutIfNeeded()
+        onStatusIconNeedsUpdate?()
         logger?.log("[app] unmuted room '\(title)'")
     }
 
     public func undoMuteRoom(title: String) {
         applyEffects(engine.undoMuteChannel(title: title))
         overlayCoordinator.relayoutIfNeeded()
+        onStatusIconNeedsUpdate?()
         logger?.log("[app] undid mute for room '\(title)'")
     }
 
     public func undoTemporaryMuteRoom(title: String) {
         applyEffects(engine.undoTemporaryMuteChannel(title: title))
         overlayCoordinator.relayoutIfNeeded()
+        onStatusIconNeedsUpdate?()
         logger?.log("[app] undid temporary mute for room '\(title)'")
     }
 
@@ -1112,6 +1158,7 @@ public final class AppSessionCoordinator {
             settings.cliDisplayOverride = nil
         }
         overlayCoordinator.relayoutIfNeeded()
+        onStatusIconNeedsUpdate?()
         logger?.log("[app] targetDisplayName = \(trimmed) (id=\(displayId.map(String.init) ?? "none"))")
     }
 
@@ -1212,6 +1259,7 @@ public final class AppSessionCoordinator {
         channelId: String?,
         attachment: NotificationAttachment?
     ) {
+        unhideBoardIfNeeded()
         let settings = settingsStore.load()
         let testItem = NotificationClassifier.makeNotification(
             recId: 0,
@@ -1237,10 +1285,12 @@ public final class AppSessionCoordinator {
         if all {
             logger?.log("[cli] simulate-read-all received")
             doorayLogWatcher.recordSimulatedRead(channelId: nil)
+            threadReplyWatcher?.recordAllRead()
             applyEffects(engine.markAllRead(includeTest: true))
         } else if let channelId, !channelId.isEmpty {
             logger?.log("[cli] simulate-read-channel received channelId=\(channelId)")
             doorayLogWatcher.recordSimulatedRead(channelId: channelId)
+            threadReplyWatcher?.recordChannelRead(channelId: channelId)
             applyEffects(engine.markChannelRead(channelId: channelId, knownTitles: []))
         }
     }

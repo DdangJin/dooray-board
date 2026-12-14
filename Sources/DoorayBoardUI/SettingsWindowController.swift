@@ -26,6 +26,7 @@ public struct SettingsWindowCallbacks {
     public var onSelectDuration: (Double) -> Void = { _ in }
     public var onSelectBannerPosition: (BannerPosition) -> Void = { _ in }
     public var onToggleHideFromScreenSharing: () -> Void = {}
+    public var onTogglePrivacyMode: (() -> Void)? = nil
 
     public var onMuteRoom: (String) -> Void = { _ in }
     public var onUnmuteRoom: (String) -> Void = { _ in }
@@ -85,6 +86,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private let mutedKeywordsSaveButton = NSButton(title: "저장", target: nil, action: nil)
     private let mutedKeywordsSavedLabel = NSTextField(labelWithString: "저장됨 ✓")
     private let mutedKeywordAutoSaveWorkItem = WorkItemBox()
+    private let mutedKeywordSavedFadeWorkItem = WorkItemBox()
     private var lastCommittedMutedKeywords: [String] = []
     private let aiSummaryCheckbox = NSButton(checkboxWithTitle: "AI 요약 (Apple Intelligence)", target: nil, action: nil)
     private let aiSummaryStatusLabel = NSTextField(labelWithString: "")
@@ -120,6 +122,15 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private let durationPopup = NSPopUpButton()
     private let bannerPositionPopup = NSPopUpButton()
     private let hideFromScreenSharingCheckbox = NSButton(checkboxWithTitle: "화면 공유·녹화에서 보드 숨기기", target: nil, action: nil)
+    private let privacyModeCheckbox = NSButton(checkboxWithTitle: "프라이버시 모드 (메시지 내용 가리기)", target: nil, action: nil)
+
+    public var privacyModeCheckboxForTesting: NSButton { privacyModeCheckbox }
+    public var toolbarTabIconNamesForTesting: [String] {
+        guard let toolbar = window?.toolbar else { return [] }
+        return Self.tabIdentifiers.compactMap { id in
+            toolbar.delegate?.toolbar?(toolbar, itemForItemIdentifier: id, willBeInsertedIntoToolbar: false)?.image?.name()
+        }
+    }
 
     // Tab 2 controls ("숨긴 대화방")
     private let addRoomField = NSTextField()
@@ -200,6 +211,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         keywordAutoSaveWorkItem.cancel()
         mutedKeywordAutoSaveWorkItem.cancel()
         keywordSavedFadeWorkItem.cancel()
+        mutedKeywordSavedFadeWorkItem.cancel()
     }
 
     @available(*, unavailable)
@@ -291,6 +303,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         }
         bannerPositionPopup.isEnabled = s.displayMode == .banner
         hideFromScreenSharingCheckbox.state = s.hideFromScreenSharing ? .on : .off
+        privacyModeCheckbox.state = s.privacyModeEnabled ? .on : .off
 
         // Tab 2: 숨긴 대화방
         rebuildRoomsList()
@@ -491,7 +504,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             item.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: "화면 · 보드")
         case "rooms":
             item.label = "숨긴 대화방"
-            item.image = NSImage(systemSymbolName: "eye.slash", accessibilityDescription: "숨긴 대화방")
+            item.image = NSImage(systemSymbolName: "bell.slash.fill", accessibilityDescription: "숨긴 대화방")
         case "system":
             item.label = "동작 · 시스템"
             item.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "동작 · 시스템")
@@ -775,6 +788,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         mutedKeywordsField.target = self
         mutedKeywordsField.action = #selector(saveMutedKeywordsAction)
         mutedKeywordsField.setAccessibilityTitleUIElement(mutedKwLabel)
+        mutedKeywordsField.setAccessibilityLabel("제외 키워드")
 
         mutedKeywordsSaveButton.bezelStyle = .rounded
         mutedKeywordsSaveButton.target = self
@@ -959,6 +973,11 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         hideFromScreenSharingCheckbox.action = #selector(hideFromScreenSharingToggled)
         stack.addArrangedSubview(makeCheckboxRow(hideFromScreenSharingCheckbox))
 
+        privacyModeCheckbox.target = self
+        privacyModeCheckbox.action = #selector(privacyModeToggled)
+        privacyModeCheckbox.setAccessibilityLabel("프라이버시 모드 (메시지 내용 가리기)")
+        stack.addArrangedSubview(makeCheckboxRow(privacyModeCheckbox))
+
         return container
     }
 
@@ -977,6 +996,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         addRoomField.translatesAutoresizingMaskIntoConstraints = false
         addRoomField.target = self
         addRoomField.action = #selector(addDirectMutedRoomClicked)
+        addRoomField.setAccessibilityLabel("숨길 대화방 이름 입력")
 
         addRoomButton.bezelStyle = .rounded
         addRoomButton.target = self
@@ -997,6 +1017,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         addVIPField.translatesAutoresizingMaskIntoConstraints = false
         addVIPField.target = self
         addVIPField.action = #selector(addVIPRoomClicked)
+        addVIPField.setAccessibilityLabel("VIP 대화방 이름 입력")
 
         addVIPButton.bezelStyle = .rounded
         addVIPButton.target = self
@@ -1013,6 +1034,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         roomsSearchField.translatesAutoresizingMaskIntoConstraints = false
         roomsSearchField.delegate = self
         roomsSearchField.sendsSearchStringImmediately = true
+        roomsSearchField.setAccessibilityLabel("대화방 목록 검색")
         container.addSubview(roomsSearchField)
 
         roomsScrollView.hasVerticalScroller = true
@@ -1251,11 +1273,11 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         }
         addDivider(to: roomsStackView)
 
-        let hiddenHeader = makeSectionHeader("숨겨진 대화방 (\(sortedHiddenAll.count)개)")
+        let hiddenHeader = makeSectionHeader("숨긴 대화방 (\(sortedHiddenAll.count)개)")
         roomsStackView.addArrangedSubview(hiddenHeader)
 
         if sortedHidden.isEmpty {
-            let emptyLabel = NSTextField(labelWithString: query.isEmpty ? "숨겨진 대화방이 없습니다." : "검색 조건과 일치하는 숨긴 대화방이 없습니다.")
+            let emptyLabel = NSTextField(labelWithString: query.isEmpty ? "숨긴 대화방이 없습니다." : "검색 조건과 일치하는 숨긴 대화방이 없습니다.")
             emptyLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
             emptyLabel.textColor = .secondaryLabelColor
             roomsStackView.addArrangedSubview(emptyLabel)
@@ -1368,12 +1390,14 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         }
         lastCommittedMutedKeywords = parsed
         callbacks.onUpdateMutedKeywords(parsed)
+        mutedKeywordSavedFadeWorkItem.cancel()
         mutedKeywordsSavedLabel.isHidden = false
         let hideItem = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 self?.mutedKeywordsSavedLabel.isHidden = true
             }
         }
+        mutedKeywordSavedFadeWorkItem.replace(with: hideItem)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: hideItem)
     }
 
@@ -1500,7 +1524,6 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             callbacks.onSelectDisplay(name, id)
         case .customPrompt:
             callbacks.onPromptCustomDisplay()
-            rebuildTargetDisplayPopup()
         case .none:
             break
         }
@@ -1538,6 +1561,10 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         callbacks.onToggleHideFromScreenSharing()
     }
 
+    @objc private func privacyModeToggled() {
+        callbacks.onTogglePrivacyMode?()
+    }
+
     @objc private func addDirectMutedRoomClicked() {
         let trimmed = addRoomField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -1549,6 +1576,11 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         let trimmed = addVIPField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         addVIPField.stringValue = ""
+        let normalizedNew = ChannelTitleMatcher.normalize(trimmed)
+        let alreadyExists = state.settings.vipChannelTitles.contains {
+            ChannelTitleMatcher.normalize($0) == normalizedNew
+        }
+        guard !alreadyExists else { return }
         callbacks.onToggleVIPRoom(trimmed)
     }
 

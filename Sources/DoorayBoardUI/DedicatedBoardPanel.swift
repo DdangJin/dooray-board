@@ -59,6 +59,10 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     private var expandedCardIds: Set<UUID> = []
     private var isDisplaySleeping = false
     private var isHeaderHovered = false
+    private var lastAmbientP1Signature: String?
+
+    public var undoToastToolTipForTesting: String? { undoToastButton.toolTip }
+    public var isAmbientP1EdgeHiddenForTesting: Bool { ambientP1EdgeView.isHidden }
 
     private final class HoverTrackingBarView: NSView {
         var onHoverChanged: ((Bool) -> Void)?
@@ -661,6 +665,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         showUndoToast(
             message: "일시정지 중 도착한 알림 \(count)건",
             buttonTitle: "보기",
+            buttonSymbol: "tray.and.arrow.down",
+            buttonToolTip: "일시정지 중 도착한 알림 보드에 표시",
             duration: 6.0,
             customAction: onShowAll
         )
@@ -669,13 +675,16 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     private func showUndoToast(
         message: String,
         buttonTitle: String = "실행 취소",
+        buttonSymbol: String = "arrow.uturn.backward",
+        buttonToolTip: String = "방금 확인 처리한 카드 복원",
         duration: TimeInterval = 4.0,
         customAction: (() -> Void)? = nil
     ) {
         undoToastWorkItem.cancel()
         undoToastCustomAction = customAction
         undoToastLabel.stringValue = message
-        undoToastButton.setTitle(buttonTitle)
+        undoToastButton.setLeadingSymbol(buttonSymbol, animated: false)
+        undoToastButton.setTitle(buttonTitle, toolTip: buttonToolTip)
         undoToastBar.isHidden = false
         NSAccessibility.post(
             element: self,
@@ -751,7 +760,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         if !animated || MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
             undoToastBar.alphaValue = 0
             undoToastBar.isHidden = true
-            undoToastButton.setTitle("실행 취소")
+            undoToastButton.setLeadingSymbol("arrow.uturn.backward", animated: false)
+            undoToastButton.setTitle("실행 취소", toolTip: "방금 확인 처리한 카드 복원")
             return
         }
         NSAnimationContext.runAnimationGroup({ ctx in
@@ -762,7 +772,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             MainActor.assumeIsolated {
                 if self?.undoToastBar.alphaValue == 0 {
                     self?.undoToastBar.isHidden = true
-                    self?.undoToastButton.setTitle("실행 취소")
+                    self?.undoToastButton.setLeadingSymbol("arrow.uturn.backward", animated: false)
+                    self?.undoToastButton.setTitle("실행 취소", toolTip: "방금 확인 처리한 카드 복원")
                 }
             }
         })
@@ -784,11 +795,18 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         guard hasMention || hasDM else {
             ambientP1EdgeView.layer?.removeAnimation(forKey: "ambientBreathing")
             ambientP1EdgeView.isHidden = true
+            lastAmbientP1Signature = nil
             return
         }
         let edgeColor: NSColor = hasMention ? .systemOrange : .systemBlue
         ambientP1EdgeView.layer?.backgroundColor = edgeColor.cgColor
         ambientP1EdgeView.isHidden = false
+
+        let p1Ids = snapshot.cards
+            .filter { $0.highestPriority.isHighPriority }
+            .map { $0.id.uuidString }
+            .joined(separator: ",")
+        let signature = "\(hasMention ? "m" : "d"):\(p1Ids)"
 
         let motionInput = motionInputProvider()
         let shouldAnimate = !MotionPolicy.shouldReduceMotion(input: motionInput)
@@ -796,7 +814,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             && occlusionState.contains(.visible)
         if shouldAnimate {
             ambientP1EdgeView.alphaValue = 1.0
-            if ambientP1EdgeView.layer?.animation(forKey: "ambientBreathing") == nil {
+            if lastAmbientP1Signature != signature {
+                lastAmbientP1Signature = signature
+                ambientP1EdgeView.layer?.removeAnimation(forKey: "ambientBreathing")
                 let anim = CABasicAnimation(keyPath: "opacity")
                 anim.fromValue = 0.45
                 anim.toValue = 0.92
@@ -810,6 +830,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         } else {
             ambientP1EdgeView.layer?.removeAnimation(forKey: "ambientBreathing")
             ambientP1EdgeView.alphaValue = motionInput.increaseContrast ? 1.0 : 0.85
+            lastAmbientP1Signature = signature
         }
     }
 
@@ -1055,6 +1076,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                     frame: tickerFrame,
                     botCards: botCards,
                     fontMultiplier: settings.fontScale.multiplier,
+                    privacyModeEnabled: settings.privacyModeEnabled,
                     motionInput: motionInput,
                     onActivate: { [weak self] anchor in
                         self?.showBotTickerMenu(from: anchor, botCards: botCards)
@@ -1069,6 +1091,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                     frame: tickerFrame,
                     botCards: botCards,
                     fontMultiplier: settings.fontScale.multiplier,
+                    privacyModeEnabled: settings.privacyModeEnabled,
                     motionInput: motionInput,
                     onActivate: { [weak self] anchor in
                         self?.showBotTickerMenu(from: anchor, botCards: botCards)
@@ -1338,7 +1361,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                     mentionMatcher: mentionMatcher,
                     mentionRule: mentionRule,
                     onToggleVIP: { [weak self] in
-                        self?.onToggleVIPChannel?(card.title)
+                        guard let self else { return }
+                        let currentTitle = self.snapshot.cards.first(where: { $0.id == cardId })?.title ?? card.title
+                        self.onToggleVIPChannel?(currentTitle)
                     },
                     onToggleExpand: toggleExpandHandler
                 )
@@ -1379,12 +1404,20 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public func buildBotTickerMenu(for botCards: [ChannelCard]) -> NSMenu {
         let menu = NSMenu()
         for card in botCards {
-            let latest = card.messages.first
-            let rawSnippet = (latest?.attachment?.title ?? latest?.cleanBody ?? "")
-                .replacingOccurrences(of: "\n", with: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let snippet = rawSnippet.isEmpty ? "" : " — \(String(rawSnippet.prefix(34)))"
-            let itemTitle = "[\(card.title)] (\(card.messages.count)건)\(snippet)"
+            let displayTitle = settings.privacyModeEnabled
+                ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: card.title) ?? card.title)
+                : card.title
+            let snippet: String
+            if settings.privacyModeEnabled {
+                snippet = ""
+            } else {
+                let latest = card.messages.first
+                let rawSnippet = (latest?.attachment?.title ?? latest?.cleanBody ?? "")
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                snippet = rawSnippet.isEmpty ? "" : " — \(String(rawSnippet.prefix(34)))"
+            }
+            let itemTitle = "[\(displayTitle)] (\(card.messages.count)건)\(snippet)"
 
             let item = NSMenuItem(title: itemTitle, action: #selector(botTickerOpenCard(_:)), keyEquivalent: "")
             item.target = self
@@ -1399,7 +1432,10 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         let manageRoot = NSMenuItem(title: "개별 관리 (고정 · 링크 · 숨기기 · 닫기)", action: nil, keyEquivalent: "")
         let manageSub = NSMenu()
         for card in botCards {
-            let subRoot = NSMenuItem(title: "[\(card.title)] (\(card.messages.count)건)", action: nil, keyEquivalent: "")
+            let displayTitle = settings.privacyModeEnabled
+                ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: card.title) ?? card.title)
+                : card.title
+            let subRoot = NSMenuItem(title: "[\(displayTitle)] (\(card.messages.count)건)", action: nil, keyEquivalent: "")
             let sub = NSMenu()
 
             let pinSub = NSMenuItem(title: "상단 고정", action: #selector(botTickerPinCard(_:)), keyEquivalent: "")
@@ -1442,7 +1478,10 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         manageRoot.submenu = manageSub
         menu.addItem(manageRoot)
 
-        let clearAll = NSMenuItem(title: "✕ 봇/뉴스 알림 모두 비우기", action: #selector(botTickerDismissAll), keyEquivalent: "")
+        let clearAll = NSMenuItem(title: "봇/뉴스 알림 모두 비우기", action: #selector(botTickerDismissAll), keyEquivalent: "")
+        if let img = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil) {
+            clearAll.image = img
+        }
         clearAll.target = self
         menu.addItem(clearAll)
         return menu
@@ -1669,42 +1708,69 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 self?.onCardActivate?(cardId, optionPressed)
             },
             onDismiss: { [weak self] in
-                self?.showUndoToast(message: "'\(roomTitle)' 확인 처리했습니다")
-                self?.onCardDismiss?(cardId)
+                guard let self else { return }
+                let currentTitle = self.snapshot.cards.first(where: { $0.id == cardId })?.title ?? roomTitle
+                let toastTitle = self.settings.privacyModeEnabled
+                    ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: currentTitle) ?? currentTitle)
+                    : currentTitle
+                self.showUndoToast(
+                    message: "'\(toastTitle)' 확인 처리했습니다",
+                    buttonToolTip: "방금 확인 처리한 카드 복원"
+                )
+                self.onCardDismiss?(cardId)
             },
             onMute: { [weak self] in
-                self?.showUndoToast(
-                    message: "'\(roomTitle)' 숨김 처리했습니다",
+                guard let self else { return }
+                let currentTitle = self.snapshot.cards.first(where: { $0.id == cardId })?.title ?? roomTitle
+                let toastTitle = self.settings.privacyModeEnabled
+                    ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: currentTitle) ?? currentTitle)
+                    : currentTitle
+                self.showUndoToast(
+                    message: "'\(toastTitle)' 숨김 처리했습니다",
+                    buttonToolTip: "숨김 해제하고 대화방 다시 표시",
                     duration: 3.5,
                     customAction: { [weak self] in
-                        self?.onChannelUnmute?(roomTitle)
+                        self?.onChannelUnmute?(currentTitle)
                     }
                 )
-                self?.onChannelMute?(roomTitle)
+                self.onChannelMute?(currentTitle)
             },
             onMuteTemporarily: { [weak self] duration in
-                self?.showUndoToast(
-                    message: "'\(roomTitle)' 일시 알림 끄기 적용됨",
+                guard let self else { return }
+                let currentTitle = self.snapshot.cards.first(where: { $0.id == cardId })?.title ?? roomTitle
+                let toastTitle = self.settings.privacyModeEnabled
+                    ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: currentTitle) ?? currentTitle)
+                    : currentTitle
+                self.showUndoToast(
+                    message: "'\(toastTitle)' 일시 알림 끄기 적용됨",
+                    buttonToolTip: "일시 알림 끄기 해제",
                     duration: 3.5,
                     customAction: { [weak self] in
-                        self?.onChannelUnmuteTemporary?(roomTitle)
+                        self?.onChannelUnmuteTemporary?(currentTitle)
                     }
                 )
-                self?.onChannelMuteTemporarily?(roomTitle, duration)
+                self.onChannelMuteTemporarily?(currentTitle, duration)
             },
             onTogglePin: { [weak self] in
                 self?.onCardTogglePin?(cardId)
             },
             onToggleVIP: { [weak self] in
-                self?.onToggleVIPChannel?(roomTitle)
+                guard let self else { return }
+                let currentTitle = self.snapshot.cards.first(where: { $0.id == cardId })?.title ?? roomTitle
+                self.onToggleVIPChannel?(currentTitle)
             },
             onSnooze: { [weak self] duration in
                 guard let self else { return }
+                let currentTitle = self.snapshot.cards.first(where: { $0.id == cardId })?.title ?? roomTitle
+                let toastTitle = self.settings.privacyModeEnabled
+                    ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: currentTitle) ?? currentTitle)
+                    : currentTitle
                 let now = self.nowProvider()
                 let wakeAt = now.addingTimeInterval(max(60, duration))
                 let wakeText = BoardFormatters.formatWakeTime(wakeAt, relativeTo: now, calendar: self.calendar)
                 self.showUndoToast(
-                    message: "'\(roomTitle)' 보류됨 (\(wakeText)에 다시 알림)",
+                    message: "'\(toastTitle)' 보류됨 (\(wakeText)에 다시 알림)",
+                    buttonToolTip: "보류 취소하고 카드 즉시 복원",
                     duration: 3.5,
                     customAction: { [weak self] in
                         self?.onWakeSnoozedCard?(cardId)

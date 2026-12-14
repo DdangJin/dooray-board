@@ -90,7 +90,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 if let configured, !configured.isEmpty {
                     return configured
                 }
-                return doorayLogWatcher.lookupChannelId(forTitle: "Dooray! News")
+                for candidate in ["Dooray! News", "Dooray! 뉴스", "두레이! 뉴스"] {
+                    if let resolved = doorayLogWatcher.lookupChannelId(forTitle: candidate) {
+                        return resolved
+                    }
+                }
+                return nil
             },
             activeChannelIdProvider: { doorayLogWatcher.activeChannelId },
             clock: clock,
@@ -288,6 +293,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         doorayLogWatcher.start()
         threadReplyWatcher.start()
 
+        focusWatcher.setSyncEnabled(updatedSettings.syncWithMacOSFocus)
         focusWatcher.start()
         sessionCoordinator.initializeFocusState()
 
@@ -646,7 +652,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if let until = settings.pausedUntil { candidates.append(until) }
         if let ov = settings.quietHoursOverrideUntil { candidates.append(ov) }
         if let fov = settings.focusSyncOverrideUntil { candidates.append(fov) }
-        if let nextQuiet = settings.quietHoursOption.nextTransitionDate(after: now, calendar: cal) {
+        if let nextQuiet = settings.quietHoursOption.nextTransitionDate(
+            after: now,
+            calendar: cal,
+            customStartMinute: settings.customQuietStartMinute,
+            customEndMinute: settings.customQuietEndMinute,
+            customWeekdaysOnly: settings.customQuietWeekdaysOnly
+        ) {
             candidates.append(nextQuiet)
         }
         guard let nextTarget = candidates.min() else { return }

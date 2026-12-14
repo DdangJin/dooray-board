@@ -44,6 +44,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private let mentionMatcher: any MentionRangeMatching
     private let motionInputProvider: @MainActor () -> AccessibilityMotionInput
     private let presenter: any BannerPresenterProtocol
+    private let nowProvider: () -> Date
+    private let calendar: Calendar
 
     private let dismissTimer = MainActorTimerBox()
     private weak var copyButton: PillActionButton?
@@ -52,6 +54,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var persistentContentHost: NSView?
     private var lastReduceTransparency: Bool?
     private var persistentSurfaceIsNativeGlass = false
+    private var persistentThreadBadgeBox: NSView?
+    private var persistentThreadBadgeLabel: NSTextField?
     private var persistentTitleLabel: NSTextField?
     private var persistentTimeLabel: NSTextField?
     private var persistentBadgeBox: NSView?
@@ -90,6 +94,14 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         persistentTitleLabel.map(ObjectIdentifier.init)
     }
     public var titleTextForTesting: String? { persistentTitleLabel?.stringValue }
+    public var isThreadBadgeVisibleForTesting: Bool { persistentThreadBadgeBox?.isHidden == false }
+    public var accessibilityActionsForTesting: [String] {
+        (persistentCardView?.accessibilityCustomActions() ?? []).map(\.name)
+    }
+    public var bodyTextForTesting: String? {
+        guard let body = persistentBodyLabel, !body.isHidden else { return nil }
+        return body.stringValue
+    }
     public var subtitleTextForTesting: String? {
         guard let sub = persistentSubtitleLabel, !sub.isHidden else { return nil }
         return sub.stringValue
@@ -122,6 +134,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         mentionMatcher: any MentionRangeMatching = DefaultMentionRangeMatcher(),
         motionInputProvider: (@MainActor () -> AccessibilityMotionInput)? = nil,
         presenter: any BannerPresenterProtocol = DefaultBannerPresenter(),
+        nowProvider: @escaping () -> Date = { Date() },
+        calendar: Calendar = .autoupdatingCurrent,
         onSnoozeRequested: ((BannerPanel) -> Void)? = nil
     ) {
         self.notification = notification
@@ -129,6 +143,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         self.mentionMatcher = mentionMatcher
         self.motionInputProvider = motionInputProvider ?? { SystemAccessibilityMotionReader.current() }
         self.presenter = presenter
+        self.nowProvider = nowProvider
+        self.calendar = calendar
         self.onSnoozeRequested = onSnoozeRequested
         let calculatedHeight = BannerPanel.measureHeight(
             for: notification,
@@ -159,17 +175,17 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         sharingType = hideFromScreenSharing ? .none : .readOnly
     }
 
-    public func updateSettings(_ newSettings: SettingsSnapshot) {
+    public func updateSettings(_ newSettings: SettingsSnapshot, updateFrameImmediately: Bool = true) {
         let previousDuration = self.settings.toastDuration
         if !isHovered, let started = dismissStartedAt, totalDismissDuration > 0 {
-            let elapsed = max(0, Date().timeIntervalSince(started))
+            let elapsed = max(0, nowProvider().timeIntervalSince(started))
             let nextRemaining = max(0.25, remainingDismissDuration - elapsed)
             remainingDismissDuration = nextRemaining
             pausedProgressFraction = min(1.0, max(0.05, nextRemaining / totalDismissDuration))
         }
         self.settings = newSettings
         updateSharingType(hideFromScreenSharing: newSettings.hideFromScreenSharing)
-        update(with: notification, settings: newSettings)
+        update(with: notification, settings: newSettings, applyFrame: updateFrameImmediately)
         if abs(previousDuration - newSettings.toastDuration) > 0.001 || totalDismissDuration <= 0 {
             scheduleDismiss(after: newSettings.toastDuration)
         } else if isHovered || isClosing {
@@ -180,7 +196,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
     }
 
-    public func update(with notification: DoorayNotification, settings: SettingsSnapshot? = nil) {
+    public func update(with notification: DoorayNotification, settings: SettingsSnapshot? = nil, applyFrame: Bool = true) {
         if let settings {
             self.settings = settings
             self.sharingType = settings.hideFromScreenSharing ? .none : .readOnly
@@ -205,7 +221,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             width: BannerPanel.cardWidth,
             height: newHeight
         )
-        if self.frame != updatedFrame {
+        if applyFrame && self.frame != updatedFrame {
             setFrame(updatedFrame, display: true)
         }
 
@@ -237,16 +253,17 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             updateProgressBarForState(duration: totalDismissDuration, pausedOrDisabled: true)
             return
         }
-        dismissStartedAt = Date()
+        dismissStartedAt = nowProvider()
         remainingDismissDuration = duration
         pausedProgressFraction = min(1.0, max(0.0, fromFraction))
         startProgressAnimation(duration: duration, fromFraction: pausedProgressFraction)
-        let timer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
+        let timer = Timer(timeInterval: duration, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.onDismissRequested?(self)
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
         dismissTimer.set(timer)
     }
 
@@ -450,12 +467,20 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 guard let self, !self.isClosing else { return }
                 self.onDismissRequested?(self)
             }
+            created.onCopy = { [weak self] in
+                guard let self, !self.isClosing else { return }
+                self.copyNotificationPayload()
+            }
             created.onHoverChanged = { [weak self] hovered in
                 self?.handleHoverChanged(hovered)
             }
             persistentCardView = created
             cardView = created
         }
+        cardView.onSnooze = onSnoozeRequested != nil ? { [weak self] in
+            guard let self, !self.isClosing else { return }
+            self.onSnoozeRequested?(self)
+        } : nil
         cardView.accessibilitySummary = viewState.accessibilityLabel
         cardView.attachmentBoxes.removeAll()
         cardView.actionButtons.removeAll()
@@ -526,7 +551,28 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             iconView.wantsLayer = true
             iconView.layer?.cornerRadius = 9
             iconView.layer?.masksToBounds = true
+            iconView.setAccessibilityElement(false)
             contentHost.addSubview(iconView)
+
+            let threadBadgeBox = NSView()
+            threadBadgeBox.translatesAutoresizingMaskIntoConstraints = false
+            threadBadgeBox.wantsLayer = true
+            threadBadgeBox.layer?.cornerRadius = 5
+            threadBadgeBox.layer?.backgroundColor = NSColor.systemTeal.withAlphaComponent(0.86).cgColor
+            let threadBadgeLbl = NSTextField(labelWithString: "글타래")
+            threadBadgeLbl.translatesAutoresizingMaskIntoConstraints = false
+            threadBadgeLbl.textColor = BoardColors.textPrimary
+            threadBadgeLbl.setContentHuggingPriority(.required, for: .horizontal)
+            threadBadgeLbl.setContentCompressionResistancePriority(.required, for: .horizontal)
+            threadBadgeBox.addSubview(threadBadgeLbl)
+            NSLayoutConstraint.activate([
+                threadBadgeLbl.leadingAnchor.constraint(equalTo: threadBadgeBox.leadingAnchor, constant: 5),
+                threadBadgeLbl.trailingAnchor.constraint(equalTo: threadBadgeBox.trailingAnchor, constant: -5),
+                threadBadgeLbl.topAnchor.constraint(equalTo: threadBadgeBox.topAnchor, constant: 1.5),
+                threadBadgeLbl.bottomAnchor.constraint(equalTo: threadBadgeBox.bottomAnchor, constant: -1.5),
+            ])
+            threadBadgeBox.setContentHuggingPriority(.required, for: .horizontal)
+            threadBadgeBox.setContentCompressionResistancePriority(.required, for: .horizontal)
 
             let badgeBox = NSView()
             badgeBox.translatesAutoresizingMaskIntoConstraints = false
@@ -605,7 +651,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 }
             )
 
-            let headerRow = NSStackView(views: [badgeBox, titleLabel, timeLabel, bannerCopyButton, bannerSnoozeButton, closeButton])
+            let headerRow = NSStackView(views: [badgeBox, threadBadgeBox, titleLabel, timeLabel, bannerCopyButton, bannerSnoozeButton, closeButton])
             headerRow.orientation = .horizontal
             headerRow.alignment = .centerY
             headerRow.distribution = .fill
@@ -709,6 +755,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             self.persistentCloseButton = closeButton
             self.persistentBadgeBox = badgeBox
             self.persistentBadgeLabel = badgeLbl
+            self.persistentThreadBadgeBox = threadBadgeBox
+            self.persistentThreadBadgeLabel = threadBadgeLbl
             self.persistentTitleLabel = titleLabel
             self.persistentTimeLabel = timeLabel
             self.persistentSubtitleLabel = subtitleLabel
@@ -758,10 +806,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         if let timeLabel = persistentTimeLabel {
             timeLabel.stringValue = notification.isTest
                 ? "테스트"
-                : BoardFormatters.formatTime(notification.deliveredDate, calendar: .autoupdatingCurrent)
+                : BoardFormatters.formatTime(notification.deliveredDate, calendar: calendar)
             timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: round(11 * mult), weight: .regular)
             timeLabel.textColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.88 : 0.65)
-            timeLabel.toolTip = BoardFormatters.formatFullDateTime(notification.deliveredDate, calendar: .autoupdatingCurrent)
+            timeLabel.toolTip = BoardFormatters.formatFullDateTime(notification.deliveredDate, calendar: calendar)
         }
         if let copyButton {
             copyButton.toolTip = notification.attachment?.validLinkURL != nil ? "첨부 링크 복사" : "메시지 복사"
@@ -794,17 +842,34 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 badgeBox.isHidden = true
             }
         }
+        if let threadBadgeBox = persistentThreadBadgeBox, let threadBadgeLbl = persistentThreadBadgeLabel {
+            if notification.isThread {
+                threadBadgeBox.isHidden = false
+                threadBadgeLbl.font = NSFont.systemFont(ofSize: round(9.5 * mult), weight: .bold)
+            } else {
+                threadBadgeBox.isHidden = true
+            }
+        }
 
         let privacyMasked = settings.privacyModeEnabled
         if let subtitleLabel = persistentSubtitleLabel {
-            if !privacyMasked, let subtitle = notification.subtitle, !subtitle.isEmpty {
+            if let threadParts {
                 subtitleLabel.isHidden = false
-                subtitleLabel.stringValue = subtitle
+                if privacyMasked {
+                    subtitleLabel.stringValue = "글타래"
+                } else if let subtitle = notification.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !subtitle.isEmpty,
+                          subtitle != threadParts.parentRoom,
+                          subtitle != (notification.sender ?? "") {
+                    subtitleLabel.stringValue = "글타래 · \(threadParts.threadTopic) (\(subtitle))"
+                } else {
+                    subtitleLabel.stringValue = "글타래 · \(threadParts.threadTopic)"
+                }
                 subtitleLabel.font = NSFont.systemFont(ofSize: round(12 * mult), weight: .medium)
                 subtitleLabel.textColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.90 : 0.68)
-            } else if let threadParts {
+            } else if !privacyMasked, let subtitle = notification.subtitle, !subtitle.isEmpty {
                 subtitleLabel.isHidden = false
-                subtitleLabel.stringValue = privacyMasked ? "글타래" : "글타래 · \(threadParts.threadTopic)"
+                subtitleLabel.stringValue = subtitle
                 subtitleLabel.font = NSFont.systemFont(ofSize: round(12 * mult), weight: .medium)
                 subtitleLabel.textColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.90 : 0.68)
             } else {
@@ -965,7 +1030,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         isHovered = hovered
         if hovered {
             if let started = dismissStartedAt, totalDismissDuration > 0 {
-                let elapsed = max(0, Date().timeIntervalSince(started))
+                let elapsed = max(0, nowProvider().timeIntervalSince(started))
                 let nextRemaining = max(0.25, remainingDismissDuration - elapsed)
                 remainingDismissDuration = nextRemaining
                 pausedProgressFraction = min(1.0, max(0.05, nextRemaining / totalDismissDuration))
