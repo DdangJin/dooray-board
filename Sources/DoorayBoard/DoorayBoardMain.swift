@@ -41,9 +41,9 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     }
 
     let appLogPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.appLogFileRelativePath)
-    let lastWatcherLine: String = {
+    let logTailLines: [String] = {
         guard let fh = FileHandle(forReadingAtPath: appLogPath) else {
-            return "(log unavailable)"
+            return []
         }
         defer { try? fh.close() }
         let fileSize = (try? fh.seekToEnd()) ?? 0
@@ -54,14 +54,21 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
             try? fh.seek(toOffset: 0)
         }
         guard let data = try? fh.readToEnd(), !data.isEmpty else {
-            return "(log unavailable)"
+            return []
         }
-        let text = String(decoding: data, as: UTF8.self)
-        let matching = text.split(separator: "\n", omittingEmptySubsequences: true)
+        return String(decoding: data, as: UTF8.self)
+            .split(separator: "\n", omittingEmptySubsequences: true)
             .map(String.init)
-            .filter { $0.contains("[watcher] status ->") || $0.contains("[watcher] DB access OK") }
-        return matching.last ?? "(no watcher status logged yet)"
     }()
+    let lastWatcherLine = logTailLines
+        .filter { $0.contains("[watcher] status ->") || $0.contains("[watcher] DB access OK") }
+        .last ?? "(no watcher status logged yet)"
+    let lastThreadWatcherLine = logTailLines
+        .filter { $0.contains("[thread-watcher] baselined") || $0.contains("[thread-watcher] detected") || $0.contains("[thread-watcher] remote read") }
+        .last ?? "(no thread-watcher activity logged yet)"
+    let lastDoorayLogLine = logTailLines
+        .filter { $0.contains("[dooray-log]") }
+        .last ?? "(no dooray-log activity logged yet)"
 
     let userNotedPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.userNotedDBRelativePath)
     let userNotedProbe = ReadOnlySQLiteProbe.canOpenReadOnly(at: userNotedPath)
@@ -114,6 +121,9 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
             "isEffectivelyPaused": settings.isEffectivelyPaused(at: now, calendar: cal),
             "quietHours": settings.quietHoursOption.rawValue,
             "quietHoursActive": settings.isQuietHoursActive(at: now, calendar: cal),
+            "customQuietStartMinute": settings.customQuietStartMinute,
+            "customQuietEndMinute": settings.customQuietEndMinute,
+            "customQuietWeekdaysOnly": settings.customQuietWeekdaysOnly,
             "autoExpire": settings.autoExpireOption.displayTitle,
             "keepHighPriorityOnAutoExpire": settings.keepHighPriorityOnAutoExpire,
             "alertSoundName": settings.alertSoundName,
@@ -124,15 +134,20 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
             "macOSFocusActive": settings.isMacOSFocusActive,
             "hideFromScreenSharing": settings.hideFromScreenSharing,
             "globalHotKeys": settings.enableGlobalHotKeys,
+            "useDeepLinkOnCardClick": settings.useDeepLinkOnCardClick,
             "lowPowerMode": ProcessInfo.processInfo.isLowPowerModeEnabled,
             "playSoundOnHighPriority": settings.playSoundOnHighPriority,
             "onDeviceSummary": settings.enableOnDeviceSummary,
             "summarizerAvailable": summarizerAvailability.isAvailable,
+            "summarizerDetail": summarizerAvailability.userDescription,
             "wapiHost": deepLinkHost == nil ? "missing" : "configured",
             "sessionCookie": hasSessionCookie ? "present" : "missing",
             "launchAtLogin": loginManager.status.rawValue,
+            "legacyLaunchAgent": loginManager.legacyLaunchAgentPath != nil,
             "usernotedReadOnly": userNotedStatus,
             "lastWatcherStatus": lastWatcherLine,
+            "lastThreadWatcherStatus": lastThreadWatcherLine,
+            "lastDoorayLogStatus": lastDoorayLogLine,
         ]
         if let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
            let jsonText = String(data: jsonData, encoding: .utf8) {
@@ -155,7 +170,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     print("privacyMode: \(settings.privacyModeEnabled)")
     print("temporaryMutedRooms: \(activeTempMutes.count)")
     print("pauseState: \(pauseLabel)")
-    print("quietHours: \(settings.quietHoursOption.rawValue) (active=\(settings.isQuietHoursActive(at: now, calendar: cal)))")
+    print("quietHours: \(settings.quietHoursOption.rawValue) (active=\(settings.isQuietHoursActive(at: now, calendar: cal)), custom=\(settings.customQuietStartMinute)-\(settings.customQuietEndMinute) weekdaysOnly=\(settings.customQuietWeekdaysOnly))")
     print("autoExpire: \(settings.autoExpireOption.displayTitle) (keepP1=\(settings.keepHighPriorityOnAutoExpire))")
     print("alertSound: \(settings.alertSoundName)")
     print("appearance: fontScale=\(settings.fontScale.rawValue), backdropOpacity=\(settings.backdropOpacity.rawValue), dimStandby=\(settings.dimStandbyMode)")
@@ -163,6 +178,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     print("hideFromScreenSharing: \(settings.hideFromScreenSharing)")
     print("globalHotKeys: \(settings.enableGlobalHotKeys)")
     print("hotKeysEnabled: \(settings.enableGlobalHotKeys)")
+    print("useDeepLinkOnCardClick: \(settings.useDeepLinkOnCardClick)")
     print("lowPowerMode: \(ProcessInfo.processInfo.isLowPowerModeEnabled)")
     print("playSoundOnHighPriority: \(settings.playSoundOnHighPriority)")
     print("onDeviceSummary: \(settings.enableOnDeviceSummary) (available=\(summarizerAvailability.isAvailable))")
@@ -172,6 +188,8 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     print("launchAtLogin: \(loginManager.status.rawValue) (legacyLaunchAgent=\(loginManager.legacyLaunchAgentPath != nil))")
     print("usernotedReadOnly: \(userNotedStatus)")
     print("lastWatcherStatus: \(lastWatcherLine)")
+    print("lastThreadWatcherStatus: \(lastThreadWatcherLine)")
+    print("lastDoorayLogStatus: \(lastDoorayLogLine)")
 }
 
 @main
@@ -216,7 +234,15 @@ struct DoorayBoardMain {
         if let privacy = cli.privacyAction {
             remoteCommands.append("privacy:\(privacy.rawValue)")
         }
-        if !remoteCommands.isEmpty {
+        let hasSimulateRead = cli.simulateReadAll || cli.simulateReadChannel != nil
+        let hasAnyRemoteAction = !remoteCommands.isEmpty || cli.clear || hasSimulateRead || cli.sendTest
+
+        if cli.dryRun {
+            print("DRY-RUN remote=\(remoteCommands) clear=\(cli.clear) simulateRead=\(cli.simulateReadAll ? "all" : (cli.simulateReadChannel ?? "none")) sendTest=\(cli.sendTest)")
+            exit(0)
+        }
+
+        if hasAnyRemoteAction {
             for cmd in remoteCommands {
                 DistributedNotificationCenter.default().postNotificationName(
                     Notification.Name(AppConstants.remoteControlNotificationName),
@@ -225,38 +251,56 @@ struct DoorayBoardMain {
                     deliverImmediately: true
                 )
             }
-            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
-            print("Sent remote command(s) [\(remoteCommands.joined(separator: ", "))] to running DoorayBoard instance.")
-            exit(0)
-        }
-
-        if cli.clear {
-            DistributedNotificationCenter.default().postNotificationName(
-                Notification.Name(AppConstants.clearNotificationName),
-                object: nil,
-                userInfo: nil,
-                deliverImmediately: true
-            )
-            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
-            print("Sent clear command to running DoorayBoard instance.")
-            exit(0)
-        }
-
-        if cli.simulateReadAll || cli.simulateReadChannel != nil {
-            var userInfo: [AnyHashable: Any] = [:]
-            if cli.simulateReadAll {
-                userInfo["all"] = true
-            } else if let chId = cli.simulateReadChannel {
-                userInfo["channelId"] = chId
+            if !remoteCommands.isEmpty {
+                print("Sent remote command(s) [\(remoteCommands.joined(separator: ", "))] to running DoorayBoard instance.")
             }
-            DistributedNotificationCenter.default().postNotificationName(
-                Notification.Name(AppConstants.simulateReadNotificationName),
-                object: nil,
-                userInfo: userInfo,
-                deliverImmediately: true
-            )
+
+            if cli.clear {
+                DistributedNotificationCenter.default().postNotificationName(
+                    Notification.Name(AppConstants.clearNotificationName),
+                    object: nil,
+                    userInfo: nil,
+                    deliverImmediately: true
+                )
+                print("Sent clear command to running DoorayBoard instance.")
+            }
+
+            if hasSimulateRead {
+                var userInfo: [AnyHashable: Any] = [:]
+                if cli.simulateReadAll {
+                    userInfo["all"] = true
+                } else if let chId = cli.simulateReadChannel {
+                    userInfo["channelId"] = chId
+                }
+                DistributedNotificationCenter.default().postNotificationName(
+                    Notification.Name(AppConstants.simulateReadNotificationName),
+                    object: nil,
+                    userInfo: userInfo,
+                    deliverImmediately: true
+                )
+                print("Sent simulate-read command to running DoorayBoard instance.")
+            }
+
+            if cli.sendTest {
+                var userInfo: [AnyHashable: Any] = [:]
+                if let title = cli.title { userInfo["title"] = title }
+                if let subtitle = cli.subtitle { userInfo["subtitle"] = subtitle }
+                if let body = cli.body { userInfo["body"] = body }
+                if let channelId = cli.channelId { userInfo["channelId"] = channelId }
+                if let attTitle = cli.attachmentTitle { userInfo["attachmentTitle"] = attTitle }
+                if let attText = cli.attachmentText { userInfo["attachmentText"] = attText }
+                if let attColor = cli.attachmentColor { userInfo["attachmentColor"] = attColor }
+                if let attLink = cli.attachmentLink { userInfo["attachmentLink"] = attLink }
+                DistributedNotificationCenter.default().postNotificationName(
+                    Notification.Name(AppConstants.testNotificationName),
+                    object: nil,
+                    userInfo: userInfo,
+                    deliverImmediately: true
+                )
+                print("Sent test notification to running DoorayBoard instance.")
+            }
+
             RunLoop.current.run(until: Date().addingTimeInterval(0.1))
-            print("Sent simulate-read command to running DoorayBoard instance.")
             exit(0)
         }
 
@@ -273,26 +317,6 @@ struct DoorayBoardMain {
                 fputs("Failed to probe attachment for channelId=\(probeChannel)\n", stderr)
                 exit(1)
             }
-        }
-
-        if cli.sendTest {
-            var userInfo: [AnyHashable: Any] = [:]
-            if let title = cli.title { userInfo["title"] = title }
-            if let body = cli.body { userInfo["body"] = body }
-            if let channelId = cli.channelId { userInfo["channelId"] = channelId }
-            if let attTitle = cli.attachmentTitle { userInfo["attachmentTitle"] = attTitle }
-            if let attText = cli.attachmentText { userInfo["attachmentText"] = attText }
-            if let attColor = cli.attachmentColor { userInfo["attachmentColor"] = attColor }
-            if let attLink = cli.attachmentLink { userInfo["attachmentLink"] = attLink }
-            DistributedNotificationCenter.default().postNotificationName(
-                Notification.Name(AppConstants.testNotificationName),
-                object: nil,
-                userInfo: userInfo,
-                deliverImmediately: true
-            )
-            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
-            print("Sent test notification to running DoorayBoard instance.")
-            exit(0)
         }
 
         let logger = ConsoleLogger()

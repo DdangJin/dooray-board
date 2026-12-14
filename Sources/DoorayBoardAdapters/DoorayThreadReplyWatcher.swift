@@ -210,6 +210,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             self.isLowPowerMode = enabled
             guard self.isRunning else { return }
             self.scheduleSafetyTimerLocked()
+            if !enabled && !self.feedBaselined && !self.isDisplaySleeping {
+                self.pollThreadFeedLocked(respectCooldown: false, isBaseline: true)
+            }
         }
     }
 
@@ -238,13 +241,16 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     }
 
     public func recordUnreadCountIncreased(activeChannelId: String?) {
+        recordUnreadCountIncreased(delta: 1, activeChannelId: activeChannelId)
+    }
+
+    public func recordUnreadCountIncreased(delta: Int, activeChannelId: String?) {
         watchQueue.async { [weak self] in
             guard let self,
                   self.isRunning,
                   !self.isDisplaySleeping,
-                  !self.isLowPowerMode,
-                  (!self.trackedThreads.isEmpty || !self.feedThreads.isEmpty) else { return }
-            self.pendingUnreadDelta += 1
+                  !self.isLowPowerMode else { return }
+            self.pendingUnreadDelta += max(1, delta)
             guard self.unreadCheckToken == nil else { return }
             let now = self.clock.now()
             self.pendingUnreadObservedAt = now
@@ -273,15 +279,14 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         watchQueue.async { [weak self] in
             guard let self,
                   self.isRunning,
-                  !self.isDisplaySleeping,
-                  !self.isLowPowerMode else { return }
+                  !self.isDisplaySleeping else { return }
             self.overviewReadCheckToken?.cancel()
             self.overviewReadCheckToken = self.scheduler.scheduleOnce(after: 1.5) { [weak self] in
                 guard let self else { return }
                 self.runOnWatchQueue { [weak self] in
                     guard let self else { return }
                     self.overviewReadCheckToken = nil
-                    self.pollThreadFeedLocked(respectCooldown: false, isBaseline: !self.feedBaselined)
+                    self.pollThreadFeedLocked(respectCooldown: false, isBaseline: !self.feedBaselined, readSyncOnly: self.isLowPowerMode)
                 }
             }
         }
@@ -329,6 +334,23 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             if self.lastReadAtByChannel.count > 200 {
                 let staleCutoff = now.addingTimeInterval(-43_200)
                 self.lastReadAtByChannel = self.lastReadAtByChannel.filter { $0.value >= staleCutoff }
+            }
+        }
+    }
+
+    public func recordAllRead() {
+        watchQueue.async { [weak self] in
+            guard let self else { return }
+            let now = self.clock.now()
+            for (cid, var feed) in self.feedThreads {
+                feed.lastReadSeq = max(feed.lastReadSeq, feed.lastSeenSeq)
+                feed.wasUnread = false
+                feed.lastEmittedSeq = nil
+                self.feedThreads[cid] = feed
+                self.lastReadAtByChannel[cid] = now
+            }
+            for cid in self.trackedThreads.keys {
+                self.lastReadAtByChannel[cid] = now
             }
         }
     }
@@ -594,13 +616,14 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             let trimmedParent = parentTitle.trimmingCharacters(in: .whitespacesAndNewlines)
             return snippet.isEmpty ? "\(trimmedParent) | 글타래" : "\(trimmedParent) | \(snippet)"
         }
-        return snippet.isEmpty ? "글타래" : "글타래 | \(snippet)"
+        return snippet.isEmpty ? "글타래 | 새 답글" : "글타래 | \(snippet)"
     }
 
-    private func pollThreadFeedLocked(respectCooldown: Bool, isBaseline: Bool) {
-        guard isRunning, !feedInFlight, !isDisplaySleeping, !isLowPowerMode else { return }
+    private func pollThreadFeedLocked(respectCooldown: Bool, isBaseline: Bool, readSyncOnly: Bool = false) {
+        guard isRunning, !feedInFlight, !isDisplaySleeping else { return }
+        if !readSyncOnly && isLowPowerMode { return }
         let now = clock.now()
-        if !isBaseline {
+        if !isBaseline && !readSyncOnly {
             let settings = settingsStore.load()
             guard !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) else { return }
             if respectCooldown && now.timeIntervalSince(lastFeedPollAt) < minPollCooldown {
@@ -608,7 +631,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             }
         }
         feedInFlight = true
-        if !isBaseline {
+        if !isBaseline && !readSyncOnly {
             lastFeedPollAt = now
         }
         logsFetcher.fetchThreadChannels { [weak self] snapshot in
@@ -616,12 +639,12 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             self.runOnWatchQueue { [weak self] in
                 guard let self else { return }
                 self.feedInFlight = false
-                self.handleThreadChannelsSnapshotLocked(snapshot, isBaseline: isBaseline)
+                self.handleThreadChannelsSnapshotLocked(snapshot, isBaseline: isBaseline, readSyncOnly: readSyncOnly)
             }
         }
     }
 
-    private func handleThreadChannelsSnapshotLocked(_ snapshot: DoorayThreadChannelsSnapshot?, isBaseline: Bool) {
+    private func handleThreadChannelsSnapshotLocked(_ snapshot: DoorayThreadChannelsSnapshot?, isBaseline: Bool, readSyncOnly: Bool = false) {
         guard isRunning else { return }
         let now = clock.now()
         guard let snapshot else {
@@ -672,7 +695,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         var seenInFeed: Set<String> = []
         var readEvents: [(channelId: String, knownTitles: Set<String>)] = []
         var directReplies: [PendingReplyCandidate] = []
-        var backfillTargets: [(channelId: String, prevSeq: Int64, thread: TrackedFeedThread)] = []
+        var backfillTargets: [(channelId: String, prevSeq: Int64, minReadSeq: Int64, rawThreadTitle: String?, minSentAt: Date?, thread: TrackedFeedThread)] = []
 
         for summary in snapshot.threads {
             seenInFeed.insert(summary.channelId)
@@ -695,11 +718,11 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                     existing.threadTitle = updatedTitle
                 }
 
-                // Remote or overview read-sync detection
-                let targetReadSeq = existing.lastEmittedSeq ?? existing.lastSeenSeq
+                // Remote or overview read-sync detection (even if seq arrived via usernoted and wasn't emitted by us)
+                let targetReadSeq = max(existing.lastEmittedSeq ?? 0, existing.lastSeenSeq)
                 let readCaughtUp = (targetReadSeq > 0 && summary.readSeq >= targetReadSeq)
                     || (summary.seq > 0 && summary.readSeq >= summary.seq && summary.unreadCount == 0 && summary.readSeq > existing.lastReadSeq)
-                if (existing.wasUnread || existing.lastEmittedSeq != nil), readCaughtUp {
+                if (existing.wasUnread || existing.lastEmittedSeq != nil || (summary.readSeq > existing.lastReadSeq && summary.unreadCount == 0)), readCaughtUp {
                     var titles: Set<String> = []
                     if let t = existing.threadTitle, !t.isEmpty {
                         titles.insert(t)
@@ -710,37 +733,47 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                     lastReadAtByChannel[summary.channelId] = now
                 }
 
-                // New replies arrived since previous feed poll
+                // New replies arrived since previous feed poll (never emit already-read messages)
                 let prevSeen = existing.lastSeenSeq
                 if summary.seq > prevSeen {
                     existing.lastSeenSeq = max(prevSeen, summary.seq)
                     existing.lastActivityAt = max(existing.lastActivityAt, summary.updatedAt)
                     existing.wasUnread = summary.seq > summary.readSeq
 
-                    let newEntries = summary.recentEntries
-                        .filter { $0.seq > prevSeen }
-                        .sorted { $0.seq < $1.seq }
-                    let expectedCount = summary.seq - prevSeen
-                    let hasCompleteWindow = !newEntries.isEmpty && (
-                        (newEntries.first?.seq ?? 0) <= prevSeen + 1
-                            || Int64(newEntries.count) >= expectedCount
-                    )
-                    if hasCompleteWindow {
-                        for entry in newEntries {
-                            directReplies.append(
-                                PendingReplyCandidate(
-                                    channelId: summary.channelId,
-                                    entry: entry,
-                                    parentTitle: existing.parentTitle,
-                                    parentOpponentId: existing.parentOpponentId,
-                                    resolvedParentName: existing.resolvedParentName,
-                                    rawThreadTitle: summary.title,
-                                    rootMessageText: existing.rootMessageText
+                    if !readSyncOnly && summary.seq > summary.readSeq {
+                        let minSeq = max(prevSeen, summary.readSeq)
+                        let newEntries = summary.recentEntries
+                            .filter { $0.seq > minSeq && $0.seq > summary.readSeq }
+                            .sorted { $0.seq < $1.seq }
+                        let expectedCount = summary.seq - prevSeen
+                        let hasCompleteWindow = !summary.recentEntries.isEmpty && (
+                            (summary.recentEntries.map(\.seq).min() ?? 0) <= prevSeen + 1
+                                || Int64(summary.recentEntries.count) >= expectedCount
+                        )
+                        if hasCompleteWindow {
+                            for entry in newEntries {
+                                directReplies.append(
+                                    PendingReplyCandidate(
+                                        channelId: summary.channelId,
+                                        entry: entry,
+                                        parentTitle: existing.parentTitle,
+                                        parentOpponentId: existing.parentOpponentId,
+                                        resolvedParentName: existing.resolvedParentName,
+                                        rawThreadTitle: summary.title,
+                                        rootMessageText: existing.rootMessageText
+                                    )
                                 )
-                            )
+                            }
+                        } else if backfillTargets.count < 5 {
+                            backfillTargets.append((
+                                channelId: summary.channelId,
+                                prevSeq: minSeq,
+                                minReadSeq: summary.readSeq,
+                                rawThreadTitle: summary.title,
+                                minSentAt: nil,
+                                thread: existing
+                            ))
                         }
-                    } else if backfillTargets.count < 5 {
-                        backfillTargets.append((channelId: summary.channelId, prevSeq: prevSeen, thread: existing))
                     }
                 } else if summary.seq <= summary.readSeq {
                     existing.wasUnread = false
@@ -770,25 +803,34 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 )
                 feedThreads[summary.channelId] = newThread
 
-                let eligibleEntries = summary.recentEntries
-                    .filter { $0.seq > summary.readSeq && $0.sentAt >= startupCutoff }
-                    .sorted { $0.seq < $1.seq }
-                if !eligibleEntries.isEmpty {
-                    for entry in eligibleEntries {
-                        directReplies.append(
-                            PendingReplyCandidate(
-                                channelId: summary.channelId,
-                                entry: entry,
-                                parentTitle: newThread.parentTitle,
-                                parentOpponentId: newThread.parentOpponentId,
-                                resolvedParentName: nil,
-                                rawThreadTitle: summary.title,
-                                rootMessageText: newThread.rootMessageText
+                if !readSyncOnly {
+                    let eligibleEntries = summary.recentEntries
+                        .filter { $0.seq > summary.readSeq && $0.sentAt >= startupCutoff }
+                        .sorted { $0.seq < $1.seq }
+                    if !eligibleEntries.isEmpty {
+                        for entry in eligibleEntries {
+                            directReplies.append(
+                                PendingReplyCandidate(
+                                    channelId: summary.channelId,
+                                    entry: entry,
+                                    parentTitle: newThread.parentTitle,
+                                    parentOpponentId: newThread.parentOpponentId,
+                                    resolvedParentName: nil,
+                                    rawThreadTitle: summary.title,
+                                    rootMessageText: newThread.rootMessageText
+                                )
                             )
-                        )
+                        }
+                    } else if summary.seq > summary.readSeq && summary.updatedAt >= startupCutoff && backfillTargets.count < 5 {
+                        backfillTargets.append((
+                            channelId: summary.channelId,
+                            prevSeq: summary.readSeq,
+                            minReadSeq: summary.readSeq,
+                            rawThreadTitle: summary.title,
+                            minSentAt: startupCutoff,
+                            thread: newThread
+                        ))
                     }
-                } else if summary.seq > summary.readSeq && summary.updatedAt >= startupCutoff && backfillTargets.count < 5 {
-                    backfillTargets.append((channelId: summary.channelId, prevSeq: summary.readSeq, thread: newThread))
                 }
             }
 
@@ -822,7 +864,13 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 self.runOnWatchQueue { [weak self] in
                     guard let self else { return }
                     let newEntries = page.entries
-                        .filter { $0.seq > target.prevSeq }
+                        .filter { entry in
+                            guard entry.seq > target.prevSeq, entry.seq > target.minReadSeq else { return false }
+                            if let minSentAt = target.minSentAt {
+                                return entry.sentAt >= minSentAt
+                            }
+                            return true
+                        }
                         .sorted { $0.seq < $1.seq }
                     guard !newEntries.isEmpty else { return }
                     let current = self.feedThreads[target.channelId] ?? target.thread
@@ -833,7 +881,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                             parentTitle: current.parentTitle,
                             parentOpponentId: current.parentOpponentId,
                             resolvedParentName: current.resolvedParentName,
-                            rawThreadTitle: nil,
+                            rawThreadTitle: target.rawThreadTitle,
                             rootMessageText: current.rootMessageText
                         )
                     }
@@ -851,14 +899,14 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         pruneThreadsLocked(now: now, keepActiveId: activeChannelIdProvider())
         let shouldRetryFeedBaseline = !feedBaselined
             && (lastFeedFailureAt == .distantPast || now.timeIntervalSince(lastFeedFailureAt) >= 60.0)
-        if trackedThreads.isEmpty && feedThreads.isEmpty && !shouldRetryFeedBaseline {
+        if trackedThreads.isEmpty && !feedBaselined && !shouldRetryFeedBaseline {
             scheduleSafetyTimerLocked()
             return
         }
         let settings = settingsStore.load()
         guard !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) else { return }
 
-        if !feedThreads.isEmpty || shouldRetryFeedBaseline {
+        if feedBaselined || !feedThreads.isEmpty || shouldRetryFeedBaseline {
             pollThreadFeedLocked(respectCooldown: respectCooldown, isBaseline: !feedBaselined)
         }
 
@@ -973,7 +1021,17 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                entry.sentAt <= readAt.addingTimeInterval(AppConstants.readSuppressionWindowSeconds) {
                 continue
             }
-            if wasAlreadyDeliveredByOSLocked(channelId: candidate.channelId, entryText: entry.displayText, sentAt: entry.sentAt) {
+            if wasAlreadyDeliveredByOSLocked(
+                channelId: candidate.channelId,
+                threadTitle: feedThreads[candidate.channelId]?.threadTitle
+                    ?? Self.buildThreadTitle(
+                        parentTitle: candidate.parentTitle ?? candidate.resolvedParentName,
+                        rawThreadTitle: candidate.rawThreadTitle,
+                        rootMessageText: candidate.rootMessageText
+                    ),
+                entryText: entry.displayText,
+                sentAt: entry.sentAt
+            ) {
                 continue
             }
 
@@ -1276,24 +1334,49 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         }
     }
 
-    private func wasAlreadyDeliveredByOSLocked(channelId: String, entryText: String, sentAt: Date) -> Bool {
+    private func isMediaEquivalent(entryText: String, osBody: String) -> Bool {
+        func isPhoto(_ s: String) -> Bool {
+            s.hasPrefix("[사진]") || s.contains("사진을 보냈습니다") || s.contains("이미지를 보냈습니다")
+        }
+        func isFile(_ s: String) -> Bool {
+            s.hasPrefix("[파일]") || s.contains("파일을 보냈습니다")
+        }
+        return (isPhoto(entryText) && isPhoto(osBody)) || (isFile(entryText) && isFile(osBody))
+    }
+
+    private func wasAlreadyDeliveredByOSLocked(
+        channelId: String,
+        threadTitle: String?,
+        entryText: String,
+        sentAt: Date
+    ) -> Bool {
         for os in recentOSNotifications {
             guard !os.cleanBody.isEmpty else { continue }
+            let mediaMatch = !entryText.isEmpty && isMediaEquivalent(entryText: entryText, osBody: os.cleanBody)
             let bodiesOverlap = entryText.isEmpty
                 || os.cleanBody == entryText
                 || os.cleanBody.contains(entryText)
                 || entryText.contains(os.cleanBody)
+                || mediaMatch
             if os.channelId == channelId,
                abs(os.deliveredDate.timeIntervalSince(sentAt)) <= osNotificationSuppressionWindow,
                bodiesOverlap {
                 return true
             }
-            if (os.channelId == nil || os.channelId == channelId),
-               !entryText.isEmpty,
-               min(entryText.count, os.cleanBody.count) >= 12,
-               abs(os.deliveredDate.timeIntervalSince(sentAt)) <= 30.0,
-               (os.cleanBody == entryText || os.cleanBody.contains(entryText) || entryText.contains(os.cleanBody)) {
-                return true
+            if os.channelId == nil || os.channelId == channelId {
+                let matchingTitle = threadTitle.map { !$0.isEmpty && ChannelTitleMatcher.titlesMatch(os.title, $0) } ?? false
+                if matchingTitle,
+                   abs(os.deliveredDate.timeIntervalSince(sentAt)) <= osNotificationSuppressionWindow,
+                   !entryText.isEmpty,
+                   (os.cleanBody == entryText || mediaMatch) {
+                    return true
+                }
+                if !entryText.isEmpty,
+                   min(entryText.count, os.cleanBody.count) >= 12,
+                   abs(os.deliveredDate.timeIntervalSince(sentAt)) <= 30.0,
+                   (os.cleanBody == entryText || os.cleanBody.contains(entryText) || entryText.contains(os.cleanBody)) {
+                    return true
+                }
             }
         }
         return false

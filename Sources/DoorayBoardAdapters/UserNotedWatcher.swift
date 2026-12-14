@@ -36,6 +36,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
     private let logger: (any LoggerPort)?
     private let callbackQueue: DispatchQueue?
     private let notificationFactory: NotificationFactory
+    private let busyTimeoutMs: Int32
 
     private let watchQueue = DispatchQueue(label: "io.github.ddangjin.dooray-board.watcher", qos: .utility)
     private let watchQueueKey = DispatchSpecificKey<Bool>()
@@ -58,6 +59,8 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
     )
 
     private var pollToken: (any SchedulerToken)?
+    private var busyRetryToken: (any SchedulerToken)?
+    private var busyRetryCount = 0
     private var kqueueDebounceWorkItem: DispatchWorkItem?
     private var lastSignature: FileSignature?
     private var isUsingKqueueMode = false
@@ -118,6 +121,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         logger: (any LoggerPort)? = nil,
         callbackQueue: DispatchQueue? = .main,
         settingsStore: (any SettingsStorePort)? = nil,
+        busyTimeoutMs: Int32 = 500,
         notificationFactory: NotificationFactory? = nil
     ) {
         self.dbDirPath = dbDirPath
@@ -127,6 +131,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         self.logger = logger
         self.callbackQueue = callbackQueue
         self.settingsStore = settingsStore
+        self.busyTimeoutMs = max(1, busyTimeoutMs)
         self.watchQueue.setSpecific(key: watchQueueKey, value: true)
         if let notificationFactory {
             self.notificationFactory = notificationFactory
@@ -190,6 +195,9 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         isRunning = false
         kqueueDebounceWorkItem?.cancel()
         kqueueDebounceWorkItem = nil
+        busyRetryToken?.cancel()
+        busyRetryToken = nil
+        busyRetryCount = 0
         pollToken?.cancel()
         pollToken = nil
         walMonitor.stop()
@@ -366,14 +374,15 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             if rc == SQLITE_CANTOPEN || rc == SQLITE_PERM || rc == SQLITE_AUTH {
                 setStatus(.permissionDenied(rc: rc))
             } else if rc == SQLITE_BUSY || rc == SQLITE_LOCKED {
-                logger?.log("[watcher] SQLite open busy/locked (rc=\(rc)), will retry")
+                logger?.log("[watcher] SQLite open busy/locked (rc=\(rc)), scheduling short retry")
+                scheduleBusyRetryLocked()
             } else {
                 setStatus(.error("SQLite open rc=\(rc)"))
             }
             return
         }
         defer { sqlite3_close(db) }
-        sqlite3_busy_timeout(db, 500)
+        sqlite3_busy_timeout(db, busyTimeoutMs)
 
         let resolvedAppId: Int64
         if let existing = appId {
@@ -452,6 +461,9 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             if result.highestRecId > lastSeenRecId {
                 lastSeenRecId = result.highestRecId
             }
+            busyRetryToken?.cancel()
+            busyRetryToken = nil
+            busyRetryCount = 0
             lastSignature = sig
             setStatus(.watching(appId: resolvedAppId, lastRecId: lastSeenRecId))
             let items = result.items
@@ -473,9 +485,29 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             if rc == SQLITE_CANTOPEN || rc == SQLITE_PERM || rc == SQLITE_AUTH {
                 setStatus(.permissionDenied(rc: rc))
             } else if rc == SQLITE_BUSY || rc == SQLITE_LOCKED {
-                logger?.log("[watcher] SQLite busy/locked (rc=\(rc)), will retry")
+                logger?.log("[watcher] SQLite busy/locked (rc=\(rc)), scheduling short retry")
+                scheduleBusyRetryLocked()
             } else {
                 setStatus(.error("SQLite rc=\(rc): \(msg)"))
+            }
+        }
+    }
+
+    private func scheduleBusyRetryLocked() {
+        guard isRunning, busyRetryToken == nil, busyRetryCount < 3 else { return }
+        busyRetryCount += 1
+        let delay = 0.5 * Double(busyRetryCount)
+        busyRetryToken = scheduler.scheduleOnce(after: delay) { [weak self] in
+            guard let self else { return }
+            if DispatchQueue.getSpecific(key: self.watchQueueKey) == true {
+                self.busyRetryToken = nil
+                if self.isRunning { self.checkNow(force: true) }
+            } else {
+                self.watchQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.busyRetryToken = nil
+                    if self.isRunning { self.checkNow(force: true) }
+                }
             }
         }
     }

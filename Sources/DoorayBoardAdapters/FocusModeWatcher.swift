@@ -33,6 +33,7 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
     private var lastAssertionsStat: StatSnapshot?
     private var activeEndDate: Date?
     private var isRunning = false
+    private var isSyncEnabled = true
     private var isDisplaySleeping = false
     private var isUsingKqueueMode = false
     private var hasConfirmedInitialState = false
@@ -173,7 +174,7 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
     }
 
     private func scheduleFallbackTimerIfNeededLocked() {
-        guard isRunning else {
+        guard isRunning, isSyncEnabled else {
             fallbackPollToken?.cancel()
             fallbackPollToken = nil
             return
@@ -195,6 +196,24 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
                 self.focusQueue.async { [weak self] in
                     self?.checkNowLocked(forceRead: false)
                 }
+            }
+        }
+    }
+
+    public func setSyncEnabled(_ enabled: Bool) {
+        focusQueue.async { [weak self] in
+            guard let self, self.isSyncEnabled != enabled else { return }
+            self.isSyncEnabled = enabled
+            if !enabled {
+                self.fallbackPollToken?.cancel()
+                self.fallbackPollToken = nil
+                self.expiryToken?.cancel()
+                self.expiryToken = nil
+                self.parseRetryToken?.cancel()
+                self.parseRetryToken = nil
+            } else if self.isRunning {
+                self.checkNowLocked(forceRead: true)
+                self.scheduleFallbackTimerIfNeededLocked()
             }
         }
     }
@@ -252,7 +271,7 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
     }
 
     private func checkNowLocked(allowRetry: Bool = true, forceRead: Bool = false) {
-        guard isRunning else { return }
+        guard isRunning, isSyncEnabled else { return }
         let currentStat = StatSnapshot.capture(path: assertionsPath)
         if !dirMonitor.isWatching {
             dirMonitor.ensureWatching()

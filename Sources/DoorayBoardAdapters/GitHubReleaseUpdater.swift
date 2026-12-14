@@ -153,11 +153,22 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
                 completion(.failure(.invalidResponse))
                 return
             }
-            let release = AppUpdatePolicy.parseLatestReleaseJSON(
+            let parsed = AppUpdatePolicy.parseLatestReleaseResult(
                 data,
                 currentVersion: currentVer,
                 allowedHosts: hosts
             )
+            let release: AppReleaseInfo?
+            switch parsed {
+            case .updateAvailable(let info):
+                release = info
+            case .upToDate:
+                release = nil
+            case .invalidResponse:
+                logger?.log("[updater] malformed release JSON or untrusted release URL")
+                completion(.failure(.invalidResponse))
+                return
+            }
             let newETag = http.value(forHTTPHeaderField: "ETag")
             self.cacheLock.withLock {
                 if let newETag, !newETag.isEmpty {

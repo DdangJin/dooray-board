@@ -202,25 +202,33 @@ public enum AppUpdatePolicy {
         }
     }
 
-    public static func parseLatestReleaseJSON(
+    public enum ParseReleaseOutcome: Equatable, Sendable {
+        case updateAvailable(AppReleaseInfo)
+        case upToDate
+        case invalidResponse
+    }
+
+    public static func parseLatestReleaseResult(
         _ data: Data,
         currentVersion: String,
         allowedHosts: Set<String> = defaultTrustedHosts
-    ) -> AppReleaseInfo? {
+    ) -> ParseReleaseOutcome {
         guard let payload = try? JSONDecoder().decode(GitHubReleasePayload.self, from: data) else {
-            return nil
+            return .invalidResponse
         }
         guard payload.draft != true, payload.prerelease != true else {
-            return nil
+            return .upToDate
         }
         guard let remoteSemver = SemanticVersion(parsing: payload.tagName),
-              let currentSemver = SemanticVersion(parsing: currentVersion),
-              remoteSemver > currentSemver else {
-            return nil
+              let currentSemver = SemanticVersion(parsing: currentVersion) else {
+            return .invalidResponse
+        }
+        guard remoteSemver > currentSemver else {
+            return .upToDate
         }
         guard let pageURL = URL(string: payload.htmlUrl),
               isTrustedGitHubURL(pageURL, allowedHosts: allowedHosts) else {
-            return nil
+            return .invalidResponse
         }
 
         let assets = (payload.assets ?? []).filter { isSafeAssetFilename($0.name) }
@@ -248,15 +256,32 @@ public enum AppUpdatePolicy {
             return url
         }
 
-        return AppReleaseInfo(
-            tagName: payload.tagName,
-            version: "\(remoteSemver.major).\(remoteSemver.minor).\(remoteSemver.patch)",
-            releasePageURL: pageURL,
-            dmgDownloadURL: dmgURL,
-            dmgFilename: dmgFilename,
-            sha256SumsURL: sumsURL,
-            releaseNotes: payload.body ?? ""
+        return .updateAvailable(
+            AppReleaseInfo(
+                tagName: payload.tagName,
+                version: "\(remoteSemver.major).\(remoteSemver.minor).\(remoteSemver.patch)",
+                releasePageURL: pageURL,
+                dmgDownloadURL: dmgURL,
+                dmgFilename: dmgFilename,
+                sha256SumsURL: sumsURL,
+                releaseNotes: payload.body ?? ""
+            )
         )
+    }
+
+    public static func parseLatestReleaseJSON(
+        _ data: Data,
+        currentVersion: String,
+        allowedHosts: Set<String> = defaultTrustedHosts
+    ) -> AppReleaseInfo? {
+        if case .updateAvailable(let info) = parseLatestReleaseResult(
+            data,
+            currentVersion: currentVersion,
+            allowedHosts: allowedHosts
+        ) {
+            return info
+        }
+        return nil
     }
 
     public static func isSafeAssetFilename(_ name: String) -> Bool {

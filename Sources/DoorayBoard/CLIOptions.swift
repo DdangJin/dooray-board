@@ -12,6 +12,7 @@ public struct CLIOptions: Equatable, Sendable {
     public var showVersion = false
     public var showStatus = false
     public var jsonOutput = false
+    public var dryRun = false
     public var sendTest = false
     public var clear = false
     public var pause = false
@@ -20,6 +21,7 @@ public struct CLIOptions: Equatable, Sendable {
     public var show = false
     public var privacyAction: CLIPrivacyAction?
     public var title: String?
+    public var subtitle: String?
     public var body: String?
     public var channelId: String?
     public var attachmentTitle: String?
@@ -65,6 +67,7 @@ public enum CLIParser {
       --display <name>             Temporarily target a display by name or substring
       --send-test                  Send a test notification to the running instance
         --title <text>             Notification title
+        --subtitle <text>          Notification subtitle
         --body <text>              Notification body
         --channel-id <id>          Channel ID for grouping / deep link
         --attachment-title <text>  Attachment card title
@@ -81,6 +84,7 @@ public enum CLIParser {
       --simulate-read-all          Simulate marking all channels read
       --probe-enrich <channelId>   Probe latest attachment block via Dooray WAPI
       --status [--json]            Print diagnostic summary (no PII/cookies) and exit
+      --dry-run                    Validate/print remote IPC actions without sending them
       -v, --version                Print version and exit
       -h, --help                   Show this help message and exit
     """
@@ -108,6 +112,8 @@ public enum CLIParser {
                 opts.showStatus = true
             case "--json":
                 opts.jsonOutput = true
+            case "--dry-run":
+                opts.dryRun = true
             case "--send-test":
                 opts.sendTest = true
             case "--clear":
@@ -134,6 +140,11 @@ public enum CLIParser {
             case "--title":
                 switch requireValue(for: arg) {
                 case .success(let value): opts.title = value
+                case .failure(let err): return .failure(err)
+                }
+            case "--subtitle":
+                switch requireValue(for: arg) {
+                case .success(let value): opts.subtitle = value
                 case .failure(let err): return .failure(err)
                 }
             case "--body":
@@ -198,6 +209,17 @@ public enum CLIParser {
         }
         if opts.jsonOutput && !opts.showStatus {
             return .failure(.invalidCombination(message: "--json can only be used with --status."))
+        }
+        let hasTestPayloadFlag = opts.title != nil
+            || opts.subtitle != nil
+            || opts.body != nil
+            || opts.channelId != nil
+            || opts.attachmentTitle != nil
+            || opts.attachmentText != nil
+            || opts.attachmentColor != nil
+            || opts.attachmentLink != nil
+        if hasTestPayloadFlag && !opts.sendTest {
+            return .failure(.invalidCombination(message: "--title/--subtitle/--body/--channel-id/--attachment-* require --send-test."))
         }
         return .success(opts)
     }

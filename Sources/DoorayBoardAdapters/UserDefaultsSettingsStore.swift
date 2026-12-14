@@ -49,11 +49,14 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
     public func save(_ snapshot: SettingsSnapshot) {
         lock.lock()
         defer { lock.unlock() }
-        saveLocked(snapshot, previous: nil)
         var normalized = snapshot
         normalized.mentionKeywords = snapshot.mentionKeywords
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+        normalized.mutedKeywords = snapshot.mutedKeywords
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        saveLocked(normalized, previous: nil)
         cachedSnapshot = normalized
     }
 
@@ -71,17 +74,19 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         }
         var snapshot = previous
         mutate(&snapshot)
+        snapshot.mentionKeywords = snapshot.mentionKeywords
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        snapshot.mutedKeywords = snapshot.mutedKeywords
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
         cliDisplayOverride = snapshot.cliDisplayOverride
         isMacOSFocusActive = snapshot.isMacOSFocusActive
         if hasPersistentChanges(from: previous, to: snapshot) {
             saveLocked(snapshot, previous: previous)
         }
-        var normalized = snapshot
-        normalized.mentionKeywords = snapshot.mentionKeywords
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        cachedSnapshot = normalized
-        return normalized
+        cachedSnapshot = snapshot
+        return snapshot
     }
 
     private func hasPersistentChanges(from old: SettingsSnapshot, to new: SettingsSnapshot) -> Bool {

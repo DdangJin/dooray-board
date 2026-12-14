@@ -425,12 +425,18 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 return
             }
 
+            let attemptStartGen = self.purgeGeneration
             self.fetchChannelLogsOnQueue(
                 channelId: channelId,
                 limit: 10,
                 bypassLogCache: true
             ) { [weak self] logs, didSucceed in
                 guard let self else { return }
+                if self.purgeGeneration != attemptStartGen {
+                    self.inFlightIds.remove(notification.id)
+                    self.deliverPendingCompletions(for: notification.id, on: cbQueue, attachment: nil)
+                    return
+                }
                 if let logs,
                    let matched = self.matchAttachment(in: logs, for: notification) {
                     self.inFlightIds.remove(notification.id)
@@ -440,9 +446,15 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 }
 
                 if attempt == 1 && didSucceed {
-                    let capturedPurgeGen = self.purgeGeneration
+                    let capturedPurgeGen = attemptStartGen
                     self.pendingRetryIds.insert(notification.id)
+                    final class RetryStateBox: @unchecked Sendable {
+                        let lock = NSLock()
+                        var started = false
+                    }
+                    let retryBox = RetryStateBox()
                     let token = self.scheduler.scheduleOnce(after: 1.0) { [weak self] in
+                        retryBox.lock.withLock { retryBox.started = true }
                         guard let self else { return }
                         self.performEnrich(
                             notification: notification,
@@ -453,8 +465,15 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                             completion: completion
                         )
                     }
-                    self.cookieLock.withLock {
-                        self.pendingRetryTokens[notification.id] = token
+                    let shouldStore = retryBox.lock.withLock { !retryBox.started }
+                    if shouldStore {
+                        self.cookieLock.withLock {
+                            if self.purgeGeneration == capturedPurgeGen {
+                                self.pendingRetryTokens[notification.id] = token
+                            } else {
+                                token.cancel()
+                            }
+                        }
                     }
                     return
                 }
@@ -904,6 +923,20 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
         cookieLock.unlock()
         return value
+    }
+
+    private func isRejectedSignatureActive(host rawHost: String?, now: Date) -> Bool {
+        guard let normalizedHost = DoorayDeepLinkResolver.sanitizeDomain(rawHost)?.lowercased() else { return false }
+        let hasRejected = cookieLock.withLock {
+            rejectedCookieCache[normalizedHost] != nil
+        }
+        guard hasRejected else { return false }
+        let currentSig = CookieFileSignature.capture(dbPath: cookieDBPath)
+        return cookieLock.withLock {
+            guard let rejected = rejectedCookieCache[normalizedHost] else { return false }
+            return rejected.sig == currentSig
+                && now.timeIntervalSince(rejected.failedAt) < rejectedCookieCooldown
+        }
     }
 
     private func isCookieRejected(host rawHost: String?, cookie: String, now: Date) -> Bool {
@@ -1438,11 +1471,16 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         completion: @escaping @Sendable (_ data: Data?, _ didSucceed: Bool) -> Void
     ) {
         let host = deepLinkResolver.apiHost
+        let now = clock.now()
+        if isRejectedSignatureActive(host: host, now: now) {
+            completion(nil, false)
+            return
+        }
         guard let initialCookie = readSessionCookie(forHost: host) else {
             completion(nil, false)
             return
         }
-        if isCookieRejected(host: host, cookie: initialCookie, now: clock.now()) {
+        if isCookieRejected(host: host, cookie: initialCookie, now: now) {
             invalidateCachedCookie(matching: initialCookie)
             completion(nil, false)
             return
