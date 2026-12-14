@@ -365,6 +365,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     self.logger.log("[screen] parameters changed: target '\(target)' disconnected")
                 }
                 self.overlayCoordinator.relayoutIfNeeded()
+                self.refreshControlSurfacesIfVisible()
             }
         }
 

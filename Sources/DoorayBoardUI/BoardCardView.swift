@@ -114,6 +114,9 @@ public final class BoardCardView: AccessibleCardContainerView {
         if paused {
             layer?.removeAnimation(forKey: "priorityPulse")
             summaryBadgePill?.layer?.removeAnimation(forKey: "summaryShimmer")
+        } else {
+            updateAppearance()
+            updateSummaryStripInPlace()
         }
     }
     public func toggleExpandForTesting() { toggleExpanded() }
@@ -307,11 +310,19 @@ public final class BoardCardView: AccessibleCardContainerView {
         let highContrast = motionInputProvider().increaseContrast
         let secAlpha: CGFloat = highContrast ? 0.88 : 0.64
         secondaryLabelAlphaValue = secAlpha
-        timeLabel.stringValue = info.text
-        timeLabel.toolTip = BoardFormatters.formatFullDateTime(latestDate, calendar: resolvedCalendar)
-        timeLabel.textColor = info.isOverdue
+        if timeLabel.stringValue != info.text {
+            timeLabel.stringValue = info.text
+        }
+        let fullTimeTip = BoardFormatters.formatFullDateTime(latestDate, calendar: resolvedCalendar)
+        if timeLabel.toolTip != fullTimeTip {
+            timeLabel.toolTip = fullTimeTip
+        }
+        let targetTimeColor = info.isOverdue
             ? NSColor.systemYellow
             : BoardColors.textWhite(alpha: secAlpha)
+        if timeLabel.textColor != targetTimeColor {
+            timeLabel.textColor = targetTimeColor
+        }
         applyVisualDecay(now: resolvedNow)
     }
 
@@ -595,7 +606,6 @@ public final class BoardCardView: AccessibleCardContainerView {
             subview.removeFromSuperview()
         }
         buildContent()
-        layoutSubtreeIfNeeded()
     }
 
     private func buildContent() {
@@ -927,10 +937,11 @@ public final class BoardCardView: AccessibleCardContainerView {
         applyVisualDecay(now: nowProvider())
 
         let isCompactScale = (scale == .compact || isDense)
-        let btnHeight: CGFloat = isCompactScale ? 22 : 26
-        let btnFontSize: CGFloat = isCompactScale ? 10.5 : 11.5
-        let btnPad: CGFloat = isCompactScale ? 8 : 10
-        let btnIconSize: CGFloat = isCompactScale ? 10.5 : 11.5
+        let btnScale = CGFloat(max(0.88, min(1.25, fontMultiplier)))
+        let btnHeight: CGFloat = ceil((isCompactScale ? 22 : 26) * btnScale)
+        let btnFontSize: CGFloat = round((isCompactScale ? 10.5 : 11.5) * btnScale * 2.0) / 2.0
+        let btnPad: CGFloat = ceil((isCompactScale ? 8 : 10) * btnScale)
+        let btnIconSize: CGFloat = round((isCompactScale ? 10.5 : 11.5) * btnScale * 2.0) / 2.0
 
         copyButton = PillActionButton(
             leadingSymbol: "doc.on.doc",
@@ -1021,7 +1032,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         var actionViews: [NSView] = []
         if scale == .hero || scale == .large {
             let openHint = NSTextField(labelWithString: useDeepLinkOnCardClick ? "클릭하여 대화방 열기" : "클릭하여 메신저 열기")
-            openHint.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+            openHint.font = NSFont.systemFont(ofSize: round(11 * CGFloat(fontMultiplier)), weight: .regular)
             openHint.textColor = BoardColors.textWhite(alpha: highContrast ? 0.88 : 0.72)
             openHint.toolTip = useDeepLinkOnCardClick
                 ? "해당 대화방으로 이동합니다 (⌥클릭: 재로딩 없이 메신저 열기)"
@@ -1107,7 +1118,7 @@ public final class BoardCardView: AccessibleCardContainerView {
 
         let badgeLabel = NSTextField(labelWithString: "AI 요약")
         badgeLabel.translatesAutoresizingMaskIntoConstraints = false
-        badgeLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .bold)
+        badgeLabel.font = NSFont.systemFont(ofSize: round(10.5 * CGFloat(fontMultiplier)), weight: .bold)
         badgeLabel.textColor = BoardColors.textWhite(alpha: highContrast ? 1.0 : 0.95)
         badgeLabel.setContentHuggingPriority(.required, for: .horizontal)
         badgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -1636,14 +1647,19 @@ public final class BoardCardView: AccessibleCardContainerView {
             swipeDeltaY = 0
             swipeLockedHorizontal = nil
             swipeThresholdHapticFired = false
+            super.scrollWheel(with: event)
         case .changed:
             swipeDeltaX += event.scrollingDeltaX
             swipeDeltaY += event.scrollingDeltaY
             if swipeLockedHorizontal == nil && (abs(swipeDeltaX) + abs(swipeDeltaY)) > 6 {
                 swipeLockedHorizontal = abs(swipeDeltaX) > abs(swipeDeltaY)
             }
-            if swipeLockedHorizontal == false {
+            if swipeLockedHorizontal == false || (swipeLockedHorizontal == nil && abs(swipeDeltaY) >= abs(swipeDeltaX)) {
                 applySwipeVisualOffset(0, animated: false)
+                super.scrollWheel(with: event)
+                return
+            }
+            guard swipeLockedHorizontal == true else {
                 super.scrollWheel(with: event)
                 return
             }
@@ -1661,16 +1677,20 @@ public final class BoardCardView: AccessibleCardContainerView {
                 }
             }
         case .ended:
-            let action: SwipeTriageAction
-            if swipeLockedHorizontal == false {
-                action = .none
-            } else {
-                action = SwipeTriagePolicy.evaluate(
-                    accumulatedDeltaX: Double(swipeDeltaX),
-                    accumulatedDeltaY: Double(swipeDeltaY),
-                    allowSnooze: onSnooze != nil
-                )
+            if swipeLockedHorizontal != true {
+                swipeDeltaX = 0
+                swipeDeltaY = 0
+                swipeLockedHorizontal = nil
+                swipeThresholdHapticFired = false
+                applySwipeVisualOffset(0, animated: false)
+                super.scrollWheel(with: event)
+                return
             }
+            let action = SwipeTriagePolicy.evaluate(
+                accumulatedDeltaX: Double(swipeDeltaX),
+                accumulatedDeltaY: Double(swipeDeltaY),
+                allowSnooze: onSnooze != nil
+            )
             swipeDeltaX = 0
             swipeDeltaY = 0
             swipeLockedHorizontal = nil
@@ -1678,13 +1698,17 @@ public final class BoardCardView: AccessibleCardContainerView {
             applySwipeVisualOffset(0, animated: true)
             dispatchSwipeAction(action)
         case .cancelled:
+            let wasHorizontal = (swipeLockedHorizontal == true)
             swipeDeltaX = 0
             swipeDeltaY = 0
             swipeLockedHorizontal = nil
             swipeThresholdHapticFired = false
-            applySwipeVisualOffset(0, animated: true)
+            applySwipeVisualOffset(0, animated: wasHorizontal)
+            if !wasHorizontal {
+                super.scrollWheel(with: event)
+            }
         default:
-            break
+            super.scrollWheel(with: event)
         }
     }
 

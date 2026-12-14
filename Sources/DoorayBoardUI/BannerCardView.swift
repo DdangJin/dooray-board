@@ -55,6 +55,7 @@ public final class BannerCardView: AccessibleCardContainerView {
     override public func viewDidHide() {
         super.viewDidHide()
         isBodyPressed = false
+        alphaValue = 1.0
         swipeDeltaX = 0
         swipeDeltaY = 0
         resetDragVisual(animated: false)
@@ -99,11 +100,20 @@ public final class BannerCardView: AccessibleCardContainerView {
         let pt = convert(event.locationInWindow, from: nil)
         guard bounds.contains(pt), !isEventInSubview(pt) else { return }
         isBodyPressed = true
+        alphaValue = 0.88
+        if !MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
+            wantsLayer = true
+            layer?.setAffineTransform(CGAffineTransform(scaleX: 0.992, y: 0.992))
+        }
     }
 
     override public func mouseUp(with event: NSEvent) {
         let wasPressed = isBodyPressed
         isBodyPressed = false
+        alphaValue = 1.0
+        if wasPressed {
+            layer?.setAffineTransform(.identity)
+        }
         guard wasPressed else { return }
         let pt = convert(event.locationInWindow, from: nil)
         if isEventInSubview(pt) {

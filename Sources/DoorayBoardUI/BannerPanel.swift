@@ -9,7 +9,11 @@ private final class BannerProgressTrackView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        layer?.cornerRadius = 1.25
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
         fillView.wantsLayer = true
+        fillView.layer?.cornerRadius = 1.25
         fillView.layer?.anchorPoint = CGPoint(x: 0, y: 0.5)
         addSubview(fillView)
     }
@@ -121,7 +125,11 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         self.motionInputProvider = motionInputProvider ?? { SystemAccessibilityMotionReader.current() }
         self.presenter = presenter
         self.onSnoozeRequested = onSnoozeRequested
-        let calculatedHeight = BannerPanel.measureHeight(for: notification, fontMultiplier: settings.fontScale.multiplier)
+        let calculatedHeight = BannerPanel.measureHeight(
+            for: notification,
+            fontMultiplier: settings.fontScale.multiplier,
+            privacyModeEnabled: settings.privacyModeEnabled
+        )
         self.cardSize = NSSize(width: BannerPanel.cardWidth, height: calculatedHeight)
 
         super.init(contentRect: NSRect(origin: .zero, size: self.cardSize))
@@ -174,7 +182,11 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
         copyFeedbackWorkItem.cancel()
         self.notification = notification
-        let newHeight = BannerPanel.measureHeight(for: notification, fontMultiplier: self.settings.fontScale.multiplier)
+        let newHeight = BannerPanel.measureHeight(
+            for: notification,
+            fontMultiplier: self.settings.fontScale.multiplier,
+            privacyModeEnabled: self.settings.privacyModeEnabled
+        )
         let oldFrame = self.frame
         self.cardSize = NSSize(width: BannerPanel.cardWidth, height: newHeight)
         buildUI()
@@ -188,7 +200,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             width: BannerPanel.cardWidth,
             height: newHeight
         )
-        setFrame(updatedFrame, display: true)
+        if self.frame != updatedFrame {
+            setFrame(updatedFrame, display: true)
+        }
 
         if !hoverPinnedForTesting {
             let insideUpdated = updatedFrame.contains(NSEvent.mouseLocation)
@@ -262,7 +276,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
         progressTrackView.isHidden = false
         progressFillView.alphaValue = 1.0
-        progressTrackView.layoutSubtreeIfNeeded()
+        if progressTrackView.bounds.width <= 0 {
+            progressTrackView.layoutSubtreeIfNeeded()
+        }
         progressFillView.layer?.removeAnimation(forKey: "countdownScale")
 
         if MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
@@ -334,10 +350,20 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         return nil
     }
 
-    public static func measureHeight(for notification: DoorayNotification, fontMultiplier: Double = 1.0) -> CGFloat {
+    public static func measureHeight(
+        for notification: DoorayNotification,
+        fontMultiplier: Double = 1.0,
+        privacyModeEnabled: Bool = false
+    ) -> CGFloat {
         let scale = CGFloat(max(0.85, fontMultiplier))
         let textWidth = cardWidth - 14 - 38 - 12 - 14
         var contentHeight: CGFloat = 14 + ceil(20 * scale)
+
+        if privacyModeEnabled {
+            contentHeight += 4 + ceil(17 * scale) + 16
+            let scaledMax = ceil(maxCardHeight * max(1.0, scale))
+            return min(max(contentHeight, minCardHeight), scaledMax)
+        }
 
         if let subtitle = notification.subtitle, !subtitle.isEmpty {
             contentHeight += 2 + ceil(16 * scale)
@@ -663,10 +689,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 bodyLabel.widthAnchor.constraint(equalTo: textStack.widthAnchor),
                 attBox.widthAnchor.constraint(equalTo: textStack.widthAnchor),
 
-                pTrack.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
-                pTrack.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
-                pTrack.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor),
-                pTrack.heightAnchor.constraint(equalToConstant: 2),
+                pTrack.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor, constant: 12),
+                pTrack.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor, constant: -12),
+                pTrack.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor, constant: -1),
+                pTrack.heightAnchor.constraint(equalToConstant: 2.5),
             ])
 
             self.copyButton = bannerCopyButton

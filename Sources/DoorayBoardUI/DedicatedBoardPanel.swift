@@ -624,7 +624,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         let surface = GlassSurfaceFactory.makeSurface(
             frame: NSRect(x: 0, y: 0, width: 260, height: 38),
             cornerRadius: 12,
-            tintColor: NSColor(calibratedWhite: 0.12, alpha: 0.72),
+            tintColor: NSColor(calibratedWhite: 0.12, alpha: 0.36),
             reduceTransparency: motionInput.reduceTransparency,
             fallbackMaterial: .hudWindow
         )
@@ -1115,7 +1115,14 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         activeScrollView = nil
         gridDocView = nil
 
-        let effectiveCanvasW = (count <= 2 && canvasW > 1760) ? 1760 : canvasW
+        let effectiveCanvasW: CGFloat
+        if count <= 2 && canvasW > 1760 {
+            effectiveCanvasW = 1760
+        } else if count <= 3 && canvasW > 2240 {
+            effectiveCanvasW = 2240
+        } else {
+            effectiveCanvasW = canvasW
+        }
         let effectivePad = pad + floor((canvasW - effectiveCanvasW) / 2.0)
         let flatRect = NSRect(x: effectivePad, y: upperCanvasY, width: effectiveCanvasW, height: upperCanvasH)
         let flippedCanvas: FlippedView
@@ -1199,7 +1206,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         let cols: Int
         if contentW < 700 {
             cols = 1
-        } else if contentW < 840 {
+        } else if contentW < 1080 {
             cols = 2
         } else if contentW < 2200 {
             cols = 3

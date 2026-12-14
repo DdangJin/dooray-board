@@ -10,6 +10,7 @@ public final class BoardStandbyView: NSView {
     private let subtitleLabel = NSTextField(labelWithString: "")
     private let summaryLabel = NSTextField(labelWithString: "")
     private let stack = NSStackView()
+    private let ctaStack = NSStackView()
     private var fdaButton: PillActionButton?
     private var resumeButton: PillActionButton?
     private var wakeAllButton: PillActionButton?
@@ -18,6 +19,7 @@ public final class BoardStandbyView: NSView {
 
     private var centerXConstraint: NSLayoutConstraint!
     private var centerYConstraint: NSLayoutConstraint!
+    private var lastFontMultiplier: CGFloat = 0
 
     private var currentWatcherStatus: WatcherStatus = .initializing
     private var currentSnoozedCards: [SnoozedCard] = []
@@ -184,6 +186,14 @@ public final class BoardStandbyView: NSView {
         for view in [iconView, clockLabel, dateLabel, subtitleLabel, summaryLabel] {
             stack.addArrangedSubview(view)
         }
+        ctaStack.translatesAutoresizingMaskIntoConstraints = false
+        ctaStack.orientation = .horizontal
+        ctaStack.alignment = .centerY
+        ctaStack.spacing = 10
+        ctaStack.detachesHiddenViews = true
+        ctaStack.isHidden = true
+        stack.addArrangedSubview(ctaStack)
+
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .vertical
         stack.alignment = .centerX
@@ -229,10 +239,13 @@ public final class BoardStandbyView: NSView {
         clockLabel.stringValue = BoardFormatters.formatTime(now, calendar: calendar)
         dateLabel.stringValue = BoardFormatters.formatKoreanDate(now, calendar: calendar)
         let mult = CGFloat(settings.fontScale.multiplier)
-        clockLabel.font = NSFont.monospacedDigitSystemFont(ofSize: round(56 * mult), weight: .light)
-        dateLabel.font = NSFont.systemFont(ofSize: round(18 * mult), weight: .regular)
-        subtitleLabel.font = NSFont.systemFont(ofSize: round(15 * mult), weight: .medium)
-        summaryLabel.font = NSFont.systemFont(ofSize: round(12.5 * mult), weight: .regular)
+        if abs(mult - lastFontMultiplier) > 0.001 {
+            lastFontMultiplier = mult
+            clockLabel.font = NSFont.monospacedDigitSystemFont(ofSize: round(56 * mult), weight: .light)
+            dateLabel.font = NSFont.systemFont(ofSize: round(18 * mult), weight: .regular)
+            subtitleLabel.font = NSFont.systemFont(ofSize: round(15 * mult), weight: .medium)
+            summaryLabel.font = NSFont.systemFont(ofSize: round(12.5 * mult), weight: .regular)
+        }
 
         let isPaused = settings.isEffectivelyPaused(at: now, calendar: calendar)
         let (statusMsg, statusColor) = Self.resolvedStatusTextAndColor(
@@ -248,33 +261,36 @@ public final class BoardStandbyView: NSView {
         summaryLabel.stringValue = dailySummary ?? ""
         summaryLabel.isHidden = (dailySummary ?? "").isEmpty
 
-        let activeCTA: PillActionButton?
-        if watcherStatus.isPermissionDenied {
-            activeCTA = fdaButton
-        } else if isPaused {
+        var activeCTAs: [PillActionButton] = []
+        if watcherStatus.isPermissionDenied, let fda = fdaButton {
+            activeCTAs = [fda]
+        } else if isPaused, let resume = resumeButton {
             let autoQuiet = settings.isQuietHoursActive(at: now, calendar: calendar)
                 || settings.isFocusSyncPauseActive(at: now)
-            resumeButton?.setTitle(autoQuiet ? "1시간 알림 재개" : "알림 재개")
-            activeCTA = resumeButton
-        } else if settings.filterMode != .priorityAll {
-            activeCTA = resetFilterButton
-        } else if !snoozedCards.isEmpty {
-            activeCTA = wakeAllButton
+            resume.setTitle(autoQuiet ? "1시간 알림 재개" : "알림 재개")
+            activeCTAs = [resume]
         } else {
-            activeCTA = nil
+            if settings.filterMode != .priorityAll, let reset = resetFilterButton {
+                activeCTAs.append(reset)
+            }
+            if !snoozedCards.isEmpty, let wakeAll = wakeAllButton {
+                activeCTAs.append(wakeAll)
+            }
         }
-        for candidate in [fdaButton, resumeButton, wakeAllButton, resetFilterButton].compactMap({ $0 }) {
-            if candidate === activeCTA {
-                if candidate.superview !== stack {
-                    stack.addArrangedSubview(candidate)
+        for candidate in [fdaButton, resumeButton, resetFilterButton, wakeAllButton].compactMap({ $0 }) {
+            let keep = activeCTAs.contains(where: { $0 === candidate })
+            if keep {
+                if candidate.superview !== ctaStack {
+                    ctaStack.addArrangedSubview(candidate)
                 }
                 candidate.isHidden = false
-            } else if candidate.superview === stack {
-                stack.removeArrangedSubview(candidate)
+            } else if candidate.superview === ctaStack {
+                ctaStack.removeArrangedSubview(candidate)
                 candidate.removeFromSuperview()
             }
         }
-        actionButton = activeCTA
+        ctaStack.isHidden = activeCTAs.isEmpty
+        actionButton = activeCTAs.first
 
         applyDimAndShift(isDimStandby: isDimStandby, pixelShiftOffset: pixelShiftOffset, motionInput: motionInput)
     }
@@ -335,10 +351,13 @@ public final class BoardStandbyView: NSView {
         clockLabel.stringValue = BoardFormatters.formatTime(now, calendar: calendar)
         dateLabel.stringValue = BoardFormatters.formatKoreanDate(now, calendar: calendar)
         let mult = CGFloat(currentSettings.fontScale.multiplier)
-        clockLabel.font = NSFont.monospacedDigitSystemFont(ofSize: round(56 * mult), weight: .light)
-        dateLabel.font = NSFont.systemFont(ofSize: round(18 * mult), weight: .regular)
-        subtitleLabel.font = NSFont.systemFont(ofSize: round(15 * mult), weight: .medium)
-        summaryLabel.font = NSFont.systemFont(ofSize: round(12.5 * mult), weight: .regular)
+        if abs(mult - lastFontMultiplier) > 0.001 {
+            lastFontMultiplier = mult
+            clockLabel.font = NSFont.monospacedDigitSystemFont(ofSize: round(56 * mult), weight: .light)
+            dateLabel.font = NSFont.systemFont(ofSize: round(18 * mult), weight: .regular)
+            subtitleLabel.font = NSFont.systemFont(ofSize: round(15 * mult), weight: .medium)
+            summaryLabel.font = NSFont.systemFont(ofSize: round(12.5 * mult), weight: .regular)
+        }
         let (statusMsg, statusColor) = Self.resolvedStatusTextAndColor(
             watcherStatus: currentWatcherStatus,
             snoozedCards: currentSnoozedCards,
@@ -358,11 +377,20 @@ public final class BoardStandbyView: NSView {
         applyDimAndShift(isDimStandby: isDimStandby, pixelShiftOffset: pixelShiftOffset, motionInput: motionInput)
     }
 
+    override public func layout() {
+        let targetW = min(540, max(280, bounds.width - 80))
+        if abs(subtitleLabel.preferredMaxLayoutWidth - targetW) > 1 {
+            subtitleLabel.preferredMaxLayoutWidth = targetW
+        }
+        super.layout()
+    }
+
     public func applyDimAndShift(
         isDimStandby: Bool,
         pixelShiftOffset: DisplayPoint,
         motionInput: AccessibilityMotionInput
     ) {
+        let targetCTAAlpha: CGFloat
         if isDimStandby {
             if motionInput.increaseContrast {
                 iconView.alphaValue = 0.72
@@ -370,14 +398,14 @@ public final class BoardStandbyView: NSView {
                 dateLabel.textColor = BoardColors.textWhite(alpha: 0.72)
                 subtitleLabel.alphaValue = 0.78
                 summaryLabel.textColor = BoardColors.textWhite(alpha: 0.72)
-                actionButton?.alphaValue = 0.78
+                targetCTAAlpha = 0.78
             } else {
                 iconView.alphaValue = 0.45
                 clockLabel.textColor = BoardColors.textWhite(alpha: 0.42)
                 dateLabel.textColor = BoardColors.textWhite(alpha: 0.30)
                 subtitleLabel.alphaValue = 0.48
                 summaryLabel.textColor = BoardColors.textWhite(alpha: 0.36)
-                actionButton?.alphaValue = 0.52
+                targetCTAAlpha = 0.52
             }
         } else {
             iconView.alphaValue = 1.0
@@ -385,7 +413,11 @@ public final class BoardStandbyView: NSView {
             dateLabel.textColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.88 : 0.65)
             subtitleLabel.alphaValue = 1.0
             summaryLabel.textColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.88 : 0.55)
-            actionButton?.alphaValue = 1.0
+            targetCTAAlpha = 1.0
+        }
+        ctaStack.alphaValue = 1.0
+        for btn in [fdaButton, resumeButton, resetFilterButton, wakeAllButton].compactMap({ $0 }) {
+            btn.alphaValue = targetCTAAlpha
         }
 
         if isDimStandby && !MotionPolicy.shouldReduceMotion(input: motionInput) {

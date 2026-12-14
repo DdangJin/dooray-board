@@ -231,6 +231,7 @@ public enum GlassSurfaceFactory {
         effectView.state = reduceTransparency ? .inactive : .active
         effectView.wantsLayer = true
         effectView.layer?.cornerRadius = cornerRadius
+        effectView.layer?.cornerCurve = .continuous
         effectView.layer?.masksToBounds = true
         if reduceTransparency {
             effectView.layer?.backgroundColor = NSColor(calibratedWhite: 0.11, alpha: 1.0).cgColor

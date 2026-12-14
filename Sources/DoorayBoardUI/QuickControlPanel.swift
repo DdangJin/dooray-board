@@ -49,6 +49,7 @@ public struct QuickControlState: Sendable {
     public var recentTitles: [String]
     public var visibleCount: Int
     public var pausedArrivalCount: Int
+    public var pausedCatchUpSummary: String?
     public var hasPinnedCards: Bool
     public var hasUnpinnedCards: Bool
     public var isSummarizerAvailable: Bool
@@ -72,6 +73,7 @@ public struct QuickControlState: Sendable {
         recentTitles: [String],
         visibleCount: Int,
         pausedArrivalCount: Int = 0,
+        pausedCatchUpSummary: String? = nil,
         hasPinnedCards: Bool,
         hasUnpinnedCards: Bool,
         isSummarizerAvailable: Bool,
@@ -94,6 +96,7 @@ public struct QuickControlState: Sendable {
         self.recentTitles = recentTitles
         self.visibleCount = visibleCount
         self.pausedArrivalCount = pausedArrivalCount
+        self.pausedCatchUpSummary = pausedCatchUpSummary
         self.hasPinnedCards = hasPinnedCards
         self.hasUnpinnedCards = hasUnpinnedCards
         self.isSummarizerAvailable = isSummarizerAvailable
@@ -428,10 +431,17 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             rootStack.addArrangedSubview(buildDisconnectedDisplayNotice(state: state))
         }
 
+        if case .updateAvailable(let release) = state.updateStatus {
+            rootStack.addArrangedSubview(
+                buildUpdateAvailableNotice(release: release, increaseContrast: motion.increaseContrast)
+            )
+        }
+
         if state.pausedArrivalCount > 0 {
             rootStack.addArrangedSubview(
                 buildPausedCatchUpNotice(
                     count: state.pausedArrivalCount,
+                    summary: state.pausedCatchUpSummary,
                     displayMode: state.settings.displayMode
                 )
             )
@@ -447,10 +457,15 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         rootStack.addArrangedSubview(buildQuickPauseRow(state: state))
         rootStack.addArrangedSubview(buildRecoveryRow(state: state))
 
-        var recentDrawerIndex: Int?
+        var recentDrawerBuild: (rootContainer: NSView, outer: NSStackView, scrollContainer: NSScrollView?, listStack: NSStackView)?
         if isRecentDrawerExpanded && !state.recentItems.isEmpty {
-            recentDrawerIndex = rootStack.arrangedSubviews.count
-            rootStack.addArrangedSubview(buildRecentDrawer(state: state, increaseContrast: motion.increaseContrast, inlineList: false))
+            let built = buildRecentDrawerComponents(
+                state: state,
+                increaseContrast: motion.increaseContrast,
+                inlineList: false
+            )
+            recentDrawerBuild = built
+            rootStack.addArrangedSubview(built.rootContainer)
         }
 
         let hasSecondaryUndo = (state.settings.displayMode == .dedicatedBoard && !state.dismissedHistory.isEmpty)
@@ -480,13 +495,17 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         let maxAllowedHeight = max(260, floor(targetVisible.height - 24))
         let needsScrollFallback = naturalHeight > maxAllowedHeight
         isUsingScrollFallback = needsScrollFallback
-        if needsScrollFallback, let idx = recentDrawerIndex, idx < rootStack.arrangedSubviews.count {
-            let oldDrawer = rootStack.arrangedSubviews[idx]
-            rootStack.removeArrangedSubview(oldDrawer)
-            oldDrawer.removeFromSuperview()
-            let inlineDrawer = buildRecentDrawer(state: state, increaseContrast: motion.increaseContrast, inlineList: true)
-            rootStack.insertArrangedSubview(inlineDrawer, at: idx)
-            inlineDrawer.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
+        if needsScrollFallback, let built = recentDrawerBuild, let scrollView = built.scrollContainer {
+            // Promote existing listStack directly into outer without rebuilding every Recent row
+            built.listStack.removeFromSuperview()
+            if let svIdx = built.outer.arrangedSubviews.firstIndex(of: scrollView) {
+                built.outer.removeArrangedSubview(scrollView)
+                scrollView.removeFromSuperview()
+                built.outer.insertArrangedSubview(built.listStack, at: svIdx)
+            } else {
+                built.outer.insertArrangedSubview(built.listStack, at: 0)
+            }
+            built.listStack.widthAnchor.constraint(equalTo: built.outer.widthAnchor).isActive = true
             savedRecentDrawerScrollY = 0
             recentDrawerScrollView = nil
         }
@@ -831,7 +850,57 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         return box
     }
 
-    private func buildPausedCatchUpNotice(count: Int, displayMode: DisplayMode) -> NSView {
+    private func buildUpdateAvailableNotice(release: AppReleaseInfo, increaseContrast: Bool) -> NSView {
+        let box = NSView()
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.wantsLayer = true
+        box.layer?.cornerRadius = 9
+        box.layer?.cornerCurve = .continuous
+        box.layer?.backgroundColor = NSColor.systemPurple.withAlphaComponent(increaseContrast ? 0.28 : 0.18).cgColor
+        box.layer?.borderWidth = 1.0
+        box.layer?.borderColor = NSColor.systemPurple.withAlphaComponent(increaseContrast ? 0.62 : 0.40).cgColor
+
+        let lbl = NSTextField(labelWithString: "새 버전 DoorayBoard v\(release.version) 사용 가능")
+        lbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        lbl.textColor = NSColor.systemPurple.blended(withFraction: 0.45, of: .white) ?? .white
+        lbl.lineBreakMode = .byTruncatingTail
+        lbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let updBtn = PillActionButton(
+            title: "v\(release.version) 업데이트",
+            leadingSymbol: "sparkles",
+            fontSize: 10.5,
+            iconSize: 10,
+            height: 22,
+            horizontalPadding: 8,
+            cornerRadius: 7,
+            baseAlpha: 0.24,
+            hoverAlpha: 0.38,
+            borderAlpha: 0.42,
+            toolTip: "새 버전 DoorayBoard v\(release.version) 업데이트",
+            onTap: { [weak self] in
+                self?.dismiss()
+                self?.callbacks.onPresentUpdate()
+            }
+        )
+
+        let row = NSStackView(views: [lbl, updBtn])
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 6
+        box.addSubview(row)
+
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 10),
+            row.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -8),
+            row.topAnchor.constraint(equalTo: box.topAnchor, constant: 6),
+            row.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -6),
+        ])
+        return box
+    }
+
+    private func buildPausedCatchUpNotice(count: Int, summary: String?, displayMode: DisplayMode) -> NSView {
         let box = NSView()
         box.translatesAutoresizingMaskIntoConstraints = false
         box.wantsLayer = true
@@ -846,6 +915,23 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         lbl.textColor = NSColor.systemBlue.blended(withFraction: 0.45, of: .white) ?? .white
         lbl.lineBreakMode = .byTruncatingTail
         lbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let textCol: NSView
+        if let summary, !summary.isEmpty {
+            let subLbl = NSTextField(labelWithString: summary)
+            subLbl.font = NSFont.systemFont(ofSize: 10, weight: .regular)
+            subLbl.textColor = BoardColors.textWhite(alpha: 0.78)
+            subLbl.lineBreakMode = .byTruncatingTail
+            subLbl.maximumNumberOfLines = 1
+            subLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let vStack = NSStackView(views: [lbl, subLbl])
+            vStack.orientation = .vertical
+            vStack.alignment = .leading
+            vStack.spacing = 1
+            textCol = vStack
+        } else {
+            textCol = lbl
+        }
 
         let showBtn = PillActionButton(
             title: "보기",
@@ -865,7 +951,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             }
         )
 
-        let row = NSStackView(views: [lbl, showBtn])
+        let row = NSStackView(views: [textCol, showBtn])
         row.translatesAutoresizingMaskIntoConstraints = false
         row.orientation = .horizontal
         row.alignment = .centerY
@@ -1183,7 +1269,11 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         return row
     }
 
-    private func buildRecentDrawer(state: QuickControlState, increaseContrast: Bool, inlineList: Bool = false) -> NSView {
+    private func buildRecentDrawerComponents(
+        state: QuickControlState,
+        increaseContrast: Bool,
+        inlineList: Bool = false
+    ) -> (rootContainer: NSView, outer: NSStackView, scrollContainer: NSScrollView?, listStack: NSStackView) {
         let container = NSView()
         container.translatesAutoresizingMaskIntoConstraints = false
         container.wantsLayer = true
@@ -1231,10 +1321,12 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         outer.alignment = .leading
         outer.spacing = 6
 
+        let scrollContainer: NSScrollView?
         if inlineList {
             outer.addArrangedSubview(listStack)
             listStack.widthAnchor.constraint(equalTo: outer.widthAnchor).isActive = true
             recentDrawerScrollView = nil
+            scrollContainer = nil
         } else {
             let scroll = NSScrollView()
             scroll.translatesAutoresizingMaskIntoConstraints = false
@@ -1261,6 +1353,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             scroll.contentView.scroll(to: NSPoint(x: 0, y: clampedScrollY))
             scroll.reflectScrolledClipView(scroll.contentView)
             recentDrawerScrollView = scroll
+            scrollContainer = scroll
 
             outer.addArrangedSubview(scroll)
             scroll.widthAnchor.constraint(equalTo: outer.widthAnchor).isActive = true
@@ -1296,7 +1389,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             outer.topAnchor.constraint(equalTo: container.topAnchor, constant: 8),
             outer.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -8),
         ])
-        return container
+        return (container, outer, scrollContainer, listStack)
     }
 
     private func buildSecondaryRecoveryRow(state: QuickControlState) -> NSView {
@@ -1508,27 +1601,6 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         privacyBtn.setAccentTint(state.settings.privacyModeEnabled ? .systemIndigo : nil)
 
         var views: [NSView] = [settingsBtn, privacyBtn]
-
-        if case .updateAvailable(let release) = state.updateStatus {
-            let updBtn = PillActionButton(
-                title: "v\(release.version)",
-                leadingSymbol: "sparkles",
-                fontSize: 11,
-                iconSize: 10,
-                height: 26,
-                horizontalPadding: 8,
-                cornerRadius: 8,
-                baseAlpha: 0.22,
-                hoverAlpha: 0.34,
-                borderAlpha: 0.36,
-                toolTip: "새 버전 DoorayBoard v\(release.version) 업데이트",
-                onTap: { [weak self] in
-                    self?.dismiss()
-                    self?.callbacks.onPresentUpdate()
-                }
-            )
-            views.append(updBtn)
-        }
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)

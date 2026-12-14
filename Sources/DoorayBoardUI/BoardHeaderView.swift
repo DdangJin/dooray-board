@@ -7,6 +7,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     public static let preferredHeight: CGFloat = 48
 
     private var headerLeftStack: NSStackView!
+    private var headerRightContainer: NSView!
     private var headerRightStack: NSStackView!
     private var headerTitleLabel: NSTextField!
 
@@ -39,7 +40,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     private var currentCalendar: Calendar = .autoupdatingCurrent
 
     public var headerLeftFrame: NSRect { headerLeftStack.frame }
-    public var headerRightFrame: NSRect { headerRightStack.frame }
+    public var headerRightFrame: NSRect { headerRightContainer?.frame ?? headerRightStack.frame }
     public var isPausedPillVisible: Bool { !pausedPill.isHidden }
     public var isHeaderClockHiddenForTesting: Bool { headerClockLabel.isHidden }
     public var statusTextForTesting: String { statusPillLabel.stringValue }
@@ -300,8 +301,24 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         headerRight.setHuggingPriority(.required, for: .horizontal)
         self.headerRightStack = headerRight
 
+        let rightGroup = GlassSurfaceFactory.makeContainer(
+            frame: .zero,
+            spacing: boardWidth < 940 ? 6 : 8,
+            reduceTransparency: SystemAccessibilityMotionReader.current().reduceTransparency
+        )
+        rightGroup.container.translatesAutoresizingMaskIntoConstraints = false
+        self.headerRightContainer = rightGroup.container
+        headerRight.autoresizingMask = []
+        rightGroup.contentHost.addSubview(headerRight)
+        NSLayoutConstraint.activate([
+            headerRight.leadingAnchor.constraint(equalTo: rightGroup.contentHost.leadingAnchor),
+            headerRight.trailingAnchor.constraint(equalTo: rightGroup.contentHost.trailingAnchor),
+            headerRight.topAnchor.constraint(equalTo: rightGroup.contentHost.topAnchor),
+            headerRight.bottomAnchor.constraint(equalTo: rightGroup.contentHost.bottomAnchor),
+        ])
+
         addSubview(headerLeft)
-        addSubview(headerRight)
+        addSubview(rightGroup.container)
 
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: Self.preferredHeight),
@@ -309,10 +326,10 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             headerLeft.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
             headerLeft.centerYAnchor.constraint(equalTo: centerYAnchor),
 
-            headerRight.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
-            headerRight.centerYAnchor.constraint(equalTo: centerYAnchor),
+            rightGroup.container.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
+            rightGroup.container.centerYAnchor.constraint(equalTo: centerYAnchor),
 
-            headerLeft.trailingAnchor.constraint(lessThanOrEqualTo: headerRight.leadingAnchor, constant: -12),
+            headerLeft.trailingAnchor.constraint(lessThanOrEqualTo: rightGroup.container.leadingAnchor, constant: -12),
 
             divider.leadingAnchor.constraint(equalTo: leadingAnchor),
             divider.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -363,7 +380,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         headerTitleLabel.isHidden = (compactness == .narrow || compactness == .portrait)
         displayButtonMaxWidthConstraint?.constant = isUltraNarrowHeader ? 96 : (isNarrowHeader ? 140 : 210)
 
-        if boardWidth < 760 {
+        if boardWidth < 840 {
             displayButton.setTitle(nil, toolTip: "알림 보드 모니터: \(targetDisplayTitle)")
         } else {
             displayButton.setTitle(targetDisplayTitle, toolTip: "알림 보드를 표시할 모니터 변경")

@@ -13,14 +13,21 @@ extension NSView {
     }
 
     func reinstallHoverTrackingArea(_ existing: inout NSTrackingArea?, active: Bool = true) -> Bool {
+        if !active {
+            if let current = existing {
+                removeTrackingArea(current)
+                existing = nil
+            }
+            return false
+        }
         if let current = existing, current.options.contains(.inVisibleRect) {
-            return active && isCursorInsideVisibleRect()
+            return isCursorInsideVisibleRect()
         }
         if let current = existing {
             removeTrackingArea(current)
         }
         var options: NSTrackingArea.Options = [.mouseEnteredAndExited, .activeAlways, .inVisibleRect]
-        let inside = active && isCursorInsideVisibleRect()
+        let inside = isCursorInsideVisibleRect()
         if inside {
             options.insert(.assumeInside)
         }
@@ -325,7 +332,6 @@ public final class PillActionButton: NSView {
 @MainActor
 public final class ClickableAttachmentBox: NSView {
     private let isPrimary: Bool
-    private var currentSymbolName: String?
     private var trackingArea: NSTrackingArea?
     private var isPressed = false
     public var accessibilitySummary: String?
@@ -446,7 +452,6 @@ public final class ClickableAttachmentBox: NSView {
 
 @MainActor
 public final class ClickablePillView: NSView {
-    private var currentSymbolName: String?
     private var trackingArea: NSTrackingArea?
     private var isPressed = false
     private var isHovered = false {
@@ -455,10 +460,14 @@ public final class ClickablePillView: NSView {
 
     public var onTap: (() -> Void)? {
         didSet {
-            if onTap == nil {
+            let hadTap = (oldValue != nil)
+            let hasTap = (onTap != nil)
+            if !hasTap {
                 isHovered = false
             }
-            window?.invalidateCursorRects(for: self)
+            if hadTap != hasTap {
+                window?.invalidateCursorRects(for: self)
+            }
             updateHoverBorder()
         }
     }
@@ -558,7 +567,6 @@ public final class ClickablePillView: NSView {
 @MainActor
 public class HoverTrackingHeaderView: NSView {
     public var onHoverChanged: ((Bool) -> Void)?
-    private var currentSymbolName: String?
     private var trackingArea: NSTrackingArea?
     public private(set) var isHovered = false
 
@@ -614,7 +622,6 @@ public final class QuickControlTile: NSView {
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let subtitleLabel = NSTextField(labelWithString: "")
-    private var currentSymbolName: String?
     private var trackingArea: NSTrackingArea?
 
     private var isActive: Bool
@@ -818,8 +825,7 @@ public final class SegmentedPillControl: NSView {
 
     private final class SegmentItemView: NSView {
         private let label = NSTextField(labelWithString: "")
-        private var currentSymbolName: String?
-    private var trackingArea: NSTrackingArea?
+        private var trackingArea: NSTrackingArea?
         private let isSelected: Bool
         private let increaseContrast: Bool
         private let onSelect: () -> Void

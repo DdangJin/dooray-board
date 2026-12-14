@@ -55,10 +55,16 @@ extension AppDelegate {
                     let img = baseImage.withSymbolConfiguration(cfg) ?? baseImage
                     img.isTemplate = false
                     button.image = img
+                case .warning:
+                    let cfg = NSImage.SymbolConfiguration(paletteColors: [.systemYellow, .labelColor])
+                    let img = baseImage.withSymbolConfiguration(cfg) ?? baseImage
+                    img.isTemplate = false
+                    button.image = img
                 case .neutral:
                     baseImage.isTemplate = true
                     button.image = baseImage
                 }
+                button.font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .medium)
                 button.title = viewState.countTitle
                 button.imagePosition = viewState.countTitle.isEmpty ? .imageOnly : .imageLeading
             } else {
@@ -268,6 +274,7 @@ extension AppDelegate {
             recentTitles: engine.recentTitles,
             visibleCount: engine.visibleCount,
             pausedArrivalCount: snapshot.pausedArrivalCount,
+            pausedCatchUpSummary: snapshot.pausedCatchUpSummary,
             hasPinnedCards: snapshot.cards.contains(where: { $0.isPinned }),
             hasUnpinnedCards: snapshot.cards.contains(where: { !$0.isPinned }),
             isSummarizerAvailable: summarizerAvailability.isAvailable,

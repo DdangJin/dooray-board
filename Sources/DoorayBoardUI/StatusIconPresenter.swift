@@ -5,6 +5,7 @@ public enum StatusBadgeTint: Equatable, Sendable {
     case neutral
     case mention
     case dm
+    case warning
 }
 
 public struct StatusIconViewState: Equatable, Sendable {
@@ -101,7 +102,8 @@ public enum StatusIconPresenter {
             return StatusIconViewState(
                 symbolName: "exclamationmark.triangle",
                 countTitle: "",
-                tooltip: "DoorayBoard (전체 디스크 접근 권한 필요)"
+                tooltip: "DoorayBoard (전체 디스크 접근 권한 필요)",
+                badgeTint: .warning
             )
         }
 
