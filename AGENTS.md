@@ -1,7 +1,7 @@
 # DoorayBoard — AGENTS.md
 
 ## Overview
-- Native macOS menu-bar utility (`LSUIElement = true`, `v1.11.0`): turns a chosen display into an always-on Dooray Messenger (`com.dooray.messenger`) notification board without stealing keyboard focus.
+- Native macOS menu-bar utility (`LSUIElement = true`, `v1.12.0`): turns a chosen display into an always-on Dooray Messenger (`com.dooray.messenger`) notification board without stealing keyboard focus.
 - Zero external dependencies (`Package.swift` forbids `.package(`): modular SwiftPM architecture (`AppKit` + `Foundation` + `Carbon` + `SQLite3`) split across `DoorayBoardCore`, `DoorayBoardAdapters`, `DoorayBoardUI`, `DoorayBoard`, and `DoorayBoardScreenshots`, with Full TDD suites (`Tests/DoorayBoardCoreTests`, `Tests/DoorayBoardAdaptersTests`, `Tests/DoorayBoardUITests`) + `./test.sh`.
 
 ## Non-Negotiable Rules
@@ -13,15 +13,15 @@
 6. Honor Reduce Motion / Increase Contrast / Reduce Transparency / VoiceOver on every animation or visual change.
 
 ## Workflow
-- TDD: write/update a failing test in `Tests/DoorayBoardCoreTests/`, `Tests/DoorayBoardAdaptersTests/`, or `Tests/DoorayBoardUITests/` first, implement in the owning `Sources/` target, then run `./test.sh` (shell lint → `-warnings-as-errors` SwiftPM build → SwiftPM Full TDD suite → 11 static & architectural invariant checks).
+- TDD: write/update a failing test in `Tests/DoorayBoardCoreTests/`, `Tests/DoorayBoardAdaptersTests/`, or `Tests/DoorayBoardUITests/` first, implement in the owning `Sources/` target, then run `./test.sh` (shell lint → `-warnings-as-errors` SwiftPM build → SwiftPM Full TDD suite → 15 static & architectural invariant checks).
 - Git commits: after completing each verified step (tests passing + relevant docs updated), always stage only the files from that step and make a clear `git commit` so work is recorded step-by-step; defer `git push` until final delivery or explicit user request.
 - Deploy: `./build.sh && ./install-launchagent.sh`; verify with `pgrep -fl DoorayBoard`, `$APP --version`, `$APP --status`, `tail ~/Library/Logs/dooray-board.log` (`APP=/Applications/DoorayBoard.app/Contents/MacOS/DoorayBoard`).
 - Rebuilding with ad-hoc signing invalidates TCC: run `./setup-signing-cert.sh` once.
 
 ## Modules (`Sources/`)
 - `DoorayBoardCore`: `DomainModels`, `SettingsSchema`, `Ports`, `ParsingAndClassification`, `TriageAndSummary`, `LoginItemPolicy`, `AppUpdatePolicy`, `BoardEngineContract`, `BoardEngine` (`+Snooze`, `+Enrichment`, `+ReadSyncAndFilter`, `+Lifecycle`, `+Helpers`)
-- `DoorayBoardAdapters`: `SystemClock`, `StatSnapshot`, `ReadOnlySQLiteProbe`, `UserDefaultsSettingsStore`, `UserNotedWatcher`, `DoorayLogWatcher`, `DoorayDeepLinkResolver`, `FocusModeWatcher`, `GlobalHotKeyManager`, `DoorayAttachmentEnricher`, `AppleIntelligenceSummarizer`, `ServiceManagementLoginItemManager`, `GitHubReleaseUpdater`, `MacWorkspaceAdapter`
-- `DoorayBoardUI`: `DesignTokens`, `AppKitBridge`, `BoardPresenterContract`, `Presenters`, `StatusIconPresenter`, `InteractiveControls`, `BannerCardView`, `BannerPanel`, `BoardCardView`, `BoardHeaderView`, `BoardStandbyView`, `BotTickerBarView`, `DedicatedBoardPanel`, `OverlayCoordinator`, `AppSessionCoordinator`
+- `DoorayBoardAdapters`: `SystemClock`, `StatSnapshot`, `ReadOnlySQLiteProbe`, `UserDefaultsSettingsStore`, `UserNotedWatcher`, `DoorayLogWatcher`, `DoorayDeepLinkResolver`, `FocusModeWatcher`, `GlobalHotKeyManager`, `DoorayAttachmentEnricher`, `DoorayThreadReplyWatcher`, `AppleIntelligenceSummarizer`, `ServiceManagementLoginItemManager`, `GitHubReleaseUpdater`, `MacWorkspaceAdapter`
+- `DoorayBoardUI`: `DesignTokens`, `AppKitBridge`, `BoardPresenterContract`, `Presenters`, `StatusIconPresenter`, `InteractiveControls`, `BannerCardView`, `BannerPanel`, `BoardCardView`, `BoardHeaderView`, `BoardStandbyView`, `BotTickerBarView`, `DedicatedBoardPanel`, `QuickControlPanel`, `SettingsWindowController`, `OverlayCoordinator`, `AppSessionCoordinator` (`+ControlSurfaces`)
 - `DoorayBoard` (executable): `CLIOptions`, `SingleInstanceLock`, `AppDelegate` (`+Menu`, `+Actions`), `DoorayBoardMain`
 - `DoorayBoardScreenshots` (executable): standalone PNG/iconset generator (`DoorayBoardScreenshotsMain.swift`)
 
