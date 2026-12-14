@@ -154,13 +154,16 @@ public final class BotTickerBarView: AccessibleCardContainerView {
     }
 
     private func updateSurfaceColors() {
-        let baseAlpha: CGFloat = motionInput.reduceTransparency
-            ? (isHovered ? 0.16 : 0.10)
-            : (isHovered ? 0.11 : 0.06)
         let borderAlpha: CGFloat = motionInput.increaseContrast
             ? (isHovered ? 0.40 : 0.28)
             : (isHovered ? 0.24 : 0.13)
-        layer?.backgroundColor = BoardColors.textWhite(alpha: baseAlpha).cgColor
+        if motionInput.reduceTransparency {
+            let opaqueWhite: CGFloat = isHovered ? 0.20 : 0.14
+            layer?.backgroundColor = NSColor(calibratedWhite: opaqueWhite, alpha: 1.0).cgColor
+        } else {
+            let baseAlpha: CGFloat = isHovered ? 0.11 : 0.06
+            layer?.backgroundColor = BoardColors.textWhite(alpha: baseAlpha).cgColor
+        }
         layer?.borderColor = BoardColors.textWhite(alpha: borderAlpha).cgColor
         badgeContainer.layer?.backgroundColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.24 : 0.16).cgColor
     }

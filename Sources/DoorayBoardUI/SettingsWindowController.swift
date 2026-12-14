@@ -28,6 +28,7 @@ public struct SettingsWindowCallbacks {
     public var onUnmuteRoom: (String) -> Void = { _ in }
     public var onUnmuteTemporaryRoom: (String) -> Void = { _ in }
     public var onUnmuteAllRooms: () -> Void = {}
+    public var onToggleVIPRoom: (String) -> Void = { _ in }
 
     public var onToggleGlobalHotKeys: () -> Void = {}
     public var onToggleDeepLinkOnCardClick: () -> Void = {}
@@ -55,6 +56,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             let expiryEpoch: TimeInterval
         }
         let hidden: [String]
+        let vip: [String]
         let tempMutes: [TempMute]
         let recent: [String]
         let query: String
@@ -62,6 +64,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
 
     private var state: QuickControlState
     private let callbacks: SettingsWindowCallbacks
+    private let confirmUnmuteAll: @MainActor () -> Bool
 
     private let tabView = NSTabView()
     private let durationValues: [Double] = [4.0, 6.0, 10.0, 0.0]
@@ -104,6 +107,9 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private var unmuteTitleByButtonId: [ObjectIdentifier: String] = [:]
     private var unmuteTempTitleByButtonId: [ObjectIdentifier: String] = [:]
     private var muteTitleByButtonId: [ObjectIdentifier: String] = [:]
+    private var vipTitleByButtonId: [ObjectIdentifier: String] = [:]
+    private let addVIPField = NSTextField()
+    private let addVIPButton = NSButton(title: "VIP 추가", target: nil, action: nil)
     private var lastRoomsRenderKey: RoomsRenderKey?
 
     // Tab 3 controls ("동작 · 시스템")
@@ -125,9 +131,25 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         case none
     }
 
-    public init(state: QuickControlState, callbacks: SettingsWindowCallbacks) {
+    public init(
+        state: QuickControlState,
+        callbacks: SettingsWindowCallbacks,
+        confirmUnmuteAll: (@MainActor () -> Bool)? = nil
+    ) {
         self.state = state
         self.callbacks = callbacks
+        self.confirmUnmuteAll = confirmUnmuteAll ?? {
+            if NSApp.activationPolicy() == .prohibited {
+                return true
+            }
+            let alert = NSAlert()
+            alert.messageText = "숨긴 대화방을 모두 해제할까요?"
+            alert.informativeText = "영구 숨김과 일시 알림 끄기 목록이 모두 초기화됩니다."
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "모두 해제")
+            alert.addButton(withTitle: "취소")
+            return alert.runModal() == .alertFirstButtonReturn
+        }
 
         let initialContentHeight = Self.preferredContentHeight(for: Self.tabIdentifiers[0].rawValue)
         let window = NSWindow(
@@ -346,6 +368,10 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         addDirectMutedRoomClicked()
     }
 
+    public func triggerUnmuteAllForTesting() {
+        unmuteAllRoomsClicked()
+    }
+
     // MARK: - Toolbar Setup
 
     private func configureToolbar(for window: NSWindow) {
@@ -410,6 +436,27 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         }
     }
 
+    public static func clampedTabFrame(
+        currentFrame: NSRect,
+        targetSize: NSSize,
+        visibleFrame: NSRect
+    ) -> NSRect {
+        let inset = visibleFrame.insetBy(dx: 8, dy: 8)
+        let safe = (inset.width > 120 && inset.height > 120) ? inset : visibleFrame
+        let clampedH = min(targetSize.height, safe.height)
+        let clampedW = min(targetSize.width, safe.width)
+        var originY = currentFrame.maxY - clampedH
+        if originY < safe.minY {
+            originY = safe.minY
+        }
+        if originY + clampedH > safe.maxY {
+            originY = safe.maxY - clampedH
+        }
+        let maxX = max(safe.minX, safe.maxX - clampedW)
+        let originX = min(maxX, max(safe.minX, currentFrame.origin.x))
+        return NSRect(x: originX, y: originY, width: clampedW, height: clampedH)
+    }
+
     private func selectTab(identifier: NSToolbarItem.Identifier) {
         tabView.selectTabViewItem(withIdentifier: identifier.rawValue)
         if let selected = tabView.selectedTabViewItem {
@@ -420,11 +467,13 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         let targetWinFrame = win.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 580, height: targetContentH))
         let currentFrame = win.frame
         if abs(currentFrame.height - targetWinFrame.height) > 0.5 || abs(currentFrame.width - targetWinFrame.width) > 0.5 {
-            let nextFrame = NSRect(
-                x: currentFrame.origin.x,
-                y: currentFrame.maxY - targetWinFrame.height,
-                width: targetWinFrame.width,
-                height: targetWinFrame.height
+            let visible = win.screen?.visibleFrame
+                ?? NSScreen.main?.visibleFrame
+                ?? NSRect(x: 0, y: 0, width: 1440, height: 875)
+            let nextFrame = Self.clampedTabFrame(
+                currentFrame: currentFrame,
+                targetSize: targetWinFrame.size,
+                visibleFrame: visible
             )
             let animate = !MotionPolicy.shouldReduceMotion(input: SystemAccessibilityMotionReader.current()) && win.isVisible
             win.setFrame(nextFrame, display: true, animate: animate)
@@ -659,7 +708,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     }
 
     private func buildDisplayTab() -> NSView {
-        let (container, stack) = makeTabContainerStack()
+        let (container, stack) = makeTabContainerStack(scrollable: true)
 
         stack.addArrangedSubview(makeSectionHeader("표시 방식 & 모니터"))
 
@@ -755,6 +804,22 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         directRow.spacing = 8
         container.addSubview(directRow)
 
+        addVIPField.placeholderString = "VIP 대화방 이름 직접 입력…"
+        addVIPField.translatesAutoresizingMaskIntoConstraints = false
+        addVIPField.target = self
+        addVIPField.action = #selector(addVIPRoomClicked)
+
+        addVIPButton.bezelStyle = .rounded
+        addVIPButton.target = self
+        addVIPButton.action = #selector(addVIPRoomClicked)
+
+        let vipRow = NSStackView(views: [addVIPField, addVIPButton])
+        vipRow.translatesAutoresizingMaskIntoConstraints = false
+        vipRow.orientation = .horizontal
+        vipRow.alignment = .centerY
+        vipRow.spacing = 8
+        container.addSubview(vipRow)
+
         roomsSearchField.placeholderString = "대화방 이름 검색…"
         roomsSearchField.translatesAutoresizingMaskIntoConstraints = false
         roomsSearchField.delegate = self
@@ -786,7 +851,11 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             directRow.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 18),
             directRow.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -18),
 
-            roomsSearchField.topAnchor.constraint(equalTo: directRow.bottomAnchor, constant: 8),
+            vipRow.topAnchor.constraint(equalTo: directRow.bottomAnchor, constant: 8),
+            vipRow.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 18),
+            vipRow.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -18),
+
+            roomsSearchField.topAnchor.constraint(equalTo: vipRow.bottomAnchor, constant: 8),
             roomsSearchField.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 18),
             roomsSearchField.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -18),
 
@@ -810,7 +879,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     }
 
     private func buildSystemTab() -> NSView {
-        let (container, stack) = makeTabContainerStack()
+        let (container, stack) = makeTabContainerStack(scrollable: true)
 
         stack.addArrangedSubview(makeSectionHeader("단축키 & 카드 동작"))
 
@@ -938,6 +1007,12 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             ? tempMutesAll
             : tempMutesAll.filter { $0.title.localizedCaseInsensitiveContains(query) }
 
+        let sortedVIPAll = state.settings.vipChannelTitles
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        let sortedVIP = query.isEmpty
+            ? sortedVIPAll
+            : sortedVIPAll.filter { $0.localizedCaseInsensitiveContains(query) }
+
         let hiddenSet = Set(sortedHiddenAll)
         let tempMutedSet = Set(tempMutesAll.map(\.title))
         let recentBase = state.recentTitles
@@ -949,6 +1024,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
 
         let renderKey = RoomsRenderKey(
             hidden: sortedHidden,
+            vip: sortedVIP,
             tempMutes: tempMutes.map { RoomsRenderKey.TempMute(title: $0.title, expiryEpoch: $0.until.timeIntervalSince1970) },
             recent: recentCandidates,
             query: query
@@ -965,6 +1041,26 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         unmuteTitleByButtonId.removeAll()
         unmuteTempTitleByButtonId.removeAll()
         muteTitleByButtonId.removeAll()
+        vipTitleByButtonId.removeAll()
+
+        let vipHeader = makeSectionHeader("VIP 대화방 (\(sortedVIPAll.count)개)")
+        roomsStackView.addArrangedSubview(vipHeader)
+        if sortedVIP.isEmpty {
+            let emptyVIP = NSTextField(labelWithString: query.isEmpty ? "등록된 VIP 대화방이 없습니다." : "검색 조건과 일치하는 VIP 대화방이 없습니다.")
+            emptyVIP.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+            emptyVIP.textColor = .secondaryLabelColor
+            roomsStackView.addArrangedSubview(emptyVIP)
+        } else {
+            for title in sortedVIP {
+                let row = makeRoomRow(title: title, buttonTitle: "VIP 해제", action: #selector(vipRoomToggleClicked(_:)))
+                if let btn = row.arrangedSubviews.last as? NSButton {
+                    vipTitleByButtonId[ObjectIdentifier(btn)] = title
+                }
+                roomsStackView.addArrangedSubview(row)
+                row.widthAnchor.constraint(equalTo: roomsStackView.widthAnchor).isActive = true
+            }
+        }
+        addDivider(to: roomsStackView)
 
         let hiddenHeader = makeSectionHeader("숨겨진 대화방 (\(sortedHiddenAll.count)개)")
         roomsStackView.addArrangedSubview(hiddenHeader)
@@ -1200,7 +1296,20 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         callbacks.onMuteRoom(trimmed)
     }
 
+    @objc private func addVIPRoomClicked() {
+        let trimmed = addVIPField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        addVIPField.stringValue = ""
+        callbacks.onToggleVIPRoom(trimmed)
+    }
+
+    @objc private func vipRoomToggleClicked(_ sender: NSButton) {
+        guard let title = vipTitleByButtonId[ObjectIdentifier(sender)] else { return }
+        callbacks.onToggleVIPRoom(title)
+    }
+
     @objc private func unmuteAllRoomsClicked() {
+        guard confirmUnmuteAll() else { return }
         callbacks.onUnmuteAllRooms()
     }
 

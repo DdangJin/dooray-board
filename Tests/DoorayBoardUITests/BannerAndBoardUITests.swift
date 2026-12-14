@@ -1262,7 +1262,7 @@ final class BannerAndBoardUITests: XCTestCase {
             )
             host.contentView = cardView
             cardView.layoutSubtreeIfNeeded()
-            XCTAssertEqual(cardView.summaryBadgeTextForTesting, "✨ AI 요약")
+            XCTAssertEqual(cardView.summaryBadgeTextForTesting, "AI 요약")
             XCTAssertEqual(cardView.summaryLabelMaxLinesForTesting, 2)
             for btn in cardView.actionButtonsForTesting {
                 XCTAssertGreaterThan(btn.frame.width, 16)

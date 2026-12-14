@@ -112,6 +112,7 @@ public struct QuickControlCallbacks {
     public var onResumePause: () -> Void = {}
     public var onSnoozeMinutes: (Int) -> Void = { _ in }
     public var onToggleHideBoard: () -> Void = {}
+    public var onTogglePrivacyMode: () -> Void = {}
     public var onSelectFilterMode: (FilterMode) -> Void = { _ in }
     public var onToggleOnDeviceSummary: () -> Void = {}
     public var onActivateHighPriority: (UUID, Bool) -> Void = { _, _ in }
@@ -702,8 +703,10 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         let leftView: NSView
         if state.watcherStatus.isPermissionDenied {
             let fdaBtn = PillActionButton(
-                title: "⚠️ 권한 허용",
+                title: "권한 허용",
+                leadingSymbol: "exclamationmark.triangle.fill",
                 fontSize: 11.5,
+                iconSize: 11,
                 height: 24,
                 horizontalPadding: 8,
                 cornerRadius: 8,
@@ -886,10 +889,22 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         box.spacing = 4
 
         let shortcutHint = state.settings.enableGlobalHotKeys ? " (⌃⌥⌘O)" : ""
-        let header = NSTextField(labelWithString: "⚡ 중요 알림 바로 이동 · \(state.highPriorityItems.count)건\(shortcutHint)")
-        header.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        header.textColor = BoardColors.textWhite(alpha: increaseContrast ? 0.85 : 0.64)
-        box.addArrangedSubview(header)
+        let headerLabel = NSTextField(labelWithString: "중요 알림 바로 이동 · \(state.highPriorityItems.count)건\(shortcutHint)")
+        headerLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        headerLabel.textColor = BoardColors.textWhite(alpha: increaseContrast ? 0.85 : 0.64)
+        let headerRow = NSStackView()
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.spacing = 4
+        if let boltImg = NSImage(systemSymbolName: "bolt.fill", accessibilityDescription: nil) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+            let iv = NSImageView(image: boltImg.withSymbolConfiguration(cfg) ?? boltImg)
+            iv.contentTintColor = .systemOrange
+            iv.translatesAutoresizingMaskIntoConstraints = false
+            headerRow.addArrangedSubview(iv)
+        }
+        headerRow.addArrangedSubview(headerLabel)
+        box.addArrangedSubview(headerRow)
 
         for item in state.highPriorityItems.prefix(3) {
             let badgeText = item.priority == .mention ? "@멘션" : "DM"
@@ -1305,7 +1320,8 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         }
         if !state.snoozedCards.isEmpty {
             let snoozeBtn = PillActionButton(
-                title: "⏰ 보류 \(state.snoozedCards.count)건",
+                title: "보류 \(state.snoozedCards.count)건",
+                leadingSymbol: "clock.fill",
                 trailingSymbol: "chevron.down",
                 fontSize: 11,
                 iconSize: 10,
@@ -1473,12 +1489,32 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         )
         self.openSettingsButton = settingsBtn
 
-        var views: [NSView] = [settingsBtn]
+        let privacyBtn = PillActionButton(
+            title: state.settings.privacyModeEnabled ? "가림 켜짐" : "프라이버시",
+            leadingSymbol: state.settings.privacyModeEnabled ? "eye.slash.fill" : "eye",
+            fontSize: 11.5,
+            iconSize: 11,
+            height: 26,
+            horizontalPadding: 9,
+            cornerRadius: 8,
+            baseAlpha: state.settings.privacyModeEnabled ? 0.28 : 0.14,
+            hoverAlpha: 0.34,
+            borderAlpha: state.settings.privacyModeEnabled ? 0.45 : 0.22,
+            toolTip: "프라이버시 모드 (메시지 내용 가리기)",
+            onTap: { [weak self] in
+                self?.callbacks.onTogglePrivacyMode()
+            }
+        )
+        privacyBtn.setAccentTint(state.settings.privacyModeEnabled ? .systemIndigo : nil)
+
+        var views: [NSView] = [settingsBtn, privacyBtn]
 
         if case .updateAvailable(let release) = state.updateStatus {
             let updBtn = PillActionButton(
-                title: "🆕 v\(release.version)",
+                title: "v\(release.version)",
+                leadingSymbol: "sparkles",
                 fontSize: 11,
+                iconSize: 10,
                 height: 26,
                 horizontalPadding: 8,
                 cornerRadius: 8,

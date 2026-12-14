@@ -824,7 +824,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             onTogglePin: {},
             onOpenAttachmentLink: { _ in }
         )
-        XCTAssertEqual(loadingCardView.summaryBadgeTextForTesting, "✨ AI 요약")
+        XCTAssertEqual(loadingCardView.summaryBadgeTextForTesting, "AI 요약")
         XCTAssertEqual(loadingCardView.summaryLabelTextForTesting, "요약 생성 중…")
 
         let exp = expectation(description: "DispatchQueue.main applies card summary")
@@ -847,7 +847,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             onTogglePin: {},
             onOpenAttachmentLink: { _ in }
         )
-        XCTAssertEqual(cardView.summaryBadgeTextForTesting, "✨ AI 요약")
+        XCTAssertEqual(cardView.summaryBadgeTextForTesting, "AI 요약")
         XCTAssertEqual(cardView.summaryLabelTextForTesting, "배포 PR 리뷰 및 승인 요청")
         XCTAssertEqual(cardView.summaryLabelMaxLinesForTesting, 2)
 

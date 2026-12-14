@@ -25,6 +25,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     private let headerClockLabel = NSTextField(labelWithString: "")
 
     private var pauseButton: PillActionButton!
+    private var privacyButton: PillActionButton!
     private var filterCycleButton: PillActionButton!
     private var hideBoardButton: PillActionButton!
     private var displayButton: PillActionButton!
@@ -43,12 +44,15 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     public var isHeaderClockHiddenForTesting: Bool { headerClockLabel.isHidden }
     public var statusTextForTesting: String { statusPillLabel.stringValue }
     public var filterCycleButtonHasActiveTintForTesting: Bool { filterCycleButton.hasAccentTintForTesting }
+    public var privacyButtonForTesting: PillActionButton { privacyButton }
 
     public var onHideBoard: (() -> Void)?
     public var onDisplayButtonTapped: ((NSView) -> Void)?
     public var onOpenSettingsMenu: ((NSView) -> Void)?
     public var onOpenFullDiskAccess: (() -> Void)?
     public var onTogglePause: (() -> Void)?
+    public var onPauseDuration: ((Int) -> Void)?
+    public var onTogglePrivacyMode: (() -> Void)?
     public var onResetFilterToAll: (() -> Void)?
     public var onCycleFilterMode: (() -> Void)?
     public var onUndoDismissed: (() -> Void)?
@@ -138,7 +142,31 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             borderAlpha: 0.24,
             toolTip: "알림 일시정지 (⌃⌥⌘P)",
             onTap: { [weak self] in
-                self?.onTogglePause?()
+                guard let self else { return }
+                if self.onPauseDuration != nil {
+                    let menu = self.buildPauseMenu()
+                    menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: self.pauseButton)
+                    self.pauseButton.syncHoverFromCursor()
+                    self.syncHoverFromCursor()
+                } else {
+                    self.onTogglePause?()
+                }
+            }
+        )
+
+        privacyButton = PillActionButton(
+            leadingSymbol: "eye",
+            fontSize: 12,
+            iconSize: 12,
+            height: 24,
+            horizontalPadding: 8,
+            cornerRadius: 11,
+            baseAlpha: 0.14,
+            hoverAlpha: 0.26,
+            borderAlpha: 0.24,
+            toolTip: "프라이버시 모드 (메시지 내용 가리기)",
+            onTap: { [weak self] in
+                self?.onTogglePrivacyMode?()
             }
         )
 
@@ -159,7 +187,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         )
 
         hideBoardButton = PillActionButton(
-            leadingSymbol: "eye.slash",
+            leadingSymbol: "minus.rectangle",
             fontSize: 12,
             iconSize: 12,
             height: 24,
@@ -255,6 +283,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
 
         let headerRight = NSStackView(views: [
             pauseButton,
+            privacyButton,
             filterCycleButton,
             hideBoardButton,
             displayButton,
@@ -363,6 +392,14 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             undoButton.isHidden = true
         }
 
+        let highContrast = SystemAccessibilityMotionReader.current().increaseContrast
+        headerClockLabel.textColor = BoardColors.textWhite(alpha: highContrast ? 0.90 : 0.78)
+        privacyButton.setLeadingSymbol(settings.privacyModeEnabled ? "eye.slash.fill" : "eye", animated: false)
+        privacyButton.setAccentTint(settings.privacyModeEnabled ? .systemIndigo : nil)
+        privacyButton.toolTip = settings.privacyModeEnabled
+            ? "프라이버시 모드 끄기 (메시지 내용 표시)"
+            : "프라이버시 모드 켜기 (메시지 내용 가리기)"
+
         if watcherStatus.isPermissionDenied {
             watcherErrorPill.isHidden = false
             watcherErrorPill.onTap = { [weak self] in
@@ -371,14 +408,14 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             watcherErrorPill.toolTip = "클릭하여 전체 디스크 접근 권한 설정 열기"
             watcherErrorPill.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.28).cgColor
             watcherErrorPillLabel.textColor = NSColor.systemYellow
-            watcherErrorPillLabel.stringValue = "⚠️ 권한 필요"
+            watcherErrorPillLabel.stringValue = "권한 필요"
         } else if case .error = watcherStatus {
             watcherErrorPill.isHidden = false
             watcherErrorPill.onTap = nil
             watcherErrorPill.toolTip = "usernoted DB 감시 오류"
             watcherErrorPill.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.28).cgColor
             watcherErrorPillLabel.textColor = NSColor.systemRed
-            watcherErrorPillLabel.stringValue = "⚠️ 감시 오류"
+            watcherErrorPillLabel.stringValue = "감시 오류"
         } else {
             watcherErrorPill.isHidden = true
             watcherErrorPill.onTap = nil
@@ -419,13 +456,13 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
                 clearAllButton.setLeadingSymbol("checkmark.circle")
                 clearAllButton.setTitle(
                     isNarrowHeader ? nil : "고정 제외 지우기",
-                    toolTip: "고정(📌)된 카드는 유지하고 나머지 알림만 지웁니다"
+                    toolTip: "고정된 카드는 유지하고 나머지 알림만 지웁니다"
                 )
             } else if hasPinned {
                 clearAllButton.setLeadingSymbol("trash")
                 clearAllButton.setTitle(
                     isNarrowHeader ? nil : "고정 포함 지우기",
-                    toolTip: "남아 있는 고정(📌) 카드까지 모두 지웁니다"
+                    toolTip: "남아 있는 고정 카드까지 모두 지웁니다"
                 )
             } else {
                 clearAllButton.setLeadingSymbol("trash")
@@ -495,7 +532,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             priorityPill.toolTip = "첫 번째 중요 알림 카드로 이동"
             priorityPill.layer?.backgroundColor = (hasMention ? NSColor.systemOrange : NSColor.systemBlue).cgColor
             priorityPillLabel.textColor = BoardColors.textPrimary
-            priorityPillLabel.stringValue = isUltraNarrowHeader ? "⚡\(highMsgCount)" : "중요 \(highMsgCount)건"
+            priorityPillLabel.stringValue = isUltraNarrowHeader ? "중요 \(highMsgCount)" : "중요 \(highMsgCount)건"
         } else {
             priorityPill.isHidden = true
             priorityPill.onTap = nil
@@ -536,8 +573,8 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             snoozedPill.layer?.backgroundColor = NSColor.systemIndigo.withAlphaComponent(0.32).cgColor
             snoozedPillLabel.textColor = BoardColors.textPrimary
             snoozedPillLabel.stringValue = isUltraNarrowHeader
-                ? "⏰ \(currentSnoozedSummaries.count)"
-                : "⏰ 보류 \(currentSnoozedSummaries.count)건"
+                ? "보류 \(currentSnoozedSummaries.count)"
+                : "보류 \(currentSnoozedSummaries.count)건"
         } else {
             snoozedPill.isHidden = true
             snoozedPill.onTap = nil
@@ -553,8 +590,45 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         headerClockLabel.stringValue = BoardFormatters.formatTime(now, calendar: calendar)
     }
 
+    public func makePauseMenuForTesting() -> NSMenu {
+        buildPauseMenu()
+    }
+
+    private func buildPauseMenu() -> NSMenu {
+        let menu = NSMenu()
+        let items: [(String, Int, String)] = [
+            ("30분 일시정지", 30, "timer"),
+            ("1시간 일시정지", 60, "clock.fill"),
+            ("오늘 하루 일시정지", 1440, "moon.fill"),
+            ("수동 일시정지", -1, "pause.fill"),
+        ]
+        for (title, mins, symbol) in items {
+            let item = NSMenuItem(
+                title: title,
+                action: #selector(pauseDurationMenuItemTapped(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.tag = mins
+            if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
+                item.image = img
+            }
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    @objc private func pauseDurationMenuItemTapped(_ sender: NSMenuItem) {
+        if let onPauseDuration {
+            onPauseDuration(sender.tag)
+        } else {
+            onTogglePause?()
+        }
+    }
+
     public func syncControlsHoverFromCursor() {
         pauseButton.syncHoverFromCursor()
+        privacyButton.syncHoverFromCursor()
         filterCycleButton.syncHoverFromCursor()
         hideBoardButton.syncHoverFromCursor()
         displayButton.syncHoverFromCursor()
@@ -574,10 +648,13 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         for entry in currentSnoozedSummaries {
             let timeStr = BoardFormatters.formatWakeTime(entry.wakeAt, relativeTo: currentWakeTimeNow, calendar: currentCalendar)
             let item = NSMenuItem(
-                title: "⏰ \(entry.card.title) (\(timeStr) 복귀 · 지금 보기)",
+                title: "\(entry.card.title) (\(timeStr) 복귀 · 지금 보기)",
                 action: #selector(wakeSnoozedMenuItemTapped(_:)),
                 keyEquivalent: ""
             )
+            if let img = NSImage(systemSymbolName: "clock.fill", accessibilityDescription: nil) {
+                item.image = img
+            }
             item.target = self
             item.representedObject = entry.id.uuidString
             menu.addItem(item)

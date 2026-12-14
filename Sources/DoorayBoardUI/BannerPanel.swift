@@ -708,6 +708,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 ? "테스트"
                 : BoardFormatters.formatTime(notification.deliveredDate, calendar: .autoupdatingCurrent)
             timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: round(11 * mult), weight: .regular)
+            timeLabel.textColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.88 : 0.65)
             timeLabel.toolTip = BoardFormatters.formatFullDateTime(notification.deliveredDate, calendar: .autoupdatingCurrent)
         }
         if let copyButton {
@@ -742,11 +743,13 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             }
         }
 
+        let privacyMasked = settings.privacyModeEnabled
         if let subtitleLabel = persistentSubtitleLabel {
-            if let subtitle = notification.subtitle, !subtitle.isEmpty {
+            if !privacyMasked, let subtitle = notification.subtitle, !subtitle.isEmpty {
                 subtitleLabel.isHidden = false
                 subtitleLabel.stringValue = subtitle
                 subtitleLabel.font = NSFont.systemFont(ofSize: round(12 * mult), weight: .medium)
+                subtitleLabel.textColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.90 : 0.68)
             } else {
                 subtitleLabel.isHidden = true
             }
@@ -754,7 +757,16 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
         let hasBannerBody = !notification.cleanBody.isEmpty || !(notification.sender ?? "").isEmpty
         if let bodyLabel = persistentBodyLabel {
-            if hasBannerBody {
+            if privacyMasked {
+                bodyLabel.isHidden = false
+                bodyLabel.attributedStringValue = NSAttributedString(
+                    string: "새 알림",
+                    attributes: [
+                        .font: NSFont.systemFont(ofSize: round(13 * mult), weight: .medium),
+                        .foregroundColor: BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.92 : 0.78),
+                    ]
+                )
+            } else if hasBannerBody {
                 bodyLabel.isHidden = false
                 let bodyFont = NSFont.systemFont(ofSize: round(13 * mult), weight: .regular)
                 let bodyColor = BoardColors.textWhite(alpha: 0.92)
@@ -784,7 +796,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
            let bar = persistentAttBar,
            let attTitleLbl = persistentAttTitleLabel,
            let attTextLbl = persistentAttTextLabel {
-            if let att = notification.attachment, att.hasContent {
+            if !privacyMasked, let att = notification.attachment, att.hasContent {
                 attBox.isHidden = false
                 bar.layer?.backgroundColor = BoardColors.doorayAccent(from: att.colorHex).cgColor
                 let linkURL = att.validLinkURL

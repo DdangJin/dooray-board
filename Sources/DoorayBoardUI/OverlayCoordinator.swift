@@ -48,6 +48,9 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public var onOpenSettingsMenu: ((NSView) -> Void)?
     public var onOpenFullDiskAccess: (() -> Void)?
     public var onTogglePause: (() -> Void)?
+    public var onPauseDuration: ((Int) -> Void)?
+    public var onTogglePrivacyMode: (() -> Void)?
+    public var onToggleVIPChannel: ((String) -> Void)?
     public var onResetFilterToAll: (() -> Void)?
     public var onCycleFilterMode: (() -> Void)?
     public var onPauseStateTransition: (() -> Void)?
@@ -327,6 +330,9 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         panel.onOpenSettingsMenu = { [weak self] anchor in self?.onOpenSettingsMenu?(anchor) }
         panel.onOpenFullDiskAccess = { [weak self] in self?.onOpenFullDiskAccess?() }
         panel.onTogglePause = { [weak self] in self?.onTogglePause?() }
+        panel.onPauseDuration = { [weak self] mins in self?.onPauseDuration?(mins) }
+        panel.onTogglePrivacyMode = { [weak self] in self?.onTogglePrivacyMode?() }
+        panel.onToggleVIPChannel = { [weak self] title in self?.onToggleVIPChannel?(title) }
         panel.onResetFilterToAll = { [weak self] in self?.onResetFilterToAll?() }
         panel.onCycleFilterMode = { [weak self] in self?.onCycleFilterMode?() }
         panel.onPauseStateTransition = { [weak self] in self?.onPauseStateTransition?() }

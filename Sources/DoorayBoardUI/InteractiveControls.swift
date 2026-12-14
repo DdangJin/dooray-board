@@ -57,6 +57,8 @@ public final class PillActionButton: NSView {
     private var accentTintColor: NSColor?
     private var heightConstraint: NSLayoutConstraint?
 
+    public var title: String { titleLabel.isHidden ? "" : titleLabel.stringValue }
+
     public var isEnabled: Bool = true {
         didSet {
             if !isEnabled {

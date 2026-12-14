@@ -13,6 +13,7 @@ public final class BoardStandbyView: NSView {
     private var fdaButton: PillActionButton?
     private var resumeButton: PillActionButton?
     private var wakeAllButton: PillActionButton?
+    private var resetFilterButton: PillActionButton?
     private weak var actionButton: PillActionButton?
 
     private var centerXConstraint: NSLayoutConstraint!
@@ -25,6 +26,10 @@ public final class BoardStandbyView: NSView {
     public var onOpenFullDiskAccess: (() -> Void)?
     public var onTogglePause: (() -> Void)?
     public var onWakeAllSnoozed: (() -> Void)?
+    public var onResetFilterToAll: (() -> Void)?
+
+    public var subtitleMaximumNumberOfLinesForTesting: Int { subtitleLabel.maximumNumberOfLines }
+    public var clockFontSizeForTesting: CGFloat { clockLabel.font?.pointSize ?? 0 }
 
     public var currentPixelShiftOffset: NSPoint {
         NSPoint(x: centerXConstraint.constant, y: centerYConstraint.constant)
@@ -42,11 +47,13 @@ public final class BoardStandbyView: NSView {
         calendar: Calendar = .autoupdatingCurrent,
         onOpenFullDiskAccess: (() -> Void)? = nil,
         onTogglePause: (() -> Void)? = nil,
-        onWakeAllSnoozed: (() -> Void)? = nil
+        onWakeAllSnoozed: (() -> Void)? = nil,
+        onResetFilterToAll: (() -> Void)? = nil
     ) {
         self.onOpenFullDiskAccess = onOpenFullDiskAccess
         self.onTogglePause = onTogglePause
         self.onWakeAllSnoozed = onWakeAllSnoozed
+        self.onResetFilterToAll = onResetFilterToAll
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
 
@@ -96,6 +103,11 @@ public final class BoardStandbyView: NSView {
         dateLabel.stringValue = BoardFormatters.formatKoreanDate(now, calendar: calendar)
         dateLabel.font = NSFont.systemFont(ofSize: 18, weight: .regular)
 
+        subtitleLabel.usesSingleLineMode = false
+        subtitleLabel.lineBreakMode = .byWordWrapping
+        subtitleLabel.maximumNumberOfLines = 2
+        subtitleLabel.alignment = .center
+        subtitleLabel.preferredMaxLayoutWidth = 480
         subtitleLabel.font = NSFont.systemFont(ofSize: 15, weight: .medium)
         summaryLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
         summaryLabel.textColor = BoardColors.textWhite(alpha: 0.55)
@@ -148,9 +160,26 @@ public final class BoardStandbyView: NSView {
                 self?.onWakeAllSnoozed?()
             }
         )
+        let resetFilter = PillActionButton(
+            title: "필터 초기화",
+            leadingSymbol: "line.3.horizontal.decrease.circle",
+            fontSize: 13,
+            iconSize: 12,
+            height: 32,
+            horizontalPadding: 14,
+            cornerRadius: 10,
+            baseAlpha: 0.20,
+            hoverAlpha: 0.32,
+            borderAlpha: 0.38,
+            toolTip: "전체 알림 보기로 전환",
+            onTap: { [weak self] in
+                self?.onResetFilterToAll?()
+            }
+        )
         self.fdaButton = fda
         self.resumeButton = resume
         self.wakeAllButton = wakeAll
+        self.resetFilterButton = resetFilter
 
         for view in [iconView, clockLabel, dateLabel, subtitleLabel, summaryLabel] {
             stack.addArrangedSubview(view)
@@ -199,6 +228,11 @@ public final class BoardStandbyView: NSView {
 
         clockLabel.stringValue = BoardFormatters.formatTime(now, calendar: calendar)
         dateLabel.stringValue = BoardFormatters.formatKoreanDate(now, calendar: calendar)
+        let mult = CGFloat(settings.fontScale.multiplier)
+        clockLabel.font = NSFont.monospacedDigitSystemFont(ofSize: round(56 * mult), weight: .light)
+        dateLabel.font = NSFont.systemFont(ofSize: round(18 * mult), weight: .regular)
+        subtitleLabel.font = NSFont.systemFont(ofSize: round(15 * mult), weight: .medium)
+        summaryLabel.font = NSFont.systemFont(ofSize: round(12.5 * mult), weight: .regular)
 
         let isPaused = settings.isEffectivelyPaused(at: now, calendar: calendar)
         let (statusMsg, statusColor) = Self.resolvedStatusTextAndColor(
@@ -222,12 +256,14 @@ public final class BoardStandbyView: NSView {
                 || settings.isFocusSyncPauseActive(at: now)
             resumeButton?.setTitle(autoQuiet ? "1시간 알림 재개" : "알림 재개")
             activeCTA = resumeButton
+        } else if settings.filterMode != .priorityAll {
+            activeCTA = resetFilterButton
         } else if !snoozedCards.isEmpty {
             activeCTA = wakeAllButton
         } else {
             activeCTA = nil
         }
-        for candidate in [fdaButton, resumeButton, wakeAllButton].compactMap({ $0 }) {
+        for candidate in [fdaButton, resumeButton, wakeAllButton, resetFilterButton].compactMap({ $0 }) {
             if candidate === activeCTA {
                 if candidate.superview !== stack {
                     stack.addArrangedSubview(candidate)
@@ -298,6 +334,11 @@ public final class BoardStandbyView: NSView {
     ) {
         clockLabel.stringValue = BoardFormatters.formatTime(now, calendar: calendar)
         dateLabel.stringValue = BoardFormatters.formatKoreanDate(now, calendar: calendar)
+        let mult = CGFloat(currentSettings.fontScale.multiplier)
+        clockLabel.font = NSFont.monospacedDigitSystemFont(ofSize: round(56 * mult), weight: .light)
+        dateLabel.font = NSFont.systemFont(ofSize: round(18 * mult), weight: .regular)
+        subtitleLabel.font = NSFont.systemFont(ofSize: round(15 * mult), weight: .medium)
+        summaryLabel.font = NSFont.systemFont(ofSize: round(12.5 * mult), weight: .regular)
         let (statusMsg, statusColor) = Self.resolvedStatusTextAndColor(
             watcherStatus: currentWatcherStatus,
             snoozedCards: currentSnoozedCards,
@@ -341,9 +382,9 @@ public final class BoardStandbyView: NSView {
         } else {
             iconView.alphaValue = 1.0
             clockLabel.textColor = BoardColors.textPrimary
-            dateLabel.textColor = BoardColors.textWhite(alpha: 0.65)
+            dateLabel.textColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.88 : 0.65)
             subtitleLabel.alphaValue = 1.0
-            summaryLabel.textColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.72 : 0.55)
+            summaryLabel.textColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.88 : 0.55)
             actionButton?.alphaValue = 1.0
         }
 

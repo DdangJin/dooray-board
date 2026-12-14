@@ -11,6 +11,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     private var isExpanded: Bool
     private var fontMultiplier: Double
     private var useDeepLinkOnCardClick: Bool
+    private var privacyModeEnabled: Bool
     private var mentionRule: MentionRule
     private var mentionBuilder: MentionAttributedTextBuilder
     private let motionInputProvider: @MainActor () -> AccessibilityMotionInput
@@ -23,6 +24,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     private let onMute: () -> Void
     private let onMuteTemporarily: ((TimeInterval) -> Void)?
     private let onTogglePin: () -> Void
+    private var onToggleVIP: (() -> Void)?
     private let onSnooze: ((TimeInterval) -> Void)?
     private let onOpenAttachmentLink: (URL) -> Void
     private var onToggleExpand: (() -> Void)?
@@ -34,6 +36,9 @@ public final class BoardCardView: AccessibleCardContainerView {
     private var closeButton: PillActionButton!
     private var muteButton: PillActionButton!
     private var expandButton: PillActionButton?
+    private weak var expandedScrollViewRef: NSScrollView?
+    private var pinBadgeLabelView: NSTextField?
+    private var secondaryLabelAlphaValue: CGFloat = 0.64
     private let copyFeedbackWorkItem = WorkItemBox()
     private var mainStackView: NSStackView?
     private var topRowView: NSStackView?
@@ -81,6 +86,16 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
     public var summaryLabelMaxLinesForTesting: Int? { summaryLabel?.maximumNumberOfLines }
     public var isPinBadgeVisibleForTesting: Bool { pinBadgeView?.isHidden == false }
+    public var pinBadgeTextForTesting: String? { pinBadgeLabelView?.stringValue }
+    public var muteButtonTitleForTesting: String { muteButton.title }
+    public var muteButtonToolTipForTesting: String? { muteButton.toolTip }
+    public var secondaryLabelAlphaForTesting: CGFloat { secondaryLabelAlphaValue }
+    public var isMessageListScrolledToBottomForTesting: Bool {
+        guard let sv = expandedScrollViewRef, let doc = sv.documentView else { return false }
+        layoutSubtreeIfNeeded()
+        let maxY = max(0, doc.bounds.height - sv.contentView.bounds.height)
+        return maxY <= 0.5 || abs(sv.contentView.bounds.origin.y - maxY) <= 2.0
+    }
     public var mainContentAlphaForTesting: CGFloat { mainStackView?.alphaValue ?? alphaValue }
     public var isExpandedForTesting: Bool { isExpanded }
     public var expandButtonForTesting: PillActionButton? { expandButton }
@@ -128,6 +143,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         isExpanded: Bool = false,
         fontMultiplier: Double = 1.0,
         useDeepLinkOnCardClick: Bool = true,
+        privacyModeEnabled: Bool = false,
         mentionMatcher: any MentionRangeMatching = DefaultMentionRangeMatcher(),
         mentionRule: MentionRule = MentionRule(),
         motionInputProvider: (@MainActor () -> AccessibilityMotionInput)? = nil,
@@ -139,6 +155,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         onMute: @escaping () -> Void,
         onMuteTemporarily: ((TimeInterval) -> Void)? = nil,
         onTogglePin: @escaping () -> Void,
+        onToggleVIP: (() -> Void)? = nil,
         onSnooze: ((TimeInterval) -> Void)? = nil,
         onOpenAttachmentLink: @escaping (URL) -> Void,
         onToggleExpand: (() -> Void)? = nil
@@ -150,6 +167,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         self.isExpanded = isExpanded
         self.fontMultiplier = fontMultiplier
         self.useDeepLinkOnCardClick = useDeepLinkOnCardClick
+        self.privacyModeEnabled = privacyModeEnabled
         self.mentionRule = mentionRule
         self.mentionBuilder = MentionAttributedTextBuilder(matcher: mentionMatcher, rule: mentionRule)
         self.motionInputProvider = motionInputProvider ?? { SystemAccessibilityMotionReader.current() }
@@ -161,6 +179,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         self.onMute = onMute
         self.onMuteTemporarily = onMuteTemporarily
         self.onTogglePin = onTogglePin
+        self.onToggleVIP = onToggleVIP
         self.onSnooze = onSnooze
         self.onOpenAttachmentLink = onOpenAttachmentLink
         self.onToggleExpand = onToggleExpand
@@ -192,21 +211,30 @@ public final class BoardCardView: AccessibleCardContainerView {
         isExpanded: Bool,
         fontMultiplier: Double,
         useDeepLinkOnCardClick: Bool,
+        privacyModeEnabled: Bool = false,
         mentionMatcher: any MentionRangeMatching,
         mentionRule: MentionRule,
+        onToggleVIP: (() -> Void)? = nil,
         onToggleExpand: (() -> Void)? = nil
     ) {
+        let wasNarrow = (self.frame.width < 360)
         if self.frame != frame {
             self.frame = frame
         }
+        let isNowNarrow = (frame.width < 360)
         let sameStructure = !Self.hasStructuralChange(lhs: self.card, rhs: card)
             && self.scale == scale
             && self.isDense == isDense
             && self.isExpanded == isExpanded
             && abs(self.fontMultiplier - fontMultiplier) < 0.001
             && self.useDeepLinkOnCardClick == useDeepLinkOnCardClick
+            && self.privacyModeEnabled == privacyModeEnabled
             && self.mentionRule == mentionRule
+            && wasNarrow == isNowNarrow
 
+        if let onToggleVIP {
+            self.onToggleVIP = onToggleVIP
+        }
         if let onToggleExpand {
             self.onToggleExpand = onToggleExpand
         }
@@ -233,6 +261,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         self.isExpanded = isExpanded
         self.fontMultiplier = fontMultiplier
         self.useDeepLinkOnCardClick = useDeepLinkOnCardClick
+        self.privacyModeEnabled = privacyModeEnabled
         if self.mentionRule != mentionRule {
             self.mentionRule = mentionRule
             self.mentionBuilder = MentionAttributedTextBuilder(matcher: mentionMatcher, rule: mentionRule)
@@ -275,11 +304,14 @@ public final class BoardCardView: AccessibleCardContainerView {
             now: resolvedNow,
             calendar: resolvedCalendar
         )
+        let highContrast = motionInputProvider().increaseContrast
+        let secAlpha: CGFloat = highContrast ? 0.88 : 0.64
+        secondaryLabelAlphaValue = secAlpha
         timeLabel.stringValue = info.text
         timeLabel.toolTip = BoardFormatters.formatFullDateTime(latestDate, calendar: resolvedCalendar)
         timeLabel.textColor = info.isOverdue
             ? NSColor.systemYellow
-            : BoardColors.textWhite(alpha: 0.64)
+            : BoardColors.textWhite(alpha: secAlpha)
         applyVisualDecay(now: resolvedNow)
     }
 
@@ -541,9 +573,11 @@ public final class BoardCardView: AccessibleCardContainerView {
         contentRebuildCountForTesting += 1
         clickableAttachmentBoxes.removeAll()
         expandButton = nil
+        expandedScrollViewRef = nil
         mainStackView = nil
         topRowView = nil
         pinBadgeView = nil
+        pinBadgeLabelView = nil
         vipBadgeView = nil
         actionRowView = nil
         summaryBadgeLabel = nil
@@ -586,7 +620,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         underlay.addSubview(dismissBadge)
         self.swipeDismissLabel = dismissBadge
 
-        let snoozeBadge = NSTextField(labelWithString: "⏰ 30분 뒤 알림")
+        let snoozeBadge = NSTextField(labelWithString: "30분 뒤 알림")
         snoozeBadge.translatesAutoresizingMaskIntoConstraints = false
         snoozeBadge.font = NSFont.systemFont(ofSize: badgeFontSize, weight: .bold)
         snoozeBadge.textColor = NSColor.systemOrange.blended(withFraction: 0.30, of: .white) ?? .white
@@ -642,13 +676,15 @@ public final class BoardCardView: AccessibleCardContainerView {
 
         var topRowViews: [NSView] = []
 
-        let pinBadge = makePill(
-            text: "📌 고정",
+        let (pinBadge, pinLbl) = makePillWithLabel(
+            symbolName: "pin.fill",
+            text: "고정",
             background: NSColor.systemYellow.withAlphaComponent(0.28),
             textColor: NSColor.systemYellow
         )
         pinBadge.isHidden = !card.isPinned
         self.pinBadgeView = pinBadge
+        self.pinBadgeLabelView = pinLbl
         topRowViews.append(pinBadge)
 
         let vipBadge = makePill(
@@ -719,7 +755,7 @@ public final class BoardCardView: AccessibleCardContainerView {
 
         let maxMessagesToShow = scale.maxMessagesToShow(isDense: isDense)
         var expandControl: PillActionButton?
-        if card.messages.count > maxMessagesToShow {
+        if !privacyModeEnabled && card.messages.count > maxMessagesToShow {
             let hiddenCount = card.messages.count - maxMessagesToShow
             let btn = PillActionButton(
                 title: isExpanded ? "메시지 접기" : "이전 메시지 \(hiddenCount)건 펼치기",
@@ -742,67 +778,98 @@ public final class BoardCardView: AccessibleCardContainerView {
             verticalViews.append(btn)
         }
 
+        let highContrast = motionInputProvider().increaseContrast
         let bodyFontSize = scale.bodyFontSize(multiplier: fontMultiplier, isDense: isDense)
         let bodyMaxLines = scale.bodyMaxLines(isDense: isDense)
-        let visibleMessages: [DoorayNotification] = isExpanded
-            ? Array(card.messages.reversed())
-            : Array(card.messages.prefix(maxMessagesToShow).reversed())
-
         var messageViews: [NSView] = []
-        for (msgIdx, msg) in visibleMessages.enumerated() {
-            if msgIdx > 0 {
-                let sep = NSView()
-                sep.translatesAutoresizingMaskIntoConstraints = false
-                sep.wantsLayer = true
-                sep.layer?.backgroundColor = BoardColors.textWhite(alpha: 0.08).cgColor
-                sep.heightAnchor.constraint(equalToConstant: 1).isActive = true
-                messageViews.append(sep)
+
+        if privacyModeEnabled {
+            let maskedLabel = NSTextField(labelWithString: "새 메시지 \(card.messages.count)건")
+            maskedLabel.font = NSFont.systemFont(ofSize: bodyFontSize, weight: .medium)
+            maskedLabel.textColor = BoardColors.textWhite(alpha: highContrast ? 0.92 : 0.78)
+            messageViews.append(maskedLabel)
+        } else {
+            let visibleMessages: [DoorayNotification] = isExpanded
+                ? Array(card.messages.reversed())
+                : Array(card.messages.prefix(maxMessagesToShow).reversed())
+
+            if isExpanded && card.overflowMessageCount > 0 {
+                let overflowLabel = NSTextField(labelWithString: "이전 메시지 \(card.overflowMessageCount)건 생략됨")
+                overflowLabel.font = NSFont.systemFont(ofSize: max(11, bodyFontSize - 2.5), weight: .medium)
+                overflowLabel.textColor = BoardColors.textWhite(alpha: highContrast ? 0.88 : 0.64)
+                messageViews.append(overflowLabel)
             }
 
-            let isPrimaryMsg = (msgIdx == visibleMessages.count - 1)
-            let fontSize = isPrimaryMsg ? bodyFontSize : max(12, bodyFontSize - 3)
-            let maxLines: Int
-            if isExpanded {
-                maxLines = (msg.attachment?.hasContent == true) ? 3 : 6
-            } else if visibleMessages.count == 1 {
-                maxLines = bodyMaxLines
-            } else if isPrimaryMsg {
-                maxLines = max(2, bodyMaxLines - 2)
-            } else {
-                maxLines = 2
-            }
+            for (msgIdx, msg) in visibleMessages.enumerated() {
+                if msgIdx > 0 {
+                    let sep = NSView()
+                    sep.translatesAutoresizingMaskIntoConstraints = false
+                    sep.wantsLayer = true
+                    sep.layer?.backgroundColor = BoardColors.textWhite(alpha: 0.08).cgColor
+                    sep.heightAnchor.constraint(equalToConstant: 1).isActive = true
+                    messageViews.append(sep)
+                }
 
-            let hasBodyOrSender = !msg.cleanBody.isEmpty || !(msg.sender ?? "").isEmpty
-            if hasBodyOrSender || msg.attachment?.hasContent != true {
-                let msgLabel = NSTextField(wrappingLabelWithString: "")
-                msgLabel.attributedStringValue = formatMessageAttributedString(
-                    message: msg,
-                    fontSize: fontSize,
-                    isPrimary: isPrimaryMsg,
-                    isBotCard: prio == .bot,
-                    showTimeCue: visibleMessages.count > 1
-                )
-                msgLabel.usesSingleLineMode = false
-                msgLabel.lineBreakMode = .byTruncatingTail
-                msgLabel.maximumNumberOfLines = (msg.attachment?.hasContent == true) ? min(maxLines, 2) : maxLines
-                msgLabel.isSelectable = false
-                msgLabel.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-                messageViews.append(msgLabel)
-            }
+                let isPrimaryMsg = (msgIdx == visibleMessages.count - 1)
+                let fontSize = isPrimaryMsg ? bodyFontSize : max(12, bodyFontSize - 3)
+                let maxLines: Int
+                if isExpanded {
+                    maxLines = (msg.attachment?.hasContent == true) ? 3 : 6
+                } else if visibleMessages.count == 1 {
+                    maxLines = bodyMaxLines
+                } else if isPrimaryMsg {
+                    maxLines = max(2, bodyMaxLines - 2)
+                } else {
+                    maxLines = 2
+                }
 
-            if let att = msg.attachment, att.hasContent {
-                messageViews.append(
-                    makeAttachmentView(
-                        attachment: att,
+                let hasBodyOrSender = !msg.cleanBody.isEmpty || !(msg.sender ?? "").isEmpty
+                if hasBodyOrSender || msg.attachment?.hasContent != true {
+                    let msgLabel = NSTextField(wrappingLabelWithString: "")
+                    msgLabel.attributedStringValue = formatMessageAttributedString(
+                        message: msg,
+                        fontSize: fontSize,
                         isPrimary: isPrimaryMsg,
-                        messageCount: visibleMessages.count
+                        isBotCard: prio == .bot,
+                        showTimeCue: visibleMessages.count > 1
                     )
-                )
+                    msgLabel.usesSingleLineMode = false
+                    msgLabel.lineBreakMode = .byTruncatingTail
+                    msgLabel.maximumNumberOfLines = (msg.attachment?.hasContent == true) ? min(maxLines, 2) : maxLines
+                    msgLabel.isSelectable = false
+                    msgLabel.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+
+                    if msg.repeatCount > 1 {
+                        msgLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+                        let repeatPill = makePill(
+                            text: "×\(msg.repeatCount)",
+                            background: BoardColors.textWhite(alpha: 0.16),
+                            textColor: BoardColors.textWhite(alpha: highContrast ? 0.96 : 0.88)
+                        )
+                        let msgRow = NSStackView(views: [msgLabel, repeatPill])
+                        msgRow.orientation = .horizontal
+                        msgRow.alignment = .top
+                        msgRow.spacing = 6
+                        messageViews.append(msgRow)
+                    } else {
+                        messageViews.append(msgLabel)
+                    }
+                }
+
+                if let att = msg.attachment, att.hasContent {
+                    messageViews.append(
+                        makeAttachmentView(
+                            attachment: att,
+                            isPrimary: isPrimaryMsg,
+                            messageCount: visibleMessages.count
+                        )
+                    )
+                }
             }
         }
 
         var expandedScrollView: NSScrollView?
-        if isExpanded && !messageViews.isEmpty {
+        if isExpanded && !privacyModeEnabled && !messageViews.isEmpty {
             let msgStack = NSStackView(views: messageViews)
             msgStack.translatesAutoresizingMaskIntoConstraints = false
             msgStack.orientation = .vertical
@@ -842,6 +909,7 @@ public final class BoardCardView: AccessibleCardContainerView {
                 subview.widthAnchor.constraint(equalTo: msgStack.widthAnchor).isActive = true
             }
             expandedScrollView = scrollView
+            expandedScrollViewRef = scrollView
             verticalViews.append(scrollView)
         } else {
             verticalViews.append(contentsOf: messageViews)
@@ -915,13 +983,14 @@ public final class BoardCardView: AccessibleCardContainerView {
             }
         )
 
+        let isNarrowCard = frame.width < 360
         muteButton = PillActionButton(
-            title: isCompactScale ? "숨김" : "숨기기",
+            title: isNarrowCard ? nil : (isCompactScale ? "숨김" : "숨기기"),
             leadingSymbol: "bell.slash.fill",
             fontSize: btnFontSize,
             iconSize: btnIconSize,
             height: btnHeight,
-            horizontalPadding: btnPad,
+            horizontalPadding: isNarrowCard ? 7 : btnPad,
             cornerRadius: 8,
             baseAlpha: 0.16,
             hoverAlpha: 0.28,
@@ -953,7 +1022,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         if scale == .hero || scale == .large {
             let openHint = NSTextField(labelWithString: useDeepLinkOnCardClick ? "클릭하여 대화방 열기" : "클릭하여 메신저 열기")
             openHint.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-            openHint.textColor = BoardColors.textWhite(alpha: 0.72)
+            openHint.textColor = BoardColors.textWhite(alpha: highContrast ? 0.88 : 0.72)
             openHint.toolTip = useDeepLinkOnCardClick
                 ? "해당 대화방으로 이동합니다 (⌥클릭: 재로딩 없이 메신저 열기)"
                 : "메신저 창을 새로고침 없이 앞으로 가져옵니다 (⌥클릭: 대화방 딥링크 이동)"
@@ -1002,6 +1071,13 @@ public final class BoardCardView: AccessibleCardContainerView {
         for subview in verticalViews where subview !== topRow && subview !== expandControl {
             subview.widthAnchor.constraint(equalTo: mainStack.widthAnchor).isActive = true
         }
+
+        if let scrollView = expandedScrollView, let docView = scrollView.documentView {
+            layoutSubtreeIfNeeded()
+            let maxY = max(0, docView.bounds.height - scrollView.contentView.bounds.height)
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: maxY))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
     }
 
     private func makePersistentSummaryStripView() -> NSView {
@@ -1029,7 +1105,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         badgePill.setContentHuggingPriority(.required, for: .horizontal)
         badgePill.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let badgeLabel = NSTextField(labelWithString: "✨ AI 요약")
+        let badgeLabel = NSTextField(labelWithString: "AI 요약")
         badgeLabel.translatesAutoresizingMaskIntoConstraints = false
         badgeLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .bold)
         badgeLabel.textColor = BoardColors.textWhite(alpha: highContrast ? 1.0 : 0.95)
@@ -1037,12 +1113,26 @@ public final class BoardCardView: AccessibleCardContainerView {
         badgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         self.summaryBadgeLabel = badgeLabel
         self.summaryBadgePill = badgePill
-        badgePill.addSubview(badgeLabel)
+
+        let badgeStack = NSStackView()
+        badgeStack.translatesAutoresizingMaskIntoConstraints = false
+        badgeStack.orientation = .horizontal
+        badgeStack.alignment = .centerY
+        badgeStack.spacing = 3
+        if let sparkImg = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil) {
+            let iconCfg = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .bold)
+            let iv = NSImageView(image: sparkImg.withSymbolConfiguration(iconCfg) ?? sparkImg)
+            iv.contentTintColor = BoardColors.textWhite(alpha: highContrast ? 1.0 : 0.95)
+            iv.translatesAutoresizingMaskIntoConstraints = false
+            badgeStack.addArrangedSubview(iv)
+        }
+        badgeStack.addArrangedSubview(badgeLabel)
+        badgePill.addSubview(badgeStack)
         NSLayoutConstraint.activate([
-            badgeLabel.leadingAnchor.constraint(equalTo: badgePill.leadingAnchor, constant: 6),
-            badgeLabel.trailingAnchor.constraint(equalTo: badgePill.trailingAnchor, constant: -6),
-            badgeLabel.topAnchor.constraint(equalTo: badgePill.topAnchor, constant: 2),
-            badgeLabel.bottomAnchor.constraint(equalTo: badgePill.bottomAnchor, constant: -2),
+            badgeStack.leadingAnchor.constraint(equalTo: badgePill.leadingAnchor, constant: 6),
+            badgeStack.trailingAnchor.constraint(equalTo: badgePill.trailingAnchor, constant: -6),
+            badgeStack.topAnchor.constraint(equalTo: badgePill.topAnchor, constant: 2),
+            badgeStack.bottomAnchor.constraint(equalTo: badgePill.bottomAnchor, constant: -2),
         ])
 
         let tagPill = NSView()
@@ -1104,10 +1194,17 @@ public final class BoardCardView: AccessibleCardContainerView {
               let badgePill = summaryBadgePill else {
             return
         }
+        if privacyModeEnabled {
+            container.isHidden = true
+            label.stringValue = ""
+            label.toolTip = nil
+            badgePill.layer?.removeAnimation(forKey: "summaryShimmer")
+            return
+        }
         let summary = card.summaryText
         let actionTag = card.summaryActionTag
         let hasSummary = !(summary ?? "").isEmpty
-        let shouldShow = hasSummary || card.isSummarizing
+        let shouldShow = !privacyModeEnabled && (hasSummary || card.isSummarizing)
         container.isHidden = !shouldShow
 
         let highContrast = motionInputProvider().increaseContrast
@@ -1121,7 +1218,7 @@ public final class BoardCardView: AccessibleCardContainerView {
             label.usesSingleLineMode = false
             label.lineBreakMode = .byTruncatingTail
             let tagPrefix = actionTag.map { "[\($0)] " } ?? ""
-            label.toolTip = "✨ AI 요약: \(tagPrefix)\(summary)"
+            label.toolTip = "AI 요약: \(tagPrefix)\(summary)"
             label.setAccessibilityLabel("AI 요약: \(tagPrefix)\(summary)")
             badgePill.layer?.removeAnimation(forKey: "summaryShimmer")
         } else if card.isSummarizing {
@@ -1183,13 +1280,14 @@ public final class BoardCardView: AccessibleCardContainerView {
             isDense: isDense
         )
         let linkURL = attachment.validLinkURL
-        let extraSuffix = attachment.extraCount > 0 ? " (+\(attachment.extraCount)개 첨부)" : ""
         let titleBaseColor = BoardColors.attachmentTitle(isPrimary: isPrimary)
         let titleFont = NSFont.systemFont(ofSize: metrics.titleSize, weight: .semibold)
+        let highContrast = motionInputProvider().increaseContrast
 
         var innerViews: [NSView] = []
+        var titleRowViews: [NSView] = []
         if let title = attachment.title, !title.isEmpty {
-            let displayTitle = (linkURL != nil ? "\(title) ↗" : title) + extraSuffix
+            let displayTitle = linkURL != nil ? "\(title) ↗" : title
             let titleLbl = NSTextField(wrappingLabelWithString: "")
             titleLbl.attributedStringValue = mentionBuilder.attributedString(
                 text: displayTitle,
@@ -1200,9 +1298,10 @@ public final class BoardCardView: AccessibleCardContainerView {
             titleLbl.lineBreakMode = .byTruncatingTail
             titleLbl.maximumNumberOfLines = (scale == .hero || scale == .large) ? 2 : 1
             titleLbl.isSelectable = false
-            innerViews.append(titleLbl)
+            titleLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            titleRowViews.append(titleLbl)
         } else if linkURL != nil || attachment.extraCount > 0 {
-            let labelStr = (linkURL != nil ? "링크 열기 ↗" : "첨부") + extraSuffix
+            let labelStr = linkURL != nil ? "링크 열기 ↗" : "첨부"
             let linkLbl = NSTextField(labelWithString: labelStr)
             linkLbl.font = titleFont
             linkLbl.textColor = titleBaseColor
@@ -1210,7 +1309,34 @@ public final class BoardCardView: AccessibleCardContainerView {
             linkLbl.maximumNumberOfLines = 1
             linkLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             linkLbl.isSelectable = false
-            innerViews.append(linkLbl)
+            titleRowViews.append(linkLbl)
+        }
+        if let host = linkURL?.host, !host.isEmpty {
+            let hostLbl = NSTextField(labelWithString: host)
+            hostLbl.font = NSFont.systemFont(ofSize: max(10, metrics.textSize - 1), weight: .regular)
+            hostLbl.textColor = BoardColors.textWhite(alpha: highContrast ? 0.88 : 0.65)
+            hostLbl.lineBreakMode = .byTruncatingMiddle
+            hostLbl.maximumNumberOfLines = 1
+            hostLbl.setContentHuggingPriority(.required, for: .horizontal)
+            hostLbl.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+            titleRowViews.append(hostLbl)
+        }
+        if attachment.extraCount > 0 {
+            let extraPill = makePill(
+                text: "+\(attachment.extraCount)",
+                background: BoardColors.textWhite(alpha: isPrimary ? 0.18 : 0.12),
+                textColor: titleBaseColor
+            )
+            titleRowViews.append(extraPill)
+        }
+        if titleRowViews.count == 1 {
+            innerViews.append(titleRowViews[0])
+        } else if !titleRowViews.isEmpty {
+            let titleRow = NSStackView(views: titleRowViews)
+            titleRow.orientation = .horizontal
+            titleRow.alignment = .centerY
+            titleRow.spacing = 6
+            innerViews.append(titleRow)
         }
 
         if let text = attachment.text, !text.isEmpty {
@@ -1218,7 +1344,7 @@ public final class BoardCardView: AccessibleCardContainerView {
             textLbl.attributedStringValue = mentionBuilder.attributedString(
                 text: text,
                 baseFont: NSFont.systemFont(ofSize: metrics.textSize, weight: .regular),
-                baseColor: BoardColors.textWhite(alpha: isPrimary ? 0.88 : 0.68)
+                baseColor: BoardColors.textWhite(alpha: isPrimary ? (highContrast ? 0.96 : 0.88) : (highContrast ? 0.85 : 0.68))
             )
             textLbl.usesSingleLineMode = false
             textLbl.lineBreakMode = .byTruncatingTail
@@ -1270,7 +1396,12 @@ public final class BoardCardView: AccessibleCardContainerView {
         return container
     }
 
-    private func makePill(text: String, background: NSColor, textColor: NSColor) -> NSView {
+    private func makePillWithLabel(
+        symbolName: String? = nil,
+        text: String,
+        background: NSColor,
+        textColor: NSColor
+    ) -> (container: NSView, label: NSTextField) {
         let container = NSView()
         container.translatesAutoresizingMaskIntoConstraints = false
         container.wantsLayer = true
@@ -1283,16 +1414,34 @@ public final class BoardCardView: AccessibleCardContainerView {
         lbl.textColor = textColor
         lbl.setContentHuggingPriority(.required, for: .horizontal)
         lbl.setContentCompressionResistancePriority(.required, for: .horizontal)
-        container.addSubview(lbl)
+
+        let stack = NSStackView()
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 3
+        if let symbolName, let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: round(9.5 * CGFloat(fontMultiplier)), weight: .bold)
+            let iv = NSImageView(image: img.withSymbolConfiguration(cfg) ?? img)
+            iv.contentTintColor = textColor
+            iv.translatesAutoresizingMaskIntoConstraints = false
+            stack.addArrangedSubview(iv)
+        }
+        stack.addArrangedSubview(lbl)
+        container.addSubview(stack)
         NSLayoutConstraint.activate([
-            lbl.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 6),
-            lbl.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -6),
-            lbl.topAnchor.constraint(equalTo: container.topAnchor, constant: 2),
-            lbl.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -2),
+            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 6),
+            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -6),
+            stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 2),
+            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -2),
         ])
         container.setContentHuggingPriority(.required, for: .horizontal)
         container.setContentCompressionResistancePriority(.required, for: .horizontal)
-        return container
+        return (container, lbl)
+    }
+
+    private func makePill(text: String, background: NSColor, textColor: NSColor) -> NSView {
+        makePillWithLabel(symbolName: nil, text: text, background: background, textColor: textColor).container
     }
 
     private func formatMessageAttributedString(
@@ -1638,6 +1787,44 @@ public final class BoardCardView: AccessibleCardContainerView {
         copyItem.target = self
         menu.addItem(copyItem)
 
+        let copyAllItem = NSMenuItem(
+            title: "전체 대화 복사",
+            action: #selector(contextCopyFullConversation),
+            keyEquivalent: ""
+        )
+        copyAllItem.target = self
+        menu.addItem(copyAllItem)
+
+        if card.messages.contains(where: { $0.attachment?.validLinkURL != nil }) {
+            let copyLinkItem = NSMenuItem(
+                title: "첨부 링크 복사",
+                action: #selector(contextCopyAttachmentLink),
+                keyEquivalent: ""
+            )
+            copyLinkItem.target = self
+            menu.addItem(copyLinkItem)
+        }
+
+        if let summary = card.summaryText, !summary.isEmpty {
+            let copySummaryItem = NSMenuItem(
+                title: "AI 요약 복사",
+                action: #selector(contextCopySummary),
+                keyEquivalent: ""
+            )
+            copySummaryItem.target = self
+            menu.addItem(copySummaryItem)
+        }
+
+        if onToggleVIP != nil {
+            let vipItem = NSMenuItem(
+                title: card.isVIP ? "VIP 해제" : "VIP 지정",
+                action: #selector(contextToggleVIP),
+                keyEquivalent: ""
+            )
+            vipItem.target = self
+            menu.addItem(vipItem)
+        }
+
         if expandButton != nil {
             let expandItem = NSMenuItem(
                 title: isExpanded ? "메시지 접기" : "전체 메시지 펼치기",
@@ -1697,6 +1884,37 @@ public final class BoardCardView: AccessibleCardContainerView {
 
     @objc private func contextCopyPayload() {
         copyLatestPayload()
+    }
+
+    @objc private func contextCopyFullConversation() {
+        var lines: [String] = ["[\(card.title)]"]
+        for msg in card.messages.reversed() {
+            let timeText = msg.isTest ? "테스트" : BoardFormatters.formatTime(msg.deliveredDate, calendar: calendar)
+            let senderPart = (msg.sender?.isEmpty == false) ? "\(msg.sender!): " : ""
+            let bodyPart = msg.cleanBody.isEmpty ? (msg.attachment?.title ?? "") : msg.cleanBody
+            lines.append("(\(timeText)) \(senderPart)\(bodyPart)")
+        }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(lines.joined(separator: "\n"), forType: .string)
+    }
+
+    @objc private func contextCopyAttachmentLink() {
+        guard let url = card.messages.compactMap({ $0.attachment?.validLinkURL }).first else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(url.absoluteString, forType: .string)
+    }
+
+    @objc private func contextCopySummary() {
+        guard let summary = card.summaryText, !summary.isEmpty else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(summary, forType: .string)
+    }
+
+    @objc private func contextToggleVIP() {
+        onToggleVIP?()
     }
 
     @objc private func contextToggleExpand() {

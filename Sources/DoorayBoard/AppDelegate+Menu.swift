@@ -304,6 +304,9 @@ extension AppDelegate {
         callbacks.onToggleHideBoard = { [weak self] in
             self?.performControlAction { self?.sessionCoordinator.toggleHideBoard() }
         }
+        callbacks.onTogglePrivacyMode = { [weak self] in
+            self?.performControlAction { self?.sessionCoordinator.togglePrivacyMode() }
+        }
         callbacks.onSelectFilterMode = { [weak self] mode in
             self?.performControlAction { self?.sessionCoordinator.selectFilterMode(mode) }
         }
@@ -443,6 +446,9 @@ extension AppDelegate {
         }
         callbacks.onUnmuteAllRooms = { [weak self] in
             self?.performControlAction { self?.sessionCoordinator.unmuteAllRooms() }
+        }
+        callbacks.onToggleVIPRoom = { [weak self] title in
+            self?.performControlAction { self?.sessionCoordinator.toggleVIPRoom(title: title) }
         }
         callbacks.onToggleGlobalHotKeys = { [weak self] in
             self?.performControlAction { self?.sessionCoordinator.toggleEnableGlobalHotKeys() }

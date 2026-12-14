@@ -130,6 +130,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var onOpenSettingsMenu: ((NSView) -> Void)?
     public var onOpenFullDiskAccess: (() -> Void)?
     public var onTogglePause: (() -> Void)?
+    public var onPauseDuration: ((Int) -> Void)?
+    public var onTogglePrivacyMode: (() -> Void)?
+    public var onToggleVIPChannel: ((String) -> Void)?
     public var onResetFilterToAll: (() -> Void)?
     public var onCycleFilterMode: (() -> Void)?
     public var onPauseStateTransition: (() -> Void)?
@@ -812,6 +815,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         headerView.onOpenSettingsMenu = { [weak self] anchor in self?.onOpenSettingsMenu?(anchor) }
         headerView.onOpenFullDiskAccess = { [weak self] in self?.onOpenFullDiskAccess?() }
         headerView.onTogglePause = { [weak self] in self?.onTogglePause?() }
+        headerView.onPauseDuration = { [weak self] mins in self?.onPauseDuration?(mins) }
+        headerView.onTogglePrivacyMode = { [weak self] in self?.onTogglePrivacyMode?() }
         headerView.onResetFilterToAll = { [weak self] in self?.onResetFilterToAll?() }
         headerView.onCycleFilterMode = { [weak self] in self?.onCycleFilterMode?() }
         headerView.onUndoDismissed = { [weak self] in self?.onUndoDismissed?() }
@@ -1008,7 +1013,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                     calendar: calendar,
                     onOpenFullDiskAccess: { [weak self] in self?.onOpenFullDiskAccess?() },
                     onTogglePause: { [weak self] in self?.onTogglePause?() },
-                    onWakeAllSnoozed: { [weak self] in self?.onWakeAllSnoozed?() }
+                    onWakeAllSnoozed: { [weak self] in self?.onWakeAllSnoozed?() },
+                    onResetFilterToAll: { [weak self] in self?.onResetFilterToAll?() }
                 )
                 canvasContainer.addSubview(standby)
                 NSLayoutConstraint.activate([
@@ -1109,7 +1115,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         activeScrollView = nil
         gridDocView = nil
 
-        let flatRect = NSRect(x: pad, y: upperCanvasY, width: canvasW, height: upperCanvasH)
+        let effectiveCanvasW = (count <= 2 && canvasW > 1760) ? 1760 : canvasW
+        let effectivePad = pad + floor((canvasW - effectiveCanvasW) / 2.0)
+        let flatRect = NSRect(x: effectivePad, y: upperCanvasY, width: effectiveCanvasW, height: upperCanvasH)
         let flippedCanvas: FlippedView
         if let existingFlat = flatCanvasView {
             existingFlat.frame = flatRect
@@ -1121,7 +1129,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             flippedCanvas = created
         }
 
-        let specs = computeCardSpecs(count: count, width: canvasW, height: upperCanvasH, gap: gap)
+        let specs = computeCardSpecs(count: count, width: effectiveCanvasW, height: upperCanvasH, gap: gap)
         let items: [(card: ChannelCard, rect: NSRect, scale: CardScale, isDense: Bool)] = zip(displayCards, specs).map { card, spec in
             (card: card, rect: spec.0, scale: spec.1, isDense: false)
         }
@@ -1188,7 +1196,16 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         }
 
         let contentW = scrollView.contentSize.width > 0 ? scrollView.contentSize.width : canvasW
-        let cols = contentW >= 2200 ? 4 : (contentW < 840 ? 2 : 3)
+        let cols: Int
+        if contentW < 700 {
+            cols = 1
+        } else if contentW < 840 {
+            cols = 2
+        } else if contentW < 2200 {
+            cols = 3
+        } else {
+            cols = min(6, max(4, Int(floor((contentW + gap) / 556))))
+        }
         let cardW = floor((contentW - gap * CGFloat(cols - 1)) / CGFloat(cols))
         let baseCardH: CGFloat = ceil(186 * CGFloat(settings.fontScale.multiplier))
         let expandedCardH: CGFloat = ceil(300 * CGFloat(settings.fontScale.multiplier))
@@ -1306,8 +1323,12 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                     isExpanded: expandedCardIds.contains(cardId),
                     fontMultiplier: settings.fontScale.multiplier,
                     useDeepLinkOnCardClick: settings.useDeepLinkOnCardClick,
+                    privacyModeEnabled: settings.privacyModeEnabled,
                     mentionMatcher: mentionMatcher,
                     mentionRule: mentionRule,
+                    onToggleVIP: { [weak self] in
+                        self?.onToggleVIPChannel?(card.title)
+                    },
                     onToggleExpand: toggleExpandHandler
                 )
                 if shouldAnimateOriginMove {
@@ -1370,26 +1391,38 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             let subRoot = NSMenuItem(title: "[\(card.title)] (\(card.messages.count)건)", action: nil, keyEquivalent: "")
             let sub = NSMenu()
 
-            let pinSub = NSMenuItem(title: "📌 상단 고정", action: #selector(botTickerPinCard(_:)), keyEquivalent: "")
+            let pinSub = NSMenuItem(title: "상단 고정", action: #selector(botTickerPinCard(_:)), keyEquivalent: "")
             pinSub.target = self
             pinSub.representedObject = card.id.uuidString
+            if let img = NSImage(systemSymbolName: "pin.fill", accessibilityDescription: nil) {
+                pinSub.image = img
+            }
             sub.addItem(pinSub)
 
             if let url = card.messages.compactMap({ $0.attachment?.validLinkURL }).first {
-                let linkSub = NSMenuItem(title: "🔗 첨부 링크 열기", action: #selector(botTickerOpenAttachmentLink(_:)), keyEquivalent: "")
+                let linkSub = NSMenuItem(title: "첨부 링크 열기", action: #selector(botTickerOpenAttachmentLink(_:)), keyEquivalent: "")
                 linkSub.target = self
                 linkSub.representedObject = ["id": card.id.uuidString, "url": url] as [String: Any]
+                if let img = NSImage(systemSymbolName: "link", accessibilityDescription: nil) {
+                    linkSub.image = img
+                }
                 sub.addItem(linkSub)
             }
 
-            let muteSub = NSMenuItem(title: "🔕 이 대화방 숨기기", action: #selector(botTickerMuteChannel(_:)), keyEquivalent: "")
+            let muteSub = NSMenuItem(title: "이 대화방 숨기기", action: #selector(botTickerMuteChannel(_:)), keyEquivalent: "")
             muteSub.target = self
             muteSub.representedObject = card.title
+            if let img = NSImage(systemSymbolName: "bell.slash.fill", accessibilityDescription: nil) {
+                muteSub.image = img
+            }
             sub.addItem(muteSub)
 
-            let dismissSub = NSMenuItem(title: "✕ 이 알림 닫기", action: #selector(botTickerDismissCard(_:)), keyEquivalent: "")
+            let dismissSub = NSMenuItem(title: "이 알림 닫기", action: #selector(botTickerDismissCard(_:)), keyEquivalent: "")
             dismissSub.target = self
             dismissSub.representedObject = card.id.uuidString
+            if let img = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil) {
+                dismissSub.image = img
+            }
             sub.addItem(dismissSub)
 
             subRoot.submenu = sub
@@ -1505,6 +1538,13 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                     ]
                 }
             case 5:
+                if width < 700 {
+                    let rowH = floor((height - gap * 4.0) / 5.0)
+                    let lastH = height - (rowH * 4.0 + gap * 4.0)
+                    return (0..<5).map { idx in
+                        NSRect(x: 0, y: CGFloat(idx) * (rowH + gap), width: width, height: idx == 4 ? lastH : rowH)
+                    }.map { ($0, .compact) }
+                }
                 let rowH = floor((height - gap * 2.0) / 3.0)
                 let lastH = height - (rowH * 2.0 + gap * 2.0)
                 return [
@@ -1515,6 +1555,13 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                     (NSRect(x: halfW + gap, y: (rowH + gap) * 2.0, width: rightHalfW, height: lastH), .compact),
                 ]
             case 6:
+                if width < 700 {
+                    let rowH = floor((height - gap * 5.0) / 6.0)
+                    let lastH = height - (rowH * 5.0 + gap * 5.0)
+                    return (0..<6).map { idx in
+                        NSRect(x: 0, y: CGFloat(idx) * (rowH + gap), width: width, height: idx == 5 ? lastH : rowH)
+                    }.map { ($0, .compact) }
+                }
                 let rowH = floor((height - gap * 2.0) / 3.0)
                 let lastH = height - (rowH * 2.0 + gap * 2.0)
                 return [
@@ -1600,6 +1647,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             isExpanded: expandedCardIds.contains(cardId),
             fontMultiplier: settings.fontScale.multiplier,
             useDeepLinkOnCardClick: settings.useDeepLinkOnCardClick,
+            privacyModeEnabled: settings.privacyModeEnabled,
             mentionMatcher: mentionMatcher,
             mentionRule: mentionRule,
             motionInputProvider: motionInputProvider,
@@ -1635,6 +1683,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             },
             onTogglePin: { [weak self] in
                 self?.onCardTogglePin?(cardId)
+            },
+            onToggleVIP: { [weak self] in
+                self?.onToggleVIPChannel?(roomTitle)
             },
             onSnooze: { [weak self] duration in
                 guard let self else { return }

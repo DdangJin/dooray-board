@@ -192,7 +192,7 @@ public enum BoardColors {
     public static let oledBlack: NSColor = NSColor(calibratedWhite: 0.0, alpha: 1.0)
 
     public static func backdrop(opacity: BackdropOpacityOption, reduceTransparency: Bool) -> NSColor {
-        let alpha: CGFloat = reduceTransparency ? 0.96 : CGFloat(opacity.alpha)
+        let alpha: CGFloat = reduceTransparency ? 1.0 : CGFloat(opacity.alpha)
         return NSColor(calibratedWhite: 0.06, alpha: alpha)
     }
 

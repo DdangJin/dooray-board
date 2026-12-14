@@ -162,6 +162,15 @@ public final class AppSessionCoordinator {
         overlayCoordinator.onTogglePause = { [weak self] in
             self?.togglePause()
         }
+        overlayCoordinator.onPauseDuration = { [weak self] minutes in
+            self?.pause(minutes: minutes)
+        }
+        overlayCoordinator.onTogglePrivacyMode = { [weak self] in
+            self?.togglePrivacyMode()
+        }
+        overlayCoordinator.onToggleVIPChannel = { [weak self] title in
+            self?.toggleVIPRoom(title: title)
+        }
         overlayCoordinator.onResetFilterToAll = { [weak self] in
             self?.resetFilterToAll()
         }
@@ -647,6 +656,19 @@ public final class AppSessionCoordinator {
         logger?.log("[app] isBoardHidden = \(nextHidden)")
     }
 
+    public func togglePrivacyMode() {
+        let updated = settingsStore.update { $0.privacyModeEnabled.toggle() }
+        overlayCoordinator.refreshAppearance()
+        onStatusIconNeedsUpdate?()
+        logger?.log("[app] privacyModeEnabled = \(updated.privacyModeEnabled)")
+    }
+
+    public func toggleVIPRoom(title: String) {
+        applyEffects(engine.toggleVIPChannel(title: title))
+        onStatusIconNeedsUpdate?()
+        logger?.log("[app] toggled VIP channel: \(title)")
+    }
+
     public func toggleDimStandbyMode() {
         let updated = settingsStore.update { $0.dimStandbyMode.toggle() }
         overlayCoordinator.refreshAppearance()
@@ -871,6 +893,32 @@ public final class AppSessionCoordinator {
         }
         handlePauseStateTransition()
         logger?.log("[app] snoozed for \(minutes) minute(s)")
+    }
+
+    public func pause(minutes: Int) {
+        if minutes < 0 {
+            settingsStore.update { settings in
+                settings.isPaused = true
+                settings.pausedUntil = nil
+            }
+            handlePauseStateTransition()
+            logger?.log("[app] manual pause enabled via header pause menu")
+            return
+        }
+        if minutes == 1440 {
+            let now = clock.now()
+            let cal = calendar.calendar
+            let nextDay = cal.date(byAdding: .day, value: 1, to: now) ?? now.addingTimeInterval(86400)
+            let midnight = cal.startOfDay(for: nextDay)
+            settingsStore.update { settings in
+                settings.isPaused = false
+                settings.pausedUntil = midnight
+            }
+            handlePauseStateTransition()
+            logger?.log("[app] paused for today until \(midnight)")
+            return
+        }
+        snooze(minutes: minutes)
     }
 
     public func togglePlaySoundOnHighPriority() {
