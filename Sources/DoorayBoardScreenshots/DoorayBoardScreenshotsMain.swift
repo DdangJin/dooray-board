@@ -97,7 +97,8 @@ struct DoorayBoardScreenshotsMain {
             ],
             isPinned: true,
             summaryText: "오늘 15:00 스테이징 검증 후 프로덕션 배포 체크리스트 승인 필요",
-            summaryActionTag: "승인 필요"
+            summaryActionTag: "승인 필요",
+            isVIP: true
         )
         let multiDM = ChannelCard(
             channelId: "102",
@@ -153,21 +154,21 @@ struct DoorayBoardScreenshotsMain {
             summaryText: "p99 7ms 안정화 확인 및 14:20 캐시 워밍업 배치 예약 공유",
             summaryActionTag: "공유 완료"
         )
+        var coalescedMonitorMsg = NotificationClassifier.makeNotification(
+            recId: 103,
+            title: "주간 기술 공유회",
+            subtitle: nil,
+            body: "한QA: 내일 오전 스터디 발표 자료 링크 공유드립니다.",
+            deliveredDate: now.addingTimeInterval(-4200),
+            isTest: false,
+            channelId: "104",
+            rule: rule
+        )
+        coalescedMonitorMsg.repeatCount = 2
         let multiDecayed = ChannelCard(
             channelId: "104",
             title: "주간 기술 공유회",
-            messages: [
-                NotificationClassifier.makeNotification(
-                    recId: 103,
-                    title: "주간 기술 공유회",
-                    subtitle: nil,
-                    body: "한QA: 내일 오전 스터디 발표 자료 링크 공유드립니다.",
-                    deliveredDate: now.addingTimeInterval(-4200),
-                    isTest: false,
-                    channelId: "104",
-                    rule: rule
-                ),
-            ]
+            messages: [coalescedMonitorMsg]
         )
         let botNews = ChannelCard(
             channelId: "105",
