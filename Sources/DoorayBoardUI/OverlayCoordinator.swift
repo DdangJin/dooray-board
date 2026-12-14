@@ -196,7 +196,9 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     }
 
     public func relayoutIfNeeded() {
-        renderBoardIfEligible(latestSnapshot)
+        if settingsProvider().displayMode == .dedicatedBoard {
+            renderBoardIfEligible(latestSnapshot)
+        }
 
         guard !activeBanners.isEmpty else { return }
         let settings = settingsProvider()

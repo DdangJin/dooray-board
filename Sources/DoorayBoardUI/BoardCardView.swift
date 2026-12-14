@@ -36,9 +36,14 @@ public final class BoardCardView: AccessibleCardContainerView {
     private var expandButton: PillActionButton?
     private let copyFeedbackWorkItem = WorkItemBox()
     private var mainStackView: NSStackView?
+    private var topRowView: NSStackView?
+    private var pinBadgeView: NSView?
+    private var vipBadgeView: NSView?
     private var actionRowView: NSStackView?
     private var summaryBadgeLabel: NSTextField?
     private var summaryBadgePill: NSView?
+    private var summaryActionTagPill: NSView?
+    private var summaryActionTagLabel: NSTextField?
     private var summaryLabel: NSTextField?
     private var summaryStripContainer: NSView?
     private var swipeUnderlayView: NSView?
@@ -52,6 +57,16 @@ public final class BoardCardView: AccessibleCardContainerView {
     private var swipeLockedHorizontal: Bool?
     private var swipeThresholdHapticFired = false
     private var isBodyPressed = false
+    private var currentDecayAlpha: CGFloat = 1.0
+    private struct MessageTextCacheKey: Hashable {
+        let messageId: UUID
+        let repeatCount: Int
+        let fontSizeKey: Int
+        let isPrimary: Bool
+        let isBotCard: Bool
+        let showTimeCue: Bool
+    }
+    private var formattedMessageCache: [MessageTextCacheKey: NSAttributedString] = [:]
     public private(set) var contentRebuildCountForTesting: Int = 0
     public let timeLabel = NSTextField(labelWithString: "")
 
@@ -60,12 +75,22 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
     public var summaryBadgeTextForTesting: String? { summaryBadgeLabel?.stringValue }
     public var summaryLabelTextForTesting: String? { summaryLabel?.stringValue }
+    public var summaryActionTagTextForTesting: String? {
+        guard let pill = summaryActionTagPill, !pill.isHidden else { return nil }
+        return summaryActionTagLabel?.stringValue
+    }
     public var summaryLabelMaxLinesForTesting: Int? { summaryLabel?.maximumNumberOfLines }
+    public var isPinBadgeVisibleForTesting: Bool { pinBadgeView?.isHidden == false }
+    public var mainContentAlphaForTesting: CGFloat { mainStackView?.alphaValue ?? alphaValue }
     public var isExpandedForTesting: Bool { isExpanded }
     public var expandButtonForTesting: PillActionButton? { expandButton }
     public var foregroundContainerForTesting: NSView? { cardForegroundView }
     public var hasActiveShimmerAnimationForTesting: Bool {
         summaryBadgePill?.layer?.animation(forKey: "summaryShimmer") != nil
+    }
+    public func applyDecay(alpha: CGFloat) {
+        currentDecayAlpha = max(0.2, min(1.0, alpha))
+        mainStackView?.alphaValue = currentDecayAlpha
     }
     public func applySwipeOffsetForTesting(_ offset: CGFloat) {
         applySwipeVisualOffset(offset, animated: false)
@@ -150,6 +175,14 @@ public final class BoardCardView: AccessibleCardContainerView {
         buildContent()
     }
 
+    private static func hasStructuralChange(lhs: ChannelCard, rhs: ChannelCard) -> Bool {
+        lhs.id != rhs.id
+            || lhs.channelId != rhs.channelId
+            || lhs.title != rhs.title
+            || lhs.messages != rhs.messages
+            || lhs.overflowMessageCount != rhs.overflowMessageCount
+    }
+
     public func configure(
         frame: NSRect,
         card: ChannelCard,
@@ -166,7 +199,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         if self.frame != frame {
             self.frame = frame
         }
-        let sameContentExceptHighlight = self.card == card
+        let sameStructure = !Self.hasStructuralChange(lhs: self.card, rhs: card)
             && self.scale == scale
             && self.isDense == isDense
             && self.isExpanded == isExpanded
@@ -178,11 +211,16 @@ public final class BoardCardView: AccessibleCardContainerView {
             self.onToggleExpand = onToggleExpand
         }
 
-        if sameContentExceptHighlight {
-            if self.isHighlighted != isHighlighted {
-                self.isHighlighted = isHighlighted
+        if sameStructure {
+            let metaChanged = (self.card != card) || (self.isHighlighted != isHighlighted)
+            self.card = card
+            self.isHighlighted = isHighlighted
+            if metaChanged {
+                self.accessibilitySummary = DefaultBoardPresenter.cardAccessibilitySummary(for: card)
+                self.patchDynamicCardState()
+            } else {
+                self.updateAppearance()
             }
-            self.updateAppearance()
             self.updateRelativeTime()
             self.syncHoverFromCursor()
             return
@@ -198,6 +236,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         if self.mentionRule != mentionRule {
             self.mentionRule = mentionRule
             self.mentionBuilder = MentionAttributedTextBuilder(matcher: mentionMatcher, rule: mentionRule)
+            self.formattedMessageCache.removeAll()
         }
         self.accessibilitySummary = DefaultBoardPresenter.cardAccessibilitySummary(for: card)
         self.updateAppearance()
@@ -257,6 +296,7 @@ public final class BoardCardView: AccessibleCardContainerView {
                 now: now
             )
         )
+        currentDecayAlpha = targetAlpha
         guard abs(mainStackView.alphaValue - targetAlpha) >= 0.001 else { return }
         if MotionPolicy.shouldReduceMotion(input: motionInput) || window == nil {
             mainStackView.alphaValue = targetAlpha
@@ -415,55 +455,77 @@ public final class BoardCardView: AccessibleCardContainerView {
         let prio = card.highestPriority
         let motionInput = motionInputProvider()
         let contrastBoost: CGFloat = motionInput.increaseContrast ? 0.15 : 0
+        // Eliminate idle double-blended overdraw; cardForegroundView owns background tint.
+        layer?.backgroundColor = nil
         layer?.borderWidth = baseBorderWidth()
         let tintColor: NSColor?
         let tintWeight: CGFloat
         switch prio {
         case .mention:
-            layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(isHovered ? 0.22 : 0.13).cgColor
             layer?.borderColor = NSColor.systemOrange.withAlphaComponent(min(1.0, (isHovered ? 0.95 : 0.85) + contrastBoost)).cgColor
             tintColor = .systemOrange
-            tintWeight = isHovered ? 0.20 : 0.13
+            tintWeight = isHovered ? 0.24 : 0.16
         case .dm:
-            layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(isHovered ? 0.20 : 0.12).cgColor
             layer?.borderColor = NSColor.systemBlue.withAlphaComponent(min(1.0, (isHovered ? 0.95 : 0.82) + contrastBoost)).cgColor
             tintColor = .systemBlue
-            tintWeight = isHovered ? 0.18 : 0.12
+            tintWeight = isHovered ? 0.22 : 0.15
         case .group:
             if card.isPinned {
-                layer?.backgroundColor = NSColor.systemYellow.withAlphaComponent(isHovered ? 0.14 : 0.08).cgColor
                 layer?.borderColor = NSColor.systemYellow.withAlphaComponent(min(1.0, (isHovered ? 0.85 : 0.58) + contrastBoost)).cgColor
                 tintColor = .systemYellow
-                tintWeight = isHovered ? 0.14 : 0.08
+                tintWeight = isHovered ? 0.16 : 0.10
             } else if isHighlighted {
-                layer?.backgroundColor = BoardColors.textWhite(alpha: isHovered ? 0.15 : 0.10).cgColor
                 layer?.borderColor = BoardColors.textWhite(alpha: min(1.0, (isHovered ? 0.42 : 0.30) + contrastBoost)).cgColor
                 tintColor = .white
-                tintWeight = isHovered ? 0.10 : 0.06
+                tintWeight = isHovered ? 0.14 : 0.09
             } else {
-                layer?.backgroundColor = BoardColors.textWhite(alpha: isHovered ? 0.12 : 0.08).cgColor
                 layer?.borderColor = BoardColors.textWhite(alpha: min(1.0, (isHovered ? 0.26 : 0.15) + contrastBoost)).cgColor
                 tintColor = .white
-                tintWeight = isHovered ? 0.08 : 0.04
+                tintWeight = isHovered ? 0.11 : 0.06
             }
         case .bot:
             if card.isPinned {
-                layer?.backgroundColor = NSColor.systemYellow.withAlphaComponent(isHovered ? 0.12 : 0.065).cgColor
                 layer?.borderColor = NSColor.systemYellow.withAlphaComponent(min(1.0, (isHovered ? 0.80 : 0.52) + contrastBoost)).cgColor
                 tintColor = .systemYellow
-                tintWeight = isHovered ? 0.12 : 0.07
+                tintWeight = isHovered ? 0.14 : 0.08
             } else {
-                layer?.backgroundColor = BoardColors.textWhite(alpha: isHovered ? 0.09 : 0.045).cgColor
                 layer?.borderColor = BoardColors.textWhite(alpha: min(1.0, (isHovered ? 0.18 : 0.09) + contrastBoost)).cgColor
                 tintColor = .white
-                tintWeight = isHovered ? 0.06 : 0.03
+                tintWeight = isHovered ? 0.08 : 0.04
             }
         }
         if let cardForegroundView {
-            let baseFill = NSColor(calibratedWhite: 0.11, alpha: motionInput.reduceTransparency ? 0.96 : 0.88)
+            let baseFill = NSColor(calibratedWhite: 0.11, alpha: motionInput.reduceTransparency ? 1.0 : 0.90)
             let resolvedFill = tintColor.flatMap { baseFill.blended(withFraction: tintWeight, of: $0) } ?? baseFill
             cardForegroundView.layer?.backgroundColor = resolvedFill.cgColor
         }
+    }
+
+    private func patchDynamicCardState() {
+        updateAppearance()
+
+        let prio = card.highestPriority
+        if let stripe = accentStripeView {
+            let stripeColor: NSColor?
+            switch prio {
+            case .mention: stripeColor = NSColor.systemOrange
+            case .dm: stripeColor = NSColor.systemBlue
+            case .group, .bot: stripeColor = card.isPinned ? NSColor.systemYellow : nil
+            }
+            stripe.isHidden = (stripeColor == nil)
+            if let stripeColor {
+                stripe.layer?.backgroundColor = stripeColor.withAlphaComponent(0.92).cgColor
+            }
+        }
+
+        pinBadgeView?.isHidden = !card.isPinned
+        vipBadgeView?.isHidden = !card.isVIP
+
+        pinButton?.setLeadingSymbol(card.isPinned ? "pin.fill" : "pin", animated: false)
+        pinButton?.toolTip = card.isPinned ? "상단 고정 해제" : "상단에 고정 (모두 지우기·자동 정리에서 보호)"
+
+        updateSummaryStripInPlace()
+        layoutSubtreeIfNeeded()
     }
 
     private func toggleExpanded() {
@@ -480,9 +542,14 @@ public final class BoardCardView: AccessibleCardContainerView {
         clickableAttachmentBoxes.removeAll()
         expandButton = nil
         mainStackView = nil
+        topRowView = nil
+        pinBadgeView = nil
+        vipBadgeView = nil
         actionRowView = nil
         summaryBadgeLabel = nil
         summaryBadgePill = nil
+        summaryActionTagPill = nil
+        summaryActionTagLabel = nil
         summaryLabel = nil
         summaryStripContainer = nil
         swipeUnderlayView = nil
@@ -559,32 +626,39 @@ public final class BoardCardView: AccessibleCardContainerView {
         case .dm: stripeColor = NSColor.systemBlue
         case .group, .bot: stripeColor = card.isPinned ? NSColor.systemYellow : nil
         }
-        if let stripeColor {
-            let stripe = NSView()
-            stripe.translatesAutoresizingMaskIntoConstraints = false
-            stripe.wantsLayer = true
-            stripe.layer?.backgroundColor = stripeColor.withAlphaComponent(0.92).cgColor
-            foreground.addSubview(stripe)
-            self.accentStripeView = stripe
-            NSLayoutConstraint.activate([
-                stripe.leadingAnchor.constraint(equalTo: foreground.leadingAnchor),
-                stripe.topAnchor.constraint(equalTo: foreground.topAnchor),
-                stripe.bottomAnchor.constraint(equalTo: foreground.bottomAnchor),
-                stripe.widthAnchor.constraint(equalToConstant: 3.5),
-            ])
-        }
+        let stripe = NSView()
+        stripe.translatesAutoresizingMaskIntoConstraints = false
+        stripe.wantsLayer = true
+        stripe.layer?.backgroundColor = (stripeColor ?? NSColor.clear).withAlphaComponent(0.92).cgColor
+        stripe.isHidden = (stripeColor == nil)
+        foreground.addSubview(stripe)
+        self.accentStripeView = stripe
+        NSLayoutConstraint.activate([
+            stripe.leadingAnchor.constraint(equalTo: foreground.leadingAnchor),
+            stripe.topAnchor.constraint(equalTo: foreground.topAnchor),
+            stripe.bottomAnchor.constraint(equalTo: foreground.bottomAnchor),
+            stripe.widthAnchor.constraint(equalToConstant: 3.5),
+        ])
 
         var topRowViews: [NSView] = []
 
-        if card.isPinned {
-            topRowViews.append(
-                makePill(
-                    text: "📌 고정",
-                    background: NSColor.systemYellow.withAlphaComponent(0.28),
-                    textColor: NSColor.systemYellow
-                )
-            )
-        }
+        let pinBadge = makePill(
+            text: "📌 고정",
+            background: NSColor.systemYellow.withAlphaComponent(0.28),
+            textColor: NSColor.systemYellow
+        )
+        pinBadge.isHidden = !card.isPinned
+        self.pinBadgeView = pinBadge
+        topRowViews.append(pinBadge)
+
+        let vipBadge = makePill(
+            text: "VIP",
+            background: NSColor.systemIndigo.withAlphaComponent(0.36),
+            textColor: NSColor.systemIndigo.blended(withFraction: 0.45, of: .white) ?? .white
+        )
+        vipBadge.isHidden = !card.isVIP
+        self.vipBadgeView = vipBadge
+        topRowViews.append(vipBadge)
 
         if let badgeText = prio.badgeText {
             let badgeColor: NSColor
@@ -634,25 +708,14 @@ public final class BoardCardView: AccessibleCardContainerView {
         topRow.orientation = .horizontal
         topRow.alignment = .centerY
         topRow.spacing = 8
+        topRow.detachesHiddenViews = true
         topRow.setContentCompressionResistancePriority(.required, for: .vertical)
+        self.topRowView = topRow
 
-        var verticalViews: [NSView] = [topRow]
+        let persistentSummaryBox = makePersistentSummaryStripView()
+        updateSummaryStripInPlace()
 
-        if let summary = card.summaryText, !summary.isEmpty {
-            let summaryBox = makeSummaryStripView(
-                summary: summary,
-                actionTag: card.summaryActionTag,
-                isSummarizing: false
-            )
-            verticalViews.append(summaryBox)
-        } else if card.isSummarizing {
-            let summaryBox = makeSummaryStripView(
-                summary: nil,
-                actionTag: nil,
-                isSummarizing: true
-            )
-            verticalViews.append(summaryBox)
-        }
+        var verticalViews: [NSView] = [topRow, persistentSummaryBox]
 
         let maxMessagesToShow = scale.maxMessagesToShow(isDense: isDense)
         var expandControl: PillActionButton?
@@ -788,6 +851,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         mainStack.translatesAutoresizingMaskIntoConstraints = false
         mainStack.orientation = .vertical
         mainStack.alignment = .leading
+        mainStack.detachesHiddenViews = true
         mainStack.spacing = scale.stackSpacing
         mainStack.wantsLayer = true
         self.mainStackView = mainStack
@@ -940,7 +1004,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         }
     }
 
-    private func makeSummaryStripView(summary: String?, actionTag: String? = nil, isSummarizing: Bool) -> NSView {
+    private func makePersistentSummaryStripView() -> NSView {
         let container = NSView()
         container.translatesAutoresizingMaskIntoConstraints = false
         container.wantsLayer = true
@@ -981,68 +1045,42 @@ public final class BoardCardView: AccessibleCardContainerView {
             badgeLabel.bottomAnchor.constraint(equalTo: badgePill.bottomAnchor, constant: -2),
         ])
 
-        let bodyFontSize = scale.bodyFontSize(multiplier: fontMultiplier, isDense: isDense)
-        let label: NSTextField
-        if let summary, !summary.isEmpty {
-            label = NSTextField(wrappingLabelWithString: summary)
-            label.font = NSFont.systemFont(ofSize: max(12.0, bodyFontSize - 2.0), weight: .medium)
-            label.textColor = BoardColors.textWhite(alpha: highContrast ? 1.0 : 0.94)
-            label.maximumNumberOfLines = 2
-            label.usesSingleLineMode = false
-            label.lineBreakMode = .byTruncatingTail
-            let tagPrefix = actionTag.map { "[\($0)] " } ?? ""
-            label.toolTip = "✨ AI 요약: \(tagPrefix)\(summary)"
-            label.setAccessibilityLabel("AI 요약: \(tagPrefix)\(summary)")
-        } else {
-            let loadingText = isSummarizing ? "요약 생성 중…" : ""
-            label = NSTextField(labelWithString: loadingText)
-            label.font = NSFont.systemFont(ofSize: max(11.5, bodyFontSize - 2.5), weight: .medium)
-            label.textColor = BoardColors.textWhite(alpha: highContrast ? 0.85 : 0.65)
-            label.maximumNumberOfLines = 1
-            label.usesSingleLineMode = true
-            label.lineBreakMode = .byTruncatingTail
-            label.setAccessibilityLabel("AI 요약 생성 중")
-        }
+        let tagPill = NSView()
+        tagPill.translatesAutoresizingMaskIntoConstraints = false
+        tagPill.wantsLayer = true
+        tagPill.layer?.cornerRadius = 5
+        tagPill.setContentHuggingPriority(.required, for: .horizontal)
+        tagPill.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let tagLabel = NSTextField(labelWithString: "")
+        tagLabel.translatesAutoresizingMaskIntoConstraints = false
+        tagLabel.font = NSFont.systemFont(ofSize: round(10 * CGFloat(fontMultiplier)), weight: .semibold)
+        tagLabel.setContentHuggingPriority(.required, for: .horizontal)
+        tagLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        tagPill.addSubview(tagLabel)
+        NSLayoutConstraint.activate([
+            tagLabel.leadingAnchor.constraint(equalTo: tagPill.leadingAnchor, constant: 6),
+            tagLabel.trailingAnchor.constraint(equalTo: tagPill.trailingAnchor, constant: -6),
+            tagLabel.topAnchor.constraint(equalTo: tagPill.topAnchor, constant: 2),
+            tagLabel.bottomAnchor.constraint(equalTo: tagPill.bottomAnchor, constant: -2),
+        ])
+        tagPill.isHidden = true
+        self.summaryActionTagPill = tagPill
+        self.summaryActionTagLabel = tagLabel
+
+        let label = NSTextField(wrappingLabelWithString: "")
         label.translatesAutoresizingMaskIntoConstraints = false
         label.isSelectable = false
         label.setContentHuggingPriority(.defaultLow, for: .horizontal)
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         self.summaryLabel = label
 
-        var stripViews: [NSView] = [badgePill]
-        if let actionTag, !actionTag.isEmpty, !(summary ?? "").isEmpty {
-            let tagPill = NSView()
-            tagPill.translatesAutoresizingMaskIntoConstraints = false
-            tagPill.wantsLayer = true
-            tagPill.layer?.cornerRadius = 5
-            let isUrgentTag = actionTag.contains("장애") || actionTag.contains("승인") || actionTag.contains("답장")
-            let tagColor: NSColor = isUrgentTag ? .systemOrange : .systemTeal
-            tagPill.layer?.backgroundColor = tagColor.withAlphaComponent(highContrast ? 0.36 : 0.24).cgColor
-            tagPill.setContentHuggingPriority(.required, for: .horizontal)
-            tagPill.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-            let tagLabel = NSTextField(labelWithString: actionTag)
-            tagLabel.translatesAutoresizingMaskIntoConstraints = false
-            tagLabel.font = NSFont.systemFont(ofSize: round(10 * CGFloat(fontMultiplier)), weight: .semibold)
-            tagLabel.textColor = tagColor.blended(withFraction: 0.45, of: .white) ?? .white
-            tagLabel.setContentHuggingPriority(.required, for: .horizontal)
-            tagLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-            tagPill.addSubview(tagLabel)
-            NSLayoutConstraint.activate([
-                tagLabel.leadingAnchor.constraint(equalTo: tagPill.leadingAnchor, constant: 6),
-                tagLabel.trailingAnchor.constraint(equalTo: tagPill.trailingAnchor, constant: -6),
-                tagLabel.topAnchor.constraint(equalTo: tagPill.topAnchor, constant: 2),
-                tagLabel.bottomAnchor.constraint(equalTo: tagPill.bottomAnchor, constant: -2),
-            ])
-            stripViews.append(tagPill)
-        }
-        stripViews.append(label)
-
-        let row = NSStackView(views: stripViews)
+        let row = NSStackView(views: [badgePill, tagPill, label])
         row.translatesAutoresizingMaskIntoConstraints = false
         row.orientation = .horizontal
         row.alignment = .top
         row.spacing = 8
+        row.detachesHiddenViews = true
         container.addSubview(row)
 
         NSLayoutConstraint.activate([
@@ -1057,17 +1095,72 @@ public final class BoardCardView: AccessibleCardContainerView {
             row.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
         ])
         self.summaryStripContainer = container
-        if isSummarizing && (summary ?? "").isEmpty && !MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
-            let shimmer = CABasicAnimation(keyPath: "opacity")
-            shimmer.fromValue = 0.55
-            shimmer.toValue = 1.0
-            shimmer.duration = 0.95
-            shimmer.autoreverses = true
-            shimmer.repeatCount = .infinity
-            shimmer.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            badgePill.layer?.add(shimmer, forKey: "summaryShimmer")
-        }
         return container
+    }
+
+    private func updateSummaryStripInPlace() {
+        guard let container = summaryStripContainer,
+              let label = summaryLabel,
+              let badgePill = summaryBadgePill else {
+            return
+        }
+        let summary = card.summaryText
+        let actionTag = card.summaryActionTag
+        let hasSummary = !(summary ?? "").isEmpty
+        let shouldShow = hasSummary || card.isSummarizing
+        container.isHidden = !shouldShow
+
+        let highContrast = motionInputProvider().increaseContrast
+        let bodyFontSize = scale.bodyFontSize(multiplier: fontMultiplier, isDense: isDense)
+
+        if hasSummary, let summary {
+            label.stringValue = summary
+            label.font = NSFont.systemFont(ofSize: max(12.0, bodyFontSize - 2.0), weight: .medium)
+            label.textColor = BoardColors.textWhite(alpha: highContrast ? 1.0 : 0.94)
+            label.maximumNumberOfLines = 2
+            label.usesSingleLineMode = false
+            label.lineBreakMode = .byTruncatingTail
+            let tagPrefix = actionTag.map { "[\($0)] " } ?? ""
+            label.toolTip = "✨ AI 요약: \(tagPrefix)\(summary)"
+            label.setAccessibilityLabel("AI 요약: \(tagPrefix)\(summary)")
+            badgePill.layer?.removeAnimation(forKey: "summaryShimmer")
+        } else if card.isSummarizing {
+            label.stringValue = "요약 생성 중…"
+            label.font = NSFont.systemFont(ofSize: max(11.5, bodyFontSize - 2.5), weight: .medium)
+            label.textColor = BoardColors.textWhite(alpha: highContrast ? 0.85 : 0.65)
+            label.maximumNumberOfLines = 1
+            label.usesSingleLineMode = true
+            label.lineBreakMode = .byTruncatingTail
+            label.setAccessibilityLabel("AI 요약 생성 중")
+            if !MotionPolicy.shouldReduceMotion(input: motionInputProvider()),
+               badgePill.layer?.animation(forKey: "summaryShimmer") == nil {
+                let shimmer = CABasicAnimation(keyPath: "opacity")
+                shimmer.fromValue = 0.55
+                shimmer.toValue = 1.0
+                shimmer.duration = 0.95
+                shimmer.autoreverses = true
+                shimmer.repeatCount = .infinity
+                shimmer.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                badgePill.layer?.add(shimmer, forKey: "summaryShimmer")
+            }
+        } else {
+            label.stringValue = ""
+            badgePill.layer?.removeAnimation(forKey: "summaryShimmer")
+        }
+
+        if let tagPill = summaryActionTagPill, let tagLabel = summaryActionTagLabel {
+            if hasSummary, let actionTag, !actionTag.isEmpty {
+                let isUrgentTag = actionTag.contains("장애") || actionTag.contains("승인") || actionTag.contains("답장")
+                let tagColor: NSColor = isUrgentTag ? .systemOrange : .systemTeal
+                tagPill.layer?.backgroundColor = tagColor.withAlphaComponent(highContrast ? 0.36 : 0.24).cgColor
+                tagLabel.stringValue = actionTag
+                tagLabel.textColor = tagColor.blended(withFraction: 0.45, of: .white) ?? .white
+                tagPill.isHidden = false
+            } else {
+                tagLabel.stringValue = ""
+                tagPill.isHidden = true
+            }
+        }
     }
 
     private func makeAttachmentView(
@@ -1209,6 +1302,17 @@ public final class BoardCardView: AccessibleCardContainerView {
         isBotCard: Bool,
         showTimeCue: Bool = false
     ) -> NSAttributedString {
+        let key = MessageTextCacheKey(
+            messageId: message.id,
+            repeatCount: message.repeatCount,
+            fontSizeKey: Int(round(fontSize * 10)),
+            isPrimary: isPrimary,
+            isBotCard: isBotCard,
+            showTimeCue: showTimeCue
+        )
+        if let cached = formattedMessageCache[key] {
+            return cached
+        }
         let result = NSMutableAttributedString()
         let baseAlpha: CGFloat = isBotCard ? (isPrimary ? 0.78 : 0.62) : (isPrimary ? 0.94 : 0.72)
         let bodyColor = BoardColors.textWhite(alpha: baseAlpha)
@@ -1240,6 +1344,10 @@ public final class BoardCardView: AccessibleCardContainerView {
                 )
             )
         }
+        if formattedMessageCache.count > 120 {
+            formattedMessageCache.removeAll()
+        }
+        formattedMessageCache[key] = result
         return result
     }
 
@@ -1343,7 +1451,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         guard bounds.contains(pt), !isInteractiveSubviewPoint(pt) else { return }
         isBodyPressed = true
         if !MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
-            mainStackView?.alphaValue = 0.88
+            mainStackView?.alphaValue = currentDecayAlpha * 0.88
         }
     }
 

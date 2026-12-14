@@ -1,15 +1,28 @@
 import DoorayBoardCore
 import Foundation
 
+public enum StatusBadgeTint: Equatable, Sendable {
+    case neutral
+    case mention
+    case dm
+}
+
 public struct StatusIconViewState: Equatable, Sendable {
     public let symbolName: String
     public let countTitle: String
     public let tooltip: String
+    public let badgeTint: StatusBadgeTint
 
-    public init(symbolName: String, countTitle: String, tooltip: String) {
+    public init(
+        symbolName: String,
+        countTitle: String,
+        tooltip: String,
+        badgeTint: StatusBadgeTint = .neutral
+    ) {
         self.symbolName = symbolName
         self.countTitle = countTitle
         self.tooltip = tooltip
+        self.badgeTint = badgeTint
     }
 }
 
@@ -22,7 +35,9 @@ public enum StatusIconPresenter {
         pausedArrivalCount: Int = 0,
         now: Date,
         calendar: Calendar,
-        availableUpdateVersion: String? = nil
+        availableUpdateVersion: String? = nil,
+        highestPriority: PriorityTier? = nil,
+        topUnreadTitles: [String] = []
     ) -> StatusIconViewState {
         let base = buildCore(
             settings: settings,
@@ -30,6 +45,8 @@ public enum StatusIconPresenter {
             visibleCount: visibleCount,
             visibleHighPriorityCount: visibleHighPriorityCount,
             pausedArrivalCount: pausedArrivalCount,
+            highestPriority: highestPriority,
+            topUnreadTitles: topUnreadTitles,
             now: now,
             calendar: calendar
         )
@@ -39,7 +56,8 @@ public enum StatusIconPresenter {
         return StatusIconViewState(
             symbolName: base.symbolName,
             countTitle: base.countTitle,
-            tooltip: "\(base.tooltip)\n새 버전 v\(updateVer) 사용 가능"
+            tooltip: "\(base.tooltip)\n새 버전 v\(updateVer) 사용 가능",
+            badgeTint: base.badgeTint
         )
     }
 
@@ -49,6 +67,8 @@ public enum StatusIconPresenter {
         visibleCount: Int,
         visibleHighPriorityCount: Int,
         pausedArrivalCount: Int,
+        highestPriority: PriorityTier?,
+        topUnreadTitles: [String],
         now: Date,
         calendar: Calendar
     ) -> StatusIconViewState {
@@ -103,14 +123,30 @@ public enum StatusIconPresenter {
         if visibleCount > 0 {
             let countTitle = " \(visibleCount)"
             let countDesc = isBoardMode ? "대화방 \(visibleCount)개" : "미확인 \(visibleCount)건"
-            let tooltip = visibleHighPriorityCount > 0
+            var tooltip = visibleHighPriorityCount > 0
                 ? "DoorayBoard (\(countDesc) · 중요 \(visibleHighPriorityCount)건)"
                 : "DoorayBoard (\(countDesc))"
+            let trimmedTitles = topUnreadTitles
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .prefix(2)
+            if !trimmedTitles.isEmpty {
+                tooltip += "\n" + trimmedTitles.joined(separator: ", ")
+            }
             let symbolName = visibleHighPriorityCount > 0 ? "bell.badge.fill" : "bell.badge"
+            let badgeTint: StatusBadgeTint
+            if let highestPriority, visibleHighPriorityCount > 0 {
+                badgeTint = highestPriority == .mention ? .mention : (highestPriority == .dm ? .dm : .neutral)
+            } else if visibleHighPriorityCount > 0 {
+                badgeTint = .mention
+            } else {
+                badgeTint = .neutral
+            }
             return StatusIconViewState(
                 symbolName: symbolName,
                 countTitle: countTitle,
-                tooltip: tooltip
+                tooltip: tooltip,
+                badgeTint: badgeTint
             )
         }
 

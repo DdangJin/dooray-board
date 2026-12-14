@@ -60,12 +60,37 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     private var isDisplaySleeping = false
     private var isHeaderHovered = false
 
+    private final class HoverTrackingBarView: NSView {
+        var onHoverChanged: ((Bool) -> Void)?
+        private var trackingArea: NSTrackingArea?
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            _ = reinstallHoverTrackingArea(&trackingArea)
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            super.mouseEntered(with: event)
+            onHoverChanged?(true)
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            super.mouseExited(with: event)
+            onHoverChanged?(false)
+        }
+
+        override func viewDidHide() {
+            super.viewDidHide()
+            onHoverChanged?(false)
+        }
+    }
+
     private let backdropTintView = NSView()
     private let ambientP1EdgeView = NSView()
     private let headerView: BoardHeaderView
     private let canvasContainer = NSView()
 
-    private let undoToastBar = NSView()
+    private let undoToastBar = HoverTrackingBarView()
     private var undoToastSurface: NSView?
     private var undoToastSurfaceHost: NSView?
     private var undoToastStack: NSStackView?
@@ -73,10 +98,15 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     private let undoToastLabel = NSTextField(labelWithString: "")
     private let undoToastButton: PillActionButton
     private let undoToastWorkItem = WorkItemBox()
+    private var hasScheduledUndoDismiss = false
+    private var isUndoToastHovered = false
+    private var undoToastDismissRemainingDuration: TimeInterval = 4.0
+    private var undoToastDismissStartedAt: Date?
     private var undoToastBottomConstraint: NSLayoutConstraint?
     private var undoToastCustomAction: (() -> Void)?
 
     private weak var standbyView: BoardStandbyView?
+    public private(set) var standbyViewRebuildCountForTesting: Int = 0
     private weak var botTickerView: BotTickerBarView?
 
     private var highlightedCardId: UUID?
@@ -191,6 +221,15 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
     public var scrollObserverCountForTesting: Int {
         scrollObserverBox.countForTesting
+    }
+    public var undoToastMessageForTesting: String {
+        undoToastLabel.stringValue
+    }
+    public var hasScheduledUndoDismissForTesting: Bool {
+        hasScheduledUndoDismiss
+    }
+    public func setUndoToastHoveredForTesting(_ hovered: Bool) {
+        handleUndoToastHoverChanged(hovered)
     }
     public var isUndoToastOpaqueSurfaceForTesting: Bool {
         (undoToastSurface as? NSVisualEffectView)?.state == .inactive && undoToastReduceTransparency == true
@@ -527,13 +566,11 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         let motionInput = motionInputProvider()
         undoToastBar.translatesAutoresizingMaskIntoConstraints = false
         undoToastBar.wantsLayer = true
-        undoToastBar.layer?.cornerRadius = 12
-        undoToastBar.layer?.cornerCurve = .continuous
-        undoToastBar.layer?.masksToBounds = true
-        undoToastBar.layer?.borderWidth = 1
-        undoToastBar.layer?.borderColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.36 : 0.24).cgColor
         undoToastBar.isHidden = true
         undoToastBar.alphaValue = 0
+        undoToastBar.onHoverChanged = { [weak self] hovered in
+            self?.handleUndoToastHoverChanged(hovered)
+        }
 
         undoToastLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
         undoToastLabel.textColor = BoardColors.textPrimary
@@ -556,7 +593,25 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
 
     private func rebuildUndoToastSurfaceIfNeeded(motionInput: AccessibilityMotionInput) {
-        undoToastBar.layer?.borderColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.36 : 0.24).cgColor
+        let isNativeGlass: Bool = {
+            #if canImport(FoundationModels)
+            if !motionInput.reduceTransparency, #available(macOS 26.0, *) {
+                return true
+            }
+            #endif
+            return false
+        }()
+        if isNativeGlass {
+            undoToastBar.layer?.borderWidth = 0
+            undoToastBar.layer?.borderColor = nil
+            undoToastBar.layer?.masksToBounds = false
+        } else {
+            undoToastBar.layer?.cornerRadius = 12
+            undoToastBar.layer?.cornerCurve = .continuous
+            undoToastBar.layer?.masksToBounds = true
+            undoToastBar.layer?.borderWidth = 1
+            undoToastBar.layer?.borderColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.36 : 0.24).cgColor
+        }
         if undoToastSurface != nil, undoToastReduceTransparency == motionInput.reduceTransparency {
             return
         }
@@ -635,14 +690,54 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         }
         let dismissItem = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
+                self?.hasScheduledUndoDismiss = false
                 self?.hideUndoToast(animated: true)
             }
         }
-        undoToastWorkItem.replace(with: dismissItem)
-        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: dismissItem)
+        undoToastDismissRemainingDuration = duration
+        undoToastDismissStartedAt = nowProvider()
+        if isUndoToastHovered {
+            hasScheduledUndoDismiss = false
+            undoToastWorkItem.cancel()
+        } else {
+            hasScheduledUndoDismiss = true
+            undoToastWorkItem.replace(with: dismissItem)
+            DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: dismissItem)
+        }
+    }
+
+    private func handleUndoToastHoverChanged(_ hovered: Bool) {
+        isUndoToastHovered = hovered
+        guard !undoToastBar.isHidden else {
+            hasScheduledUndoDismiss = false
+            undoToastWorkItem.cancel()
+            return
+        }
+        if hovered {
+            if let started = undoToastDismissStartedAt {
+                let elapsed = max(0, nowProvider().timeIntervalSince(started))
+                undoToastDismissRemainingDuration = max(0.8, undoToastDismissRemainingDuration - elapsed)
+            }
+            hasScheduledUndoDismiss = false
+            undoToastWorkItem.cancel()
+        } else {
+            let resumeDur = max(0.8, undoToastDismissRemainingDuration)
+            undoToastDismissStartedAt = nowProvider()
+            let dismissItem = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.hasScheduledUndoDismiss = false
+                    self?.hideUndoToast(animated: true)
+                }
+            }
+            hasScheduledUndoDismiss = true
+            undoToastWorkItem.replace(with: dismissItem)
+            DispatchQueue.main.asyncAfter(deadline: .now() + resumeDur, execute: dismissItem)
+        }
     }
 
     private func hideUndoToast(animated: Bool) {
+        hasScheduledUndoDismiss = false
+        undoToastDismissStartedAt = nil
         undoToastWorkItem.cancel()
         undoToastCustomAction = nil
         guard !undoToastBar.isHidden else { return }
@@ -862,16 +957,16 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
 
         let now = nowProvider()
         let motionInput = motionInputProvider()
-        let viewState = presenter.buildViewState(
-            snapshot: snapshot,
-            settings: settings,
-            boardWidth: Double(totalSize.width),
-            now: now,
-            calendar: calendar,
-            motionInput: motionInput
-        )
 
-        if viewState.isStandby {
+        if snapshot.cards.isEmpty {
+            let viewState = presenter.buildViewState(
+                snapshot: snapshot,
+                settings: settings,
+                boardWidth: Double(totalSize.width),
+                now: now,
+                calendar: calendar,
+                motionInput: motionInput
+            )
             savedScrollY = 0
             isUserLiveScrolling = false
             scrollObserverBox.clear()
@@ -879,35 +974,52 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             flatCanvasView = nil
             gridDocView = nil
             botTickerView = nil
-            standbyView = nil
             cardViewsById.removeAll()
             cardViews.removeAll()
-            for sub in canvasContainer.subviews {
-                sub.removeFromSuperview()
-            }
 
-            let standby = BoardStandbyView(
-                watcherStatus: snapshot.watcherStatus,
-                snoozedCards: snapshot.snoozedCards,
-                settings: settings,
-                dailySummary: viewState.standbyDailySummary,
-                isDimStandby: viewState.isDimStandby,
-                pixelShiftOffset: viewState.pixelShiftOffset,
-                motionInput: motionInput,
-                now: now,
-                calendar: calendar,
-                onOpenFullDiskAccess: { [weak self] in self?.onOpenFullDiskAccess?() },
-                onTogglePause: { [weak self] in self?.onTogglePause?() },
-                onWakeAllSnoozed: { [weak self] in self?.onWakeAllSnoozed?() }
-            )
-            canvasContainer.addSubview(standby)
-            NSLayoutConstraint.activate([
-                standby.leadingAnchor.constraint(equalTo: canvasContainer.leadingAnchor),
-                standby.trailingAnchor.constraint(equalTo: canvasContainer.trailingAnchor),
-                standby.topAnchor.constraint(equalTo: canvasContainer.topAnchor),
-                standby.bottomAnchor.constraint(equalTo: canvasContainer.bottomAnchor),
-            ])
-            standbyView = standby
+            if let existingStandby = standbyView {
+                for sub in canvasContainer.subviews where sub !== existingStandby {
+                    sub.removeFromSuperview()
+                }
+                existingStandby.configure(
+                    watcherStatus: snapshot.watcherStatus,
+                    snoozedCards: snapshot.snoozedCards,
+                    settings: settings,
+                    dailySummary: viewState.standbyDailySummary,
+                    isDimStandby: viewState.isDimStandby,
+                    pixelShiftOffset: viewState.pixelShiftOffset,
+                    motionInput: motionInput,
+                    now: now,
+                    calendar: calendar
+                )
+            } else {
+                for sub in canvasContainer.subviews {
+                    sub.removeFromSuperview()
+                }
+                let standby = BoardStandbyView(
+                    watcherStatus: snapshot.watcherStatus,
+                    snoozedCards: snapshot.snoozedCards,
+                    settings: settings,
+                    dailySummary: viewState.standbyDailySummary,
+                    isDimStandby: viewState.isDimStandby,
+                    pixelShiftOffset: viewState.pixelShiftOffset,
+                    motionInput: motionInput,
+                    now: now,
+                    calendar: calendar,
+                    onOpenFullDiskAccess: { [weak self] in self?.onOpenFullDiskAccess?() },
+                    onTogglePause: { [weak self] in self?.onTogglePause?() },
+                    onWakeAllSnoozed: { [weak self] in self?.onWakeAllSnoozed?() }
+                )
+                canvasContainer.addSubview(standby)
+                NSLayoutConstraint.activate([
+                    standby.leadingAnchor.constraint(equalTo: canvasContainer.leadingAnchor),
+                    standby.trailingAnchor.constraint(equalTo: canvasContainer.trailingAnchor),
+                    standby.topAnchor.constraint(equalTo: canvasContainer.topAnchor),
+                    standby.bottomAnchor.constraint(equalTo: canvasContainer.bottomAnchor),
+                ])
+                standbyView = standby
+                standbyViewRebuildCountForTesting += 1
+            }
             undoToastBottomConstraint?.constant = -24
             updateBackdropForCurrentState()
             return
@@ -1159,7 +1271,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         var orderedViews: [BoardCardView] = []
         orderedViews.reserveCapacity(items.count)
 
-        for (idx, item) in items.enumerated() {
+        for item in items {
             let card = item.card
             let cardId = card.id
             let isTarget = (highlightedCardId == cardId)
@@ -1180,10 +1292,15 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                     container.addSubview(existing)
                 }
                 let previousFrame = existing.frame
+                let shouldAnimateOriginMove = wasSameSuperview
+                    && previousFrame.origin != item.rect.origin
+                    && previousFrame.size == item.rect.size
+                    && !MotionPolicy.shouldReduceMotion(input: motionInputProvider())
+                    && isVisible
                 existing.configure(
-                    frame: item.rect,
+                    frame: shouldAnimateOriginMove ? previousFrame : item.rect,
                     card: card,
-                    isHighlighted: isTarget || idx == 0,
+                    isHighlighted: isTarget,
                     scale: item.scale,
                     isDense: item.isDense,
                     isExpanded: expandedCardIds.contains(cardId),
@@ -1193,12 +1310,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                     mentionRule: mentionRule,
                     onToggleExpand: toggleExpandHandler
                 )
-                if wasSameSuperview,
-                   previousFrame.origin != item.rect.origin,
-                   previousFrame.size == item.rect.size,
-                   !MotionPolicy.shouldReduceMotion(input: motionInputProvider()),
-                   isVisible {
-                    existing.frame = previousFrame
+                if shouldAnimateOriginMove {
                     NSAnimationContext.runAnimationGroup { ctx in
                         ctx.duration = 0.16
                         ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -1210,7 +1322,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 cardView = makeCardView(
                     frame: item.rect,
                     card: card,
-                    isHighlighted: isTarget || idx == 0,
+                    isHighlighted: isTarget,
                     scale: item.scale,
                     isDense: item.isDense,
                     onToggleExpand: toggleExpandHandler
@@ -1525,14 +1637,18 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 self?.onCardTogglePin?(cardId)
             },
             onSnooze: { [weak self] duration in
-                self?.showUndoToast(
-                    message: "'\(roomTitle)' 나중에 다시 보기 설정됨",
+                guard let self else { return }
+                let now = self.nowProvider()
+                let wakeAt = now.addingTimeInterval(max(60, duration))
+                let wakeText = BoardFormatters.formatWakeTime(wakeAt, relativeTo: now, calendar: self.calendar)
+                self.showUndoToast(
+                    message: "'\(roomTitle)' 보류됨 (\(wakeText)에 다시 알림)",
                     duration: 3.5,
                     customAction: { [weak self] in
                         self?.onWakeSnoozedCard?(cardId)
                     }
                 )
-                self?.onCardSnooze?(cardId, duration)
+                self.onCardSnooze?(cardId, duration)
             },
             onOpenAttachmentLink: { [weak self] url in
                 self?.onCardOpenLink?(cardId, url)

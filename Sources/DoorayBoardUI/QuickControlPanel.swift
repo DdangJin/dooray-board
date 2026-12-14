@@ -198,6 +198,77 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     private var persistentShellView: NSView?
     private var persistentSurfaceContainer: NSView?
     private var persistentSurfaceHost: NSView?
+    private var lastRenderKey: RenderKey?
+
+    private struct RenderKey: Equatable {
+        var settings: SettingsSnapshot
+        var watcherStatus: WatcherStatus
+        var displays: [DisplayDescriptor]
+        var resolvedDisplay: DisplayDescriptor?
+        var targetDisplayName: String
+        var highPriorityItems: [HighPriorityMenuItem]
+        var recentItems: [RecentNotificationMenuItem]
+        var dismissedHistory: [ChannelCard]
+        var snoozedCards: [SnoozedCard]
+        var recentTitles: [String]
+        var visibleCount: Int
+        var pausedArrivalCount: Int
+        var hasPinnedCards: Bool
+        var hasUnpinnedCards: Bool
+        var isSummarizerAvailable: Bool
+        var summarizerAvailability: SummarizerAvailability
+        var updateStatus: AppUpdateStatus
+        var loginItemState: LoginItemMenuState?
+        var appVersion: String
+        var pauseStatusText: String?
+        var snoozeRemainingMinutes: [Int]
+        var recentDrawerExpanded: Bool
+        var reduceMotion: Bool
+        var reduceTransparency: Bool
+        var increaseContrast: Bool
+        var anchorRect: NSRect
+        var visibleFrameOverride: NSRect?
+        var calendarId: Calendar.Identifier
+
+        init(
+            state: QuickControlState,
+            recentDrawerExpanded: Bool,
+            motion: AccessibilityMotionInput,
+            anchorRect: NSRect,
+            visibleFrameOverride: NSRect?
+        ) {
+            self.settings = state.settings
+            self.watcherStatus = state.watcherStatus
+            self.displays = state.displays
+            self.resolvedDisplay = state.resolvedDisplay
+            self.targetDisplayName = state.targetDisplayName
+            self.highPriorityItems = state.highPriorityItems
+            self.recentItems = state.recentItems
+            self.dismissedHistory = state.dismissedHistory
+            self.snoozedCards = state.snoozedCards
+            self.recentTitles = state.recentTitles
+            self.visibleCount = state.visibleCount
+            self.pausedArrivalCount = state.pausedArrivalCount
+            self.hasPinnedCards = state.hasPinnedCards
+            self.hasUnpinnedCards = state.hasUnpinnedCards
+            self.isSummarizerAvailable = state.isSummarizerAvailable
+            self.summarizerAvailability = state.summarizerAvailability
+            self.updateStatus = state.updateStatus
+            self.loginItemState = state.loginItemState
+            self.appVersion = state.appVersion
+            self.pauseStatusText = state.settings.pauseStatusText(at: state.now, calendar: state.calendar)
+            self.snoozeRemainingMinutes = state.snoozedCards.map {
+                max(0, Int(ceil($0.wakeAt.timeIntervalSince(state.now) / 60.0)))
+            }
+            self.recentDrawerExpanded = recentDrawerExpanded
+            self.reduceMotion = motion.reduceMotion
+            self.reduceTransparency = motion.reduceTransparency
+            self.increaseContrast = motion.increaseContrast
+            self.anchorRect = anchorRect
+            self.visibleFrameOverride = visibleFrameOverride
+            self.calendarId = state.calendar.identifier
+        }
+    }
     private var persistentBgTintView: NSView?
     private var persistentBodyContainer: NSView?
     private var lastSurfaceReduceTransparency: Bool?
@@ -211,6 +282,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     private var switchToCurrentDisplayButton: PillActionButton?
     private var highPriorityRows: [ClickableActionRow] = []
 
+    public private(set) var rebuildCountForTesting: Int = 0
     public var isPanelVisibleForTesting: Bool { isShown }
     public var isRecentDrawerExpandedForTesting: Bool { isRecentDrawerExpanded }
     public var toggleTileTitlesForTesting: [String] { toggleTiles.map(\.tileTitleText) }
@@ -297,6 +369,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         savedPanelScrollY = 0
         recentDrawerScrollView = nil
         panelFallbackScrollView = nil
+        lastRenderKey = nil
         guard isShown else { return }
         isShown = false
         orderOut(nil)
@@ -306,6 +379,20 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     // MARK: - Layout & Rendering
 
     private func rebuildAndPosition(state: QuickControlState) {
+        let motion = motionInputProvider()
+        let renderKey = RenderKey(
+            state: state,
+            recentDrawerExpanded: isRecentDrawerExpanded,
+            motion: motion,
+            anchorRect: currentAnchorRect,
+            visibleFrameOverride: currentVisibleFrameOverride
+        )
+        if lastRenderKey == renderKey {
+            return
+        }
+        lastRenderKey = renderKey
+        rebuildCountForTesting += 1
+
         if let sv = recentDrawerScrollView {
             savedRecentDrawerScrollY = sv.contentView.bounds.origin.y
         }
@@ -315,7 +402,6 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         recentDrawerScrollView = nil
         panelFallbackScrollView = nil
 
-        let motion = motionInputProvider()
         let width = QuickControlLayout.defaultPanelWidth
 
         toggleTiles.removeAll()
@@ -360,8 +446,10 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         rootStack.addArrangedSubview(buildQuickPauseRow(state: state))
         rootStack.addArrangedSubview(buildRecoveryRow(state: state))
 
+        var recentDrawerIndex: Int?
         if isRecentDrawerExpanded && !state.recentItems.isEmpty {
-            rootStack.addArrangedSubview(buildRecentDrawer(state: state, increaseContrast: motion.increaseContrast))
+            recentDrawerIndex = rootStack.arrangedSubviews.count
+            rootStack.addArrangedSubview(buildRecentDrawer(state: state, increaseContrast: motion.increaseContrast, inlineList: false))
         }
 
         let hasSecondaryUndo = (state.settings.displayMode == .dedicatedBoard && !state.dismissedHistory.isEmpty)
@@ -389,9 +477,19 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
         let targetVisible = resolvedVisibleFrame(for: currentAnchorRect)
         let maxAllowedHeight = max(260, floor(targetVisible.height - 24))
-        let clampedHeight = min(naturalHeight, maxAllowedHeight)
         let needsScrollFallback = naturalHeight > maxAllowedHeight
         isUsingScrollFallback = needsScrollFallback
+        if needsScrollFallback, let idx = recentDrawerIndex, idx < rootStack.arrangedSubviews.count {
+            let oldDrawer = rootStack.arrangedSubviews[idx]
+            rootStack.removeArrangedSubview(oldDrawer)
+            oldDrawer.removeFromSuperview()
+            let inlineDrawer = buildRecentDrawer(state: state, increaseContrast: motion.increaseContrast, inlineList: true)
+            rootStack.insertArrangedSubview(inlineDrawer, at: idx)
+            inlineDrawer.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
+            savedRecentDrawerScrollY = 0
+            recentDrawerScrollView = nil
+        }
+        let clampedHeight = min(naturalHeight, maxAllowedHeight)
 
         let panelSize = NSSize(width: width, height: clampedHeight)
         let usingNativeGlass: Bool = {
@@ -474,15 +572,15 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         }
 
         if usingNativeGlass {
-            // Preserve Liquid Glass depth on macOS 26+; apply crisp 1pt hairline border only.
+            // Preserve Liquid Glass depth on macOS 26+ without manual stroke over NSGlassEffectView.
             bgTint.layer?.backgroundColor = NSColor.clear.cgColor
-            bgTint.layer?.borderWidth = 1.0
-            bgTint.layer?.borderColor = NSColor.white.withAlphaComponent(motion.increaseContrast ? 0.34 : 0.18).cgColor
+            bgTint.layer?.borderWidth = 0
+            bgTint.layer?.borderColor = nil
             hasOpaqueBgTint = false
         } else {
             bgTint.layer?.backgroundColor = NSColor(
                 calibratedWhite: 0.07,
-                alpha: motion.reduceTransparency ? 0.96 : 0.76
+                alpha: motion.reduceTransparency ? 1.0 : 0.76
             ).cgColor
             bgTint.layer?.borderWidth = 1.0
             bgTint.layer?.borderColor = NSColor.white.withAlphaComponent(motion.increaseContrast ? 0.30 : 0.16).cgColor
@@ -1070,7 +1168,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         return row
     }
 
-    private func buildRecentDrawer(state: QuickControlState, increaseContrast: Bool) -> NSView {
+    private func buildRecentDrawer(state: QuickControlState, increaseContrast: Bool, inlineList: Bool = false) -> NSView {
         let container = NSView()
         container.translatesAutoresizingMaskIntoConstraints = false
         container.wantsLayer = true
@@ -1112,40 +1210,47 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             row.widthAnchor.constraint(equalTo: listStack.widthAnchor).isActive = true
         }
 
-        let scroll = NSScrollView()
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-        scroll.drawsBackground = false
-        scroll.hasVerticalScroller = entries.count > 5
-        scroll.autohidesScrollers = true
-        scroll.borderType = .noBorder
-
-        let docView = FlippedView(frame: NSRect(x: 0, y: 0, width: QuickControlLayout.defaultPanelWidth - 44, height: 100))
-        docView.translatesAutoresizingMaskIntoConstraints = false
-        docView.addSubview(listStack)
-        scroll.documentView = docView
-        NSLayoutConstraint.activate([
-            listStack.leadingAnchor.constraint(equalTo: docView.leadingAnchor),
-            listStack.trailingAnchor.constraint(equalTo: docView.trailingAnchor),
-            listStack.topAnchor.constraint(equalTo: docView.topAnchor),
-            listStack.bottomAnchor.constraint(equalTo: docView.bottomAnchor),
-            docView.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
-        ])
-        docView.layoutSubtreeIfNeeded()
-        let contentHeight = min(168, max(32, listStack.fittingSize.height))
-        let maxScrollY = max(0, listStack.fittingSize.height - contentHeight)
-        let clampedScrollY = max(0, min(savedRecentDrawerScrollY, maxScrollY))
-        scroll.contentView.scroll(to: NSPoint(x: 0, y: clampedScrollY))
-        scroll.reflectScrolledClipView(scroll.contentView)
-        recentDrawerScrollView = scroll
-
         let outer = NSStackView()
         outer.translatesAutoresizingMaskIntoConstraints = false
         outer.orientation = .vertical
         outer.alignment = .leading
         outer.spacing = 6
-        outer.addArrangedSubview(scroll)
-        scroll.widthAnchor.constraint(equalTo: outer.widthAnchor).isActive = true
-        scroll.heightAnchor.constraint(equalToConstant: contentHeight).isActive = true
+
+        if inlineList {
+            outer.addArrangedSubview(listStack)
+            listStack.widthAnchor.constraint(equalTo: outer.widthAnchor).isActive = true
+            recentDrawerScrollView = nil
+        } else {
+            let scroll = NSScrollView()
+            scroll.translatesAutoresizingMaskIntoConstraints = false
+            scroll.drawsBackground = false
+            scroll.hasVerticalScroller = entries.count > 5
+            scroll.autohidesScrollers = true
+            scroll.borderType = .noBorder
+
+            let docView = FlippedView(frame: NSRect(x: 0, y: 0, width: QuickControlLayout.defaultPanelWidth - 44, height: 100))
+            docView.translatesAutoresizingMaskIntoConstraints = false
+            docView.addSubview(listStack)
+            scroll.documentView = docView
+            NSLayoutConstraint.activate([
+                listStack.leadingAnchor.constraint(equalTo: docView.leadingAnchor),
+                listStack.trailingAnchor.constraint(equalTo: docView.trailingAnchor),
+                listStack.topAnchor.constraint(equalTo: docView.topAnchor),
+                listStack.bottomAnchor.constraint(equalTo: docView.bottomAnchor),
+                docView.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            ])
+            docView.layoutSubtreeIfNeeded()
+            let contentHeight = min(168, max(32, listStack.fittingSize.height))
+            let maxScrollY = max(0, listStack.fittingSize.height - contentHeight)
+            let clampedScrollY = max(0, min(savedRecentDrawerScrollY, maxScrollY))
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: clampedScrollY))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            recentDrawerScrollView = scroll
+
+            outer.addArrangedSubview(scroll)
+            scroll.widthAnchor.constraint(equalTo: outer.widthAnchor).isActive = true
+            scroll.heightAnchor.constraint(equalToConstant: contentHeight).isActive = true
+        }
 
         let disappearedCount = state.recentItems.filter { !$0.isCurrentlyVisible }.count
         if disappearedCount >= 2 {

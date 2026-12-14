@@ -10,6 +10,9 @@ public final class BoardStandbyView: NSView {
     private let subtitleLabel = NSTextField(labelWithString: "")
     private let summaryLabel = NSTextField(labelWithString: "")
     private let stack = NSStackView()
+    private var fdaButton: PillActionButton?
+    private var resumeButton: PillActionButton?
+    private var wakeAllButton: PillActionButton?
     private weak var actionButton: PillActionButton?
 
     private var centerXConstraint: NSLayoutConstraint!
@@ -93,90 +96,63 @@ public final class BoardStandbyView: NSView {
         dateLabel.stringValue = BoardFormatters.formatKoreanDate(now, calendar: calendar)
         dateLabel.font = NSFont.systemFont(ofSize: 18, weight: .regular)
 
-        self.currentWatcherStatus = watcherStatus
-        self.currentSnoozedCards = snoozedCards
-        self.currentSettings = settings
-        let isPaused = settings.isEffectivelyPaused(at: now, calendar: calendar)
-        let (statusMsg, statusColor) = Self.resolvedStatusTextAndColor(
-            watcherStatus: watcherStatus,
-            snoozedCards: snoozedCards,
-            settings: settings,
-            now: now,
-            calendar: calendar
-        )
-
-        subtitleLabel.stringValue = statusMsg
         subtitleLabel.font = NSFont.systemFont(ofSize: 15, weight: .medium)
-        subtitleLabel.textColor = statusColor
-
-        summaryLabel.stringValue = dailySummary ?? ""
         summaryLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
         summaryLabel.textColor = BoardColors.textWhite(alpha: 0.55)
-        summaryLabel.isHidden = (dailySummary ?? "").isEmpty
 
-        var stackViews: [NSView] = [iconView, clockLabel, dateLabel, subtitleLabel, summaryLabel]
-        if watcherStatus.isPermissionDenied {
-            let fdaButton = PillActionButton(
-                title: "전체 디스크 접근 권한 설정 열기",
-                leadingSymbol: "lock.shield.fill",
-                fontSize: 13,
-                iconSize: 13,
-                height: 34,
-                horizontalPadding: 14,
-                cornerRadius: 10,
-                baseAlpha: 0.22,
-                hoverAlpha: 0.34,
-                borderAlpha: 0.42,
-                toolTip: "시스템 설정 → 개인정보 보호 및 보안 → 전체 디스크 접근 권한 열기",
-                onTap: { [weak self] in
-                    self?.onOpenFullDiskAccess?()
-                }
-            )
-            stackViews.append(fdaButton)
-            actionButton = fdaButton
-        } else if isPaused {
-            let autoQuiet = settings.isQuietHoursActive(at: now, calendar: calendar)
-                || settings.isFocusSyncPauseActive(at: now)
-            let resumeButton = PillActionButton(
-                title: autoQuiet ? "1시간 알림 재개" : "알림 재개",
-                leadingSymbol: "play.fill",
-                fontSize: 13,
-                iconSize: 12,
-                height: 32,
-                horizontalPadding: 14,
-                cornerRadius: 10,
-                baseAlpha: 0.20,
-                hoverAlpha: 0.32,
-                borderAlpha: 0.38,
-                toolTip: "일시정지 해제 및 알림 감시 재개",
-                onTap: { [weak self] in
-                    self?.onTogglePause?()
-                }
-            )
-            stackViews.append(resumeButton)
-            actionButton = resumeButton
-        } else if !snoozedCards.isEmpty {
-            let wakeAllButton = PillActionButton(
-                title: "보류 알림 모두 지금 보기",
-                leadingSymbol: "clock.arrow.circlepath",
-                fontSize: 13,
-                iconSize: 12,
-                height: 32,
-                horizontalPadding: 14,
-                cornerRadius: 10,
-                baseAlpha: 0.20,
-                hoverAlpha: 0.32,
-                borderAlpha: 0.38,
-                toolTip: "임시 보류된 대화방 카드를 보드에 즉시 복귀시킵니다",
-                onTap: { [weak self] in
-                    self?.onWakeAllSnoozed?()
-                }
-            )
-            stackViews.append(wakeAllButton)
-            actionButton = wakeAllButton
-        }
+        let fda = PillActionButton(
+            title: "전체 디스크 접근 권한 설정 열기",
+            leadingSymbol: "lock.shield.fill",
+            fontSize: 13,
+            iconSize: 13,
+            height: 34,
+            horizontalPadding: 14,
+            cornerRadius: 10,
+            baseAlpha: 0.22,
+            hoverAlpha: 0.34,
+            borderAlpha: 0.42,
+            toolTip: "시스템 설정 → 개인정보 보호 및 보안 → 전체 디스크 접근 권한 열기",
+            onTap: { [weak self] in
+                self?.onOpenFullDiskAccess?()
+            }
+        )
+        let resume = PillActionButton(
+            title: "알림 재개",
+            leadingSymbol: "play.fill",
+            fontSize: 13,
+            iconSize: 12,
+            height: 32,
+            horizontalPadding: 14,
+            cornerRadius: 10,
+            baseAlpha: 0.20,
+            hoverAlpha: 0.32,
+            borderAlpha: 0.38,
+            toolTip: "일시정지 해제 및 알림 감시 재개",
+            onTap: { [weak self] in
+                self?.onTogglePause?()
+            }
+        )
+        let wakeAll = PillActionButton(
+            title: "보류 알림 모두 지금 보기",
+            leadingSymbol: "clock.arrow.circlepath",
+            fontSize: 13,
+            iconSize: 12,
+            height: 32,
+            horizontalPadding: 14,
+            cornerRadius: 10,
+            baseAlpha: 0.20,
+            hoverAlpha: 0.32,
+            borderAlpha: 0.38,
+            toolTip: "임시 보류된 대화방 카드를 보드에 즉시 복귀시킵니다",
+            onTap: { [weak self] in
+                self?.onWakeAllSnoozed?()
+            }
+        )
+        self.fdaButton = fda
+        self.resumeButton = resume
+        self.wakeAllButton = wakeAll
 
-        for view in stackViews {
+        for view in [iconView, clockLabel, dateLabel, subtitleLabel, summaryLabel] {
             stack.addArrangedSubview(view)
         }
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -186,14 +162,83 @@ public final class BoardStandbyView: NSView {
         stack.spacing = 8
         stack.setCustomSpacing(12, after: iconView)
         stack.setCustomSpacing(16, after: dateLabel)
-        if watcherStatus.isPermissionDenied || isPaused || !snoozedCards.isEmpty {
-            stack.setCustomSpacing(14, after: summaryLabel)
-        }
+        stack.setCustomSpacing(14, after: summaryLabel)
 
         addSubview(stack)
         centerXConstraint = stack.centerXAnchor.constraint(equalTo: centerXAnchor, constant: 0)
         centerYConstraint = stack.centerYAnchor.constraint(equalTo: centerYAnchor, constant: -6)
         NSLayoutConstraint.activate([centerXConstraint, centerYConstraint])
+
+        configure(
+            watcherStatus: watcherStatus,
+            snoozedCards: snoozedCards,
+            settings: settings,
+            dailySummary: dailySummary,
+            isDimStandby: isDimStandby,
+            pixelShiftOffset: pixelShiftOffset,
+            motionInput: motionInput,
+            now: now,
+            calendar: calendar
+        )
+    }
+
+    public func configure(
+        watcherStatus: WatcherStatus,
+        snoozedCards: [SnoozedCard],
+        settings: SettingsSnapshot,
+        dailySummary: String?,
+        isDimStandby: Bool,
+        pixelShiftOffset: DisplayPoint,
+        motionInput: AccessibilityMotionInput,
+        now: Date = Date(),
+        calendar: Calendar = .autoupdatingCurrent
+    ) {
+        self.currentWatcherStatus = watcherStatus
+        self.currentSnoozedCards = snoozedCards
+        self.currentSettings = settings
+
+        clockLabel.stringValue = BoardFormatters.formatTime(now, calendar: calendar)
+        dateLabel.stringValue = BoardFormatters.formatKoreanDate(now, calendar: calendar)
+
+        let isPaused = settings.isEffectivelyPaused(at: now, calendar: calendar)
+        let (statusMsg, statusColor) = Self.resolvedStatusTextAndColor(
+            watcherStatus: watcherStatus,
+            snoozedCards: snoozedCards,
+            settings: settings,
+            now: now,
+            calendar: calendar
+        )
+        subtitleLabel.stringValue = statusMsg
+        subtitleLabel.textColor = statusColor
+
+        summaryLabel.stringValue = dailySummary ?? ""
+        summaryLabel.isHidden = (dailySummary ?? "").isEmpty
+
+        let activeCTA: PillActionButton?
+        if watcherStatus.isPermissionDenied {
+            activeCTA = fdaButton
+        } else if isPaused {
+            let autoQuiet = settings.isQuietHoursActive(at: now, calendar: calendar)
+                || settings.isFocusSyncPauseActive(at: now)
+            resumeButton?.setTitle(autoQuiet ? "1시간 알림 재개" : "알림 재개")
+            activeCTA = resumeButton
+        } else if !snoozedCards.isEmpty {
+            activeCTA = wakeAllButton
+        } else {
+            activeCTA = nil
+        }
+        for candidate in [fdaButton, resumeButton, wakeAllButton].compactMap({ $0 }) {
+            if candidate === activeCTA {
+                if candidate.superview !== stack {
+                    stack.addArrangedSubview(candidate)
+                }
+                candidate.isHidden = false
+            } else if candidate.superview === stack {
+                stack.removeArrangedSubview(candidate)
+                candidate.removeFromSuperview()
+            }
+        }
+        actionButton = activeCTA
 
         applyDimAndShift(isDimStandby: isDimStandby, pixelShiftOffset: pixelShiftOffset, motionInput: motionInput)
     }

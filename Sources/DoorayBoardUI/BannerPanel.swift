@@ -47,6 +47,20 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var persistentSurfaceContainer: NSView?
     private var persistentContentHost: NSView?
     private var lastReduceTransparency: Bool?
+    private var persistentSurfaceIsNativeGlass = false
+    private var persistentTitleLabel: NSTextField?
+    private var persistentTimeLabel: NSTextField?
+    private var persistentBadgeBox: NSView?
+    private var persistentBadgeLabel: NSTextField?
+    private var persistentHeaderRow: NSStackView?
+    private var persistentSnoozeButton: PillActionButton?
+    private var persistentCloseButton: PillActionButton?
+    private var persistentSubtitleLabel: NSTextField?
+    private var persistentBodyLabel: NSTextField?
+    private var persistentAttBox: ClickableAttachmentBox?
+    private var persistentAttBar: NSView?
+    private var persistentAttTitleLabel: NSTextField?
+    private var persistentAttTextLabel: NSTextField?
     private var progressTrackView: BannerProgressTrackView?
     private var progressFillView: NSView?
     private var currentDuration: Double = 0
@@ -67,6 +81,14 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
     public var progressRemainingFractionForTesting: Double { pausedProgressFraction }
     public var progressFillAlphaForTesting: CGFloat { progressFillView?.alphaValue ?? 1.0 }
+    public private(set) var contentRebuildCountForTesting: Int = 0
+    public var titleLabelIdentifierForTesting: ObjectIdentifier? {
+        persistentTitleLabel.map(ObjectIdentifier.init)
+    }
+    public var attachmentTitleForTesting: String? {
+        guard let attBox = persistentAttBox, !attBox.isHidden else { return nil }
+        return persistentAttTitleLabel?.stringValue
+    }
     public var glassSurfaceIdentifierForTesting: ObjectIdentifier? {
         persistentSurfaceContainer.map { ObjectIdentifier($0) }
     }
@@ -240,7 +262,6 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
         progressTrackView.isHidden = false
         progressFillView.alphaValue = 1.0
-        contentView?.layoutSubtreeIfNeeded()
         progressTrackView.layoutSubtreeIfNeeded()
         progressFillView.layer?.removeAnimation(forKey: "countdownScale")
 
@@ -417,14 +438,12 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
         let container: NSView
         let contentHost: NSView
+        let isNativeGlass: Bool
         if let existingContainer = persistentSurfaceContainer,
            let existingHost = persistentContentHost,
            lastReduceTransparency == motionInput.reduceTransparency {
             existingContainer.frame = rootRect
             existingHost.frame = rootRect
-            for sub in existingHost.subviews {
-                sub.removeFromSuperview()
-            }
             #if canImport(FoundationModels)
             if #available(macOS 26.0, *), let glass = existingContainer as? NSGlassEffectView {
                 glass.tintColor = priorityTint
@@ -432,7 +451,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             #endif
             container = existingContainer
             contentHost = existingHost
+            isNativeGlass = persistentSurfaceIsNativeGlass
         } else {
+            contentRebuildCountForTesting += 1
             persistentSurfaceContainer?.removeFromSuperview()
             let surface = GlassSurfaceFactory.makeSurface(
                 frame: rootRect,
@@ -443,74 +464,82 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             )
             container = surface.container
             contentHost = surface.contentHost
-            container.wantsLayer = true
-            container.layer?.cornerRadius = 16
-            container.layer?.cornerCurve = .continuous
-            container.layer?.masksToBounds = true
+            let nativeGlass: Bool = {
+                #if canImport(FoundationModels)
+                if !motionInput.reduceTransparency, #available(macOS 26.0, *), container is NSGlassEffectView {
+                    return true
+                }
+                #endif
+                return false
+            }()
+            isNativeGlass = nativeGlass
+            persistentSurfaceIsNativeGlass = nativeGlass
+            if !nativeGlass {
+                container.wantsLayer = true
+                container.layer?.cornerRadius = 16
+                container.layer?.cornerCurve = .continuous
+                container.layer?.masksToBounds = true
+            }
             cardView.addSubview(container)
             persistentSurfaceContainer = container
             persistentContentHost = contentHost
             lastReduceTransparency = motionInput.reduceTransparency
-        }
 
-        switch notification.priority {
-        case .mention:
-            container.layer?.borderWidth = 1.6
-            container.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.85).cgColor
-        case .dm:
-            container.layer?.borderWidth = 1.4
-            container.layer?.borderColor = NSColor.systemBlue.withAlphaComponent(0.82).cgColor
-        case .group, .bot:
-            container.layer?.borderWidth = 1.0
-            container.layer?.borderColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.36 : 0.22).cgColor
-        }
+            let iconView = NSImageView()
+            iconView.translatesAutoresizingMaskIntoConstraints = false
+            iconView.image = BoardFormatters.doorayAppIcon(size: NSSize(width: 38, height: 38))
+            iconView.imageScaling = .scaleProportionallyUpOrDown
+            iconView.wantsLayer = true
+            iconView.layer?.cornerRadius = 9
+            iconView.layer?.masksToBounds = true
+            contentHost.addSubview(iconView)
 
-        let iconView = NSImageView()
-        iconView.translatesAutoresizingMaskIntoConstraints = false
-        iconView.image = BoardFormatters.doorayAppIcon(size: NSSize(width: 38, height: 38))
-        iconView.imageScaling = .scaleProportionallyUpOrDown
-        iconView.wantsLayer = true
-        iconView.layer?.cornerRadius = 9
-        iconView.layer?.masksToBounds = true
-        contentHost.addSubview(iconView)
+            let badgeBox = NSView()
+            badgeBox.translatesAutoresizingMaskIntoConstraints = false
+            badgeBox.wantsLayer = true
+            badgeBox.layer?.cornerRadius = 5
+            let badgeLbl = NSTextField(labelWithString: "")
+            badgeLbl.translatesAutoresizingMaskIntoConstraints = false
+            badgeLbl.textColor = BoardColors.textPrimary
+            badgeLbl.setContentHuggingPriority(.required, for: .horizontal)
+            badgeLbl.setContentCompressionResistancePriority(.required, for: .horizontal)
+            badgeBox.addSubview(badgeLbl)
+            NSLayoutConstraint.activate([
+                badgeLbl.leadingAnchor.constraint(equalTo: badgeBox.leadingAnchor, constant: 5),
+                badgeLbl.trailingAnchor.constraint(equalTo: badgeBox.trailingAnchor, constant: -5),
+                badgeLbl.topAnchor.constraint(equalTo: badgeBox.topAnchor, constant: 1.5),
+                badgeLbl.bottomAnchor.constraint(equalTo: badgeBox.bottomAnchor, constant: -1.5),
+            ])
+            badgeBox.setContentHuggingPriority(.required, for: .horizontal)
+            badgeBox.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let titleLabel = NSTextField(labelWithString: notification.title)
-        titleLabel.font = NSFont.systemFont(ofSize: round(14 * mult), weight: .semibold)
-        titleLabel.textColor = BoardColors.textPrimary
-        titleLabel.lineBreakMode = .byTruncatingTail
-        titleLabel.maximumNumberOfLines = 1
-        titleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let titleLabel = NSTextField(labelWithString: "")
+            titleLabel.textColor = BoardColors.textPrimary
+            titleLabel.lineBreakMode = .byTruncatingTail
+            titleLabel.maximumNumberOfLines = 1
+            titleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let timeText = notification.isTest
-            ? "테스트"
-            : BoardFormatters.formatTime(notification.deliveredDate, calendar: .autoupdatingCurrent)
-        let timeLabel = NSTextField(labelWithString: timeText)
-        timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: round(11 * mult), weight: .regular)
-        timeLabel.textColor = BoardColors.textWhite(alpha: 0.65)
-        timeLabel.toolTip = BoardFormatters.formatFullDateTime(notification.deliveredDate, calendar: .autoupdatingCurrent)
-        timeLabel.setContentHuggingPriority(.required, for: .horizontal)
-        timeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+            let timeLabel = NSTextField(labelWithString: "")
+            timeLabel.textColor = BoardColors.textWhite(alpha: 0.65)
+            timeLabel.setContentHuggingPriority(.required, for: .horizontal)
+            timeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let bannerCopyButton = PillActionButton(
-            leadingSymbol: "doc.on.doc",
-            iconSize: 9.5,
-            height: 20,
-            horizontalPadding: 5,
-            cornerRadius: 10,
-            baseAlpha: 0.12,
-            hoverAlpha: 0.24,
-            borderAlpha: 0.18,
-            toolTip: notification.attachment?.validLinkURL != nil ? "첨부 링크 복사" : "메시지 복사",
-            onTap: { [weak self] in
-                guard let self, !self.isClosing else { return }
-                self.copyNotificationPayload()
-            }
-        )
-        self.copyButton = bannerCopyButton
-
-        var actionBtns: [PillActionButton] = [bannerCopyButton]
-        if onSnoozeRequested != nil {
+            let bannerCopyButton = PillActionButton(
+                leadingSymbol: "doc.on.doc",
+                iconSize: 9.5,
+                height: 20,
+                horizontalPadding: 5,
+                cornerRadius: 10,
+                baseAlpha: 0.12,
+                hoverAlpha: 0.24,
+                borderAlpha: 0.18,
+                toolTip: "메시지 복사",
+                onTap: { [weak self] in
+                    guard let self, !self.isClosing else { return }
+                    self.copyNotificationPayload()
+                }
+            )
             let bannerSnoozeButton = PillActionButton(
                 leadingSymbol: "clock",
                 iconSize: 9.5,
@@ -526,148 +555,67 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                     self.onSnoozeRequested?(self)
                 }
             )
-            actionBtns.append(bannerSnoozeButton)
-        }
+            let closeButton = PillActionButton(
+                leadingSymbol: "xmark",
+                iconSize: 9.5,
+                height: 20,
+                horizontalPadding: 5,
+                cornerRadius: 10,
+                baseAlpha: 0.12,
+                hoverAlpha: 0.24,
+                borderAlpha: 0.18,
+                toolTip: "배너 닫기",
+                onTap: { [weak self] in
+                    guard let self, !self.isClosing else { return }
+                    self.onDismissRequested?(self)
+                }
+            )
 
-        let closeButton = PillActionButton(
-            leadingSymbol: "xmark",
-            iconSize: 9.5,
-            height: 20,
-            horizontalPadding: 5,
-            cornerRadius: 10,
-            baseAlpha: 0.12,
-            hoverAlpha: 0.24,
-            borderAlpha: 0.18,
-            toolTip: "배너 닫기",
-            onTap: { [weak self] in
-                guard let self, !self.isClosing else { return }
-                self.onDismissRequested?(self)
-            }
-        )
-        actionBtns.append(closeButton)
-        cardView.actionButtons = actionBtns
+            let headerRow = NSStackView(views: [badgeBox, titleLabel, timeLabel, bannerCopyButton, bannerSnoozeButton, closeButton])
+            headerRow.orientation = .horizontal
+            headerRow.alignment = .centerY
+            headerRow.distribution = .fill
+            headerRow.spacing = 6
+            headerRow.detachesHiddenViews = true
 
-        var headerViews: [NSView] = []
-        if notification.priority.isHighPriority, let badgeText = notification.priority.badgeText {
-            let badgeBox = NSView()
-            badgeBox.translatesAutoresizingMaskIntoConstraints = false
-            badgeBox.wantsLayer = true
-            badgeBox.layer?.cornerRadius = 5
-            badgeBox.layer?.backgroundColor = (notification.priority == .mention ? NSColor.systemOrange : NSColor.systemBlue).cgColor
-            let badgeLbl = NSTextField(labelWithString: badgeText)
-            badgeLbl.translatesAutoresizingMaskIntoConstraints = false
-            badgeLbl.font = NSFont.systemFont(ofSize: round(9.5 * mult), weight: .bold)
-            badgeLbl.textColor = BoardColors.textPrimary
-            badgeLbl.setContentHuggingPriority(.required, for: .horizontal)
-            badgeLbl.setContentCompressionResistancePriority(.required, for: .horizontal)
-            badgeBox.addSubview(badgeLbl)
-            NSLayoutConstraint.activate([
-                badgeLbl.leadingAnchor.constraint(equalTo: badgeBox.leadingAnchor, constant: 5),
-                badgeLbl.trailingAnchor.constraint(equalTo: badgeBox.trailingAnchor, constant: -5),
-                badgeLbl.topAnchor.constraint(equalTo: badgeBox.topAnchor, constant: 1.5),
-                badgeLbl.bottomAnchor.constraint(equalTo: badgeBox.bottomAnchor, constant: -1.5),
-            ])
-            badgeBox.setContentHuggingPriority(.required, for: .horizontal)
-            badgeBox.setContentCompressionResistancePriority(.required, for: .horizontal)
-            headerViews.append(badgeBox)
-        }
-        headerViews.append(contentsOf: [titleLabel, timeLabel] + actionBtns)
-
-        let headerRow = NSStackView(views: headerViews)
-        headerRow.orientation = .horizontal
-        headerRow.alignment = .centerY
-        headerRow.distribution = .fill
-        headerRow.spacing = 6
-
-        var stackViews: [NSView] = [headerRow]
-
-        if let subtitle = notification.subtitle, !subtitle.isEmpty {
-            let subtitleLabel = NSTextField(labelWithString: subtitle)
-            subtitleLabel.font = NSFont.systemFont(ofSize: round(12 * mult), weight: .medium)
+            let subtitleLabel = NSTextField(labelWithString: "")
             subtitleLabel.textColor = BoardColors.textWhite(alpha: 0.68)
             subtitleLabel.lineBreakMode = .byTruncatingTail
             subtitleLabel.maximumNumberOfLines = 1
             subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            stackViews.append(subtitleLabel)
-        }
 
-        let hasBannerBody = !notification.cleanBody.isEmpty || !(notification.sender ?? "").isEmpty
-        if hasBannerBody {
             let bodyLabel = NSTextField(wrappingLabelWithString: "")
-            let bodyFont = NSFont.systemFont(ofSize: round(13 * mult), weight: .regular)
-            let bodyColor = BoardColors.textWhite(alpha: 0.92)
-            let attrBody = NSMutableAttributedString()
-            if let sender = notification.sender, !sender.isEmpty {
-                let senderColor = BoardColors.senderColor(priority: notification.priority, isPrimary: true)
-                let senderText = notification.cleanBody.isEmpty ? sender : "\(sender): "
-                attrBody.append(NSAttributedString(string: senderText, attributes: [
-                    .font: NSFont.systemFont(ofSize: round(13 * mult), weight: .semibold),
-                    .foregroundColor: senderColor,
-                ]))
-            }
-            if !notification.cleanBody.isEmpty {
-                attrBody.append(mentionBuilder.attributedString(
-                    text: notification.cleanBody,
-                    baseFont: bodyFont,
-                    baseColor: bodyColor
-                ))
-            }
-            bodyLabel.attributedStringValue = attrBody
             bodyLabel.usesSingleLineMode = false
             bodyLabel.lineBreakMode = .byTruncatingTail
             bodyLabel.maximumNumberOfLines = 3
             bodyLabel.isSelectable = false
             bodyLabel.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-            stackViews.append(bodyLabel)
-        }
 
-        if let att = notification.attachment, att.hasContent {
             let attBox = ClickableAttachmentBox(isPrimary: true)
             attBox.layer?.cornerRadius = 6
-
-            let linkURL = att.validLinkURL
-
             let bar = NSView()
             bar.translatesAutoresizingMaskIntoConstraints = false
             bar.wantsLayer = true
-            bar.layer?.backgroundColor = BoardColors.doorayAccent(from: att.colorHex).cgColor
             attBox.addSubview(bar)
 
-            var attViews: [NSView] = []
-            if let displayAttTitle = BannerPanel.formattedAttachmentTitle(for: att, linkURL: linkURL) {
-                let lbl = NSTextField(labelWithString: "")
-                let titleFont = NSFont.systemFont(ofSize: round(12 * mult), weight: .semibold)
-                lbl.attributedStringValue = mentionBuilder.attributedString(
-                    text: displayAttTitle,
-                    baseFont: titleFont,
-                    baseColor: BoardColors.attachmentTitle(isPrimary: true)
-                )
-                lbl.lineBreakMode = .byTruncatingTail
-                lbl.maximumNumberOfLines = 1
-                lbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-                attViews.append(lbl)
-            }
-            if let attText = att.text, !attText.isEmpty {
-                let lbl = NSTextField(wrappingLabelWithString: "")
-                let textFont = NSFont.systemFont(ofSize: round(11.5 * mult), weight: .regular)
-                lbl.attributedStringValue = mentionBuilder.attributedString(
-                    text: attText,
-                    baseFont: textFont,
-                    baseColor: BoardColors.textWhite(alpha: 0.84)
-                )
-                lbl.usesSingleLineMode = false
-                lbl.lineBreakMode = .byTruncatingTail
-                lbl.maximumNumberOfLines = 2
-                lbl.isSelectable = false
-                lbl.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-                attViews.append(lbl)
-            }
+            let attTitleLbl = NSTextField(labelWithString: "")
+            attTitleLbl.lineBreakMode = .byTruncatingTail
+            attTitleLbl.maximumNumberOfLines = 1
+            attTitleLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-            let attStack = NSStackView(views: attViews)
+            let attTextLbl = NSTextField(wrappingLabelWithString: "")
+            attTextLbl.usesSingleLineMode = false
+            attTextLbl.lineBreakMode = .byTruncatingTail
+            attTextLbl.maximumNumberOfLines = 2
+            attTextLbl.isSelectable = false
+            attTextLbl.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+
+            let attStack = NSStackView(views: [attTitleLbl, attTextLbl])
             attStack.translatesAutoresizingMaskIntoConstraints = false
             attStack.orientation = .vertical
             attStack.alignment = .leading
             attStack.spacing = 2
+            attStack.detachesHiddenViews = true
             attBox.addSubview(attStack)
 
             NSLayoutConstraint.activate([
@@ -680,74 +628,223 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 attStack.trailingAnchor.constraint(equalTo: attBox.trailingAnchor, constant: -8),
                 attStack.topAnchor.constraint(equalTo: attBox.topAnchor, constant: 5),
                 attStack.bottomAnchor.constraint(equalTo: attBox.bottomAnchor, constant: -5),
+
+                attTitleLbl.widthAnchor.constraint(equalTo: attStack.widthAnchor),
+                attTextLbl.widthAnchor.constraint(equalTo: attStack.widthAnchor),
             ])
 
-            for sub in attViews {
-                sub.widthAnchor.constraint(equalTo: attStack.widthAnchor).isActive = true
-            }
+            let textStack = NSStackView(views: [headerRow, subtitleLabel, bodyLabel, attBox])
+            textStack.translatesAutoresizingMaskIntoConstraints = false
+            textStack.orientation = .vertical
+            textStack.alignment = .leading
+            textStack.spacing = 3
+            textStack.detachesHiddenViews = true
+            contentHost.addSubview(textStack)
 
-            var attParts: [String] = []
-            if let attTitle = att.title, !attTitle.isEmpty { attParts.append(attTitle) }
-            if let attText = att.text, !attText.isEmpty { attParts.append(attText) }
-            if linkURL != nil { attParts.append("링크 열기") }
-            if !attParts.isEmpty {
-                attBox.accessibilitySummary = attParts.joined(separator: ", ")
+            let pTrack = BannerProgressTrackView()
+            pTrack.translatesAutoresizingMaskIntoConstraints = false
+            pTrack.layer?.backgroundColor = BoardColors.textWhite(alpha: 0.08).cgColor
+            contentHost.addSubview(pTrack)
+            self.progressTrackView = pTrack
+            self.progressFillView = pTrack.fillView
+
+            NSLayoutConstraint.activate([
+                iconView.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor, constant: 14),
+                iconView.topAnchor.constraint(equalTo: contentHost.topAnchor, constant: 14),
+                iconView.widthAnchor.constraint(equalToConstant: 38),
+                iconView.heightAnchor.constraint(equalToConstant: 38),
+
+                textStack.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 12),
+                textStack.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor, constant: -14),
+                textStack.topAnchor.constraint(equalTo: contentHost.topAnchor, constant: 12),
+                textStack.bottomAnchor.constraint(lessThanOrEqualTo: contentHost.bottomAnchor, constant: -12),
+                headerRow.widthAnchor.constraint(equalTo: textStack.widthAnchor),
+                subtitleLabel.widthAnchor.constraint(equalTo: textStack.widthAnchor),
+                bodyLabel.widthAnchor.constraint(equalTo: textStack.widthAnchor),
+                attBox.widthAnchor.constraint(equalTo: textStack.widthAnchor),
+
+                pTrack.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
+                pTrack.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
+                pTrack.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor),
+                pTrack.heightAnchor.constraint(equalToConstant: 2),
+            ])
+
+            self.copyButton = bannerCopyButton
+            self.persistentHeaderRow = headerRow
+            self.persistentSnoozeButton = bannerSnoozeButton
+            self.persistentCloseButton = closeButton
+            self.persistentBadgeBox = badgeBox
+            self.persistentBadgeLabel = badgeLbl
+            self.persistentTitleLabel = titleLabel
+            self.persistentTimeLabel = timeLabel
+            self.persistentSubtitleLabel = subtitleLabel
+            self.persistentBodyLabel = bodyLabel
+            self.persistentAttBox = attBox
+            self.persistentAttBar = bar
+            self.persistentAttTitleLabel = attTitleLbl
+            self.persistentAttTextLabel = attTextLbl
+        }
+
+        if !isNativeGlass {
+            switch notification.priority {
+            case .mention:
+                container.layer?.borderWidth = 1.6
+                container.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.85).cgColor
+            case .dm:
+                container.layer?.borderWidth = 1.4
+                container.layer?.borderColor = NSColor.systemBlue.withAlphaComponent(0.82).cgColor
+            case .group, .bot:
+                container.layer?.borderWidth = 1.0
+                container.layer?.borderColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.36 : 0.22).cgColor
             }
-            if let linkURL {
-                attBox.toolTip = "클릭하여 브라우저에서 열기: \(linkURL.absoluteString)"
-                attBox.onTap = { [weak self] in
-                    guard let self, !self.isClosing else { return }
-                    self.onOpenAttachmentLinkRequested?(self, linkURL)
+        }
+
+        if let titleLabel = persistentTitleLabel {
+            titleLabel.stringValue = notification.title
+            titleLabel.font = NSFont.systemFont(ofSize: round(14 * mult), weight: .semibold)
+        }
+        if let timeLabel = persistentTimeLabel {
+            timeLabel.stringValue = notification.isTest
+                ? "테스트"
+                : BoardFormatters.formatTime(notification.deliveredDate, calendar: .autoupdatingCurrent)
+            timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: round(11 * mult), weight: .regular)
+            timeLabel.toolTip = BoardFormatters.formatFullDateTime(notification.deliveredDate, calendar: .autoupdatingCurrent)
+        }
+        if let copyButton {
+            copyButton.toolTip = notification.attachment?.validLinkURL != nil ? "첨부 링크 복사" : "메시지 복사"
+        }
+        var actionBtns: [PillActionButton] = []
+        if let copyButton { actionBtns.append(copyButton) }
+        if let persistentSnoozeButton, let headerRow = persistentHeaderRow {
+            if onSnoozeRequested != nil {
+                if persistentSnoozeButton.superview !== headerRow {
+                    let closeIdx = persistentCloseButton.flatMap { headerRow.arrangedSubviews.firstIndex(of: $0) } ?? headerRow.arrangedSubviews.count
+                    headerRow.insertArrangedSubview(persistentSnoozeButton, at: closeIdx)
                 }
-                cardView.attachmentBoxes.append(attBox)
+                persistentSnoozeButton.isHidden = false
+                actionBtns.append(persistentSnoozeButton)
+            } else if persistentSnoozeButton.superview === headerRow {
+                headerRow.removeArrangedSubview(persistentSnoozeButton)
+                persistentSnoozeButton.removeFromSuperview()
             }
-            stackViews.append(attBox)
+        }
+        if let persistentCloseButton { actionBtns.append(persistentCloseButton) }
+        cardView.actionButtons = actionBtns
+
+        if let badgeBox = persistentBadgeBox, let badgeLbl = persistentBadgeLabel {
+            if notification.priority.isHighPriority, let badgeText = notification.priority.badgeText {
+                badgeBox.isHidden = false
+                badgeBox.layer?.backgroundColor = (notification.priority == .mention ? NSColor.systemOrange : NSColor.systemBlue).cgColor
+                badgeLbl.stringValue = badgeText
+                badgeLbl.font = NSFont.systemFont(ofSize: round(9.5 * mult), weight: .bold)
+            } else {
+                badgeBox.isHidden = true
+            }
         }
 
-        let textStack = NSStackView(views: stackViews)
-        textStack.translatesAutoresizingMaskIntoConstraints = false
-        textStack.orientation = .vertical
-        textStack.alignment = .leading
-        textStack.spacing = 3
-        contentHost.addSubview(textStack)
-
-        let pTrack = BannerProgressTrackView()
-        pTrack.translatesAutoresizingMaskIntoConstraints = false
-        pTrack.layer?.backgroundColor = BoardColors.textWhite(alpha: 0.08).cgColor
-        pTrack.isHidden = (settings.toastDuration <= 0)
-        contentHost.addSubview(pTrack)
-        self.progressTrackView = pTrack
-
-        let pFill = pTrack.fillView
-        let fillColor: NSColor
-        switch notification.priority {
-        case .mention: fillColor = .systemOrange
-        case .dm: fillColor = .systemBlue
-        case .group, .bot: fillColor = BoardColors.textWhite(alpha: 0.45)
+        if let subtitleLabel = persistentSubtitleLabel {
+            if let subtitle = notification.subtitle, !subtitle.isEmpty {
+                subtitleLabel.isHidden = false
+                subtitleLabel.stringValue = subtitle
+                subtitleLabel.font = NSFont.systemFont(ofSize: round(12 * mult), weight: .medium)
+            } else {
+                subtitleLabel.isHidden = true
+            }
         }
-        pFill.layer?.backgroundColor = fillColor.cgColor
-        self.progressFillView = pFill
 
-        NSLayoutConstraint.activate([
-            iconView.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor, constant: 14),
-            iconView.topAnchor.constraint(equalTo: contentHost.topAnchor, constant: 14),
-            iconView.widthAnchor.constraint(equalToConstant: 38),
-            iconView.heightAnchor.constraint(equalToConstant: 38),
+        let hasBannerBody = !notification.cleanBody.isEmpty || !(notification.sender ?? "").isEmpty
+        if let bodyLabel = persistentBodyLabel {
+            if hasBannerBody {
+                bodyLabel.isHidden = false
+                let bodyFont = NSFont.systemFont(ofSize: round(13 * mult), weight: .regular)
+                let bodyColor = BoardColors.textWhite(alpha: 0.92)
+                let attrBody = NSMutableAttributedString()
+                if let sender = notification.sender, !sender.isEmpty {
+                    let senderColor = BoardColors.senderColor(priority: notification.priority, isPrimary: true)
+                    let senderText = notification.cleanBody.isEmpty ? sender : "\(sender): "
+                    attrBody.append(NSAttributedString(string: senderText, attributes: [
+                        .font: NSFont.systemFont(ofSize: round(13 * mult), weight: .semibold),
+                        .foregroundColor: senderColor,
+                    ]))
+                }
+                if !notification.cleanBody.isEmpty {
+                    attrBody.append(mentionBuilder.attributedString(
+                        text: notification.cleanBody,
+                        baseFont: bodyFont,
+                        baseColor: bodyColor
+                    ))
+                }
+                bodyLabel.attributedStringValue = attrBody
+            } else {
+                bodyLabel.isHidden = true
+            }
+        }
 
-            textStack.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 12),
-            textStack.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor, constant: -14),
-            textStack.topAnchor.constraint(equalTo: contentHost.topAnchor, constant: 12),
-            textStack.bottomAnchor.constraint(lessThanOrEqualTo: contentHost.bottomAnchor, constant: -12),
-            headerRow.widthAnchor.constraint(equalTo: textStack.widthAnchor),
+        if let attBox = persistentAttBox,
+           let bar = persistentAttBar,
+           let attTitleLbl = persistentAttTitleLabel,
+           let attTextLbl = persistentAttTextLabel {
+            if let att = notification.attachment, att.hasContent {
+                attBox.isHidden = false
+                bar.layer?.backgroundColor = BoardColors.doorayAccent(from: att.colorHex).cgColor
+                let linkURL = att.validLinkURL
+                if let displayAttTitle = BannerPanel.formattedAttachmentTitle(for: att, linkURL: linkURL) {
+                    attTitleLbl.isHidden = false
+                    let titleFont = NSFont.systemFont(ofSize: round(12 * mult), weight: .semibold)
+                    attTitleLbl.attributedStringValue = mentionBuilder.attributedString(
+                        text: displayAttTitle,
+                        baseFont: titleFont,
+                        baseColor: BoardColors.attachmentTitle(isPrimary: true)
+                    )
+                } else {
+                    attTitleLbl.isHidden = true
+                }
+                if let attText = att.text, !attText.isEmpty {
+                    attTextLbl.isHidden = false
+                    let textFont = NSFont.systemFont(ofSize: round(11.5 * mult), weight: .regular)
+                    attTextLbl.attributedStringValue = mentionBuilder.attributedString(
+                        text: attText,
+                        baseFont: textFont,
+                        baseColor: BoardColors.textWhite(alpha: 0.84)
+                    )
+                } else {
+                    attTextLbl.isHidden = true
+                }
 
-            pTrack.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
-            pTrack.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
-            pTrack.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor),
-            pTrack.heightAnchor.constraint(equalToConstant: 2),
-        ])
+                var attParts: [String] = []
+                if let attTitle = att.title, !attTitle.isEmpty { attParts.append(attTitle) }
+                if let attText = att.text, !attText.isEmpty { attParts.append(attText) }
+                if linkURL != nil { attParts.append("링크 열기") }
+                attBox.accessibilitySummary = attParts.isEmpty ? nil : attParts.joined(separator: ", ")
 
-        for sub in stackViews where sub !== headerRow && sub !== stackViews.first {
-            sub.widthAnchor.constraint(equalTo: textStack.widthAnchor).isActive = true
+                if let linkURL {
+                    attBox.toolTip = "클릭하여 브라우저에서 열기: \(linkURL.absoluteString)"
+                    attBox.onTap = { [weak self] in
+                        guard let self, !self.isClosing else { return }
+                        self.onOpenAttachmentLinkRequested?(self, linkURL)
+                    }
+                    cardView.attachmentBoxes.append(attBox)
+                } else {
+                    attBox.toolTip = nil
+                    attBox.onTap = nil
+                }
+            } else {
+                attBox.isHidden = true
+                attBox.onTap = nil
+                attBox.toolTip = nil
+                attBox.accessibilitySummary = nil
+            }
+        }
+
+        if let pTrack = progressTrackView, let pFill = progressFillView {
+            pTrack.isHidden = (settings.toastDuration <= 0)
+            let fillColor: NSColor
+            switch notification.priority {
+            case .mention: fillColor = .systemOrange
+            case .dm: fillColor = .systemBlue
+            case .group, .bot: fillColor = BoardColors.textWhite(alpha: 0.45)
+            }
+            pFill.layer?.backgroundColor = fillColor.cgColor
         }
 
         if self.contentView !== cardView {

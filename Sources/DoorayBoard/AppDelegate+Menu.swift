@@ -18,6 +18,16 @@ extension AppDelegate {
             availableUpdateVersion = nil
         }
         let snapshot = engine.snapshot
+        let topUnreadTitles: [String]
+        let highestPrio: PriorityTier?
+        if snapshot.displayMode == .dedicatedBoard {
+            topUnreadTitles = snapshot.cards.prefix(2).map(\.title)
+            highestPrio = snapshot.cards.map(\.highestPriority).min()
+        } else {
+            let items = engine.activeHighPriorityItems
+            topUnreadTitles = items.prefix(2).map(\.title)
+            highestPrio = items.map(\.priority).min()
+        }
         let viewState = StatusIconPresenter.build(
             settings: settingsStore.load(),
             watcherStatus: snapshot.watcherStatus,
@@ -26,18 +36,36 @@ extension AppDelegate {
             pausedArrivalCount: snapshot.pausedArrivalCount,
             now: clock.now(),
             calendar: calendar.calendar,
-            availableUpdateVersion: availableUpdateVersion
+            availableUpdateVersion: availableUpdateVersion,
+            highestPriority: highestPrio,
+            topUnreadTitles: topUnreadTitles
         )
 
-        if let image = NSImage(systemSymbolName: viewState.symbolName, accessibilityDescription: viewState.tooltip) {
-            image.isTemplate = true
-            button.image = image
-            button.title = viewState.countTitle
-            button.imagePosition = viewState.countTitle.isEmpty ? .imageOnly : .imageLeading
-        } else {
-            button.title = viewState.countTitle.isEmpty ? "D" : "D\(viewState.countTitle)"
+        if viewState != lastStatusIconViewState {
+            lastStatusIconViewState = viewState
+            if let baseImage = NSImage(systemSymbolName: viewState.symbolName, accessibilityDescription: viewState.tooltip) {
+                switch viewState.badgeTint {
+                case .mention:
+                    let cfg = NSImage.SymbolConfiguration(paletteColors: [.systemOrange, .labelColor])
+                    let img = baseImage.withSymbolConfiguration(cfg) ?? baseImage
+                    img.isTemplate = false
+                    button.image = img
+                case .dm:
+                    let cfg = NSImage.SymbolConfiguration(paletteColors: [.systemBlue, .labelColor])
+                    let img = baseImage.withSymbolConfiguration(cfg) ?? baseImage
+                    img.isTemplate = false
+                    button.image = img
+                case .neutral:
+                    baseImage.isTemplate = true
+                    button.image = baseImage
+                }
+                button.title = viewState.countTitle
+                button.imagePosition = viewState.countTitle.isEmpty ? .imageOnly : .imageLeading
+            } else {
+                button.title = viewState.countTitle.isEmpty ? "D" : "D\(viewState.countTitle)"
+            }
+            button.toolTip = viewState.tooltip
         }
-        button.toolTip = viewState.tooltip
         if !isInsideControlAction {
             refreshControlSurfacesIfVisible()
         }

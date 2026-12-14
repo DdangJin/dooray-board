@@ -182,6 +182,27 @@ final class WorkItemBox: @unchecked Sendable {
 
 @MainActor
 public enum GlassSurfaceFactory {
+    public static func makeContainer(
+        frame: NSRect,
+        spacing: CGFloat = 0,
+        reduceTransparency: Bool
+    ) -> (container: NSView, contentHost: NSView) {
+        #if canImport(FoundationModels)
+        if !reduceTransparency, #available(macOS 26.0, *) {
+            let group = NSGlassEffectContainerView(frame: frame)
+            group.autoresizingMask = [.width, .height]
+            group.spacing = spacing
+            let contentHost = NSView(frame: NSRect(origin: .zero, size: frame.size))
+            contentHost.autoresizingMask = [.width, .height]
+            group.contentView = contentHost
+            return (group, contentHost)
+        }
+        #endif
+        let view = NSView(frame: frame)
+        view.autoresizingMask = [.width, .height]
+        return (view, view)
+    }
+
     public static func makeSurface(
         frame: NSRect,
         cornerRadius: CGFloat,
@@ -212,7 +233,7 @@ public enum GlassSurfaceFactory {
         effectView.layer?.cornerRadius = cornerRadius
         effectView.layer?.masksToBounds = true
         if reduceTransparency {
-            effectView.layer?.backgroundColor = NSColor(calibratedWhite: 0.11, alpha: 0.96).cgColor
+            effectView.layer?.backgroundColor = NSColor(calibratedWhite: 0.11, alpha: 1.0).cgColor
         }
         return (effectView, effectView)
     }
