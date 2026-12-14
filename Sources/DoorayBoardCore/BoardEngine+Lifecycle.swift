@@ -24,17 +24,34 @@ extension BoardEngine {
 
     @discardableResult
     public func activateCard(cardId: UUID, optionPressed: Bool = false) -> [BoardEffect] {
-        lock.lock()
-        defer { lock.unlock() }
-        return activateCardLocked(cardId: cardId, optionPressed: optionPressed)
+        let context = prepareActivationContext(cardId: cardId)
+        guard let context else { return [] }
+        return completeActivation(context: context, optionPressed: optionPressed)
     }
 
-    func activateCardLocked(cardId: UUID, optionPressed: Bool) -> [BoardEffect] {
+    private struct ActivationContext {
+        let cardTitle: String
+        let navChannelId: String?
+        let directChannelId: String?
+        let memberId: String?
+        let settings: SettingsSnapshot
+        let dismissedBannerId: UUID?
+        let boardCardsMutated: Bool
+        let cancelledEffects: [BoardEffect]
+        let visibleCountAfter: Int
+        let snapshotAfter: BoardSnapshot
+    }
+
+    private func prepareActivationContext(cardId: UUID) -> ActivationContext? {
+        lock.lock()
+        defer { lock.unlock() }
+
         let settings = settingsStore.load()
         var channelId: String?
         let cardTitle: String
         var dismissedBanner = false
         var boardCardsMutated = false
+        var preEffects: [BoardEffect] = []
 
         if let cardIdx = _snapshot.cards.firstIndex(where: { $0.id == cardId }) {
             cardTitle = _snapshot.cards[cardIdx].title
@@ -50,8 +67,8 @@ extension BoardEngine {
                 for j in _snapshot.cards[cardIdx].messages.indices where _snapshot.cards[cardIdx].messages[j].channelId == nil {
                     _snapshot.cards[cardIdx].messages[j].channelId = resolved
                 }
-                mergeCardsWithSameChannelIdLocked()
-                sortAndCapCardsLocked()
+                mergeCardsWithSameChannelIdLocked(to: &preEffects)
+                sortAndCapCardsLocked(effects: &preEffects)
                 boardCardsMutated = (_snapshot.cards.count != beforeCount) || (_snapshot.cards.map(\.id) != beforeIds)
             }
         } else if let bIdx = bannerNotifications.firstIndex(where: { $0.id == cardId }) {
@@ -61,7 +78,7 @@ extension BoardEngine {
             recordHandledMessagesLocked([banner])
             dismissedBanner = true
         } else {
-            return []
+            return nil
         }
 
         var navChannelId = channelId
@@ -75,37 +92,58 @@ extension BoardEngine {
             }
         }
 
+        let memberId: String?
+        if let configured = settings.doorayMemberId, !configured.isEmpty {
+            memberId = configured
+        } else {
+            memberId = readSyncWatcher?.lookupChannelId(forTitle: "Dooray! News")
+        }
+
+        return ActivationContext(
+            cardTitle: cardTitle,
+            navChannelId: navChannelId,
+            directChannelId: channelId,
+            memberId: memberId,
+            settings: settings,
+            dismissedBannerId: dismissedBanner ? cardId : nil,
+            boardCardsMutated: boardCardsMutated,
+            cancelledEffects: preEffects,
+            visibleCountAfter: visibleCountLocked,
+            snapshotAfter: _snapshot
+        )
+    }
+
+    private func completeActivation(context: ActivationContext, optionPressed: Bool) -> [BoardEffect] {
+        // External workspace / deepLinkResolver I/O executes cleanly outside BoardEngine.lock
         let isRunning = workspace?.isDoorayMessengerRunning() ?? true
         let activeCh = readSyncWatcher?.activeChannelId
-        let memberId = (settings.doorayMemberId?.isEmpty == false)
-            ? settings.doorayMemberId
-            : readSyncWatcher?.lookupChannelId(forTitle: "Dooray! News")
 
         let action: ActivationAction
         if Self.shouldUseDeepLink(
-            channelId: navChannelId,
+            channelId: context.navChannelId,
             activeChannelId: activeCh,
             isDoorayRunning: isRunning,
-            preferDeepLink: settings.useDeepLinkOnCardClick,
+            preferDeepLink: context.settings.useDeepLinkOnCardClick,
             optionPressed: optionPressed
-        ), let url = deepLinkResolver?.buildChannelURL(channelId: navChannelId, memberId: memberId) {
+        ), let url = deepLinkResolver?.buildChannelURL(channelId: context.navChannelId, memberId: context.memberId) {
             action = .openDeepLink(url)
-            logger?.log("[activate] action=deepLink hasChannelId=\(navChannelId != nil) parentFallback=\(channelId == nil && navChannelId != nil)")
+            logger?.log("[activate] action=deepLink hasChannelId=\(context.navChannelId != nil) parentFallback=\(context.directChannelId == nil && context.navChannelId != nil)")
         } else {
             action = .activateMessenger
-            logger?.log("[activate] action=activateMessenger hasChannelId=\(navChannelId != nil) activeMatch=\(activeCh != nil && activeCh == navChannelId)")
+            logger?.log("[activate] action=activateMessenger hasChannelId=\(context.navChannelId != nil) activeMatch=\(activeCh != nil && activeCh == context.navChannelId)")
         }
 
-        var effects: [BoardEffect] = [.executeActivation(action)]
-        if boardCardsMutated {
-            effects.append(.notifyActiveCountChanged(visibleCountLocked))
-            if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
-                effects.append(.renderBoard(_snapshot))
+        var effects = context.cancelledEffects
+        effects.append(.executeActivation(action))
+        if context.boardCardsMutated {
+            effects.append(.notifyActiveCountChanged(context.visibleCountAfter))
+            if context.settings.displayMode == .dedicatedBoard && !context.snapshotAfter.isScreenLocked && !context.settings.isBoardHidden {
+                effects.append(.renderBoard(context.snapshotAfter))
             }
         }
-        if dismissedBanner {
-            effects.append(.dismissBanner(cardId))
-            effects.append(.notifyActiveCountChanged(visibleCountLocked))
+        if let dismissedId = context.dismissedBannerId {
+            effects.append(.dismissBanner(dismissedId))
+            effects.append(.notifyActiveCountChanged(context.visibleCountAfter))
         }
         return effects
     }
@@ -113,20 +151,17 @@ extension BoardEngine {
     @discardableResult
     public func openTopPriorityCard(optionPressed: Bool = false) -> (activated: Bool, effects: [BoardEffect]) {
         lock.lock()
-        defer { lock.unlock() }
-
         let settings = settingsStore.load()
+        let targetId: UUID?
         if settings.displayMode == .dedicatedBoard {
-            guard let target = _snapshot.cards.first(where: { $0.highestPriority.isHighPriority }) ?? _snapshot.cards.first else {
-                return (false, [])
-            }
-            return (true, activateCardLocked(cardId: target.id, optionPressed: optionPressed))
+            targetId = (_snapshot.cards.first(where: { $0.highestPriority.isHighPriority }) ?? _snapshot.cards.first)?.id
         } else {
-            guard let target = bannerNotifications.reversed().first(where: { $0.priority.isHighPriority }) ?? bannerNotifications.last else {
-                return (false, [])
-            }
-            return (true, activateCardLocked(cardId: target.id, optionPressed: optionPressed))
+            targetId = (bannerNotifications.reversed().first(where: { $0.priority.isHighPriority }) ?? bannerNotifications.last)?.id
         }
+        lock.unlock()
+
+        guard let targetId else { return (false, []) }
+        return (true, activateCard(cardId: targetId, optionPressed: optionPressed))
     }
 
     @discardableResult
@@ -346,7 +381,7 @@ extension BoardEngine {
             if isChannelMutedLocked(item.title, settings: initialSettings, now: now) {
                 return false
             }
-            if !initialSettings.filterMode.allows(item.priority) {
+            if !initialSettings.isVIPChannel(title: item.title) && !initialSettings.filterMode.allows(item.priority) {
                 return false
             }
             if let readSyncWatcher,
@@ -472,6 +507,7 @@ extension BoardEngine {
             if bannerReplayCursor >= _snapshot.recentNotifications.count {
                 bannerReplayCursor = 0
             }
+            prunePausedArrivalsLocked { _ in false }
         }
         let maxHandledIds = critical ? 500 : 1000
         if countedHandledMessageOrder.count > maxHandledIds {

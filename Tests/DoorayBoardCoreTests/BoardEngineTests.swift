@@ -886,10 +886,10 @@ struct BoardEngineTests {
         }))
         #expect(h.engine.snapshot.cards.first?.summaryText == "배포 일정 오늘 17시 확정")
 
-        // New message invalidates old fingerprint and requests new summary; nil summary clears loading state
+        // New message invalidates old fingerprint and retains stale summary until new summary arrives
         let msg4 = makeNotif(recId: 204, title: "기획 논의방", body: "QA 완료", deliveredDate: now.addingTimeInterval(10), channelId: "sum1")
         let nextEffects = h.engine.show(msg4)
-        #expect(h.engine.snapshot.cards.first?.summaryText == nil)
+        #expect(h.engine.snapshot.cards.first?.summaryText == "배포 일정 오늘 17시 확정")
         var nextFP: String?
         for effect in nextEffects {
             if case .requestCardSummary(_, let fp2) = effect, fp2 != fp1 {

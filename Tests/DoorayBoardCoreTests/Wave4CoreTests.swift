@@ -1,0 +1,395 @@
+import DoorayBoardCore
+import Foundation
+import Testing
+
+@Suite("Wave 4 Core Enhancements")
+struct Wave4CoreTests {
+    private func makeHarness(
+        settings: SettingsSnapshot = SettingsSnapshot(),
+        initialDate: Date = Date(timeIntervalSince1970: 1_796_173_200)
+    ) -> (
+        engine: BoardEngine,
+        clock: FakeClock,
+        scheduler: FakeScheduler,
+        store: InMemorySettingsStore
+    ) {
+        let clock = FakeClock(initialDate: initialDate)
+        let cal = FakeCalendar()
+        let store = InMemorySettingsStore(initial: settings)
+        let scheduler = FakeScheduler(clock: clock)
+        let engine = BoardEngine(
+            clock: clock,
+            calendar: cal,
+            settingsStore: store,
+            scheduler: scheduler
+        )
+        return (engine, clock, scheduler, store)
+    }
+
+    @Test("Duplicate recId with new UUID does not duplicate message inside card")
+    func deduplicatesByRecId() {
+        let h = makeHarness()
+        let n1 = DoorayNotification(
+            id: UUID(),
+            recId: 555,
+            title: "백엔드팀",
+            subtitle: nil,
+            body: "배포 확인 부탁드립니다",
+            priority: .group,
+            deliveredDate: h.clock.now(),
+            isTest: false,
+            channelId: "1001"
+        )
+        let n2 = DoorayNotification(
+            id: UUID(),
+            recId: 555,
+            title: "백엔드팀",
+            subtitle: nil,
+            body: "배포 확인 부탁드립니다",
+            priority: .group,
+            deliveredDate: h.clock.now().addingTimeInterval(2),
+            isTest: false,
+            channelId: "1001"
+        )
+        h.engine.show(n1)
+        h.engine.show(n2)
+
+        #expect(h.engine.snapshot.cards.count == 1)
+        #expect(h.engine.snapshot.cards.first?.messages.count == 1)
+        #expect(h.engine.snapshot.cards.first?.messages.first?.recId == 555)
+    }
+
+    @Test("Merging cards via backfill or evicting >30 cards cancels orphaned in-flight summary")
+    func cancelsOrphanedSummaryOnMergeAndEviction() throws {
+        var settings = SettingsSnapshot()
+        settings.enableOnDeviceSummary = true
+        let h = makeHarness(settings: settings)
+
+        let m1 = DoorayNotification(
+            recId: 1,
+            title: "긴 채널 A",
+            subtitle: nil,
+            body: String(repeating: "가", count: 130),
+            priority: .group,
+            deliveredDate: h.clock.now(),
+            isTest: false,
+            channelId: nil
+        )
+        let m2 = DoorayNotification(
+            recId: 2,
+            title: "긴 채널 A (별칭)",
+            subtitle: nil,
+            body: String(repeating: "나", count: 130),
+            priority: .group,
+            deliveredDate: h.clock.now().addingTimeInterval(1),
+            isTest: false,
+            channelId: "9001"
+        )
+
+        let e1 = h.engine.show(m1)
+        let cardA = try #require(h.engine.snapshot.cards.first(where: { $0.title == "긴 채널 A" }))
+        let fpA = e1.compactMap { effect -> String? in
+            if case .requestCardSummary(let card, let fp) = effect, card.id == cardA.id { return fp }
+            return nil
+        }.first
+        #expect(fpA != nil)
+        h.engine.markCardSummarizing(cardId: cardA.id, fingerprint: try #require(fpA))
+
+        h.engine.show(m2)
+        // Backfilling channelId "9001" onto "긴 채널 A" merges the cards into one and must cancel orphaned summary
+        let (_, mergeEffects) = h.engine.backfillChannelId(title: "긴 채널 A", channelId: "9001")
+        let cancelledMerged = mergeEffects.contains { effect in
+            if case .cancelCardSummary = effect { return true }
+            return false
+        }
+        #expect(cancelledMerged)
+        #expect(h.engine.snapshot.cards.count == 1)
+
+        // Evicting >30 cards must also emit cancelCardSummary for evicted card
+        h.engine.dismissAll()
+        var evictedTargetId: UUID?
+        for idx in 1...31 {
+            let msg = DoorayNotification(
+                recId: Int64(100 + idx),
+                title: "채널-\(idx)",
+                subtitle: nil,
+                body: idx == 1 ? String(repeating: "장애원인분석로그내용 ", count: 15) : "짧은 메시지 \(idx)",
+                priority: idx == 1 ? .group : .mention,
+                deliveredDate: h.clock.now().addingTimeInterval(TimeInterval(idx)),
+                isTest: false,
+                channelId: "\(100 + idx)"
+            )
+            let eff = h.engine.show(msg)
+            if idx == 1 {
+                let firstCard = try #require(h.engine.snapshot.cards.first)
+                evictedTargetId = firstCard.id
+                let fp = eff.compactMap { effect -> String? in
+                    if case .requestCardSummary(let c, let fp) = effect, c.id == firstCard.id { return fp }
+                    return nil
+                }.first
+                if let fp {
+                    h.engine.markCardSummarizing(cardId: firstCard.id, fingerprint: fp)
+                }
+            } else if idx == 31 {
+                let cancelledEvicted = eff.contains { effect in
+                    if case .cancelCardSummary(let id) = effect { return id == evictedTargetId }
+                    return false
+                }
+                #expect(cancelledEvicted)
+            }
+        }
+        #expect(h.engine.snapshot.cards.count == 30)
+    }
+
+    @Test("Memory pressure syncs pausedArrivalCount and paused ingest queues bot attachment mentions")
+    func memoryPressurePausedCountAndPausedEnrichment() {
+        var settings = SettingsSnapshot()
+        settings.isPaused = true
+        settings.filterMode = .dmAndMentionOnly
+        settings.mentionKeywords = ["@alice"]
+        let h = makeHarness(settings: settings)
+
+        // 1. Paused bot message with channelId still requests enrichment for mention promotion
+        let botMsg = DoorayNotification(
+            recId: 77,
+            title: "Grafana Alert",
+            subtitle: nil,
+            body: "alert-fired",
+            priority: .bot,
+            deliveredDate: h.clock.now(),
+            isTest: false,
+            channelId: "8888"
+        )
+        let pausedEffects = h.engine.show(botMsg)
+        let requestedEnrichment = pausedEffects.contains { effect in
+            if case .requestAttachmentEnrichment(let notif, let chId) = effect {
+                return notif.id == botMsg.id && chId == "8888"
+            }
+            return false
+        }
+        #expect(requestedEnrichment)
+
+        // 2. Record 8 paused arrivals, then purge memory pressure (critical: true trims recent to 5)
+        var unpausedSettings = settings
+        unpausedSettings.filterMode = .priorityAll
+        h.store.save(unpausedSettings)
+
+        for i in 1...8 {
+            let dm = DoorayNotification(
+                recId: Int64(200 + i),
+                title: "DM \(i)",
+                subtitle: nil,
+                body: "hello \(i)",
+                priority: .dm,
+                deliveredDate: h.clock.now().addingTimeInterval(TimeInterval(i)),
+                isTest: false,
+                channelId: "\(200 + i)"
+            )
+            h.engine.show(dm)
+        }
+        #expect(h.engine.snapshot.pausedArrivalCount == 8)
+
+        h.engine.purgeCachesOnMemoryPressure(critical: true)
+        #expect(h.engine.snapshot.recentNotifications.count == 5)
+        #expect(h.engine.snapshot.pausedArrivalCount == 5)
+    }
+
+    @Test("Inline-attachment DM stays .dm on ingest and reclassify when no mention keyword matches")
+    func inlineAttachmentDMNotDowngraded() {
+        let h = makeHarness()
+        let att = NotificationAttachment(title: "빌드 로그", text: "성공했습니다", titleLink: nil, colorHex: "#00ff00")
+        let dmWithAtt = NotificationClassifier.makeNotification(
+            recId: 300,
+            title: "김철수",
+            subtitle: nil,
+            body: "확인해주세요",
+            deliveredDate: h.clock.now(),
+            isTest: false,
+            channelId: "3000",
+            attachment: att,
+            rule: MentionRule(keywords: ["@alice"])
+        )
+        #expect(dmWithAtt.priority == .dm)
+
+        h.engine.show(dmWithAtt)
+        #expect(h.engine.snapshot.cards.first?.highestPriority == .dm)
+
+        h.engine.reclassifyAll()
+        #expect(h.engine.snapshot.cards.first?.highestPriority == .dm)
+    }
+
+    @Test("Timestamp-bounded markAllRead(before:) preserves newer arrivals")
+    func markAllReadBeforePreservesNewer() {
+        let h = makeHarness()
+        let older = DoorayNotification(
+            recId: 10,
+            title: "방 A",
+            subtitle: nil,
+            body: "이전 메시지",
+            priority: .group,
+            deliveredDate: h.clock.now().addingTimeInterval(-30),
+            isTest: false,
+            channelId: "10"
+        )
+        let newer = DoorayNotification(
+            recId: 11,
+            title: "방 A",
+            subtitle: nil,
+            body: "방금 도착한 메시지",
+            priority: .group,
+            deliveredDate: h.clock.now().addingTimeInterval(5),
+            isTest: false,
+            channelId: "10"
+        )
+        h.engine.show(older)
+        h.engine.show(newer)
+        #expect(h.engine.snapshot.cards.first?.messages.count == 2)
+
+        h.engine.markAllRead(includeTest: false, before: h.clock.now())
+        #expect(h.engine.snapshot.cards.count == 1)
+        #expect(h.engine.snapshot.cards.first?.messages.map(\.recId) == [11])
+    }
+
+    @Test("Substantive-only summary fingerprint skips trivial acks and keeps stale summary until refreshed")
+    func staleWhileRevalidateAndTrivialAckFingerprint() throws {
+        var settings = SettingsSnapshot()
+        settings.enableOnDeviceSummary = true
+        let h = makeHarness(settings: settings)
+
+        let cardId = UUID()
+        let msg1 = DoorayNotification(
+            recId: 1,
+            title: "개발팀",
+            subtitle: nil,
+            body: "API 서버 레이턴시 급증 원인 파악 중입니다. 배포 롤백 여부를 결정해야 합니다.",
+            sender: "홍길동",
+            priority: .group,
+            deliveredDate: h.clock.now(),
+            isTest: false,
+            channelId: "50"
+        )
+        let msg2 = DoorayNotification(
+            recId: 2,
+            title: "개발팀",
+            subtitle: nil,
+            body: "데이터베이스 커넥션 풀 임계치 초과 알람도 같이 확인됐으니 즉시 조치가 필요합니다.",
+            sender: "이영희",
+            priority: .group,
+            deliveredDate: h.clock.now().addingTimeInterval(5),
+            isTest: false,
+            channelId: "50"
+        )
+        h.engine.show(msg1)
+        let eff2 = h.engine.show(msg2)
+        let fpInitial = try #require(eff2.compactMap { eff -> String? in
+            if case .requestCardSummary(_, let fp) = eff { return fp }
+            return nil
+        }.first)
+
+        let resolvedCardId = try #require(h.engine.snapshot.cards.first?.id)
+        h.engine.applyCardSummary(cardId: resolvedCardId, fingerprint: fpInitial, summary: "DB 커넥션 풀 초과로 롤백 결정 필요", actionTag: "확인 필요", isTransientFailure: false)
+        #expect(h.engine.snapshot.cards.first?.summaryText == "DB 커넥션 풀 초과로 롤백 결정 필요")
+
+        // Appending trivial ack must NOT clear summary or change fingerprint
+        let trivialMsg = DoorayNotification(
+            recId: 3,
+            title: "개발팀",
+            subtitle: nil,
+            body: "네 확인했습니다",
+            sender: "박민수",
+            priority: .group,
+            deliveredDate: h.clock.now().addingTimeInterval(10),
+            isTest: false,
+            channelId: "50"
+        )
+        let effTrivial = h.engine.show(trivialMsg)
+        #expect(h.engine.snapshot.cards.first?.summaryText == "DB 커넥션 풀 초과로 롤백 결정 필요")
+        #expect(!effTrivial.contains { if case .requestCardSummary = $0 { return true }; return false })
+
+        // Appending substantive message retains stale summaryText while requesting new summary
+        let msg4 = DoorayNotification(
+            recId: 4,
+            title: "개발팀",
+            subtitle: nil,
+            body: "롤백 배포 2분 내 완료 예정이며 장애 티켓으로 전환하겠습니다.",
+            sender: "홍길동",
+            priority: .group,
+            deliveredDate: h.clock.now().addingTimeInterval(20),
+            isTest: false,
+            channelId: "50"
+        )
+        let effSubstantive = h.engine.show(msg4)
+        #expect(h.engine.snapshot.cards.first?.summaryText == "DB 커넥션 풀 초과로 롤백 결정 필요")
+        #expect(effSubstantive.contains { if case .requestCardSummary = $0 { return true }; return false })
+        _ = cardId
+    }
+
+    @Test("Alert-storm bot repeat coalescing folds identical bot alerts within 300s")
+    func alertStormBotCoalescing() {
+        let h = makeHarness()
+        for i in 0..<4 {
+            let bot = DoorayNotification(
+                recId: Int64(400 + i),
+                title: "Grafana Alerts",
+                subtitle: nil,
+                body: "Grafana: [FIRING:1] High CPU Usage on api-node-01",
+                sender: "Grafana",
+                cleanBody: "[FIRING:1] High CPU Usage on api-node-01",
+                priority: .bot,
+                deliveredDate: h.clock.now().addingTimeInterval(TimeInterval(i * 30)),
+                isTest: false,
+                channelId: "400"
+            )
+            h.engine.show(bot)
+        }
+
+        let card = h.engine.snapshot.cards.first
+        #expect(card?.messages.count == 1)
+        #expect(card?.messages.first?.repeatCount == 4)
+        #expect(card?.overflowMessageCount == 0)
+    }
+
+    @Test("VIP rooms bypass filterMode, sort higher within tier, and survive auto-expire when keepHighPriorityOnAutoExpire is true")
+    func vipRoomsBehavior() {
+        var settings = SettingsSnapshot()
+        settings.filterMode = .dmAndMentionOnly
+        settings.autoExpireOption = .minutes30
+        settings.keepHighPriorityOnAutoExpire = true
+        let h = makeHarness(settings: settings)
+
+        h.engine.toggleVIPChannel(title: "장애 대응방")
+        #expect(h.store.load().vipChannelTitles.contains("장애 대응방"))
+
+        let vipMsg = DoorayNotification(
+            recId: 500,
+            title: "장애 대응방",
+            subtitle: nil,
+            body: "DB 복구 진행 중",
+            sender: "홍길동",
+            priority: .group,
+            deliveredDate: h.clock.now().addingTimeInterval(-3600),
+            isTest: false,
+            channelId: "500"
+        )
+        let normalGroup = DoorayNotification(
+            recId: 501,
+            title: "잡담방",
+            subtitle: nil,
+            body: "점심 뭐 먹죠?",
+            sender: "김철수",
+            priority: .group,
+            deliveredDate: h.clock.now(),
+            isTest: false,
+            channelId: "501"
+        )
+
+        h.engine.showBatch([vipMsg, normalGroup], bypassFilter: false)
+        // Normal group is filtered out by dmAndMentionOnly, VIP passes through
+        #expect(h.engine.snapshot.cards.map(\.title) == ["장애 대응방"])
+        #expect(h.engine.snapshot.cards.first?.isVIP == true)
+
+        // Auto-expire preserves VIP card when keepHighPriorityOnAutoExpire == true
+        h.engine.pruneExpiredNotifications()
+        #expect(h.engine.snapshot.cards.count == 1)
+    }
+}

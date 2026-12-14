@@ -9,7 +9,7 @@ public enum DoorayTextNormalizer {
     )
 
     public static func normalizeMentions(_ raw: String) -> String {
-        guard let regex = mentionLinkRegex else { return raw }
+        guard raw.contains("](dooray://"), let regex = mentionLinkRegex else { return raw }
         let range = NSRange(raw.startIndex..<raw.endIndex, in: raw)
         return regex.stringByReplacingMatches(in: raw, options: [], range: range, withTemplate: "$1")
     }
@@ -606,6 +606,10 @@ public enum NotificationClassifier {
             let combined = [attachment.title ?? "", attachment.text ?? ""].joined(separator: "\n")
             if containsMentionKeyword(in: combined, rule: rule) {
                 resolvedPriority = .mention
+            } else if resolvedPriority == .dm,
+                      parsed.sender == nil,
+                      isStandaloneWebhookBroadcastCandidate(parsed.cleanBody) {
+                resolvedPriority = .bot
             }
         }
         return DoorayNotification(
@@ -761,10 +765,24 @@ public enum ContextualSnoozeHelper {
 
 public enum ChannelTitleMatcher {
     public static func normalize(_ title: String) -> String {
-        title
-            .components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
+        var result = ""
+        result.reserveCapacity(title.count)
+        var inWhitespace = true
+        for scalar in title.unicodeScalars {
+            if CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                if !inWhitespace {
+                    result.append(" ")
+                    inWhitespace = true
+                }
+            } else {
+                result.unicodeScalars.append(scalar)
+                inWhitespace = false
+            }
+        }
+        if result.last == " " {
+            result.removeLast()
+        }
+        return result
     }
 
     public static func strippingMultiTenantPrefix(_ title: String) -> String {
@@ -797,8 +815,17 @@ public enum ChannelTitleMatcher {
 
     public static func titlesMatch(_ lhs: String, _ rhs: String) -> Bool {
         if lhs == rhs { return true }
-        if isExactNormalizedMatch(lhs, rhs) { return true }
-        return isTruncatedPrefixMatch(lhs, rhs)
+        let normA = normalize(lhs)
+        guard !normA.isEmpty else { return false }
+        let normB = normalize(rhs)
+        guard !normB.isEmpty else { return false }
+        let infoA = stripTenantInfo(from: normA)
+        let infoB = stripTenantInfo(from: normB)
+        if isExactNormalizedMatch(normA: normA, infoA: infoA, normB: normB, infoB: infoB) {
+            return true
+        }
+        guard max(lhs.utf16.count, rhs.utf16.count) > 120 else { return false }
+        return isTruncatedPrefixMatch(rawA: lhs, normA: normA, infoA: infoA, rawB: rhs, normB: normB, infoB: infoB)
     }
 
     public static func lookupChannelId(
@@ -822,19 +849,21 @@ public enum ChannelTitleMatcher {
         }
         let prefixMatches = titleToChannelId.keys.filter { key in
             guard max(titleUTF16Count, key.utf16.count) > 120 else { return false }
-            return isTruncatedPrefixMatch(rawA: title, normA: normTitle, infoA: titleInfo, rhs: key)
+            let normB = normalize(key)
+            guard !normB.isEmpty else { return false }
+            return isTruncatedPrefixMatch(
+                rawA: title,
+                normA: normTitle,
+                infoA: titleInfo,
+                rawB: key,
+                normB: normB,
+                infoB: stripTenantInfo(from: normB)
+            )
         }
         if let best = bestKey(from: prefixMatches, lastSeenAt: lastSeenAt) {
             return titleToChannelId[best]
         }
         return nil
-    }
-
-    private static func isExactNormalizedMatch(_ lhs: String, _ rhs: String) -> Bool {
-        let normA = normalize(lhs)
-        guard !normA.isEmpty else { return false }
-        let infoA = stripTenantInfo(from: normA)
-        return isExactNormalizedMatch(normA: normA, infoA: infoA, rhs: rhs)
     }
 
     private static func isExactNormalizedMatch(
@@ -844,44 +873,48 @@ public enum ChannelTitleMatcher {
     ) -> Bool {
         let normB = normalize(rhs)
         guard !normB.isEmpty else { return false }
+        return isExactNormalizedMatch(
+            normA: normA,
+            infoA: infoA,
+            normB: normB,
+            infoB: stripTenantInfo(from: normB)
+        )
+    }
+
+    private static func isExactNormalizedMatch(
+        normA: String,
+        infoA: (stripped: String, hadPrefix: Bool),
+        normB: String,
+        infoB: (stripped: String, hadPrefix: Bool)
+    ) -> Bool {
         if normA == normB { return true }
-        let infoB = stripTenantInfo(from: normB)
         // Prevent cross-tenant collisions when both sides carry distinct [TENANT] prefixes.
         guard !(infoA.hadPrefix && infoB.hadPrefix) else { return false }
         return !infoA.stripped.isEmpty && infoA.stripped == infoB.stripped
-    }
-
-    private static func isTruncatedPrefixMatch(_ lhs: String, _ rhs: String) -> Bool {
-        guard max(lhs.utf16.count, rhs.utf16.count) > 120 else { return false }
-        let normA = normalize(lhs)
-        guard !normA.isEmpty else { return false }
-        let infoA = stripTenantInfo(from: normA)
-        return isTruncatedPrefixMatch(rawA: lhs, normA: normA, infoA: infoA, rhs: rhs)
     }
 
     private static func isTruncatedPrefixMatch(
         rawA: String,
         normA: String,
         infoA: (stripped: String, hadPrefix: Bool),
-        rhs: String
+        rawB: String,
+        normB: String,
+        infoB: (stripped: String, hadPrefix: Bool)
     ) -> Bool {
-        let maxOriginalRawLen = max(rawA.utf16.count, rhs.utf16.count)
+        let maxOriginalRawLen = max(rawA.utf16.count, rawB.utf16.count)
         guard maxOriginalRawLen > 120 else { return false }
-        let normB = normalize(rhs)
-        guard !normB.isEmpty else { return false }
         if isPairTruncatedPrefix(
             rawA: rawA,
             normA: normA,
-            rawB: rhs,
+            rawB: rawB,
             normB: normB,
             maxOriginalRawLen: maxOriginalRawLen
         ) {
             return true
         }
-        let infoB = stripTenantInfo(from: normB)
         guard !(infoA.hadPrefix && infoB.hadPrefix) else { return false }
         let strippedRawA = stripTenantInfo(from: rawA).stripped
-        let strippedRawB = stripTenantInfo(from: rhs).stripped
+        let strippedRawB = stripTenantInfo(from: rawB).stripped
         return isPairTruncatedPrefix(
             rawA: strippedRawA,
             normA: infoA.stripped,

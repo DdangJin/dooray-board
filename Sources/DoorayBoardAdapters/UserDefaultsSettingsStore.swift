@@ -162,6 +162,8 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         let enableGlobalHotKeys = readBool(forKey: SettingsKey.enableGlobalHotKeys.rawValue, defaultValue: true)
         let useDeepLinkOnCardClick = readBool(forKey: SettingsKey.useDeepLinkOnCardClick.rawValue, defaultValue: true)
         let enableOnDeviceSummary = readBool(forKey: SettingsKey.enableOnDeviceSummary.rawValue, defaultValue: true)
+        let vipChannelTitles = Set(defaults.stringArray(forKey: SettingsKey.vipChannelTitles.rawValue) ?? [])
+        let privacyModeEnabled = defaults.bool(forKey: SettingsKey.privacyModeEnabled.rawValue)
 
         return SettingsSnapshot(
             displayMode: displayMode,
@@ -193,6 +195,8 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             enableGlobalHotKeys: enableGlobalHotKeys,
             useDeepLinkOnCardClick: useDeepLinkOnCardClick,
             enableOnDeviceSummary: enableOnDeviceSummary,
+            vipChannelTitles: vipChannelTitles,
+            privacyModeEnabled: privacyModeEnabled,
             cliDisplayOverride: cliDisplayOverride,
             isMacOSFocusActive: isMacOSFocusActive
         )
@@ -296,6 +300,12 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         }
         if previous == nil || previous?.enableOnDeviceSummary != snapshot.enableOnDeviceSummary {
             defaults.set(snapshot.enableOnDeviceSummary, forKey: SettingsKey.enableOnDeviceSummary.rawValue)
+        }
+        if previous == nil || previous?.vipChannelTitles != snapshot.vipChannelTitles {
+            defaults.set(Array(snapshot.vipChannelTitles).sorted(), forKey: SettingsKey.vipChannelTitles.rawValue)
+        }
+        if previous == nil || previous?.privacyModeEnabled != snapshot.privacyModeEnabled {
+            defaults.set(snapshot.privacyModeEnabled, forKey: SettingsKey.privacyModeEnabled.rawValue)
         }
 
         cliDisplayOverride = snapshot.cliDisplayOverride

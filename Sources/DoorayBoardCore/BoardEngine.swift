@@ -255,6 +255,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
         if !bypassFilter && settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) {
             var recordedCount = 0
+            var pausedEnrichmentRequests: [(DoorayNotification, String)] = []
             for raw in notifications {
                 recordRecentTitleLocked(raw.title)
                 var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
@@ -268,7 +269,13 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 if isChannelMutedLocked(item.title, settings: settings, now: now) {
                     continue
                 }
-                if !settings.filterMode.allows(item.priority) {
+                let isVIP = settings.isVIPChannel(title: item.title)
+                if !isVIP && !settings.filterMode.allows(item.priority) {
+                    if canQueueForMentionPromotionLocked(item, settings: settings),
+                       let chId = item.channelId {
+                        enqueuePendingEnrichmentLocked(item)
+                        pausedEnrichmentRequests.append((item, chId))
+                    }
                     continue
                 }
                 if let readSyncWatcher,
@@ -291,7 +298,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             }
             _snapshot.pausedArrivalCount = pausedArrivalIds.count
             logger?.log("[app] paused; archived \(recordedCount)/\(notifications.count) notification(s) for catch-up")
-            return []
+            return pausedEnrichmentRequests.map { .requestAttachmentEnrichment(notification: $0.0, channelId: $0.1) }
         }
 
         if settings.displayMode != .dedicatedBoard {
@@ -334,12 +341,13 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 cacheAttachmentLocked(att, for: item.id)
             }
 
+            let isVIP = settings.isVIPChannel(title: item.title)
             if !bypassFilter {
                 if isChannelMutedLocked(item.title, settings: settings, now: now) {
                     logger?.log("[board] muted title='\(item.title)'; skipping")
                     continue
                 }
-                if !settings.filterMode.allows(item.priority) {
+                if !isVIP && !settings.filterMode.allows(item.priority) {
                     if canQueueForMentionPromotionLocked(item, settings: settings),
                        let chId = item.channelId {
                         enqueuePendingEnrichmentLocked(item)
@@ -363,11 +371,11 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 recordRecentNotificationLocked(item, insertAtFront: true)
             }
 
-            if wakeMatchingSnoozedCardIfNeededLocked(channelId: item.channelId, title: item.title) {
+            if wakeMatchingSnoozedCardIfNeededLocked(channelId: item.channelId, title: item.title, to: &effects) {
                 wokeSnoozed = true
             }
 
-            let (cardId, _) = upsertBoardNotificationLocked(item, rule: settings.mentionRule, effects: &effects)
+            let (cardId, _) = upsertBoardNotificationLocked(item, rule: settings.mentionRule, isVIP: isVIP, effects: &effects)
             acceptedCount += 1
             lastTargetCardId = cardId
             if item.priority.isHighPriority {
@@ -394,7 +402,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 if settings.filterMode != .priorityAll {
                     effects.append(contentsOf: applyFilterChangesLocked())
                 } else {
-                    sortAndCapCardsLocked()
+                    sortAndCapCardsLocked(effects: &effects)
                     effects.append(.notifyActiveCountChanged(visibleCountLocked))
                     if !_snapshot.isScreenLocked && !settings.isBoardHidden {
                         syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
@@ -409,7 +417,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         if boardDirty && settings.filterMode != .priorityAll {
             effects.append(contentsOf: pruneStateForFilterLocked())
         }
-        sortAndCapCardsLocked()
+        sortAndCapCardsLocked(effects: &effects)
         _snapshot.highlightedCardId = lastTargetCardId
         _snapshot.pulseHighPriority = anyHighPriority
 
@@ -466,7 +474,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     logger?.log("[toast] muted title='\(item.title)'; skipping")
                     continue
                 }
-                if !settings.filterMode.allows(item.priority) {
+                if !settings.isVIPChannel(title: item.title) && !settings.filterMode.allows(item.priority) {
                     if canQueueForMentionPromotionLocked(item, settings: settings),
                        let chId = item.channelId {
                         enqueuePendingEnrichmentLocked(item)
@@ -491,7 +499,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
             guard !_snapshot.isScreenLocked else { continue }
 
-            if wakeMatchingSnoozedCardIfNeededLocked(channelId: item.channelId, title: item.title) {
+            if wakeMatchingSnoozedCardIfNeededLocked(channelId: item.channelId, title: item.title, to: &effects) {
                 wokeSnoozed = true
             }
 
@@ -715,11 +723,12 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             return (nil, [])
         }
         let restored = _snapshot.dismissedHistory.remove(at: idx)
-        let targetId = mergeRestoredOrWokenCardLocked(restored)
-        sortAndCapCardsLocked()
+        var effects: [BoardEffect] = []
+        let targetId = mergeRestoredOrWokenCardLocked(restored, to: &effects)
+        sortAndCapCardsLocked(effects: &effects)
         _snapshot.highlightedCardId = targetId
         _snapshot.pulseHighPriority = false
-        var effects: [BoardEffect] = [.notifyActiveCountChanged(visibleCountLocked)]
+        effects.append(.notifyActiveCountChanged(visibleCountLocked))
         let settings = settingsStore.load()
         if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked {
             syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)

@@ -242,6 +242,8 @@ public enum SettingsKey: String, CaseIterable, Sendable {
     case enableGlobalHotKeys
     case useDeepLinkOnCardClick
     case enableOnDeviceSummary
+    case vipChannelTitles
+    case privacyModeEnabled
 }
 
 // MARK: - Alert Pause State & Settings Snapshot
@@ -285,6 +287,8 @@ public struct SettingsSnapshot: Equatable, Sendable {
     public var enableGlobalHotKeys: Bool
     public var useDeepLinkOnCardClick: Bool
     public var enableOnDeviceSummary: Bool
+    public var vipChannelTitles: Set<String>
+    public var privacyModeEnabled: Bool
 
     // Transient runtime overrides (never persisted to UserDefaults).
     public var cliDisplayOverride: String?
@@ -320,6 +324,8 @@ public struct SettingsSnapshot: Equatable, Sendable {
         enableGlobalHotKeys: Bool = true,
         useDeepLinkOnCardClick: Bool = true,
         enableOnDeviceSummary: Bool = true,
+        vipChannelTitles: Set<String> = [],
+        privacyModeEnabled: Bool = false,
         cliDisplayOverride: String? = nil,
         isMacOSFocusActive: Bool = false
     ) {
@@ -352,6 +358,8 @@ public struct SettingsSnapshot: Equatable, Sendable {
         self.enableGlobalHotKeys = enableGlobalHotKeys
         self.useDeepLinkOnCardClick = useDeepLinkOnCardClick
         self.enableOnDeviceSummary = enableOnDeviceSummary
+        self.vipChannelTitles = vipChannelTitles
+        self.privacyModeEnabled = privacyModeEnabled
         self.cliDisplayOverride = cliDisplayOverride
         self.isMacOSFocusActive = isMacOSFocusActive
     }
@@ -459,6 +467,12 @@ public struct SettingsSnapshot: Equatable, Sendable {
 
     public mutating func pruneExpiredTemporaryMutes(at now: Date) {
         mutedUntilByTitle = mutedUntilByTitle.filter { $0.value > now }
+    }
+
+    public func isVIPChannel(title: String) -> Bool {
+        guard !vipChannelTitles.isEmpty else { return false }
+        if vipChannelTitles.contains(title) { return true }
+        return vipChannelTitles.contains { ChannelTitleMatcher.titlesMatch($0, title) }
     }
 
     private static func formatHourMinute(_ date: Date, calendar: Calendar) -> String {

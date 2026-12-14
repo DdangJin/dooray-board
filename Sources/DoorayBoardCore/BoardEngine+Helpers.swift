@@ -140,11 +140,7 @@ extension BoardEngine {
                     changedAny = true
                 }
             } else {
-                if _snapshot.cards[i].summaryText != nil || _snapshot.cards[i].summaryActionTag != nil {
-                    _snapshot.cards[i].summaryText = nil
-                    _snapshot.cards[i].summaryActionTag = nil
-                    changedAny = true
-                }
+                // Stale-While-Revalidate: keep existing summaryText/summaryActionTag until refreshed
                 if !inFlightSummaryFingerprints.contains(fp) && !failedSummaryFingerprints.contains(fp) {
                     if _snapshot.cards[i].isSummarizing {
                         _snapshot.cards[i].isSummarizing = false
@@ -352,9 +348,9 @@ extension BoardEngine {
         mutedCardRestoreBuffer.removeAll { ChannelTitleMatcher.titlesMatch($0.title, title) }
         var restoredId: UUID?
         for card in matching.reversed() {
-            restoredId = mergeRestoredOrWokenCardLocked(card)
+            restoredId = mergeRestoredOrWokenCardLocked(card, to: &effects)
         }
-        sortAndCapCardsLocked()
+        sortAndCapCardsLocked(effects: &effects)
         _snapshot.highlightedCardId = restoredId
         _snapshot.pulseHighPriority = false
         let settings = settingsStore.load()
@@ -402,12 +398,16 @@ extension BoardEngine {
     func upsertBoardNotificationLocked(
         _ notification: DoorayNotification,
         rule: MentionRule,
+        isVIP: Bool = false,
         effects: inout [BoardEffect]
     ) -> (UUID, Int) {
         if let existingIdx = findCardIndexLocked(channelId: notification.channelId, title: notification.title) {
-            cancelInFlightSummaryIfNeededLocked(for: _snapshot.cards[existingIdx], to: &effects)
+            let beforeCard = _snapshot.cards[existingIdx]
+            let beforeFP = CardSummaryPolicy.fingerprint(for: beforeCard)
             var incoming = notification
-            if let dupIdx = _snapshot.cards[existingIdx].messages.firstIndex(where: { $0.id == incoming.id }) {
+            if let dupIdx = _snapshot.cards[existingIdx].messages.firstIndex(where: {
+                $0.id == incoming.id || (incoming.recId > 0 && $0.recId == incoming.recId)
+            }) {
                 let prev = _snapshot.cards[existingIdx].messages[dupIdx]
                 if incoming.attachment == nil { incoming.attachment = prev.attachment }
                 if incoming.channelId == nil { incoming.channelId = prev.channelId }
@@ -417,7 +417,32 @@ extension BoardEngine {
                         incoming.priority = .mention
                     }
                 }
+                incoming.repeatCount = max(incoming.repeatCount, prev.repeatCount)
                 _snapshot.cards[existingIdx].messages[dupIdx] = incoming
+            } else if incoming.priority == .bot,
+                      let burstIdx = _snapshot.cards[existingIdx].messages.firstIndex(where: { existing in
+                          isCoalescableBotRepeat(existing: existing, incoming: incoming)
+                      }) {
+                // Alert-storm calming: fold repeated identical bot alerts within 300s
+                var folded = _snapshot.cards[existingIdx].messages[burstIdx]
+                let latestDate = max(folded.deliveredDate, incoming.deliveredDate)
+                let newRepeatCount = folded.repeatCount + max(1, incoming.repeatCount)
+                folded = DoorayNotification(
+                    id: folded.id,
+                    recId: max(folded.recId, incoming.recId),
+                    title: incoming.title,
+                    subtitle: incoming.subtitle ?? folded.subtitle,
+                    body: incoming.body,
+                    sender: folded.sender ?? incoming.sender,
+                    cleanBody: folded.cleanBody,
+                    priority: folded.priority,
+                    deliveredDate: latestDate,
+                    isTest: folded.isTest && incoming.isTest,
+                    channelId: folded.channelId ?? incoming.channelId,
+                    attachment: folded.attachment ?? incoming.attachment,
+                    repeatCount: newRepeatCount
+                )
+                _snapshot.cards[existingIdx].messages[burstIdx] = folded
             } else {
                 _snapshot.cards[existingIdx].messages.append(incoming)
             }
@@ -436,20 +461,36 @@ extension BoardEngine {
                     _snapshot.cards[existingIdx].messages[j].channelId = chId
                 }
             }
-            _snapshot.cards[existingIdx].summaryText = nil
-            _snapshot.cards[existingIdx].summaryActionTag = nil
-            _snapshot.cards[existingIdx].isSummarizing = false
+            _snapshot.cards[existingIdx].isVIP = _snapshot.cards[existingIdx].isVIP || isVIP
+            let afterFP = CardSummaryPolicy.fingerprint(for: _snapshot.cards[existingIdx])
+            if afterFP != beforeFP {
+                cancelInFlightSummaryIfNeededLocked(for: beforeCard, to: &effects)
+                _snapshot.cards[existingIdx].isSummarizing = false
+            }
             return (_snapshot.cards[existingIdx].id, _snapshot.cards[existingIdx].messages.count)
         } else {
             let newCard = ChannelCard(
                 channelId: notification.channelId,
                 title: notification.title,
                 messages: [notification],
-                isPinned: false
+                isPinned: false,
+                isVIP: isVIP
             )
             _snapshot.cards.insert(newCard, at: 0)
             return (newCard.id, 1)
         }
+    }
+
+    private func isCoalescableBotRepeat(existing: DoorayNotification, incoming: DoorayNotification) -> Bool {
+        guard existing.priority == .bot,
+              incoming.priority == .bot,
+              abs(incoming.deliveredDate.timeIntervalSince(existing.deliveredDate)) <= 300.0,
+              (existing.sender ?? "") == (incoming.sender ?? ""),
+              existing.cleanBody == incoming.cleanBody,
+              (existing.attachment?.title ?? "") == (incoming.attachment?.title ?? "") else {
+            return false
+        }
+        return true
     }
 
     func upsertBannerLocked(_ notification: DoorayNotification) {
@@ -470,7 +511,7 @@ extension BoardEngine {
         bannerNotifications.append(notification)
     }
 
-    func wakeMatchingSnoozedCardIfNeededLocked(channelId: String?, title: String) -> Bool {
+    func wakeMatchingSnoozedCardIfNeededLocked(channelId: String?, title: String, to effects: inout [BoardEffect]) -> Bool {
         var wokeAny = false
         while let idx = _snapshot.snoozedCards.firstIndex(where: { entry in
             if let chId = channelId, !chId.isEmpty,
@@ -482,7 +523,7 @@ extension BoardEngine {
                 && ChannelTitleMatcher.titlesMatch(entry.card.title, title)
         }) {
             let entry = _snapshot.snoozedCards.remove(at: idx)
-            _ = mergeRestoredOrWokenCardLocked(entry.card)
+            _ = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
             wokeAny = true
             logger?.log("[board] auto-woke snoozed room '\(entry.card.title)' on new message")
         }
@@ -495,8 +536,11 @@ extension BoardEngine {
         updateTitleFromLatest: Bool
     ) {
         target.isPinned = target.isPinned || source.isPinned
+        target.isVIP = target.isVIP || source.isVIP
         for var msg in source.messages {
-            if let existingIdx = target.messages.firstIndex(where: { $0.id == msg.id }) {
+            if let existingIdx = target.messages.firstIndex(where: {
+                $0.id == msg.id || (msg.recId > 0 && $0.recId == msg.recId)
+            }) {
                 if target.messages[existingIdx].attachment == nil, let att = msg.attachment {
                     target.messages[existingIdx].attachment = att
                 }
@@ -506,6 +550,7 @@ extension BoardEngine {
                 if target.messages[existingIdx].priority != .mention && msg.priority == .mention {
                     target.messages[existingIdx].priority = .mention
                 }
+                target.messages[existingIdx].repeatCount = max(target.messages[existingIdx].repeatCount, msg.repeatCount)
             } else {
                 if msg.channelId == nil, let chId = target.channelId, !chId.isEmpty {
                     msg.channelId = chId
@@ -544,7 +589,9 @@ extension BoardEngine {
             notification.priority = .mention
             return true
         }
-        if notification.priority == .dm {
+        if notification.priority == .dm,
+           notification.sender == nil,
+           NotificationClassifier.isStandaloneWebhookBroadcastCandidate(notification.cleanBody) {
             notification.priority = .bot
             recordChannelTypeObservationLocked(notification)
         }
@@ -566,10 +613,13 @@ extension BoardEngine {
         effects.append(.playHighPrioritySound)
     }
 
-    func mergeRestoredOrWokenCardLocked(_ card: ChannelCard) -> UUID {
+    func mergeRestoredOrWokenCardLocked(_ card: ChannelCard, to effects: inout [BoardEffect]) -> UUID {
         let now = clock.now()
         let resultId: UUID
         if let existingIdx = findCardIndexLocked(channelId: card.channelId, title: card.title) {
+            let before = _snapshot.cards[existingIdx]
+            cancelInFlightSummaryIfNeededLocked(for: before, to: &effects)
+            cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
             mergeCardData(into: &_snapshot.cards[existingIdx], from: card, updateTitleFromLatest: false)
             resultId = _snapshot.cards[existingIdx].id
         } else {
@@ -580,11 +630,13 @@ extension BoardEngine {
         return resultId
     }
 
-    func mergeCardsWithSameChannelIdLocked() {
+    func mergeCardsWithSameChannelIdLocked(to effects: inout [BoardEffect]) {
         var merged: [ChannelCard] = []
         for card in _snapshot.cards {
             if let chId = card.channelId, !chId.isEmpty,
                let existingIdx = merged.firstIndex(where: { $0.channelId == chId }) {
+                cancelInFlightSummaryIfNeededLocked(for: merged[existingIdx], to: &effects)
+                cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
                 mergeCardData(into: &merged[existingIdx], from: card, updateTitleFromLatest: true)
             } else {
                 merged.append(card)
@@ -593,21 +645,38 @@ extension BoardEngine {
         _snapshot.cards = merged
     }
 
-    func sortAndCapCardsLocked() {
-        _snapshot.cards.sort { a, b in
-            if a.isPinned != b.isPinned {
-                return a.isPinned
-            }
-            if a.highestPriority != b.highestPriority {
-                return a.highestPriority < b.highestPriority
-            }
-            return (a.latestDate ?? .distantPast) > (b.latestDate ?? .distantPast)
+    func sortAndCapCardsLocked(effects: inout [BoardEffect]) {
+        // Precompute sort keys to avoid O(M) highestPriority scans inside the comparator.
+        var indexed = _snapshot.cards.map { card in
+            (
+                card: card,
+                isPinned: card.isPinned,
+                isVIP: card.isVIP,
+                priority: card.highestPriority.rawValue,
+                latest: card.latestDate ?? .distantPast
+            )
         }
-        if _snapshot.cards.count > maxBoardCards {
-            _snapshot.cards = Array(_snapshot.cards.prefix(maxBoardCards))
+        indexed.sort { a, b in
+            if a.isPinned != b.isPinned { return a.isPinned }
+            if a.priority != b.priority { return a.priority < b.priority }
+            if a.isVIP != b.isVIP { return a.isVIP }
+            return a.latest > b.latest
+        }
+        if indexed.count > maxBoardCards {
+            for evicted in indexed.dropFirst(maxBoardCards) {
+                cancelInFlightSummaryIfNeededLocked(for: evicted.card, to: &effects)
+            }
+            _snapshot.cards = indexed.prefix(maxBoardCards).map(\.card)
             let liveIds = Set(_snapshot.cards.map(\.id))
             autoExpireGraceByCardId = autoExpireGraceByCardId.filter { liveIds.contains($0.key) }
+        } else {
+            _snapshot.cards = indexed.map(\.card)
         }
+    }
+
+    func sortAndCapCardsLocked() {
+        var ignored: [BoardEffect] = []
+        sortAndCapCardsLocked(effects: &ignored)
     }
 
     func reclassifyNotification(_ msg: DoorayNotification, rule: MentionRule) -> DoorayNotification {
@@ -622,7 +691,9 @@ extension BoardEngine {
             let combined = [att.title ?? "", att.text ?? ""].joined(separator: "\n")
             if NotificationClassifier.containsMentionKeyword(in: combined, rule: rule) {
                 prio = .mention
-            } else if prio == .dm {
+            } else if prio == .dm,
+                      updated.sender == nil,
+                      NotificationClassifier.isStandaloneWebhookBroadcastCandidate(updated.cleanBody) {
                 prio = .bot
             }
         }

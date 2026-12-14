@@ -165,6 +165,7 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public let isTest: Bool
     public var channelId: String?
     public var attachment: NotificationAttachment?
+    public var repeatCount: Int
 
     public init(
         id: UUID = UUID(),
@@ -178,7 +179,8 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
         deliveredDate: Date,
         isTest: Bool,
         channelId: String? = nil,
-        attachment: NotificationAttachment? = nil
+        attachment: NotificationAttachment? = nil,
+        repeatCount: Int = 1
     ) {
         self.id = id
         self.recId = recId
@@ -192,6 +194,7 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
         self.isTest = isTest
         self.channelId = channelId
         self.attachment = attachment
+        self.repeatCount = max(1, repeatCount)
     }
 }
 
@@ -205,6 +208,7 @@ public struct ChannelCard: Equatable, Sendable, Identifiable {
     public var summaryActionTag: String?
     public var isSummarizing: Bool
     public var overflowMessageCount: Int
+    public var isVIP: Bool
 
     public var totalMessageCount: Int {
         messages.count + overflowMessageCount
@@ -235,7 +239,8 @@ public struct ChannelCard: Equatable, Sendable, Identifiable {
         summaryText: String? = nil,
         summaryActionTag: String? = nil,
         isSummarizing: Bool = false,
-        overflowMessageCount: Int = 0
+        overflowMessageCount: Int = 0,
+        isVIP: Bool = false
     ) {
         self.id = id
         self.channelId = channelId
@@ -246,6 +251,7 @@ public struct ChannelCard: Equatable, Sendable, Identifiable {
         self.summaryActionTag = summaryActionTag
         self.isSummarizing = isSummarizing
         self.overflowMessageCount = max(0, overflowMessageCount)
+        self.isVIP = isVIP
     }
 }
 

@@ -69,13 +69,14 @@ extension BoardEngine {
             return []
         }
         let entry = _snapshot.snoozedCards.remove(at: idx)
-        let targetId = mergeRestoredOrWokenCardLocked(entry.card)
+        var effects: [BoardEffect] = []
+        let targetId = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
         let nextWake = rescheduleSnoozeWakeLocked()
-        sortAndCapCardsLocked()
+        sortAndCapCardsLocked(effects: &effects)
 
         let settings = settingsStore.load()
         _snapshot.displayMode = settings.displayMode
-        var effects: [BoardEffect] = [.scheduleNextSnoozeWake(at: nextWake)]
+        effects.append(.scheduleNextSnoozeWake(at: nextWake))
 
         if settings.displayMode == .dedicatedBoard {
             _snapshot.highlightedCardId = targetId
@@ -104,16 +105,17 @@ extension BoardEngine {
         let all = _snapshot.snoozedCards
         _snapshot.snoozedCards.removeAll()
         let nextWake = rescheduleSnoozeWakeLocked()
+        var effects: [BoardEffect] = []
         for entry in all {
-            _ = mergeRestoredOrWokenCardLocked(entry.card)
+            _ = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
         }
-        sortAndCapCardsLocked()
+        sortAndCapCardsLocked(effects: &effects)
         _snapshot.highlightedCardId = nil
         _snapshot.pulseHighPriority = false
 
         let settings = settingsStore.load()
         _snapshot.displayMode = settings.displayMode
-        var effects: [BoardEffect] = [.scheduleNextSnoozeWake(at: nextWake)]
+        effects.append(.scheduleNextSnoozeWake(at: nextWake))
 
         if settings.displayMode == .dedicatedBoard {
             if !_snapshot.isScreenLocked && !settings.isBoardHidden {
@@ -163,16 +165,17 @@ extension BoardEngine {
 
         var lastId: UUID?
         var anyHighPriority = false
+        var effects: [BoardEffect] = []
         for entry in due {
-            lastId = mergeRestoredOrWokenCardLocked(entry.card)
+            lastId = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
             if entry.card.highestPriority.isHighPriority {
                 anyHighPriority = true
             }
         }
-        sortAndCapCardsLocked()
+        sortAndCapCardsLocked(effects: &effects)
 
         _snapshot.displayMode = settings.displayMode
-        var effects: [BoardEffect] = [.scheduleNextSnoozeWake(at: nextWake)]
+        effects.append(.scheduleNextSnoozeWake(at: nextWake))
 
         if settings.displayMode == .dedicatedBoard {
             _snapshot.highlightedCardId = lastId

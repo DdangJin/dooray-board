@@ -93,9 +93,11 @@ public enum CardSummaryPolicy {
     public static let maxSummaryLength = 110
 
     private static let trivialAckWords: Set<String> = [
-        "확인", "확인요", "확인했습니다", "확인감사", "네", "넵", "예", "응", "ㅇㅋ", "ok", "okay",
+        "확인", "확인요", "확인했습니다", "확인했어요", "확인감사", "네", "넵", "네네", "예", "응", "웅", "ㅇㅋ", "ㅇㅇ", "ok", "okay", "confirmed",
         "감사", "감사합니다", "감사해요", "고맙습니다", "고마워요", "수고하셨습니다", "알겠습니다",
     ]
+    private static let punctuationAndSymbols = CharacterSet.punctuationCharacters.union(.symbols)
+    private static let actionTagTrimChars = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters).union(.symbols)
     private static let imageMarkdownRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"!\[[^\]]*\]\([^)]+\)"#,
         options: []
@@ -109,13 +111,20 @@ public enum CardSummaryPolicy {
         let trimmed = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
         let normalized = trimmed
-            .trimmingCharacters(in: .punctuationCharacters.union(.symbols))
+            .trimmingCharacters(in: punctuationAndSymbols)
             .lowercased()
         if normalized.isEmpty {
             // Emoji- or punctuation-only reactions (e.g. "👍", "!")
             return true
         }
-        return trivialAckWords.contains(normalized)
+        if trivialAckWords.contains(normalized) {
+            return true
+        }
+        let tokens = normalized
+            .split(whereSeparator: { $0.isWhitespace })
+            .map { $0.trimmingCharacters(in: punctuationAndSymbols) }
+            .filter { !$0.isEmpty }
+        return !tokens.isEmpty && tokens.count <= 4 && tokens.allSatisfy { trivialAckWords.contains($0) }
     }
 
     public static func shouldSummarize(_ card: ChannelCard) -> Bool {
@@ -141,25 +150,26 @@ public enum CardSummaryPolicy {
     }
 
     public static func sanitizeForPrompt(_ raw: String) -> String {
-        var working = raw.replacingOccurrences(of: "```", with: " ")
-        if let imgRegex = imageMarkdownRegex {
+        var working = raw.contains("```") ? raw.replacingOccurrences(of: "```", with: " ") : raw
+        if working.contains("!["), let imgRegex = imageMarkdownRegex {
             let range = NSRange(working.startIndex..<working.endIndex, in: working)
             working = imgRegex.stringByReplacingMatches(in: working, options: [], range: range, withTemplate: " ")
         }
-        if let linkRegex = urlRegex {
+        if working.contains("://"), let linkRegex = urlRegex {
             let range = NSRange(working.startIndex..<working.endIndex, in: working)
             working = linkRegex.stringByReplacingMatches(in: working, options: [], range: range, withTemplate: "[링크]")
         }
-        return working
-            .components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
+        return ChannelTitleMatcher.normalize(working)
     }
 
     public static func fingerprint(for card: ChannelCard) -> String {
+        let substantive = card.messages.filter { msg in
+            msg.attachment?.hasContent == true || !isTrivialAcknowledgment(msg.cleanBody)
+        }
+        let target = substantive.isEmpty ? card.messages : substantive
         var parts: [String] = []
-        parts.reserveCapacity(card.messages.count)
-        for msg in card.messages {
+        parts.reserveCapacity(target.count)
+        for msg in target {
             let attTitleCount = msg.attachment?.title?.count ?? 0
             let attTextCount = msg.attachment?.text?.count ?? 0
             let priorityKind = msg.priority == .bot ? "B" : "H"
@@ -189,7 +199,7 @@ public enum CardSummaryPolicy {
     public static func sanitizeActionTag(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let cleaned = sanitizeForPrompt(raw)
-            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters).union(.symbols))
+            .trimmingCharacters(in: actionTagTrimChars)
         guard !cleaned.isEmpty else { return nil }
         let lower = cleaned.lowercased()
         let ignoredTags: Set<String> = [

@@ -78,8 +78,8 @@ extension BoardEngine {
 
         var effects: [BoardEffect] = []
         if boardUpdated {
-            mergeCardsWithSameChannelIdLocked()
-            sortAndCapCardsLocked()
+            mergeCardsWithSameChannelIdLocked(to: &effects)
+            sortAndCapCardsLocked(effects: &effects)
             _snapshot.highlightedCardId = nil
             _snapshot.pulseHighPriority = false
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
@@ -120,6 +120,7 @@ extension BoardEngine {
         // 1. Active board cards
         for cIdx in _snapshot.cards.indices {
             if let mIdx = _snapshot.cards[cIdx].messages.firstIndex(where: { $0.id == notificationId }) {
+                let beforePriority = _snapshot.cards[cIdx].highestPriority
                 cacheAttachmentLocked(attachment, for: notificationId)
                 let upgradedToMention = attachAndPromoteLocked(
                     &_snapshot.cards[cIdx].messages[mIdx],
@@ -132,11 +133,13 @@ extension BoardEngine {
                 }
                 let isTest = updatedMsg.isTest
                 let cardId = _snapshot.cards[cIdx].id
-                sortAndCapCardsLocked()
+                var effects: [BoardEffect] = []
+                if _snapshot.cards[cIdx].highestPriority != beforePriority {
+                    sortAndCapCardsLocked(effects: &effects)
+                }
                 _snapshot.highlightedCardId = upgradedToMention ? cardId : nil
                 _snapshot.pulseHighPriority = upgradedToMention
 
-                var effects: [BoardEffect] = []
                 if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
                     syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
                     effects.append(.renderBoard(_snapshot))
@@ -168,8 +171,8 @@ extension BoardEngine {
                 if upgradedToMention {
                     let entry = _snapshot.snoozedCards.remove(at: sIdx)
                     let nextWake = rescheduleSnoozeWakeLocked()
-                    let wokenId = mergeRestoredOrWokenCardLocked(entry.card)
-                    sortAndCapCardsLocked()
+                    let wokenId = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
+                    sortAndCapCardsLocked(effects: &effects)
                     effects.append(.scheduleNextSnoozeWake(at: nextWake))
                     if settings.displayMode == .dedicatedBoard {
                         _snapshot.highlightedCardId = wokenId
@@ -255,7 +258,6 @@ extension BoardEngine {
         for item in items {
             guard let idx = _snapshot.cards.firstIndex(where: { $0.id == item.cardId }),
                   CardSummaryPolicy.fingerprint(for: _snapshot.cards[idx]) == item.fingerprint,
-                  _snapshot.cards[idx].summaryText == nil,
                   !_snapshot.cards[idx].isSummarizing else {
                 continue
             }

@@ -74,18 +74,31 @@ extension BoardEngine {
 
     @discardableResult
     public func markAllRead(includeTest: Bool = false) -> [BoardEffect] {
+        markAllRead(includeTest: includeTest, before: nil)
+    }
+
+    @discardableResult
+    public func markAllRead(includeTest: Bool = false, before cutoffDate: Date?) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
+
+        let shouldRemove: (DoorayNotification) -> Bool = { msg in
+            guard includeTest || !msg.isTest else { return false }
+            if let cutoffDate {
+                return msg.deliveredDate <= cutoffDate
+            }
+            return true
+        }
 
         let beforeBoard = _snapshot.cards.count
         var removedMessages = 0
         var effects: [BoardEffect] = []
         for idx in _snapshot.cards.indices {
-            let toRemove = _snapshot.cards[idx].messages.filter { includeTest || !$0.isTest }
+            let toRemove = _snapshot.cards[idx].messages.filter(shouldRemove)
             let beforeCard = _snapshot.cards[idx]
             recordHandledMessagesLocked(toRemove)
             let beforeMsgs = _snapshot.cards[idx].messages.count
-            _snapshot.cards[idx].messages.removeAll { includeTest || !$0.isTest }
+            _snapshot.cards[idx].messages.removeAll(where: shouldRemove)
             let delta = beforeMsgs - _snapshot.cards[idx].messages.count
             removedMessages += delta
             if delta > 0 {
@@ -103,38 +116,31 @@ extension BoardEngine {
 
         let beforeSnoozed = _snapshot.snoozedCards.count
         for idx in _snapshot.snoozedCards.indices {
-            let toRemove = _snapshot.snoozedCards[idx].card.messages.filter { includeTest || !$0.isTest }
+            let toRemove = _snapshot.snoozedCards[idx].card.messages.filter(shouldRemove)
             recordHandledMessagesLocked(toRemove)
             let beforeMsgs = _snapshot.snoozedCards[idx].card.messages.count
-            _snapshot.snoozedCards[idx].card.messages.removeAll { includeTest || !$0.isTest }
+            _snapshot.snoozedCards[idx].card.messages.removeAll(where: shouldRemove)
             removedMessages += (beforeMsgs - _snapshot.snoozedCards[idx].card.messages.count)
         }
         _snapshot.snoozedCards.removeAll { $0.card.messages.isEmpty }
         let removedSnoozed = beforeSnoozed - _snapshot.snoozedCards.count
 
-        let matchingBanners = bannerNotifications.filter { includeTest || !$0.isTest }
+        let matchingBanners = bannerNotifications.filter(shouldRemove)
         if !matchingBanners.isEmpty {
             recordHandledMessagesLocked(matchingBanners)
-            bannerNotifications.removeAll { includeTest || !$0.isTest }
+            bannerNotifications.removeAll(where: shouldRemove)
         }
 
-        if includeTest {
-            pendingFilteredForEnrichment.removeAll()
-            pendingFilteredOrder.removeAll()
-            pausedArrivalIds.removeAll()
-            _snapshot.pausedArrivalCount = 0
-        } else {
-            pendingFilteredForEnrichment = pendingFilteredForEnrichment.filter { $0.value.isTest }
-            pendingFilteredOrder.removeAll { pendingFilteredForEnrichment[$0] == nil }
-            prunePausedArrivalsLocked { !$0.isTest }
-        }
+        pendingFilteredForEnrichment = pendingFilteredForEnrichment.filter { !shouldRemove($0.value) }
+        pendingFilteredOrder.removeAll { pendingFilteredForEnrichment[$0] == nil }
+        prunePausedArrivalsLocked(where: shouldRemove)
 
         if removedSnoozed > 0 {
             let nextWake = rescheduleSnoozeWakeLocked()
             effects.append(.scheduleNextSnoozeWake(at: nextWake))
         }
         if removedMessages > 0 || removedBoard > 0 || removedSnoozed > 0 || !matchingBanners.isEmpty {
-            sortAndCapCardsLocked()
+            sortAndCapCardsLocked(effects: &effects)
             _snapshot.highlightedCardId = nil
             _snapshot.pulseHighPriority = false
             let settings = settingsStore.load()
@@ -161,32 +167,28 @@ extension BoardEngine {
 
     @discardableResult
     public func hideChannel(title: String) -> [BoardEffect] {
-        lock.lock()
-        defer { lock.unlock() }
-
         _ = settingsStore.update { settings in
             settings.hiddenChannelTitles.insert(title)
             settings.mutedUntilByTitle.removeValue(forKey: title)
         }
+        lock.lock()
+        defer { lock.unlock() }
         return removeMutedChannelStateLocked(title: title)
     }
 
     @discardableResult
     public func muteChannelTemporarily(title: String, duration: TimeInterval) -> [BoardEffect] {
-        lock.lock()
-        defer { lock.unlock() }
-
         let until = clock.now().addingTimeInterval(max(60, duration))
         _ = settingsStore.update { settings in
             settings.mutedUntilByTitle[title] = until
         }
+        lock.lock()
+        defer { lock.unlock() }
         return removeMutedChannelStateLocked(title: title)
     }
 
     @discardableResult
     public func unmuteTemporaryChannel(title: String) -> [BoardEffect] {
-        lock.lock()
-        defer { lock.unlock() }
         _ = settingsStore.update { settings in
             let matchingKeys = settings.mutedUntilByTitle.keys.filter {
                 $0 == title || ChannelTitleMatcher.titlesMatch($0, title)
@@ -200,14 +202,13 @@ extension BoardEngine {
 
     @discardableResult
     public func undoMuteChannel(title: String) -> [BoardEffect] {
-        lock.lock()
-        defer { lock.unlock() }
-
         _ = settingsStore.update { settings in
             settings.hiddenChannelTitles = settings.hiddenChannelTitles.filter {
                 $0 != title && !ChannelTitleMatcher.titlesMatch($0, title)
             }
         }
+        lock.lock()
+        defer { lock.unlock() }
         var effects: [BoardEffect] = []
         _ = restoreMutedCardsFromBufferLocked(matchingTitle: title, to: &effects)
         return effects
@@ -215,9 +216,6 @@ extension BoardEngine {
 
     @discardableResult
     public func undoTemporaryMuteChannel(title: String) -> [BoardEffect] {
-        lock.lock()
-        defer { lock.unlock() }
-
         _ = settingsStore.update { settings in
             let matchingKeys = settings.mutedUntilByTitle.keys.filter {
                 $0 == title || ChannelTitleMatcher.titlesMatch($0, title)
@@ -226,6 +224,8 @@ extension BoardEngine {
                 settings.mutedUntilByTitle.removeValue(forKey: key)
             }
         }
+        lock.lock()
+        defer { lock.unlock() }
         var effects: [BoardEffect] = []
         _ = restoreMutedCardsFromBufferLocked(matchingTitle: title, to: &effects)
         return effects
@@ -233,13 +233,48 @@ extension BoardEngine {
 
     @discardableResult
     public func unmuteAllChannels() -> [BoardEffect] {
-        lock.lock()
-        defer { lock.unlock() }
         _ = settingsStore.update { settings in
             settings.hiddenChannelTitles.removeAll()
             settings.mutedUntilByTitle.removeAll()
         }
         return []
+    }
+
+    @discardableResult
+    public func toggleVIPChannel(title: String) -> [BoardEffect] {
+        let updatedSettings = settingsStore.update { settings in
+            let matching = settings.vipChannelTitles.filter {
+                $0 == title || ChannelTitleMatcher.titlesMatch($0, title)
+            }
+            if !matching.isEmpty {
+                for key in matching {
+                    settings.vipChannelTitles.remove(key)
+                }
+            } else {
+                settings.vipChannelTitles.insert(title)
+            }
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        var changed = false
+        for i in _snapshot.cards.indices where ChannelTitleMatcher.titlesMatch(_snapshot.cards[i].title, title) {
+            let nextVIP = updatedSettings.isVIPChannel(title: _snapshot.cards[i].title)
+            if _snapshot.cards[i].isVIP != nextVIP {
+                _snapshot.cards[i].isVIP = nextVIP
+                changed = true
+            }
+        }
+        for i in _snapshot.snoozedCards.indices where ChannelTitleMatcher.titlesMatch(_snapshot.snoozedCards[i].card.title, title) {
+            let nextVIP = updatedSettings.isVIPChannel(title: _snapshot.snoozedCards[i].card.title)
+            if _snapshot.snoozedCards[i].card.isVIP != nextVIP {
+                _snapshot.snoozedCards[i].card.isVIP = nextVIP
+            }
+        }
+        var effects = applyFilterChangesLocked()
+        if changed, updatedSettings.displayMode == .dedicatedBoard, !effects.contains(where: { if case .renderBoard = $0 { return true }; return false }) {
+            effects.append(.renderBoard(_snapshot))
+        }
+        return effects
     }
 
     private func removeMutedChannelStateLocked(title: String) -> [BoardEffect] {
@@ -299,7 +334,9 @@ extension BoardEngine {
             var filtered: [ChannelCard] = []
             var removedOriginals: [ChannelCard] = []
             for var card in _snapshot.cards {
-                if card.isPinned {
+                let isVIP = settings.isVIPChannel(title: card.title)
+                if card.isVIP != isVIP { card.isVIP = isVIP }
+                if card.isPinned || card.isVIP {
                     filtered.append(card)
                     continue
                 }
@@ -327,7 +364,9 @@ extension BoardEngine {
             var filteredSnoozed: [SnoozedCard] = []
             var snoozedChanged = false
             for var entry in _snapshot.snoozedCards {
-                if entry.card.isPinned {
+                let isVIP = settings.isVIPChannel(title: entry.card.title)
+                if entry.card.isVIP != isVIP { entry.card.isVIP = isVIP }
+                if entry.card.isPinned || entry.card.isVIP {
                     filteredSnoozed.append(entry)
                     continue
                 }
@@ -346,9 +385,9 @@ extension BoardEngine {
                 effects.append(.scheduleNextSnoozeWake(at: nextWake))
             }
 
-            let removedBanners = bannerNotifications.filter { !settings.filterMode.allows($0.priority) && !$0.isTest }
+            let removedBanners = bannerNotifications.filter { !settings.isVIPChannel(title: $0.title) && !settings.filterMode.allows($0.priority) && !$0.isTest }
             if !removedBanners.isEmpty {
-                bannerNotifications.removeAll { !settings.filterMode.allows($0.priority) && !$0.isTest }
+                bannerNotifications.removeAll { !settings.isVIPChannel(title: $0.title) && !settings.filterMode.allows($0.priority) && !$0.isTest }
                 for removedBanner in removedBanners {
                     effects.append(.dismissBanner(removedBanner.id))
                 }
@@ -465,6 +504,7 @@ extension BoardEngine {
         var removedMessages = 0
         for idx in _snapshot.cards.indices {
             if _snapshot.cards[idx].isPinned { continue }
+            if keepP1 && (_snapshot.cards[idx].isVIP || settings.isVIPChannel(title: _snapshot.cards[idx].title)) { continue }
             let originalCard = _snapshot.cards[idx]
             let grace = autoExpireGraceByCardId[_snapshot.cards[idx].id] ?? .distantPast
             let beforeCount = _snapshot.cards[idx].messages.count
@@ -495,7 +535,7 @@ extension BoardEngine {
             }
             return []
         }
-        sortAndCapCardsLocked()
+        sortAndCapCardsLocked(effects: &effects)
         _snapshot.highlightedCardId = nil
         _snapshot.pulseHighPriority = false
         effects[0] = .notifyActiveCountChanged(visibleCountLocked)

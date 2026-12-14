@@ -138,7 +138,11 @@ public protocol BoardEngineProtocol: AnyObject {
     @discardableResult
     func markAllRead(includeTest: Bool) -> [BoardEffect]
     @discardableResult
+    func markAllRead(includeTest: Bool, before: Date?) -> [BoardEffect]
+    @discardableResult
     func hideChannel(title: String) -> [BoardEffect]
+    @discardableResult
+    func toggleVIPChannel(title: String) -> [BoardEffect]
     @discardableResult
     func undoMuteChannel(title: String) -> [BoardEffect]
     @discardableResult
