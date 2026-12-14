@@ -148,7 +148,7 @@ struct DoorayLogWatcherTests {
                     readChannels.append(chId)
                 case .allRead, .allReadBefore:
                     allReadCount.withLock { $0 += 1 }
-                case .channelTransition, .unreadCountIncreased:
+                case .channelTransition, .unreadCountIncreased, .threadsOverviewUnreadDecreased:
                     break
                 }
             }
@@ -430,10 +430,13 @@ struct DoorayLogWatcherTests {
             let readChannels = LockedArray<String>()
             let transitions = LockedArray<ChannelTransitionRecord>()
             let unreadIncreases = LockedArray<(Int, Int)>()
+            let overviewDecreasedCount = LockedBox(0)
             watcher.onEvent = { event in
                 switch event {
                 case .channelMappingDiscovered, .allRead, .allReadBefore:
                     break
+                case .threadsOverviewUnreadDecreased:
+                    overviewDecreasedCount.withLock { $0 += 1 }
                 case .channelRead(let chId, _):
                     readChannels.append(chId)
                 case .channelTransition(let tr):
@@ -448,6 +451,7 @@ struct DoorayLogWatcherTests {
             try append("[info] TenantDataStore.data :: Set\n\"32520001\" -> \"44830001\"\n", to: logPath)
             try append("[info] TenantDataStore.data :: Set\n\"44830001\" -> \"\(AppConstants.doorayThreadsOverviewChannelId)\"\n", to: logPath)
             try append("[info] CountStore.data :: Set\n10 -> 11\n", to: logPath)
+            try append("[info] CountStore.data :: Set\n11 -> 10\n", to: logPath)
             watcher.readIncrementalForTesting(emitEvents: true)
 
             #expect(transitions.elements.count == 2)
@@ -468,6 +472,7 @@ struct DoorayLogWatcherTests {
             #expect(unreadIncreases.elements.count == 1)
             #expect(unreadIncreases.elements[0].0 == 10)
             #expect(unreadIncreases.elements[0].1 == 11)
+            #expect(overviewDecreasedCount.value == 1)
         }
     }
 

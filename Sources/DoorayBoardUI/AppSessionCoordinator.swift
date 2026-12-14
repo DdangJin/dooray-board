@@ -355,6 +355,8 @@ public final class AppSessionCoordinator {
             threadReplyWatcher?.recordChannelTransition(transition, activeChannelId: doorayLogWatcher.activeChannelId)
         case .unreadCountIncreased:
             threadReplyWatcher?.recordUnreadCountIncreased(activeChannelId: doorayLogWatcher.activeChannelId)
+        case .threadsOverviewUnreadDecreased:
+            threadReplyWatcher?.recordThreadsOverviewUnreadDecreased()
         }
     }
 

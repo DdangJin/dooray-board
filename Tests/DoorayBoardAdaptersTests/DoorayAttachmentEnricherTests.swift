@@ -906,4 +906,157 @@ struct DoorayAttachmentEnricherTests {
             #expect(fetchCount.value == 2)
         }
     }
+
+    @Test("fetchThreadChannels parses feed/references/files and resolveMemberNames batches, caches, and coalesces")
+    func threadChannelsAndMemberResolutionWAPI() async throws {
+        try await withTempDirectoryAsync { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies (host_key, name, value, last_access_utc, creation_utc) VALUES ('.dooray.com', 'SESSION', 'thread-token', 100, 100);")
+            }
+
+            let baseTime = Date(timeIntervalSince1970: 1_796_280_000)
+            let clock = FakeClock(initialDate: baseTime)
+            let host = "threadapi.dooray.com"
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB,
+                deepLinkResolver: StubDeepLinkResolver(apiHost: host),
+                session: session,
+                clock: clock,
+                scheduler: FakeScheduler(clock: clock),
+                callbackQueue: nil
+            )
+
+            let requestsSeen = LockedArray<String>()
+            let t1Ms = Int64(baseTime.addingTimeInterval(-60).timeIntervalSince1970 * 1000)
+            let t2Ms = Int64(baseTime.timeIntervalSince1970 * 1000)
+            let threadPayload = """
+            {
+              "result": {
+                "contents": [
+                  {
+                    "channelId": "7001001",
+                    "parentChannelId": "5001001",
+                    "parentChannelLogId": "8001001",
+                    "threadLogs": ["8001002", "8001003"],
+                    "title": "",
+                    "seq": 5,
+                    "readSeq": 3,
+                    "unreadCount": 2,
+                    "updatedAt": \(t2Ms)
+                  },
+                  {
+                    "channelId": "7001002",
+                    "parentChannelId": "5001002",
+                    "parentChannelLogId": "8002001",
+                    "threadLogs": ["8002002"],
+                    "title": "",
+                    "seq": 2,
+                    "readSeq": 2,
+                    "unreadCount": 0,
+                    "updatedAt": \(t1Ms)
+                  }
+                ],
+                "references": {
+                  "channelMap": {
+                    "5001001": {"channelId": "5001001", "title": "[팀] 서비스 배포", "type": "private"},
+                    "5001002": {"channelId": "5001002", "title": "", "opponentId": "9002", "type": "direct"}
+                  },
+                  "channelLogMap": {
+                    "8001001": {"id": "8001001", "channelId": "5001001", "seq": 10, "type": 0, "senderId": "9001", "sentAt": \(t1Ms), "text": "repo 서버에 잠깐 올려서 넘기기"},
+                    "8001002": {"id": "8001002", "channelId": "7001001", "seq": 4, "type": 0, "senderId": "9002", "sentAt": \(t2Ms - 5000), "text": "굿"},
+                    "8001003": {"id": "8001003", "channelId": "7001001", "seq": 5, "type": 0, "senderId": "9003", "sentAt": \(t2Ms), "text": "", "file": {"fileName": "deploy.png", "mimeType": "image/png"}},
+                    "8002001": {"id": "8002001", "channelId": "5001002", "seq": 4, "type": 0, "senderId": "9002", "sentAt": \(t1Ms), "text": "DM 스레드 원글"},
+                    "8002002": {"id": "8002002", "channelId": "7001002", "seq": 2, "type": 0, "senderId": "9002", "sentAt": \(t1Ms), "text": "", "file": {"fileName": "report.pdf", "mimeType": "application/pdf"}}
+                  }
+                }
+              }
+            }
+            """
+            let memberPayload = """
+            {
+              "result": {
+                "contents": [
+                  {"id": "9001", "name": "김개발"},
+                  {"id": "9002", "name": "박리드"},
+                  {"id": "9003", "name": "이디자인"}
+                ]
+              }
+            }
+            """
+
+            StubURLProtocol.register(host: host) { request in
+                let pathAndQuery = (request.url?.path ?? "") + (request.url?.query.map { "?\($0)" } ?? "")
+                requestsSeen.append(pathAndQuery)
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                if pathAndQuery.hasPrefix("/messenger/v1/api/thread-channels") {
+                    return (resp, Data(threadPayload.utf8))
+                } else {
+                    return (resp, Data(memberPayload.utf8))
+                }
+            }
+            defer { StubURLProtocol.unregister(host: host) }
+
+            let snap1 = LockedBox<DoorayThreadChannelsSnapshot?>(nil)
+            let snap2 = LockedBox<DoorayThreadChannelsSnapshot?>(nil)
+            enricher.fetchThreadChannels { snap in snap1.withLock { $0 = snap } }
+            enricher.fetchThreadChannels { snap in snap2.withLock { $0 = snap } }
+
+            for _ in 0..<80 where snap1.value == nil || snap2.value == nil {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            let snapshot = try #require(snap1.value)
+            #expect(snap2.value == snapshot)
+            #expect(snapshot.threads.count == 2)
+            #expect(snapshot.threads[0].channelId == "7001001")
+            #expect(snapshot.threads[0].parentChannelTitle == "[팀] 서비스 배포")
+            #expect(snapshot.threads[0].rootMessageText == "repo 서버에 잠깐 올려서 넘기기")
+            #expect(snapshot.threads[0].recentEntries.count == 2)
+            #expect(snapshot.threads[0].recentEntries[0].displayText == "굿")
+            #expect(snapshot.threads[0].recentEntries[1].displayText == "[사진] deploy.png")
+            #expect(snapshot.threads[1].parentChannelOpponentId == "9002")
+            #expect(snapshot.threads[1].recentEntries[0].displayText == "[파일] report.pdf")
+            #expect(requestsSeen.elements.filter { $0 == "/messenger/v1/api/thread-channels" }.count == 1)
+
+            // Batch resolveMemberNames (invalid non-digit IDs filtered out, valid IDs cached on reuse)
+            let names1 = LockedBox<[String: String]?>(nil)
+            enricher.resolveMemberNames(memberIds: ["9003", "bad-id", "9001", "9002"]) { map in
+                names1.withLock { $0 = map }
+            }
+            for _ in 0..<80 where names1.value == nil {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            #expect(names1.value == ["9001": "김개발", "9002": "박리드", "9003": "이디자인"])
+            let memberRequestsBeforeCache = requestsSeen.elements.filter { $0.hasPrefix("/v2/wapi/members") }.count
+            #expect(memberRequestsBeforeCache == 1)
+            #expect(requestsSeen.elements.contains("/v2/wapi/members?ids=9001,9002,9003"))
+
+            let names2 = LockedBox<[String: String]?>(nil)
+            enricher.resolveMemberNames(memberIds: ["9002", "9003"]) { map in
+                names2.withLock { $0 = map }
+            }
+            for _ in 0..<40 where names2.value == nil {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            #expect(names2.value == ["9002": "박리드", "9003": "이디자인"])
+            #expect(requestsSeen.elements.filter { $0.hasPrefix("/v2/wapi/members") }.count == 1)
+
+            // Purge critical clears memberNameCache
+            enricher.purgeCachesOnMemoryPressure(critical: true)
+            let names3 = LockedBox<[String: String]?>(nil)
+            enricher.resolveMemberNames(memberIds: ["9001"]) { map in
+                names3.withLock { $0 = map }
+            }
+            for _ in 0..<80 where names3.value == nil {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            #expect(names3.value == ["9001": "김개발"])
+            #expect(requestsSeen.elements.filter { $0.hasPrefix("/v2/wapi/members") }.count == 2)
+        }
+    }
 }

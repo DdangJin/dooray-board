@@ -171,6 +171,14 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public var attachment: NotificationAttachment?
     public var repeatCount: Int
 
+    public var threadComponents: (parentRoom: String, threadTopic: String)? {
+        ChannelTitleMatcher.splitThreadTitle(title)
+    }
+
+    public var isThread: Bool {
+        threadComponents != nil
+    }
+
     public init(
         id: UUID = UUID(),
         recId: Int64,
@@ -213,6 +221,14 @@ public struct ChannelCard: Equatable, Sendable, Identifiable {
     public var isSummarizing: Bool
     public var overflowMessageCount: Int
     public var isVIP: Bool
+
+    public var threadComponents: (parentRoom: String, threadTopic: String)? {
+        ChannelTitleMatcher.splitThreadTitle(title)
+    }
+
+    public var isThread: Bool {
+        threadComponents != nil
+    }
 
     public var totalMessageCount: Int {
         messages.count + overflowMessageCount

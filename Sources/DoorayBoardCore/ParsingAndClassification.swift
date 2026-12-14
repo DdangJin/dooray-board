@@ -30,6 +30,14 @@ public enum MessageParser {
     private static let digitsAndColonsChars = CharacterSet(charactersIn: "0123456789:")
 
     public static func parse(body: String) -> (sender: String?, cleanBody: String) {
+        parse(body: body, extractLeadingSender: true)
+    }
+
+    public static func cleanBodyPreservingPrefix(_ body: String) -> String {
+        parse(body: body, extractLeadingSender: false).cleanBody
+    }
+
+    private static func parse(body: String, extractLeadingSender: Bool) -> (sender: String?, cleanBody: String) {
         let normalizedBody = DoorayTextNormalizer.normalizeMentions(body)
         let rawLines = normalizedBody
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -41,7 +49,7 @@ public enum MessageParser {
 
         for (index, rawLine) in rawLines.enumerated() {
             var line = rawLine
-            if index == 0, let extracted = extractSenderPrefix(from: line) {
+            if extractLeadingSender, index == 0, let extracted = extractSenderPrefix(from: line) {
                 sender = extracted.sender
                 line = extracted.remainder
                 firstLineRemainder = extracted.remainder
@@ -609,13 +617,24 @@ public enum NotificationClassifier {
         isTest: Bool,
         channelId: String? = nil,
         attachment: NotificationAttachment? = nil,
-        rule: MentionRule
+        rule: MentionRule,
+        explicitSender: String? = nil
     ) -> DoorayNotification {
-        let parsed = MessageParser.parse(body: body)
+        let trimmedExplicitSender = explicitSender?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSender: String?
+        let resolvedCleanBody: String
+        if let explicit = trimmedExplicitSender, !explicit.isEmpty {
+            resolvedSender = explicit
+            resolvedCleanBody = MessageParser.cleanBodyPreservingPrefix(body)
+        } else {
+            let parsed = MessageParser.parse(body: body)
+            resolvedSender = parsed.sender
+            resolvedCleanBody = parsed.cleanBody
+        }
         var resolvedPriority = classify(
             title: title,
-            rawBody: parsed.cleanBody,
-            parsedSender: parsed.sender,
+            rawBody: resolvedCleanBody,
+            parsedSender: resolvedSender,
             rule: rule
         )
         if let attachment, resolvedPriority != .mention {
@@ -623,8 +642,8 @@ public enum NotificationClassifier {
             if containsMentionKeyword(in: combined, rule: rule) {
                 resolvedPriority = .mention
             } else if resolvedPriority == .dm,
-                      parsed.sender == nil,
-                      isStandaloneWebhookBroadcastCandidate(parsed.cleanBody) {
+                      resolvedSender == nil,
+                      isStandaloneWebhookBroadcastCandidate(resolvedCleanBody) {
                 resolvedPriority = .bot
             }
         }
@@ -634,8 +653,8 @@ public enum NotificationClassifier {
             title: title,
             subtitle: subtitle,
             body: body,
-            sender: parsed.sender,
-            cleanBody: parsed.cleanBody,
+            sender: resolvedSender,
+            cleanBody: resolvedCleanBody,
             priority: resolvedPriority,
             deliveredDate: deliveredDate,
             isTest: isTest,
@@ -823,10 +842,16 @@ public enum ChannelTitleMatcher {
         return (String(title[closeBracket.upperBound...]), true)
     }
 
-    public static func parentRoomTitle(fromThreadTitle title: String) -> String? {
+    public static func splitThreadTitle(_ title: String) -> (parentRoom: String, threadTopic: String)? {
         guard let pipeRange = title.range(of: " | ") else { return nil }
-        let prefix = String(title[..<pipeRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-        return prefix.isEmpty ? nil : prefix
+        let parent = String(title[..<pipeRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !parent.isEmpty else { return nil }
+        let rawTopic = String(title[pipeRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (parentRoom: parent, threadTopic: rawTopic.isEmpty ? "글타래" : rawTopic)
+    }
+
+    public static func parentRoomTitle(fromThreadTitle title: String) -> String? {
+        splitThreadTitle(title)?.parentRoom
     }
 
     public static func titlesMatch(_ lhs: String, _ rhs: String) -> Bool {

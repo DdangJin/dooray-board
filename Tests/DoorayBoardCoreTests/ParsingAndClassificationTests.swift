@@ -596,4 +596,38 @@ struct ParsingAndClassificationTests {
         )
         #expect(threadBotReply.priority == .bot)
     }
+
+    @Test("Splits thread titles cleanly and preserves explicitSender with colons or brackets in body")
+    func splitsThreadTitlesAndPreservesExplicitSender() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+        let split = ChannelTitleMatcher.splitThreadTitle("[팀] 서비스 배포 | repo 서버 반영 확인")
+        #expect(split?.parentRoom == "[팀] 서비스 배포")
+        #expect(split?.threadTopic == "repo 서버 반영 확인")
+        #expect(ChannelTitleMatcher.splitThreadTitle("방제목 | ")?.threadTopic == "글타래")
+        #expect(ChannelTitleMatcher.splitThreadTitle("일반 대화방") == nil)
+
+        // Explicit sender with [외부] tag and body starting with "참고: " or "14:00: "
+        let explicit = NotificationClassifier.makeNotification(
+            recId: 30,
+            title: "[팀] 플랫폼개발 | 작업 완료 안내",
+            subtitle: nil,
+            body: "참고: 14:00: 완료했습니다\n```\ncode\n```",
+            deliveredDate: now,
+            isTest: false,
+            channelId: "4487275976531030899",
+            rule: MentionRule(),
+            explicitSender: "[외부] 9팀 김개발"
+        )
+        #expect(explicit.sender == "[외부] 9팀 김개발")
+        #expect(explicit.cleanBody == "참고: 14:00: 완료했습니다\ncode")
+        #expect(explicit.isThread)
+        #expect(explicit.threadComponents?.parentRoom == "[팀] 플랫폼개발")
+        #expect(explicit.threadComponents?.threadTopic == "작업 완료 안내")
+        #expect(explicit.priority == .group)
+
+        let card = ChannelCard(channelId: explicit.channelId, title: explicit.title, messages: [explicit])
+        #expect(card.isThread)
+        #expect(card.threadComponents?.parentRoom == "[팀] 플랫폼개발")
+    }
 }

@@ -1000,12 +1000,16 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             if newCount > 0 {
                 cancelPendingAllRead()
                 if emitEvents && newCount < oldCount,
-                   let active = activeChannelId,
-                   active != AppConstants.doorayThreadsOverviewChannelId {
-                    recordChannelReadTime(active)
-                    let titles = titlesForChannel(active)
-                    logger?.log("[dooray-log] unread decreased (\(oldCount)->\(newCount)) on active channel \(active)")
-                    emit(.channelRead(channelId: active, knownTitles: titles))
+                   let active = activeChannelId {
+                    if active == AppConstants.doorayThreadsOverviewChannelId {
+                        logger?.log("[dooray-log] unread decreased (\(oldCount)->\(newCount)) on threads overview")
+                        emit(.threadsOverviewUnreadDecreased)
+                    } else {
+                        recordChannelReadTime(active)
+                        let titles = titlesForChannel(active)
+                        logger?.log("[dooray-log] unread decreased (\(oldCount)->\(newCount)) on active channel \(active)")
+                        emit(.channelRead(channelId: active, knownTitles: titles))
+                    }
                 } else if emitEvents && newCount > oldCount {
                     emit(.unreadCountIncreased(oldCount: oldCount, newCount: newCount))
                 }

@@ -9,6 +9,34 @@ struct DoorayThreadReplyWatcherTests {
         private let lock = NSLock()
         private var pagesByChannel: [String: DoorayChannelLogsPage] = [:]
         private var fetchCountByChannel: [String: Int] = [:]
+        private var threadSnapshot: DoorayThreadChannelsSnapshot?
+        private var threadFeedFetchCount = 0
+        private var memberNames: [String: String] = [:]
+        private var memberLookupCalls: [Set<String>] = []
+
+        func setThreadSnapshot(_ snapshot: DoorayThreadChannelsSnapshot?) {
+            lock.lock()
+            threadSnapshot = snapshot
+            lock.unlock()
+        }
+
+        func setMemberNames(_ names: [String: String]) {
+            lock.lock()
+            memberNames = names
+            lock.unlock()
+        }
+
+        func threadFeedCount() -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return threadFeedFetchCount
+        }
+
+        func memberLookupRequests() -> [Set<String>] {
+            lock.lock()
+            defer { lock.unlock() }
+            return memberLookupCalls
+        }
 
         func setPage(_ page: DoorayChannelLogsPage?, for channelId: String) {
             lock.lock()
@@ -38,6 +66,32 @@ struct DoorayThreadReplyWatcherTests {
             let page = pagesByChannel[channelId]
             lock.unlock()
             completion(page)
+        }
+
+        func fetchThreadChannels(
+            completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void
+        ) {
+            lock.lock()
+            threadFeedFetchCount += 1
+            let snap = threadSnapshot
+            lock.unlock()
+            completion(snap)
+        }
+
+        func resolveMemberNames(
+            memberIds: Set<String>,
+            completion: @escaping @Sendable ([String: String]) -> Void
+        ) {
+            lock.lock()
+            memberLookupCalls.append(memberIds)
+            var result: [String: String] = [:]
+            for id in memberIds {
+                if let name = memberNames[id] {
+                    result[id] = name
+                }
+            }
+            lock.unlock()
+            completion(result)
         }
     }
 
@@ -627,5 +681,227 @@ struct DoorayThreadReplyWatcherTests {
         watcher.flushForTesting()
         #expect(watcher.trackedThreadCountForTesting == 0)
         #expect(scheduler.pendingCount == 0)
+    }
+
+    @Test("Authoritative thread feed discovers threads without local clicks, resolves member names, emits file replies, and syncs remote reads")
+    func authoritativeFeedDiscoveryAuthorResolutionFileReplyAndRemoteReadSync() throws {
+        let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_796_290_000))
+        let scheduler = FakeScheduler(clock: clock)
+        let settings = InMemorySettingsStore()
+        let logsFetcher = StubLogsFetcher()
+        let activeChannel = LockedBox<String?>("32520001")
+
+        let threadA = "7101001"
+        let threadB = "7101002"
+        let threadC = "7101003"
+        let t0 = clock.now()
+
+        // Existing unread threadA on startup must be baselined WITHOUT replaying
+        logsFetcher.setThreadSnapshot(
+            DoorayThreadChannelsSnapshot(threads: [
+                DoorayThreadChannelSummary(
+                    channelId: threadA,
+                    parentChannelId: "5001",
+                    parentChannelTitle: "[팀] 서비스 배포",
+                    parentChannelOpponentId: nil,
+                    parentChannelLogId: "6001",
+                    rootMessageText: "repo 서버 반영 확인",
+                    title: nil,
+                    seq: 2,
+                    readSeq: 1,
+                    unreadCount: 1,
+                    updatedAt: t0.addingTimeInterval(-30),
+                    recentEntries: [
+                        DoorayChannelLogEntry(id: "a2", channelId: threadA, seq: 2, type: 0, senderId: "2002", senderName: nil, sentAt: t0.addingTimeInterval(-30), text: "이전 답글", isBotMessage: false, attachment: nil),
+                    ]
+                )
+            ])
+        )
+        logsFetcher.setMemberNames([
+            "2002": "[외부] 9팀 박리드",
+            "3003": "이디자인",
+            "4004": "최담당",
+        ])
+
+        let watcher = DoorayThreadReplyWatcher(
+            logsFetcher: logsFetcher,
+            settingsStore: settings,
+            memberIdProvider: { "1001" },
+            activeChannelIdProvider: { activeChannel.value },
+            clock: clock,
+            calendar: StubCalendar(),
+            scheduler: scheduler,
+            callbackQueue: nil,
+            unreadCheckDelay: 2.0,
+            minPollCooldown: 2.0,
+            safetyPollInterval: 60.0,
+            initialLowPowerMode: false
+        )
+        let emitted = LockedArray<DoorayNotification>()
+        let readSyncs = LockedArray<(String, Set<String>)>()
+        watcher.onNotifications = { items in
+            for item in items { emitted.append(item) }
+        }
+        watcher.onThreadRead = { chId, titles in
+            readSyncs.append((chId, titles))
+        }
+
+        watcher.start()
+        defer { watcher.stop() }
+        watcher.flushForTesting()
+
+        #expect(logsFetcher.threadFeedCount() == 1)
+        #expect(emitted.elements.isEmpty)
+        #expect(watcher.trackedThreadIdsForTesting == [threadA])
+
+        // 1. Reply in threadA (missing senderName -> resolved via resolveMemberNames, preserving "참고:" body)
+        //    AND brand-new threadB (never clicked locally!) with DM opponentId parent + image file reply
+        clock.advance(by: 5.0)
+        let t1 = clock.now()
+        logsFetcher.setThreadSnapshot(
+            DoorayThreadChannelsSnapshot(threads: [
+                DoorayThreadChannelSummary(
+                    channelId: threadA,
+                    parentChannelId: "5001",
+                    parentChannelTitle: "[팀] 서비스 배포",
+                    parentChannelOpponentId: nil,
+                    parentChannelLogId: "6001",
+                    rootMessageText: "repo 서버 반영 확인",
+                    title: nil,
+                    seq: 3,
+                    readSeq: 1,
+                    unreadCount: 2,
+                    updatedAt: t1,
+                    recentEntries: [
+                        DoorayChannelLogEntry(id: "a3", channelId: threadA, seq: 3, type: 0, senderId: "2002", senderName: nil, sentAt: t1, text: "참고: 굿", isBotMessage: false, attachment: nil),
+                    ]
+                ),
+                DoorayThreadChannelSummary(
+                    channelId: threadB,
+                    parentChannelId: "5002",
+                    parentChannelTitle: nil,
+                    parentChannelOpponentId: "4004",
+                    parentChannelLogId: "6002",
+                    rootMessageText: "점검 화면 공유",
+                    title: nil,
+                    seq: 1,
+                    readSeq: 0,
+                    unreadCount: 1,
+                    updatedAt: t1,
+                    recentEntries: [
+                        DoorayChannelLogEntry(id: "b1", channelId: threadB, seq: 1, type: 0, senderId: "3003", senderName: nil, sentAt: t1, text: "", isBotMessage: false, attachment: nil, fileName: "screen.png", isImageFile: true),
+                    ]
+                ),
+            ])
+        )
+        watcher.recordUnreadCountIncreased(activeChannelId: "32520001")
+        watcher.flushForTesting()
+        scheduler.advance(by: 2.0)
+        watcher.flushForTesting()
+
+        // Zero extra per-channel /logs requests because recentEntries covered all seqs
+        #expect(logsFetcher.fetchCount(for: threadA) == 0)
+        #expect(logsFetcher.fetchCount(for: threadB) == 0)
+        #expect(emitted.elements.count == 2)
+
+        let replyA = try #require(emitted.elements.first(where: { $0.channelId == threadA }))
+        #expect(replyA.sender == "[외부] 9팀 박리드")
+        #expect(replyA.cleanBody == "참고: 굿")
+        #expect(replyA.title == "[팀] 서비스 배포 | repo 서버 반영 확인")
+
+        let replyB = try #require(emitted.elements.first(where: { $0.channelId == threadB }))
+        #expect(replyB.sender == "이디자인")
+        #expect(replyB.cleanBody == "[사진] screen.png")
+        #expect(replyB.title == "최담당 | 점검 화면 공유")
+
+        // 2. Gap backfill when recentEntries misses earlier replies (threadC: prevSeq=1 -> seq=4, recentEntries only has seq=4)
+        clock.advance(by: 5.0)
+        let t2 = clock.now()
+        logsFetcher.setPage(
+            DoorayChannelLogsPage(
+                entries: [
+                    DoorayChannelLogEntry(id: "c2", channelId: threadC, seq: 2, type: 0, senderId: "2002", senderName: nil, sentAt: t2.addingTimeInterval(-1), text: "중간 답글", isBotMessage: false, attachment: nil),
+                    DoorayChannelLogEntry(id: "c3", channelId: threadC, seq: 3, type: 0, senderId: "3003", senderName: nil, sentAt: t2, text: "최신 답글", isBotMessage: false, attachment: nil),
+                ],
+                hasPrev: false
+            ),
+            for: threadC
+        )
+        logsFetcher.setThreadSnapshot(
+            DoorayThreadChannelsSnapshot(threads: [
+                DoorayThreadChannelSummary(
+                    channelId: threadA,
+                    parentChannelId: "5001",
+                    parentChannelTitle: "[팀] 서비스 배포",
+                    parentChannelOpponentId: nil,
+                    parentChannelLogId: "6001",
+                    rootMessageText: "repo 서버 반영 확인",
+                    title: nil,
+                    seq: 3,
+                    readSeq: 3, // Remotely / overview read!
+                    unreadCount: 0,
+                    updatedAt: t2,
+                    recentEntries: []
+                ),
+                DoorayThreadChannelSummary(
+                    channelId: threadC,
+                    parentChannelId: "5001",
+                    parentChannelTitle: "[팀] 서비스 배포",
+                    parentChannelOpponentId: nil,
+                    parentChannelLogId: "6003",
+                    rootMessageText: "다중 답글 스레드",
+                    title: nil,
+                    seq: 1,
+                    readSeq: 1,
+                    unreadCount: 0,
+                    updatedAt: t1,
+                    recentEntries: []
+                ),
+            ])
+        )
+        // Trigger 1.5s overview unread decrease poll -> detects threadA readSync and baselines threadC at seq=1
+        activeChannel.value = AppConstants.doorayThreadsOverviewChannelId
+        watcher.recordThreadsOverviewUnreadDecreased()
+        watcher.flushForTesting()
+        scheduler.advance(by: 1.5)
+        watcher.flushForTesting()
+
+        #expect(readSyncs.elements.count == 1)
+        #expect(readSyncs.elements[0].0 == threadA)
+        #expect(readSyncs.elements[0].1.contains("[팀] 서비스 배포 | repo 서버 반영 확인"))
+
+        // Advance threadC from seq 1 to seq 3 with only seq 3 in recentEntries -> backfills via fetchRecentChannelLogs!
+        clock.advance(by: 60.0)
+        logsFetcher.setThreadSnapshot(
+            DoorayThreadChannelsSnapshot(threads: [
+                DoorayThreadChannelSummary(
+                    channelId: threadC,
+                    parentChannelId: "5001",
+                    parentChannelTitle: "[팀] 서비스 배포",
+                    parentChannelOpponentId: nil,
+                    parentChannelLogId: "6003",
+                    rootMessageText: "다중 답글 스레드",
+                    title: nil,
+                    seq: 3,
+                    readSeq: 1,
+                    unreadCount: 2,
+                    updatedAt: clock.now(),
+                    recentEntries: [
+                        DoorayChannelLogEntry(id: "c3", channelId: threadC, seq: 3, type: 0, senderId: "3003", senderName: nil, sentAt: t2, text: "최신 답글", isBotMessage: false, attachment: nil),
+                    ]
+                ),
+            ])
+        )
+        activeChannel.value = "5001"
+        scheduler.advance(by: 60.0)
+        watcher.flushForTesting()
+
+        #expect(logsFetcher.fetchCount(for: threadC) == 1)
+        let cReplies = emitted.elements.filter { $0.channelId == threadC }
+        #expect(cReplies.count == 2)
+        #expect(cReplies[0].sender == "[외부] 9팀 박리드")
+        #expect(cReplies[0].cleanBody == "중간 답글")
+        #expect(cReplies[1].sender == "이디자인")
+        #expect(cReplies[1].cleanBody == "최신 답글")
     }
 }
