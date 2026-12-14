@@ -369,8 +369,230 @@ struct DoorayBoardScreenshotsMain {
             to: (outputDir as NSString).appendingPathComponent("board-standby.png")
         )
 
-        print("Rendered 4 screenshots cleanly to \(outputDir)")
+        let bannerSettings = SettingsSnapshot(
+            displayMode: .banner,
+            filterMode: .priorityAll,
+            mentionKeywords: rule.keywords,
+            targetDisplayName: "Built-in Retina Display",
+            targetDisplayId: 1,
+            toastDuration: 6.0,
+            bannerPosition: .topRight
+        )
+        let bannerNotifications: [DoorayNotification] = [
+            NotificationClassifier.makeNotification(
+                recId: 401,
+                title: "프로덕션 배포 · 릴리즈",
+                subtitle: nil,
+                body: "박리드: @김개발 오늘 15:00 배포 게이트 확인 부탁드립니다.",
+                deliveredDate: now.addingTimeInterval(-12),
+                isTest: false,
+                channelId: "101",
+                attachment: mentionAtt,
+                rule: rule
+            ),
+            NotificationClassifier.makeNotification(
+                recId: 402,
+                title: "인프라운영방 | 장애 대응 체크리스트",
+                subtitle: nil,
+                body: "이데브옵스: 카나리 롤아웃 완료했고 에러율 0% 확인했습니다.",
+                deliveredDate: now.addingTimeInterval(-48),
+                isTest: false,
+                channelId: "402",
+                rule: rule
+            ),
+            NotificationClassifier.makeNotification(
+                recId: 403,
+                title: "이디자인",
+                subtitle: nil,
+                body: "오늘 오후 3시 디자인 리뷰 피그마 링크 공유드립니다!",
+                deliveredDate: now.addingTimeInterval(-110),
+                isTest: false,
+                channelId: "403",
+                rule: rule
+            ),
+        ]
+        renderBannerShowcasePNG(
+            size: NSSize(width: 1600, height: 900),
+            notifications: bannerNotifications,
+            settings: bannerSettings,
+            now: now,
+            calendar: kstCalendar,
+            to: (outputDir as NSString).appendingPathComponent("banner-mode.png")
+        )
+
+        print("Rendered 5 screenshots cleanly to \(outputDir)")
         return 0
+    }
+
+    private static func renderBannerShowcasePNG(
+        size: NSSize,
+        notifications: [DoorayNotification],
+        settings: SettingsSnapshot,
+        now: Date,
+        calendar: Calendar,
+        to outputPath: String
+    ) {
+        let width = Int(size.width)
+        let height = Int(size.height)
+        guard let canvasRep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: width,
+            pixelsHigh: height,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            return
+        }
+        canvasRep.size = size
+
+        var panels: [BannerPanel] = []
+        defer {
+            for panel in panels {
+                panel.close()
+            }
+        }
+
+        NSGraphicsContext.saveGraphicsState()
+        if let ctx = NSGraphicsContext(bitmapImageRep: canvasRep) {
+            NSGraphicsContext.current = ctx
+            ctx.imageInterpolation = .high
+
+            let bgGrad = NSGradient(colors: [
+                NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.17, alpha: 1.0),
+                NSColor(calibratedRed: 0.11, green: 0.15, blue: 0.27, alpha: 1.0),
+                NSColor(calibratedRed: 0.08, green: 0.09, blue: 0.15, alpha: 1.0),
+            ])
+            bgGrad?.draw(in: NSRect(origin: .zero, size: size), angle: 32)
+
+            // Mock desktop top menu bar (28pt height, AppKit coordinates y = size.height - 28)
+            let menuBarH: CGFloat = 28
+            let menuBarRect = NSRect(x: 0, y: size.height - menuBarH, width: size.width, height: menuBarH)
+            NSColor(calibratedWhite: 0.12, alpha: 0.88).setFill()
+            menuBarRect.fill()
+            NSColor(calibratedWhite: 1.0, alpha: 0.10).setFill()
+            NSRect(x: 0, y: size.height - menuBarH, width: size.width, height: 1).fill()
+
+            let leftMenuAttr: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
+                .foregroundColor: NSColor(calibratedWhite: 0.94, alpha: 0.92),
+            ]
+            NSString(string: "Xcode    File    Edit    View    Product    Window    Help")
+                .draw(at: NSPoint(x: 20, y: size.height - 21), withAttributes: leftMenuAttr)
+
+            let rightMenuAttr: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium),
+                .foregroundColor: NSColor(calibratedWhite: 0.94, alpha: 0.92),
+            ]
+            if let bell = NSImage(systemSymbolName: "bell.badge.fill", accessibilityDescription: nil) {
+                let bellCfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
+                if let tinted = bell.withSymbolConfiguration(bellCfg) {
+                    NSColor.systemOrange.set()
+                    tinted.draw(in: NSRect(x: size.width - 134, y: size.height - 22, width: 15, height: 15))
+                }
+            }
+            NSString(string: "3    10:13")
+                .draw(at: NSPoint(x: size.width - 114, y: size.height - 21), withAttributes: rightMenuAttr)
+
+            // Subtle mock focused editor window on the left so banners visibly float top-right without stealing focus
+            let editorRect = NSRect(x: 56, y: 84, width: 1020, height: 740)
+            let editorPath = NSBezierPath(roundedRect: editorRect, xRadius: 14, yRadius: 14)
+            NSColor(calibratedRed: 0.09, green: 0.11, blue: 0.16, alpha: 0.92).setFill()
+            editorPath.fill()
+            NSColor(calibratedWhite: 1.0, alpha: 0.12).setStroke()
+            editorPath.lineWidth = 1
+            editorPath.stroke()
+
+            let titleBarRect = NSRect(x: editorRect.minX, y: editorRect.maxY - 38, width: editorRect.width, height: 38)
+            NSColor(calibratedWhite: 1.0, alpha: 0.04).setFill()
+            NSBezierPath(roundedRect: titleBarRect, xRadius: 14, yRadius: 14).fill()
+            for (idx, dotColor) in [NSColor.systemRed, .systemYellow, .systemGreen].enumerated() {
+                dotColor.withAlphaComponent(0.75).setFill()
+                let dotRect = NSRect(x: editorRect.minX + 18 + CGFloat(idx) * 20, y: editorRect.maxY - 24, width: 11, height: 11)
+                NSBezierPath(ovalIn: dotRect).fill()
+            }
+            let editorTitleAttr: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
+                .foregroundColor: NSColor(calibratedWhite: 0.85, alpha: 0.72),
+            ]
+            NSString(string: "BoardEngine.swift — 작업 중인 주 모니터 (포커스 유지)")
+                .draw(at: NSPoint(x: editorRect.minX + 86, y: editorRect.maxY - 25), withAttributes: editorTitleAttr)
+
+            let codeAttr: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular),
+                .foregroundColor: NSColor(calibratedWhite: 0.86, alpha: 0.56),
+            ]
+            let codeCommentAttr: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedSystemFont(ofSize: 13.5, weight: .regular),
+                .foregroundColor: NSColor.systemTeal.withAlphaComponent(0.65),
+            ]
+            let lines: [(String, Bool)] = [
+                ("// 코딩·문서 작업 중에도 DoorayBoard 배너는 키보드 포커스를 뺏지 않습니다.", true),
+                ("func processIncomingBatch(_ notifications: [DoorayNotification]) -> [BoardEffect] {", false),
+                ("    let visible = engine.showBatch(notifications, bypassFilter: false)", false),
+                ("    // 호버 시 카운트다운 일시정지 · 스와이프로 즉시 닫기 · 30분 보류", true),
+                ("    return visible", false),
+                ("}", false),
+            ]
+            for (idx, item) in lines.enumerated() {
+                let y = editorRect.maxY - 88 - CGFloat(idx) * 28
+                NSString(string: item.0).draw(
+                    at: NSPoint(x: editorRect.minX + 36, y: y),
+                    withAttributes: item.1 ? codeCommentAttr : codeAttr
+                )
+            }
+
+            var cursorTopY = size.height - menuBarH - 18
+            for note in notifications {
+                let panel = BannerPanel(
+                    notification: note,
+                    settings: settings,
+                    mentionMatcher: MentionHighlighter(),
+                    motionInputProvider: { AccessibilityMotionInput() },
+                    nowProvider: { now },
+                    calendar: calendar
+                )
+                panels.append(panel)
+                guard let contentView = panel.contentView else { continue }
+                contentView.layoutSubtreeIfNeeded()
+                let bounds = contentView.bounds
+                guard let panelRep = contentView.bitmapImageRepForCachingDisplay(in: bounds) else { continue }
+                panelRep.size = bounds.size
+                contentView.cacheDisplay(in: bounds, to: panelRep)
+
+                let destRect = NSRect(
+                    x: size.width - bounds.width - 20,
+                    y: cursorTopY - bounds.height,
+                    width: bounds.width,
+                    height: bounds.height
+                )
+                NSGraphicsContext.saveGraphicsState()
+                let shadow = NSShadow()
+                shadow.shadowColor = NSColor.black.withAlphaComponent(0.45)
+                shadow.shadowBlurRadius = 18
+                shadow.shadowOffset = NSSize(width: 0, height: -6)
+                shadow.set()
+                panelRep.draw(
+                    in: destRect,
+                    from: .zero,
+                    operation: .sourceOver,
+                    fraction: 1.0,
+                    respectFlipped: false,
+                    hints: nil
+                )
+                NSGraphicsContext.restoreGraphicsState()
+                cursorTopY = destRect.minY - 12
+            }
+        }
+        NSGraphicsContext.restoreGraphicsState()
+
+        if let pngData = canvasRep.representation(using: .png, properties: [:]) {
+            try? pngData.write(to: URL(fileURLWithPath: outputPath))
+        }
     }
 
     private static func renderBoardPNG(
