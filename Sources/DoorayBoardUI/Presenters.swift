@@ -110,14 +110,23 @@ public struct DefaultBoardPresenter: BoardPresenterProtocol {
         if card.isPinned {
             parts.append("고정됨")
         }
-        parts.append(card.title)
+        if let threadParts = card.threadComponents {
+            parts.append("글타래")
+            parts.append(threadParts.parentRoom)
+            parts.append(threadParts.threadTopic)
+        } else {
+            parts.append(card.title)
+        }
         parts.append("\(prioLabel) 알림 \(card.messages.count)건")
         let latest = card.messages.first
         let snippetRaw = latest?.attachment?.title ?? latest?.cleanBody ?? ""
         let snippet = snippetRaw
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if !snippet.isEmpty {
+        let sender = latest?.sender?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let sender, !sender.isEmpty {
+            parts.append(snippet.isEmpty ? sender : String("\(sender): \(snippet)".prefix(96)))
+        } else if !snippet.isEmpty {
             parts.append(String(snippet.prefix(80)))
         }
         if let summary = card.summaryText?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
@@ -147,6 +156,12 @@ public struct DefaultBannerPresenter: BannerPresenterProtocol {
     }
 
     public static func accessibilitySummary(for notification: DoorayNotification) -> String {
+        let titlePart: String
+        if let threadParts = notification.threadComponents {
+            titlePart = "글타래, \(threadParts.parentRoom), \(threadParts.threadTopic)"
+        } else {
+            titlePart = notification.title
+        }
         let bodyText: String
         if let sender = notification.sender, !sender.isEmpty {
             bodyText = notification.cleanBody.isEmpty ? sender : "\(sender): \(notification.cleanBody)"
@@ -155,7 +170,7 @@ public struct DefaultBannerPresenter: BannerPresenterProtocol {
         }
         let attSummaryPart = notification.attachment?.title.map { " · \($0)" } ?? ""
         return bodyText.isEmpty
-            ? "\(notification.title)\(attSummaryPart)"
-            : "\(notification.title), \(bodyText)\(attSummaryPart)"
+            ? "\(titlePart)\(attSummaryPart)"
+            : "\(titlePart), \(bodyText)\(attSummaryPart)"
     }
 }

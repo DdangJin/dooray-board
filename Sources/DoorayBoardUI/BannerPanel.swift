@@ -89,6 +89,11 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     public var titleLabelIdentifierForTesting: ObjectIdentifier? {
         persistentTitleLabel.map(ObjectIdentifier.init)
     }
+    public var titleTextForTesting: String? { persistentTitleLabel?.stringValue }
+    public var subtitleTextForTesting: String? {
+        guard let sub = persistentSubtitleLabel, !sub.isHidden else { return nil }
+        return sub.stringValue
+    }
     public var attachmentTitleForTesting: String? {
         guard let attBox = persistentAttBox, !attBox.isHidden else { return nil }
         return persistentAttTitleLabel?.stringValue
@@ -360,12 +365,15 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         var contentHeight: CGFloat = 14 + ceil(20 * scale)
 
         if privacyModeEnabled {
+            if notification.isThread {
+                contentHeight += 2 + ceil(16 * scale)
+            }
             contentHeight += 4 + ceil(17 * scale) + 16
             let scaledMax = ceil(maxCardHeight * max(1.0, scale))
             return min(max(contentHeight, minCardHeight), scaledMax)
         }
 
-        if let subtitle = notification.subtitle, !subtitle.isEmpty {
+        if (notification.subtitle?.isEmpty == false) || notification.isThread {
             contentHeight += 2 + ceil(16 * scale)
         }
 
@@ -742,8 +750,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             }
         }
 
+        let threadParts = notification.threadComponents
         if let titleLabel = persistentTitleLabel {
-            titleLabel.stringValue = notification.title
+            titleLabel.stringValue = threadParts?.parentRoom ?? notification.title
             titleLabel.font = NSFont.systemFont(ofSize: round(14 * mult), weight: .semibold)
         }
         if let timeLabel = persistentTimeLabel {
@@ -791,6 +800,11 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             if !privacyMasked, let subtitle = notification.subtitle, !subtitle.isEmpty {
                 subtitleLabel.isHidden = false
                 subtitleLabel.stringValue = subtitle
+                subtitleLabel.font = NSFont.systemFont(ofSize: round(12 * mult), weight: .medium)
+                subtitleLabel.textColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.90 : 0.68)
+            } else if let threadParts {
+                subtitleLabel.isHidden = false
+                subtitleLabel.stringValue = privacyMasked ? "글타래" : "글타래 · \(threadParts.threadTopic)"
                 subtitleLabel.font = NSFont.systemFont(ofSize: round(12 * mult), weight: .medium)
                 subtitleLabel.textColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.90 : 0.68)
             } else {

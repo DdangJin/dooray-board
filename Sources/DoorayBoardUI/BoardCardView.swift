@@ -38,6 +38,10 @@ public final class BoardCardView: AccessibleCardContainerView {
     private var expandButton: PillActionButton?
     private weak var expandedScrollViewRef: NSScrollView?
     private var pinBadgeLabelView: NSTextField?
+    private var threadBadgeView: NSView?
+    private var titleLabelView: NSTextField?
+    private var threadTopicLabel: NSTextField?
+    private var threadTopicRow: NSView?
     private var secondaryLabelAlphaValue: CGFloat = 0.64
     private let copyFeedbackWorkItem = WorkItemBox()
     private var mainStackView: NSStackView?
@@ -90,6 +94,9 @@ public final class BoardCardView: AccessibleCardContainerView {
     public var summaryLabelMaxLinesForTesting: Int? { summaryLabel?.maximumNumberOfLines }
     public var isPinBadgeVisibleForTesting: Bool { pinBadgeView?.isHidden == false }
     public var pinBadgeTextForTesting: String? { pinBadgeLabelView?.stringValue }
+    public var isThreadBadgeVisibleForTesting: Bool { threadBadgeView?.isHidden == false }
+    public var displayedTitleTextForTesting: String? { titleLabelView?.stringValue }
+    public var threadTopicTextForTesting: String? { threadTopicRow?.isHidden == false ? threadTopicLabel?.stringValue : nil }
     public var muteButtonTitleForTesting: String { muteButton.title }
     public var muteButtonToolTipForTesting: String? { muteButton.toolTip }
     public var secondaryLabelAlphaForTesting: CGFloat { secondaryLabelAlphaValue }
@@ -618,6 +625,10 @@ public final class BoardCardView: AccessibleCardContainerView {
         topRowView = nil
         pinBadgeView = nil
         pinBadgeLabelView = nil
+        threadBadgeView = nil
+        titleLabelView = nil
+        threadTopicLabel = nil
+        threadTopicRow = nil
         vipBadgeView = nil
         actionRowView = nil
         summaryBadgeLabel = nil
@@ -713,6 +724,9 @@ public final class BoardCardView: AccessibleCardContainerView {
             stripe.widthAnchor.constraint(equalToConstant: 3.5),
         ])
 
+        let highContrast = motionInputProvider().increaseContrast
+        let threadParts = card.threadComponents
+
         var topRowViews: [NSView] = []
 
         let (pinBadge, pinLbl) = makePillWithLabel(
@@ -746,7 +760,19 @@ public final class BoardCardView: AccessibleCardContainerView {
             topRowViews.append(makePill(text: badgeText, background: badgeColor, textColor: BoardColors.textPrimary))
         }
 
-        let titleLabel = NSTextField(wrappingLabelWithString: card.title)
+        if threadParts != nil {
+            let (tBadge, _) = makePillWithLabel(
+                symbolName: "bubble.left.and.text.bubble.right.fill",
+                text: "글타래",
+                background: NSColor.systemTeal.withAlphaComponent(highContrast ? 0.34 : 0.22),
+                textColor: NSColor.systemTeal.blended(withFraction: 0.50, of: .white) ?? .white
+            )
+            self.threadBadgeView = tBadge
+            topRowViews.append(tBadge)
+        }
+
+        let displayedTitle = threadParts?.parentRoom ?? card.title
+        let titleLabel = NSTextField(wrappingLabelWithString: displayedTitle)
         titleLabel.font = NSFont.systemFont(ofSize: scale.titleFontSize(multiplier: fontMultiplier, isDense: isDense), weight: .bold)
         titleLabel.textColor = prio == .bot ? BoardColors.textWhite(alpha: 0.84) : BoardColors.textPrimary
         titleLabel.usesSingleLineMode = (scale.titleMaxLines == 1)
@@ -755,6 +781,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         titleLabel.isSelectable = false
         titleLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        self.titleLabelView = titleLabel
         topRowViews.append(titleLabel)
 
         if card.totalMessageCount > 1 {
@@ -790,7 +817,12 @@ public final class BoardCardView: AccessibleCardContainerView {
         let persistentSummaryBox = makePersistentSummaryStripView()
         updateSummaryStripInPlace()
 
-        var verticalViews: [NSView] = [topRow, persistentSummaryBox]
+        var verticalViews: [NSView] = [topRow]
+        if let threadParts, !privacyModeEnabled {
+            let topicRow = makeThreadTopicRow(topic: threadParts.threadTopic, highContrast: highContrast)
+            verticalViews.append(topicRow)
+        }
+        verticalViews.append(persistentSummaryBox)
 
         let maxMessagesToShow = scale.maxMessagesToShow(isDense: isDense)
         var expandControl: PillActionButton?
@@ -817,7 +849,6 @@ public final class BoardCardView: AccessibleCardContainerView {
             verticalViews.append(btn)
         }
 
-        let highContrast = motionInputProvider().increaseContrast
         let bodyFontSize = scale.bodyFontSize(multiplier: fontMultiplier, isDense: isDense)
         let bodyMaxLines = scale.bodyMaxLines(isDense: isDense)
         var messageViews: [NSView] = []
@@ -1035,7 +1066,7 @@ public final class BoardCardView: AccessibleCardContainerView {
             baseAlpha: 0.16,
             hoverAlpha: 0.28,
             borderAlpha: 0.28,
-            toolTip: "이 대화방 알림 숨기기",
+            toolTip: card.isThread ? "이 글타래 알림 숨기기" : "이 대화방 알림 숨기기",
             onTap: { [weak self] in
                 self?.onMute()
             }
@@ -1060,7 +1091,13 @@ public final class BoardCardView: AccessibleCardContainerView {
 
         var actionViews: [NSView] = []
         if scale == .hero || scale == .large {
-            let openHint = NSTextField(labelWithString: useDeepLinkOnCardClick ? "클릭하여 대화방 열기" : "클릭하여 메신저 열기")
+            let openTitle: String
+            if useDeepLinkOnCardClick {
+                openTitle = card.isThread ? "클릭하여 글타래 열기" : "클릭하여 대화방 열기"
+            } else {
+                openTitle = "클릭하여 메신저 열기"
+            }
+            let openHint = NSTextField(labelWithString: openTitle)
             openHint.font = NSFont.systemFont(ofSize: round(11 * CGFloat(fontMultiplier)), weight: .regular)
             openHint.textColor = BoardColors.textWhite(alpha: highContrast ? 0.88 : 0.72)
             openHint.toolTip = useDeepLinkOnCardClick
@@ -1118,6 +1155,42 @@ public final class BoardCardView: AccessibleCardContainerView {
             scrollView.contentView.scroll(to: NSPoint(x: 0, y: maxY))
             scrollView.reflectScrolledClipView(scrollView.contentView)
         }
+    }
+
+    private func makeThreadTopicRow(topic: String, highContrast: Bool) -> NSView {
+        let row = NSStackView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 4
+
+        if let sym = NSImage(systemSymbolName: "arrow.turn.down.right", accessibilityDescription: nil) {
+            let iconCfg = NSImage.SymbolConfiguration(
+                pointSize: round(9.5 * CGFloat(fontMultiplier)),
+                weight: .semibold
+            )
+            let iv = NSImageView(image: sym.withSymbolConfiguration(iconCfg) ?? sym)
+            iv.contentTintColor = BoardColors.textWhite(alpha: highContrast ? 0.86 : 0.56)
+            iv.translatesAutoresizingMaskIntoConstraints = false
+            iv.setContentHuggingPriority(.required, for: .horizontal)
+            iv.setContentCompressionResistancePriority(.required, for: .horizontal)
+            row.addArrangedSubview(iv)
+        }
+
+        let topicFontSize = max(10.5, scale.timeFontSize(multiplier: fontMultiplier, isDense: isDense) - 0.5)
+        let label = NSTextField(labelWithString: topic)
+        label.font = NSFont.systemFont(ofSize: topicFontSize, weight: .medium)
+        label.textColor = BoardColors.textWhite(alpha: highContrast ? 0.90 : 0.68)
+        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 1
+        label.isSelectable = false
+        label.toolTip = topic
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        row.addArrangedSubview(label)
+
+        self.threadTopicLabel = label
+        self.threadTopicRow = row
+        return row
     }
 
     private func makePersistentSummaryStripView() -> NSView {

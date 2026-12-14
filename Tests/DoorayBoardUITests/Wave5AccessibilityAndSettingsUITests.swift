@@ -356,4 +356,100 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
         vipBtn.performClick(nil)
         XCTAssertEqual(toggledVIP, ["최근일반방"])
     }
+
+    func testThreadCardAndBannerRenderThreadBadgeParentRoomTopicSenderAndVoiceOver() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let threadMsg = NotificationClassifier.makeNotification(
+            recId: 0,
+            title: "[팀] 서비스 배포 | repo 서버 반영 확인",
+            subtitle: nil,
+            body: "굿",
+            deliveredDate: now,
+            isTest: false,
+            channelId: "7001001",
+            rule: MentionRule(),
+            explicitSender: "박리드"
+        )
+        let threadCard = ChannelCard(channelId: "7001001", title: threadMsg.title, messages: [threadMsg])
+        let normalMsg = NotificationClassifier.makeNotification(
+            recId: 1,
+            title: "일반 대화방",
+            subtitle: nil,
+            body: "김개발: 안녕하세요",
+            deliveredDate: now,
+            isTest: false,
+            channelId: "5001001",
+            rule: MentionRule()
+        )
+        let normalCard = ChannelCard(channelId: "5001001", title: normalMsg.title, messages: [normalMsg])
+
+        let threadCardView = BoardCardView(
+            frame: NSRect(x: 0, y: 0, width: 420, height: 220),
+            card: threadCard,
+            isHighlighted: false,
+            scale: .medium,
+            privacyModeEnabled: false,
+            nowProvider: { now },
+            onActivate: { _ in },
+            onDismiss: {},
+            onMute: {},
+            onTogglePin: {},
+            onOpenAttachmentLink: { _ in }
+        )
+        XCTAssertTrue(threadCardView.isThreadBadgeVisibleForTesting)
+        XCTAssertEqual(threadCardView.displayedTitleTextForTesting, "[팀] 서비스 배포")
+        XCTAssertEqual(threadCardView.threadTopicTextForTesting, "repo 서버 반영 확인")
+
+        let cardSummary = DefaultBoardPresenter.cardAccessibilitySummary(for: threadCard)
+        XCTAssertTrue(cardSummary.contains("글타래"))
+        XCTAssertTrue(cardSummary.contains("[팀] 서비스 배포"))
+        XCTAssertTrue(cardSummary.contains("repo 서버 반영 확인"))
+        XCTAssertTrue(cardSummary.contains("박리드: 굿"))
+
+        // Privacy mode masks threadTopicRow on card
+        threadCardView.configure(
+            frame: NSRect(x: 0, y: 0, width: 420, height: 220),
+            card: threadCard,
+            isHighlighted: false,
+            scale: .medium,
+            isDense: false,
+            isExpanded: false,
+            fontMultiplier: 1.0,
+            useDeepLinkOnCardClick: true,
+            privacyModeEnabled: true,
+            mentionMatcher: MentionHighlighter(),
+            mentionRule: MentionRule()
+        )
+        XCTAssertTrue(threadCardView.isThreadBadgeVisibleForTesting)
+        XCTAssertNil(threadCardView.threadTopicTextForTesting)
+
+        let normalCardView = BoardCardView(
+            frame: NSRect(x: 0, y: 0, width: 420, height: 220),
+            card: normalCard,
+            isHighlighted: false,
+            scale: .medium,
+            nowProvider: { now },
+            onActivate: { _ in },
+            onDismiss: {},
+            onMute: {},
+            onTogglePin: {},
+            onOpenAttachmentLink: { _ in }
+        )
+        XCTAssertFalse(normalCardView.isThreadBadgeVisibleForTesting)
+        XCTAssertEqual(normalCardView.displayedTitleTextForTesting, "일반 대화방")
+        XCTAssertNil(normalCardView.threadTopicTextForTesting)
+
+        // BannerPanel renders parentRoom as title and "글타래 · <topic>" as subtitle, allocating subtitle height
+        let bannerSettings = SettingsSnapshot(displayMode: .banner)
+        let bannerPanel = BannerPanel(notification: threadMsg, settings: bannerSettings)
+        XCTAssertEqual(bannerPanel.titleTextForTesting, "[팀] 서비스 배포")
+        XCTAssertEqual(bannerPanel.subtitleTextForTesting, "글타래 · repo 서버 반영 확인")
+        let normalNoSubHeight = BannerPanel.measureHeight(for: normalMsg, fontMultiplier: 1.0, privacyModeEnabled: false)
+        let threadHeight = BannerPanel.measureHeight(for: threadMsg, fontMultiplier: 1.0, privacyModeEnabled: false)
+        XCTAssertGreaterThanOrEqual(threadHeight, normalNoSubHeight)
+
+        let bannerSummary = DefaultBannerPresenter.accessibilitySummary(for: threadMsg)
+        XCTAssertTrue(bannerSummary.contains("글타래"))
+        XCTAssertTrue(bannerSummary.contains("박리드: 굿"))
+    }
 }

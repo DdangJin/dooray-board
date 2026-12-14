@@ -116,8 +116,10 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
     private final class FakeThreadReplyWatcher: @unchecked Sendable, ThreadReplyWatcherPort {
         var onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
+        var onThreadRead: (@Sendable (_ channelId: String, _ knownTitles: Set<String>) -> Void)?
         var transitions: [ChannelTransitionRecord] = []
         var unreadIncreaseCalls = 0
+        var overviewUnreadDecreaseCalls = 0
         var deliveredOSNotifications: [(String?, String, String, Date)] = []
         var readChannelIds: [String] = []
         var sleepingStates: [Bool] = []
@@ -138,6 +140,9 @@ final class AppSessionCoordinatorTests: XCTestCase {
         func recordUnreadCountIncreased(activeChannelId: String?) {
             _ = activeChannelId
             unreadIncreaseCalls += 1
+        }
+        func recordThreadsOverviewUnreadDecreased() {
+            overviewUnreadDecreaseCalls += 1
         }
         func recordOSNotificationDelivered(channelId: String?, title: String, cleanBody: String, deliveredDate: Date) {
             deliveredOSNotifications.append((channelId, title, cleanBody, deliveredDate))
@@ -1052,6 +1057,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         )
         h.coordinator.handleReadSyncEvent(.channelTransition(transition))
         h.coordinator.handleReadSyncEvent(.unreadCountIncreased(oldCount: 10, newCount: 11))
+        h.coordinator.handleReadSyncEvent(.threadsOverviewUnreadDecreased)
         h.coordinator.handleReadSyncEvent(.channelRead(channelId: "44830001", knownTitles: []))
         h.coordinator.handleDisplaySleeping()
         h.coordinator.handleDisplayOrSystemWake()
@@ -1060,6 +1066,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
         XCTAssertEqual(h.threadReplyWatcher.transitions, [transition])
         XCTAssertEqual(h.threadReplyWatcher.unreadIncreaseCalls, 1)
+        XCTAssertEqual(h.threadReplyWatcher.overviewUnreadDecreaseCalls, 1)
         XCTAssertEqual(h.threadReplyWatcher.readChannelIds, ["44830001"])
         XCTAssertEqual(h.threadReplyWatcher.sleepingStates, [true, false])
         XCTAssertEqual(h.threadReplyWatcher.lowPowerStates, [true])
@@ -1097,6 +1104,15 @@ final class AppSessionCoordinatorTests: XCTestCase {
         wait(for: [mainRunLoopDrain], timeout: 1.0)
 
         XCTAssertTrue(h.engine.snapshot.cards.contains(where: { $0.channelId == "44830001" && $0.highestPriority == .group }))
+
+        // Remote read synced from DoorayThreadReplyWatcher auto-dismisses the thread card
+        h.threadReplyWatcher.onThreadRead?("44830001", ["Monitor Alerts | 메모리 오류"])
+        let readDrain = expectation(description: "thread remote read dispatched to main actor")
+        DispatchQueue.main.async {
+            readDrain.fulfill()
+        }
+        wait(for: [readDrain], timeout: 1.0)
+        XCTAssertFalse(h.engine.snapshot.cards.contains(where: { $0.channelId == "44830001" }))
     }
 
     func testPauseTransitionWakesDueSnoozedCardsImmediately() {

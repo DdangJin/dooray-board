@@ -221,6 +221,12 @@ public final class AppSessionCoordinator {
                 self.applyEffects(self.engine.showBatch(items, bypassFilter: false))
             }
         }
+        threadReplyWatcher?.onThreadRead = { [weak self] channelId, knownTitles in
+            Self.dispatchToMain { [weak self] in
+                guard let self else { return }
+                self.applyEffects(self.engine.markChannelRead(channelId: channelId, knownTitles: knownTitles))
+            }
+        }
     }
 
     public func initializeFocusState() {
