@@ -129,13 +129,14 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         self.state = state
         self.callbacks = callbacks
 
+        let initialContentHeight = Self.preferredContentHeight(for: Self.tabIdentifiers[0].rawValue)
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 580, height: 500),
+            contentRect: NSRect(x: 0, y: 0, width: 580, height: initialContentHeight),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
         )
-        window.title = "DoorayBoard 세부 설정"
+        window.title = "DoorayBoard 설정 — 알림 · 필터"
         window.isReleasedWhenClosed = false
         window.level = .normal
         window.toolbarStyle = .preference
@@ -399,17 +400,45 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         selectTab(identifier: sender.itemIdentifier)
     }
 
+    private static func preferredContentHeight(for tabIdentifier: String) -> CGFloat {
+        switch tabIdentifier {
+        case "notifications": return 460
+        case "display": return 410
+        case "rooms": return 520
+        case "system": return 410
+        default: return 460
+        }
+    }
+
     private func selectTab(identifier: NSToolbarItem.Identifier) {
         tabView.selectTabViewItem(withIdentifier: identifier.rawValue)
+        if let selected = tabView.selectedTabViewItem {
+            window?.title = "DoorayBoard 설정 — \(selected.label)"
+        }
+        guard let win = window else { return }
+        let targetContentH = Self.preferredContentHeight(for: identifier.rawValue)
+        let targetWinFrame = win.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 580, height: targetContentH))
+        let currentFrame = win.frame
+        if abs(currentFrame.height - targetWinFrame.height) > 0.5 || abs(currentFrame.width - targetWinFrame.width) > 0.5 {
+            let nextFrame = NSRect(
+                x: currentFrame.origin.x,
+                y: currentFrame.maxY - targetWinFrame.height,
+                width: targetWinFrame.width,
+                height: targetWinFrame.height
+            )
+            let animate = !MotionPolicy.shouldReduceMotion(input: SystemAccessibilityMotionReader.current()) && win.isVisible
+            win.setFrame(nextFrame, display: true, animate: animate)
+        }
     }
 
     // MARK: - UI Construction
 
     private func buildUI(in window: NSWindow) {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 580, height: 500))
+        let initialH = Self.preferredContentHeight(for: Self.tabIdentifiers[0].rawValue)
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 580, height: initialH))
         window.contentView = root
 
-        tabView.frame = NSRect(x: 12, y: 12, width: 556, height: 476)
+        tabView.frame = NSRect(x: 12, y: 12, width: 556, height: initialH - 24)
         tabView.translatesAutoresizingMaskIntoConstraints = false
         tabView.tabViewType = .noTabsNoBorder
         root.addSubview(tabView)
@@ -473,6 +502,9 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
                 scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor),
                 scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor),
 
+                doc.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+                doc.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor),
+                doc.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
                 doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
                 stack.topAnchor.constraint(equalTo: doc.topAnchor, constant: 16),
                 stack.leadingAnchor.constraint(equalTo: doc.leadingAnchor, constant: 18),
@@ -548,7 +580,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         let keywordRow = NSStackView()
         keywordRow.orientation = .horizontal
         keywordRow.alignment = .centerY
-        keywordRow.spacing = 8
+        keywordRow.spacing = 12
 
         let kwLabel = NSTextField(labelWithString: "멘션 키워드")
         kwLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
@@ -587,7 +619,10 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         aiSummaryStatusLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         aiSummaryStatusLabel.textColor = .secondaryLabelColor
         aiSummaryStatusLabel.lineBreakMode = .byWordWrapping
+        aiSummaryStatusLabel.preferredMaxLayoutWidth = 500
+        aiSummaryStatusLabel.setContentCompressionResistancePriority(.required, for: .vertical)
         stack.addArrangedSubview(aiSummaryStatusLabel)
+        aiSummaryStatusLabel.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor).isActive = true
 
         soundCheckbox.target = self
         soundCheckbox.action = #selector(playSoundToggled)
@@ -695,6 +730,8 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         let intro = NSTextField(wrappingLabelWithString: "숨긴 대화방은 알림 보드에서 카드로 표시되지 않습니다. 이름을 직접 추가하거나 일시/영구 숨김을 관리할 수 있습니다.")
         intro.font = NSFont.systemFont(ofSize: 12, weight: .regular)
         intro.textColor = .secondaryLabelColor
+        intro.preferredMaxLayoutWidth = 500
+        intro.setContentCompressionResistancePriority(.required, for: .vertical)
         intro.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(intro)
 
@@ -758,6 +795,9 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             roomsScrollView.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -18),
             roomsScrollView.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -16),
 
+            roomsDocumentView.leadingAnchor.constraint(equalTo: roomsScrollView.contentView.leadingAnchor),
+            roomsDocumentView.trailingAnchor.constraint(equalTo: roomsScrollView.contentView.trailingAnchor),
+            roomsDocumentView.topAnchor.constraint(equalTo: roomsScrollView.contentView.topAnchor),
             roomsDocumentView.widthAnchor.constraint(equalTo: roomsScrollView.contentView.widthAnchor),
 
             roomsStackView.topAnchor.constraint(equalTo: roomsDocumentView.topAnchor, constant: 10),
@@ -781,7 +821,10 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         let hotkeyHelp = NSTextField(wrappingLabelWithString: "⌃⌥⌘B 보드 숨김 · ⌃⌥⌘P 일시정지 · ⌃⌥⌘C 알림 지우기 · ⌃⌥⌘Z 다시 보기 · ⌃⌥⌘O 중요 이동")
         hotkeyHelp.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         hotkeyHelp.textColor = .secondaryLabelColor
+        hotkeyHelp.preferredMaxLayoutWidth = 500
+        hotkeyHelp.setContentCompressionResistancePriority(.required, for: .vertical)
         stack.addArrangedSubview(hotkeyHelp)
+        hotkeyHelp.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor).isActive = true
 
         deepLinkCheckbox.target = self
         deepLinkCheckbox.action = #selector(deepLinkToggled)
@@ -944,7 +987,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
 
         if !tempMutes.isEmpty {
             addDivider(to: roomsStackView)
-            roomsStackView.addArrangedSubview(makeSectionHeader("일시 알림 끄기 (\(tempMutes.count)개)"))
+            roomsStackView.addArrangedSubview(makeSectionHeader("일시 알림 끄기 (\(tempMutesAll.count)개)"))
             for (title, expiry) in tempMutes {
                 let remaining = BoardFormatters.formatWakeTime(expiry, relativeTo: state.now, calendar: state.calendar)
                 let row = makeRoomRow(

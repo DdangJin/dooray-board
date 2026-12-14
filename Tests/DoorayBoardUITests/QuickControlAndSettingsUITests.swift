@@ -686,6 +686,75 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         XCTAssertEqual(openedLog, 1)
     }
 
+    func testMilestone10SettingsTopAnchoredResizeTitleSyncAndTempMuteHeader() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let cal = Calendar(identifier: .gregorian)
+        let display = DisplayDescriptor(
+            displayId: 22,
+            name: "Main Display",
+            frame: DisplayRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: DisplayRect(x: 0, y: 0, width: 1440, height: 875),
+            isPrimary: true
+        )
+        let state = QuickControlState(
+            settings: SettingsSnapshot(
+                displayMode: .dedicatedBoard,
+                mutedUntilByTitle: [
+                    "알파방": now.addingTimeInterval(3600),
+                    "베타방": now.addingTimeInterval(7200),
+                ]
+            ),
+            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            displays: [display],
+            resolvedDisplay: display,
+            targetDisplayName: display.name,
+            highPriorityItems: [],
+            recentItems: [],
+            dismissedHistory: [],
+            snoozedCards: [],
+            recentTitles: [],
+            visibleCount: 0,
+            hasPinnedCards: false,
+            hasUnpinnedCards: false,
+            isSummarizerAvailable: true,
+            updateStatus: .idle,
+            loginItemState: nil,
+            appVersion: "1.11.0",
+            now: now,
+            calendar: cal
+        )
+
+        let controller = SettingsWindowController(state: state, callbacks: SettingsWindowCallbacks())
+        defer { controller.close() }
+
+        let window = try XCTUnwrap(controller.window)
+        let initialMaxY = window.frame.maxY
+        let tab0Height = window.frame.height
+        XCTAssertEqual(window.title, "DoorayBoard 설정 — 알림 · 필터")
+
+        controller.selectTabForTesting(index: 1)
+        XCTAssertEqual(window.title, "DoorayBoard 설정 — 화면 · 보드")
+        XCTAssertEqual(window.frame.maxY, initialMaxY, accuracy: 1.0)
+        let tab1Height = window.frame.height
+        XCTAssertNotEqual(tab1Height, tab0Height, accuracy: 2.0)
+
+        controller.selectTabForTesting(index: 2)
+        XCTAssertEqual(window.title, "DoorayBoard 설정 — 숨긴 대화방")
+        XCTAssertEqual(window.frame.maxY, initialMaxY, accuracy: 1.0)
+        let tab2Height = window.frame.height
+        XCTAssertGreaterThan(tab2Height, tab1Height)
+
+        // Filtered query still shows total active temporary mute count (2개) in section header
+        controller.setRoomsSearchQueryForTesting("알파")
+        let tab2Root = try XCTUnwrap(controller.tabViewForTesting.tabViewItem(at: 2).view)
+        let tab2Texts = collectSubviews(ofType: NSTextField.self, in: tab2Root).map(\.stringValue)
+        XCTAssertTrue(tab2Texts.contains("일시 알림 끄기 (2개)"))
+
+        controller.selectTabForTesting(index: 3)
+        XCTAssertEqual(window.title, "DoorayBoard 설정 — 동작 · 시스템")
+        XCTAssertEqual(window.frame.maxY, initialMaxY, accuracy: 1.0)
+    }
+
     private func collectSubviews<T: NSView>(ofType type: T.Type, in root: NSView) -> [T] {
         var result: [T] = []
         for sub in root.subviews {
