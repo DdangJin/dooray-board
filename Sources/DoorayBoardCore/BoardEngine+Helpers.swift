@@ -177,13 +177,27 @@ extension BoardEngine {
         }
     }
 
+    private func isDuplicateRecentNotificationLocked(
+        _ candidate: DoorayNotification,
+        existing: DoorayNotification
+    ) -> Bool {
+        if existing.id == candidate.id { return true }
+        if candidate.recId > 0 && existing.recId == candidate.recId { return true }
+        if let chA = candidate.channelId, !chA.isEmpty, chA == existing.channelId,
+           abs(candidate.deliveredDate.timeIntervalSince(existing.deliveredDate)) <= 2.0,
+           candidate.cleanBody == existing.cleanBody {
+            return true
+        }
+        return false
+    }
+
     func recordRecentNotificationLocked(_ notification: DoorayNotification, insertAtFront: Bool) {
         var copy = notification
         if copy.attachment == nil, let cachedAtt = attachmentCache[copy.id] {
             copy.attachment = cachedAtt
         }
         if let idx = _snapshot.recentNotifications.firstIndex(where: { existing in
-            existing.id == copy.id || (copy.recId > 0 && existing.recId == copy.recId)
+            isDuplicateRecentNotificationLocked(copy, existing: existing)
         }) {
             let existing = _snapshot.recentNotifications[idx]
             if copy.attachment == nil { copy.attachment = existing.attachment }
@@ -210,17 +224,22 @@ extension BoardEngine {
         fallbackCandidates: [DoorayNotification],
         settings: SettingsSnapshot
     ) -> [DoorayNotification] {
-        guard _snapshot.recentNotifications.count < maxRecentNotifications else {
+        guard !fallbackCandidates.isEmpty else {
             return _snapshot.recentNotifications
         }
-        var seenIds = Set(_snapshot.recentNotifications.map(\.id))
-        var seenRecIds = Set(_snapshot.recentNotifications.lazy.filter { $0.recId > 0 }.map(\.recId))
         let now = clock.now()
 
         for raw in fallbackCandidates {
-            if seenIds.contains(raw.id) || (raw.recId > 0 && seenRecIds.contains(raw.recId)) {
+            if _snapshot.recentNotifications.contains(where: { isDuplicateRecentNotificationLocked(raw, existing: $0) }) {
                 continue
             }
+            let isFull = _snapshot.recentNotifications.count >= maxRecentNotifications
+            if isFull,
+               let oldestDate = _snapshot.recentNotifications.last?.deliveredDate,
+               raw.deliveredDate <= oldestDate {
+                continue
+            }
+
             var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
             item = applyLearnedNonDMClassificationLocked(item)
             if item.attachment == nil, let cachedAtt = attachmentCache[item.id] {
@@ -230,13 +249,13 @@ extension BoardEngine {
             if isChannelMutedLocked(item.title, settings: settings, now: now) { continue }
             if !settings.isVIPChannel(title: item.title) && !settings.filterMode.allows(item.priority) { continue }
 
-            seenIds.insert(item.id)
-            if item.recId > 0 {
-                seenRecIds.insert(item.recId)
+            if let insertIdx = _snapshot.recentNotifications.firstIndex(where: { item.deliveredDate > $0.deliveredDate }) {
+                _snapshot.recentNotifications.insert(item, at: insertIdx)
+            } else {
+                _snapshot.recentNotifications.append(item)
             }
-            _snapshot.recentNotifications.append(item)
-            if _snapshot.recentNotifications.count >= maxRecentNotifications {
-                break
+            if _snapshot.recentNotifications.count > maxRecentNotifications {
+                _snapshot.recentNotifications = Array(_snapshot.recentNotifications.prefix(maxRecentNotifications))
             }
         }
         return _snapshot.recentNotifications

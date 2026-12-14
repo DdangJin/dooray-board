@@ -753,6 +753,11 @@ struct DoorayThreadReplyWatcherTests {
         #expect(logsFetcher.threadFeedCount() == 1)
         #expect(emitted.elements.isEmpty)
         #expect(watcher.trackedThreadIdsForTesting == [threadA])
+        // Baseline populates recentNotifications for on-demand "다시보기" WITHOUT emitting to board
+        #expect(watcher.recentNotifications.count == 1)
+        #expect(watcher.recentNotifications.first?.channelId == threadA)
+        #expect(watcher.recentNotifications.first?.sender == "[외부] 9팀 박리드")
+        #expect(watcher.recentNotifications.first?.cleanBody == "이전 답글")
 
         // 1. Reply in threadA (missing senderName -> resolved via resolveMemberNames, preserving "참고:" body)
         //    AND brand-new threadB (never clicked locally!) with DM opponentId parent + image file reply

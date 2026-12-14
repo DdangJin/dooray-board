@@ -66,6 +66,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private let stateLock = NSLock()
     private var _onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
     private var _onThreadRead: (@Sendable (_ channelId: String, _ knownTitles: Set<String>) -> Void)?
+    private var _recentNotifications: [DoorayNotification] = []
+    private let maxRecentNotifications = 20
 
     private var isRunning = false
     private var isDisplaySleeping = false
@@ -86,6 +88,10 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private var trackedThreads: [String: TrackedThread] = [:]
     private var lastReadAtByChannel: [String: Date] = [:]
     private var recentOSNotifications: [RecentOSNotification] = []
+
+    public var recentNotifications: [DoorayNotification] {
+        stateLock.withLock { _recentNotifications }
+    }
 
     public var onNotifications: (@Sendable ([DoorayNotification]) -> Void)? {
         get {
@@ -335,6 +341,11 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             if critical {
                 let cutoff = self.clock.now().addingTimeInterval(-3600)
                 self.lastReadAtByChannel = self.lastReadAtByChannel.filter { $0.value >= cutoff }
+                self.stateLock.withLock {
+                    if self._recentNotifications.count > 5 {
+                        self._recentNotifications = Array(self._recentNotifications.prefix(5))
+                    }
+                }
             }
         }
     }
@@ -651,6 +662,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             }
             feedBaselined = true
             logger?.log("[thread-watcher] baselined \(snapshot.threads.count) thread(s) from thread-channels feed")
+            seedRecentHistoryFromBaselineLocked(snapshot)
             scheduleSafetyTimerLocked()
             return
         }
@@ -965,19 +977,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 continue
             }
 
-            let attachmentSearchText = [
-                entry.attachment?.title ?? "",
-                entry.attachment?.text ?? "",
-                entry.attachment?.extraSearchableText ?? "",
-            ].joined(separator: "\n")
-            let senderPrefix = (entry.senderName?.isEmpty == false) ? "\(entry.senderName!): " : ""
-            let previewBody = entry.displayText.isEmpty
-                ? (entry.attachment?.title ?? "")
-                : "\(senderPrefix)\(entry.displayText)"
-            let combinedMentionText = attachmentSearchText.isEmpty
-                ? previewBody
-                : "\(previewBody)\n\(attachmentSearchText)"
-            if entry.isBotMessage && !NotificationClassifier.containsMentionKeyword(in: combinedMentionText, rule: mentionRule) {
+            if entry.isBotMessage && !Self.botEntryMentionsUser(entry, rule: mentionRule) {
                 continue
             }
 
@@ -1057,35 +1057,21 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                     rootMessageText: candidate.rootMessageText
                 )
 
-            let bodyText = entry.displayText
-            let rawNotificationBody: String
-            if !bodyText.isEmpty {
-                rawNotificationBody = bodyText
-            } else if let attTitle = entry.attachment?.title, !attTitle.isEmpty {
-                rawNotificationBody = attTitle
-            } else if let sender = resolvedSender, !sender.isEmpty {
-                rawNotificationBody = sender
-            } else {
-                continue
-            }
-
-            let notif = NotificationClassifier.makeNotification(
-                recId: 0,
-                title: resolvedTitle,
-                subtitle: nil,
-                body: rawNotificationBody,
-                deliveredDate: entry.sentAt,
-                isTest: false,
-                channelId: candidate.channelId,
-                attachment: entry.attachment,
-                rule: mentionRule,
-                explicitSender: resolvedSender
+            let notif = makeNotification(
+                for: candidate,
+                resolvedSender: resolvedSender,
+                resolvedParent: resolvedParent,
+                resolvedTitle: resolvedTitle,
+                mentionRule: mentionRule
             )
-            notifications.append(notif)
-            channelIdsLogged.insert(candidate.channelId)
+            if let notif {
+                notifications.append(notif)
+                channelIdsLogged.insert(candidate.channelId)
+            }
         }
 
         guard !notifications.isEmpty else { return }
+        recordRecentNotifications(notifications)
         let emittedBatch = notifications
         let channelDesc = channelIdsLogged.sorted().joined(separator: ",")
         logger?.log("[thread-watcher] detected \(emittedBatch.count) new reply(ies) in tracked thread \(channelDesc)")
@@ -1097,6 +1083,183 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             }
         } else {
             handler(emittedBatch)
+        }
+    }
+
+    private static func botEntryMentionsUser(_ entry: DoorayChannelLogEntry, rule: MentionRule) -> Bool {
+        let attachmentSearchText = [
+            entry.attachment?.title ?? "",
+            entry.attachment?.text ?? "",
+            entry.attachment?.extraSearchableText ?? "",
+        ].joined(separator: "\n")
+        let senderPrefix = (entry.senderName?.isEmpty == false) ? "\(entry.senderName!): " : ""
+        let previewBody = entry.displayText.isEmpty
+            ? (entry.attachment?.title ?? "")
+            : "\(senderPrefix)\(entry.displayText)"
+        let combinedMentionText = attachmentSearchText.isEmpty
+            ? previewBody
+            : "\(previewBody)\n\(attachmentSearchText)"
+        return NotificationClassifier.containsMentionKeyword(in: combinedMentionText, rule: rule)
+    }
+
+    private func makeNotification(
+        for candidate: PendingReplyCandidate,
+        resolvedSender: String?,
+        resolvedParent: String?,
+        resolvedTitle: String,
+        mentionRule: MentionRule
+    ) -> DoorayNotification? {
+        let entry = candidate.entry
+        let bodyText = entry.displayText
+        let rawNotificationBody: String
+        if !bodyText.isEmpty {
+            rawNotificationBody = bodyText
+        } else if let attTitle = entry.attachment?.title, !attTitle.isEmpty {
+            rawNotificationBody = attTitle
+        } else if let sender = resolvedSender, !sender.isEmpty {
+            rawNotificationBody = sender
+        } else {
+            return nil
+        }
+
+        return NotificationClassifier.makeNotification(
+            recId: 0,
+            title: resolvedTitle,
+            subtitle: nil,
+            body: rawNotificationBody,
+            deliveredDate: entry.sentAt,
+            isTest: false,
+            channelId: candidate.channelId,
+            attachment: entry.attachment,
+            rule: mentionRule,
+            explicitSender: resolvedSender
+        )
+    }
+
+    private func seedRecentHistoryFromBaselineLocked(_ snapshot: DoorayThreadChannelsSnapshot) {
+        let myMemberId = memberIdProvider()
+        let mentionRule = settingsStore.load().mentionRule
+        var baselineCandidates: [PendingReplyCandidate] = []
+        var idsToResolve: Set<String> = []
+
+        for summary in snapshot.threads.prefix(10) {
+            guard let feed = feedThreads[summary.channelId] else { continue }
+            guard let latestPeer = summary.recentEntries
+                .filter({ entry in
+                    if let myMemberId, !myMemberId.isEmpty, entry.senderId == myMemberId {
+                        return false
+                    }
+                    if entry.displayText.isEmpty && entry.attachment == nil {
+                        return false
+                    }
+                    if entry.isBotMessage && !Self.botEntryMentionsUser(entry, rule: mentionRule) {
+                        return false
+                    }
+                    return true
+                })
+                .max(by: { $0.seq < $1.seq }) else {
+                continue
+            }
+
+            let candidate = PendingReplyCandidate(
+                channelId: summary.channelId,
+                entry: latestPeer,
+                parentTitle: feed.parentTitle,
+                parentOpponentId: feed.parentOpponentId,
+                resolvedParentName: feed.resolvedParentName,
+                rawThreadTitle: summary.title,
+                rootMessageText: feed.rootMessageText
+            )
+            baselineCandidates.append(candidate)
+
+            if (latestPeer.senderName ?? "").isEmpty,
+               !latestPeer.isBotMessage,
+               let sid = latestPeer.senderId,
+               DoorayDeepLinkResolver.isStrictAsciiDigits(sid) {
+                idsToResolve.insert(sid)
+            }
+            if (feed.parentTitle ?? feed.resolvedParentName ?? "").isEmpty,
+               let oppId = feed.parentOpponentId,
+               DoorayDeepLinkResolver.isStrictAsciiDigits(oppId) {
+                idsToResolve.insert(oppId)
+            }
+        }
+
+        guard !baselineCandidates.isEmpty else { return }
+
+        let resolvedBaselineCandidates = baselineCandidates
+        let finishBaselineHistory: @Sendable ([String: String]) -> Void = { [weak self] nameMap in
+            guard let self else { return }
+            self.runOnWatchQueue { [weak self] in
+                guard let self, self.isRunning else { return }
+                var seeded: [DoorayNotification] = []
+                for candidate in resolvedBaselineCandidates {
+                    let entry = candidate.entry
+                    let resolvedSender = entry.senderName ?? entry.senderId.flatMap { nameMap[$0] }
+                    let resolvedParent = candidate.parentTitle
+                        ?? candidate.resolvedParentName
+                        ?? candidate.parentOpponentId.flatMap { nameMap[$0] }
+                    if var feed = self.feedThreads[candidate.channelId],
+                       let resolvedParent, !resolvedParent.isEmpty,
+                       feed.resolvedParentName == nil {
+                        feed.resolvedParentName = resolvedParent
+                        feed.threadTitle = Self.buildThreadTitle(
+                            parentTitle: resolvedParent,
+                            rawThreadTitle: candidate.rawThreadTitle,
+                            rootMessageText: candidate.rootMessageText
+                        )
+                        self.feedThreads[candidate.channelId] = feed
+                    }
+                    let title = self.feedThreads[candidate.channelId]?.threadTitle
+                        ?? Self.buildThreadTitle(
+                            parentTitle: resolvedParent,
+                            rawThreadTitle: candidate.rawThreadTitle,
+                            rootMessageText: candidate.rootMessageText
+                        )
+                    if let notif = self.makeNotification(
+                        for: candidate,
+                        resolvedSender: resolvedSender,
+                        resolvedParent: resolvedParent,
+                        resolvedTitle: title,
+                        mentionRule: mentionRule
+                    ) {
+                        seeded.append(notif)
+                    }
+                }
+                self.recordRecentNotifications(seeded)
+            }
+        }
+
+        if idsToResolve.isEmpty {
+            finishBaselineHistory([:])
+        } else {
+            logsFetcher.resolveMemberNames(memberIds: idsToResolve) { nameMap in
+                finishBaselineHistory(nameMap)
+            }
+        }
+    }
+
+    private func recordRecentNotifications(_ newItems: [DoorayNotification]) {
+        guard !newItems.isEmpty else { return }
+        stateLock.withLock {
+            for item in newItems {
+                _recentNotifications.removeAll { existing in
+                    existing.id == item.id
+                        || (existing.channelId == item.channelId
+                            && abs(existing.deliveredDate.timeIntervalSince(item.deliveredDate)) <= 2.0
+                            && existing.cleanBody == item.cleanBody)
+                }
+                _recentNotifications.append(item)
+            }
+            _recentNotifications.sort { lhs, rhs in
+                if lhs.deliveredDate != rhs.deliveredDate {
+                    return lhs.deliveredDate > rhs.deliveredDate
+                }
+                return lhs.title < rhs.title
+            }
+            if _recentNotifications.count > maxRecentNotifications {
+                _recentNotifications = Array(_recentNotifications.prefix(maxRecentNotifications))
+            }
         }
     }
 

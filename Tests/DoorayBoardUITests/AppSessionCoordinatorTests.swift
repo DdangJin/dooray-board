@@ -115,6 +115,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
     }
 
     private final class FakeThreadReplyWatcher: @unchecked Sendable, ThreadReplyWatcherPort {
+        var recentNotifications: [DoorayNotification] = []
         var onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
         var onThreadRead: (@Sendable (_ channelId: String, _ knownTitles: Set<String>) -> Void)?
         var transitions: [ChannelTransitionRecord] = []
@@ -1324,5 +1325,96 @@ final class AppSessionCoordinatorTests: XCTestCase {
         _ = header.hideBoardButtonForTesting.accessibilityPerformPress()
         XCTAssertTrue(h.settings.load().isBoardHidden)
         XCTAssertNil(h.overlay.boardPanelForTesting)
+    }
+
+    func testReplayHistoryIncludesThreadReplyWatcherRecentNotificationsAndDrawerRendersThreadBadge() throws {
+        let h = makeHarness(
+            initialSettings: SettingsSnapshot(
+                displayMode: .dedicatedBoard,
+                targetDisplayName: "Offscreen Display",
+                targetDisplayId: 1
+            )
+        )
+        defer { h.overlay.stop() }
+        h.coordinator.wire()
+
+        let base = h.clock.now().addingTimeInterval(-120)
+        let osOld = NotificationClassifier.makeNotification(
+            recId: 201,
+            title: "일반 대화방",
+            subtitle: nil,
+            body: "김개발: 안녕하세요",
+            deliveredDate: base,
+            isTest: false,
+            channelId: "room-old",
+            rule: MentionRule()
+        )
+        let threadNew = NotificationClassifier.makeNotification(
+            recId: 0,
+            title: "[팀] 서비스 배포 | repo 서버 반영 확인",
+            subtitle: nil,
+            body: "굿",
+            deliveredDate: base.addingTimeInterval(60),
+            isTest: false,
+            channelId: "thread-9001",
+            rule: MentionRule(),
+            explicitSender: "박리드"
+        )
+        h.watcher.recentNotifications = [osOld]
+        h.threadReplyWatcher.recentNotifications = [threadNew]
+
+        let history = h.coordinator.recentNotificationMenuItems()
+        XCTAssertEqual(history.count, 2)
+        XCTAssertEqual(history.first?.title, "[팀] 서비스 배포 | repo 서버 반영 확인")
+        XCTAssertEqual(history.first?.sender, "박리드")
+        XCTAssertEqual(h.coordinator.nextReplayableTitle(), "[팀] 서비스 배포 | repo 서버 반영 확인")
+
+        // QuickControlPanel recent drawer displays "글타래" badge and sender in row title
+        let quickState = QuickControlState(
+            settings: h.settings.load(),
+            watcherStatus: .watching(appId: 1, lastRecId: 201),
+            displays: [DisplayDescriptor(displayId: 1, name: "Offscreen Display", frame: DisplayRect(x: 0, y: 0, width: 1280, height: 800), visibleFrame: DisplayRect(x: 0, y: 0, width: 1280, height: 775), isPrimary: true)],
+            resolvedDisplay: nil,
+            targetDisplayName: "Offscreen Display",
+            highPriorityItems: [],
+            recentItems: history,
+            dismissedHistory: [],
+            snoozedCards: [],
+            recentTitles: [],
+            visibleCount: 0,
+            pausedArrivalCount: 0,
+            pausedCatchUpSummary: nil,
+            hasPinnedCards: false,
+            hasUnpinnedCards: false,
+            isSummarizerAvailable: false,
+            summarizerAvailability: .unsupportedOS,
+            updateStatus: .idle,
+            loginItemState: nil,
+            appVersion: "1.11.0",
+            now: h.clock.now(),
+            calendar: h.calendar.calendar
+        )
+        let quickPanel = QuickControlPanel(callbacks: QuickControlCallbacks())
+        defer { quickPanel.dismiss() }
+        quickPanel.show(
+            anchoredTo: NSRect(x: 800, y: 760, width: 28, height: 22),
+            state: quickState,
+            visibleFrameOverride: NSRect(x: 0, y: 0, width: 1280, height: 775)
+        )
+        quickPanel.simulateRecentDrawerToggleForTesting()
+        let contentView = try XCTUnwrap(quickPanel.contentView)
+        var labels: [String] = []
+        func collectTextFields(_ view: NSView) {
+            if let tf = view as? NSTextField { labels.append(tf.stringValue) }
+            for sub in view.subviews { collectTextFields(sub) }
+        }
+        collectTextFields(contentView)
+        XCTAssertTrue(labels.contains("글타래"))
+        XCTAssertTrue(labels.contains(where: { $0.contains("박리드: 굿") }))
+
+        // Replay Latest brings back the thread card onto the board with sender intact
+        h.coordinator.replayLatest()
+        XCTAssertEqual(h.engine.snapshot.cards.first?.channelId, "thread-9001")
+        XCTAssertEqual(h.engine.snapshot.cards.first?.messages.first?.sender, "박리드")
     }
 }

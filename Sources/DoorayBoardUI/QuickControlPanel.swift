@@ -1292,15 +1292,26 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
         let entries = Array(state.recentItems.prefix(15))
         for entry in entries {
-            let badge = entry.priority.badgeText ?? "일반"
+            let isThread = (ChannelTitleMatcher.splitThreadTitle(entry.title) != nil)
+            let badge: String
             let badgeColor: NSColor
             switch entry.priority {
-            case .mention: badgeColor = .systemOrange
-            case .dm: badgeColor = .systemBlue
-            case .group: badgeColor = .systemGray
-            case .bot: badgeColor = .systemTeal
+            case .mention:
+                badge = entry.priority.badgeText ?? "@멘션"
+                badgeColor = .systemOrange
+            case .dm:
+                badge = entry.priority.badgeText ?? "DM"
+                badgeColor = .systemBlue
+            case .group:
+                badge = isThread ? "글타래" : "일반"
+                badgeColor = isThread ? .systemTeal : .systemGray
+            case .bot:
+                badge = entry.priority.badgeText ?? "BOT"
+                badgeColor = .systemTeal
             }
-            let snippet = entry.snippet.isEmpty ? "" : " — \(String(entry.snippet.prefix(24)))"
+            let senderPrefix = (entry.sender?.isEmpty == false) ? "\(entry.sender!): " : ""
+            let previewBody = "\(senderPrefix)\(entry.snippet)"
+            let snippet = previewBody.isEmpty ? "" : " — \(String(previewBody.prefix(28)))"
             let timeText = BoardFormatters.formatTime(entry.deliveredDate, calendar: state.calendar)
             let row = ClickableActionRow(
                 badgeText: badge,

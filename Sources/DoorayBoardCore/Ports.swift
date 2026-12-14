@@ -96,6 +96,7 @@ public enum ReadSyncEvent: Equatable, Sendable {
 }
 
 public protocol ThreadReplyWatcherPort: AnyObject {
+    var recentNotifications: [DoorayNotification] { get }
     var onNotifications: (@Sendable ([DoorayNotification]) -> Void)? { get set }
     var onThreadRead: (@Sendable (_ channelId: String, _ knownTitles: Set<String>) -> Void)? { get set }
 
@@ -113,6 +114,8 @@ public protocol ThreadReplyWatcherPort: AnyObject {
 }
 
 public extension ThreadReplyWatcherPort {
+    var recentNotifications: [DoorayNotification] { [] }
+
     var onThreadRead: (@Sendable (_ channelId: String, _ knownTitles: Set<String>) -> Void)? {
         get { nil }
         set {}

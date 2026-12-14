@@ -609,6 +609,27 @@ public final class AppSessionCoordinator {
            !items.contains(where: { $0.id == latest.id || (latest.recId > 0 && $0.recId == latest.recId) }) {
             items.insert(latest, at: 0)
         }
+        if let threadItems = threadReplyWatcher?.recentNotifications, !threadItems.isEmpty {
+            for t in threadItems {
+                let duplicate = items.contains { existing in
+                    existing.id == t.id
+                        || (t.recId > 0 && existing.recId == t.recId)
+                        || (t.channelId != nil
+                            && existing.channelId == t.channelId
+                            && abs(existing.deliveredDate.timeIntervalSince(t.deliveredDate)) <= 2.0
+                            && existing.cleanBody == t.cleanBody)
+                }
+                if !duplicate {
+                    items.append(t)
+                }
+            }
+            items.sort { lhs, rhs in
+                if lhs.deliveredDate != rhs.deliveredDate {
+                    return lhs.deliveredDate > rhs.deliveredDate
+                }
+                return lhs.title < rhs.title
+            }
+        }
         return items
     }
 

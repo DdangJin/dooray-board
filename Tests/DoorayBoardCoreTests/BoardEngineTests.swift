@@ -1453,4 +1453,62 @@ struct BoardEngineTests {
             }))
         }
     }
+
+    @Test("mergedRecentCandidatesLocked interleaves newer fallback thread replies even when 20 recent items exist and deduplicates safely")
+    func recentHistoryInterleavesNewerThreadFallbacksAtCapacity() {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let base = h.clock.now().addingTimeInterval(-600)
+
+        var twentyRooms: [DoorayNotification] = []
+        for idx in 1...20 {
+            twentyRooms.append(
+                makeNotif(
+                    recId: Int64(idx),
+                    title: "일반방 \(idx)",
+                    body: "김개발: 메시지 \(idx)",
+                    deliveredDate: base.addingTimeInterval(Double(idx * 10)),
+                    channelId: "room-\(idx)"
+                )
+            )
+        }
+        _ = h.engine.showBatch(twentyRooms, bypassFilter: false)
+        _ = h.engine.markAllRead(includeTest: false)
+        #expect(h.engine.snapshot.recentNotifications.count == 20)
+
+        // Thread reply delivered AFTER all 20 rooms arrives via fallbackCandidates (recId=0)
+        let threadReply = NotificationClassifier.makeNotification(
+            recId: 0,
+            title: "[팀] 서비스 배포 | repo 서버 반영 확인",
+            subtitle: nil,
+            body: "굿",
+            deliveredDate: base.addingTimeInterval(250),
+            isTest: false,
+            channelId: "thread-7001",
+            rule: MentionRule(),
+            explicitSender: "박리드"
+        )
+        let duplicateThreadCopy = NotificationClassifier.makeNotification(
+            id: UUID(),
+            recId: 0,
+            title: "[팀] 서비스 배포 | repo 서버 반영 확인",
+            subtitle: nil,
+            body: "굿",
+            deliveredDate: base.addingTimeInterval(250.5),
+            isTest: false,
+            channelId: "thread-7001",
+            rule: MentionRule(),
+            explicitSender: "박리드"
+        )
+
+        let history = h.engine.recentHistory(fallbackCandidates: [threadReply, duplicateThreadCopy])
+        #expect(history.count == 20)
+        #expect(history.first?.title == "[팀] 서비스 배포 | repo 서버 반영 확인")
+        #expect(history.first?.sender == "박리드")
+        #expect(history.filter { $0.title == "[팀] 서비스 배포 | repo 서버 반영 확인" }.count == 1)
+
+        // Calling replayLatest reproduces the interleaved thread card cleanly
+        _ = h.engine.replayLatest(fallbackCandidates: [threadReply])
+        #expect(h.engine.snapshot.cards.first?.channelId == "thread-7001")
+        #expect(h.engine.snapshot.cards.first?.messages.first?.sender == "박리드")
+    }
 }
