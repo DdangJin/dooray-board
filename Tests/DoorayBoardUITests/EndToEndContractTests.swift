@@ -1,0 +1,960 @@
+import AppKit
+import DoorayBoardCore
+import DoorayBoardUI
+import XCTest
+
+@MainActor
+final class EndToEndContractTests: XCTestCase {
+    private final class FixedClock: @unchecked Sendable, ClockPort {
+        var current: Date
+        init(_ date: Date) { self.current = date }
+        func now() -> Date { current }
+    }
+
+    private struct FixedCalendar: CalendarPort {
+        let calendar: Calendar = {
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = TimeZone(identifier: "Asia/Seoul")!
+            return cal
+        }()
+    }
+
+    private final class InlineScheduler: @unchecked Sendable, SchedulerPort {
+        private final class Token: @unchecked Sendable, SchedulerToken {
+            func cancel() {}
+        }
+
+        func scheduleOnce(after delay: TimeInterval, action: @escaping @Sendable () -> Void) -> any SchedulerToken {
+            _ = (delay, action)
+            return Token()
+        }
+
+        func scheduleRepeating(interval: TimeInterval, action: @escaping @Sendable () -> Void) -> any SchedulerToken {
+            _ = (interval, action)
+            return Token()
+        }
+    }
+
+    private final class MemorySettings: @unchecked Sendable, SettingsStorePort {
+        var current: SettingsSnapshot
+        init(_ initial: SettingsSnapshot) { self.current = initial }
+        func load() -> SettingsSnapshot { current }
+        func save(_ snapshot: SettingsSnapshot) { current = snapshot }
+        @discardableResult
+        func update(_ mutate: (inout SettingsSnapshot) -> Void) -> SettingsSnapshot {
+            mutate(&current)
+            return current
+        }
+    }
+
+    private final class FakeNotificationWatcher: @unchecked Sendable, NotificationWatcherPort {
+        var currentStatus: WatcherStatus = .watching(appId: 59, lastRecId: 1)
+        var latestNotification: DoorayNotification?
+        var recentNotifications: [DoorayNotification] = []
+        var onEvent: (@Sendable (NotificationFeedEvent) -> Void)?
+        func start() {}
+        func stop() {}
+        func setDisplaySleeping(_ sleeping: Bool) { _ = sleeping }
+        func setLowPowerMode(_ enabled: Bool) { _ = enabled }
+    }
+
+    private final class FakeReadSyncWatcher: @unchecked Sendable, ReadSyncWatcherPort {
+        var activeChannelId: String?
+        var onEvent: (@Sendable (ReadSyncEvent) -> Void)?
+        var titleToChannelId: [String: String] = [:]
+        func start() {}
+        func stop() {}
+        func setDisplaySleeping(_ sleeping: Bool) { _ = sleeping }
+        func setLowPowerMode(_ enabled: Bool) { _ = enabled }
+        func lookupChannelId(forTitle title: String) -> String? { titleToChannelId[title] }
+        func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date) -> Bool {
+            _ = (channelId, title, deliveredDate)
+            return false
+        }
+        func recordSimulatedRead(channelId: String?) { _ = channelId }
+    }
+
+    private final class FakeFocusWatcher: @unchecked Sendable, FocusModeWatcherPort {
+        var isFocusActive = false
+        var onFocusStateChanged: (@Sendable (Bool) -> Void)?
+        var syncEnabledCalls: [Bool] = []
+        func start() {}
+        func stop() {}
+        func checkNow() {}
+        func setSyncEnabled(_ enabled: Bool) { syncEnabledCalls.append(enabled) }
+    }
+
+    private final class FakeAttachmentEnricher: @unchecked Sendable, AttachmentEnricherPort {
+        func shouldEnrich(_ notification: DoorayNotification) -> Bool {
+            NotificationClassifier.shouldEnrich(notification)
+        }
+
+        func enrich(
+            notification: DoorayNotification,
+            channelId: String,
+            completion: @escaping @Sendable (UUID, NotificationAttachment?) -> Void
+        ) {
+            _ = channelId
+            completion(notification.id, nil)
+        }
+
+        func probeLatestAttachment(channelId: String) -> (summary: String, attachment: NotificationAttachment)? {
+            _ = channelId
+            return nil
+        }
+
+        func purgeCachesOnMemoryPressure(critical: Bool) { _ = critical }
+    }
+
+    private final class FakeThreadReplyWatcher: @unchecked Sendable, ThreadReplyWatcherPort {
+        var recentNotifications: [DoorayNotification] = []
+        var onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
+        var onThreadRead: (@Sendable (_ channelId: String, _ knownTitles: Set<String>) -> Void)?
+        func start() {}
+        func stop() {}
+        func setDisplaySleeping(_ sleeping: Bool) { _ = sleeping }
+        func setLowPowerMode(_ enabled: Bool) { _ = enabled }
+        func seedRecentTransitions(_ transitions: [ChannelTransitionRecord], activeChannelId: String?) {
+            _ = (transitions, activeChannelId)
+        }
+        func recordChannelTransition(_ transition: ChannelTransitionRecord, activeChannelId: String?) {
+            _ = (transition, activeChannelId)
+        }
+        func recordUnreadCountIncreased(activeChannelId: String?) { _ = activeChannelId }
+        func recordUnreadCountIncreased(delta: Int, activeChannelId: String?) { _ = (delta, activeChannelId) }
+        func recordThreadsOverviewUnreadDecreased() {}
+        func recordOSNotificationDelivered(channelId: String?, title: String, cleanBody: String, deliveredDate: Date) {
+            _ = (channelId, title, cleanBody, deliveredDate)
+        }
+        func recordChannelRead(channelId: String) { _ = channelId }
+        func recordAllRead() {}
+        func purgeCachesOnMemoryPressure(critical: Bool) { _ = critical }
+    }
+
+    private final class FakeMessageSummarizer: @unchecked Sendable, MessageSummarizerPort {
+        var isAvailable: Bool = true
+        var isThrottled: Bool = false
+        var calls: [(cardId: UUID, fingerprint: String)] = []
+
+        func prewarm() {}
+        func summarize(
+            card: ChannelCard,
+            fingerprint: String,
+            completion: @escaping @Sendable (_ cardId: UUID, _ fingerprint: String, _ summary: String?) -> Void
+        ) {
+            calls.append((card.id, fingerprint))
+            completion(card.id, fingerprint, "요약")
+        }
+        func purgeCachesOnMemoryPressure(critical: Bool) { _ = critical }
+    }
+
+    private final class FakeLoginItemManager: @unchecked Sendable, LoginItemPort {
+        var status: LoginItemStatus = .notRegistered
+        var locationState: LoginItemLocationState = .eligible
+        var legacyLaunchAgentPath: String?
+        func register() throws { status = .enabled }
+        func unregister() throws { status = .notRegistered }
+        func openSystemSettingsLoginItems() {}
+    }
+
+    private final class FakeAppUpdater: @unchecked Sendable, AppUpdaterPort {
+        var currentVersion: String = "1.11.0"
+        var canInstallInPlace: Bool = true
+        func checkLatestRelease(completion: @escaping @Sendable (Result<AppReleaseInfo?, AppUpdateError>) -> Void) {
+            completion(.success(nil))
+        }
+        func installUpdate(release: AppReleaseInfo, completion: @escaping @Sendable (Result<AppUpdateInstallResult, AppUpdateError>) -> Void) {
+            _ = release
+            completion(.success(AppUpdateInstallResult(installedVersion: "1.11.0", bundlePath: "/Applications/DoorayBoard.app")))
+        }
+    }
+
+    private final class FakeHotKeyManager: @unchecked Sendable, HotKeyPort {
+        var onAction: (@Sendable (HotKeyAction) -> Void)?
+        func registerAll() {}
+        func unregisterAll() {}
+    }
+
+    private final class FakeWorkspace: @unchecked Sendable, WorkspacePort {
+        var motionInput = AccessibilityMotionInput()
+        var openedURLs: [URL] = []
+        var activateCount = 0
+        func isDoorayMessengerRunning() -> Bool { true }
+        func activateDoorayMessenger() { activateCount += 1 }
+        func openURL(_ url: URL) -> Bool {
+            openedURLs.append(url)
+            return true
+        }
+        func accessibilityMotionInput() -> AccessibilityMotionInput { motionInput }
+        func playHighPrioritySound() {}
+    }
+
+    private struct FakeDeepLinkResolver: DeepLinkResolverPort {
+        var apiHost: String? { "example.dooray.com" }
+        func buildChannelURL(channelId: String?, memberId: String?) -> URL? {
+            guard let channelId else { return nil }
+            return URL(string: "dooray-messenger-pubo://example.dooray.com/messenger/channel/\(channelId)?memberId=\(memberId ?? "1")")
+        }
+    }
+
+    private struct Harness {
+        let clock: FixedClock
+        let calendar: FixedCalendar
+        let settings: MemorySettings
+        let watcher: FakeNotificationWatcher
+        let readSyncWatcher: FakeReadSyncWatcher
+        let focusWatcher: FakeFocusWatcher
+        let threadReplyWatcher: FakeThreadReplyWatcher
+        let summarizer: FakeMessageSummarizer
+        let workspace: FakeWorkspace
+        let engine: BoardEngine
+        let overlay: OverlayCoordinator
+        let coordinator: AppSessionCoordinator
+        let display: DisplayDescriptor
+    }
+
+    private func makeHarness(
+        now: Date = Date(timeIntervalSince1970: 1_796_173_200),
+        initialSettings: SettingsSnapshot? = nil
+    ) -> Harness {
+        let clock = FixedClock(now)
+        let cal = FixedCalendar()
+        let screenRect = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let display = DisplayDescriptor(
+            displayId: 1,
+            name: "Offscreen Display",
+            frame: screenRect,
+            visibleFrame: screenRect,
+            isPrimary: true
+        )
+        let settings = MemorySettings(initialSettings ?? SettingsSnapshot(
+            displayMode: .dedicatedBoard,
+            filterMode: .priorityAll,
+            mentionKeywords: ["@김개발"],
+            targetDisplayName: "Offscreen Display",
+            targetDisplayId: 1,
+            toastDuration: 6.0
+        ))
+        let watcher = FakeNotificationWatcher()
+        let readSync = FakeReadSyncWatcher()
+        let focus = FakeFocusWatcher()
+        let enricher = FakeAttachmentEnricher()
+        let threadReplyWatcher = FakeThreadReplyWatcher()
+        let summarizer = FakeMessageSummarizer()
+        let loginItem = FakeLoginItemManager()
+        let updater = FakeAppUpdater()
+        let hotKeys = FakeHotKeyManager()
+        let workspace = FakeWorkspace()
+        let engine = BoardEngine(
+            clock: clock,
+            calendar: cal,
+            settingsStore: settings,
+            scheduler: InlineScheduler(),
+            deepLinkResolver: FakeDeepLinkResolver(),
+            workspace: workspace,
+            readSyncWatcher: readSync
+        )
+        let overlay = OverlayCoordinator(
+            displaysProvider: { [display] },
+            settingsProvider: { settings.load() },
+            motionInputProvider: { workspace.accessibilityMotionInput() },
+            mentionMatcher: MentionHighlighter(),
+            snoozeOptionsProvider: { ContextualSnoozeHelper.options(now: clock.now(), calendar: cal.calendar) },
+            nowProvider: { clock.now() },
+            calendar: cal.calendar,
+            onActivationAction: { action in
+                switch action {
+                case .openDeepLink(let url), .openExternalURL(let url):
+                    _ = workspace.openURL(url)
+                case .activateMessenger:
+                    workspace.activateDoorayMessenger()
+                }
+            },
+            onPlayHighPrioritySound: {}
+        )
+        let coordinator = AppSessionCoordinator(
+            settingsStore: settings,
+            clock: clock,
+            calendar: cal,
+            logger: nil,
+            workspace: workspace,
+            watcher: watcher,
+            doorayLogWatcher: readSync,
+            focusWatcher: focus,
+            attachmentEnricher: enricher,
+            threadReplyWatcher: threadReplyWatcher,
+            summarizer: summarizer,
+            loginItemManager: loginItem,
+            updater: updater,
+            hotKeyManager: hotKeys,
+            engine: engine,
+            overlayCoordinator: overlay
+        )
+        coordinator.wire()
+        return Harness(
+            clock: clock,
+            calendar: cal,
+            settings: settings,
+            watcher: watcher,
+            readSyncWatcher: readSync,
+            focusWatcher: focus,
+            threadReplyWatcher: threadReplyWatcher,
+            summarizer: summarizer,
+            workspace: workspace,
+            engine: engine,
+            overlay: overlay,
+            coordinator: coordinator,
+            display: display
+        )
+    }
+
+    private func allSubviews(in root: NSView) -> [NSView] {
+        var result: [NSView] = []
+        for sub in root.subviews {
+            result.append(sub)
+            result.append(contentsOf: allSubviews(in: sub))
+        }
+        return result
+    }
+
+    // 1. Canonical icons and UI copy contract across header, quick control, settings, and ticker menu
+    func testCanonicalIconAndCopyContractsAcrossAllSurfaces() {
+        let h = makeHarness()
+        let settings = h.settings.load()
+
+        let header = BoardHeaderView(boardWidth: 1180, targetDisplayTitle: h.display.name)
+        header.update(
+            cards: [],
+            snoozedCards: [],
+            watcherStatus: .watching(appId: 59, lastRecId: 1),
+            undoTitle: "인프라방 | 배포 안건",
+            recallTitle: nil,
+            settings: settings,
+            targetDisplayTitle: h.display.name,
+            boardWidth: 1180,
+            now: h.clock.now(),
+            calendar: h.calendar.calendar
+        )
+        XCTAssertEqual(header.hideBoardButtonForTesting.leadingSymbolNameForTesting, "eye.slash")
+        XCTAssertEqual(header.privacyButtonForTesting.leadingSymbolNameForTesting, "lock.open")
+        XCTAssertEqual(header.filterCycleButtonForTesting.leadingSymbolNameForTesting, "line.3.horizontal.decrease.circle")
+        XCTAssertFalse(header.undoToolTipForTesting?.contains("↩ ") ?? false)
+
+        var filteredSettings = settings
+        filteredSettings.filterMode = .dmAndMentionOnly
+        filteredSettings.privacyModeEnabled = true
+        filteredSettings.isBoardHidden = true
+        header.update(
+            cards: [],
+            snoozedCards: [],
+            watcherStatus: .watching(appId: 59, lastRecId: 1),
+            undoTitle: nil,
+            recallTitle: nil,
+            settings: filteredSettings,
+            targetDisplayTitle: h.display.name,
+            boardWidth: 1180,
+            now: h.clock.now(),
+            calendar: h.calendar.calendar
+        )
+        XCTAssertEqual(header.privacyButtonForTesting.leadingSymbolNameForTesting, "lock.fill")
+        XCTAssertEqual(header.filterCycleButtonForTesting.leadingSymbolNameForTesting, "line.3.horizontal.decrease.circle.fill")
+
+        let unpinnedCard = ChannelCard(
+            channelId: "c2",
+            title: "일반방",
+            messages: [DoorayNotification(recId: 2, title: "일반방", subtitle: nil, body: "msg", priority: .group, deliveredDate: h.clock.now(), isTest: false, channelId: "c2")],
+            isPinned: false
+        )
+        let qcState = QuickControlState(
+            settings: filteredSettings,
+            watcherStatus: .watching(appId: 59, lastRecId: 2),
+            displays: [h.display],
+            resolvedDisplay: h.display,
+            targetDisplayName: h.display.name,
+            highPriorityItems: [],
+            recentItems: [],
+            dismissedHistory: [unpinnedCard],
+            snoozedCards: [],
+            recentTitles: ["고정방", "일반방"],
+            visibleCount: 2,
+            pausedArrivalCount: 0,
+            hasPinnedCards: true,
+            hasUnpinnedCards: true,
+            isSummarizerAvailable: false,
+            summarizerAvailability: .appleIntelligenceNotEnabled,
+            updateStatus: .idle,
+            loginItemState: nil,
+            appVersion: "1.11.0",
+            now: h.clock.now(),
+            calendar: h.calendar.calendar
+        )
+        let panel = QuickControlPanel(callbacks: QuickControlCallbacks())
+        panel.show(anchoredTo: NSRect(x: -4900, y: -4300, width: 32, height: 24), state: qcState)
+        defer { panel.dismiss() }
+
+        XCTAssertEqual(panel.toggleTileSymbolNamesForTesting[1], "eye.slash")
+        XCTAssertEqual(panel.toggleTileSymbolNamesForTesting[2], "line.3.horizontal.decrease.circle.fill")
+        XCTAssertEqual(panel.toggleTileSubtitlesForTesting[2], "켜짐 · DM·멘션만")
+        XCTAssertEqual(panel.toggleTileAccentColorsForTesting[2], .systemPurple)
+        XCTAssertEqual(panel.clearButtonForTesting?.title, "고정 제외")
+        XCTAssertEqual(panel.clearButtonForTesting?.leadingSymbolNameForTesting, "checkmark.circle")
+        XCTAssertEqual(panel.undoRecoveryButtonForTesting?.leadingSymbolNameForTesting, "arrow.uturn.backward")
+        XCTAssertFalse(panel.undoRecoveryButtonForTesting?.title.contains("↩ ") ?? false)
+
+        let settingsVC = SettingsWindowController(state: qcState, callbacks: SettingsWindowCallbacks())
+        let roomsIconData = settingsVC.toolbarTabImagesForTesting["rooms"]?.tiffRepresentation
+        XCTAssertNotNil(roomsIconData)
+        XCTAssertEqual(
+            roomsIconData,
+            NSImage(systemSymbolName: "bell.slash.fill", accessibilityDescription: "숨긴 대화방")?.tiffRepresentation
+        )
+        XCTAssertNotEqual(
+            roomsIconData,
+            NSImage(systemSymbolName: "eye.slash", accessibilityDescription: "숨긴 대화방")?.tiffRepresentation
+        )
+
+        let boardPanel = DedicatedBoardPanel(
+            frame: NSRect(x: -5000, y: -5000, width: 1280, height: 800),
+            settings: settings,
+            mentionMatcher: MentionHighlighter(),
+            motionInputProvider: { AccessibilityMotionInput() },
+            snoozeOptionsProvider: { [] },
+            displaysProvider: { [h.display] },
+            nowProvider: { h.clock.now() },
+            calendar: h.calendar.calendar
+        )
+        let botCard = ChannelCard(
+            channelId: "b1",
+            title: "CI Bot",
+            messages: [DoorayNotification(recId: 3, title: "CI Bot", subtitle: nil, body: "빌드 성공", priority: .bot, deliveredDate: h.clock.now(), isTest: false, channelId: "b1")]
+        )
+        let botMenu = boardPanel.botTickerMenuForTesting(for: [botCard])
+        let clearAllItem = botMenu.items.last
+        XCTAssertEqual(clearAllItem?.title, "봇/뉴스 알림 모두 비우기")
+        XCTAssertFalse(clearAllItem?.title.contains("✕ ") ?? true)
+        XCTAssertEqual(
+            clearAllItem?.image?.tiffRepresentation,
+            NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)?.tiffRepresentation
+        )
+    }
+
+    // 2. Full-surface Privacy Mode & QuickControlPanel screen-sharing hiding contract
+    func testFullSurfacePrivacyModeAndScreenSharingContract() {
+        let now = Date(timeIntervalSince1970: 1_796_173_200)
+        let h = makeHarness(now: now)
+        let threadTitle = "인프라방 | 비밀 장애 토픽"
+        let secretSender = "김대외비"
+        let secretBody = "비밀본문토큰_XYZ"
+        let msg = DoorayNotification(
+            recId: 101,
+            title: threadTitle,
+            subtitle: nil,
+            body: secretBody,
+            sender: secretSender,
+            priority: .mention,
+            deliveredDate: now,
+            isTest: false,
+            channelId: "th-1",
+            attachment: NotificationAttachment(title: "비밀첨부제목", text: "비밀첨부본문", titleLink: nil, colorHex: nil)
+        )
+        let card = ChannelCard(channelId: "th-1", title: threadTitle, messages: [msg], isPinned: false)
+
+        let cardVO = DefaultBoardPresenter.cardAccessibilitySummary(for: card, privacyModeEnabled: true)
+        XCTAssertFalse(cardVO.contains(secretBody))
+        XCTAssertFalse(cardVO.contains(secretSender))
+        XCTAssertFalse(cardVO.contains("비밀 장애 토픽"))
+        XCTAssertTrue(cardVO.contains("인프라방"))
+
+        let bannerVO = DefaultBannerPresenter.accessibilitySummary(for: msg, privacyModeEnabled: true)
+        XCTAssertFalse(bannerVO.contains(secretBody))
+        XCTAssertFalse(bannerVO.contains(secretSender))
+        XCTAssertFalse(bannerVO.contains("비밀 장애 토픽"))
+
+        var privSettings = h.settings.load()
+        privSettings.privacyModeEnabled = true
+        privSettings.hideFromScreenSharing = true
+
+        let iconState = StatusIconPresenter.build(
+            settings: privSettings,
+            watcherStatus: .watching(appId: 59, lastRecId: 101),
+            visibleCount: 1,
+            visibleHighPriorityCount: 1,
+            pausedArrivalCount: 0,
+            now: now,
+            calendar: h.calendar.calendar,
+            topUnreadTitles: [threadTitle]
+        )
+        XCTAssertFalse(iconState.tooltip.contains("비밀 장애 토픽"))
+        XCTAssertTrue(iconState.tooltip.contains("내용 가림"))
+
+        let botTicker = BotTickerBarView(
+            frame: NSRect(x: 0, y: 0, width: 640, height: 38),
+            botCards: [card],
+            privacyModeEnabled: true,
+            onActivate: { _ in },
+            onDismissAll: {}
+        )
+        XCTAssertFalse(botTicker.summaryTextForTesting.contains(secretBody))
+        XCTAssertFalse(botTicker.summaryTextForTesting.contains("비밀첨부제목"))
+        XCTAssertFalse(botTicker.summaryTextForTesting.contains("비밀 장애 토픽"))
+        XCTAssertTrue(botTicker.summaryTextForTesting.contains("내용 가림"))
+
+        let header = BoardHeaderView(boardWidth: 1180, targetDisplayTitle: h.display.name)
+        header.update(
+            cards: [card],
+            snoozedCards: [SnoozedCard(card: card, wakeAt: now.addingTimeInterval(1800))],
+            watcherStatus: .watching(appId: 59, lastRecId: 101),
+            undoTitle: threadTitle,
+            recallTitle: nil,
+            settings: privSettings,
+            targetDisplayTitle: h.display.name,
+            boardWidth: 1180,
+            now: now,
+            calendar: h.calendar.calendar
+        )
+        XCTAssertFalse(header.undoToolTipForTesting?.contains("비밀 장애 토픽") ?? false)
+        XCTAssertFalse(header.undoToolTipForTesting?.contains("↩ ") ?? false)
+        let snoozeTitles = header.buildSnoozedMenuForTesting().items.map(\.title)
+        XCTAssertFalse(snoozeTitles.joined(separator: "\n").contains("비밀 장애 토픽"))
+
+        let boardPanel = DedicatedBoardPanel(
+            frame: NSRect(x: -5000, y: -5000, width: 1280, height: 800),
+            settings: privSettings,
+            mentionMatcher: MentionHighlighter(),
+            motionInputProvider: { AccessibilityMotionInput() },
+            snoozeOptionsProvider: { [] },
+            displaysProvider: { [h.display] },
+            nowProvider: { now },
+            calendar: h.calendar.calendar
+        )
+        boardPanel.update(
+            snapshot: BoardSnapshot(
+                cards: [card],
+                snoozedCards: [],
+                dismissedHistory: [card],
+                watcherStatus: .watching(appId: 59, lastRecId: 101),
+                displayMode: .dedicatedBoard
+            ),
+            settings: privSettings
+        )
+        boardPanel.triggerCardActionForTesting(.mute, cardId: card.id)
+        XCTAssertFalse(boardPanel.undoToastMessageForTesting.contains("비밀 장애 토픽"))
+        let botMenuText = boardPanel.botTickerMenuForTesting(for: [card]).items.map(\.title).joined(separator: "\n")
+        XCTAssertFalse(botMenuText.contains(secretBody))
+        XCTAssertFalse(botMenuText.contains("비밀 장애 토픽"))
+
+        let qcState = QuickControlState(
+            settings: privSettings,
+            watcherStatus: .watching(appId: 59, lastRecId: 101),
+            displays: [h.display],
+            resolvedDisplay: h.display,
+            targetDisplayName: h.display.name,
+            highPriorityItems: [HighPriorityMenuItem(id: card.id, title: threadTitle, priority: .mention, snippet: secretBody)],
+            recentItems: [RecentNotificationMenuItem(id: msg.id, title: threadTitle, sender: secretSender, snippet: secretBody, priority: .mention, deliveredDate: now, isCurrentlyVisible: true)],
+            dismissedHistory: [card],
+            snoozedCards: [],
+            recentTitles: [threadTitle],
+            visibleCount: 1,
+            pausedArrivalCount: 2,
+            pausedCatchUpSummary: "비밀 요약 문구",
+            hasPinnedCards: false,
+            hasUnpinnedCards: true,
+            isSummarizerAvailable: true,
+            updateStatus: .idle,
+            loginItemState: nil,
+            appVersion: "1.11.0",
+            now: now,
+            calendar: h.calendar.calendar
+        )
+        let qc = QuickControlPanel(callbacks: QuickControlCallbacks())
+        qc.show(anchoredTo: NSRect(x: -4900, y: -4300, width: 32, height: 24), state: qcState)
+        XCTAssertEqual(qc.sharingType, .none)
+        qc.simulateRecentDrawerToggleForTesting()
+        XCTAssertFalse(qc.highPriorityRowLabelsListForTesting.joined(separator: "\n").contains(secretBody))
+        XCTAssertFalse(qc.highPriorityRowLabelsListForTesting.joined(separator: "\n").contains("비밀 장애 토픽"))
+        XCTAssertFalse(qc.recentDrawerRowLabelsListForTesting.joined(separator: "\n").contains(secretBody))
+        XCTAssertFalse(qc.recentDrawerRowLabelsListForTesting.joined(separator: "\n").contains("비밀 장애 토픽"))
+        XCTAssertFalse(qc.undoRecoveryButtonForTesting?.title.contains("비밀 장애 토픽") ?? false)
+
+        privSettings.hideFromScreenSharing = false
+        qc.update(state: QuickControlState(
+            settings: privSettings,
+            watcherStatus: .watching(appId: 59, lastRecId: 101),
+            displays: [h.display],
+            resolvedDisplay: h.display,
+            targetDisplayName: h.display.name,
+            highPriorityItems: [],
+            recentItems: [],
+            dismissedHistory: [],
+            snoozedCards: [],
+            recentTitles: [],
+            visibleCount: 0,
+            pausedArrivalCount: 0,
+            hasPinnedCards: false,
+            hasUnpinnedCards: false,
+            isSummarizerAvailable: true,
+            updateStatus: .idle,
+            loginItemState: nil,
+            appVersion: "1.11.0",
+            now: now,
+            calendar: h.calendar.calendar
+        ))
+        XCTAssertEqual(qc.sharingType, .readOnly)
+        qc.dismiss()
+    }
+
+    // 3. Live production-wired QuickControlPanel E2E loop, 20-item drawer cap, and tile mouseUp guard
+    func testProductionQuickControlPanelLoopDrawerCapAndTileMouseUpGuard() {
+        let now = Date(timeIntervalSince1970: 1_796_173_200)
+        var statusUpdateCount = 0
+        let h = makeHarness(now: now)
+        let coordinator = h.coordinator
+        coordinator.onStatusIconNeedsUpdate = { statusUpdateCount += 1 }
+
+        let qc = QuickControlPanel(
+            callbacks: coordinator.buildQuickControlCallbacks(
+                performAction: { [weak coordinator] action in
+                    action()
+                    _ = coordinator
+                }
+            )
+        )
+        qc.show(
+            anchoredTo: NSRect(x: -4900, y: -4300, width: 32, height: 24),
+            state: coordinator.buildQuickControlState(displays: [h.display])
+        )
+        defer { qc.dismiss() }
+
+        qc.simulateTileTapForTesting(index: 0) // Pause
+        XCTAssertTrue(h.settings.load().isPaused)
+        qc.simulateTileTapForTesting(index: 1) // Hide board
+        XCTAssertTrue(h.settings.load().isBoardHidden)
+        XCTAssertFalse(h.overlay.boardPanelForTesting?.isVisible ?? false)
+        qc.simulateTileTapForTesting(index: 2) // Cycle filter -> humanOnly
+        XCTAssertEqual(h.settings.load().filterMode, .humanOnly)
+        XCTAssertGreaterThan(statusUpdateCount, 0)
+
+        // Tile mouseUp without prior mouseDown must NOT fire onTap
+        let pausedBeforeStrayUp = h.settings.load().isPaused
+        if let tile = allSubviews(in: qc.contentView ?? NSView()).compactMap({ $0 as? QuickControlTile }).first,
+           let win = tile.window {
+            let winPt = tile.convert(NSPoint(x: 10, y: 10), to: nil)
+            if let strayUp = NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: winPt,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: win.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1
+            ) {
+                tile.mouseUp(with: strayUp)
+                XCTAssertEqual(h.settings.load().isPaused, pausedBeforeStrayUp)
+            }
+        }
+
+        // Recent drawer supports up to 20 items & splits thread title across priorities
+        let recentItems: [RecentNotificationMenuItem] = (0..<25).map { idx in
+            let title = idx == 0 ? "백엔드 | PR #99" : "일반방 \(idx)"
+            return RecentNotificationMenuItem(
+                id: UUID(),
+                title: title,
+                sender: "개발자\(idx)",
+                snippet: "내용 \(idx)",
+                priority: idx == 0 ? .mention : .group,
+                deliveredDate: now.addingTimeInterval(-Double(idx * 30)),
+                isCurrentlyVisible: true
+            )
+        }
+        let state25 = QuickControlState(
+            settings: h.settings.load(),
+            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            displays: [h.display],
+            resolvedDisplay: h.display,
+            targetDisplayName: h.display.name,
+            highPriorityItems: [],
+            recentItems: recentItems,
+            dismissedHistory: [],
+            snoozedCards: [],
+            recentTitles: [],
+            visibleCount: 25,
+            pausedArrivalCount: 0,
+            hasPinnedCards: false,
+            hasUnpinnedCards: true,
+            isSummarizerAvailable: true,
+            updateStatus: .idle,
+            loginItemState: nil,
+            appVersion: "1.11.0",
+            now: now,
+            calendar: h.calendar.calendar
+        )
+        qc.update(state: state25)
+        qc.simulateRecentDrawerToggleForTesting()
+        XCTAssertEqual(qc.recentDrawerRowLabelsListForTesting.count, 20)
+        XCTAssertTrue(qc.recentDrawerRowLabelsListForTesting.first?.contains("백엔드 · PR #99") ?? false)
+    }
+
+    // 4. Production-wired SettingsWindowController 4-tab E2E loop
+    func testProductionSettingsWindowFourTabE2ELoop() {
+        let now = Date(timeIntervalSince1970: 1_796_173_200)
+        let h = makeHarness(
+            now: now,
+            initialSettings: SettingsSnapshot(
+                displayMode: .dedicatedBoard,
+                filterMode: .priorityAll,
+                vipChannelTitles: ["인프라팀"],
+                privacyModeEnabled: false
+            )
+        )
+        let settingsWC = SettingsWindowController(
+            state: h.coordinator.buildQuickControlState(displays: [h.display]),
+            callbacks: h.coordinator.buildSettingsWindowCallbacks()
+        )
+        XCTAssertEqual(settingsWC.tabViewForTesting.tabViewItems.count, 4)
+        XCTAssertEqual(
+            settingsWC.toolbarTabImagesForTesting["rooms"]?.tiffRepresentation,
+            NSImage(systemSymbolName: "bell.slash.fill", accessibilityDescription: "숨긴 대화방")?.tiffRepresentation
+        )
+
+        settingsWC.selectTabForTesting(index: 1)
+        settingsWC.privacyModeCheckboxForTesting.performClick(nil)
+        XCTAssertTrue(h.settings.load().privacyModeEnabled)
+
+        settingsWC.selectTabForTesting(index: 2)
+        // Re-submitting an existing VIP room must remain idempotent (never accidentally toggle off)
+        settingsWC.refresh(state: h.coordinator.buildQuickControlState(displays: [h.display]))
+        if let vipField = allSubviews(in: settingsWC.window?.contentView ?? NSView())
+            .compactMap({ $0 as? NSTextField })
+            .first(where: { $0.placeholderString?.contains("VIP") == true }),
+           let action = vipField.action {
+            vipField.stringValue = "인프라팀"
+            NSApp.sendAction(action, to: vipField.target, from: vipField)
+        }
+        XCTAssertEqual(h.settings.load().vipChannelTitles, ["인프라팀"])
+
+        settingsWC.selectTabForTesting(index: 0)
+        settingsWC.setMutedKeywordsTextAndSaveForTesting("  QA봇 , , 테스트 ")
+        XCTAssertEqual(h.settings.load().mutedKeywords, ["QA봇", "테스트"])
+    }
+
+    // 5. Card reuse dynamic title, cache key invalidation, banner thread badge, and accessibility contract
+    func testCardReuseCacheInvalidationBannerThreadBadgeAndAccessibility() {
+        let now = Date(timeIntervalSince1970: 1_796_173_200)
+        let settings = SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll)
+        let cardId = UUID()
+        let msgId = UUID()
+        let oldMsg = DoorayNotification(
+            id: msgId,
+            recId: 50,
+            title: "기존대화방",
+            subtitle: nil,
+            body: "초기 메시지",
+            sender: "홍길동",
+            priority: .group,
+            deliveredDate: now,
+            isTest: false,
+            channelId: "c-shared"
+        )
+        let panel = DedicatedBoardPanel(
+            frame: NSRect(x: -5000, y: -5000, width: 1280, height: 800),
+            settings: settings,
+            mentionMatcher: MentionHighlighter(),
+            motionInputProvider: { AccessibilityMotionInput() },
+            snoozeOptionsProvider: { [] },
+            displaysProvider: { [] },
+            nowProvider: { now },
+            calendar: FixedCalendar().calendar
+        )
+        var mutedTitles: [String] = []
+        panel.onChannelMute = { mutedTitles.append($0) }
+
+        panel.update(
+            snapshot: BoardSnapshot(
+                cards: [ChannelCard(id: cardId, channelId: "c-shared", title: "기존대화방", messages: [oldMsg])],
+                watcherStatus: .watching(appId: 59, lastRecId: 50),
+                displayMode: .dedicatedBoard
+            ),
+            settings: settings
+        )
+        let updatedMsg = DoorayNotification(
+            id: msgId,
+            recId: 50,
+            title: "변경된대화방",
+            subtitle: nil,
+            body: "긴급 수정본",
+            sender: "김멘션",
+            priority: .mention,
+            deliveredDate: now,
+            isTest: false,
+            channelId: "c-shared"
+        )
+        panel.update(
+            snapshot: BoardSnapshot(
+                cards: [ChannelCard(id: cardId, channelId: "c-shared", title: "변경된대화방", messages: [updatedMsg])],
+                watcherStatus: .watching(appId: 59, lastRecId: 50),
+                displayMode: .dedicatedBoard
+            ),
+            settings: settings
+        )
+        // Reused BoardCardView must reflect updated sender/body in cache and dynamic roomTitle in action closures
+        guard let reusedCard = panel.cardViewsForTesting.first else {
+            return XCTFail("Expected rendered BoardCardView")
+        }
+        let cardTexts = allSubviews(in: reusedCard).compactMap { $0 as? NSTextField }.map(\.stringValue).joined(separator: "\n")
+        XCTAssertTrue(cardTexts.contains("김멘션"))
+        XCTAssertTrue(cardTexts.contains("긴급 수정본"))
+        panel.triggerCardActionForTesting(.mute, cardId: cardId)
+        XCTAssertEqual(mutedTitles, ["변경된대화방"])
+
+        // Decorative NSImageViews in BoardHeaderView and BoardCardView must stay hidden from VoiceOver
+        let header = panel.headerViewForTesting
+        let headerDecorativeImages = allSubviews(in: header).compactMap { $0 as? NSImageView }.filter { $0.image != nil }
+        XCTAssertFalse(headerDecorativeImages.isEmpty)
+        XCTAssertTrue(headerDecorativeImages.allSatisfy { !$0.isAccessibilityElement() })
+
+        // Banner thread badge stays visible even when notification.subtitle != nil
+        let threadBannerNote = DoorayNotification(
+            recId: 51,
+            title: "기획방 | 릴리즈 일정",
+            subtitle: "외부 부제",
+            body: "확인 부탁드립니다",
+            sender: "박기획",
+            priority: .group,
+            deliveredDate: now,
+            isTest: false,
+            channelId: "th-51"
+        )
+        let banner = BannerPanel(
+            notification: threadBannerNote,
+            settings: SettingsSnapshot(displayMode: .banner),
+            nowProvider: { now },
+            calendar: FixedCalendar().calendar
+        )
+        XCTAssertTrue(banner.isThreadBadgeVisibleForTesting)
+        XCTAssertTrue(banner.subtitleTextForTesting?.contains("릴리즈 일정") ?? false)
+        banner.orderOut(nil)
+
+        // SegmentItemView exposes accessibilityHelp matching toolTip
+        let qc = QuickControlPanel(callbacks: QuickControlCallbacks())
+        let state = QuickControlState(
+            settings: settings,
+            watcherStatus: .watching(appId: 59, lastRecId: 51),
+            displays: [],
+            resolvedDisplay: nil,
+            targetDisplayName: "Main",
+            highPriorityItems: [],
+            recentItems: [],
+            dismissedHistory: [],
+            snoozedCards: [],
+            recentTitles: [],
+            visibleCount: 0,
+            pausedArrivalCount: 0,
+            hasPinnedCards: false,
+            hasUnpinnedCards: false,
+            isSummarizerAvailable: true,
+            updateStatus: .idle,
+            loginItemState: nil,
+            appVersion: "1.11.0",
+            now: now,
+            calendar: FixedCalendar().calendar
+        )
+        qc.show(anchoredTo: NSRect(x: -4900, y: -4300, width: 32, height: 24), state: state)
+        let radioHelpValues = allSubviews(in: qc.contentView ?? NSView())
+            .filter { $0.accessibilityRole() == .radioButton }
+            .compactMap { $0.accessibilityHelp() }
+        XCTAssertFalse(radioHelpValues.isEmpty)
+        qc.dismiss()
+    }
+
+    // 6. Startup Focus Mode immediate pause sync & throttled summarizer anti-flicker contract
+    func testStartupFocusModeAndThrottledSummarizerContract() {
+        let now = Date(timeIntervalSince1970: 1_796_173_200)
+        var statusUpdateCalls = 0
+        let clock = FixedClock(now)
+        let cal = FixedCalendar()
+        let screenRect = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let display = DisplayDescriptor(displayId: 1, name: "Offscreen Display", frame: screenRect, visibleFrame: screenRect, isPrimary: true)
+        let settings = MemorySettings(SettingsSnapshot(
+            displayMode: .dedicatedBoard,
+            filterMode: .priorityAll,
+            targetDisplayName: "Offscreen Display",
+            targetDisplayId: 1,
+            syncWithMacOSFocus: true,
+            enableOnDeviceSummary: true
+        ))
+        let focus = FakeFocusWatcher()
+        focus.isFocusActive = true
+        let summarizer = FakeMessageSummarizer()
+        summarizer.isThrottled = true
+        let engine = BoardEngine(
+            clock: clock,
+            calendar: cal,
+            settingsStore: settings,
+            scheduler: InlineScheduler(),
+            deepLinkResolver: FakeDeepLinkResolver(),
+            workspace: FakeWorkspace(),
+            readSyncWatcher: FakeReadSyncWatcher()
+        )
+        let overlay = OverlayCoordinator(
+            displaysProvider: { [display] },
+            settingsProvider: { settings.load() },
+            motionInputProvider: { AccessibilityMotionInput() },
+            mentionMatcher: MentionHighlighter(),
+            snoozeOptionsProvider: { [] },
+            nowProvider: { now },
+            calendar: cal.calendar,
+            onActivationAction: { _ in },
+            onPlayHighPrioritySound: {}
+        )
+        let coordinator = AppSessionCoordinator(
+            settingsStore: settings,
+            clock: clock,
+            calendar: cal,
+            logger: nil,
+            workspace: FakeWorkspace(),
+            watcher: FakeNotificationWatcher(),
+            doorayLogWatcher: FakeReadSyncWatcher(),
+            focusWatcher: focus,
+            attachmentEnricher: FakeAttachmentEnricher(),
+            threadReplyWatcher: FakeThreadReplyWatcher(),
+            summarizer: summarizer,
+            loginItemManager: FakeLoginItemManager(),
+            updater: FakeAppUpdater(),
+            hotKeyManager: FakeHotKeyManager(),
+            engine: engine,
+            overlayCoordinator: overlay
+        )
+        coordinator.onStatusIconNeedsUpdate = { statusUpdateCalls += 1 }
+        coordinator.wire()
+
+        coordinator.initializeFocusState()
+        XCTAssertEqual(focus.syncEnabledCalls, [true])
+        XCTAssertTrue(settings.load().isEffectivelyPaused(at: now, calendar: cal.calendar))
+        XCTAssertGreaterThan(statusUpdateCalls, 0)
+
+        // Reset focus pause and deliver 3 messages under throttled summarizer
+        coordinator.resumePause()
+        for i in 1...3 {
+            coordinator.handleWatcherEvent(
+                .notifications([
+                    DoorayNotification(
+                        recId: Int64(i),
+                        title: "일반개발방",
+                        subtitle: nil,
+                        body: "충분히 긴 메시지 내용입니다 \(i)",
+                        sender: "동료\(i)",
+                        priority: .group,
+                        deliveredDate: now.addingTimeInterval(Double(i)),
+                        isTest: false,
+                        channelId: "ch-throttle"
+                    )
+                ])
+            )
+        }
+        XCTAssertTrue(summarizer.calls.isEmpty)
+        XCTAssertFalse(engine.snapshot.cards.first?.isSummarizing ?? true)
+        XCTAssertFalse(overlay.boardPanelForTesting?.cardViewsForTesting.first?.hasActiveShimmerAnimationForTesting ?? true)
+    }
+}

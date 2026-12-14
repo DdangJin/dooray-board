@@ -72,5 +72,31 @@ if strip_swift_comments Tests/DoorayBoardCoreTests | grep -nE "RunLoop|UserDefau
     echo "FAIL: DoorayBoardCoreTests determinism invariant violated" >&2
     exit 1
 fi
+if ! strip_swift_comments Sources/DoorayBoardUI/QuickControlPanel.swift | grep -n "sharingType" >/dev/null 2>&1; then
+    echo "FAIL: QuickControlPanel.swift must enforce window sharingType for screen-sharing protection" >&2
+    exit 1
+fi
+if strip_swift_comments Sources | grep -nE "✕ |↩ " >/dev/null 2>&1; then
+    echo "FAIL: Literal glyph prefix (\"✕ \" or \"↩ \") found in Sources/; use SF Symbols instead" >&2
+    exit 1
+fi
+if strip_swift_comments Sources/DoorayBoardUI/SettingsWindowController.swift | grep -n '"eye\.slash"' >/dev/null 2>&1; then
+    echo "FAIL: SettingsWindowController Tab 2 must use bell.slash.fill instead of eye.slash" >&2
+    exit 1
+fi
+if ! strip_swift_comments Sources/DoorayBoard/AppDelegate.swift | grep -n "customStartMinute:" >/dev/null 2>&1; then
+    echo "FAIL: AppDelegate must pass customStartMinute: to QuietHoursOption.nextTransitionDate" >&2
+    exit 1
+fi
+for contract_test in \
+    Tests/DoorayBoardCoreTests/ThreadAndParityContractTests.swift \
+    Tests/DoorayBoardAdaptersTests/ThreadAndAdapterResilienceTests.swift \
+    Tests/DoorayBoardUITests/EndToEndContractTests.swift
+do
+    if [[ ! -s "$contract_test" ]]; then
+        echo "FAIL: Required contract test suite missing or empty: $contract_test" >&2
+        exit 1
+    fi
+done
 
 echo "All checks and automated tests passed."

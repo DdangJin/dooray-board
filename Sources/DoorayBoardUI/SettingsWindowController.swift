@@ -125,11 +125,15 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private let privacyModeCheckbox = NSButton(checkboxWithTitle: "프라이버시 모드 (메시지 내용 가리기)", target: nil, action: nil)
 
     public var privacyModeCheckboxForTesting: NSButton { privacyModeCheckbox }
-    public var toolbarTabIconNamesForTesting: [String] {
-        guard let toolbar = window?.toolbar else { return [] }
-        return Self.tabIdentifiers.compactMap { id in
-            toolbar.delegate?.toolbar?(toolbar, itemForItemIdentifier: id, willBeInsertedIntoToolbar: false)?.image?.name()
+    public var toolbarTabImagesForTesting: [String: NSImage] {
+        guard let toolbar = window?.toolbar else { return [:] }
+        var result: [String: NSImage] = [:]
+        for id in Self.tabIdentifiers {
+            if let img = toolbar.delegate?.toolbar?(toolbar, itemForItemIdentifier: id, willBeInsertedIntoToolbar: false)?.image {
+                result[id.rawValue] = img
+            }
         }
+        return result
     }
 
     // Tab 2 controls ("숨긴 대화방")
