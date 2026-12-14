@@ -95,8 +95,10 @@ extension BoardEngine {
         let memberId: String?
         if let configured = settings.doorayMemberId, !configured.isEmpty {
             memberId = configured
+        } else if let liveMember = readSyncWatcher?.lookupChannelId(forTitle: "Dooray! News") {
+            memberId = liveMember
         } else {
-            memberId = readSyncWatcher?.lookupChannelId(forTitle: "Dooray! News")
+            memberId = settings.cachedTitleToChannelId["Dooray! News"]
         }
 
         return ActivationContext(
@@ -319,8 +321,8 @@ extension BoardEngine {
         defer { lock.unlock() }
 
         guard maxCount > 0 else { return [] }
-        pausedArrivalIds.removeAll()
-        _snapshot.pausedArrivalCount = 0
+        pausedArrivals.removeAll()
+        updatePausedCatchUpSnapshotLocked()
         let initialSettings = settingsStore.load()
         let candidates = mergedRecentCandidatesLocked(fallbackCandidates: fallbackCandidates, settings: initialSettings)
         guard !candidates.isEmpty else { return [] }
@@ -359,8 +361,8 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
         let count = _snapshot.pausedArrivalCount
-        pausedArrivalIds.removeAll()
-        _snapshot.pausedArrivalCount = 0
+        pausedArrivals.removeAll()
+        updatePausedCatchUpSnapshotLocked()
         return count
     }
 
@@ -369,19 +371,19 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
 
-        let targetIds = Set(pausedArrivalIds)
-        pausedArrivalIds.removeAll()
-        _snapshot.pausedArrivalCount = 0
-        guard !targetIds.isEmpty else { return [] }
+        let buffered = pausedArrivals
+        pausedArrivals.removeAll()
+        updatePausedCatchUpSnapshotLocked()
+        guard !buffered.isEmpty else { return [] }
 
         let initialSettings = settingsStore.load()
         let now = clock.now()
-        let candidates = _snapshot.recentNotifications.filter { item in
-            guard targetIds.contains(item.id) else { return false }
+        let candidates = buffered.filter { item in
             if isChannelMutedLocked(item.title, settings: initialSettings, now: now) {
                 return false
             }
-            if !initialSettings.isVIPChannel(title: item.title) && !initialSettings.filterMode.allows(item.priority) {
+            let isVIP = initialSettings.isVIPChannel(title: item.title)
+            if !isVIP && !initialSettings.filterMode.allows(item.priority) {
                 return false
             }
             if let readSyncWatcher,
@@ -390,7 +392,9 @@ extension BoardEngine {
             }
             return true
         }
-        guard !candidates.isEmpty else { return [] }
+        guard !candidates.isEmpty else {
+            return [.notifyActiveCountChanged(visibleCountLocked)]
+        }
 
         let settings = settingsStore.update { current in
             if current.displayMode == .dedicatedBoard && current.isBoardHidden {
@@ -401,7 +405,7 @@ extension BoardEngine {
         _snapshot.isBoardHidden = settings.isBoardHidden
 
         let prepared = candidates.map { prepareForReplayLocked($0, settings: settings) }
-        let effects = showBatchLocked(Array(prepared.reversed()), bypassFilter: true, recordInRecentHistory: false)
+        let effects = showBatchLocked(prepared, bypassFilter: true, recordInRecentHistory: false)
         if settings.displayMode == .dedicatedBoard {
             grantReplayGraceLocked(for: prepared)
         }
@@ -507,6 +511,11 @@ extension BoardEngine {
             if bannerReplayCursor >= _snapshot.recentNotifications.count {
                 bannerReplayCursor = 0
             }
+        }
+        if critical && pausedArrivals.count > maxRecent {
+            pausedArrivals = Array(pausedArrivals.suffix(maxRecent))
+            updatePausedCatchUpSnapshotLocked()
+        } else {
             prunePausedArrivalsLocked { _ in false }
         }
         let maxHandledIds = critical ? 500 : 1000

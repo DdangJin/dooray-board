@@ -324,7 +324,11 @@ public final class AppSessionCoordinator {
                     deliveredDate: item.deliveredDate
                 )
             }
+            let beforePaused = engine.snapshot.pausedArrivalCount
             applyEffects(engine.showBatch(items, bypassFilter: false))
+            if engine.snapshot.pausedArrivalCount != beforePaused {
+                onStatusIconNeedsUpdate?()
+            }
         }
     }
 

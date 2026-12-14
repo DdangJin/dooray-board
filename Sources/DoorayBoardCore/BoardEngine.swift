@@ -50,6 +50,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     let maxMessagesPerCard = 8
     let maxDismissedHistory = 15
     let maxRecentNotifications = 20
+    let maxPausedArrivals = 50
     let maxHandledOrder = 2000
     let maxRecentTitles = 15
     let maxPendingFiltered = 100
@@ -82,7 +83,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var pendingFilteredForEnrichment: [UUID: DoorayNotification] = [:]
     var pendingFilteredOrder: [UUID] = []
     var autoExpireGraceByCardId: [UUID: Date] = [:]
-    var pausedArrivalIds: [UUID] = []
+    var pausedArrivals: [DoorayNotification] = []
     var mutedCardRestoreBuffer: [ChannelCard] = []
     struct StandaloneBodyObservation {
         let body: String
@@ -256,11 +257,22 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         if !bypassFilter && settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) {
             var recordedCount = 0
             var pausedEnrichmentRequests: [(DoorayNotification, String)] = []
+            var dummyBanners: [DoorayNotification] = []
+            var dummyDirty = false
+            var pausedEffects: [BoardEffect] = []
             for raw in notifications {
                 recordRecentTitleLocked(raw.title)
                 var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
                 recordChannelTypeObservationLocked(item)
                 item = applyLearnedNonDMClassificationLocked(item)
+                detectAndLearnBroadcastBotLocked(
+                    &item,
+                    now: now,
+                    enrichmentRequests: &pausedEnrichmentRequests,
+                    updatedBannerNotifications: &dummyBanners,
+                    boardDirty: &dummyDirty,
+                    effects: &pausedEffects
+                )
                 if item.attachment == nil, let cachedAtt = attachmentCache[item.id] {
                     item.attachment = cachedAtt
                 } else if let att = item.attachment {
@@ -270,6 +282,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     continue
                 }
                 let isVIP = settings.isVIPChannel(title: item.title)
+                if isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP) {
+                    continue
+                }
                 if !isVIP && !settings.filterMode.allows(item.priority) {
                     if canQueueForMentionPromotionLocked(item, settings: settings),
                        let chId = item.channelId {
@@ -287,18 +302,21 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 }
                 if recordInRecentHistory {
                     recordRecentNotificationLocked(item, insertAtFront: true)
-                    if !pausedArrivalIds.contains(item.id) {
-                        pausedArrivalIds.append(item.id)
-                        if pausedArrivalIds.count > maxRecentNotifications {
-                            pausedArrivalIds.removeFirst()
+                    if !pausedArrivals.contains(where: { $0.id == item.id }) {
+                        pausedArrivals.append(item)
+                        if pausedArrivals.count > maxPausedArrivals {
+                            pausedArrivals.removeFirst()
                         }
                         recordedCount += 1
                     }
                 }
             }
-            _snapshot.pausedArrivalCount = pausedArrivalIds.count
+            updatePausedCatchUpSnapshotLocked()
             logger?.log("[app] paused; archived \(recordedCount)/\(notifications.count) notification(s) for catch-up")
-            return pausedEnrichmentRequests.map { .requestAttachmentEnrichment(notification: $0.0, channelId: $0.1) }
+            for (reqItem, chId) in pausedEnrichmentRequests {
+                pausedEffects.append(.requestAttachmentEnrichment(notification: reqItem, channelId: chId))
+            }
+            return pausedEffects
         }
 
         if settings.displayMode != .dedicatedBoard {
@@ -347,6 +365,10 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     logger?.log("[board] muted title='\(item.title)'; skipping")
                     continue
                 }
+                if isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP) {
+                    logger?.log("[board] muted keyword in title='\(item.title)'; skipping")
+                    continue
+                }
                 if !isVIP && !settings.filterMode.allows(item.priority) {
                     if canQueueForMentionPromotionLocked(item, settings: settings),
                        let chId = item.channelId {
@@ -375,7 +397,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 wokeSnoozed = true
             }
 
-            let (cardId, _) = upsertBoardNotificationLocked(item, rule: settings.mentionRule, isVIP: isVIP, effects: &effects)
+            let (cardId, _, wasCoalesced) = upsertBoardNotificationLocked(item, rule: settings.mentionRule, isVIP: isVIP, effects: &effects)
             acceptedCount += 1
             lastTargetCardId = cardId
             if item.priority.isHighPriority {
@@ -384,7 +406,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     hasNonTestHighPriority = true
                 }
             }
-            if NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
+            if !wasCoalesced, NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
                 enrichmentRequests.append((item, chId))
             }
         }
@@ -469,12 +491,17 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 cacheAttachmentLocked(att, for: item.id)
             }
 
+            let isVIP = settings.isVIPChannel(title: item.title)
             if !bypassFilter {
                 if isChannelMutedLocked(item.title, settings: settings, now: now) {
                     logger?.log("[toast] muted title='\(item.title)'; skipping")
                     continue
                 }
-                if !settings.isVIPChannel(title: item.title) && !settings.filterMode.allows(item.priority) {
+                if isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP) {
+                    logger?.log("[toast] muted keyword in title='\(item.title)'; skipping")
+                    continue
+                }
+                if !isVIP && !settings.filterMode.allows(item.priority) {
                     if canQueueForMentionPromotionLocked(item, settings: settings),
                        let chId = item.channelId {
                         enqueuePendingEnrichmentLocked(item)
@@ -667,8 +694,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             recordHandledMessagesLocked(bannerNotifications)
             bannerNotifications.removeAll()
         }
-        pausedArrivalIds.removeAll()
-        _snapshot.pausedArrivalCount = 0
+        pausedArrivals.removeAll()
+        updatePausedCatchUpSnapshotLocked()
         effects.append(contentsOf: [
             .dismissAllBanners,
             .scheduleNextSnoozeWake(at: nil),

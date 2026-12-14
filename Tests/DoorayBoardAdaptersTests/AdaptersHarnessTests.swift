@@ -49,7 +49,12 @@ struct AdaptersHarnessTests {
             useDeepLinkOnCardClick: false,
             enableOnDeviceSummary: true,
             vipChannelTitles: ["장애 대응방"],
-            privacyModeEnabled: true
+            privacyModeEnabled: true,
+            mutedKeywords: ["[staging]"],
+            alertSoundName: "Ping",
+            customQuietStartMinute: 21 * 60 + 30,
+            customQuietEndMinute: 8 * 60,
+            customQuietWeekdaysOnly: true
         )
         store.save(input)
 

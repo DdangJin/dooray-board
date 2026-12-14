@@ -379,17 +379,20 @@ public struct AccessibilityMotionInput: Equatable, Sendable {
     public let lowPowerMode: Bool
     public let increaseContrast: Bool
     public let reduceTransparency: Bool
+    public let differentiateWithoutColor: Bool
 
     public init(
         reduceMotion: Bool = false,
         lowPowerMode: Bool = false,
         increaseContrast: Bool = false,
-        reduceTransparency: Bool = false
+        reduceTransparency: Bool = false,
+        differentiateWithoutColor: Bool = false
     ) {
         self.reduceMotion = reduceMotion
         self.lowPowerMode = lowPowerMode
         self.increaseContrast = increaseContrast
         self.reduceTransparency = reduceTransparency
+        self.differentiateWithoutColor = differentiateWithoutColor
     }
 }
 

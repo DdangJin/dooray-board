@@ -136,6 +136,7 @@ public enum QuietHoursOption: String, CaseIterable, Sendable {
     case weekdays9to19
     case weekdays10to19
     case nightOnly22to08
+    case custom
 
     public var displayTitle: String {
         switch self {
@@ -144,10 +145,17 @@ public enum QuietHoursOption: String, CaseIterable, Sendable {
         case .weekdays9to19: return "근무 시간 외 자동 (평일 09:00~19:00만 감시)"
         case .weekdays10to19: return "근무 시간 외 자동 (평일 10:00~19:00만 감시)"
         case .nightOnly22to08: return "야간 방해 금지 (22:00~08:00)"
+        case .custom: return "사용자 지정 시간대"
         }
     }
 
-    public func isQuiet(at date: Date, calendar: Calendar) -> Bool {
+    public func isQuiet(
+        at date: Date,
+        calendar: Calendar,
+        customStartMinute: Int = 19 * 60,
+        customEndMinute: Int = 9 * 60,
+        customWeekdaysOnly: Bool = false
+    ) -> Bool {
         if self == .off { return false }
         let comps = calendar.dateComponents([.weekday, .hour, .minute], from: date)
         guard let weekday = comps.weekday, let hour = comps.hour, let minute = comps.minute else {
@@ -168,28 +176,53 @@ public enum QuietHoursOption: String, CaseIterable, Sendable {
             return mins < 10 * 60 || mins >= 19 * 60
         case .nightOnly22to08:
             return mins >= 22 * 60 || mins < 8 * 60
+        case .custom:
+            if customWeekdaysOnly && !(2...6).contains(weekday) {
+                return true
+            }
+            let start = max(0, min(1439, customStartMinute))
+            let end = max(0, min(1439, customEndMinute))
+            if start == end { return false }
+            if start < end {
+                return mins >= start && mins < end
+            } else {
+                return mins >= start || mins < end
+            }
         }
     }
 
-    public func nextTransitionDate(after now: Date, calendar: Calendar) -> Date? {
+    public func nextTransitionDate(
+        after now: Date,
+        calendar: Calendar,
+        customStartMinute: Int = 19 * 60,
+        customEndMinute: Int = 9 * 60,
+        customWeekdaysOnly: Bool = false
+    ) -> Date? {
         if self == .off { return nil }
-        let boundaryHours: [Int]
+        let boundaryMinutes: [(Int, Int)]
         let weekdaysOnly: Bool
         switch self {
         case .off:
             return nil
         case .weekdays9to18:
-            boundaryHours = [9, 18]
+            boundaryMinutes = [(9, 0), (18, 0)]
             weekdaysOnly = true
         case .weekdays9to19:
-            boundaryHours = [9, 19]
+            boundaryMinutes = [(9, 0), (19, 0)]
             weekdaysOnly = true
         case .weekdays10to19:
-            boundaryHours = [10, 19]
+            boundaryMinutes = [(10, 0), (19, 0)]
             weekdaysOnly = true
         case .nightOnly22to08:
-            boundaryHours = [8, 22]
+            boundaryMinutes = [(8, 0), (22, 0)]
             weekdaysOnly = false
+        case .custom:
+            let s = max(0, min(1439, customStartMinute))
+            let e = max(0, min(1439, customEndMinute))
+            if s == e { return nil }
+            let pair = [(s / 60, s % 60), (e / 60, e % 60)].sorted { ($0.0 * 60 + $0.1) < ($1.0 * 60 + $1.1) }
+            boundaryMinutes = pair
+            weekdaysOnly = customWeekdaysOnly
         }
 
         let startOfToday = calendar.startOfDay(for: now)
@@ -199,8 +232,8 @@ public enum QuietHoursOption: String, CaseIterable, Sendable {
                 let wd = calendar.component(.weekday, from: dayDate)
                 if !(2...6).contains(wd) { continue }
             }
-            for hour in boundaryHours {
-                if let candidate = calendar.date(bySettingHour: hour, minute: 0, second: 1, of: dayDate),
+            for (hour, minute) in boundaryMinutes {
+                if let candidate = calendar.date(bySettingHour: hour, minute: minute, second: 1, of: dayDate),
                    candidate > now {
                     return candidate
                 }
@@ -244,6 +277,11 @@ public enum SettingsKey: String, CaseIterable, Sendable {
     case enableOnDeviceSummary
     case vipChannelTitles
     case privacyModeEnabled
+    case mutedKeywords
+    case alertSoundName
+    case customQuietStartMinute
+    case customQuietEndMinute
+    case customQuietWeekdaysOnly
 }
 
 // MARK: - Alert Pause State & Settings Snapshot
@@ -289,6 +327,11 @@ public struct SettingsSnapshot: Equatable, Sendable {
     public var enableOnDeviceSummary: Bool
     public var vipChannelTitles: Set<String>
     public var privacyModeEnabled: Bool
+    public var mutedKeywords: [String]
+    public var alertSoundName: String
+    public var customQuietStartMinute: Int
+    public var customQuietEndMinute: Int
+    public var customQuietWeekdaysOnly: Bool
 
     // Transient runtime overrides (never persisted to UserDefaults).
     public var cliDisplayOverride: String?
@@ -326,6 +369,11 @@ public struct SettingsSnapshot: Equatable, Sendable {
         enableOnDeviceSummary: Bool = true,
         vipChannelTitles: Set<String> = [],
         privacyModeEnabled: Bool = false,
+        mutedKeywords: [String] = [],
+        alertSoundName: String = "Glass",
+        customQuietStartMinute: Int = 19 * 60,
+        customQuietEndMinute: Int = 9 * 60,
+        customQuietWeekdaysOnly: Bool = false,
         cliDisplayOverride: String? = nil,
         isMacOSFocusActive: Bool = false
     ) {
@@ -360,6 +408,11 @@ public struct SettingsSnapshot: Equatable, Sendable {
         self.enableOnDeviceSummary = enableOnDeviceSummary
         self.vipChannelTitles = vipChannelTitles
         self.privacyModeEnabled = privacyModeEnabled
+        self.mutedKeywords = mutedKeywords
+        self.alertSoundName = alertSoundName
+        self.customQuietStartMinute = max(0, min(1439, customQuietStartMinute))
+        self.customQuietEndMinute = max(0, min(1439, customQuietEndMinute))
+        self.customQuietWeekdaysOnly = customQuietWeekdaysOnly
         self.cliDisplayOverride = cliDisplayOverride
         self.isMacOSFocusActive = isMacOSFocusActive
     }
@@ -369,7 +422,13 @@ public struct SettingsSnapshot: Equatable, Sendable {
     }
 
     public func isQuietHoursActive(at now: Date, calendar: Calendar) -> Bool {
-        guard quietHoursOption.isQuiet(at: now, calendar: calendar) else { return false }
+        guard quietHoursOption.isQuiet(
+            at: now,
+            calendar: calendar,
+            customStartMinute: customQuietStartMinute,
+            customEndMinute: customQuietEndMinute,
+            customWeekdaysOnly: customQuietWeekdaysOnly
+        ) else { return false }
         if let overrideUntil = quietHoursOverrideUntil, overrideUntil > now {
             return false
         }
@@ -437,7 +496,13 @@ public struct SettingsSnapshot: Equatable, Sendable {
     public mutating func resumeFromPause(at now: Date, calendar: Calendar) {
         isPaused = false
         pausedUntil = nil
-        quietHoursOverrideUntil = quietHoursOption.isQuiet(at: now, calendar: calendar)
+        quietHoursOverrideUntil = quietHoursOption.isQuiet(
+            at: now,
+            calendar: calendar,
+            customStartMinute: customQuietStartMinute,
+            customEndMinute: customQuietEndMinute,
+            customWeekdaysOnly: customQuietWeekdaysOnly
+        )
             ? now.addingTimeInterval(3600)
             : nil
         focusSyncOverrideUntil = (syncWithMacOSFocus && isMacOSFocusActive)
@@ -446,11 +511,27 @@ public struct SettingsSnapshot: Equatable, Sendable {
     }
 
     public func isChannelMuted(_ title: String, at now: Date) -> Bool {
-        if hiddenChannelTitles.contains(title) {
+        if hiddenChannelTitles.contains(title)
+            || hiddenChannelTitles.contains(where: { ChannelTitleMatcher.titlesMatch($0, title) }) {
             return true
         }
         if let until = mutedUntilByTitle[title], until > now {
             return true
+        }
+        if mutedUntilByTitle.contains(where: { $0.value > now && ChannelTitleMatcher.titlesMatch($0.key, title) }) {
+            return true
+        }
+        return false
+    }
+
+    public func matchesMutedKeyword(text: String) -> Bool {
+        guard !mutedKeywords.isEmpty, !text.isEmpty else { return false }
+        for raw in mutedKeywords {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if text.range(of: trimmed, options: [.caseInsensitive]) != nil {
+                return true
+            }
         }
         return false
     }

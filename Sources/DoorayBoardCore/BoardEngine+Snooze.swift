@@ -12,7 +12,8 @@ extension BoardEngine {
 
         if let bIdx = bannerNotifications.firstIndex(where: { $0.id == cardId }) {
             let banner = bannerNotifications.remove(at: bIdx)
-            var card = ChannelCard(channelId: banner.channelId, title: banner.title, messages: [banner], isPinned: false)
+            let isVIP = settingsStore.load().isVIPChannel(title: banner.title)
+            var card = ChannelCard(channelId: banner.channelId, title: banner.title, messages: [banner], isPinned: false, isVIP: isVIP)
             mergeIntoSnoozedCardsLocked(&card, wakeAt: wakeAt)
             let nextWake = rescheduleSnoozeWakeLocked()
             return [

@@ -18,8 +18,10 @@ public enum DoorayTextNormalizer {
 public enum MessageParser {
     private static let nonSenderPrefixes: Set<String> = [
         "re", "fwd", "fw", "todo", "note", "info", "warn", "warning", "error", "http", "https", "url",
+        "pr", "fyi", "fix", "status", "notice", "update",
         "참고", "결론", "요약", "질문", "알림", "공지", "안내", "확인", "요청", "공유", "이슈", "주의",
         "시간", "장소", "제목", "오류", "원인", "결과", "일정", "내용", "링크", "문의",
+        "작업", "일시", "배포", "에러", "답변", "상태",
     ]
 
     private static let disallowedSenderChars = CharacterSet(charactersIn: "?!,;\"'\t[]")
@@ -114,11 +116,14 @@ public struct MentionHighlighter: MentionRangeMatching, Sendable {
         for kw in rule.keywords {
             let trimmed = kw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
+            let needsBoundary = needsWordBoundary(for: trimmed)
             var searchStart = text.startIndex
             while searchStart < text.endIndex,
                   let found = text.range(of: trimmed, options: [.caseInsensitive], range: searchStart..<text.endIndex) {
-                let nsRange = NSRange(found, in: text)
-                ranges.append(TextRange(utf16Location: nsRange.location, utf16Length: nsRange.length))
+                if !needsBoundary || isTokenBoundary(text, range: found) {
+                    let nsRange = NSRange(found, in: text)
+                    ranges.append(TextRange(utf16Location: nsRange.location, utf16Length: nsRange.length))
+                }
                 searchStart = found.upperBound
             }
         }
@@ -169,8 +174,14 @@ public struct MentionHighlighter: MentionRangeMatching, Sendable {
         for kw in rule.keywords {
             let trimmed = kw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
-            if text.range(of: trimmed, options: [.caseInsensitive]) != nil {
-                return true
+            let needsBoundary = needsWordBoundary(for: trimmed)
+            var searchStart = text.startIndex
+            while searchStart < text.endIndex,
+                  let found = text.range(of: trimmed, options: [.caseInsensitive], range: searchStart..<text.endIndex) {
+                if !needsBoundary || isTokenBoundary(text, range: found) {
+                    return true
+                }
+                searchStart = found.upperBound
             }
         }
         if rule.includeChannelMention {
@@ -186,6 +197,11 @@ public struct MentionHighlighter: MentionRangeMatching, Sendable {
             }
         }
         return false
+    }
+
+    private static func needsWordBoundary(for keyword: String) -> Bool {
+        // Apply boundary checks when keyword contains ASCII alphanumerics or starts with `@` (prevents @dev matching user@dev.com or @developer, while allowing @홍길동님).
+        keyword.unicodeScalars.contains(where: { isAsciiAlphanumeric($0) }) || keyword.hasPrefix("@")
     }
 
     private static func isEmailOrWordScalar(_ scalar: UnicodeScalar) -> Bool {

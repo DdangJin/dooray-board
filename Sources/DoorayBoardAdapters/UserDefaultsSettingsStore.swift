@@ -164,6 +164,13 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         let enableOnDeviceSummary = readBool(forKey: SettingsKey.enableOnDeviceSummary.rawValue, defaultValue: true)
         let vipChannelTitles = Set(defaults.stringArray(forKey: SettingsKey.vipChannelTitles.rawValue) ?? [])
         let privacyModeEnabled = defaults.bool(forKey: SettingsKey.privacyModeEnabled.rawValue)
+        let mutedKeywords = (defaults.stringArray(forKey: SettingsKey.mutedKeywords.rawValue) ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let alertSoundName = defaults.string(forKey: SettingsKey.alertSoundName.rawValue) ?? "Glass"
+        let customQuietStartMinute = defaults.object(forKey: SettingsKey.customQuietStartMinute.rawValue) as? Int ?? (19 * 60)
+        let customQuietEndMinute = defaults.object(forKey: SettingsKey.customQuietEndMinute.rawValue) as? Int ?? (9 * 60)
+        let customQuietWeekdaysOnly = defaults.bool(forKey: SettingsKey.customQuietWeekdaysOnly.rawValue)
 
         return SettingsSnapshot(
             displayMode: displayMode,
@@ -197,6 +204,11 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             enableOnDeviceSummary: enableOnDeviceSummary,
             vipChannelTitles: vipChannelTitles,
             privacyModeEnabled: privacyModeEnabled,
+            mutedKeywords: mutedKeywords,
+            alertSoundName: alertSoundName,
+            customQuietStartMinute: customQuietStartMinute,
+            customQuietEndMinute: customQuietEndMinute,
+            customQuietWeekdaysOnly: customQuietWeekdaysOnly,
             cliDisplayOverride: cliDisplayOverride,
             isMacOSFocusActive: isMacOSFocusActive
         )
@@ -306,6 +318,21 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         }
         if previous == nil || previous?.privacyModeEnabled != snapshot.privacyModeEnabled {
             defaults.set(snapshot.privacyModeEnabled, forKey: SettingsKey.privacyModeEnabled.rawValue)
+        }
+        if previous == nil || previous?.mutedKeywords != snapshot.mutedKeywords {
+            defaults.set(snapshot.mutedKeywords, forKey: SettingsKey.mutedKeywords.rawValue)
+        }
+        if previous == nil || previous?.alertSoundName != snapshot.alertSoundName {
+            defaults.set(snapshot.alertSoundName, forKey: SettingsKey.alertSoundName.rawValue)
+        }
+        if previous == nil || previous?.customQuietStartMinute != snapshot.customQuietStartMinute {
+            defaults.set(snapshot.customQuietStartMinute, forKey: SettingsKey.customQuietStartMinute.rawValue)
+        }
+        if previous == nil || previous?.customQuietEndMinute != snapshot.customQuietEndMinute {
+            defaults.set(snapshot.customQuietEndMinute, forKey: SettingsKey.customQuietEndMinute.rawValue)
+        }
+        if previous == nil || previous?.customQuietWeekdaysOnly != snapshot.customQuietWeekdaysOnly {
+            defaults.set(snapshot.customQuietWeekdaysOnly, forKey: SettingsKey.customQuietWeekdaysOnly.rawValue)
         }
 
         cliDisplayOverride = snapshot.cliDisplayOverride

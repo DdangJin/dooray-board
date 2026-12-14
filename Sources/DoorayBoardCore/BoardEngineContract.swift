@@ -18,6 +18,7 @@ public struct BoardSnapshot: Equatable, Sendable {
     public var isScreenLocked: Bool
     public var isDisplaySleeping: Bool
     public var pausedArrivalCount: Int
+    public var pausedCatchUpSummary: String?
 
     public init(
         cards: [ChannelCard] = [],
@@ -34,7 +35,8 @@ public struct BoardSnapshot: Equatable, Sendable {
         isBoardHidden: Bool = false,
         isScreenLocked: Bool = false,
         isDisplaySleeping: Bool = false,
-        pausedArrivalCount: Int = 0
+        pausedArrivalCount: Int = 0,
+        pausedCatchUpSummary: String? = nil
     ) {
         self.cards = cards
         self.snoozedCards = snoozedCards
@@ -51,6 +53,7 @@ public struct BoardSnapshot: Equatable, Sendable {
         self.isScreenLocked = isScreenLocked
         self.isDisplaySleeping = isDisplaySleeping
         self.pausedArrivalCount = pausedArrivalCount
+        self.pausedCatchUpSummary = pausedCatchUpSummary
     }
 
     public func isRoomVisible(for notification: DoorayNotification) -> Bool {
@@ -169,5 +172,6 @@ public protocol BoardEngineProtocol: AnyObject {
     func applyCardSummary(cardId: UUID, fingerprint: String, summary: String?) -> [BoardEffect]
     @discardableResult
     func refreshSummariesForSettingsChange() -> [BoardEffect]
+    func nextAutoExpireDate(settings: SettingsSnapshot, now: Date) -> Date?
     func purgeCachesOnMemoryPressure(critical: Bool)
 }

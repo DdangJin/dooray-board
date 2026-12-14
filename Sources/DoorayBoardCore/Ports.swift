@@ -235,4 +235,13 @@ public protocol WorkspacePort: Sendable {
     func openURL(_ url: URL) -> Bool
     func accessibilityMotionInput() -> AccessibilityMotionInput
     func playHighPrioritySound()
+    func playHighPrioritySound(named soundName: String)
+}
+
+public extension WorkspacePort {
+    func playHighPrioritySound(named soundName: String) {
+        if soundName != "None" && !soundName.isEmpty {
+            playHighPrioritySound()
+        }
+    }
 }

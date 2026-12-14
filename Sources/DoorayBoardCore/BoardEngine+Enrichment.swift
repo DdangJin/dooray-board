@@ -76,6 +76,16 @@ extension BoardEngine {
             }
         }
 
+        for dIdx in _snapshot.dismissedHistory.indices where !_snapshot.dismissedHistory[dIdx].containsOnlyTest {
+            if _snapshot.dismissedHistory[dIdx].channelId == nil
+                && ChannelTitleMatcher.titlesMatch(_snapshot.dismissedHistory[dIdx].title, title) {
+                _snapshot.dismissedHistory[dIdx].channelId = channelId
+                for j in _snapshot.dismissedHistory[dIdx].messages.indices where _snapshot.dismissedHistory[dIdx].messages[j].channelId == nil {
+                    _snapshot.dismissedHistory[dIdx].messages[j].channelId = channelId
+                }
+            }
+        }
+
         var effects: [BoardEffect] = []
         if boardUpdated {
             mergeCardsWithSameChannelIdLocked(to: &effects)
@@ -134,8 +144,14 @@ extension BoardEngine {
                 let isTest = updatedMsg.isTest
                 let cardId = _snapshot.cards[cIdx].id
                 var effects: [BoardEffect] = []
-                if _snapshot.cards[cIdx].highestPriority != beforePriority {
+                let afterPriority = _snapshot.cards[cIdx].highestPriority
+                if afterPriority != beforePriority {
                     sortAndCapCardsLocked(effects: &effects)
+                    if afterPriority == .bot {
+                        let filterEffects = pruneStateForFilterLocked()
+                        effects.append(contentsOf: filterEffects)
+                    }
+                    effects.append(.notifyActiveCountChanged(visibleCountLocked))
                 }
                 _snapshot.highlightedCardId = upgradedToMention ? cardId : nil
                 _snapshot.pulseHighPriority = upgradedToMention
@@ -195,6 +211,7 @@ extension BoardEngine {
 
         // 3. Active banner notifications
         if let bIdx = bannerNotifications.firstIndex(where: { $0.id == notificationId }) {
+            let beforePriority = bannerNotifications[bIdx].priority
             cacheAttachmentLocked(attachment, for: notificationId)
             let upgradedToMention = attachAndPromoteLocked(
                 &bannerNotifications[bIdx],
@@ -203,6 +220,15 @@ extension BoardEngine {
             )
             let updated = bannerNotifications[bIdx]
             var effects: [BoardEffect] = []
+            if !settings.isVIPChannel(title: updated.title) && !settings.filterMode.allows(updated.priority) && !updated.isTest {
+                bannerNotifications.remove(at: bIdx)
+                effects.append(.dismissBanner(updated.id))
+                effects.append(.notifyActiveCountChanged(visibleCountLocked))
+                return (true, effects)
+            }
+            if beforePriority != updated.priority {
+                effects.append(.notifyActiveCountChanged(visibleCountLocked))
+            }
             if !_snapshot.isScreenLocked {
                 effects.append(.showBanner(updated))
             }

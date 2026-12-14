@@ -228,7 +228,7 @@ extension BoardEngine {
             }
             item = reclassifyNotification(item, rule: settings.mentionRule)
             if isChannelMutedLocked(item.title, settings: settings, now: now) { continue }
-            if !settings.filterMode.allows(item.priority) { continue }
+            if !settings.isVIPChannel(title: item.title) && !settings.filterMode.allows(item.priority) { continue }
 
             seenIds.insert(item.id)
             if item.recId > 0 {
@@ -321,17 +321,61 @@ extension BoardEngine {
         _snapshot.lastHandledAt = now
     }
 
-    func prunePausedArrivalsLocked(where shouldRemove: (DoorayNotification) -> Bool) {
-        guard !pausedArrivalIds.isEmpty else {
-            _snapshot.pausedArrivalCount = 0
+    func updatePausedCatchUpSnapshotLocked() {
+        _snapshot.pausedArrivalCount = pausedArrivals.count
+        guard !pausedArrivals.isEmpty else {
+            _snapshot.pausedCatchUpSummary = nil
             return
         }
-        let recentById = Dictionary(uniqueKeysWithValues: _snapshot.recentNotifications.map { ($0.id, $0) })
-        pausedArrivalIds.removeAll { id in
-            guard let notif = recentById[id] else { return true }
-            return shouldRemove(notif)
+        let settings = settingsStore.load()
+        let p1OrVIP = pausedArrivals.filter {
+            $0.priority.isHighPriority || settings.isVIPChannel(title: $0.title)
+        }.count
+        var roomCounts: [String: Int] = [:]
+        var roomOrder: [String] = []
+        for item in pausedArrivals {
+            if roomCounts[item.title] == nil {
+                roomOrder.append(item.title)
+            }
+            roomCounts[item.title, default: 0] += 1
         }
-        _snapshot.pausedArrivalCount = pausedArrivalIds.count
+        let topRooms = roomOrder
+            .sorted { (roomCounts[$0] ?? 0) > (roomCounts[$1] ?? 0) }
+            .prefix(2)
+            .joined(separator: ", ")
+        var parts = ["일시정지 중 알림 \(pausedArrivals.count)건"]
+        if p1OrVIP > 0 {
+            parts.append("중요 \(p1OrVIP)건")
+        }
+        if !topRooms.isEmpty {
+            parts.append("주요: \(topRooms)")
+        }
+        _snapshot.pausedCatchUpSummary = parts.joined(separator: " · ")
+    }
+
+    func prunePausedArrivalsLocked(where shouldRemove: (DoorayNotification) -> Bool) {
+        guard !pausedArrivals.isEmpty else {
+            updatePausedCatchUpSnapshotLocked()
+            return
+        }
+        pausedArrivals.removeAll(where: shouldRemove)
+        updatePausedCatchUpSnapshotLocked()
+    }
+
+    func isNotificationMutedByKeywordLocked(
+        _ item: DoorayNotification,
+        settings: SettingsSnapshot,
+        isVIP: Bool
+    ) -> Bool {
+        guard !item.isTest, !isVIP, item.priority != .mention else { return false }
+        guard !settings.mutedKeywords.isEmpty else { return false }
+        let combined = [
+            item.cleanBody,
+            item.attachment?.title ?? "",
+            item.attachment?.text ?? "",
+            item.attachment?.extraSearchableText ?? "",
+        ].joined(separator: "\n")
+        return settings.matchesMutedKeyword(text: combined)
     }
 
     func recordMutedCardForUndoLocked(_ card: ChannelCard) {
@@ -400,11 +444,12 @@ extension BoardEngine {
         rule: MentionRule,
         isVIP: Bool = false,
         effects: inout [BoardEffect]
-    ) -> (UUID, Int) {
+    ) -> (cardId: UUID, messageCount: Int, wasCoalesced: Bool) {
         if let existingIdx = findCardIndexLocked(channelId: notification.channelId, title: notification.title) {
             let beforeCard = _snapshot.cards[existingIdx]
             let beforeFP = CardSummaryPolicy.fingerprint(for: beforeCard)
             var incoming = notification
+            var didCoalesce = false
             if let dupIdx = _snapshot.cards[existingIdx].messages.firstIndex(where: {
                 $0.id == incoming.id || (incoming.recId > 0 && $0.recId == incoming.recId)
             }) {
@@ -424,6 +469,7 @@ extension BoardEngine {
                           isCoalescableBotRepeat(existing: existing, incoming: incoming)
                       }) {
                 // Alert-storm calming: fold repeated identical bot alerts within 300s
+                didCoalesce = true
                 var folded = _snapshot.cards[existingIdx].messages[burstIdx]
                 let latestDate = max(folded.deliveredDate, incoming.deliveredDate)
                 let newRepeatCount = folded.repeatCount + max(1, incoming.repeatCount)
@@ -461,13 +507,13 @@ extension BoardEngine {
                     _snapshot.cards[existingIdx].messages[j].channelId = chId
                 }
             }
-            _snapshot.cards[existingIdx].isVIP = _snapshot.cards[existingIdx].isVIP || isVIP
+            _snapshot.cards[existingIdx].isVIP = isVIP
             let afterFP = CardSummaryPolicy.fingerprint(for: _snapshot.cards[existingIdx])
             if afterFP != beforeFP {
                 cancelInFlightSummaryIfNeededLocked(for: beforeCard, to: &effects)
                 _snapshot.cards[existingIdx].isSummarizing = false
             }
-            return (_snapshot.cards[existingIdx].id, _snapshot.cards[existingIdx].messages.count)
+            return (_snapshot.cards[existingIdx].id, _snapshot.cards[existingIdx].messages.count, didCoalesce)
         } else {
             let newCard = ChannelCard(
                 channelId: notification.channelId,
@@ -477,7 +523,7 @@ extension BoardEngine {
                 isVIP: isVIP
             )
             _snapshot.cards.insert(newCard, at: 0)
-            return (newCard.id, 1)
+            return (newCard.id, 1, false)
         }
     }
 
@@ -487,8 +533,19 @@ extension BoardEngine {
               abs(incoming.deliveredDate.timeIntervalSince(existing.deliveredDate)) <= 300.0,
               (existing.sender ?? "") == (incoming.sender ?? ""),
               existing.cleanBody == incoming.cleanBody,
-              (existing.attachment?.title ?? "") == (incoming.attachment?.title ?? "") else {
+              (existing.attachment?.title ?? "") == (incoming.attachment?.title ?? ""),
+              (existing.attachment?.text ?? "") == (incoming.attachment?.text ?? "") else {
             return false
+        }
+        // Avoid merging unenriched placeholder webhooks (empty/bot-name-only body) before WAPI attachment fetch completes.
+        if existing.attachment == nil && incoming.attachment == nil {
+            let trimmed = existing.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty
+                || trimmed == existing.title
+                || trimmed == (existing.sender ?? "")
+                || NotificationClassifier.isStandaloneWebhookBroadcastCandidate(trimmed) {
+                return false
+            }
         }
         return true
     }
@@ -615,16 +672,19 @@ extension BoardEngine {
 
     func mergeRestoredOrWokenCardLocked(_ card: ChannelCard, to effects: inout [BoardEffect]) -> UUID {
         let now = clock.now()
+        var syncedCard = card
+        syncedCard.isVIP = settingsStore.load().isVIPChannel(title: card.title)
         let resultId: UUID
         if let existingIdx = findCardIndexLocked(channelId: card.channelId, title: card.title) {
             let before = _snapshot.cards[existingIdx]
             cancelInFlightSummaryIfNeededLocked(for: before, to: &effects)
-            cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
-            mergeCardData(into: &_snapshot.cards[existingIdx], from: card, updateTitleFromLatest: false)
+            cancelInFlightSummaryIfNeededLocked(for: syncedCard, to: &effects)
+            mergeCardData(into: &_snapshot.cards[existingIdx], from: syncedCard, updateTitleFromLatest: false)
+            _snapshot.cards[existingIdx].isVIP = syncedCard.isVIP
             resultId = _snapshot.cards[existingIdx].id
         } else {
-            _snapshot.cards.insert(card, at: 0)
-            resultId = card.id
+            _snapshot.cards.insert(syncedCard, at: 0)
+            resultId = syncedCard.id
         }
         autoExpireGraceByCardId[resultId] = now
         return resultId

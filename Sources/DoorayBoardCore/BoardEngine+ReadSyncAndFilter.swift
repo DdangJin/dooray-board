@@ -51,7 +51,9 @@ extension BoardEngine {
             !matchesNotification(notif)
         }
         pendingFilteredOrder.removeAll { pendingFilteredForEnrichment[$0] == nil }
+        let prevPausedCount = _snapshot.pausedArrivalCount
         prunePausedArrivalsLocked(where: matchesNotification)
+        let pausedPruned = (_snapshot.pausedArrivalCount != prevPausedCount)
 
         if removedSnoozed > 0 {
             let nextWake = rescheduleSnoozeWakeLocked()
@@ -68,6 +70,8 @@ extension BoardEngine {
             if settingsStore.load().displayMode == .dedicatedBoard {
                 effects.append(.renderBoard(_snapshot))
             }
+        } else if pausedPruned {
+            effects.append(.notifyActiveCountChanged(visibleCountLocked))
         }
         return effects
     }
@@ -133,7 +137,9 @@ extension BoardEngine {
 
         pendingFilteredForEnrichment = pendingFilteredForEnrichment.filter { !shouldRemove($0.value) }
         pendingFilteredOrder.removeAll { pendingFilteredForEnrichment[$0] == nil }
+        let prevPausedCount = _snapshot.pausedArrivalCount
         prunePausedArrivalsLocked(where: shouldRemove)
+        let pausedPruned = (_snapshot.pausedArrivalCount != prevPausedCount)
 
         if removedSnoozed > 0 {
             let nextWake = rescheduleSnoozeWakeLocked()
@@ -161,6 +167,8 @@ extension BoardEngine {
                 }
                 effects.append(.renderBoard(_snapshot))
             }
+        } else if pausedPruned {
+            effects.append(.notifyActiveCountChanged(visibleCountLocked))
         }
         return effects
     }
@@ -473,6 +481,29 @@ extension BoardEngine {
             }
         }
         return effects
+    }
+
+    public func nextAutoExpireDate(settings: SettingsSnapshot, now: Date) -> Date? {
+        guard settings.autoExpireOption != .off else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        let expireSeconds = settings.autoExpireOption.seconds
+        let keepP1 = settings.keepHighPriorityOnAutoExpire
+        var earliest: Date?
+        for card in _snapshot.cards {
+            if card.isPinned { continue }
+            if keepP1 && (card.isVIP || settings.isVIPChannel(title: card.title)) { continue }
+            let grace = autoExpireGraceByCardId[card.id] ?? .distantPast
+            for msg in card.messages where !msg.isTest {
+                if keepP1 && msg.priority.isHighPriority { continue }
+                let effectiveDate = max(msg.deliveredDate, grace)
+                let fireAt = effectiveDate.addingTimeInterval(expireSeconds + 1.0)
+                if earliest == nil || fireAt < earliest! {
+                    earliest = fireAt
+                }
+            }
+        }
+        return earliest
     }
 
     @discardableResult
