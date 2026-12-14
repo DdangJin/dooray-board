@@ -38,6 +38,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     private var currentSnoozedSummaries: [SnoozedCard] = []
     private var currentWakeTimeNow: Date = Date()
     private var currentCalendar: Calendar = .autoupdatingCurrent
+    private let motionInputProvider: @MainActor () -> AccessibilityMotionInput
 
     public var headerLeftFrame: NSRect { headerLeftStack.frame }
     public var headerRightFrame: NSRect { headerRightContainer?.frame ?? headerRightStack.frame }
@@ -62,7 +63,12 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     public var onWakeSnoozedCard: ((UUID) -> Void)?
     public var onWakeAllSnoozed: (() -> Void)?
 
-    public init(boardWidth: CGFloat, targetDisplayTitle: String) {
+    public init(
+        boardWidth: CGFloat,
+        targetDisplayTitle: String,
+        motionInputProvider: (@MainActor () -> AccessibilityMotionInput)? = nil
+    ) {
+        self.motionInputProvider = motionInputProvider ?? { SystemAccessibilityMotionReader.current() }
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         setupViews(boardWidth: boardWidth, targetDisplayTitle: targetDisplayTitle)
@@ -304,7 +310,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         let rightGroup = GlassSurfaceFactory.makeContainer(
             frame: .zero,
             spacing: boardWidth < 940 ? 6 : 8,
-            reduceTransparency: SystemAccessibilityMotionReader.current().reduceTransparency
+            reduceTransparency: motionInputProvider().reduceTransparency
         )
         rightGroup.container.translatesAutoresizingMaskIntoConstraints = false
         self.headerRightContainer = rightGroup.container
@@ -409,7 +415,8 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             undoButton.isHidden = true
         }
 
-        let highContrast = SystemAccessibilityMotionReader.current().increaseContrast
+        let motion = motionInputProvider()
+        let highContrast = motion.increaseContrast
         headerClockLabel.textColor = BoardColors.textWhite(alpha: highContrast ? 0.90 : 0.78)
         privacyButton.setLeadingSymbol(settings.privacyModeEnabled ? "eye.slash.fill" : "eye", animated: false)
         privacyButton.setAccentTint(settings.privacyModeEnabled ? .systemIndigo : nil)
@@ -500,7 +507,11 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             statusPill.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.22).cgColor
             statusPillLabel.textColor = NSColor.systemGreen
             statusPillLabel.stringValue = "● 대기 중"
+            statusPill.accessibilityTitleOverride = "알림 대기 중"
             clearAllButton.isHidden = true
+        }
+        if !cards.isEmpty {
+            statusPill.accessibilityTitleOverride = statusPillLabel.stringValue
         }
         // Hide redundant header clock while standby displays the large clock centerpiece.
         headerClockLabel.isHidden = cards.isEmpty
@@ -531,17 +542,23 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             } else {
                 pausedPillLabel.stringValue = settings.pauseStatusText(at: now, calendar: calendar) ?? "⏸ 일시정지됨"
             }
+            pausedPill.accessibilityTitleOverride = Self.strippingDecorativePrefix(pausedPillLabel.stringValue)
         } else {
             pausedPill.isHidden = true
             pausedPill.onTap = nil
             pausedPill.toolTip = nil
+            pausedPill.accessibilityTitleOverride = nil
         }
 
-        let highMsgCount = cards.reduce(0) { acc, card in
-            acc + card.messages.filter { $0.priority.isHighPriority }.count
+        let mentionMsgCount = cards.reduce(0) { acc, card in
+            acc + card.messages.filter { $0.priority == .mention }.count
         }
+        let dmMsgCount = cards.reduce(0) { acc, card in
+            acc + card.messages.filter { $0.priority == .dm }.count
+        }
+        let highMsgCount = mentionMsgCount + dmMsgCount
         if highMsgCount > 0 {
-            let hasMention = cards.contains { $0.highestPriority == .mention }
+            let hasMention = mentionMsgCount > 0
             priorityPill.isHidden = false
             priorityPill.onTap = { [weak self] in
                 self?.onJumpToHighPriority?()
@@ -549,11 +566,23 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             priorityPill.toolTip = "첫 번째 중요 알림 카드로 이동"
             priorityPill.layer?.backgroundColor = (hasMention ? NSColor.systemOrange : NSColor.systemBlue).cgColor
             priorityPillLabel.textColor = BoardColors.textPrimary
-            priorityPillLabel.stringValue = isUltraNarrowHeader ? "중요 \(highMsgCount)" : "중요 \(highMsgCount)건"
+            if motion.differentiateWithoutColor {
+                if mentionMsgCount > 0 && dmMsgCount > 0 {
+                    priorityPillLabel.stringValue = "@멘션 \(mentionMsgCount) · DM \(dmMsgCount)"
+                } else if mentionMsgCount > 0 {
+                    priorityPillLabel.stringValue = "@멘션 \(mentionMsgCount)건"
+                } else {
+                    priorityPillLabel.stringValue = "DM \(dmMsgCount)건"
+                }
+            } else {
+                priorityPillLabel.stringValue = isUltraNarrowHeader ? "중요 \(highMsgCount)" : "중요 \(highMsgCount)건"
+            }
+            priorityPill.accessibilityTitleOverride = priorityPillLabel.stringValue
         } else {
             priorityPill.isHidden = true
             priorityPill.onTap = nil
             priorityPill.toolTip = nil
+            priorityPill.accessibilityTitleOverride = nil
         }
 
         switch settings.filterMode {
@@ -698,5 +727,15 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
 
     @objc private func wakeAllSnoozedMenuItemTapped() {
         onWakeAllSnoozed?()
+    }
+
+    private static func strippingDecorativePrefix(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["⏸ ", "🌙 ", "● ", "⏸", "🌙", "●"] {
+            if text.hasPrefix(prefix) {
+                text = String(text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return text
     }
 }

@@ -38,7 +38,8 @@ public enum StatusIconPresenter {
         calendar: Calendar,
         availableUpdateVersion: String? = nil,
         highestPriority: PriorityTier? = nil,
-        topUnreadTitles: [String] = []
+        topUnreadTitles: [String] = [],
+        differentiateWithoutColor: Bool = false
     ) -> StatusIconViewState {
         let base = buildCore(
             settings: settings,
@@ -48,6 +49,7 @@ public enum StatusIconPresenter {
             pausedArrivalCount: pausedArrivalCount,
             highestPriority: highestPriority,
             topUnreadTitles: topUnreadTitles,
+            differentiateWithoutColor: differentiateWithoutColor,
             now: now,
             calendar: calendar
         )
@@ -70,6 +72,7 @@ public enum StatusIconPresenter {
         pausedArrivalCount: Int,
         highestPriority: PriorityTier?,
         topUnreadTitles: [String],
+        differentiateWithoutColor: Bool,
         now: Date,
         calendar: Calendar
     ) -> StatusIconViewState {
@@ -135,7 +138,6 @@ public enum StatusIconPresenter {
             if !trimmedTitles.isEmpty {
                 tooltip += "\n" + trimmedTitles.joined(separator: ", ")
             }
-            let symbolName = visibleHighPriorityCount > 0 ? "bell.badge.fill" : "bell.badge"
             let badgeTint: StatusBadgeTint
             if let highestPriority, visibleHighPriorityCount > 0 {
                 badgeTint = highestPriority == .mention ? .mention : (highestPriority == .dm ? .dm : .neutral)
@@ -143,6 +145,12 @@ public enum StatusIconPresenter {
                 badgeTint = .mention
             } else {
                 badgeTint = .neutral
+            }
+            let symbolName: String
+            if differentiateWithoutColor && badgeTint == .mention {
+                symbolName = "exclamationmark.bubble.fill"
+            } else {
+                symbolName = visibleHighPriorityCount > 0 ? "bell.badge.fill" : "bell.badge"
             }
             return StatusIconViewState(
                 symbolName: symbolName,

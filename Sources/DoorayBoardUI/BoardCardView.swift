@@ -63,6 +63,9 @@ public final class BoardCardView: AccessibleCardContainerView {
     private var swipeThresholdHapticFired = false
     private var isBodyPressed = false
     private var currentDecayAlpha: CGFloat = 1.0
+    private var lastIncreaseContrast = false
+    private var lastReduceTransparency = false
+    private var lastDifferentiateWithoutColor = false
     private struct MessageTextCacheKey: Hashable {
         let messageId: UUID
         let repeatCount: Int
@@ -188,6 +191,10 @@ public final class BoardCardView: AccessibleCardContainerView {
         self.onToggleExpand = onToggleExpand
         super.init(frame: frame)
 
+        let initialMotion = self.motionInputProvider()
+        self.lastIncreaseContrast = initialMotion.increaseContrast
+        self.lastReduceTransparency = initialMotion.reduceTransparency
+        self.lastDifferentiateWithoutColor = initialMotion.differentiateWithoutColor
         self.accessibilitySummary = DefaultBoardPresenter.cardAccessibilitySummary(for: card)
         wantsLayer = true
         layer?.cornerRadius = 14
@@ -242,7 +249,18 @@ public final class BoardCardView: AccessibleCardContainerView {
             self.onToggleExpand = onToggleExpand
         }
 
-        if sameStructure {
+        let motionNow = motionInputProvider()
+        let motionChanged = (lastIncreaseContrast != motionNow.increaseContrast)
+            || (lastReduceTransparency != motionNow.reduceTransparency)
+            || (lastDifferentiateWithoutColor != motionNow.differentiateWithoutColor)
+        if motionChanged {
+            lastIncreaseContrast = motionNow.increaseContrast
+            lastReduceTransparency = motionNow.reduceTransparency
+            lastDifferentiateWithoutColor = motionNow.differentiateWithoutColor
+            formattedMessageCache.removeAll()
+        }
+
+        if sameStructure && !motionChanged {
             let metaChanged = (self.card != card) || (self.isHighlighted != isHighlighted)
             self.card = card
             self.isHighlighted = isHighlighted
@@ -307,11 +325,22 @@ public final class BoardCardView: AccessibleCardContainerView {
             now: resolvedNow,
             calendar: resolvedCalendar
         )
-        let highContrast = motionInputProvider().increaseContrast
+        let motionInput = motionInputProvider()
+        let highContrast = motionInput.increaseContrast
+        let diffWithoutColor = motionInput.differentiateWithoutColor
+        if lastIncreaseContrast != highContrast || lastReduceTransparency != motionInput.reduceTransparency {
+            lastIncreaseContrast = highContrast
+            lastReduceTransparency = motionInput.reduceTransparency
+            lastDifferentiateWithoutColor = diffWithoutColor
+            updateAppearance()
+        }
         let secAlpha: CGFloat = highContrast ? 0.88 : 0.64
         secondaryLabelAlphaValue = secAlpha
-        if timeLabel.stringValue != info.text {
-            timeLabel.stringValue = info.text
+        let displayTimeText = (info.isOverdue && diffWithoutColor)
+            ? "지연 · \(info.text)"
+            : info.text
+        if timeLabel.stringValue != displayTimeText {
+            timeLabel.stringValue = displayTimeText
         }
         let fullTimeTip = BoardFormatters.formatFullDateTime(latestDate, calendar: resolvedCalendar)
         if timeLabel.toolTip != fullTimeTip {
@@ -1576,6 +1605,28 @@ public final class BoardCardView: AccessibleCardContainerView {
                 }
             )
         }
+        if expandButton != nil {
+            actions.append(
+                NSAccessibilityCustomAction(name: isExpanded ? "메시지 접기" : "전체 메시지 펼치기") { [weak self] in
+                    self?.toggleExpanded()
+                    return true
+                }
+            )
+        }
+        if onToggleVIP != nil {
+            actions.append(
+                NSAccessibilityCustomAction(name: card.isVIP ? "VIP 해제" : "VIP 지정") { [weak self] in
+                    self?.onToggleVIP?()
+                    return true
+                }
+            )
+        }
+        actions.append(
+            NSAccessibilityCustomAction(name: "메시지 복사") { [weak self] in
+                self?.copyLatestPayload()
+                return true
+            }
+        )
         actions.append(
             NSAccessibilityCustomAction(name: "이 대화방 숨기기") { [weak self] in
                 self?.onMute()

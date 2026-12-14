@@ -592,10 +592,12 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         }
 
         if usingNativeGlass {
-            // Preserve Liquid Glass depth on macOS 26+ without manual stroke over NSGlassEffectView.
+            // Preserve Liquid Glass depth on macOS 26+, adding a subtle hairline under Increase Contrast.
             bgTint.layer?.backgroundColor = NSColor.clear.cgColor
-            bgTint.layer?.borderWidth = 0
-            bgTint.layer?.borderColor = nil
+            bgTint.layer?.borderWidth = motion.increaseContrast ? 1.0 : 0
+            bgTint.layer?.borderColor = motion.increaseContrast
+                ? NSColor.white.withAlphaComponent(0.32).cgColor
+                : nil
             hasOpaqueBgTint = false
         } else {
             bgTint.layer?.backgroundColor = NSColor(
@@ -1552,6 +1554,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
         control.setContentHuggingPriority(.defaultLow, for: .horizontal)
         control.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        control.setAccessibilityTitleUIElement(label)
 
         let row = NSStackView(views: [label, control])
         row.translatesAutoresizingMaskIntoConstraints = false
@@ -1801,6 +1804,9 @@ private final class ClickableActionRow: NSView {
         self.increaseContrast = increaseContrast
         self.onTap = onTap
         var parts = [badgeText, title]
+        if isActiveDot {
+            parts.append("표시 중")
+        }
         if let trailingText, !trailingText.isEmpty {
             parts.append(trailingText)
         }

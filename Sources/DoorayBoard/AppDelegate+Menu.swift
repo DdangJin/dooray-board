@@ -38,7 +38,8 @@ extension AppDelegate {
             calendar: calendar.calendar,
             availableUpdateVersion: availableUpdateVersion,
             highestPriority: highestPrio,
-            topUnreadTitles: topUnreadTitles
+            topUnreadTitles: topUnreadTitles,
+            differentiateWithoutColor: workspace.accessibilityMotionInput().differentiateWithoutColor
         )
 
         if viewState != lastStatusIconViewState {
@@ -395,8 +396,14 @@ extension AppDelegate {
         callbacks.onUpdateMentionKeywords = { [weak self] keywords in
             self?.performControlAction { self?.sessionCoordinator.updateMentionKeywords(keywords) }
         }
+        callbacks.onUpdateMutedKeywords = { [weak self] keywords in
+            self?.performControlAction { self?.sessionCoordinator.updateMutedKeywords(keywords) }
+        }
         callbacks.onTogglePlaySound = { [weak self] in
             self?.performControlAction { self?.sessionCoordinator.togglePlaySoundOnHighPriority() }
+        }
+        callbacks.onSelectAlertSound = { [weak self] soundName in
+            self?.performControlAction { self?.sessionCoordinator.selectAlertSound(soundName) }
         }
         callbacks.onToggleOnDeviceSummary = { [weak self] in
             self?.performControlAction { self?.sessionCoordinator.toggleEnableOnDeviceSummary() }
@@ -409,6 +416,11 @@ extension AppDelegate {
         }
         callbacks.onSelectQuietHours = { [weak self] option in
             self?.performControlAction { self?.sessionCoordinator.selectQuietHours(option) }
+        }
+        callbacks.onUpdateCustomQuietHours = { [weak self] start, end, weekdaysOnly in
+            self?.performControlAction {
+                self?.sessionCoordinator.updateCustomQuietHours(startMinute: start, endMinute: end, weekdaysOnly: weekdaysOnly)
+            }
         }
         callbacks.onToggleFocusSync = { [weak self] in
             self?.performControlAction { self?.sessionCoordinator.toggleSyncWithMacOSFocus() }

@@ -94,6 +94,8 @@ public final class BoardStandbyView: NSView {
         iconView.wantsLayer = true
         iconView.layer?.cornerRadius = 12
         iconView.layer?.masksToBounds = true
+        iconView.setAccessibilityElement(false)
+        iconView.setAccessibilityLabel(nil)
         NSLayoutConstraint.activate([
             iconView.widthAnchor.constraint(equalToConstant: 52),
             iconView.heightAnchor.constraint(equalToConstant: 52),

@@ -847,6 +847,21 @@ public final class AppSessionCoordinator {
         logger?.log("[app] quietHours = \(opt.rawValue)")
     }
 
+    public func updateCustomQuietHours(startMinute: Int, endMinute: Int, weekdaysOnly: Bool) {
+        let clampedStart = max(0, min(1439, startMinute))
+        let clampedEnd = max(0, min(1439, endMinute))
+        settingsStore.update { settings in
+            settings.customQuietStartMinute = clampedStart
+            settings.customQuietEndMinute = clampedEnd
+            settings.customQuietWeekdaysOnly = weekdaysOnly
+            if settings.quietHoursOption == .custom {
+                settings.quietHoursOverrideUntil = nil
+            }
+        }
+        handlePauseStateTransition()
+        logger?.log("[app] customQuietHours = \(clampedStart)-\(clampedEnd) weekdaysOnly=\(weekdaysOnly)")
+    }
+
     public func togglePause() {
         let now = clock.now()
         let cal = calendar.calendar
@@ -987,6 +1002,20 @@ public final class AppSessionCoordinator {
         settingsStore.update { $0.mentionKeywords = keywords }
         applyEffects(engine.reclassifyAll())
         logger?.log("[app] updated mentionKeywords count=\(keywords.count)")
+    }
+
+    public func updateMutedKeywords(_ keywords: [String]) {
+        settingsStore.update { $0.mutedKeywords = keywords }
+        applyEffects(engine.applyFilterChanges())
+        logger?.log("[app] updated mutedKeywords count=\(keywords.count)")
+    }
+
+    public func selectAlertSound(_ soundName: String) {
+        let trimmed = soundName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolved = trimmed.isEmpty ? "Glass" : trimmed
+        settingsStore.update { $0.alertSoundName = resolved }
+        workspace.playHighPrioritySound(named: resolved)
+        logger?.log("[app] alertSoundName = \(resolved)")
     }
 
     public func muteRoom(title: String) {

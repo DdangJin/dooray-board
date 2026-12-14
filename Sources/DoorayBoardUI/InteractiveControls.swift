@@ -457,6 +457,7 @@ public final class ClickablePillView: NSView {
     private var isHovered = false {
         didSet { updateHoverBorder() }
     }
+    public var accessibilityTitleOverride: String?
 
     public var onTap: (() -> Void)? {
         didSet {
@@ -490,6 +491,9 @@ public final class ClickablePillView: NSView {
     override public func accessibilityHelp() -> String? { toolTip }
 
     override public func accessibilityLabel() -> String? {
+        if let override = accessibilityTitleOverride, !override.isEmpty {
+            return override
+        }
         if let lbl = subviews.compactMap({ $0 as? NSTextField }).first {
             let text = lbl.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty { return text }
@@ -792,9 +796,9 @@ public final class QuickControlTile: NSView {
     }
 
     override public func isAccessibilityElement() -> Bool { true }
-    override public func accessibilityRole() -> NSAccessibility.Role? { .checkBox }
+    override public func accessibilityRole() -> NSAccessibility.Role? { .button }
     override public func isAccessibilityEnabled() -> Bool { isEnabled }
-    override public func accessibilityValue() -> Any? { isActive ? 1 : 0 }
+    override public func accessibilityValue() -> Any? { isActive ? "켜짐" : "꺼짐" }
     override public func accessibilityLabel() -> String? {
         let sub = subtitleLabel.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         return sub.isEmpty ? titleLabel.stringValue : "\(titleLabel.stringValue), \(sub)"

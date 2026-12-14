@@ -479,7 +479,8 @@ public enum SystemAccessibilityMotionReader {
             reduceMotion: workspace.accessibilityDisplayShouldReduceMotion,
             lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
             increaseContrast: workspace.accessibilityDisplayShouldIncreaseContrast,
-            reduceTransparency: workspace.accessibilityDisplayShouldReduceTransparency
+            reduceTransparency: workspace.accessibilityDisplayShouldReduceTransparency,
+            differentiateWithoutColor: workspace.accessibilityDisplayShouldDifferentiateWithoutColor
         )
     }
 }

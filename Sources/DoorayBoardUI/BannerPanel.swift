@@ -711,7 +711,24 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             self.persistentAttTextLabel = attTextLbl
         }
 
-        if !isNativeGlass {
+        if isNativeGlass {
+            if motionInput.increaseContrast {
+                container.wantsLayer = true
+                container.layer?.cornerRadius = 16
+                container.layer?.cornerCurve = .continuous
+                let borderColor: NSColor
+                switch notification.priority {
+                case .mention: borderColor = NSColor.systemOrange.withAlphaComponent(0.92)
+                case .dm: borderColor = NSColor.systemBlue.withAlphaComponent(0.90)
+                case .group, .bot: borderColor = BoardColors.textWhite(alpha: 0.44)
+                }
+                container.layer?.borderWidth = 1.4
+                container.layer?.borderColor = borderColor.cgColor
+            } else {
+                container.layer?.borderWidth = 0
+                container.layer?.borderColor = nil
+            }
+        } else {
             switch notification.priority {
             case .mention:
                 container.layer?.borderWidth = 1.6

@@ -7,11 +7,14 @@ public struct SettingsWindowCallbacks {
     public var onSelectFilterMode: (FilterMode) -> Void = { _ in }
     public var onToggleChannelMention: () -> Void = {}
     public var onUpdateMentionKeywords: ([String]) -> Void = { _ in }
+    public var onUpdateMutedKeywords: ([String]) -> Void = { _ in }
     public var onTogglePlaySound: () -> Void = {}
+    public var onSelectAlertSound: (String) -> Void = { _ in }
     public var onToggleOnDeviceSummary: () -> Void = {}
     public var onSelectAutoExpire: (AutoExpireOption) -> Void = { _ in }
     public var onToggleKeepP1AutoExpire: () -> Void = {}
     public var onSelectQuietHours: (QuietHoursOption) -> Void = { _ in }
+    public var onUpdateCustomQuietHours: (Int, Int, Bool) -> Void = { _, _, _ in }
     public var onToggleFocusSync: () -> Void = {}
 
     public var onSelectDisplayMode: (DisplayMode) -> Void = { _ in }
@@ -78,12 +81,34 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private let keywordAutoSaveWorkItem = WorkItemBox()
     private let keywordSavedFadeWorkItem = WorkItemBox()
     private var lastCommittedMentionKeywords: [String] = []
+    private let mutedKeywordsField = NSTextField()
+    private let mutedKeywordsSaveButton = NSButton(title: "저장", target: nil, action: nil)
+    private let mutedKeywordsSavedLabel = NSTextField(labelWithString: "저장됨 ✓")
+    private let mutedKeywordAutoSaveWorkItem = WorkItemBox()
+    private var lastCommittedMutedKeywords: [String] = []
     private let aiSummaryCheckbox = NSButton(checkboxWithTitle: "AI 요약 (Apple Intelligence)", target: nil, action: nil)
     private let aiSummaryStatusLabel = NSTextField(labelWithString: "")
     private let soundCheckbox = NSButton(checkboxWithTitle: "중요 알림(P1) 수신 시 사운드 재생", target: nil, action: nil)
+    private let alertSoundPopup = NSPopUpButton()
+    private let alertSoundValues: [(title: String, value: String)] = [
+        ("Glass (기본)", "Glass"),
+        ("Pop", "Pop"),
+        ("Ping", "Ping"),
+        ("Basso", "Basso"),
+        ("Hero", "Hero"),
+        ("Submarine", "Submarine"),
+        ("Tink", "Tink"),
+        ("무음", "none"),
+    ]
     private let autoExpirePopup = NSPopUpButton()
     private let keepP1AutoExpireCheckbox = NSButton(checkboxWithTitle: "자동 정리 시 중요 알림(P1)은 보드에 유지", target: nil, action: nil)
     private let quietHoursPopup = NSPopUpButton()
+    private let customQuietStartHourPopup = NSPopUpButton()
+    private let customQuietStartMinutePopup = NSPopUpButton()
+    private let customQuietEndHourPopup = NSPopUpButton()
+    private let customQuietEndMinutePopup = NSPopUpButton()
+    private let customQuietWeekdaysCheckbox = NSButton(checkboxWithTitle: "평일(월~금)만 적용", target: nil, action: nil)
+    private var customQuietRowView: NSView?
     private let focusSyncCheckbox = NSButton(checkboxWithTitle: "macOS 집중 모드 연동 (방해 금지 시 보드 일시 중지)", target: nil, action: nil)
 
     // Tab 1 controls ("화면 · 보드")
@@ -173,6 +198,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
 
     deinit {
         keywordAutoSaveWorkItem.cancel()
+        mutedKeywordAutoSaveWorkItem.cancel()
         keywordSavedFadeWorkItem.cancel()
     }
 
@@ -196,6 +222,12 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             mentionKeywordsField.stringValue = keywordsJoined
         }
 
+        lastCommittedMutedKeywords = s.mutedKeywords
+        let mutedJoined = s.mutedKeywords.joined(separator: ", ")
+        if window?.firstResponder !== mutedKeywordsField.currentEditor() {
+            mutedKeywordsField.stringValue = mutedJoined
+        }
+
         aiSummaryCheckbox.state = s.enableOnDeviceSummary ? .on : .off
         aiSummaryCheckbox.isEnabled = state.summarizerAvailability.isAvailable
         if state.summarizerAvailability.isAvailable {
@@ -207,6 +239,9 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         }
 
         soundCheckbox.state = s.playSoundOnHighPriority ? .on : .off
+        let soundIdx = alertSoundValues.firstIndex(where: { $0.value.caseInsensitiveCompare(s.alertSoundName) == .orderedSame }) ?? 0
+        alertSoundPopup.selectItem(at: soundIdx)
+        alertSoundPopup.isEnabled = s.playSoundOnHighPriority
 
         if let expireIdx = AutoExpireOption.allCases.firstIndex(of: s.autoExpireOption) {
             autoExpirePopup.selectItem(at: expireIdx)
@@ -217,6 +252,16 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         if let quietIdx = QuietHoursOption.allCases.firstIndex(of: s.quietHoursOption) {
             quietHoursPopup.selectItem(at: quietIdx)
         }
+        let startH = min(23, max(0, s.customQuietStartMinute / 60))
+        let startMIdx = min(3, max(0, (s.customQuietStartMinute % 60) / 15))
+        let endH = min(23, max(0, s.customQuietEndMinute / 60))
+        let endMIdx = min(3, max(0, (s.customQuietEndMinute % 60) / 15))
+        customQuietStartHourPopup.selectItem(at: startH)
+        customQuietStartMinutePopup.selectItem(at: startMIdx)
+        customQuietEndHourPopup.selectItem(at: endH)
+        customQuietEndMinutePopup.selectItem(at: endMIdx)
+        customQuietWeekdaysCheckbox.state = s.customQuietWeekdaysOnly ? .on : .off
+        customQuietRowView?.isHidden = (s.quietHoursOption != .custom)
         focusSyncCheckbox.state = s.syncWithMacOSFocus ? .on : .off
 
         // Tab 1: 화면 · 보드
@@ -286,12 +331,19 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             updateCheckButton.isEnabled = true
         }
 
-        if state.watcherStatus.isPermissionDenied {
+        switch state.watcherStatus {
+        case .permissionDenied:
             fdaStatusLabel.stringValue = "전체 디스크 접근 권한: 권한 필요"
             fdaStatusLabel.textColor = .systemOrange
-        } else {
+        case .watching, .appNotFound:
             fdaStatusLabel.stringValue = "전체 디스크 접근 권한: 권한 허용됨"
+            fdaStatusLabel.textColor = .systemGreen
+        case .initializing:
+            fdaStatusLabel.stringValue = "전체 디스크 접근 권한: 확인 중…"
             fdaStatusLabel.textColor = .secondaryLabelColor
+        case .error:
+            fdaStatusLabel.stringValue = "전체 디스크 접근 권한: 감시 오류"
+            fdaStatusLabel.textColor = .systemRed
         }
 
         let hasAnyMuted = !s.hiddenChannelTitles.isEmpty || !s.activeTemporaryMutes(at: state.now).isEmpty
@@ -348,6 +400,33 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     public func setMentionKeywordsTextAndSaveForTesting(_ raw: String) {
         mentionKeywordsField.stringValue = raw
         saveMentionKeywords()
+    }
+
+    public func setMutedKeywordsTextAndSaveForTesting(_ raw: String) {
+        mutedKeywordsField.stringValue = raw
+        saveMutedKeywords()
+    }
+
+    public func selectAlertSoundForTesting(_ soundName: String) {
+        if let idx = alertSoundValues.firstIndex(where: { $0.value.caseInsensitiveCompare(soundName) == .orderedSame }) {
+            alertSoundPopup.selectItem(at: idx)
+            alertSoundChanged(alertSoundPopup)
+        } else {
+            callbacks.onSelectAlertSound(soundName)
+        }
+    }
+
+    public func setCustomQuietHoursForTesting(startMinute: Int, endMinute: Int, weekdaysOnly: Bool) {
+        let sH = min(23, max(0, startMinute / 60))
+        let sM = min(3, max(0, (startMinute % 60) / 15))
+        let eH = min(23, max(0, endMinute / 60))
+        let eM = min(3, max(0, (endMinute % 60) / 15))
+        customQuietStartHourPopup.selectItem(at: sH)
+        customQuietStartMinutePopup.selectItem(at: sM)
+        customQuietEndHourPopup.selectItem(at: eH)
+        customQuietEndMinutePopup.selectItem(at: eM)
+        customQuietWeekdaysCheckbox.state = weekdaysOnly ? .on : .off
+        customQuietHoursChanged()
     }
 
     public func setRoomsSearchQueryForTesting(_ query: String) {
@@ -595,9 +674,28 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         if let popup = control as? NSPopUpButton {
             popup.widthAnchor.constraint(greaterThanOrEqualToConstant: 260).isActive = true
         }
+        control.setAccessibilityTitleUIElement(lbl)
 
         row.addArrangedSubview(lbl)
         row.addArrangedSubview(control)
+        return row
+    }
+
+    private func makeCheckboxRow(_ checkbox: NSButton) -> NSStackView {
+        makeIndentedRow(checkbox)
+    }
+
+    private func makeIndentedRow(_ view: NSView) -> NSStackView {
+        let row = NSStackView()
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 12
+
+        let spacer = NSView()
+        spacer.translatesAutoresizingMaskIntoConstraints = false
+        spacer.widthAnchor.constraint(equalToConstant: 148).isActive = true
+        row.addArrangedSubview(spacer)
+        row.addArrangedSubview(view)
         return row
     }
 
@@ -624,7 +722,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
 
         channelMentionCheckbox.target = self
         channelMentionCheckbox.action = #selector(channelMentionToggled)
-        stack.addArrangedSubview(channelMentionCheckbox)
+        stack.addArrangedSubview(makeCheckboxRow(channelMentionCheckbox))
 
         let keywordRow = NSStackView()
         keywordRow.orientation = .horizontal
@@ -643,6 +741,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         mentionKeywordsField.delegate = self
         mentionKeywordsField.target = self
         mentionKeywordsField.action = #selector(saveMentionKeywordsAction)
+        mentionKeywordsField.setAccessibilityTitleUIElement(kwLabel)
 
         mentionKeywordsSaveButton.bezelStyle = .rounded
         mentionKeywordsSaveButton.target = self
@@ -658,24 +757,64 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         keywordRow.addArrangedSubview(mentionKeywordsSavedLabel)
         stack.addArrangedSubview(keywordRow)
 
+        let mutedKeywordRow = NSStackView()
+        mutedKeywordRow.orientation = .horizontal
+        mutedKeywordRow.alignment = .centerY
+        mutedKeywordRow.spacing = 12
+
+        let mutedKwLabel = NSTextField(labelWithString: "제외 키워드")
+        mutedKwLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+        mutedKwLabel.alignment = .right
+        mutedKwLabel.translatesAutoresizingMaskIntoConstraints = false
+        mutedKwLabel.widthAnchor.constraint(equalToConstant: 148).isActive = true
+
+        mutedKeywordsField.placeholderString = "예: [staging], QA봇, 테스트 (쉼표 구분)"
+        mutedKeywordsField.translatesAutoresizingMaskIntoConstraints = false
+        mutedKeywordsField.widthAnchor.constraint(equalToConstant: 210).isActive = true
+        mutedKeywordsField.delegate = self
+        mutedKeywordsField.target = self
+        mutedKeywordsField.action = #selector(saveMutedKeywordsAction)
+        mutedKeywordsField.setAccessibilityTitleUIElement(mutedKwLabel)
+
+        mutedKeywordsSaveButton.bezelStyle = .rounded
+        mutedKeywordsSaveButton.target = self
+        mutedKeywordsSaveButton.action = #selector(saveMutedKeywordsAction)
+
+        mutedKeywordsSavedLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        mutedKeywordsSavedLabel.textColor = .systemGreen
+        mutedKeywordsSavedLabel.isHidden = true
+
+        mutedKeywordRow.addArrangedSubview(mutedKwLabel)
+        mutedKeywordRow.addArrangedSubview(mutedKeywordsField)
+        mutedKeywordRow.addArrangedSubview(mutedKeywordsSaveButton)
+        mutedKeywordRow.addArrangedSubview(mutedKeywordsSavedLabel)
+        stack.addArrangedSubview(mutedKeywordRow)
+
         addDivider(to: stack)
         stack.addArrangedSubview(makeSectionHeader("AI 요약 & 중요 알림"))
 
         aiSummaryCheckbox.target = self
         aiSummaryCheckbox.action = #selector(onDeviceSummaryToggled)
-        stack.addArrangedSubview(aiSummaryCheckbox)
+        stack.addArrangedSubview(makeCheckboxRow(aiSummaryCheckbox))
 
         aiSummaryStatusLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         aiSummaryStatusLabel.textColor = .secondaryLabelColor
         aiSummaryStatusLabel.lineBreakMode = .byWordWrapping
-        aiSummaryStatusLabel.preferredMaxLayoutWidth = 500
+        aiSummaryStatusLabel.preferredMaxLayoutWidth = 340
         aiSummaryStatusLabel.setContentCompressionResistancePriority(.required, for: .vertical)
-        stack.addArrangedSubview(aiSummaryStatusLabel)
-        aiSummaryStatusLabel.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor).isActive = true
+        stack.addArrangedSubview(makeIndentedRow(aiSummaryStatusLabel))
 
         soundCheckbox.target = self
         soundCheckbox.action = #selector(playSoundToggled)
-        stack.addArrangedSubview(soundCheckbox)
+        stack.addArrangedSubview(makeCheckboxRow(soundCheckbox))
+
+        alertSoundPopup.removeAllItems()
+        for item in alertSoundValues {
+            alertSoundPopup.addItem(withTitle: item.title)
+        }
+        alertSoundPopup.target = self
+        alertSoundPopup.action = #selector(alertSoundChanged(_:))
+        stack.addArrangedSubview(makeLabeledRow(label: "알림 사운드", control: alertSoundPopup))
 
         addDivider(to: stack)
         stack.addArrangedSubview(makeSectionHeader("자동 정리 & 방해 금지"))
@@ -690,7 +829,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
 
         keepP1AutoExpireCheckbox.target = self
         keepP1AutoExpireCheckbox.action = #selector(keepP1AutoExpireToggled)
-        stack.addArrangedSubview(keepP1AutoExpireCheckbox)
+        stack.addArrangedSubview(makeCheckboxRow(keepP1AutoExpireCheckbox))
 
         quietHoursPopup.removeAllItems()
         for option in QuietHoursOption.allCases {
@@ -700,9 +839,59 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         quietHoursPopup.action = #selector(quietHoursChanged(_:))
         stack.addArrangedSubview(makeLabeledRow(label: "자동 방해 금지", control: quietHoursPopup))
 
+        for popup in [customQuietStartHourPopup, customQuietEndHourPopup] {
+            popup.removeAllItems()
+            for hour in 0..<24 {
+                popup.addItem(withTitle: String(format: "%02d시", hour))
+            }
+            popup.target = self
+            popup.action = #selector(customQuietHoursChanged)
+        }
+        for popup in [customQuietStartMinutePopup, customQuietEndMinutePopup] {
+            popup.removeAllItems()
+            for minute in [0, 15, 30, 45] {
+                popup.addItem(withTitle: String(format: "%02d분", minute))
+            }
+            popup.target = self
+            popup.action = #selector(customQuietHoursChanged)
+        }
+        customQuietWeekdaysCheckbox.target = self
+        customQuietWeekdaysCheckbox.action = #selector(customQuietHoursChanged)
+
+        let customRowContainer = NSStackView()
+        customRowContainer.orientation = .vertical
+        customRowContainer.alignment = .leading
+        customRowContainer.spacing = 6
+
+        let timeControls = NSStackView(views: [
+            customQuietStartHourPopup,
+            customQuietStartMinutePopup,
+            NSTextField(labelWithString: "~"),
+            customQuietEndHourPopup,
+            customQuietEndMinutePopup,
+        ])
+        timeControls.orientation = .horizontal
+        timeControls.alignment = .centerY
+        timeControls.spacing = 4
+        let customLabeledRow = makeLabeledRow(label: "사용자 시간", control: timeControls)
+        if let customLabel = customLabeledRow.arrangedSubviews.first {
+            customQuietStartHourPopup.setAccessibilityTitleUIElement(customLabel)
+            customQuietStartMinutePopup.setAccessibilityTitleUIElement(customLabel)
+            customQuietEndHourPopup.setAccessibilityTitleUIElement(customLabel)
+            customQuietEndMinutePopup.setAccessibilityTitleUIElement(customLabel)
+        }
+        customQuietStartHourPopup.setAccessibilityLabel("방해 금지 시작 시")
+        customQuietStartMinutePopup.setAccessibilityLabel("방해 금지 시작 분")
+        customQuietEndHourPopup.setAccessibilityLabel("방해 금지 종료 시")
+        customQuietEndMinutePopup.setAccessibilityLabel("방해 금지 종료 분")
+        customRowContainer.addArrangedSubview(customLabeledRow)
+        customRowContainer.addArrangedSubview(makeCheckboxRow(customQuietWeekdaysCheckbox))
+        self.customQuietRowView = customRowContainer
+        stack.addArrangedSubview(customRowContainer)
+
         focusSyncCheckbox.target = self
         focusSyncCheckbox.action = #selector(focusSyncToggled)
-        stack.addArrangedSubview(focusSyncCheckbox)
+        stack.addArrangedSubview(makeCheckboxRow(focusSyncCheckbox))
 
         return container
     }
@@ -745,7 +934,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
 
         dimStandbyCheckbox.target = self
         dimStandbyCheckbox.action = #selector(dimStandbyToggled)
-        stack.addArrangedSubview(dimStandbyCheckbox)
+        stack.addArrangedSubview(makeCheckboxRow(dimStandbyCheckbox))
 
         addDivider(to: stack)
         stack.addArrangedSubview(makeSectionHeader("배너 옵션 & 화면 보안"))
@@ -768,7 +957,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
 
         hideFromScreenSharingCheckbox.target = self
         hideFromScreenSharingCheckbox.action = #selector(hideFromScreenSharingToggled)
-        stack.addArrangedSubview(hideFromScreenSharingCheckbox)
+        stack.addArrangedSubview(makeCheckboxRow(hideFromScreenSharingCheckbox))
 
         return container
     }
@@ -885,7 +1074,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
 
         globalHotKeysCheckbox.target = self
         globalHotKeysCheckbox.action = #selector(globalHotKeysToggled)
-        stack.addArrangedSubview(globalHotKeysCheckbox)
+        stack.addArrangedSubview(makeCheckboxRow(globalHotKeysCheckbox))
 
         let hotkeyHelp = NSTextField(wrappingLabelWithString: "⌃⌥⌘B 보드 숨김 · ⌃⌥⌘P 일시정지 · ⌃⌥⌘C 알림 지우기 · ⌃⌥⌘Z 다시 보기 · ⌃⌥⌘O 중요 이동")
         hotkeyHelp.font = NSFont.systemFont(ofSize: 11, weight: .regular)
@@ -897,14 +1086,14 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
 
         deepLinkCheckbox.target = self
         deepLinkCheckbox.action = #selector(deepLinkToggled)
-        stack.addArrangedSubview(deepLinkCheckbox)
+        stack.addArrangedSubview(makeCheckboxRow(deepLinkCheckbox))
 
         addDivider(to: stack)
         stack.addArrangedSubview(makeSectionHeader("실행 & 진단"))
 
         launchAtLoginCheckbox.target = self
         launchAtLoginCheckbox.action = #selector(launchAtLoginToggled)
-        stack.addArrangedSubview(launchAtLoginCheckbox)
+        stack.addArrangedSubview(makeCheckboxRow(launchAtLoginCheckbox))
 
         fdaStatusLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
         openFdaButton.bezelStyle = .rounded
@@ -1112,8 +1301,16 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         } else {
             for title in recentCandidates {
                 let row = makeRoomRow(title: title, buttonTitle: "숨기기", action: #selector(muteRoomClicked(_:)))
-                if let btn = row.arrangedSubviews.last as? NSButton {
-                    muteTitleByButtonId[ObjectIdentifier(btn)] = title
+                if let muteBtn = row.arrangedSubviews.last as? NSButton {
+                    muteTitleByButtonId[ObjectIdentifier(muteBtn)] = title
+                    let isAlreadyVIP = state.settings.isVIPChannel(title: title)
+                    if !isAlreadyVIP {
+                        let vipBtn = NSButton(title: "VIP 지정", target: self, action: #selector(vipRoomToggleClicked(_:)))
+                        vipBtn.bezelStyle = .rounded
+                        vipBtn.controlSize = .small
+                        vipTitleByButtonId[ObjectIdentifier(vipBtn)] = title
+                        row.insertArrangedSubview(vipBtn, at: max(0, row.arrangedSubviews.count - 1))
+                    }
                 }
                 roomsStackView.addArrangedSubview(row)
                 row.widthAnchor.constraint(equalTo: roomsStackView.widthAnchor).isActive = true
@@ -1160,6 +1357,26 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         showSavedKeywordFeedback()
     }
 
+    private func saveMutedKeywords(onlyIfChanged: Bool = false) {
+        mutedKeywordAutoSaveWorkItem.cancel()
+        let parsed = mutedKeywordsField.stringValue
+            .split(whereSeparator: { $0 == "," || $0 == "\n" })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if onlyIfChanged && parsed == lastCommittedMutedKeywords {
+            return
+        }
+        lastCommittedMutedKeywords = parsed
+        callbacks.onUpdateMutedKeywords(parsed)
+        mutedKeywordsSavedLabel.isHidden = false
+        let hideItem = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.mutedKeywordsSavedLabel.isHidden = true
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: hideItem)
+    }
+
     private func showSavedKeywordFeedback() {
         keywordSavedFadeWorkItem.cancel()
         mentionKeywordsSavedLabel.isHidden = false
@@ -1185,12 +1402,25 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             }
             keywordAutoSaveWorkItem.replace(with: saveItem)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: saveItem)
+        } else if control === mutedKeywordsField {
+            mutedKeywordAutoSaveWorkItem.cancel()
+            let saveItem = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.saveMutedKeywords()
+                }
+            }
+            mutedKeywordAutoSaveWorkItem.replace(with: saveItem)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: saveItem)
         }
     }
 
     public func controlTextDidEndEditing(_ obj: Notification) {
-        guard let control = obj.object as? NSTextField, control === mentionKeywordsField else { return }
-        saveMentionKeywords(onlyIfChanged: true)
+        guard let control = obj.object as? NSTextField else { return }
+        if control === mentionKeywordsField {
+            saveMentionKeywords(onlyIfChanged: true)
+        } else if control === mutedKeywordsField {
+            saveMutedKeywords(onlyIfChanged: true)
+        }
     }
 
     // MARK: - Actions
@@ -1209,12 +1439,22 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         saveMentionKeywords()
     }
 
+    @objc private func saveMutedKeywordsAction() {
+        saveMutedKeywords()
+    }
+
     @objc private func onDeviceSummaryToggled() {
         callbacks.onToggleOnDeviceSummary()
     }
 
     @objc private func playSoundToggled() {
         callbacks.onTogglePlaySound()
+    }
+
+    @objc private func alertSoundChanged(_ sender: NSPopUpButton) {
+        let idx = sender.indexOfSelectedItem
+        guard alertSoundValues.indices.contains(idx) else { return }
+        callbacks.onSelectAlertSound(alertSoundValues[idx].value)
     }
 
     @objc private func autoExpireChanged(_ sender: NSPopUpButton) {
@@ -1231,6 +1471,15 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         let idx = sender.indexOfSelectedItem
         guard QuietHoursOption.allCases.indices.contains(idx) else { return }
         callbacks.onSelectQuietHours(QuietHoursOption.allCases[idx])
+    }
+
+    @objc private func customQuietHoursChanged() {
+        let sH = max(0, customQuietStartHourPopup.indexOfSelectedItem)
+        let sM = [0, 15, 30, 45][min(3, max(0, customQuietStartMinutePopup.indexOfSelectedItem))]
+        let eH = max(0, customQuietEndHourPopup.indexOfSelectedItem)
+        let eM = [0, 15, 30, 45][min(3, max(0, customQuietEndMinutePopup.indexOfSelectedItem))]
+        let weekdaysOnly = (customQuietWeekdaysCheckbox.state == .on)
+        callbacks.onUpdateCustomQuietHours(sH * 60 + sM, eH * 60 + eM, weekdaysOnly)
     }
 
     @objc private func focusSyncToggled() {
