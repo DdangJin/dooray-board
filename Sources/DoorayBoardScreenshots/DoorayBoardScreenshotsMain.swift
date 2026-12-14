@@ -73,7 +73,7 @@ struct DoorayBoardScreenshotsMain {
         )
 
         let mentionAtt = NotificationAttachment(
-            title: "플랫폼개발팀/412: v1.9.1 배포 체크리스트 승인 요청",
+            title: "플랫폼개발팀/412: v1.11.0 배포 체크리스트 승인 요청",
             text: "@김개발 스테이징 검증 완료되었으니 프로덕션 배포 검토 부탁드립니다.",
             titleLink: "https://example.dooray.com/project/tasks/412",
             colorHex: "#ff9f0a",
@@ -95,7 +95,9 @@ struct DoorayBoardScreenshotsMain {
                     rule: rule
                 ),
             ],
-            isPinned: true
+            isPinned: true,
+            summaryText: "오늘 15:00 스테이징 검증 후 프로덕션 배포 체크리스트 승인 필요",
+            summaryActionTag: "승인 필요"
         )
         let multiDM = ChannelCard(
             channelId: "102",
@@ -137,7 +139,19 @@ struct DoorayBoardScreenshotsMain {
                     channelId: "103",
                     rule: rule
                 ),
-            ]
+                NotificationClassifier.makeNotification(
+                    recId: 1030,
+                    title: "백엔드 아키텍처 논의",
+                    subtitle: nil,
+                    body: "김개발: Redis 커넥션 풀 상한 64로 조정 반영했습니다.",
+                    deliveredDate: now.addingTimeInterval(-1020),
+                    isTest: false,
+                    channelId: "103",
+                    rule: rule
+                ),
+            ],
+            summaryText: "p99 7ms 안정화 확인 및 14:20 캐시 워밍업 배치 예약 공유",
+            summaryActionTag: "공유 완료"
         )
         let multiDecayed = ChannelCard(
             channelId: "104",
@@ -215,7 +229,7 @@ struct DoorayBoardScreenshotsMain {
         )
 
         let doorayNewsAtt = NotificationAttachment(
-            title: "플랫폼개발팀/412: macOS 알림 보드 v1.9.1 QA 체크리스트",
+            title: "플랫폼개발팀/412: macOS 알림 보드 v1.11.0 QA 체크리스트",
             text: "@김개발 첨부 본문 내 멘션 키워드가 감지되어 P1 @멘션 카드로 자동 승격되었습니다. 자동 테스트 및 라이트 모드 가독성 검증을 확인해 주세요.",
             titleLink: "https://example.dooray.com/project/tasks/412",
             colorHex: "#6a7dd0",
@@ -271,7 +285,7 @@ struct DoorayBoardScreenshotsMain {
                     recId: 203,
                     title: "GitHub Actions",
                     subtitle: nil,
-                    body: "GitHub Bot: release-v1.9.1 checks passed",
+                    body: "GitHub Bot: release-v1.11.0 checks passed",
                     deliveredDate: now.addingTimeInterval(-310),
                     isTest: false,
                     channelId: "203",
@@ -319,7 +333,9 @@ struct DoorayBoardScreenshotsMain {
                     channelId: "301",
                     rule: rule
                 ),
-            ]
+            ],
+            summaryText: "카나리 20% 에러율 0.00% 확인, 전체 트래픽 전환 승인 대기",
+            summaryActionTag: "승인 필요"
         )
         let heroSnapshot = BoardSnapshot(
             cards: [heroCard],
