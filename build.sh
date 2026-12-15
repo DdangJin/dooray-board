@@ -7,6 +7,13 @@ if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VERSION="$(
+    awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' "$SCRIPT_DIR/Sources/DoorayBoardCore/DomainModels.swift"
+)"
+if [[ -z "$VERSION" ]]; then
+    echo "Error: Could not parse appVersion from DomainModels.swift" >&2
+    exit 1
+fi
 APP_DIR="/Applications/DoorayBoard.app"
 MACOS_DIR="$APP_DIR/Contents/MacOS"
 RES_DIR="$APP_DIR/Contents/Resources"
@@ -27,7 +34,7 @@ cp -f "$RELEASE_BIN_DIR/DoorayBoard" "$TMP_BIN_PATH"
 chmod +x "$TMP_BIN_PATH"
 mv -f "$TMP_BIN_PATH" "$BIN_PATH"
 
-cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
+cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -47,9 +54,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.13.1</string>
+    <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1.13.1</string>
+    <string>${VERSION}</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>

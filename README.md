@@ -143,7 +143,8 @@ cd dooray-board
 | [`Package.swift`](Package.swift) | 외부 의존성 0개(`dependencies: []`) SwiftPM 매니페스트 (Swift 6 엄격 동시성) |
 | [`Sources/`](Sources) | 5개 타깃 (`DoorayBoardCore`, `DoorayBoardAdapters`, `DoorayBoardUI`, `DoorayBoard`, `DoorayBoardScreenshots`) |
 | [`Tests/`](Tests) | 3개 Full TDD 스위트 (`Core 104` · `Adapters 80` · `UI 117` = **총 301개 테스트**, E2E 계약 3종 포함) |
-| [`test.sh`](test.sh) | 셸 문법 검사, `-warnings-as-errors` 빌드, 301개 테스트 & **15개 정적·아키텍처 불변 검증** |
+| [`test.sh`](test.sh) | 셸 문법 검사, `-warnings-as-errors` 빌드, 301개 테스트 & **16개 정적·아키텍처 불변 검증** |
+| [`bump-version.sh`](bump-version.sh) | 버전·README 릴리즈 배지·문서 일괄 갱신 및 동기화 검증 (`--check`, `--check-tag`) |
 | [`build.sh`](build.sh) | Release 컴파일, 앱 번들 생성, 로컬 코드 서명, LaunchServices 갱신 |
 | [`package-dmg.sh`](package-dmg.sh) | Universal(`arm64`+`x86_64`) `.dmg` 및 `SHA256SUMS.txt` 패키징 |
 | [`setup-signing-cert.sh`](setup-signing-cert.sh) | `DoorayBoard Local Signer` 인증서 1회 생성 |

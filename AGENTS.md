@@ -14,10 +14,11 @@
 7. Docs readability: keep `README.md` / `docs/` scannable — concise bullets (≤2 lines), tables, GitHub Alerts (`[!IMPORTANT]`/`[!TIP]`/`[!WARNING]`), `<details>` for deep reference, full-width primary UI screenshots (avoid side-by-side squishing for text-heavy captures), and no duplicated feature lists.
 
 ## Workflow
-- TDD: write/update a failing test in `Tests/DoorayBoardCoreTests/`, `Tests/DoorayBoardAdaptersTests/`, or `Tests/DoorayBoardUITests/` first, implement in the owning `Sources/` target, then run `./test.sh` (shell lint → `-warnings-as-errors` SwiftPM build → SwiftPM Full TDD suite → 15 static & architectural invariant checks).
+- TDD: write/update a failing test in `Tests/DoorayBoardCoreTests/`, `Tests/DoorayBoardAdaptersTests/`, or `Tests/DoorayBoardUITests/` first, implement in the owning `Sources/` target, then run `./test.sh` (shell lint → `-warnings-as-errors` SwiftPM build → SwiftPM Full TDD suite → 16 static & architectural invariant checks).
 - Git commits: after completing each verified step (tests passing + relevant docs updated), always stage only the files from that step and make a clear `git commit` so work is recorded step-by-step; defer `git push` until final delivery or explicit user request.
 - Deploy: `./build.sh && ./install-launchagent.sh`; verify with `pgrep -fl DoorayBoard`, `$APP --version`, `$APP --status`, `tail ~/Library/Logs/dooray-board.log` (`APP=/Applications/DoorayBoard.app/Contents/MacOS/DoorayBoard`).
 - Rebuilding with ad-hoc signing invalidates TCC: run `./setup-signing-cert.sh` once.
+- Release: run `./bump-version.sh <X.Y.Z>` (syncs `appVersion`, `README.md` Release badge, and versioned docs; enforced by `./test.sh` and `.github/workflows/release.yml`), verify `./test.sh`, commit, then tag `v<X.Y.Z>`.
 
 ## Modules (`Sources/`)
 - `DoorayBoardCore`: `DomainModels`, `SettingsSchema`, `Ports`, `ParsingAndClassification`, `TriageAndSummary`, `LoginItemPolicy`, `AppUpdatePolicy`, `BoardEngineContract`, `BoardEngine` (`+Snooze`, `+Enrichment`, `+ReadSyncAndFilter`, `+Lifecycle`, `+Helpers`)
