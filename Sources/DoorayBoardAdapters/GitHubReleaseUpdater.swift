@@ -2,24 +2,155 @@ import CryptoKit
 import DoorayBoardCore
 import Foundation
 
-private final class TrustedGitHubRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-    private let allowedHosts: Set<String>
+struct BoundedReleaseTransfer {
+    typealias Outcome = Result<(HTTPURLResponse, Data), AppUpdateError>
 
-    init(allowedHosts: Set<String>) {
-        self.allowedHosts = allowedHosts
+    let configuration: URLSessionConfiguration
+    let allowedHosts: Set<String>
+
+    @discardableResult
+    func start(
+        _ request: URLRequest,
+        maxBytes: Int,
+        destination: URL?,
+        completion: @escaping @Sendable (Outcome) -> Void
+    ) -> @Sendable (AppUpdateError) -> Void {
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        let delegate = TransferDelegate(
+            allowedHosts: allowedHosts,
+            maxBytes: maxBytes,
+            destination: destination,
+            completion: completion
+        )
+        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: queue)
+        session.dataTask(with: request).resume()
+
+        return { error in
+            queue.addOperation {
+                delegate.finish(.failure(error), in: session)
+            }
+        }
     }
 
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping @Sendable (URLRequest?) -> Void
-    ) {
-        if GitHubReleaseUpdater.shouldFollowRedirect(to: request.url, allowedHosts: allowedHosts) {
-            completionHandler(request)
-        } else {
-            completionHandler(nil)
+    // All mutable state, including cancellation and cleanup, belongs to the serial delegate queue.
+    private final class TransferDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private let allowedHosts: Set<String>
+        private let maxBytes: Int
+        private let destination: URL?
+        private var completion: (@Sendable (Outcome) -> Void)?
+        private var response: HTTPURLResponse?
+        private var body = Data()
+        private var received = 0
+        private var file: FileHandle?
+        private var createdDestination = false
+
+        init(
+            allowedHosts: Set<String>,
+            maxBytes: Int,
+            destination: URL?,
+            completion: @escaping @Sendable (Outcome) -> Void
+        ) {
+            self.allowedHosts = allowedHosts
+            self.maxBytes = maxBytes
+            self.destination = destination
+            self.completion = completion
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            let trusted = GitHubReleaseUpdater.shouldFollowRedirect(to: request.url, allowedHosts: allowedHosts)
+            completionHandler(trusted ? request : nil)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+        ) {
+            guard completion != nil else {
+                completionHandler(.cancel)
+                return
+            }
+            let earlyResult: Outcome
+            if let http = response as? HTTPURLResponse {
+                if http.statusCode != 200 {
+                    // Callers need headers, not the body, for 304, rate limits and other HTTP errors.
+                    earlyResult = .success((http, Data()))
+                } else if http.expectedContentLength > Int64(maxBytes) {
+                    earlyResult = .failure(.invalidResponse)
+                } else {
+                    do {
+                        if let destination {
+                            try Data().write(to: destination, options: .withoutOverwriting)
+                            createdDestination = true
+                            file = try FileHandle(forWritingTo: destination)
+                        }
+                        self.response = http
+                        completionHandler(.allow)
+                        return
+                    } catch {
+                        earlyResult = .failure(.installFailed(error.localizedDescription))
+                    }
+                }
+            } else {
+                earlyResult = .failure(.invalidResponse)
+            }
+            completionHandler(.cancel)
+            finish(earlyResult, in: session)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            guard completion != nil else { return }
+            guard data.count <= maxBytes - received else {
+                finish(.failure(.invalidResponse), in: session)
+                return
+            }
+            do {
+                if let file {
+                    try file.write(contentsOf: data)
+                } else {
+                    body.append(data)
+                }
+                received += data.count
+            } catch {
+                finish(.failure(.installFailed(error.localizedDescription)), in: session)
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            if let error {
+                finish(.failure(.network(error.localizedDescription)), in: session)
+            } else if let response {
+                finish(.success((response, body)), in: session)
+            } else {
+                finish(.failure(.invalidResponse), in: session)
+            }
+        }
+
+        func finish(_ outcome: Outcome, in session: URLSession) {
+            guard let completion else { return }
+            self.completion = nil
+            var outcome = outcome
+            do {
+                try file?.close()
+            } catch {
+                if case .success = outcome {
+                    outcome = .failure(.installFailed(error.localizedDescription))
+                }
+            }
+            file = nil
+            if case .failure = outcome, createdDestination, let destination {
+                try? FileManager.default.removeItem(at: destination)
+            }
+            session.invalidateAndCancel()
+            completion(outcome)
         }
     }
 }
@@ -46,8 +177,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
     public let currentVersion: String
     private let bundlePath: String
     private let homeDirectory: String
-    private let session: URLSession
-    private let ownsSession: Bool
+    private let transfer: BoundedReleaseTransfer
     private let logger: (any LoggerPort)?
     private let cacheLock = NSLock()
     private var lastETag: String?
@@ -72,28 +202,17 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         self.currentVersion = currentVersion
         self.bundlePath = bundlePath
         self.homeDirectory = homeDirectory
+        let configuration: URLSessionConfiguration
         if let session {
-            self.session = session
-            self.ownsSession = false
+            configuration = session.configuration
         } else {
-            let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForRequest = 10
-            config.timeoutIntervalForResource = 180
-            config.httpShouldSetCookies = false
-            self.session = URLSession(
-                configuration: config,
-                delegate: TrustedGitHubRedirectDelegate(allowedHosts: allowedHosts),
-                delegateQueue: nil
-            )
-            self.ownsSession = true
+            configuration = .ephemeral
+            configuration.timeoutIntervalForRequest = 10
+            configuration.timeoutIntervalForResource = 180
+            configuration.httpShouldSetCookies = false
         }
+        self.transfer = BoundedReleaseTransfer(configuration: configuration, allowedHosts: allowedHosts)
         self.logger = logger
-    }
-
-    deinit {
-        if ownsSession {
-            session.invalidateAndCancel()
-        }
     }
 
     public var canInstallInPlace: Bool {
@@ -122,14 +241,17 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         let currentVer = currentVersion
         let hosts = allowedHosts
         let logger = self.logger
-        session.dataTask(with: request) { [self] data, response, error in
-            if let error {
-                logger?.log("[updater] check failed: \(error.localizedDescription)")
-                completion(.failure(.network(error.localizedDescription)))
-                return
-            }
-            guard let http = response as? HTTPURLResponse else {
-                completion(.failure(.invalidResponse))
+        transfer.start(request, maxBytes: Self.maxMetadataBytes, destination: nil) { [self] outcome in
+            let http: HTTPURLResponse
+            let data: Data
+            switch outcome {
+            case .success(let payload):
+                (http, data) = payload
+            case .failure(let error):
+                if case .network(let message) = error {
+                    logger?.log("[updater] check failed: \(message)")
+                }
+                completion(.failure(error))
                 return
             }
             if http.statusCode == 304 {
@@ -143,14 +265,9 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
                 completion(.failure(.network("GitHub API 요청 한도 초과 — 잠시 후 다시 시도해 주세요.")))
                 return
             }
-            guard http.statusCode == 200, let data else {
+            guard http.statusCode == 200 else {
                 logger?.log("[updater] check HTTP \(http.statusCode)")
                 completion(.failure(.network("HTTP \(http.statusCode)")))
-                return
-            }
-            guard data.count <= Self.maxMetadataBytes else {
-                logger?.log("[updater] metadata payload too large (\(data.count) bytes)")
-                completion(.failure(.invalidResponse))
                 return
             }
             let parsed = AppUpdatePolicy.parseLatestReleaseResult(
@@ -177,7 +294,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
                 self.lastCachedRelease = release
             }
             completion(.success(release))
-        }.resume()
+        }
     }
 
     public func installUpdate(
@@ -216,7 +333,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
 
         // 1. Download SHA256SUMS.txt
         let sumsData: Data
-        switch fetchDataSync(url: sumsURL, timeout: 15, maxBytes: Self.maxChecksumsBytes) {
+        switch transferSync(url: sumsURL, timeout: 15, maxBytes: Self.maxChecksumsBytes, destination: nil) {
         case .success(let data):
             sumsData = data
         case .failure(let err):
@@ -321,49 +438,41 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         ))
     }
 
-    private func fetchDataSync(url: URL, timeout: TimeInterval, maxBytes: Int) -> Result<Data, AppUpdateError> {
-        final class FetchBox: @unchecked Sendable {
-            var data: Data?
-            var response: URLResponse?
-            var error: Error?
+    private func transferSync(
+        url: URL,
+        timeout: TimeInterval,
+        maxBytes: Int,
+        destination: URL?
+    ) -> Result<Data, AppUpdateError> {
+        final class TransferBox: @unchecked Sendable {
+            // Assigned once by the delegate before the semaphore makes it available.
+            var outcome: BoundedReleaseTransfer.Outcome!
         }
 
-        var req = URLRequest(url: url)
-        req.timeoutInterval = timeout
-        req.setValue("DoorayBoard/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        var request = URLRequest(url: url)
+        request.timeoutInterval = timeout
+        request.setValue("DoorayBoard/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
-        let box = FetchBox()
-        let sem = DispatchSemaphore(value: 0)
-        let task = session.dataTask(with: req) { data, response, error in
-            box.data = data
-            box.response = response
-            box.error = error
-            sem.signal()
+        let box = TransferBox()
+        let completed = DispatchSemaphore(value: 0)
+        let cancel = transfer.start(request, maxBytes: maxBytes, destination: destination) { result in
+            box.outcome = result
+            completed.signal()
         }
-        task.resume()
-        if sem.wait(timeout: .now() + timeout + 5.0) == .timedOut {
-            task.cancel()
-            return .failure(.network("요청 시간 초과"))
+        if completed.wait(timeout: .now() + timeout + 5.0) == .timedOut {
+            let error = AppUpdateError.network(destination == nil ? "요청 시간 초과" : "다운로드 시간 초과")
+            cancel(error)
+            // Wait for the delegate to close the destination before the caller removes its directory.
+            completed.wait()
+            return .failure(error)
         }
 
-        if let error = box.error {
-            return .failure(.network(error.localizedDescription))
+        return box.outcome.flatMap { http, data in
+            guard http.statusCode == 200 else {
+                return .failure(.network("HTTP \(http.statusCode)"))
+            }
+            return .success(data)
         }
-        guard let http = box.response as? HTTPURLResponse else {
-            return .failure(.invalidResponse)
-        }
-        guard http.statusCode == 200, let data = box.data else {
-            return .failure(.network("HTTP \(http.statusCode)"))
-        }
-        if http.expectedContentLength > 0 && http.expectedContentLength > Int64(maxBytes) {
-            logger?.log("[updater] expectedContentLength too large (\(http.expectedContentLength) > \(maxBytes))")
-            return .failure(.invalidResponse)
-        }
-        guard data.count <= maxBytes else {
-            logger?.log("[updater] payload too large (\(data.count) bytes > \(maxBytes))")
-            return .failure(.invalidResponse)
-        }
-        return .success(data)
     }
 
     private func downloadFileSync(
@@ -372,62 +481,18 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         timeout: TimeInterval,
         maxBytes: Int
     ) -> Result<String, AppUpdateError> {
-        final class DownloadBox: @unchecked Sendable {
-            var tempURL: URL?
-            var response: URLResponse?
-            var error: Error?
+        if case .failure(let error) = transferSync(
+            url: url, timeout: timeout, maxBytes: maxBytes, destination: destinationURL
+        ) {
+            return .failure(error)
         }
 
-        var req = URLRequest(url: url)
-        req.timeoutInterval = timeout
-        req.setValue("DoorayBoard/\(currentVersion)", forHTTPHeaderField: "User-Agent")
-
-        let box = DownloadBox()
-        let sem = DispatchSemaphore(value: 0)
-        let task = session.downloadTask(with: req) { tempURL, response, error in
-            if let tempURL {
-                let fm = FileManager.default
-                try? fm.removeItem(at: destinationURL)
-                do {
-                    try fm.moveItem(at: tempURL, to: destinationURL)
-                    box.tempURL = destinationURL
-                } catch {
-                    box.error = error
-                }
-            }
-            box.response = response
-            if box.error == nil {
-                box.error = error
-            }
-            sem.signal()
-        }
-        task.resume()
-        if sem.wait(timeout: .now() + timeout + 5.0) == .timedOut {
-            task.cancel()
-            return .failure(.network("다운로드 시간 초과"))
-        }
-
-        if let error = box.error {
-            return .failure(.network(error.localizedDescription))
-        }
-        guard let http = box.response as? HTTPURLResponse else {
-            return .failure(.invalidResponse)
-        }
-        guard http.statusCode == 200, box.tempURL != nil else {
-            return .failure(.network("HTTP \(http.statusCode)"))
-        }
-        if http.expectedContentLength > 0 && http.expectedContentLength > Int64(maxBytes) {
-            logger?.log("[updater] expectedContentLength too large (\(http.expectedContentLength) > \(maxBytes))")
-            return .failure(.invalidResponse)
-        }
-
-        // Incremental SHA-256 & byte cap verification without loading the entire DMG into memory.
+        // Incremental SHA-256 without loading the entire DMG into memory.
         guard let fh = try? FileHandle(forReadingFrom: destinationURL) else {
             return .failure(.installFailed("다운로드된 파일 열기 실패"))
         }
         defer { try? fh.close() }
         var hasher = SHA256()
-        var totalBytes = 0
         while true {
             let chunk: Data
             do {
@@ -436,11 +501,6 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
                 return .failure(.installFailed(error.localizedDescription))
             }
             if chunk.isEmpty { break }
-            totalBytes += chunk.count
-            if totalBytes > maxBytes {
-                logger?.log("[updater] downloaded DMG too large (\(totalBytes) bytes > \(maxBytes))")
-                return .failure(.invalidResponse)
-            }
             hasher.update(data: chunk)
         }
         let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
