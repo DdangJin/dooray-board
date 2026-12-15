@@ -98,4 +98,39 @@ struct BoardWindowGeometryTests {
         ))
         #expect(BoardWindowGeometry.resized(start, edges: [.right], dx: 0, dy: 300) == start)
     }
+
+    @Test("Each resize handle maps to its own cursor axis: sides are straight, corners diagonal")
+    func resizeCursorAxisMapping() {
+        #expect(BoardWindowGeometry.cursorAxis(for: .left) == .horizontal)
+        #expect(BoardWindowGeometry.cursorAxis(for: .right) == .horizontal)
+        #expect(BoardWindowGeometry.cursorAxis(for: .top) == .vertical)
+        #expect(BoardWindowGeometry.cursorAxis(for: .bottom) == .vertical)
+        #expect(BoardWindowGeometry.cursorAxis(for: [.top, .left]) == .diagonalTopLeftBottomRight)
+        #expect(BoardWindowGeometry.cursorAxis(for: [.bottom, .right]) == .diagonalTopLeftBottomRight)
+        #expect(BoardWindowGeometry.cursorAxis(for: [.top, .right]) == .diagonalTopRightBottomLeft)
+        #expect(BoardWindowGeometry.cursorAxis(for: [.bottom, .left]) == .diagonalTopRightBottomLeft)
+    }
+
+    @Test("Step resize grows/shrinks around the center by a tenth of the visibleFrame")
+    func stepResizeAroundCenter() {
+        let visible = left.visibleFrame
+        let frame = DisplayRect(x: 300, y: 200, width: 900, height: 600)
+        #expect(BoardWindowGeometry.stepResized(frame, grow: true, in: visible)
+            == DisplayRect(x: 228, y: 156, width: 1044, height: 688))
+        #expect(BoardWindowGeometry.stepResized(frame, grow: false, in: visible)
+            == DisplayRect(x: 372, y: 244, width: 756, height: 512))
+    }
+
+    @Test("Step resize stops at the minimum size and never leaves the visibleFrame")
+    func stepResizeClamps() {
+        let visible = left.visibleFrame
+        let nearMinimum = DisplayRect(x: 300, y: 200, width: 760, height: 500)
+        #expect(BoardWindowGeometry.stepResized(nearMinimum, grow: false, in: visible)
+            == DisplayRect(x: 320, y: 210, width: 720, height: 480))
+        let nearFull = DisplayRect(x: 0, y: 0, width: 1400, height: 850)
+        #expect(BoardWindowGeometry.stepResized(nearFull, grow: true, in: visible) == visible)
+        let atRightEdge = DisplayRect(x: 700, y: 100, width: 740, height: 500)
+        #expect(BoardWindowGeometry.stepResized(atRightEdge, grow: true, in: visible)
+            == DisplayRect(x: 556, y: 56, width: 884, height: 588))
+    }
 }

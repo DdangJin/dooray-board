@@ -118,7 +118,7 @@ public struct DefaultBoardPresenter: BoardPresenterProtocol {
                 parts.append("글타래")
                 parts.append(threadParts.parentRoom)
             } else {
-                parts.append(card.title)
+                parts.append(ChannelTitleMatcher.displayTitle(card.title))
             }
             parts.append("\(prioLabel) 알림 \(card.messages.count)건")
             parts.append("내용 가림 적용됨")
@@ -129,7 +129,7 @@ public struct DefaultBoardPresenter: BoardPresenterProtocol {
             parts.append(threadParts.parentRoom)
             parts.append(threadParts.threadTopic)
         } else {
-            parts.append(card.title)
+            parts.append(ChannelTitleMatcher.displayTitle(card.title))
         }
         parts.append("\(prioLabel) 알림 \(card.messages.count)건")
         let latest = card.messages.first
@@ -180,13 +180,13 @@ public struct DefaultBannerPresenter: BannerPresenterProtocol {
             if let threadParts = notification.threadComponents {
                 return "글타래, \(threadParts.parentRoom), 새 알림, 내용 가림 적용됨"
             }
-            return "\(notification.title), 새 알림, 내용 가림 적용됨"
+            return "\(ChannelTitleMatcher.displayTitle(notification.title)), 새 알림, 내용 가림 적용됨"
         }
         let titlePart: String
         if let threadParts = notification.threadComponents {
             titlePart = "글타래, \(threadParts.parentRoom), \(threadParts.threadTopic)"
         } else {
-            titlePart = notification.title
+            titlePart = ChannelTitleMatcher.displayTitle(notification.title)
         }
         let bodyText: String
         if let sender = notification.sender, !sender.isEmpty {

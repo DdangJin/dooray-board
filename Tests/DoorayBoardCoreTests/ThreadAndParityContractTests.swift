@@ -666,4 +666,70 @@ struct ThreadAndParityContractTests {
         h.engine.markChannelRead(channelId: ThreadTitles.threadChannelId, knownTitles: [ThreadTitles.feedSnippet])
         #expect(h.engine.snapshot.pausedArrivalCount == 1)
     }
+
+    // MARK: - Multi-line thread topics
+
+    @Test("Thread topic and display title of a multi-line thread title are single-line; parent stays as-is")
+    func multiLineThreadTitleDisplaysOnOneLine() {
+        let collapsedRoot = ChannelTitleMatcher.collapseWhitespace(ThreadTitles.rootText)
+        let split = ChannelTitleMatcher.splitThreadTitle(ThreadTitles.osFull)
+        #expect(split?.parentRoom == ThreadTitles.parent)
+        #expect(split?.threadTopic == collapsedRoot)
+        #expect(ChannelTitleMatcher.displayTitle(ThreadTitles.osFull) == "\(ThreadTitles.parent) | \(collapsedRoot)")
+        #expect(ChannelTitleMatcher.displayTitle(ThreadTitles.osFull, hidingThreadTopic: true) == ThreadTitles.parent)
+        #expect(ChannelTitleMatcher.displayTitle("  일반 대화방 ", hidingThreadTopic: true) == "일반 대화방")
+        #expect(!ChannelTitleMatcher.displayTitle(ThreadTitles.osBanner).contains("\n"))
+    }
+
+    @Test("A hidden or muted raw multi-line thread title still hides that thread")
+    func rawMultiLineHiddenTitleStillMatches() {
+        let hidden = makeHarness(settings: SettingsSnapshot(hiddenChannelTitles: [ThreadTitles.osFull]))
+        let now = hidden.clock.now()
+        _ = hidden.engine.showBatch([makeMsg(recId: 80, title: ThreadTitles.osFull, body: "김개발: 확인", deliveredDate: now)], bypassFilter: false)
+        #expect(hidden.engine.snapshot.cards.isEmpty)
+
+        let muted = makeHarness(settings: SettingsSnapshot(mutedUntilByTitle: [ThreadTitles.osFull: now.addingTimeInterval(3600)]))
+        _ = muted.engine.showBatch([makeMsg(recId: 81, title: ThreadTitles.osFull, body: "김개발: 확인", deliveredDate: now)], bypassFilter: false)
+        #expect(muted.engine.snapshot.cards.isEmpty)
+    }
+
+    // MARK: - Thread banner coalescing across title sources
+
+    @Test("Thread banners coalesce across OS-truncated and feed-snippet titles unless channelIds differ")
+    func threadBannerConversationMatchesAcrossTitleSources() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func msg(_ title: String, _ channelId: String?, isTest: Bool = false) -> DoorayNotification {
+            makeMsg(recId: 1, title: title, body: "김개발: 확인", deliveredDate: now, isTest: isTest, channelId: channelId)
+        }
+        let id = ThreadTitles.threadChannelId
+        #expect(msg(ThreadTitles.osBanner, id).isSameBannerConversation(as: msg(ThreadTitles.feedSnippet, id)))
+        #expect(msg(ThreadTitles.feedSnippet, id).isSameBannerConversation(as: msg(ThreadTitles.osBanner, id)))
+        #expect(!msg(ThreadTitles.sibling, id).isSameBannerConversation(as: msg(ThreadTitles.osBanner, id)))
+        #expect(!msg(ThreadTitles.osBanner, id).isSameBannerConversation(as: msg(ThreadTitles.osBanner, "300301")))
+        #expect(!msg(ThreadTitles.osBanner, id).isSameBannerConversation(as: msg(ThreadTitles.feedSnippet, "300301")))
+        #expect(msg(ThreadTitles.osBanner, nil).isSameBannerConversation(as: msg(ThreadTitles.feedSnippet, nil)))
+        #expect(msg(ThreadTitles.noti, nil).isSameBannerConversation(as: msg(ThreadTitles.feedSnippet, id)))
+        #expect(!msg(ThreadTitles.sibling, nil).isSameBannerConversation(as: msg(ThreadTitles.feedSnippet, nil)))
+        #expect(!msg(ThreadTitles.osBanner, nil, isTest: true).isSameBannerConversation(as: msg(ThreadTitles.feedSnippet, nil)))
+        #expect(!msg(ThreadTitles.parent, id).isSameBannerConversation(as: msg(ThreadTitles.feedSnippet, id)))
+    }
+
+    @Test("Banner mode shows one banner for a thread delivered with OS-truncated and feed-snippet titles")
+    func threadBannerCoalescesAcrossTitleSources() {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let now = h.clock.now()
+        let osBanner = makeMsg(recId: 90, title: ThreadTitles.osBanner, body: "김개발: 1차", deliveredDate: now, channelId: ThreadTitles.threadChannelId)
+        let feedReply = makeMsg(recId: 91, title: ThreadTitles.feedSnippet, body: "이운영: 2차", deliveredDate: now.addingTimeInterval(1), channelId: ThreadTitles.threadChannelId)
+        let sibling = makeMsg(recId: 92, title: ThreadTitles.sibling, body: "박리드: 다른 글타래", deliveredDate: now.addingTimeInterval(2), channelId: ThreadTitles.threadChannelId)
+        _ = h.engine.showBatch([osBanner], bypassFilter: false)
+        _ = h.engine.showBatch([feedReply], bypassFilter: false)
+        #expect(h.engine.visibleCount == 1)
+        _ = h.engine.showBatch([sibling], bypassFilter: false)
+        #expect(h.engine.visibleCount == 2)
+
+        let dismissed = h.engine.dismissBanner(notificationId: osBanner.id)
+        #expect(dismissed.contains(.dismissBanner(feedReply.id)))
+        #expect(!dismissed.contains(.dismissBanner(sibling.id)))
+        #expect(h.engine.visibleCount == 1)
+    }
 }

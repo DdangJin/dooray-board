@@ -845,6 +845,65 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(panel.level, NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1))
     }
 
+    func testBoardWindowResetAndStepResizeRouteThroughCoordinatorAndPersist() throws {
+        var initial = SettingsSnapshot(
+            displayMode: .dedicatedBoard,
+            filterMode: .priorityAll,
+            targetDisplayName: "Offscreen Display",
+            targetDisplayId: 1,
+            boardPlacement: .window,
+            boardWindowFrame: DisplayRect(x: -4980, y: -4970, width: 900, height: 560)
+        )
+        initial.toastDuration = 6.0
+        let h = makeHarness(initialSettings: initial)
+        defer { h.overlay.stop() }
+        h.coordinator.applyEffects(h.engine.show(DoorayNotification(
+            recId: 9101,
+            title: "창 초기화방",
+            subtitle: nil,
+            body: "창 초기화 테스트",
+            priority: .group,
+            deliveredDate: h.clock.now(),
+            isTest: true,
+            channelId: "9101"
+        ), bypassFilter: true))
+        let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        XCTAssertEqual(panel.frame, NSRect(x: -4980, y: -4970, width: 900, height: 560))
+        let visible = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+
+        // VoiceOver custom action on the board window → overlay → coordinator → settings.
+        let grow = try XCTUnwrap(panel.accessibilityCustomActions()?.first { $0.name == "창 크게" })
+        XCTAssertEqual(grow.handler?(), true)
+        let grown = BoardWindowGeometry.stepResized(
+            DisplayRect(x: -4980, y: -4970, width: 900, height: 560),
+            grow: true,
+            in: visible
+        )
+        XCTAssertEqual(panel.frame, NSRect(displayRect: grown))
+        XCTAssertEqual(h.settings.load().boardWindowFrame, grown)
+
+        h.coordinator.stepResizeBoardWindow(grow: false)
+        XCTAssertEqual(h.settings.load().boardWindowFrame, DisplayRect(nsRect: panel.frame))
+        XCTAssertEqual(panel.frame.width, 900, accuracy: 0.5)
+
+        let expectedDefault = BoardWindowGeometry.defaultFrame(in: visible)
+        h.coordinator.buildQuickControlCallbacks().onResetBoardWindowFrame()
+        XCTAssertEqual(panel.frame, NSRect(displayRect: expectedDefault))
+        XCTAssertEqual(h.settings.load().boardWindowFrame, expectedDefault)
+        XCTAssertEqual(h.settings.load().targetDisplayId, 1)
+
+        h.coordinator.stepResizeBoardWindow(grow: true)
+        h.coordinator.buildSettingsWindowCallbacks().onResetBoardWindowFrame()
+        XCTAssertEqual(h.settings.load().boardWindowFrame, expectedDefault)
+
+        // Full-screen mode leaves the saved window frame alone.
+        h.coordinator.selectBoardPlacement(.fullScreen)
+        h.coordinator.stepResizeBoardWindow(grow: true)
+        h.coordinator.resetBoardWindowFrame()
+        XCTAssertEqual(h.settings.load().boardWindowFrame, expectedDefault)
+        XCTAssertEqual(panel.frame, NSRect(displayRect: visible))
+    }
+
     func testFocusStateAndPauseStateTransitionClearsOverridesAndNotifiesHooks() {
         let baseNow = Date(timeIntervalSince1970: 1_796_173_200)
         let h = makeHarness(

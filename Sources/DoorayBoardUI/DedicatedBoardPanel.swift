@@ -162,6 +162,11 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var onClearAll: (() -> Void)?
     /// Fired once when a user drag or resize of the window-mode board ends, with the final frame.
     public var onWindowFrameCommitted: ((NSRect) -> Void)?
+    /// Window mode only: non-drag recovery and VoiceOver paths for moving/resizing the board window.
+    public var onResetWindowFrame: (() -> Void)?
+    public var onStepResizeWindow: ((_ grow: Bool) -> Void)?
+
+    public static let resetWindowFrameTitle = "보드 창 위치·크기 초기화"
 
     public init(
         frame: NSRect,
@@ -306,6 +311,14 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         (hitTestContent(atWindowPoint: point) as? BoardWindowResizeHandleView)?.edges
     }
 
+    public func displayMenuForTesting() -> NSMenu {
+        buildDisplayMenu()
+    }
+
+    public var headerDisplayButtonAccessibilityActionsForTesting: [NSAccessibilityCustomAction] {
+        headerView.displayAccessibilityActionsForTesting
+    }
+
     /// Drives the same move/resize path as real mouse events, with explicit screen-space mouse points.
     public func simulateWindowInteractionForTesting(
         resizeEdges: BoardWindowGeometry.ResizeEdges? = nil,
@@ -378,6 +391,29 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         }
         syncResizeHandles()
         applyWindowChrome()
+        headerView.setDisplayAccessibilityActions(windowAccessibilityActions())
+    }
+
+    override public func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        windowAccessibilityActions()
+    }
+
+    private func windowAccessibilityActions() -> [NSAccessibilityCustomAction] {
+        guard placement == .window else { return [] }
+        return [
+            NSAccessibilityCustomAction(name: "창 크게") { [weak self] in
+                self?.onStepResizeWindow?(true)
+                return true
+            },
+            NSAccessibilityCustomAction(name: "창 작게") { [weak self] in
+                self?.onStepResizeWindow?(false)
+                return true
+            },
+            NSAccessibilityCustomAction(name: Self.resetWindowFrameTitle) { [weak self] in
+                self?.onResetWindowFrame?()
+                return true
+            },
+        ]
     }
 
     override public func sendEvent(_ event: NSEvent) {
@@ -401,9 +437,19 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 beginWindowInteraction(.move, mouse: NSEvent.mouseLocation)
             }
         case .leftMouseDragged:
+            if case .resize(let edges)? = windowInteraction?.kind {
+                // The pointer can outrun the handle; keep the resize cursor for the whole drag.
+                BoardWindowResizeHandleView.cursor(for: edges).set()
+            }
             continueWindowInteraction(mouse: NSEvent.mouseLocation)
         case .leftMouseUp:
+            let wasResizing: Bool
+            if case .resize? = windowInteraction?.kind { wasResizing = true } else { wasResizing = false }
             endWindowInteraction()
+            if wasResizing {
+                let handle = hitTestContent(atWindowPoint: event.locationInWindow) as? BoardWindowResizeHandleView
+                (handle?.resizeCursor ?? NSCursor.arrow).set()
+            }
         default:
             break
         }
@@ -1103,6 +1149,11 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
 
     private func showDisplayMenu(from anchor: NSView) {
+        buildDisplayMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: anchor)
+        headerView.syncControlsHoverFromCursor()
+    }
+
+    private func buildDisplayMenu() -> NSMenu {
         let menu = NSMenu()
         let displays = displaysProvider()
         let activeName = Self.resolvedDisplayTitle(settings: settings, displays: displays)
@@ -1140,8 +1191,21 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         customItem.target = self
         menu.addItem(customItem)
 
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: anchor)
-        headerView.syncControlsHoverFromCursor()
+        if placement == .window {
+            menu.addItem(.separator())
+            let resetItem = NSMenuItem(
+                title: Self.resetWindowFrameTitle,
+                action: #selector(resetWindowFrameTapped),
+                keyEquivalent: ""
+            )
+            resetItem.target = self
+            menu.addItem(resetItem)
+        }
+        return menu
+    }
+
+    @objc private func resetWindowFrameTapped() {
+        onResetWindowFrame?()
     }
 
     @objc private func boardDisplaySelected(_ sender: NSMenuItem) {
@@ -1642,9 +1706,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public func buildBotTickerMenu(for botCards: [ChannelCard]) -> NSMenu {
         let menu = NSMenu()
         for card in botCards {
-            let displayTitle = settings.privacyModeEnabled
-                ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: card.title) ?? card.title)
-                : card.title
+            let displayTitle = ChannelTitleMatcher.displayTitle(card.title, hidingThreadTopic: settings.privacyModeEnabled)
             let snippet: String
             if settings.privacyModeEnabled {
                 snippet = ""
@@ -1670,9 +1732,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         let manageRoot = NSMenuItem(title: "개별 관리 (고정 · 링크 · 숨기기 · 닫기)", action: nil, keyEquivalent: "")
         let manageSub = NSMenu()
         for card in botCards {
-            let displayTitle = settings.privacyModeEnabled
-                ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: card.title) ?? card.title)
-                : card.title
+            let displayTitle = ChannelTitleMatcher.displayTitle(card.title, hidingThreadTopic: settings.privacyModeEnabled)
             let subRoot = NSMenuItem(title: "[\(displayTitle)] (\(card.messages.count)건)", action: nil, keyEquivalent: "")
             let sub = NSMenu()
 
@@ -1948,9 +2008,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             onDismiss: { [weak self] in
                 guard let self else { return }
                 let currentTitle = self.snapshot.cards.first(where: { $0.id == cardId })?.title ?? roomTitle
-                let toastTitle = self.settings.privacyModeEnabled
-                    ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: currentTitle) ?? currentTitle)
-                    : currentTitle
+                let toastTitle = ChannelTitleMatcher.displayTitle(currentTitle, hidingThreadTopic: self.settings.privacyModeEnabled)
                 self.showUndoToast(
                     message: "'\(toastTitle)' 확인 처리했습니다",
                     buttonToolTip: "방금 확인 처리한 카드 복원"
@@ -1960,9 +2018,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             onMute: { [weak self] in
                 guard let self else { return }
                 let currentTitle = self.snapshot.cards.first(where: { $0.id == cardId })?.title ?? roomTitle
-                let toastTitle = self.settings.privacyModeEnabled
-                    ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: currentTitle) ?? currentTitle)
-                    : currentTitle
+                let toastTitle = ChannelTitleMatcher.displayTitle(currentTitle, hidingThreadTopic: self.settings.privacyModeEnabled)
                 self.showUndoToast(
                     message: "'\(toastTitle)' 숨김 처리했습니다",
                     buttonToolTip: "숨김 해제하고 대화방 다시 표시",
@@ -1976,9 +2032,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             onMuteTemporarily: { [weak self] duration in
                 guard let self else { return }
                 let currentTitle = self.snapshot.cards.first(where: { $0.id == cardId })?.title ?? roomTitle
-                let toastTitle = self.settings.privacyModeEnabled
-                    ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: currentTitle) ?? currentTitle)
-                    : currentTitle
+                let toastTitle = ChannelTitleMatcher.displayTitle(currentTitle, hidingThreadTopic: self.settings.privacyModeEnabled)
                 self.showUndoToast(
                     message: "'\(toastTitle)' 일시 알림 끄기 적용됨",
                     buttonToolTip: "일시 알림 끄기 해제",
@@ -2000,9 +2054,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             onSnooze: { [weak self] duration in
                 guard let self else { return }
                 let currentTitle = self.snapshot.cards.first(where: { $0.id == cardId })?.title ?? roomTitle
-                let toastTitle = self.settings.privacyModeEnabled
-                    ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: currentTitle) ?? currentTitle)
-                    : currentTitle
+                let toastTitle = ChannelTitleMatcher.displayTitle(currentTitle, hidingThreadTopic: self.settings.privacyModeEnabled)
                 let now = self.nowProvider()
                 let wakeAt = now.addingTimeInterval(max(60, duration))
                 let wakeText = BoardFormatters.formatWakeTime(wakeAt, relativeTo: now, calendar: self.calendar)

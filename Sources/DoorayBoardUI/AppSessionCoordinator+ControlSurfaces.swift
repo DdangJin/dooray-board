@@ -144,6 +144,9 @@ extension AppSessionCoordinator {
         callbacks.onToggleBoardWindowAlwaysOnTop = { [weak self] in
             performAction { self?.toggleBoardWindowAlwaysOnTop() }
         }
+        callbacks.onResetBoardWindowFrame = { [weak self] in
+            performAction { self?.resetBoardWindowFrame() }
+        }
         callbacks.onSelectFontScalePercent = { [weak self] percent in
             performAction { self?.selectFontScalePercent(percent) }
         }
@@ -240,6 +243,9 @@ extension AppSessionCoordinator {
         }
         callbacks.onToggleBoardWindowAlwaysOnTop = { [weak self] in
             performAction { self?.toggleBoardWindowAlwaysOnTop() }
+        }
+        callbacks.onResetBoardWindowFrame = { [weak self] in
+            performAction { self?.resetBoardWindowFrame() }
         }
         callbacks.onSelectFontScalePercent = { [weak self] percent in
             performAction { self?.selectFontScalePercent(percent) }

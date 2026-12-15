@@ -59,6 +59,10 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public var onClearAll: (() -> Void)?
     /// Window-mode frame to persist, plus the display now holding it when that differs from the target display.
     public var onBoardWindowFrameCommitted: ((DisplayRect, DisplayDescriptor?) -> Void)?
+    /// Board menu / VoiceOver requests; the session coordinator answers with `resetBoardWindowFrame()` /
+    /// `stepResizeBoardWindow(grow:)`.
+    public var onResetBoardWindowFrame: (() -> Void)?
+    public var onStepResizeBoardWindow: ((_ grow: Bool) -> Void)?
 
     public var activeBannerCount: Int { activeBanners.count }
     public var boardPanelForTesting: DedicatedBoardPanel? { boardPanel }
@@ -380,6 +384,36 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         panel.onUndoDismissed = { [weak self] in self?.onUndoDismissed?() }
         panel.onClearAll = { [weak self] in self?.onClearAll?() }
         panel.onWindowFrameCommitted = { [weak self] frame in self?.handleBoardWindowFrameCommitted(frame) }
+        panel.onResetWindowFrame = { [weak self] in self?.onResetBoardWindowFrame?() }
+        panel.onStepResizeWindow = { [weak self] grow in self?.onStepResizeBoardWindow?(grow) }
+    }
+
+    /// Window mode: recenters the board at the default size on the target display and commits that frame.
+    public func resetBoardWindowFrame() {
+        applyBoardWindowFrame { _, visibleFrame in BoardWindowGeometry.defaultFrame(in: visibleFrame) }
+    }
+
+    /// Window mode: grows or shrinks the board one step, clamped to the target display, and commits the frame.
+    public func stepResizeBoardWindow(grow: Bool) {
+        applyBoardWindowFrame { current, visibleFrame in
+            BoardWindowGeometry.stepResized(
+                current ?? BoardWindowGeometry.defaultFrame(in: visibleFrame),
+                grow: grow,
+                in: visibleFrame
+            )
+        }
+    }
+
+    private func applyBoardWindowFrame(_ makeFrame: (DisplayRect?, DisplayRect) -> DisplayRect) {
+        let settings = settingsProvider()
+        guard settings.boardPlacement == .window,
+              boardPanel?.isWindowInteractionActive != true,
+              let display = resolveTargetDisplay(settings: settings, displays: displaysProvider()) else { return }
+        let windowPanel = boardPanel.flatMap { $0.placement == .window ? $0 : nil }
+        let current = windowPanel.map { DisplayRect(nsRect: $0.frame) } ?? settings.boardWindowFrame
+        let frame = makeFrame(current, display.visibleFrame)
+        windowPanel?.updateBoardFrame(NSRect(displayRect: frame))
+        onBoardWindowFrameCommitted?(frame, nil)
     }
 
     private func handleBoardWindowFrameCommitted(_ frame: NSRect) {

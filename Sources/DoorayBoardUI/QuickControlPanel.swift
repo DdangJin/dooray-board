@@ -130,6 +130,7 @@ public struct QuickControlCallbacks {
     public var onSelectDisplayMode: (DisplayMode) -> Void = { _ in }
     public var onSelectBoardPlacement: (BoardPlacement) -> Void = { _ in }
     public var onToggleBoardWindowAlwaysOnTop: () -> Void = {}
+    public var onResetBoardWindowFrame: () -> Void = {}
     public var onSelectFontScalePercent: (Int) -> Void = { _ in }
     public var onSelectDuration: (Double) -> Void = { _ in }
     public var onSelectBannerPosition: (BannerPosition) -> Void = { _ in }
@@ -291,6 +292,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     private var openSettingsButton: PillActionButton?
     private var closePanelButton: PillActionButton?
     private var switchToCurrentDisplayButton: PillActionButton?
+    private var boardWindowResetButton: PillActionButton?
     private var highPriorityRows: [ClickableActionRow] = []
 
     public private(set) var rebuildCountForTesting: Int = 0
@@ -312,6 +314,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     public var segmentedRowLabelsForTesting: [String] { segmentedRowLabels }
     public var fontScaleStepperForTesting: FontScaleStepperControl? { fontScaleStepper }
     public var closeButtonForTesting: PillActionButton? { closePanelButton }
+    public var boardWindowResetButtonForTesting: PillActionButton? { boardWindowResetButton }
     public var isUsingScrollFallbackForTesting: Bool { isUsingScrollFallback }
     public var hasOpaqueBgTintForTesting: Bool { hasOpaqueBgTint }
     public var surfaceIdentifierForTesting: ObjectIdentifier? {
@@ -442,6 +445,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         openSettingsButton = nil
         closePanelButton = nil
         switchToCurrentDisplayButton = nil
+        boardWindowResetButton = nil
         monitorButton = nil
         snoozedMenuButton = nil
         clearActionButton = nil
@@ -1057,9 +1061,9 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             let badgeColor: NSColor = item.priority == .mention ? .systemOrange : .systemBlue
             let rowTitle: String
             if state.settings.privacyModeEnabled {
-                rowTitle = split?.parentRoom ?? item.title
+                rowTitle = ChannelTitleMatcher.displayTitle(item.title, hidingThreadTopic: true)
             } else {
-                let displayTitle = split.map { "\($0.parentRoom) · \($0.threadTopic)" } ?? item.title
+                let displayTitle = split.map { "\($0.parentRoom) · \($0.threadTopic)" } ?? ChannelTitleMatcher.displayTitle(item.title)
                 let snippet = item.snippet.isEmpty ? "" : " — \(item.snippet)"
                 rowTitle = "\(displayTitle)\(snippet)"
             }
@@ -1378,9 +1382,9 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             }
             let rowTitle: String
             if state.settings.privacyModeEnabled {
-                rowTitle = split?.parentRoom ?? entry.title
+                rowTitle = ChannelTitleMatcher.displayTitle(entry.title, hidingThreadTopic: true)
             } else {
-                let displayTitle = split.map { "\($0.parentRoom) · \($0.threadTopic)" } ?? entry.title
+                let displayTitle = split.map { "\($0.parentRoom) · \($0.threadTopic)" } ?? ChannelTitleMatcher.displayTitle(entry.title)
                 let senderPrefix = (entry.sender?.isEmpty == false) ? "\(entry.sender!): " : ""
                 let previewBody = "\(senderPrefix)\(entry.snippet)"
                 let snippet = previewBody.isEmpty ? "" : " — \(String(previewBody.prefix(28)))"
@@ -1483,9 +1487,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     private func buildSecondaryRecoveryRow(state: QuickControlState) -> NSView {
         var views: [NSView] = []
         if state.settings.displayMode == .dedicatedBoard, let latest = state.dismissedHistory.first {
-            let maskedTitle = state.settings.privacyModeEnabled
-                ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: latest.title) ?? latest.title)
-                : latest.title
+            let maskedTitle = ChannelTitleMatcher.displayTitle(latest.title, hidingThreadTopic: state.settings.privacyModeEnabled)
             let undoBtn = PillActionButton(
                 title: String(maskedTitle.prefix(14)),
                 leadingSymbol: "arrow.uturn.backward",
@@ -1627,6 +1629,30 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                 segmentedRowLabels.append("항상 위")
                 stack.addArrangedSubview(onTopRow)
                 onTopRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+                let resetBtn = PillActionButton(
+                    title: "위치·크기 초기화",
+                    leadingSymbol: "arrow.counterclockwise",
+                    fontSize: 11,
+                    iconSize: 10,
+                    height: 24,
+                    horizontalPadding: 9,
+                    cornerRadius: 8,
+                    baseAlpha: 0.12,
+                    hoverAlpha: 0.24,
+                    borderAlpha: 0.20,
+                    toolTip: DedicatedBoardPanel.resetWindowFrameTitle,
+                    onTap: { [weak self] in self?.callbacks.onResetBoardWindowFrame() }
+                )
+                boardWindowResetButton = resetBtn
+                let resetSpacer = NSView()
+                resetSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+                let resetControl = NSStackView(views: [resetBtn, resetSpacer])
+                resetControl.orientation = .horizontal
+                resetControl.alignment = .centerY
+                let resetRow = labeledControlRow(title: "보드 창", control: resetControl, increaseContrast: increaseContrast)
+                stack.addArrangedSubview(resetRow)
+                resetRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             }
 
             segmentedRowLabels.append("글자 크기")
@@ -1819,9 +1845,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         let sorted = state.snoozedCards.sorted { $0.wakeAt < $1.wakeAt }
         for entry in sorted {
             let timeStr = ContextualSnoozeHelper.formatWakeTime(entry.wakeAt, relativeTo: state.now, calendar: state.calendar)
-            let displayTitle = state.settings.privacyModeEnabled
-                ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: entry.card.title) ?? entry.card.title)
-                : entry.card.title
+            let displayTitle = ChannelTitleMatcher.displayTitle(entry.card.title, hidingThreadTopic: state.settings.privacyModeEnabled)
             let item = NSMenuItem(
                 title: "\(displayTitle) (\(timeStr) 복귀 · 지금 보기)",
                 action: #selector(wakeSnoozedMenuItemSelected(_:)),

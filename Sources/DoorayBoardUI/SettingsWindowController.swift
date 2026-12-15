@@ -22,6 +22,7 @@ public struct SettingsWindowCallbacks {
     public var onPromptCustomDisplay: () -> Void = {}
     public var onSelectBoardPlacement: (BoardPlacement) -> Void = { _ in }
     public var onToggleBoardWindowAlwaysOnTop: () -> Void = {}
+    public var onResetBoardWindowFrame: () -> Void = {}
     public var onSelectFontScalePercent: (Int) -> Void = { _ in }
     public var onSelectBackdropOpacity: (BackdropOpacityOption) -> Void = { _ in }
     public var onToggleDimStandby: () -> Void = {}
@@ -120,6 +121,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private let targetDisplayPopup = NSPopUpButton()
     private let boardPlacementPopup = NSPopUpButton()
     private let boardAlwaysOnTopCheckbox = NSButton(checkboxWithTitle: "창 모드에서 항상 위에 표시", target: nil, action: nil)
+    private let boardWindowResetButton = NSButton(title: DedicatedBoardPanel.resetWindowFrameTitle, target: nil, action: nil)
     private let fontScaleSlider = NSSlider(
         value: Double(FontScale.defaultPercent),
         minValue: Double(FontScale.minPercent),
@@ -143,6 +145,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     public var privacyModeCheckboxForTesting: NSButton { privacyModeCheckbox }
     public var boardPlacementPopupForTesting: NSPopUpButton { boardPlacementPopup }
     public var boardAlwaysOnTopCheckboxForTesting: NSButton { boardAlwaysOnTopCheckbox }
+    public var boardWindowResetButtonForTesting: NSButton { boardWindowResetButton }
     public var toolbarTabImagesForTesting: [String: NSImage] {
         guard let toolbar = window?.toolbar else { return [:] }
         var result: [String: NSImage] = [:]
@@ -310,6 +313,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         boardPlacementPopup.isEnabled = s.displayMode == .dedicatedBoard
         boardAlwaysOnTopCheckbox.state = s.boardWindowAlwaysOnTop ? .on : .off
         boardAlwaysOnTopCheckbox.isEnabled = s.displayMode == .dedicatedBoard && s.boardPlacement == .window
+        boardWindowResetButton.isEnabled = boardAlwaysOnTopCheckbox.isEnabled
 
         if pendingFontScalePercent == nil {
             showFontScale(s.fontScalePercent)
@@ -989,6 +993,13 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         boardAlwaysOnTopCheckbox.action = #selector(boardAlwaysOnTopToggled)
         stack.addArrangedSubview(makeCheckboxRow(boardAlwaysOnTopCheckbox))
 
+        boardWindowResetButton.bezelStyle = .rounded
+        boardWindowResetButton.controlSize = .small
+        boardWindowResetButton.toolTip = "창 모드 보드를 대상 모니터 가운데에 기본 크기로 되돌립니다"
+        boardWindowResetButton.target = self
+        boardWindowResetButton.action = #selector(boardWindowResetClicked)
+        stack.addArrangedSubview(makeIndentedRow(boardWindowResetButton))
+
         addDivider(to: stack)
         stack.addArrangedSubview(makeSectionHeader("보드 외관"))
 
@@ -1403,7 +1414,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         row.spacing = 8
         row.translatesAutoresizingMaskIntoConstraints = false
 
-        let label = NSTextField(labelWithString: title)
+        let label = NSTextField(labelWithString: ChannelTitleMatcher.displayTitle(title))
         label.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
         label.lineBreakMode = .byTruncatingMiddle
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -1593,6 +1604,10 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
 
     @objc private func boardAlwaysOnTopToggled() {
         callbacks.onToggleBoardWindowAlwaysOnTop()
+    }
+
+    @objc private func boardWindowResetClicked() {
+        callbacks.onResetBoardWindowFrame()
     }
 
     private func makeFontScaleControl() -> NSView {

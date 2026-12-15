@@ -118,6 +118,16 @@ public final class BoardCardView: AccessibleCardContainerView {
         return issues
     }
     public var threadTopicTextForTesting: String? { threadTopicRow?.isHidden == false ? threadTopicLabel?.stringValue : nil }
+    public var threadTopicRowFrameForTesting: NSRect? {
+        guard let threadTopicRow, !threadTopicRow.isHidden else { return nil }
+        layoutSubtreeIfNeeded()
+        return convert(threadTopicRow.bounds, from: threadTopicRow)
+    }
+    /// Frames, in card coordinates, of the visible rows stacked in the card's main column.
+    public var mainStackRowFramesForTesting: [NSRect] {
+        layoutSubtreeIfNeeded()
+        return (mainStackView?.arrangedSubviews ?? []).filter { !$0.isHidden }.map { convert($0.bounds, from: $0) }
+    }
     public var muteButtonTitleForTesting: String { muteButton.title }
     public var muteButtonToolTipForTesting: String? { muteButton.toolTip }
     public var secondaryLabelAlphaForTesting: CGFloat { secondaryLabelAlphaValue }
@@ -471,12 +481,13 @@ public final class BoardCardView: AccessibleCardContainerView {
         } else {
             copiedLink = false
             var parts: [String] = []
+            let title = ChannelTitleMatcher.displayTitle(card.title)
             if let sender = latest.sender, !sender.isEmpty {
-                parts.append(latest.cleanBody.isEmpty ? "[\(card.title)] \(sender)" : "[\(card.title)] \(sender): \(latest.cleanBody)")
+                parts.append(latest.cleanBody.isEmpty ? "[\(title)] \(sender)" : "[\(title)] \(sender): \(latest.cleanBody)")
             } else if !latest.cleanBody.isEmpty {
-                parts.append("[\(card.title)] \(latest.cleanBody)")
+                parts.append("[\(title)] \(latest.cleanBody)")
             } else {
-                parts.append("[\(card.title)]")
+                parts.append("[\(title)]")
             }
             if let attTitle = latest.attachment?.title, !attTitle.isEmpty {
                 parts.append(attTitle)
@@ -805,7 +816,7 @@ public final class BoardCardView: AccessibleCardContainerView {
             topRowViews.append(tBadge)
         }
 
-        let displayedTitle = threadParts?.parentRoom ?? card.title
+        let displayedTitle = ChannelTitleMatcher.displayTitle(card.title, hidingThreadTopic: true)
         let titleLabel = NSTextField(wrappingLabelWithString: displayedTitle)
         titleLabel.font = NSFont.systemFont(ofSize: scale.titleFontSize(multiplier: fontMultiplier, isDense: isDense), weight: .bold)
         titleLabel.textColor = prio == .bot ? BoardColors.textWhite(alpha: 0.84) : BoardColors.textPrimary
@@ -2122,7 +2133,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     @objc private func contextCopyFullConversation() {
-        var lines: [String] = ["[\(card.title)]"]
+        var lines: [String] = ["[\(ChannelTitleMatcher.displayTitle(card.title))]"]
         for msg in card.messages.reversed() {
             let timeText = msg.isTest ? "테스트" : BoardFormatters.formatTime(msg.deliveredDate, calendar: calendar)
             let senderPart = (msg.sender?.isEmpty == false) ? "\(msg.sender!): " : ""

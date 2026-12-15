@@ -2015,4 +2015,131 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertEqual(panel?.countBadgeTextForTesting, "2건")
         XCTAssertEqual(panel?.coalesceAnimationCountForTesting, 0)
     }
+
+    func testMultiLineThreadTopicRendersOnOneLineOutsideBanner() throws {
+        let now = Date(timeIntervalSince1970: 1_796_173_260)
+        let parent = "개발팀 공지방"
+        let rootText = "★☆긴급 점검 안내☆★ 배포 비용 절감 관련\n☞오늘 18시 이후☜ 서버 재시작 예정입니다\n※주의※ 작업 중 배포 금지\n☞ https://example.com/notice ☜"
+        let multiLineTitle = "\(parent) | \(rootText)"
+        func makeCard(_ title: String, priority: PriorityTier = .mention) -> ChannelCard {
+            let msg = DoorayNotification(recId: 1, title: title, subtitle: nil, body: "김개발: 확인했습니다", sender: "김개발", cleanBody: "확인했습니다", priority: priority, deliveredDate: now, isTest: false, channelId: "300300")
+            return ChannelCard(channelId: "300300", title: title, messages: [msg])
+        }
+        func makeCardView(_ card: ChannelCard) -> BoardCardView {
+            BoardCardView(
+                frame: NSRect(x: 0, y: 0, width: 420, height: 220),
+                card: card,
+                isHighlighted: false,
+                scale: .medium,
+                nowProvider: { now },
+                onActivate: { _ in },
+                onDismiss: {},
+                onMute: {},
+                onTogglePin: {},
+                onOpenAttachmentLink: { _ in }
+            )
+        }
+        let card = makeCard(multiLineTitle)
+
+        // Board card: the `↳ topic` row is one line high and no stacked row overlaps another.
+        let multiLineView = makeCardView(card)
+        let singleLineView = makeCardView(makeCard("\(parent) | ★☆긴급 점검 안내☆★"))
+        let topic = try XCTUnwrap(multiLineView.threadTopicTextForTesting)
+        XCTAssertFalse(topic.contains("\n"))
+        XCTAssertTrue(topic.hasPrefix("★☆긴급 점검 안내☆★ 배포 비용 절감 관련 ☞오늘 18시 이후☜"))
+        let multiLineRow = try XCTUnwrap(multiLineView.threadTopicRowFrameForTesting)
+        let singleLineRow = try XCTUnwrap(singleLineView.threadTopicRowFrameForTesting)
+        XCTAssertEqual(multiLineRow.height, singleLineRow.height, accuracy: 0.5)
+        let rows = multiLineView.mainStackRowFramesForTesting
+        XCTAssertGreaterThanOrEqual(rows.count, 3)
+        for (idx, row) in rows.enumerated() {
+            for other in rows.dropFirst(idx + 1) {
+                XCTAssertFalse(row.insetBy(dx: 0, dy: 0.5).intersects(other), "\(row) overlaps \(other)")
+            }
+        }
+
+        // VoiceOver summaries
+        for privacy in [false, true] {
+            XCTAssertFalse(DefaultBoardPresenter.cardAccessibilitySummary(for: card, privacyModeEnabled: privacy).contains("\n"))
+            XCTAssertFalse(DefaultBannerPresenter.accessibilitySummary(for: card.messages[0], privacyModeEnabled: privacy).contains("\n"))
+        }
+
+        // Header snoozed menu, bot ticker
+        let header = BoardHeaderView(boardWidth: 1180, targetDisplayTitle: "Offscreen Display")
+        header.update(
+            cards: [],
+            snoozedCards: [SnoozedCard(card: card, wakeAt: now.addingTimeInterval(1800))],
+            watcherStatus: .watching(appId: 59, lastRecId: 101),
+            undoTitle: multiLineTitle,
+            settings: SettingsSnapshot(),
+            targetDisplayTitle: "Offscreen Display",
+            boardWidth: 1180,
+            now: now
+        )
+        XCTAssertFalse(try XCTUnwrap(header.undoToolTipForTesting).contains("\n"))
+        let snoozedTitles = header.buildSnoozedMenuForTesting().items.map(\.title)
+        XCTAssertTrue(snoozedTitles.contains { $0.hasPrefix("\(parent) | ★☆긴급 점검 안내☆★") })
+        XCTAssertFalse(snoozedTitles.contains { $0.contains("\n") })
+        let botCard = makeCard(multiLineTitle, priority: .bot)
+        let ticker = BotTickerBarView(frame: NSRect(x: 0, y: 0, width: 640, height: 38), botCards: [botCard], onActivate: { _ in }, onDismissAll: {})
+        XCTAssertFalse(ticker.summaryTextForTesting.contains("\n"))
+
+        // Board panel: bot ticker menu and mute toast show one line; mute still stores the raw title.
+        let display = DisplayDescriptor(displayId: 1, name: "Offscreen Display", frame: DisplayRect(x: 0, y: 0, width: 1280, height: 800), visibleFrame: DisplayRect(x: 0, y: 0, width: 1280, height: 775), isPrimary: true)
+        let boardPanel = DedicatedBoardPanel(
+            frame: NSRect(x: -5000, y: -5000, width: 1280, height: 800),
+            settings: SettingsSnapshot(),
+            motionInputProvider: { AccessibilityMotionInput() },
+            snoozeOptionsProvider: { [] },
+            displaysProvider: { [display] },
+            nowProvider: { now }
+        )
+        var mutedTitles: [String] = []
+        boardPanel.onChannelMute = { mutedTitles.append($0) }
+        boardPanel.update(
+            snapshot: BoardSnapshot(cards: [card], snoozedCards: [], dismissedHistory: [], watcherStatus: .watching(appId: 59, lastRecId: 101), displayMode: .dedicatedBoard),
+            settings: SettingsSnapshot()
+        )
+        XCTAssertFalse(boardPanel.botTickerMenuForTesting(for: [botCard]).items.contains { $0.title.contains("\n") })
+        boardPanel.triggerCardActionForTesting(.mute, cardId: card.id)
+        XCTAssertFalse(boardPanel.undoToastMessageForTesting.contains("\n"))
+        XCTAssertEqual(mutedTitles, [multiLineTitle])
+
+        // Quick Control high-priority and recent rows
+        let quickState = QuickControlState(
+            settings: SettingsSnapshot(),
+            watcherStatus: .watching(appId: 1, lastRecId: 201),
+            displays: [display],
+            resolvedDisplay: nil,
+            targetDisplayName: display.name,
+            highPriorityItems: [HighPriorityMenuItem(id: card.id, title: multiLineTitle, priority: .mention, snippet: "확인했습니다")],
+            recentItems: [RecentNotificationMenuItem(id: card.messages[0].id, title: multiLineTitle, sender: "김개발", snippet: "확인했습니다", priority: .mention, deliveredDate: now, isCurrentlyVisible: true)],
+            dismissedHistory: [],
+            snoozedCards: [],
+            recentTitles: [],
+            visibleCount: 1,
+            pausedArrivalCount: 0,
+            pausedCatchUpSummary: nil,
+            hasPinnedCards: false,
+            hasUnpinnedCards: true,
+            isSummarizerAvailable: false,
+            summarizerAvailability: .unsupportedOS,
+            updateStatus: .idle,
+            loginItemState: nil,
+            appVersion: "1.12.0",
+            now: now,
+            calendar: Calendar(identifier: .gregorian)
+        )
+        let quickPanel = QuickControlPanel(callbacks: QuickControlCallbacks())
+        defer { quickPanel.dismiss() }
+        quickPanel.show(
+            anchoredTo: NSRect(x: 800, y: 760, width: 28, height: 22),
+            state: quickState,
+            visibleFrameOverride: NSRect(x: 0, y: 0, width: 1280, height: 775)
+        )
+        quickPanel.simulateRecentDrawerToggleForTesting()
+        let quickRows = quickPanel.highPriorityRowLabelsListForTesting + quickPanel.recentDrawerRowLabelsListForTesting
+        XCTAssertEqual(quickRows.count, 2)
+        XCTAssertFalse(quickRows.contains { $0.contains("\n") })
+    }
 }
