@@ -76,6 +76,22 @@ struct CLIAndLockIntegrationTests {
         #expect(missingVal.status == 2)
         #expect(missingVal.stderr.contains("Missing value"))
 
+        for (arguments, flag) in [
+            (["--send-test", "--body", "--dry-run"], "--body"),
+            (["--title", "-h"], "--title"),
+            (["--display", "--clear"], "--display"),
+        ] {
+            let missingBeforeOption = try Self.runCLI(arguments: arguments)
+            #expect(missingBeforeOption.status == 2)
+            #expect(missingBeforeOption.stderr.contains("Missing value for \(flag)"))
+            #expect(missingBeforeOption.stdout.isEmpty)
+        }
+
+        let dryRun = try Self.runCLI(arguments: ["--send-test", "--body", "- 문장", "--dry-run"])
+        #expect(dryRun.status == 0)
+        #expect(dryRun.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "DRY-RUN remote=[] clear=false simulateRead=none sendTest=true")
+        #expect(dryRun.stderr.isEmpty)
+
         let status = try Self.runCLI(arguments: ["--status"])
         #expect(status.status == 0)
         #expect(status.stdout.contains("displayStyle:"))

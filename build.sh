@@ -14,27 +14,72 @@ if [[ -z "$VERSION" ]]; then
     echo "Error: Could not parse appVersion from DomainModels.swift" >&2
     exit 1
 fi
-APP_DIR="/Applications/DoorayBoard.app"
-MACOS_DIR="$APP_DIR/Contents/MacOS"
-RES_DIR="$APP_DIR/Contents/Resources"
-BIN_PATH="$MACOS_DIR/DoorayBoard"
-TMP_BIN_PATH="$MACOS_DIR/DoorayBoard.tmp"
-TMP_ICONSET_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/dooray-board-icon.XXXXXX")"
-TMP_ICONSET_DIR="$TMP_ICONSET_PARENT/AppIcon.iconset"
-trap 'rm -f "$TMP_BIN_PATH"; rm -rf "$TMP_ICONSET_PARENT"' EXIT
 SIGN_IDENTITY="${SIGN_IDENTITY:-DoorayBoard Local Signer}"
+SIGN_HASH="-"
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+    CODESIGN_IDS="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    SIGN_HASH="$(
+        printf '%s\n' "$CODESIGN_IDS" | awk -v id="$SIGN_IDENTITY" '
+            index($0, "\"" id "\"") > 0 || $2 == id { print $2; exit }
+        '
+    )"
+    if [[ -z "$SIGN_HASH" ]]; then
+        echo "Error: Signing identity '$SIGN_IDENTITY' not found. Run ./setup-signing-cert.sh for the local signer, or explicitly use SIGN_IDENTITY=- for ad-hoc signing." >&2
+        exit 1
+    fi
+fi
+
+APP_PARENT="${APP_PARENT:-/Applications}"
+mkdir -p "$APP_PARENT"
+APP_PARENT="$(cd "$APP_PARENT" && pwd -P)"
+APP_DIR="$APP_PARENT/DoorayBoard.app"
+BUNDLE_ID="io.github.ddangjin.dooray-board"
+WORK_DIR="$(mktemp -d "$APP_PARENT/.dooray-board-install.XXXXXX")"
+STAGED_APP="$WORK_DIR/DoorayBoard.app"
+BACKUP_APP="$WORK_DIR/Previous.app"
+MACOS_DIR="$STAGED_APP/Contents/MacOS"
+RES_DIR="$STAGED_APP/Contents/Resources"
+TMP_ICONSET_DIR="$WORK_DIR/AppIcon.iconset"
+installing=false
+installed=false
+
+cleanup_install() {
+    local status=$?
+    trap - EXIT
+    trap '' HUP INT TERM
+
+    if ! $installed; then
+        # Check the paths as a signal can arrive immediately after either move.
+        if $installing && [[ ! -e "$STAGED_APP" ]]; then
+            if ! rm -rf "$APP_DIR"; then
+                echo "Error: Could not remove the failed installation at $APP_DIR." >&2
+                status=1
+            fi
+        fi
+        if [[ -e "$BACKUP_APP" ]]; then
+            if [[ -e "$APP_DIR" || -L "$APP_DIR" ]] || ! mv -h "$BACKUP_APP" "$APP_DIR"; then
+                echo "Error: Could not restore the previous installation. Backup preserved at $BACKUP_APP." >&2
+                exit 1
+            fi
+        fi
+    fi
+    rm -rf "$WORK_DIR"
+    exit "$status"
+}
+trap cleanup_install EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 mkdir -p "$MACOS_DIR" "$RES_DIR"
-rm -f "$TMP_BIN_PATH"
 
 echo "Compiling DoorayBoard (SwiftPM release)..."
 swift build --package-path "$SCRIPT_DIR" -c release -Xswiftc -warnings-as-errors
 RELEASE_BIN_DIR="$(swift build --package-path "$SCRIPT_DIR" -c release --show-bin-path)"
-cp -f "$RELEASE_BIN_DIR/DoorayBoard" "$TMP_BIN_PATH"
-chmod +x "$TMP_BIN_PATH"
-mv -f "$TMP_BIN_PATH" "$BIN_PATH"
+cp "$RELEASE_BIN_DIR/DoorayBoard" "$MACOS_DIR/DoorayBoard"
+chmod +x "$MACOS_DIR/DoorayBoard"
 
-cat > "$APP_DIR/Contents/Info.plist" <<EOF
+cat > "$STAGED_APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -46,7 +91,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>io.github.ddangjin.dooray-board</string>
+    <string>${BUNDLE_ID}</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -72,29 +117,34 @@ if [[ -x "$RELEASE_BIN_DIR/DoorayBoardScreenshots" ]]; then
     iconutil -c icns "$TMP_ICONSET_DIR" -o "$RES_DIR/AppIcon.icns"
 fi
 
-CODESIGN_IDS="$(security find-identity -v -p codesigning 2>/dev/null || true)"
-SIGN_HASH="$(
-    printf '%s\n' "$CODESIGN_IDS" | awk -v id="$SIGN_IDENTITY" '
-        index($0, "\"" id "\"") > 0 || $2 == id { print $2; exit }
-    '
-)"
-if [[ -n "$SIGN_HASH" ]]; then
-    if [[ "$SIGN_IDENTITY" == Developer\ ID\ Application* ]]; then
-        codesign --force --deep --options runtime --timestamp --sign "$SIGN_HASH" "$APP_DIR"
-    else
-        codesign --force --deep --sign "$SIGN_HASH" "$APP_DIR"
-    fi
-    echo "Signed with certificate: $SIGN_IDENTITY ($SIGN_HASH)"
+if [[ "$SIGN_IDENTITY" == Developer\ ID\ Application* ]]; then
+    codesign --force --deep --options runtime --timestamp --sign "$SIGN_HASH" "$STAGED_APP"
 else
-    codesign --force --deep --sign - "$APP_DIR"
-    echo "Signed with ad-hoc identity (run ./setup-signing-cert.sh to preserve TCC across rebuilds)"
+    codesign --force --deep --sign "$SIGN_HASH" "$STAGED_APP"
 fi
+if [[ "$SIGN_HASH" == "-" ]]; then
+    echo "Signed with ad-hoc identity (run ./setup-signing-cert.sh to preserve TCC across rebuilds)"
+else
+    echo "Signed with certificate: $SIGN_IDENTITY ($SIGN_HASH)"
+fi
+codesign --verify --deep --strict "$STAGED_APP"
 
+if [[ -e "$APP_DIR" || -L "$APP_DIR" ]]; then
+    if [[ -L "$APP_DIR" || ! -d "$APP_DIR" ]] ||
+        [[ "$(plutil -extract CFBundleIdentifier raw -o - "$APP_DIR/Contents/Info.plist" 2>/dev/null)" != "$BUNDLE_ID" ]]; then
+        echo "Error: Refusing to replace a symbolic link or an unrelated item at $APP_DIR." >&2
+        exit 1
+    fi
+    mv -h "$APP_DIR" "$BACKUP_APP"
+fi
+installing=true
+mv -h "$STAGED_APP" "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
-
 touch "$APP_DIR"
+installed=true
+
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-if [[ -x "$LSREGISTER" ]]; then
+if [[ "$APP_PARENT" == /Applications && -x "$LSREGISTER" ]]; then
     "$LSREGISTER" -f "$APP_DIR" >/dev/null 2>&1 || true
 fi
 

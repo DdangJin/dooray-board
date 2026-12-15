@@ -97,8 +97,12 @@ public enum CLIParser {
             guard i + 1 < arguments.count else {
                 return .failure(.missingValue(flag: flag))
             }
+            let value = arguments[i + 1]
+            guard !value.hasPrefix("--"), value != "-h", value != "-v" else {
+                return .failure(.missingValue(flag: flag))
+            }
             i += 1
-            return .success(arguments[i])
+            return .success(value)
         }
 
         while i < arguments.count {

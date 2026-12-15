@@ -16,7 +16,9 @@ strip_swift_comments() {
 }
 
 echo "1/4 Linting shell scripts..."
-bash -n build.sh install-launchagent.sh setup-signing-cert.sh uninstall.sh test.sh package-dmg.sh bump-version.sh
+for script in build.sh install-launchagent.sh setup-signing-cert.sh uninstall.sh test.sh package-dmg.sh bump-version.sh; do
+    bash -n "$script"
+done
 
 echo "2/4 Building SwiftPM targets with -warnings-as-errors..."
 swift build -Xswiftc -warnings-as-errors

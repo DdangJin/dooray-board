@@ -95,7 +95,7 @@
 git clone https://github.com/DdangJin/dooray-board.git
 cd dooray-board
 
-./setup-signing-cert.sh   # 1회 권장: 로컬 서명 인증서 등록 (재빌드해도 TCC 권한 유지)
+./setup-signing-cert.sh   # 최초 1회: 로컬 서명 인증서 등록 (다시 빌드해도 전체 디스크 접근 권한 유지)
 ./build.sh                # Release 빌드 및 /Applications/DoorayBoard.app 설치
 ./install-launchagent.sh  # LaunchAgent 등록 및 백그라운드 실행
 ```
