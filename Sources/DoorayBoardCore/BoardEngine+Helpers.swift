@@ -675,11 +675,13 @@ extension BoardEngine {
             bannerNotifications[idx] = notification
             return
         }
-        if bannerNotifications.contains(where: { $0.isSameBannerConversation(as: notification) }) {
+        var groups = bannerGroupsLocked
+        // Same key as `bannerGroupsLocked` (the group's first notification), so a joining notification never
+        // opens an extra group that skipped the eviction below.
+        if groups.contains(where: { $0[0].isSameBannerConversation(as: notification) }) {
             bannerNotifications.append(notification)
             return
         }
-        var groups = bannerGroupsLocked
         while groups.count >= maxVisibleBanners {
             // Evict the oldest lowest-priority conversation (bot -> group -> dm -> mention) before dropping active P1 banners
             var victimIdx = 0

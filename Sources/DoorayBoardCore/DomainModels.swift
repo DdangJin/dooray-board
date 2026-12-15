@@ -212,7 +212,8 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
 
 extension DoorayNotification {
     /// Banners for the same conversation coalesce into one. A thread is its own conversation: its
-    /// title-resolved channelId may be the parent room's, so threads compare by full `parent | topic` title.
+    /// title-resolved channelId may be the parent room's, so threads also compare titles, with
+    /// `threadTitlesMatch` because one thread arrives under OS-truncated and feed-snippet titles.
     public func isSameBannerConversation(as other: DoorayNotification) -> Bool {
         guard isTest == other.isTest, isThread == other.isThread else { return false }
         let lhsChannel = channelId.flatMap { $0.isEmpty ? nil : $0 }
@@ -221,7 +222,9 @@ extension DoorayNotification {
             if lhsChannel != rhsChannel { return false }
             if !isThread { return true }
         }
-        return ChannelTitleMatcher.titlesMatch(title, other.title)
+        return isThread
+            ? ChannelTitleMatcher.threadTitlesMatch(title, other.title)
+            : ChannelTitleMatcher.titlesMatch(title, other.title)
     }
 
     /// Identical deliveries (same sender, text and attachment) count once in a coalesced banner.

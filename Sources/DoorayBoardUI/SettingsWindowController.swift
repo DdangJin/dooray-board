@@ -1387,7 +1387,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         row.spacing = 8
         row.translatesAutoresizingMaskIntoConstraints = false
 
-        let label = NSTextField(labelWithString: title)
+        let label = NSTextField(labelWithString: ChannelTitleMatcher.displayTitle(title))
         label.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
         label.lineBreakMode = .byTruncatingMiddle
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)

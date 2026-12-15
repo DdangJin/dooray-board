@@ -434,8 +434,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         }
 
         let maskTitleForHeader: (String) -> String = { title in
-            guard settings.privacyModeEnabled else { return title }
-            return ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: title) ?? title
+            ChannelTitleMatcher.displayTitle(title, hidingThreadTopic: settings.privacyModeEnabled)
         }
         if let undoTitle, !undoTitle.isEmpty {
             undoButton.isHidden = false
@@ -760,9 +759,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         let menu = NSMenu()
         for entry in currentSnoozedSummaries {
             let timeStr = BoardFormatters.formatWakeTime(entry.wakeAt, relativeTo: currentWakeTimeNow, calendar: currentCalendar)
-            let displayTitle = currentPrivacyModeEnabled
-                ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: entry.card.title) ?? entry.card.title)
-                : entry.card.title
+            let displayTitle = ChannelTitleMatcher.displayTitle(entry.card.title, hidingThreadTopic: currentPrivacyModeEnabled)
             let item = NSMenuItem(
                 title: "\(displayTitle) (\(timeStr) 복귀 · 지금 보기)",
                 action: #selector(wakeSnoozedMenuItemTapped(_:)),

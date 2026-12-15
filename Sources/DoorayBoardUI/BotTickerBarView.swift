@@ -140,21 +140,21 @@ public final class BotTickerBarView: AccessibleCardContainerView {
         closeButton.updateHeight(round(22 * mult), iconSize: round(10 * mult))
 
         var summaryParts = botCards.prefix(4).map { card -> String in
+            let displayTitle = ChannelTitleMatcher.displayTitle(card.title, hidingThreadTopic: privacyModeEnabled)
             if privacyModeEnabled {
-                let displayTitle = ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: card.title) ?? card.title
                 return "[\(displayTitle)] (\(card.messages.count)건 · 내용 가림)"
             }
             let latest = card.messages.first
             let snippet = (latest?.cleanBody ?? "").replacingOccurrences(of: "\n", with: " ")
             let attTitle = (latest?.attachment?.title ?? "").replacingOccurrences(of: "\n", with: " ")
             if !attTitle.isEmpty && !snippet.isEmpty {
-                return "[\(card.title)] \(snippet) — \(attTitle)"
+                return "[\(displayTitle)] \(snippet) — \(attTitle)"
             }
             if !attTitle.isEmpty {
-                return "[\(card.title)] \(attTitle)"
+                return "[\(displayTitle)] \(attTitle)"
             }
-            if snippet.isEmpty { return "[\(card.title)]" }
-            return "[\(card.title)] \(snippet)"
+            if snippet.isEmpty { return "[\(displayTitle)]" }
+            return "[\(displayTitle)] \(snippet)"
         }
         if botCards.count > 4 {
             summaryParts.append("+\(botCards.count - 4)개 더")

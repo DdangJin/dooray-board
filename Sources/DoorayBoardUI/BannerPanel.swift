@@ -840,7 +840,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
         let threadParts = notification.threadComponents
         if let titleLabel = persistentTitleLabel {
-            titleLabel.stringValue = Self.singleLine(threadParts?.parentRoom ?? notification.title)
+            titleLabel.stringValue = ChannelTitleMatcher.displayTitle(notification.title, hidingThreadTopic: true)
             titleLabel.font = NSFont.systemFont(ofSize: round(14 * mult), weight: .semibold)
         }
         if let countBox = persistentCountBox, let countLbl = persistentCountLabel {
@@ -1111,12 +1111,13 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             payload = url.absoluteString
         } else {
             var parts: [String] = []
+            let title = ChannelTitleMatcher.displayTitle(item.title)
             if let sender = item.sender, !sender.isEmpty {
-                parts.append(item.cleanBody.isEmpty ? "[\(item.title)] \(sender)" : "[\(item.title)] \(sender): \(item.cleanBody)")
+                parts.append(item.cleanBody.isEmpty ? "[\(title)] \(sender)" : "[\(title)] \(sender): \(item.cleanBody)")
             } else if !item.cleanBody.isEmpty {
-                parts.append("[\(item.title)] \(item.cleanBody)")
+                parts.append("[\(title)] \(item.cleanBody)")
             } else {
-                parts.append("[\(item.title)]")
+                parts.append("[\(title)]")
             }
             if let attTitle = item.attachment?.title, !attTitle.isEmpty {
                 parts.append(attTitle)

@@ -1059,9 +1059,9 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             let badgeColor: NSColor = item.priority == .mention ? .systemOrange : .systemBlue
             let rowTitle: String
             if state.settings.privacyModeEnabled {
-                rowTitle = split?.parentRoom ?? item.title
+                rowTitle = ChannelTitleMatcher.displayTitle(item.title, hidingThreadTopic: true)
             } else {
-                let displayTitle = split.map { "\($0.parentRoom) · \($0.threadTopic)" } ?? item.title
+                let displayTitle = split.map { "\($0.parentRoom) · \($0.threadTopic)" } ?? ChannelTitleMatcher.displayTitle(item.title)
                 let snippet = item.snippet.isEmpty ? "" : " — \(item.snippet)"
                 rowTitle = "\(displayTitle)\(snippet)"
             }
@@ -1380,9 +1380,9 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             }
             let rowTitle: String
             if state.settings.privacyModeEnabled {
-                rowTitle = split?.parentRoom ?? entry.title
+                rowTitle = ChannelTitleMatcher.displayTitle(entry.title, hidingThreadTopic: true)
             } else {
-                let displayTitle = split.map { "\($0.parentRoom) · \($0.threadTopic)" } ?? entry.title
+                let displayTitle = split.map { "\($0.parentRoom) · \($0.threadTopic)" } ?? ChannelTitleMatcher.displayTitle(entry.title)
                 let senderPrefix = (entry.sender?.isEmpty == false) ? "\(entry.sender!): " : ""
                 let previewBody = "\(senderPrefix)\(entry.snippet)"
                 let snippet = previewBody.isEmpty ? "" : " — \(String(previewBody.prefix(28)))"
@@ -1485,9 +1485,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     private func buildSecondaryRecoveryRow(state: QuickControlState) -> NSView {
         var views: [NSView] = []
         if state.settings.displayMode == .dedicatedBoard, let latest = state.dismissedHistory.first {
-            let maskedTitle = state.settings.privacyModeEnabled
-                ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: latest.title) ?? latest.title)
-                : latest.title
+            let maskedTitle = ChannelTitleMatcher.displayTitle(latest.title, hidingThreadTopic: state.settings.privacyModeEnabled)
             let undoBtn = PillActionButton(
                 title: String(maskedTitle.prefix(14)),
                 leadingSymbol: "arrow.uturn.backward",
@@ -1854,9 +1852,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         let sorted = state.snoozedCards.sorted { $0.wakeAt < $1.wakeAt }
         for entry in sorted {
             let timeStr = ContextualSnoozeHelper.formatWakeTime(entry.wakeAt, relativeTo: state.now, calendar: state.calendar)
-            let displayTitle = state.settings.privacyModeEnabled
-                ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: entry.card.title) ?? entry.card.title)
-                : entry.card.title
+            let displayTitle = ChannelTitleMatcher.displayTitle(entry.card.title, hidingThreadTopic: state.settings.privacyModeEnabled)
             let item = NSMenuItem(
                 title: "\(displayTitle) (\(timeStr) 복귀 · 지금 보기)",
                 action: #selector(wakeSnoozedMenuItemSelected(_:)),
