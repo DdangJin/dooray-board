@@ -1511,4 +1511,24 @@ struct BoardEngineTests {
         #expect(h.engine.snapshot.cards.first?.channelId == "thread-7001")
         #expect(h.engine.snapshot.cards.first?.messages.first?.sender == "박리드")
     }
+
+    @Test("Switching from hidden dedicatedBoard to banner resets isBoardHidden to false")
+    func setDisplayModeBannerResetsBoardHidden() {
+        let h = makeHarness(
+            settings: SettingsSnapshot(displayMode: .dedicatedBoard, isBoardHidden: true)
+        )
+        #expect(h.store.load().isBoardHidden == true)
+
+        let effects = h.engine.setDisplayMode(.banner)
+        #expect(h.store.load().displayMode == .banner)
+        #expect(h.store.load().isBoardHidden == false)
+        #expect(h.engine.snapshot.displayMode == .banner)
+        #expect(h.engine.snapshot.isBoardHidden == false)
+        #expect(effects.contains(where: {
+            if case .renderBoard(let snap) = $0 {
+                return snap.displayMode == .banner && !snap.isBoardHidden
+            }
+            return false
+        }))
+    }
 }

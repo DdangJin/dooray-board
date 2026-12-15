@@ -627,9 +627,26 @@ final class EndToEndContractTests: XCTestCase {
 
         qc.simulateTileTapForTesting(index: 0) // Pause
         XCTAssertTrue(h.settings.load().isPaused)
-        qc.simulateTileTapForTesting(index: 1) // Hide board
+        qc.simulateTileTapForTesting(index: 1) // Visible board -> Hidden board
         XCTAssertTrue(h.settings.load().isBoardHidden)
+        XCTAssertEqual(h.settings.load().displayMode, .dedicatedBoard)
         XCTAssertFalse(h.overlay.boardPanelForTesting?.isVisible ?? false)
+
+        qc.update(state: coordinator.buildQuickControlState(displays: [h.display]))
+        XCTAssertEqual(qc.toggleTileTitlesForTesting[1], "보드 숨김")
+        XCTAssertEqual(qc.toggleTileSubtitlesForTesting[1], "다음: 배너 모드")
+        qc.simulateTileTapForTesting(index: 1) // Hidden board -> Banner mode
+        XCTAssertEqual(h.settings.load().displayMode, .banner)
+        XCTAssertFalse(h.settings.load().isBoardHidden)
+
+        qc.update(state: coordinator.buildQuickControlState(displays: [h.display]))
+        XCTAssertEqual(qc.toggleTileTitlesForTesting[1], "배너 모드")
+        XCTAssertEqual(qc.toggleTileSubtitlesForTesting[1], "다음: 보드 표시")
+        qc.simulateTileTapForTesting(index: 1) // Banner mode -> Visible board
+        XCTAssertEqual(h.settings.load().displayMode, .dedicatedBoard)
+        XCTAssertFalse(h.settings.load().isBoardHidden)
+        XCTAssertTrue(h.overlay.boardPanelForTesting?.isVisible ?? false)
+
         qc.simulateTileTapForTesting(index: 2) // Cycle filter -> humanOnly
         XCTAssertEqual(h.settings.load().filterMode, .humanOnly)
         XCTAssertGreaterThan(statusUpdateCount, 0)

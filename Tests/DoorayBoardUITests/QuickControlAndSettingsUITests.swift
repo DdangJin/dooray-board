@@ -130,8 +130,11 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         XCTAssertEqual(panel.appearance?.name, .darkAqua)
         XCTAssertEqual(panel.level, NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2))
 
-        // 2x2 grid titles
+        // 2x2 grid titles & 3-way board tile initial state
         XCTAssertEqual(panel.toggleTileTitlesForTesting, ["일시정지", "보드 표시 중", "알림 필터", "AI 요약"])
+        XCTAssertEqual(panel.toggleTileSubtitlesForTesting[1], "다음: 보드 숨김")
+        XCTAssertEqual(panel.toggleTileSymbolNamesForTesting[1], "macwindow")
+        XCTAssertEqual(panel.toggleTileAccentColorsForTesting[1], .systemBlue)
         // Dedicated board shows displayMode + fontScale (no banner duration)
         XCTAssertEqual(panel.segmentedRowLabelsForTesting, ["표시 방식", "글자 크기"])
 
@@ -175,6 +178,18 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         panel.simulateTileTapForTesting(index: 1)
         XCTAssertEqual(toggledHide, 1)
         XCTAssertTrue(panel.isPanelVisibleForTesting)
+
+        var hiddenBoardState = boardState
+        hiddenBoardState.settings.isBoardHidden = true
+        panel.update(state: hiddenBoardState)
+        XCTAssertEqual(panel.toggleTileTitlesForTesting, ["일시정지", "보드 숨김", "알림 필터", "AI 요약"])
+        XCTAssertEqual(panel.toggleTileSubtitlesForTesting[1], "다음: 배너 모드")
+        XCTAssertEqual(panel.toggleTileSymbolNamesForTesting[1], "eye.slash")
+        panel.simulateTileTapForTesting(index: 1)
+        XCTAssertEqual(toggledHide, 1)
+        XCTAssertEqual(selectedModes, [.banner])
+        XCTAssertTrue(panel.isPanelVisibleForTesting)
+        panel.update(state: boardState)
 
         panel.simulateTileTapForTesting(index: 2)
         XCTAssertEqual(selectedFilters, [.humanOnly])
@@ -238,6 +253,11 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         panel.update(state: bannerState)
         XCTAssertEqual(panel.segmentedRowLabelsForTesting, ["표시 방식", "표시 시간", "글자 크기", "표시 위치"])
         XCTAssertEqual(panel.toggleTileTitlesForTesting, ["일시정지", "배너 모드", "알림 필터", "AI 요약"])
+        XCTAssertEqual(panel.toggleTileSubtitlesForTesting[1], "다음: 보드 표시")
+        XCTAssertEqual(panel.toggleTileSymbolNamesForTesting[1], "rectangle.topthird.inset.filled")
+        XCTAssertEqual(panel.toggleTileAccentColorsForTesting[1], .systemTeal)
+        panel.simulateTileTapForTesting(index: 1)
+        XCTAssertEqual(selectedModes, [.banner, .dedicatedBoard])
         let bannerShowBtn = collectSubviews(ofType: PillActionButton.self, in: panel.contentView!)
             .first(where: { ($0.toolTip ?? "").contains("배너") })
         XCTAssertNotNil(bannerShowBtn)

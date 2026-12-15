@@ -1102,21 +1102,45 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
         let isBoardMode = (state.settings.displayMode == .dedicatedBoard)
         let isHidden = state.settings.isBoardHidden
+        let boardTitle: String
+        let boardSubtitle: String
+        let boardSymbol: String
+        let boardActive: Bool
+        let boardAccent: NSColor
+        let boardTap: () -> Void
+        if isBoardMode && !isHidden {
+            boardTitle = "보드 표시 중"
+            boardSubtitle = "다음: 보드 숨김"
+            boardSymbol = "macwindow"
+            boardActive = true
+            boardAccent = .systemBlue
+            boardTap = { [weak self] in self?.callbacks.onToggleHideBoard() }
+        } else if isBoardMode {
+            boardTitle = "보드 숨김"
+            boardSubtitle = "다음: 배너 모드"
+            boardSymbol = "eye.slash"
+            boardActive = false
+            boardAccent = .systemBlue
+            boardTap = { [weak self] in self?.callbacks.onSelectDisplayMode(.banner) }
+        } else {
+            boardTitle = "배너 모드"
+            boardSubtitle = "다음: 보드 표시"
+            boardSymbol = "rectangle.topthird.inset.filled"
+            boardActive = true
+            boardAccent = .systemTeal
+            boardTap = { [weak self] in self?.callbacks.onSelectDisplayMode(.dedicatedBoard) }
+        }
         let boardTile = QuickControlTile(
-            title: isBoardMode ? (isHidden ? "보드 숨김" : "보드 표시 중") : "배너 모드",
-            subtitle: isBoardMode ? (isHidden ? "클릭하여 다시 보이기" : "클릭하여 일시 숨김") : "클릭하여 보드로 전환",
-            symbolName: isBoardMode ? (isHidden ? "eye.slash" : "macwindow") : "rectangle.topthird.inset.filled",
-            isActive: isBoardMode ? !isHidden : true,
-            accentColor: .systemBlue,
+            title: boardTitle,
+            subtitle: boardSubtitle,
+            symbolName: boardSymbol,
+            isActive: boardActive,
+            accentColor: boardAccent,
             increaseContrast: increaseContrast,
-            toolTip: isBoardMode ? "전용 보드 일시 숨기기/보이기 (⌃⌥⌘B)" : "전용 보드 모드로 전환",
-            onTap: { [weak self] in
-                if isBoardMode {
-                    self?.callbacks.onToggleHideBoard()
-                } else {
-                    self?.callbacks.onSelectDisplayMode(.dedicatedBoard)
-                }
-            }
+            toolTip: state.settings.enableGlobalHotKeys
+                ? "보드 표시 중 → 보드 숨김 → 배너 모드 순으로 전환합니다 (보드 숨김 ⌃⌥⌘B)"
+                : "보드 표시 중 → 보드 숨김 → 배너 모드 순으로 전환합니다",
+            onTap: boardTap
         )
 
         let currentFilter = state.settings.filterMode

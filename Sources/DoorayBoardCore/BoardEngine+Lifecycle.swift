@@ -201,9 +201,7 @@ extension BoardEngine {
     func setDisplayModeLocked(_ mode: DisplayMode) -> [BoardEffect] {
         let updatedSettings = settingsStore.update { settings in
             settings.displayMode = mode
-            if mode == .dedicatedBoard {
-                settings.isBoardHidden = false
-            }
+            settings.isBoardHidden = false
         }
         _snapshot.displayMode = updatedSettings.displayMode
         _snapshot.isBoardHidden = updatedSettings.isBoardHidden
