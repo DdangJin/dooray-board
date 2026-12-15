@@ -226,7 +226,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             in: display.visibleFrame,
             position: settings.bannerPosition
         )
-        if MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
+        if !shouldAnimateBanners(to: frames) {
             for (idx, panel) in activeBanners.enumerated() where idx < frames.count {
                 panel.setFrame(frames[idx], display: true)
             }
@@ -512,7 +512,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         )
         guard let newFrame = frames.last else { return }
 
-        if MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
+        if !shouldAnimateBanners(to: frames) {
             for (idx, p) in activeBanners.enumerated() where idx < frames.count {
                 p.setFrame(frames[idx], display: true)
             }
@@ -556,7 +556,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             panel.close()
         }
 
-        if animated && !MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
+        if animated && shouldAnimateBanners(to: [panel.frame]) {
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.18
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
@@ -571,6 +571,13 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             finishClose()
             if relayout { relayoutIfNeeded() }
         }
+    }
+
+    /// Window animations only advance on a connected display, so frames off every screen (an unplugged monitor) are applied directly.
+    private func shouldAnimateBanners(to frames: [NSRect]) -> Bool {
+        guard !MotionPolicy.shouldReduceMotion(input: motionInputProvider()) else { return false }
+        let screens = NSScreen.screens.map(\.frame)
+        return frames.allSatisfy { frame in screens.contains { $0.intersects(frame) } }
     }
 
     private func computeBannerFrames(
