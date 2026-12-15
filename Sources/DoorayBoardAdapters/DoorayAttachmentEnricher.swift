@@ -1476,6 +1476,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             completion(nil, false)
             return
         }
+        let initialSig = CookieFileSignature.capture(dbPath: cookieDBPath)
         guard let initialCookie = readSessionCookie(forHost: host) else {
             completion(nil, false)
             return
@@ -1499,7 +1500,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                         return
                     }
                     let retryHost = self.deepLinkResolver.apiHost
-                    if let freshCookie = self.readSessionCookie(forHost: retryHost), freshCookie != initialCookie {
+                    let currentSig = CookieFileSignature.capture(dbPath: self.cookieDBPath)
+                    if currentSig != initialSig,
+                       let freshCookie = self.readSessionCookie(forHost: retryHost),
+                       freshCookie != initialCookie {
                         self.performAuthenticatedWAPIRequestAsync(host: retryHost, path: path, logTag: logTag, cookie: freshCookie) { [weak self] retryData, retryCode, retrySucceed in
                             if Self.authFailureStatusCodes.contains(retryCode) {
                                 self?.invalidateCachedCookie(matching: freshCookie)

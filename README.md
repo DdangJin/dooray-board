@@ -12,7 +12,18 @@
 
 ---
 
-![DoorayBoard 멀티 카드 보드](docs/images/board-multi.png)
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/board-multi.png" alt="DoorayBoard 전용 보드 모드 (보조 모니터)" />
+      <br /><sub><b>전용 보드 모드</b> (보조 모니터 상시 관제 · @멘션/DM/글타래/BOT 분리)</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/banner-mode.png" alt="DoorayBoard 배너 모드 (단일 모니터)" />
+      <br /><sub><b>배너 모드</b> (단일 모니터 · 작업 포커스 비탈취 · 우상단 컴팩트 배너)</sub>
+    </td>
+  </tr>
+</table>
 
 ## 왜 DoorayBoard인가요?
 
@@ -58,8 +69,6 @@ DoorayBoard는 Dooray Messenger의 로컬 세션을 안전하게(메모리 전�
 ### 배너 모드 (단일 모니터 · 집중 작업용)
 
 보조 모니터가 없는 노트북·외출 환경에서도 작업 중인 창의 키보드 포커스를 뺏지 않고 화면 모서리에 컴팩트 배너만 띄울 수 있습니다.
-
-![DoorayBoard 배너 모드 예시](docs/images/banner-mode.png)
 
 - **단일 모니터 집중 작업 & `DM·멘션 집중` 조합**: `QuickControlPanel` 또는 `세부 설정…`에서 **배너** 방식과 `DM·멘션 집중` 필터를 함께 켜면 중요한 `@멘션`·`1:1 DM`·`글타래` 답글만 화면 우상단(좌상단·중앙 상단·우하단 선택 가능)으로 받아보고 본업 흐름을 유지할 수 있습니다.
 - **즉시 트리아지 & 놓친 배너 복구**: 배너 위 **마우스 호버 시 자동 닫힘 카운트다운 일시정지**, **트랙패드 가로 스와이프 닫기**, **`30분 뒤 다시 알림`(⏰)**, **원클릭 복사(`doc.on.doc`)**, **첨부 링크 바로 열기(`↗`)**를 지원하며, 이미 닫힌 배너도 **`⌃⌥⌘Z`** 또는 빠른 제어 **최근 알림 기록 서랍(20건)**에서 바로 다시 띄울 수 있습니다.

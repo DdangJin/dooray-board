@@ -516,69 +516,67 @@ struct ThreadAndAdapterResilienceTests {
     }
 
     @Test("Enricher rejected cookie cooldown avoids SQLite clones and purgeGeneration cancels stale retry")
-    func enricherRejectedCookieCooldownAndPurgeSafety() throws {
-        try withTempDirectory { dir in
-            let cookiePath = dir.appendingPathComponent("Cookies").path
-            let host = "wave2-resilience-\(UUID().uuidString.lowercased()).example.invalid"
-            Self.makeValidCookiesSQLite(at: cookiePath, host: host)
+    func enricherRejectedCookieCooldownAndPurgeSafety() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dooray-board-resilience-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
 
-            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
-            let scheduler = FakeScheduler(clock: clock)
-            StubURLProtocol.register(host: host) { req in
-                let resp = HTTPURLResponse(url: req.url!, statusCode: 401, httpVersion: "HTTP/1.1", headerFields: nil)!
-                return (resp, Data())
-            }
-            defer { StubURLProtocol.unregister(host: host) }
+        let cookiePath = dir.appendingPathComponent("Cookies").path
+        let host = "wave2-resilience-\(UUID().uuidString.lowercased()).example.invalid"
+        Self.makeValidCookiesSQLite(at: cookiePath, host: host)
 
-            let enricher = DoorayAttachmentEnricher(
-                cookieDBPath: cookiePath,
-                deepLinkResolver: StubResolver(apiHost: host),
-                session: Self.makeMockSession(),
-                clock: clock,
-                scheduler: scheduler,
-                callbackQueue: nil
-            )
-
-            func waitUntil(_ cond: () -> Bool) {
-                for _ in 0..<100 where !cond() {
-                    RunLoop.current.run(until: Date().addingTimeInterval(0.01))
-                }
-            }
-
-            // 1st WAPI call reads SQLite once -> HTTP 401 records rejectedCookieCache + sig
-            let exp1 = LockedBox<Bool>(false)
-            enricher.fetchThreadChannels { _ in exp1.value = true }
-            waitUntil { exp1.value }
-            _ = enricher.hasPendingRetryForTesting
-            let countAfterFirst = enricher.cookieSQLiteReadCountForTesting
-            #expect(countAfterFirst == 1)
-
-            // Subsequent WAPI calls within 60s with unchanged Cookies signature MUST short-circuit with 0 SQLite clones
-            clock.advance(by: 5.0)
-            let exp2 = LockedBox<Bool>(false)
-            let exp3 = LockedBox<Bool>(false)
-            enricher.fetchThreadChannels { _ in exp2.value = true }
-            enricher.resolveMemberNames(memberIds: ["1001"]) { _ in exp3.value = true }
-            waitUntil { exp2.value && exp3.value }
-            _ = enricher.hasPendingRetryForTesting
-            #expect(enricher.cookieSQLiteReadCountForTesting == countAfterFirst)
-
-            // Now return 200 empty logs to verify purgeCachesOnMemoryPressure(critical: true) cancels retry scheduling cleanly
-            clock.advance(by: 70.0)
-            StubURLProtocol.register(host: host) { req in
-                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
-                return (resp, Data(#"{"result":{"content":{"logs":[],"hasPrev":false}}}"#.utf8))
-            }
-            let notif = NotificationClassifier.makeNotification(
-                recId: 1, title: "Dooray! News", subtitle: nil, body: "업무 등록",
-                deliveredDate: clock.now(), isTest: false, channelId: "700", rule: MentionRule()
-            )
-            let exp4 = LockedBox<Bool>(false)
-            enricher.enrich(notification: notif, channelId: "700") { _, _ in exp4.value = true }
-            enricher.purgeCachesOnMemoryPressure(critical: true)
-            waitUntil { exp4.value }
-            #expect(!enricher.hasPendingRetryForTesting)
+        let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+        let scheduler = FakeScheduler(clock: clock)
+        StubURLProtocol.register(host: host) { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 401, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (resp, Data())
         }
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let enricher = DoorayAttachmentEnricher(
+            cookieDBPath: cookiePath,
+            deepLinkResolver: StubResolver(apiHost: host),
+            session: Self.makeMockSession(),
+            clock: clock,
+            scheduler: scheduler,
+            callbackQueue: nil
+        )
+
+        // 1st WAPI call reads SQLite once -> HTTP 401 records rejectedCookieCache + sig without redundant re-clone
+        await withCheckedContinuation { cont in
+            enricher.fetchThreadChannels { _ in cont.resume() }
+        }
+        _ = enricher.hasPendingRetryForTesting
+        let countAfterFirst = enricher.cookieSQLiteReadCountForTesting
+        #expect(countAfterFirst == 1)
+
+        // Subsequent WAPI calls within 60s with unchanged Cookies signature MUST short-circuit with 0 SQLite clones
+        clock.advance(by: 5.0)
+        await withCheckedContinuation { cont in
+            enricher.fetchThreadChannels { _ in cont.resume() }
+        }
+        await withCheckedContinuation { cont in
+            enricher.resolveMemberNames(memberIds: ["1001"]) { _ in cont.resume() }
+        }
+        _ = enricher.hasPendingRetryForTesting
+        #expect(enricher.cookieSQLiteReadCountForTesting == countAfterFirst)
+
+        // Now return 200 empty logs to verify purgeCachesOnMemoryPressure(critical: true) cancels retry scheduling cleanly
+        clock.advance(by: 70.0)
+        StubURLProtocol.register(host: host) { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (resp, Data(#"{"result":{"content":{"logs":[],"hasPrev":false}}}"#.utf8))
+        }
+        let notif = NotificationClassifier.makeNotification(
+            recId: 1, title: "Dooray! News", subtitle: nil, body: "업무 등록",
+            deliveredDate: clock.now(), isTest: false, channelId: "700", rule: MentionRule()
+        )
+        await withCheckedContinuation { cont in
+            enricher.enrich(notification: notif, channelId: "700") { _, _ in cont.resume() }
+            enricher.purgeCachesOnMemoryPressure(critical: true)
+        }
+        #expect(!enricher.hasPendingRetryForTesting)
     }
 
     @Test("UserNotedWatcher schedules prompt retry on SQLITE_BUSY and FocusModeWatcher respects setSyncEnabled")
