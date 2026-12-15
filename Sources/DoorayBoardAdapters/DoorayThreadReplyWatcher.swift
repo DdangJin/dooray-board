@@ -25,6 +25,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         var lastSeenSeq: Int64
         var lastReadSeq: Int64
         var targetSeq: Int64
+        var needsReadConfirmation = false
         var processedAhead: Set<Int64> = []
         var minimumSentAt: Date?
         var lastActivityAt: Date
@@ -359,10 +360,15 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             }
             guard seq > thread.lastReadSeq else { return }
             thread.lastReadSeq = seq
+            thread.needsReadConfirmation = seq >= thread.targetSeq
             thread.advanceCursor()
             feedThreads[id] = thread
             if let handler = stateLock.withLock({ _onThreadReadThrough }) {
                 dispatchCallback { handler(id, seq) }
+            }
+            if thread.needsReadConfirmation {
+                enqueueDetailLocked(id)
+                refreshPendingLocked()
             }
         }
     }
@@ -549,7 +555,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 if self.socketConnected {
                     self.pruneThreadsLocked(now: self.clock.now(), keepActiveId: self.activeChannelIdProvider())
                     self.pendingDetails.formUnion(self.retryDetails.keys)
-                    for (id, thread) in self.feedThreads where thread.lastSeenSeq < thread.targetSeq {
+                    for (id, thread) in self.feedThreads where thread.lastSeenSeq < thread.targetSeq || thread.needsReadConfirmation {
                         self.enqueueDetailLocked(id)
                     }
                     self.refreshPendingLocked()
@@ -729,11 +735,16 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 thread.lastActivityAt = now
             }
 
-            let readSeq = max(summary.readSeq, pendingReads.removeValue(forKey: id) ?? 0)
-            if readSeq > thread.lastReadSeq {
-                thread.lastReadSeq = readSeq
-                let full = summary.readSeq >= thread.targetSeq && summary.readSeq >= readSeq
-                readEvents.append((id, thread.lastReadSeq, full ? Self.title(for: thread.identity) : nil))
+            let pendingRead = pendingReads.removeValue(forKey: id) ?? 0
+            let readSeq = max(summary.readSeq, pendingRead)
+            let advanced = readSeq > thread.lastReadSeq
+            thread.lastReadSeq = max(thread.lastReadSeq, readSeq)
+            // Only a confirmed end-of-thread can retire OS deliveries without a sequence.
+            let fullyRead = summary.readSeq >= thread.targetSeq && summary.readSeq >= thread.lastReadSeq
+            let awaiting = thread.needsReadConfirmation || pendingRead > 0
+            thread.needsReadConfirmation = awaiting && !fullyRead && thread.lastReadSeq >= thread.targetSeq
+            if advanced || (awaiting && fullyRead) {
+                readEvents.append((id, thread.lastReadSeq, fullyRead ? Self.title(for: thread.identity) : nil))
             }
             thread.advanceCursor()
 

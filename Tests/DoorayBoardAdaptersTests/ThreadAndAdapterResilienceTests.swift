@@ -248,6 +248,45 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.emitted.elements.compactMap(\.channelId) == ["9102"])
     }
 
+    @Test("A remote full read clears an unsequenced OS card only after channel detail catches up")
+    func confirmRemoteReadOfOSCard() {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(), scheduler: h.scheduler)
+        let os = threadWatcherOSNotification("9101", title: "개발팀 | 운영", body: "확인 요청", at: h.clock.now())
+        board.showBatch([os], bypassFilter: false)
+        h.watcher.onThreadReadThrough = { id, seq in _ = board.markThreadRead(channelId: id, through: seq) }
+        h.watcher.onThreadRead = { id, titles in _ = board.markChannelRead(channelId: id, knownTitles: titles) }
+        h.setFeed(5, read: 3)
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        stream.send(.read(channelId: "9101", through: 5))
+        h.watcher.flushForTesting()
+        #expect(board.snapshot.cards.flatMap(\.messages).map(\.id) == [os.id])
+        h.setFeed(5, read: 5)
+        h.scheduler.advance(by: 61, drain: h.watcher.flushForTesting)
+        #expect(board.snapshot.cards.isEmpty)
+        #expect(board.snapshot.dailyHandledCount == 1)
+    }
+
+    @Test("A newer reply prevents full dismissal after a socket read of the previous tail")
+    func staleFullRead() {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        h.setFeed(5, read: 3)
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+        h.setFeed(6, read: 5, entries: [h.entry(6)])
+        stream.send(.read(channelId: "9101", through: 5))
+        h.watcher.flushForTesting()
+        #expect(h.partialReads.elements == [5])
+        #expect(h.reads.elements.isEmpty)
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [6])
+    }
+
     @Test("Delayed local discovery seeds old history without notifying and delivers the first live reply")
     func lateLogSeed() {
         let stream = Events()
