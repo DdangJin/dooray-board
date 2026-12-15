@@ -1927,6 +1927,123 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertGreaterThan(h2, h1)
     }
 
+    func testBannerPanelContextMenuParityAndTimerPause() throws {
+        let now = Date()
+        let link = try XCTUnwrap(URL(string: "https://example.dooray.com/issues/77"))
+        let threadNotif = DoorayNotification(
+            recId: 77,
+            title: "플랫폼개발팀 | 배포 스레드",
+            subtitle: nil,
+            body: "김개발: 배너 컨텍스트 메뉴 확인",
+            priority: .dm,
+            deliveredDate: now,
+            isTest: true,
+            channelId: "ch-77",
+            attachment: NotificationAttachment(
+                title: "이슈 #77",
+                text: "상세",
+                titleLink: link.absoluteString,
+                colorHex: "#0a84ff"
+            )
+        )
+        let banner = BannerPanel(
+            notification: threadNotif,
+            settings: SettingsSnapshot(displayMode: .banner, toastDuration: 6.0, useDeepLinkOnCardClick: true),
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            snoozeOptionsProvider: { [("오늘 오후 4시 (16:00)", 7200)] }
+        )
+        defer {
+            banner.markClosing()
+            banner.close()
+        }
+
+        var activatedOptions: [Bool] = []
+        var snoozedDurations: [TimeInterval] = []
+        var mutedCount = 0
+        var tempMutedDurations: [TimeInterval] = []
+        var toggledVIPCount = 0
+        var dismissedCount = 0
+
+        banner.onActivateRequested = { _, opt in activatedOptions.append(opt) }
+        banner.onSnoozeDurationRequested = { _, dur in snoozedDurations.append(dur) }
+        banner.onMuteChannelRequested = { _ in mutedCount += 1 }
+        banner.onMuteChannelTemporarilyRequested = { _, dur in tempMutedDurations.append(dur) }
+        banner.onToggleVIPRequested = { _ in toggledVIPCount += 1 }
+        banner.onDismissRequested = { _ in dismissedCount += 1 }
+
+        let menu = banner.contextMenuForTesting()
+        let titles = menu.items.map(\.title)
+        XCTAssertTrue(titles.contains("대화방 열기"))
+        XCTAssertTrue(titles.contains("메시지 복사"))
+        XCTAssertTrue(titles.contains("첨부 링크 복사"))
+        XCTAssertTrue(titles.contains("VIP 지정"))
+        XCTAssertTrue(titles.contains("나중에 다시 보기"))
+        XCTAssertTrue(titles.contains("이 글타래 숨기기"))
+        XCTAssertTrue(titles.contains("이 글타래 일시 알림 끄기"))
+        XCTAssertTrue(titles.contains("배너 닫기"))
+
+        // Perform top-level actions
+        if let openIdx = menu.items.firstIndex(where: { $0.title == "대화방 열기" }) {
+            menu.performActionForItem(at: openIdx)
+        }
+        XCTAssertEqual(activatedOptions, [false])
+
+        if let vipIdx = menu.items.firstIndex(where: { $0.title == "VIP 지정" }) {
+            menu.performActionForItem(at: vipIdx)
+        }
+        XCTAssertEqual(toggledVIPCount, 1)
+
+        if let snoozeMenu = menu.items.first(where: { $0.title == "나중에 다시 보기" })?.submenu,
+           let optIdx = snoozeMenu.items.firstIndex(where: { $0.title == "오늘 오후 4시 (16:00)" }) {
+            snoozeMenu.performActionForItem(at: optIdx)
+        }
+        XCTAssertEqual(snoozedDurations, [7200])
+
+        if let muteIdx = menu.items.firstIndex(where: { $0.title == "이 글타래 숨기기" }) {
+            menu.performActionForItem(at: muteIdx)
+        }
+        XCTAssertEqual(mutedCount, 1)
+
+        if let tempMenu = menu.items.first(where: { $0.title == "이 글타래 일시 알림 끄기" })?.submenu,
+           let oneHourIdx = tempMenu.items.firstIndex(where: { $0.title == "1시간 동안 알림 끄기" }) {
+            tempMenu.performActionForItem(at: oneHourIdx)
+        }
+        XCTAssertEqual(tempMutedDurations, [3600])
+
+        if let closeIdx = menu.items.firstIndex(where: { $0.title == "배너 닫기" }) {
+            menu.performActionForItem(at: closeIdx)
+        }
+        XCTAssertEqual(dismissedCount, 1)
+
+        // VIP status toggles menu label & non-thread notification uses "이 대화방 ..."
+        let roomNotif = DoorayNotification(
+            recId: 78,
+            title: "일반방",
+            subtitle: nil,
+            body: "메시지",
+            priority: .group,
+            deliveredDate: now,
+            isTest: true,
+            channelId: "ch-78"
+        )
+        banner.update(with: roomNotif, settings: SettingsSnapshot(displayMode: .banner, vipChannelTitles: ["일반방"]))
+        let roomTitles = banner.contextMenuForTesting().items.map(\.title)
+        XCTAssertTrue(roomTitles.contains("VIP 해제"))
+        XCTAssertTrue(roomTitles.contains("이 대화방 숨기기"))
+        XCTAssertTrue(roomTitles.contains("이 대화방 일시 알림 끄기"))
+        XCTAssertFalse(roomTitles.contains("첨부 링크 복사"))
+
+        // Context menu pauses countdown timer while open and resumes on close
+        banner.scheduleDismiss(after: 6.0)
+        XCTAssertTrue(banner.hasDismissTimerForTesting)
+        banner.setContextMenuOpenForTesting(true)
+        XCTAssertTrue(banner.isContextMenuOpenForTesting)
+        XCTAssertFalse(banner.hasDismissTimerForTesting)
+        banner.setContextMenuOpenForTesting(false)
+        XCTAssertFalse(banner.isContextMenuOpenForTesting)
+        XCTAssertTrue(banner.hasDismissTimerForTesting)
+    }
+
     private final class LockedBool: @unchecked Sendable {
         var value: Bool
         init(_ value: Bool) { self.value = value }

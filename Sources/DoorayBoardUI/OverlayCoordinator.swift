@@ -396,6 +396,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             mentionMatcher: mentionMatcher,
             motionInputProvider: motionInputProvider,
             presenter: bannerPresenter,
+            snoozeOptionsProvider: snoozeOptionsProvider,
             nowProvider: nowProvider,
             calendar: calendar,
             onSnoozeRequested: snoozeHandler
@@ -408,6 +409,19 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             self?.onBannerActivated?(p.notification, optionPressed)
             self?.dismiss(p, animated: true)
         }
+        panel.onSnoozeDurationRequested = onCardSnooze != nil ? { [weak self] p, duration in
+            self?.onCardSnooze?(p.notification.id, duration)
+            self?.dismiss(p, animated: true)
+        } : nil
+        panel.onMuteChannelRequested = onChannelMute != nil ? { [weak self] p in
+            self?.onChannelMute?(p.notification.title)
+        } : nil
+        panel.onMuteChannelTemporarilyRequested = onChannelMuteTemporarily != nil ? { [weak self] p, duration in
+            self?.onChannelMuteTemporarily?(p.notification.title, duration)
+        } : nil
+        panel.onToggleVIPRequested = onToggleVIPChannel != nil ? { [weak self] p in
+            self?.onToggleVIPChannel?(p.notification.title)
+        } : nil
         panel.onOpenAttachmentLinkRequested = { [weak self] p, url in
             guard let self else { return }
             if let onCardOpenLink = self.onCardOpenLink {

@@ -44,6 +44,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private let mentionMatcher: any MentionRangeMatching
     private let motionInputProvider: @MainActor () -> AccessibilityMotionInput
     private let presenter: any BannerPresenterProtocol
+    private let snoozeOptionsProvider: @MainActor () -> [(title: String, duration: TimeInterval)]
     private let nowProvider: () -> Date
     private let calendar: Calendar
 
@@ -79,7 +80,23 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private let copyFeedbackWorkItem = WorkItemBox()
     private var isHovered = false
     private var hoverPinnedForTesting = false
+    private var isContextMenuOpen = false
     private var isClosing = false
+
+    public var isContextMenuOpenForTesting: Bool { isContextMenuOpen }
+    public func setContextMenuOpenForTesting(_ open: Bool) {
+        if open {
+            isContextMenuOpen = true
+            handleHoverChanged(true)
+        } else {
+            isContextMenuOpen = false
+            let inside = hoverPinnedForTesting || NSPointInRect(NSEvent.mouseLocation, self.frame)
+            if isHovered != inside {
+                handleHoverChanged(inside)
+            }
+        }
+    }
+    public func contextMenuForTesting() -> NSMenu { buildContextMenu() }
 
     public var isCopyFeedbackPendingForTesting: Bool { copyFeedbackWorkItem.isPending }
     public var hasDismissTimerForTesting: Bool { dismissTimer.isRunning }
@@ -123,6 +140,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     public var onActivateRequested: ((BannerPanel, Bool) -> Void)?
     public var onOpenAttachmentLinkRequested: ((BannerPanel, URL) -> Void)?
     public var onSnoozeRequested: ((BannerPanel) -> Void)?
+    public var onSnoozeDurationRequested: ((BannerPanel, TimeInterval) -> Void)?
+    public var onMuteChannelRequested: ((BannerPanel) -> Void)?
+    public var onMuteChannelTemporarilyRequested: ((BannerPanel, TimeInterval) -> Void)?
+    public var onToggleVIPRequested: ((BannerPanel) -> Void)?
 
     public static let cardWidth: CGFloat = 360
     public static var alwaysOnTopLevel: NSWindow.Level {
@@ -137,6 +158,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         mentionMatcher: any MentionRangeMatching = DefaultMentionRangeMatcher(),
         motionInputProvider: (@MainActor () -> AccessibilityMotionInput)? = nil,
         presenter: any BannerPresenterProtocol = DefaultBannerPresenter(),
+        snoozeOptionsProvider: (@MainActor () -> [(title: String, duration: TimeInterval)])? = nil,
         nowProvider: @escaping () -> Date = { Date() },
         calendar: Calendar = .autoupdatingCurrent,
         onSnoozeRequested: ((BannerPanel) -> Void)? = nil
@@ -146,6 +168,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         self.mentionMatcher = mentionMatcher
         self.motionInputProvider = motionInputProvider ?? { SystemAccessibilityMotionReader.current() }
         self.presenter = presenter
+        self.snoozeOptionsProvider = snoozeOptionsProvider ?? { BoardFormatters.contextualSnoozeOptions(now: nowProvider(), calendar: calendar) }
         self.nowProvider = nowProvider
         self.calendar = calendar
         self.onSnoozeRequested = onSnoozeRequested
@@ -485,6 +508,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             }
             created.onHoverChanged = { [weak self] hovered in
                 self?.handleHoverChanged(hovered)
+            }
+            created.onContextMenuRequested = { [weak self] pt, view in
+                self?.showContextMenu(at: pt, in: view)
             }
             persistentCardView = created
             cardView = created
@@ -1039,6 +1065,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     private func handleHoverChanged(_ hovered: Bool) {
+        if !hovered && isContextMenuOpen {
+            return
+        }
         isHovered = hovered
         if hovered {
             if let started = dismissStartedAt, totalDismissDuration > 0 {
@@ -1055,5 +1084,165 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 startResumedDismiss(after: resumeDur, fromFraction: resumeFrac)
             }
         }
+    }
+
+    // MARK: - Context Menu (Board Parity)
+
+    private func buildContextMenu() -> NSMenu {
+        let menu = NSMenu()
+
+        let openTitle = settings.useDeepLinkOnCardClick ? "대화방 열기" : "두레이 메신저 열기"
+        let openItem = NSMenuItem(title: openTitle, action: #selector(contextOpenBanner(_:)), keyEquivalent: "")
+        openItem.target = self
+        menu.addItem(openItem)
+
+        let copyItem = NSMenuItem(title: "메시지 복사", action: #selector(contextCopyPayload), keyEquivalent: "")
+        copyItem.target = self
+        menu.addItem(copyItem)
+
+        if notification.attachment?.validLinkURL != nil {
+            let copyLinkItem = NSMenuItem(title: "첨부 링크 복사", action: #selector(contextCopyAttachmentLink), keyEquivalent: "")
+            copyLinkItem.target = self
+            menu.addItem(copyLinkItem)
+        }
+
+        if onToggleVIPRequested != nil {
+            let isVIP = settings.isVIPChannel(title: notification.title)
+            let vipItem = NSMenuItem(
+                title: isVIP ? "VIP 해제" : "VIP 지정",
+                action: #selector(contextToggleVIP),
+                keyEquivalent: ""
+            )
+            vipItem.target = self
+            menu.addItem(vipItem)
+        }
+
+        if onSnoozeDurationRequested != nil || onSnoozeRequested != nil {
+            let snoozeRoot = NSMenuItem(title: "나중에 다시 보기", action: nil, keyEquivalent: "")
+            let sub = NSMenu()
+            let presets: [(String, TimeInterval)] = [
+                ("15분 뒤 다시 알림", 15 * 60),
+                ("30분 뒤 다시 알림", 30 * 60),
+                ("1시간 뒤 다시 알림", 60 * 60),
+                ("3시간 뒤 다시 알림", 3 * 60 * 60),
+            ]
+            for (title, sec) in presets {
+                let item = NSMenuItem(title: title, action: #selector(contextSnoozeDurationSelected(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = sec
+                sub.addItem(item)
+            }
+            let contextual = snoozeOptionsProvider()
+            if !contextual.isEmpty {
+                sub.addItem(.separator())
+                for entry in contextual {
+                    let item = NSMenuItem(title: entry.title, action: #selector(contextSnoozeDurationSelected(_:)), keyEquivalent: "")
+                    item.target = self
+                    item.representedObject = entry.duration
+                    sub.addItem(item)
+                }
+            }
+            snoozeRoot.submenu = sub
+            menu.addItem(snoozeRoot)
+        }
+
+        if onMuteChannelRequested != nil {
+            let muteItem = NSMenuItem(
+                title: notification.isThread ? "이 글타래 숨기기" : "이 대화방 숨기기",
+                action: #selector(contextMuteChannel),
+                keyEquivalent: ""
+            )
+            muteItem.target = self
+            menu.addItem(muteItem)
+        }
+
+        if onMuteChannelTemporarilyRequested != nil {
+            let muteRoot = NSMenuItem(
+                title: notification.isThread ? "이 글타래 일시 알림 끄기" : "이 대화방 일시 알림 끄기",
+                action: nil,
+                keyEquivalent: ""
+            )
+            let muteSub = NSMenu()
+            let mute1h = NSMenuItem(title: "1시간 동안 알림 끄기", action: #selector(contextMute1Hour), keyEquivalent: "")
+            mute1h.target = self
+            muteSub.addItem(mute1h)
+
+            let mute8h = NSMenuItem(title: "오늘 하루 알림 끄기 (8시간)", action: #selector(contextMuteToday), keyEquivalent: "")
+            mute8h.target = self
+            muteSub.addItem(mute8h)
+
+            muteRoot.submenu = muteSub
+            menu.addItem(muteRoot)
+        }
+
+        menu.addItem(.separator())
+
+        let dismissItem = NSMenuItem(title: "배너 닫기", action: #selector(contextDismissBanner), keyEquivalent: "")
+        dismissItem.target = self
+        menu.addItem(dismissItem)
+        return menu
+    }
+
+    private func showContextMenu(at pt: NSPoint, in view: NSView) {
+        guard !isClosing else { return }
+        isContextMenuOpen = true
+        handleHoverChanged(true)
+        let menu = buildContextMenu()
+        menu.popUp(positioning: nil, at: pt, in: view)
+        isContextMenuOpen = false
+        guard !isClosing else { return }
+        syncHoverFromCursor()
+    }
+
+    @objc private func contextOpenBanner(_ sender: NSMenuItem) {
+        guard !isClosing else { return }
+        let optionPressed = NSApp.currentEvent?.modifierFlags.contains(.option) == true
+        onActivateRequested?(self, optionPressed)
+    }
+
+    @objc private func contextCopyPayload() {
+        guard !isClosing else { return }
+        copyNotificationPayload()
+    }
+
+    @objc private func contextCopyAttachmentLink() {
+        guard !isClosing, let url = notification.attachment?.validLinkURL else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(url.absoluteString, forType: .string)
+    }
+
+    @objc private func contextToggleVIP() {
+        guard !isClosing else { return }
+        onToggleVIPRequested?(self)
+    }
+
+    @objc private func contextSnoozeDurationSelected(_ sender: NSMenuItem) {
+        guard !isClosing, let seconds = sender.representedObject as? TimeInterval, seconds > 0 else { return }
+        if let onSnoozeDurationRequested {
+            onSnoozeDurationRequested(self, seconds)
+        } else if abs(seconds - 30 * 60) < 1 {
+            onSnoozeRequested?(self)
+        }
+    }
+
+    @objc private func contextMuteChannel() {
+        guard !isClosing else { return }
+        onMuteChannelRequested?(self)
+    }
+
+    @objc private func contextMute1Hour() {
+        guard !isClosing else { return }
+        onMuteChannelTemporarilyRequested?(self, 3600)
+    }
+
+    @objc private func contextMuteToday() {
+        guard !isClosing else { return }
+        onMuteChannelTemporarilyRequested?(self, 8 * 3600)
+    }
+
+    @objc private func contextDismissBanner() {
+        guard !isClosing else { return }
+        onDismissRequested?(self)
     }
 }

@@ -1459,4 +1459,57 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.overlay.bannerReassertCountForTesting, 1)
         XCTAssertEqual(panel.level, BannerPanel.alwaysOnTopLevel)
     }
+
+    func testBannerContextMenuMuteTempMuteAndVIPWireThroughCoordinator() throws {
+        let settings = SettingsSnapshot(
+            displayMode: .banner,
+            targetDisplayName: "Offscreen Display",
+            targetDisplayId: 1
+        )
+        let h = makeHarness(initialSettings: settings)
+        defer { h.overlay.stop() }
+
+        let notif1 = NotificationClassifier.makeNotification(
+            recId: 201,
+            title: "시끄러운방",
+            subtitle: nil,
+            body: "메시지 1",
+            deliveredDate: h.clock.now(),
+            isTest: false,
+            channelId: "2201",
+            rule: settings.mentionRule
+        )
+        h.coordinator.handleWatcherEvent(.notifications([notif1]))
+        let banner1 = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        let menu1 = banner1.contextMenuForTesting()
+        let vipIdx = try XCTUnwrap(menu1.items.firstIndex(where: { $0.title == "VIP 지정" }))
+        menu1.performActionForItem(at: vipIdx)
+        XCTAssertTrue(h.settings.load().isVIPChannel(title: "시끄러운방"))
+        let updatedMenu1 = banner1.contextMenuForTesting()
+        XCTAssertTrue(updatedMenu1.items.contains(where: { $0.title == "VIP 해제" }))
+
+        let tempMenu = try XCTUnwrap(updatedMenu1.items.first(where: { $0.title == "이 대화방 일시 알림 끄기" })?.submenu)
+        let tempIdx = try XCTUnwrap(tempMenu.items.firstIndex(where: { $0.title == "1시간 동안 알림 끄기" }))
+        tempMenu.performActionForItem(at: tempIdx)
+        XCTAssertFalse(h.settings.load().activeTemporaryMutes(at: h.clock.now()).isEmpty)
+        XCTAssertEqual(h.overlay.activeBannerCount, 0)
+
+        let notif2 = NotificationClassifier.makeNotification(
+            recId: 202,
+            title: "영구숨김방",
+            subtitle: nil,
+            body: "메시지 2",
+            deliveredDate: h.clock.now().addingTimeInterval(2),
+            isTest: false,
+            channelId: "2202",
+            rule: settings.mentionRule
+        )
+        h.coordinator.handleWatcherEvent(.notifications([notif2]))
+        let banner2 = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        let menu2 = banner2.contextMenuForTesting()
+        let muteIdx = try XCTUnwrap(menu2.items.firstIndex(where: { $0.title == "이 대화방 숨기기" }))
+        menu2.performActionForItem(at: muteIdx)
+        XCTAssertTrue(h.settings.load().hiddenChannelTitles.contains("영구숨김방"))
+        XCTAssertEqual(h.overlay.activeBannerCount, 0)
+    }
 }

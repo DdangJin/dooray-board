@@ -9,6 +9,7 @@ public final class BannerCardView: AccessibleCardContainerView {
     public var onSnooze: (() -> Void)?
     public var onCopy: (() -> Void)?
     public var onHoverChanged: ((Bool) -> Void)?
+    public var onContextMenuRequested: ((NSPoint, NSView) -> Void)?
     public var actionButtons: [NSView] = []
     public var attachmentBoxes: [NSView] = []
 
@@ -228,7 +229,10 @@ public final class BannerCardView: AccessibleCardContainerView {
 
     override public func rightMouseUp(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        if bounds.contains(pt) {
+        guard bounds.contains(pt) else { return }
+        if let onContextMenuRequested {
+            onContextMenuRequested(pt, self)
+        } else {
             onDismiss?()
         }
     }
