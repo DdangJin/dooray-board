@@ -243,7 +243,7 @@ struct Wave4AdaptersTests {
             fromChannelId: AppConstants.doorayThreadsOverviewChannelId,
             toChannelId: "888001",
             fromTitle: nil,
-            toKnownTitles: []
+            toKnownTitles: ["개발팀 | 첫 댓글"]
         )
         fetcher.setPage(
             DoorayChannelLogsPage(entries: [

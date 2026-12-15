@@ -1351,6 +1351,16 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         return DoorayThreadChannelsSnapshot(threads: summaries)
     }
 
+    private static func isChannelEvent(_ text: String) -> Bool {
+        guard text.first == "{",
+              let event = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+              let kind = event["type"] as? String,
+              kind == "createChannel" || kind == "joinMember",
+              let payload = event[kind] as? [String: Any],
+              payload["host"] != nil else { return false }
+        return kind == "createChannel" || payload["members"] is [Any]
+    }
+
     private func parseChannelLogEntry(_ log: [String: Any], fallbackChannelId: String) -> DoorayChannelLogEntry? {
         guard let sentMs = Self.parseTimestampMs(log["sentAt"]) else {
             return nil
@@ -1374,6 +1384,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
         let isBotMessage = (type == 2 || botDict != nil || senderBot != nil)
         let text = type == 5 ? "[스티커]" : (cleanAttachmentText(log["text"] as? String) ?? "")
+        // Keep the sequence number even when a page contains only system events.
+        let isEvent = Self.isChannelEvent(text)
         let id = (log["id"] as? String) ?? "\(fallbackChannelId):\(seq)"
         let chId = (log["channelId"] as? String) ?? fallbackChannelId
         let attachment = extractAttachment(from: log)
@@ -1393,11 +1405,11 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             senderId: senderId?.isEmpty == false ? senderId : nil,
             senderName: senderName,
             sentAt: Date(timeIntervalSince1970: sentMs / 1000.0),
-            text: text,
+            text: isEvent ? "" : text,
             isBotMessage: isBotMessage,
-            attachment: attachment,
-            fileName: parsedFileName,
-            isImageFile: isImageFile
+            attachment: isEvent ? nil : attachment,
+            fileName: isEvent ? nil : parsedFileName,
+            isImageFile: !isEvent && isImageFile
         )
     }
 

@@ -171,10 +171,20 @@ struct DoorayThreadReplyWatcherTests {
             for: threadId
         )
 
-        // 1. User enters thread from Monitor Alerts (32520001 -> 44830001), then switches away
+        // A short channel with our own posts is not evidence of a thread, even next to the overview.
+        let overview = AppConstants.doorayThreadsOverviewChannelId
+        watcher.seedRecentTransitions([
+            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadId, fromTitle: "Monitor Alerts", toKnownTitles: []),
+            ChannelTransitionRecord(fromChannelId: threadId, toChannelId: overview, fromTitle: nil, toKnownTitles: []),
+            ChannelTransitionRecord(fromChannelId: overview, toChannelId: threadId, fromTitle: nil, toKnownTitles: []),
+        ], activeChannelId: nil)
+        watcher.flushForTesting()
+        #expect(watcher.trackedThreadIdsForTesting.isEmpty)
+        #expect(logsFetcher.fetchCount(for: threadId) == 0)
+
         activeChannel.value = threadId
         watcher.recordChannelTransition(
-            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadId, fromTitle: "Monitor Alerts", toKnownTitles: []),
+            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadId, fromTitle: "Monitor Alerts", toKnownTitles: ["Monitor Alerts | 메모리 읽기 에러 발생"]),
             activeChannelId: threadId
         )
         watcher.flushForTesting()
@@ -285,7 +295,7 @@ struct DoorayThreadReplyWatcherTests {
         watcher.flushForTesting()
         #expect(emitted.elements.count == 1)
 
-        // 4. Rejects huge unmapped non-thread room (hasPrev=true, seq=39000) unless opened via overview
+        // A large unmapped room must also stay out of thread tracking.
         let bigRoomId = "99990001"
         logsFetcher.setPage(
             DoorayChannelLogsPage(
@@ -363,7 +373,7 @@ struct DoorayThreadReplyWatcherTests {
             for: threadId
         )
         watcher.recordChannelTransition(
-            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadId, fromTitle: "백엔드팀방", toKnownTitles: []),
+            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadId, fromTitle: "백엔드팀방", toKnownTitles: ["백엔드팀방 | 초기 스레드"]),
             activeChannelId: threadId
         )
         watcher.flushForTesting()
@@ -457,6 +467,9 @@ struct DoorayThreadReplyWatcherTests {
                                 "logs": [
                                     ["id": "10", "channelId": threadId, "seq": 1, "type": 0, "senderId": "3507001", "sentAt": sent1Ms, "text": "장애 확인 스레드"],
                                     ["id": "11", "channelId": threadId, "seq": 2, "type": 10, "senderId": "999888", "senderName": "박리드", "sentAt": sent2Ms, "text": "수정 반영되었습니다"],
+                                    ["id": "12", "channelId": threadId, "seq": 3, "type": 1, "senderId": "999888", "sentAt": sent2Ms, "text": #"{"type":"joinMember","joinMember":{"host":"999888","members":["41","42"]}}"#],
+                                    ["id": "13", "channelId": threadId, "seq": 4, "type": 1, "senderId": "999888", "sentAt": sent2Ms, "text": #"{"type":"createChannel","createChannel":{"host":"999888"}}"#],
+                                    ["id": "14", "channelId": threadId, "seq": 5, "type": 0, "senderId": "999888", "senderName": "박리드", "sentAt": sent2Ms, "text": #"{"type":"joinMember","example":true}"#],
                                 ],
                             ],
                         ],
@@ -496,7 +509,7 @@ struct DoorayThreadReplyWatcherTests {
             defer { watcher.stop() }
 
             watcher.recordChannelTransition(
-                ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadId, fromTitle: "Monitor Alerts", toKnownTitles: []),
+                ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadId, fromTitle: "Monitor Alerts", toKnownTitles: ["Monitor Alerts | 장애 확인 스레드"]),
                 activeChannelId: threadId
             )
 
@@ -512,10 +525,11 @@ struct DoorayThreadReplyWatcherTests {
             watcher.recordUnreadCountIncreased(activeChannelId: "32520001")
 
             for _ in 0..<40 {
-                if !emitted.elements.isEmpty { break }
+                if emitted.elements.count >= 2 { break }
                 try await Task.sleep(nanoseconds: 25_000_000)
             }
 
+            #expect(emitted.elements.map(\.cleanBody) == ["수정 반영되었습니다", #"{"type":"joinMember","example":true}"#])
             let reply = try #require(emitted.elements.first)
             #expect(reply.channelId == threadId)
             #expect(reply.sender == "박리드")
@@ -563,7 +577,7 @@ struct DoorayThreadReplyWatcherTests {
             for: threadId
         )
         watcher.recordChannelTransition(
-            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadId, fromTitle: "개발방", toKnownTitles: []),
+            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadId, fromTitle: "개발방", toKnownTitles: ["개발방 | 스레드 시작"]),
             activeChannelId: "32520001"
         )
         watcher.flushForTesting()
@@ -647,7 +661,7 @@ struct DoorayThreadReplyWatcherTests {
             for: threadB
         )
         watcher.recordChannelTransition(
-            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadB, fromTitle: "방B", toKnownTitles: []),
+            ChannelTransitionRecord(fromChannelId: "32520001", toChannelId: threadB, fromTitle: "방B", toKnownTitles: ["방B | 스레드B 시작"]),
             activeChannelId: "32520001"
         )
         watcher.flushForTesting()

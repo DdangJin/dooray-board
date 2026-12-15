@@ -4,10 +4,8 @@ import Foundation
 public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWatcherPort {
     private struct TrackedThread {
         let channelId: String
-        var parentTitle: String?
-        var threadTitle: String?
-        var verifiedAsThread: Bool
-        var visitedViaOverview: Bool
+        let parentTitle: String
+        let topic: String
         var lastSeenSeq: Int64?
         var lastActivityAt: Date
         var lastPolledAt: Date
@@ -411,87 +409,37 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         var baselineTargets: Set<String> = []
         let overviewId = AppConstants.doorayThreadsOverviewChannelId
 
-        if let fromId = transition.fromChannelId,
-           DoorayDeepLinkResolver.isStrictAsciiDigits(fromId),
-           fromId != overviewId {
-            if var existing = trackedThreads[fromId] {
-                existing.lastActivityAt = now
-                trackedThreads[fromId] = existing
-                baselineTargets.insert(fromId)
-            } else if transition.toChannelId == overviewId {
-                let isKnownThreadTitle = transition.fromTitle?.contains(" | ") == true
-                if transition.fromTitle == nil || isKnownThreadTitle {
-                    let parentTitle = transition.fromTitle.flatMap { ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: $0) }
-                    trackedThreads[fromId] = TrackedThread(
-                        channelId: fromId,
-                        parentTitle: parentTitle,
-                        threadTitle: isKnownThreadTitle ? transition.fromTitle : nil,
-                        verifiedAsThread: isKnownThreadTitle,
-                        visitedViaOverview: true,
-                        lastSeenSeq: feedThreads[fromId]?.lastSeenSeq,
-                        lastActivityAt: now,
-                        lastPolledAt: .distantPast,
-                        inFlight: false
-                    )
-                    baselineTargets.insert(fromId)
-                }
-            }
-        }
-
-        let toId = transition.toChannelId
-        if DoorayDeepLinkResolver.isStrictAsciiDigits(toId), toId != overviewId {
-            if let knownThreadTitle = transition.toKnownTitles.first(where: { $0.contains(" | ") }) {
-                var existing = trackedThreads[toId] ?? TrackedThread(
-                    channelId: toId,
-                    parentTitle: ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: knownThreadTitle),
-                    threadTitle: knownThreadTitle,
-                    verifiedAsThread: true,
-                    visitedViaOverview: false,
-                    lastSeenSeq: feedThreads[toId]?.lastSeenSeq,
+        // The overview is also reachable from ordinary rooms. Only a known thread
+        // title can authorize /logs polling outside the thread-channels feed.
+        func visit(_ id: String, parts: (parentRoom: String, threadTopic: String)?, hasTitle: Bool) {
+            guard id != overviewId, DoorayDeepLinkResolver.isStrictAsciiDigits(id) else { return }
+            if let parts {
+                let previous = trackedThreads[id]
+                trackedThreads[id] = TrackedThread(
+                    channelId: id,
+                    parentTitle: parts.parentRoom,
+                    topic: parts.threadTopic,
+                    lastSeenSeq: previous?.lastSeenSeq ?? feedThreads[id]?.lastSeenSeq,
                     lastActivityAt: now,
-                    lastPolledAt: .distantPast,
-                    inFlight: false
+                    lastPolledAt: previous?.lastPolledAt ?? .distantPast,
+                    inFlight: previous?.inFlight ?? false
                 )
-                existing.verifiedAsThread = true
-                existing.threadTitle = knownThreadTitle
-                if existing.parentTitle == nil {
-                    existing.parentTitle = ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: knownThreadTitle)
-                }
-                existing.lastActivityAt = now
-                trackedThreads[toId] = existing
-                baselineTargets.insert(toId)
-            } else if !transition.toKnownTitles.isEmpty {
-                // Regular non-thread room or DM; stop tracking if it had been added speculatively.
-                trackedThreads.removeValue(forKey: toId)
-                baselineTargets.remove(toId)
+            } else if hasTitle {
+                trackedThreads.removeValue(forKey: id)
+                return
+            } else if trackedThreads[id] != nil {
+                trackedThreads[id]?.lastActivityAt = now
             } else {
-                let viaOverview = (transition.fromChannelId == overviewId)
-                let parentCandidate = (transition.fromTitle != nil && transition.fromTitle?.contains(" | ") == false && !viaOverview)
-                    ? transition.fromTitle
-                    : nil
-                var existing = trackedThreads[toId] ?? TrackedThread(
-                    channelId: toId,
-                    parentTitle: parentCandidate,
-                    threadTitle: nil,
-                    verifiedAsThread: feedThreads[toId] != nil,
-                    visitedViaOverview: viaOverview,
-                    lastSeenSeq: feedThreads[toId]?.lastSeenSeq,
-                    lastActivityAt: now,
-                    lastPolledAt: .distantPast,
-                    inFlight: false
-                )
-                if existing.parentTitle == nil, let parentCandidate {
-                    existing.parentTitle = parentCandidate
-                }
-                if viaOverview {
-                    existing.visitedViaOverview = true
-                }
-                existing.lastActivityAt = now
-                trackedThreads[toId] = existing
-                baselineTargets.insert(toId)
+                return
             }
+            baselineTargets.insert(id)
         }
 
+        if let fromId = transition.fromChannelId {
+            visit(fromId, parts: transition.fromTitle.flatMap(ChannelTitleMatcher.splitThreadTitle), hasTitle: transition.fromTitle != nil)
+        }
+        let titles = transition.toKnownTitles
+        visit(transition.toChannelId, parts: titles.lazy.compactMap(ChannelTitleMatcher.splitThreadTitle).first, hasTitle: !titles.isEmpty)
         pruneThreadsLocked(now: now, keepActiveId: activeChannelId)
         return Array(baselineTargets).filter { trackedThreads[$0] != nil }
     }
@@ -519,14 +467,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private func baselineThreadLocked(for channelId: String) {
         guard var thread = trackedThreads[channelId], !thread.inFlight else { return }
         if let feed = feedThreads[channelId] {
-            thread.verifiedAsThread = true
             thread.lastSeenSeq = max(thread.lastSeenSeq ?? 0, feed.lastSeenSeq)
-            if thread.threadTitle == nil {
-                thread.threadTitle = feed.threadTitle
-            }
-            if thread.parentTitle == nil {
-                thread.parentTitle = feed.parentTitle ?? feed.resolvedParentName
-            }
             trackedThreads[channelId] = thread
             return
         }
@@ -548,46 +489,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
 
     private func applyBaselinePageLocked(_ page: DoorayChannelLogsPage, to channelId: String) {
         guard var thread = trackedThreads[channelId] else { return }
-        let entries = page.entries
-        guard !entries.isEmpty else { return }
-
-        if !thread.verifiedAsThread {
-            if !verifyCandidateIsThread(thread: thread, page: page) {
-                trackedThreads.removeValue(forKey: channelId)
-                scheduleSafetyTimerLocked()
-                return
-            }
-            thread.verifiedAsThread = true
-        }
-
-        let maxSeq = entries.map(\.seq).max() ?? 0
+        guard let maxSeq = page.entries.lazy.map(\.seq).max() else { return }
         thread.lastSeenSeq = max(thread.lastSeenSeq ?? 0, maxSeq)
-        if thread.threadTitle == nil {
-            thread.threadTitle = deriveThreadTitle(from: page, parentTitle: thread.parentTitle)
-        }
         trackedThreads[channelId] = thread
-    }
-
-    private func verifyCandidateIsThread(thread: TrackedThread, page: DoorayChannelLogsPage) -> Bool {
-        let entries = page.entries
-        guard !entries.allSatisfy(\.isBotMessage) else { return false }
-        let maxSeq = entries.map(\.seq).max() ?? 0
-        if !thread.visitedViaOverview && page.hasPrev && maxSeq > 200 {
-            return false
-        }
-        if let myId = memberIdProvider(), !myId.isEmpty,
-           !thread.visitedViaOverview,
-           !entries.contains(where: { $0.senderId == myId }) {
-            return false
-        }
-        return true
-    }
-
-    private func deriveThreadTitle(from page: DoorayChannelLogsPage, parentTitle: String?) -> String? {
-        let rootEntry = page.entries.first(where: { $0.seq == 1 })
-            ?? (!page.hasPrev ? page.entries.min(by: { $0.seq < $1.seq }) : nil)
-        let rawRootText = rootEntry?.displayText ?? ""
-        return Self.buildThreadTitle(parentTitle: parentTitle, rawThreadTitle: nil, rootMessageText: rawRootText)
     }
 
     private static func buildThreadTitle(
@@ -676,11 +580,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                     lastActivityAt: summary.updatedAt
                 )
                 if var tracked = trackedThreads[summary.channelId] {
-                    tracked.verifiedAsThread = true
                     tracked.lastSeenSeq = max(tracked.lastSeenSeq ?? 0, initialSeq)
-                    if tracked.threadTitle == nil {
-                        tracked.threadTitle = derivedTitle
-                    }
                     trackedThreads[summary.channelId] = tracked
                 }
             }
@@ -836,12 +736,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             }
 
             if var tracked = trackedThreads[summary.channelId], let synced = feedThreads[summary.channelId] {
-                tracked.verifiedAsThread = true
                 tracked.lastSeenSeq = max(tracked.lastSeenSeq ?? 0, synced.lastSeenSeq)
                 tracked.lastPolledAt = now
-                if tracked.threadTitle == nil {
-                    tracked.threadTitle = synced.threadTitle
-                }
                 trackedThreads[summary.channelId] = tracked
             }
         }
@@ -975,22 +871,16 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         let maxSeq = newEntries.map(\.seq).max() ?? prevSeq
         thread.lastSeenSeq = max(prevSeq, maxSeq)
         thread.lastActivityAt = clock.now()
-        if thread.threadTitle == nil {
-            thread.threadTitle = deriveThreadTitle(from: page, parentTitle: thread.parentTitle)
-        }
         trackedThreads[channelId] = thread
 
-        let rawTitle = thread.threadTitle
-        let split = rawTitle.flatMap { ChannelTitleMatcher.splitThreadTitle($0) }
-        let topicCandidate: String? = split?.threadTopic ?? (rawTitle == "글타래" ? nil : rawTitle)
         let candidates = newEntries.map { entry in
             PendingReplyCandidate(
                 channelId: channelId,
                 entry: entry,
-                parentTitle: thread.parentTitle ?? split?.parentRoom,
+                parentTitle: thread.parentTitle,
                 parentOpponentId: nil,
                 resolvedParentName: nil,
-                rawThreadTitle: topicCandidate,
+                rawThreadTitle: thread.topic,
                 rootMessageText: nil
             )
         }
