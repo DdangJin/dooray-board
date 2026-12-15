@@ -35,6 +35,12 @@ struct CoreBaselineTests {
         #expect(FontScale.normalized(87.4) == 85)
         #expect(FontScale.normalized(87.6) == 90)
         #expect(FontScale.normalized(Double.nan) == 100)
+        #expect(FontScale.normalized(Double.greatestFiniteMagnitude) == 160)
+        #expect(FontScale.normalized(-Double.greatestFiniteMagnitude) == 70)
+        #expect(FontScale.normalized(Int.max) == 160)
+        #expect(FontScale.normalized(Int.min) == 70)
+        #expect(FontScale.stepped(100, by: Int.max) == 160)
+        #expect(FontScale.stepped(100, by: Int.min) == 70)
 
         #expect(FontScale.stepped(100, by: -1) == 95)
         #expect(FontScale.stepped(70, by: -1) == 70)

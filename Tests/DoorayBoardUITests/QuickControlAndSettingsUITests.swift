@@ -1,6 +1,6 @@
 import AppKit
 import DoorayBoardCore
-import DoorayBoardUI
+@testable import DoorayBoardUI
 import XCTest
 
 @MainActor
@@ -995,6 +995,8 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         let controller = SettingsWindowController(state: makeFontScaleState(percent: 100), callbacks: callbacks)
         defer { controller.close() }
 
+        var scheduled: [DispatchWorkItem] = []
+        controller.scheduleFontScaleCommit = { scheduled.append($0) }
         let slider = controller.fontScaleSliderForTesting
         let stepper = controller.fontScaleStepperForTesting
         XCTAssertEqual(slider.minValue, 70)
@@ -1020,11 +1022,16 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         controller.endFontScaleSliderDragForTesting(at: 152)
         XCTAssertEqual(selected, [150], "mouse-up commits the final value at once")
         XCTAssertFalse(controller.isFontScaleCommitPendingForTesting)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        XCTAssertEqual(slider.doubleValue, 150)
+        XCTAssertEqual(scheduled.count, 2)
+        XCTAssertTrue(scheduled.allSatisfy(\.isCancelled))
+        for item in scheduled { item.perform() }
         XCTAssertEqual(selected, [150], "the cancelled debounce never fires a stale value")
 
         controller.dragFontScaleSliderForTesting(to: 88)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        let pausedDrag = try XCTUnwrap(scheduled.last)
+        XCTAssertFalse(pausedDrag.isCancelled)
+        pausedDrag.perform()
         XCTAssertEqual(selected, [150, 90], "a paused drag applies live")
 
         controller.clickFontScaleStepperForTesting(to: 95)
@@ -1032,7 +1039,12 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         XCTAssertEqual(stepper.accessibilityValueDescription(), "글자 크기 95%")
         XCTAssertEqual(slider.doubleValue, 95)
 
+        controller.dragFontScaleSliderForTesting(to: 114)
+        let superseded = try XCTUnwrap(scheduled.last)
         controller.refresh(state: makeFontScaleState(percent: 130))
+        XCTAssertTrue(superseded.isCancelled)
+        superseded.perform()
+        XCTAssertEqual(selected, [150, 90, 95], "a newer external scale supersedes the drag")
         XCTAssertEqual(controller.fontScaleValueTextForTesting, "130%")
         XCTAssertEqual(slider.doubleValue, 130)
         XCTAssertEqual(stepper.doubleValue, 130)

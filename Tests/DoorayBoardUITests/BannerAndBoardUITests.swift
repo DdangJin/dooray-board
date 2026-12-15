@@ -2224,7 +2224,6 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertTrue(threadPanel.accessibilitySummaryForTesting?.hasSuffix("새 메시지 3건") == true)
         XCTAssertTrue(threadPanel.hasDismissTimerForTesting)
         XCTAssertEqual(threadPanel.coalesceAnimationCountForTesting, 2)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
         assertStackedWithoutOverlap(coordinator.activeBannerPanelsForTesting)
 
         // An identical re-delivery under a new id is tracked but does not inflate the count.

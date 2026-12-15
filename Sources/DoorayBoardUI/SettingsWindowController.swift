@@ -133,9 +133,11 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private let fontScaleValueLabel = NSTextField(labelWithString: FontScale.displayText(forPercent: FontScale.defaultPercent))
     private let fontScaleResetButton = NSButton(title: FontScale.displayText(forPercent: FontScale.defaultPercent), target: nil, action: nil)
     private let fontScaleCommitWorkItem = WorkItemBox()
-    /// Non-nil while a slider drag value is shown but not yet sent; `refresh(state:)` must not overwrite it.
+    /// Unrelated refreshes must not overwrite a drag that has not yet been committed.
     private var pendingFontScalePercent: Int?
-    private static let fontScaleDragDebounce: TimeInterval = 0.15
+    var scheduleFontScaleCommit: (DispatchWorkItem) -> Void = { item in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: item)
+    }
     private let backdropOpacityPopup = NSPopUpButton()
     private let dimStandbyCheckbox = NSButton(checkboxWithTitle: "대기 화면 어둡게 (보드 전용 · 눈부심 방지)", target: nil, action: nil)
     private let durationPopup = NSPopUpButton()
@@ -248,6 +250,10 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     }
 
     public func refresh(state: QuickControlState) {
+        if pendingFontScalePercent != nil && self.state.settings.fontScalePercent != state.settings.fontScalePercent {
+            fontScaleCommitWorkItem.cancel()
+            pendingFontScalePercent = nil
+        }
         self.state = state
         let s = state.settings
 
@@ -1662,9 +1668,9 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         return row
     }
 
-    private func showFontScale(_ percent: Int) {
+    private func showFontScale(_ percent: Int, dragging: Bool = false) {
         let normalized = FontScale.normalized(percent)
-        if FontScale.normalized(fontScaleSlider.doubleValue) != normalized {
+        if !dragging && fontScaleSlider.doubleValue != Double(normalized) {
             fontScaleSlider.doubleValue = Double(normalized)
         }
         fontScaleStepper.doubleValue = Double(normalized)
@@ -1690,7 +1696,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     /// Drags only refresh the label and debounce the commit; any non-drag input (mouse-up, keyboard, VoiceOver, stepper) commits at once.
     private func handleFontScaleInput(_ value: Double, isDragging: Bool) {
         let percent = FontScale.normalized(value)
-        showFontScale(percent)
+        showFontScale(percent, dragging: isDragging)
         guard isDragging else {
             commitFontScale(percent)
             return
@@ -1703,7 +1709,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             }
         }
         fontScaleCommitWorkItem.replace(with: commitItem)
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.fontScaleDragDebounce, execute: commitItem)
+        scheduleFontScaleCommit(commitItem)
     }
 
     private func commitFontScale(_ percent: Int) {

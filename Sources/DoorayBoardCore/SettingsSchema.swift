@@ -92,13 +92,15 @@ public enum FontScale {
 
     public static func normalized(_ percent: Double) -> Int {
         guard percent.isFinite else { return defaultPercent }
-        let step = Double(stepPercent)
-        let snapped = Int((percent / step).rounded()) * stepPercent
-        return max(minPercent, min(maxPercent, snapped))
+        if percent <= Double(minPercent) { return minPercent }
+        if percent >= Double(maxPercent) { return maxPercent }
+        return Int((percent / Double(stepPercent)).rounded()) * stepPercent
     }
 
     public static func stepped(_ percent: Int, by steps: Int) -> Int {
-        normalized(normalized(percent) + steps * stepPercent)
+        let range = (maxPercent - minPercent) / stepPercent
+        let boundedSteps = max(-range, min(range, steps))
+        return normalized(normalized(percent) + boundedSteps * stepPercent)
     }
 
     public static func multiplier(forPercent percent: Int) -> Double {

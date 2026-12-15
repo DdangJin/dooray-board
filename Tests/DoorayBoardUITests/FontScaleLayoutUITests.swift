@@ -44,17 +44,18 @@ final class FontScaleLayoutUITests: XCTestCase {
 
     func testBoardCardsHeaderAndTickerLayOutWithoutClippingAcrossFontScaleRange() throws {
         let now = Date(timeIntervalSince1970: 1_796_173_260)
-        for percent in Self.percents {
-            for width in [BoardWindowGeometry.minimumWidth, 1280.0, 1920.0] {
+        let snapshot = BoardSnapshot(cards: sampleCards(now: now))
+        for width in [BoardWindowGeometry.minimumWidth, 1280.0, 1920.0] {
+            let board = DedicatedBoardPanel(
+                frame: NSRect(x: -5000, y: -5000, width: width, height: 800),
+                motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+                nowProvider: { now }
+            )
+            defer { board.close() }
+            var previousSize: CGFloat = 0
+            for percent in Self.percents {
                 let settings = SettingsSnapshot(fontScalePercent: percent)
-                let board = DedicatedBoardPanel(
-                    frame: NSRect(x: -5000, y: -5000, width: width, height: 800),
-                    settings: settings,
-                    motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
-                    nowProvider: { now }
-                )
-                defer { board.close() }
-                board.update(snapshot: BoardSnapshot(cards: sampleCards(now: now)), settings: settings)
+                board.update(snapshot: snapshot, settings: settings)
                 board.contentView?.layoutSubtreeIfNeeded()
 
                 XCTAssertEqual(board.cardViewsForTesting.count, 2)
@@ -67,7 +68,10 @@ final class FontScaleLayoutUITests: XCTestCase {
                 let fields = board.cardViewsForTesting.flatMap { collectSubviews(ofType: NSTextField.self, in: $0) }
                 let latest = try XCTUnwrap(fields.first { $0.stringValue.contains("최신 답글") })
                 let earlier = try XCTUnwrap(fields.first { $0.stringValue.contains("이전 답글") })
-                XCTAssertLessThanOrEqual(bodyFontSize(earlier), bodyFontSize(latest), "older reply outgrows the latest at \(percent)%")
+                let size = bodyFontSize(latest)
+                XCTAssertGreaterThan(size, previousSize, "live scale change did not resize the reply at \(percent)% / \(width)pt")
+                previousSize = size
+                XCTAssertLessThanOrEqual(bodyFontSize(earlier), size, "older reply outgrows the latest at \(percent)%")
             }
         }
     }
