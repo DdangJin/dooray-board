@@ -289,7 +289,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
     private func makeHarness(
         now: Date = Date(timeIntervalSince1970: 1_796_173_200),
-        initialSettings: SettingsSnapshot? = nil
+        initialSettings: SettingsSnapshot? = nil,
+        extraDisplays: [DisplayDescriptor] = []
     ) -> Harness {
         let clock = FixedClock(now)
         let cal = FixedCalendar()
@@ -330,7 +331,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             readSyncWatcher: readSync
         )
         let overlay = OverlayCoordinator(
-            displaysProvider: { [display] },
+            displaysProvider: { [display] + extraDisplays },
             settingsProvider: { settings.load() },
             motionInputProvider: { workspace.accessibilityMotionInput() },
             mentionMatcher: MentionHighlighter(),
@@ -760,6 +761,60 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(updated.targetDisplayName, "Offscreen Display")
         XCTAssertEqual(updated.targetDisplayId, 42)
         XCTAssertNil(updated.cliDisplayOverride)
+    }
+
+    func testBoardWindowPlacementToggleDisplaySelectionAndDragFollowTarget() throws {
+        let second = DisplayDescriptor(
+            displayId: 2,
+            name: "Offscreen Second",
+            frame: DisplayRect(x: -3720, y: -5000, width: 1920, height: 1080),
+            visibleFrame: DisplayRect(x: -3720, y: -5000, width: 1920, height: 1055),
+            isPrimary: false
+        )
+        let h = makeHarness(extraDisplays: [second])
+        defer { h.overlay.stop() }
+        h.coordinator.applyEffects(h.engine.show(DoorayNotification(
+            recId: 9001,
+            title: "창 모드방",
+            subtitle: nil,
+            body: "창 모드 테스트",
+            priority: .group,
+            deliveredDate: h.clock.now(),
+            isTest: true,
+            channelId: "9001"
+        ), bypassFilter: true))
+        let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        XCTAssertEqual(panel.placement, .fullScreen)
+
+        let callbacks = h.coordinator.buildSettingsWindowCallbacks()
+        callbacks.onSelectBoardPlacement(.window)
+        XCTAssertEqual(h.settings.load().boardPlacement, .window)
+        XCTAssertEqual(panel.placement, .window)
+        XCTAssertEqual(panel.level, .normal)
+        XCTAssertNil(h.settings.load().boardWindowFrame)
+
+        callbacks.onToggleBoardWindowAlwaysOnTop()
+        XCTAssertTrue(h.settings.load().boardWindowAlwaysOnTop)
+        XCTAssertEqual(panel.level, .floating)
+
+        // Header display menu → applyDisplaySelection moves the window and saves its new frame.
+        h.coordinator.applyDisplaySelection(second.name, displayId: second.displayId)
+        let holder = BoardWindowGeometry.holdingDisplay(for: DisplayRect(nsRect: panel.frame), in: [second])
+        XCTAssertEqual(holder?.displayId, second.displayId)
+        XCTAssertEqual(h.settings.load().boardWindowFrame, DisplayRect(nsRect: panel.frame))
+
+        // Dragging back onto the first display retargets banners/menus to it.
+        panel.simulateWindowInteractionForTesting(mouseFrom: .zero, to: NSPoint(x: -1500, y: 0))
+        let after = h.settings.load()
+        XCTAssertEqual(after.targetDisplayName, "Offscreen Display")
+        XCTAssertEqual(after.targetDisplayId, 1)
+        XCTAssertEqual(after.boardWindowFrame, DisplayRect(nsRect: panel.frame))
+        XCTAssertLessThan(panel.frame.midX, -3720, "window now sits mostly on the first display")
+
+        h.coordinator.buildQuickControlCallbacks().onSelectBoardPlacement(.fullScreen)
+        XCTAssertEqual(h.settings.load().boardPlacement, .fullScreen)
+        XCTAssertEqual(panel.frame, NSRect(x: -5000, y: -5000, width: 1280, height: 800))
+        XCTAssertEqual(panel.level, NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1))
     }
 
     func testFocusStateAndPauseStateTransitionClearsOverridesAndNotifiesHooks() {

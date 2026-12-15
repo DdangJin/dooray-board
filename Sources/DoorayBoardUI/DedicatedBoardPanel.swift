@@ -34,6 +34,20 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
     private static let outerPadding: CGFloat = 16
     private static let cardGap: CGFloat = 12
+    private static let fullScreenLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1)
+    private static let windowCornerRadius: CGFloat = 12
+    private static let windowDragThreshold: CGFloat = 3
+
+    private struct WindowInteraction {
+        enum Kind {
+            case move
+            case resize(BoardWindowGeometry.ResizeEdges)
+        }
+        let kind: Kind
+        let startFrame: NSRect
+        let startMouse: NSPoint
+        var hasMoved = false
+    }
 
     private var snapshot: BoardSnapshot = BoardSnapshot()
     private var settings: SettingsSnapshot
@@ -60,6 +74,10 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     private var isDisplaySleeping = false
     private var isHeaderHovered = false
     private var lastAmbientP1Signature: String?
+    public private(set) var placement: BoardPlacement = .fullScreen
+    public private(set) var isAlwaysOnTop = false
+    private var resizeHandles: [BoardWindowResizeHandleView] = []
+    private var windowInteraction: WindowInteraction?
 
     public var undoToastToolTipForTesting: String? { undoToastButton.toolTip }
     public var isAmbientP1EdgeHiddenForTesting: Bool { ambientP1EdgeView.isHidden }
@@ -142,6 +160,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var onPauseStateTransition: (() -> Void)?
     public var onUndoDismissed: (() -> Void)?
     public var onClearAll: (() -> Void)?
+    /// Fired once when a user drag or resize of the window-mode board ends, with the final frame.
+    public var onWindowFrameCommitted: ((NSRect) -> Void)?
 
     public init(
         frame: NSRect,
@@ -183,9 +203,10 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         super.init(contentRect: frame)
 
         self.sharingType = settings.hideFromScreenSharing ? .none : .readOnly
-        self.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1)
+        self.level = Self.fullScreenLevel
         self.hasShadow = false
         self.isMovable = false
+        self.isMovableByWindowBackground = false
         self.acceptsMouseMovedEvents = true
         self.ignoresMouseEvents = false
         self.delegate = self
@@ -204,6 +225,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
 
     override public func close() {
         delegate = nil
+        windowInteraction = nil
         clockTimer.invalidate()
         undoToastWorkItem.cancel()
         scrollObserverBox.clear()
@@ -273,6 +295,34 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         buildBotTickerMenu(for: botCards)
     }
 
+    public var resizeHandleEdgesForTesting: [BoardWindowGeometry.ResizeEdges] { resizeHandles.map(\.edges) }
+
+    public func isWindowDragSurfaceForTesting(atWindowPoint point: NSPoint) -> Bool {
+        isWindowDragSurface(hitTestContent(atWindowPoint: point))
+    }
+
+    public func resizeEdgesForTesting(atWindowPoint point: NSPoint) -> BoardWindowGeometry.ResizeEdges? {
+        (hitTestContent(atWindowPoint: point) as? BoardWindowResizeHandleView)?.edges
+    }
+
+    /// Drives the same move/resize path as real mouse events, with explicit screen-space mouse points.
+    public func simulateWindowInteractionForTesting(
+        resizeEdges: BoardWindowGeometry.ResizeEdges? = nil,
+        mouseFrom start: NSPoint,
+        to end: NSPoint,
+        finish: Bool = true
+    ) {
+        beginWindowInteraction(resizeEdges.map { .resize($0) } ?? .move, mouse: start)
+        continueWindowInteraction(mouse: end)
+        if finish {
+            endWindowInteraction()
+        }
+    }
+
+    public func finishWindowInteractionForTesting() {
+        endWindowInteraction()
+    }
+
     // MARK: - Public Lifecycle & Update API
 
     public func updateSharingType(hideFromScreenSharing: Bool) {
@@ -298,6 +348,190 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         for cardView in cardViews {
             cardView.setAnimationsPaused(paused)
         }
+    }
+
+    public var isWindowInteractionActive: Bool { windowInteraction != nil }
+
+    /// Switches between the full-display overlay and the movable, resizable window mode.
+    /// Both stay non-activating (`canBecomeKey == false`); only level, movability and chrome change.
+    public func applyPlacement(_ placement: BoardPlacement, alwaysOnTop: Bool) {
+        let onTop = placement == .window && alwaysOnTop
+        guard placement != self.placement || onTop != isAlwaysOnTop else { return }
+        if placement != self.placement {
+            windowInteraction = nil
+        }
+        self.placement = placement
+        self.isAlwaysOnTop = onTop
+        switch placement {
+        case .fullScreen:
+            isFloatingPanel = true
+            level = Self.fullScreenLevel
+            isMovable = false
+            hasShadow = false
+        case .window:
+            // NSPanel.isFloatingPanel rewrites `level`, so it must be set before the explicit level.
+            isFloatingPanel = onTop
+            level = onTop ? .floating : .normal
+            isMovable = true
+            hasShadow = true
+        }
+        syncResizeHandles()
+        applyWindowChrome()
+    }
+
+    override public func sendEvent(_ event: NSEvent) {
+        if placement == .window {
+            handleWindowModeMouseEvent(event)
+        }
+        super.sendEvent(event)
+    }
+
+    private func handleWindowModeMouseEvent(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown:
+            // A never-key panel is not raised by AppKit on click; raise it like a normal window would be.
+            if !isAlwaysOnTop {
+                orderFrontRegardless()
+            }
+            let hit = hitTestContent(atWindowPoint: event.locationInWindow)
+            if let handle = hit as? BoardWindowResizeHandleView {
+                beginWindowInteraction(.resize(handle.edges), mouse: NSEvent.mouseLocation)
+            } else if isWindowDragSurface(hit) {
+                beginWindowInteraction(.move, mouse: NSEvent.mouseLocation)
+            }
+        case .leftMouseDragged:
+            continueWindowInteraction(mouse: NSEvent.mouseLocation)
+        case .leftMouseUp:
+            endWindowInteraction()
+        default:
+            break
+        }
+    }
+
+    private func hitTestContent(atWindowPoint point: NSPoint) -> NSView? {
+        guard let root = contentView else { return nil }
+        return root.hitTest(root.superview?.convert(point, from: nil) ?? point)
+    }
+
+    /// Only non-interactive backdrop/header/standby surfaces start a window drag, so card clicks, swipes,
+    /// hover, context menus and every control keep their own mouse handling.
+    private func isWindowDragSurface(_ view: NSView?) -> Bool {
+        guard placement == .window, let root = contentView else { return false }
+        var current = view
+        while let candidate = current {
+            if candidate === root { return true }
+            guard Self.isPassiveSurface(candidate) else { return false }
+            current = candidate.superview
+        }
+        return false
+    }
+
+    private static func isPassiveSurface(_ view: NSView) -> Bool {
+        if let field = view as? NSTextField {
+            return !field.isEditable && !field.isSelectable
+        }
+        if let image = view as? NSImageView {
+            return !image.isEditable
+        }
+        if view is NSControl || view is NSScrollView || view is NSClipView {
+            return false
+        }
+        if view is BoardHeaderView || view is BoardStandbyView || view is FlippedView
+            || view is NSStackView || view is NSVisualEffectView {
+            return true
+        }
+        #if canImport(FoundationModels)
+        if #available(macOS 26.0, *), view is NSGlassEffectView || view is NSGlassEffectContainerView {
+            return true
+        }
+        #endif
+        return type(of: view) == NSView.self
+    }
+
+    private func beginWindowInteraction(_ kind: WindowInteraction.Kind, mouse: NSPoint) {
+        guard placement == .window else { return }
+        windowInteraction = WindowInteraction(kind: kind, startFrame: frame, startMouse: mouse)
+    }
+
+    private func continueWindowInteraction(mouse: NSPoint) {
+        guard var interaction = windowInteraction else { return }
+        let dx = mouse.x - interaction.startMouse.x
+        let dy = mouse.y - interaction.startMouse.y
+        if !interaction.hasMoved {
+            guard hypot(dx, dy) >= Self.windowDragThreshold else { return }
+            interaction.hasMoved = true
+            windowInteraction = interaction
+        }
+        switch interaction.kind {
+        case .move:
+            setFrameOrigin(NSPoint(x: interaction.startFrame.minX + dx, y: interaction.startFrame.minY + dy))
+        case .resize(let edges):
+            // Live resize only reflows autoresizing/auto-layout views; the card canvas is rebuilt once on mouse-up.
+            let resized = BoardWindowGeometry.resized(
+                DisplayRect(nsRect: interaction.startFrame),
+                edges: edges,
+                dx: Double(dx),
+                dy: Double(dy)
+            )
+            setFrame(NSRect(displayRect: resized), display: true)
+        }
+    }
+
+    private func endWindowInteraction() {
+        guard let interaction = windowInteraction else { return }
+        windowInteraction = nil
+        guard interaction.hasMoved else { return }
+        if case .resize = interaction.kind {
+            refreshHeaderControls()
+            rebuildCanvas(highlightedCardId: nil, pulseHighPriority: false)
+        }
+        invalidateShadow()
+        onWindowFrameCommitted?(frame)
+    }
+
+    private func syncResizeHandles() {
+        guard let root = contentView else { return }
+        if placement == .window {
+            guard resizeHandles.isEmpty else { return }
+            let handles = BoardWindowResizeHandleView.makeAll()
+            for handle in handles {
+                handle.layout(in: root.bounds)
+                root.addSubview(handle)
+            }
+            resizeHandles = handles
+        } else {
+            for handle in resizeHandles {
+                handle.removeFromSuperview()
+            }
+            resizeHandles = []
+        }
+    }
+
+    private func applyWindowChrome() {
+        guard let root = contentView else { return }
+        let isWindow = placement == .window
+        root.wantsLayer = true
+        root.layer?.cornerRadius = isWindow ? Self.windowCornerRadius : 0
+        root.layer?.cornerCurve = .continuous
+        root.layer?.masksToBounds = isWindow
+        root.layer?.borderWidth = isWindow ? 1 : 0
+        root.layer?.borderColor = isWindow
+            ? BoardColors.textWhite(alpha: motionInputProvider().increaseContrast ? 0.42 : 0.16).cgColor
+            : nil
+        backgroundEffectView?.maskImage = isWindow ? Self.roundedMaskImage(radius: Self.windowCornerRadius) : nil
+        invalidateShadow()
+    }
+
+    private static func roundedMaskImage(radius: CGFloat) -> NSImage {
+        let edge = radius * 2 + 1
+        let image = NSImage(size: NSSize(width: edge, height: edge), flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
+        image.resizingMode = .stretch
+        return image
     }
 
     public func updateBoardFrame(_ frame: NSRect) {
@@ -405,6 +639,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         }
         rebuildUndoToastSurfaceIfNeeded(motionInput: motionInputProvider())
         updateBackdropForCurrentState()
+        if placement == .window {
+            applyWindowChrome()
+        }
         refreshHeaderControls()
         rebuildCanvas(highlightedCardId: nil, pulseHighPriority: false)
         updateAmbientP1Edge()

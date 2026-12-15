@@ -1,0 +1,101 @@
+import DoorayBoardCore
+import Foundation
+import Testing
+
+@Suite("Board window-mode geometry")
+struct BoardWindowGeometryTests {
+    private let left = DisplayDescriptor(
+        displayId: 1,
+        name: "Left",
+        frame: DisplayRect(x: 0, y: 0, width: 1440, height: 900),
+        visibleFrame: DisplayRect(x: 0, y: 0, width: 1440, height: 875),
+        isPrimary: true
+    )
+    private let right = DisplayDescriptor(
+        displayId: 2,
+        name: "Right",
+        frame: DisplayRect(x: 1440, y: -200, width: 2560, height: 1440),
+        visibleFrame: DisplayRect(x: 1440, y: -200, width: 2560, height: 1415),
+        isPrimary: false
+    )
+
+    @Test("First placement is ~60% of the target visibleFrame, centered, and not persisted")
+    func defaultPlacement() {
+        let placement = BoardWindowGeometry.resolvePlacement(current: nil, saved: nil, target: right, displays: [left, right])
+        #expect(placement.shouldPersist == false)
+        #expect(placement.frame == DisplayRect(x: 1952, y: 83, width: 1536, height: 849))
+    }
+
+    @Test("Default placement never goes below the minimum size but still fits a small display")
+    func defaultPlacementRespectsMinimumAndDisplaySize() {
+        let small = DisplayRect(x: 0, y: 0, width: 1000, height: 600)
+        let frame = BoardWindowGeometry.defaultFrame(in: small)
+        #expect(frame.width == BoardWindowGeometry.minimumWidth)
+        #expect(frame.height == BoardWindowGeometry.minimumHeight)
+        let tiny = DisplayRect(x: 0, y: 0, width: 600, height: 400)
+        #expect(BoardWindowGeometry.defaultFrame(in: tiny) == tiny)
+    }
+
+    @Test("A saved frame on the target display is restored as-is")
+    func savedFrameRestored() {
+        let saved = DisplayRect(x: 100, y: 120, width: 900, height: 600)
+        let placement = BoardWindowGeometry.resolvePlacement(current: nil, saved: saved, target: left, displays: [left, right])
+        #expect(placement == BoardWindowGeometry.Placement(frame: saved, shouldPersist: false))
+    }
+
+    @Test("A saved frame that intersects no connected screen is clamped into the target visibleFrame without persisting")
+    func offscreenSavedFrameClamped() {
+        let unplugged = DisplayRect(x: 5000, y: 3000, width: 3000, height: 1000)
+        let placement = BoardWindowGeometry.resolvePlacement(current: nil, saved: unplugged, target: left, displays: [left, right])
+        #expect(placement.shouldPersist == false)
+        #expect(placement.frame == DisplayRect(x: 0, y: 0, width: 1440, height: 875))
+
+        let current = DisplayRect(x: -3000, y: 100, width: 800, height: 500)
+        let clamped = BoardWindowGeometry.resolvePlacement(current: current, saved: nil, target: left, displays: [left, right])
+        #expect(clamped.frame == DisplayRect(x: 0, y: 100, width: 800, height: 500))
+    }
+
+    @Test("A window on another display moves to the target: saved frame when it lives there, else centered and persisted")
+    func windowFollowsTargetDisplay() {
+        let onRight = DisplayRect(x: 2000, y: 0, width: 1000, height: 700)
+        let centered = BoardWindowGeometry.resolvePlacement(current: onRight, saved: onRight, target: left, displays: [left, right])
+        #expect(centered == BoardWindowGeometry.Placement(
+            frame: DisplayRect(x: 220, y: 88, width: 1000, height: 700),
+            shouldPersist: true
+        ))
+
+        let savedOnLeft = DisplayRect(x: 40, y: 50, width: 800, height: 600)
+        let restored = BoardWindowGeometry.resolvePlacement(current: onRight, saved: savedOnLeft, target: left, displays: [left, right])
+        #expect(restored == BoardWindowGeometry.Placement(frame: savedOnLeft, shouldPersist: false))
+
+        let huge = DisplayRect(x: 1500, y: -100, width: 2400, height: 1300)
+        let shrunk = BoardWindowGeometry.resolvePlacement(current: huge, saved: nil, target: left, displays: [left, right])
+        #expect(shrunk.frame == DisplayRect(x: 0, y: 0, width: 1440, height: 875))
+    }
+
+    @Test("Holding display is the one with the largest overlap")
+    func holdingDisplayUsesLargestOverlap() {
+        let straddling = DisplayRect(x: 1200, y: 100, width: 1000, height: 600)
+        #expect(BoardWindowGeometry.holdingDisplay(for: straddling, in: [left, right])?.displayId == 2)
+        let mostlyLeft = DisplayRect(x: 800, y: 100, width: 1000, height: 600)
+        #expect(BoardWindowGeometry.holdingDisplay(for: mostlyLeft, in: [left, right])?.displayId == 1)
+        #expect(BoardWindowGeometry.holdingDisplay(for: DisplayRect(x: -900, y: 0, width: 800, height: 600), in: [left, right]) == nil)
+    }
+
+    @Test("Edge resize pins the opposite edge and stops at the minimum size")
+    func resizeMath() {
+        let start = DisplayRect(x: 100, y: 100, width: 1000, height: 700)
+        #expect(BoardWindowGeometry.resized(start, edges: [.right, .top], dx: 50, dy: 40)
+            == DisplayRect(x: 100, y: 100, width: 1050, height: 740))
+        #expect(BoardWindowGeometry.resized(start, edges: [.left, .bottom], dx: 100, dy: 50)
+            == DisplayRect(x: 200, y: 150, width: 900, height: 650))
+        let floor = BoardWindowGeometry.resized(start, edges: [.left, .bottom], dx: 900, dy: 900)
+        #expect(floor == DisplayRect(
+            x: 1100 - BoardWindowGeometry.minimumWidth,
+            y: 800 - BoardWindowGeometry.minimumHeight,
+            width: BoardWindowGeometry.minimumWidth,
+            height: BoardWindowGeometry.minimumHeight
+        ))
+        #expect(BoardWindowGeometry.resized(start, edges: [.right], dx: 0, dy: 300) == start)
+    }
+}

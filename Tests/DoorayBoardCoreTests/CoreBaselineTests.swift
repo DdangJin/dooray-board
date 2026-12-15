@@ -4,14 +4,17 @@ import Testing
 
 @Suite("DoorayBoardCore Baseline")
 struct CoreBaselineTests {
-    @Test("All 36 persisted UserDefaults keys are enumerated")
+    @Test("All 39 persisted UserDefaults keys are enumerated")
     func settingsKeyCount() {
-        #expect(SettingsKey.allCases.count == 36)
+        #expect(SettingsKey.allCases.count == 39)
         let defaults = SettingsSnapshot()
         #expect(defaults.vipChannelTitles.isEmpty)
         #expect(defaults.privacyModeEnabled == false)
         #expect(defaults.mutedKeywords.isEmpty)
         #expect(defaults.alertSoundName == "Glass")
+        #expect(defaults.boardPlacement == .fullScreen)
+        #expect(defaults.boardWindowAlwaysOnTop == false)
+        #expect(defaults.boardWindowFrame == nil)
     }
 
     @Test("FilterMode.allows and temporary mutedUntilByTitle behave accurately")

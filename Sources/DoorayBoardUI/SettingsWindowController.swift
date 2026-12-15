@@ -20,6 +20,8 @@ public struct SettingsWindowCallbacks {
     public var onSelectDisplayMode: (DisplayMode) -> Void = { _ in }
     public var onSelectDisplay: (String, UInt32?) -> Void = { _, _ in }
     public var onPromptCustomDisplay: () -> Void = {}
+    public var onSelectBoardPlacement: (BoardPlacement) -> Void = { _ in }
+    public var onToggleBoardWindowAlwaysOnTop: () -> Void = {}
     public var onSelectFontScale: (FontScaleOption) -> Void = { _ in }
     public var onSelectBackdropOpacity: (BackdropOpacityOption) -> Void = { _ in }
     public var onToggleDimStandby: () -> Void = {}
@@ -116,6 +118,8 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     // Tab 1 controls ("화면 · 보드")
     private let displayModePopup = NSPopUpButton()
     private let targetDisplayPopup = NSPopUpButton()
+    private let boardPlacementPopup = NSPopUpButton()
+    private let boardAlwaysOnTopCheckbox = NSButton(checkboxWithTitle: "창 모드에서 항상 위에 표시", target: nil, action: nil)
     private let fontScalePopup = NSPopUpButton()
     private let backdropOpacityPopup = NSPopUpButton()
     private let dimStandbyCheckbox = NSButton(checkboxWithTitle: "대기 화면 어둡게 (눈부심 방지)", target: nil, action: nil)
@@ -125,6 +129,8 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private let privacyModeCheckbox = NSButton(checkboxWithTitle: "프라이버시 모드 (메시지 내용 가리기)", target: nil, action: nil)
 
     public var privacyModeCheckboxForTesting: NSButton { privacyModeCheckbox }
+    public var boardPlacementPopupForTesting: NSPopUpButton { boardPlacementPopup }
+    public var boardAlwaysOnTopCheckboxForTesting: NSButton { boardAlwaysOnTopCheckbox }
     public var toolbarTabImagesForTesting: [String: NSImage] {
         guard let toolbar = window?.toolbar else { return [:] }
         var result: [String: NSImage] = [:]
@@ -285,6 +291,12 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             displayModePopup.selectItem(at: modeIdx)
         }
         rebuildTargetDisplayPopup()
+        if let placementIdx = BoardPlacement.allCases.firstIndex(of: s.boardPlacement) {
+            boardPlacementPopup.selectItem(at: placementIdx)
+        }
+        boardPlacementPopup.isEnabled = s.displayMode == .dedicatedBoard
+        boardAlwaysOnTopCheckbox.state = s.boardWindowAlwaysOnTop ? .on : .off
+        boardAlwaysOnTopCheckbox.isEnabled = s.displayMode == .dedicatedBoard && s.boardPlacement == .window
 
         if let fontIdx = FontScaleOption.allCases.firstIndex(of: s.fontScale) {
             fontScalePopup.selectItem(at: fontIdx)
@@ -931,6 +943,19 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         targetDisplayPopup.action = #selector(targetDisplayChanged(_:))
         stack.addArrangedSubview(makeLabeledRow(label: "대상 모니터", control: targetDisplayPopup))
 
+        boardPlacementPopup.removeAllItems()
+        for placement in BoardPlacement.allCases {
+            boardPlacementPopup.addItem(withTitle: placement.displayTitle)
+        }
+        boardPlacementPopup.target = self
+        boardPlacementPopup.action = #selector(boardPlacementChanged(_:))
+        boardPlacementPopup.toolTip = "창 모드: 크기 조절·드래그로 원하는 모니터에 배치"
+        stack.addArrangedSubview(makeLabeledRow(label: "보드 배치", control: boardPlacementPopup))
+
+        boardAlwaysOnTopCheckbox.target = self
+        boardAlwaysOnTopCheckbox.action = #selector(boardAlwaysOnTopToggled)
+        stack.addArrangedSubview(makeCheckboxRow(boardAlwaysOnTopCheckbox))
+
         addDivider(to: stack)
         stack.addArrangedSubview(makeSectionHeader("보드 외관"))
 
@@ -1531,6 +1556,16 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         case .none:
             break
         }
+    }
+
+    @objc private func boardPlacementChanged(_ sender: NSPopUpButton) {
+        let idx = sender.indexOfSelectedItem
+        guard BoardPlacement.allCases.indices.contains(idx) else { return }
+        callbacks.onSelectBoardPlacement(BoardPlacement.allCases[idx])
+    }
+
+    @objc private func boardAlwaysOnTopToggled() {
+        callbacks.onToggleBoardWindowAlwaysOnTop()
     }
 
     @objc private func fontScaleChanged(_ sender: NSPopUpButton) {

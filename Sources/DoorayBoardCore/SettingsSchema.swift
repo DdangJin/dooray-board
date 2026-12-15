@@ -22,6 +22,18 @@ public enum DisplayMode: String, CaseIterable, Sendable {
     }
 }
 
+public enum BoardPlacement: String, CaseIterable, Sendable {
+    case fullScreen
+    case window
+
+    public var displayTitle: String {
+        switch self {
+        case .fullScreen: return "전체 화면"
+        case .window: return "창 모드"
+        }
+    }
+}
+
 public enum FilterMode: String, CaseIterable, Sendable {
     case priorityAll
     case humanOnly
@@ -312,6 +324,9 @@ public enum SettingsKey: String, CaseIterable, Sendable {
     case customQuietStartMinute
     case customQuietEndMinute
     case customQuietWeekdaysOnly
+    case boardPlacement
+    case boardWindowAlwaysOnTop
+    case boardWindowFrame
 }
 
 // MARK: - Alert Pause State & Settings Snapshot
@@ -362,6 +377,11 @@ public struct SettingsSnapshot: Equatable, Sendable {
     public var customQuietStartMinute: Int
     public var customQuietEndMinute: Int
     public var customQuietWeekdaysOnly: Bool
+    public var boardPlacement: BoardPlacement
+    /// Applies only while `boardPlacement == .window`.
+    public var boardWindowAlwaysOnTop: Bool
+    /// Last user-committed window-mode frame in global screen coordinates (AppKit, bottom-left origin).
+    public var boardWindowFrame: DisplayRect?
 
     // Transient runtime overrides (never persisted to UserDefaults).
     public var cliDisplayOverride: String?
@@ -404,6 +424,9 @@ public struct SettingsSnapshot: Equatable, Sendable {
         customQuietStartMinute: Int = 19 * 60,
         customQuietEndMinute: Int = 9 * 60,
         customQuietWeekdaysOnly: Bool = false,
+        boardPlacement: BoardPlacement = .fullScreen,
+        boardWindowAlwaysOnTop: Bool = false,
+        boardWindowFrame: DisplayRect? = nil,
         cliDisplayOverride: String? = nil,
         isMacOSFocusActive: Bool = false
     ) {
@@ -443,6 +466,9 @@ public struct SettingsSnapshot: Equatable, Sendable {
         self.customQuietStartMinute = max(0, min(1439, customQuietStartMinute))
         self.customQuietEndMinute = max(0, min(1439, customQuietEndMinute))
         self.customQuietWeekdaysOnly = customQuietWeekdaysOnly
+        self.boardPlacement = boardPlacement
+        self.boardWindowAlwaysOnTop = boardWindowAlwaysOnTop
+        self.boardWindowFrame = boardWindowFrame
         self.cliDisplayOverride = cliDisplayOverride
         self.isMacOSFocusActive = isMacOSFocusActive
     }

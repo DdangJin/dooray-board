@@ -176,6 +176,10 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         let customQuietStartMinute = defaults.object(forKey: SettingsKey.customQuietStartMinute.rawValue) as? Int ?? (19 * 60)
         let customQuietEndMinute = defaults.object(forKey: SettingsKey.customQuietEndMinute.rawValue) as? Int ?? (9 * 60)
         let customQuietWeekdaysOnly = defaults.bool(forKey: SettingsKey.customQuietWeekdaysOnly.rawValue)
+        let boardPlacement = defaults.string(forKey: SettingsKey.boardPlacement.rawValue)
+            .flatMap(BoardPlacement.init(rawValue:)) ?? .fullScreen
+        let boardWindowAlwaysOnTop = defaults.bool(forKey: SettingsKey.boardWindowAlwaysOnTop.rawValue)
+        let boardWindowFrame = readOptionalRect(forKey: SettingsKey.boardWindowFrame.rawValue)
 
         return SettingsSnapshot(
             displayMode: displayMode,
@@ -214,6 +218,9 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             customQuietStartMinute: customQuietStartMinute,
             customQuietEndMinute: customQuietEndMinute,
             customQuietWeekdaysOnly: customQuietWeekdaysOnly,
+            boardPlacement: boardPlacement,
+            boardWindowAlwaysOnTop: boardWindowAlwaysOnTop,
+            boardWindowFrame: boardWindowFrame,
             cliDisplayOverride: cliDisplayOverride,
             isMacOSFocusActive: isMacOSFocusActive
         )
@@ -339,6 +346,15 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         if previous == nil || previous?.customQuietWeekdaysOnly != snapshot.customQuietWeekdaysOnly {
             defaults.set(snapshot.customQuietWeekdaysOnly, forKey: SettingsKey.customQuietWeekdaysOnly.rawValue)
         }
+        if previous == nil || previous?.boardPlacement != snapshot.boardPlacement {
+            defaults.set(snapshot.boardPlacement.rawValue, forKey: SettingsKey.boardPlacement.rawValue)
+        }
+        if previous == nil || previous?.boardWindowAlwaysOnTop != snapshot.boardWindowAlwaysOnTop {
+            defaults.set(snapshot.boardWindowAlwaysOnTop, forKey: SettingsKey.boardWindowAlwaysOnTop.rawValue)
+        }
+        if previous == nil || previous?.boardWindowFrame != snapshot.boardWindowFrame {
+            writeOptionalRect(snapshot.boardWindowFrame, forKey: SettingsKey.boardWindowFrame.rawValue)
+        }
 
         cliDisplayOverride = snapshot.cliDisplayOverride
         isMacOSFocusActive = snapshot.isMacOSFocusActive
@@ -359,6 +375,23 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
     private func writeOptionalDate(_ date: Date?, forKey key: String) {
         if let date {
             defaults.set(date.timeIntervalSince1970, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    /// Stored as `[x, y, width, height]`; anything else (or a non-positive size) reads as nil.
+    private func readOptionalRect(forKey key: String) -> DisplayRect? {
+        guard let values = defaults.array(forKey: key) as? [Double], values.count == 4,
+              values.allSatisfy(\.isFinite), values[2] > 0, values[3] > 0 else {
+            return nil
+        }
+        return DisplayRect(x: values[0], y: values[1], width: values[2], height: values[3])
+    }
+
+    private func writeOptionalRect(_ rect: DisplayRect?, forKey key: String) {
+        if let rect {
+            defaults.set([rect.x, rect.y, rect.width, rect.height], forKey: key)
         } else {
             defaults.removeObject(forKey: key)
         }

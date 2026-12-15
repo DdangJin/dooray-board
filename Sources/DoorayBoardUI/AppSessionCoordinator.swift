@@ -155,6 +155,9 @@ public final class AppSessionCoordinator {
         overlayCoordinator.onPromptCustomDisplay = { [weak self] in
             self?.onPromptCustomDisplay?()
         }
+        overlayCoordinator.onBoardWindowFrameCommitted = { [weak self] frame, movedToDisplay in
+            self?.commitBoardWindowFrame(frame, movedToDisplay: movedToDisplay)
+        }
         overlayCoordinator.onOpenSettingsMenu = { [weak self] anchor in
             self?.onOpenSettingsMenu?(anchor)
         }
@@ -1147,6 +1150,35 @@ public final class AppSessionCoordinator {
         settingsStore.update { $0.bannerPosition = pos }
         overlayCoordinator.refreshAppearance()
         logger?.log("[app] toastPosition = \(pos.rawValue)")
+    }
+
+    public func selectBoardPlacement(_ placement: BoardPlacement) {
+        settingsStore.update { $0.boardPlacement = placement }
+        overlayCoordinator.relayoutIfNeeded()
+        logger?.log("[app] boardPlacement = \(placement.rawValue)")
+    }
+
+    public func toggleBoardWindowAlwaysOnTop() {
+        let updated = settingsStore.update { $0.boardWindowAlwaysOnTop.toggle() }
+        overlayCoordinator.relayoutIfNeeded()
+        logger?.log("[app] boardWindowAlwaysOnTop = \(updated.boardWindowAlwaysOnTop)")
+    }
+
+    /// Saves the window-mode frame; when the user dragged the board onto another monitor, that monitor
+    /// becomes the target display so banners and display menus follow the window.
+    public func commitBoardWindowFrame(_ frame: DisplayRect, movedToDisplay: DisplayDescriptor?) {
+        settingsStore.update { settings in
+            settings.boardWindowFrame = frame
+            if let movedToDisplay {
+                settings.targetDisplayName = movedToDisplay.name
+                settings.targetDisplayId = movedToDisplay.displayId
+                settings.cliDisplayOverride = nil
+            }
+        }
+        guard let movedToDisplay else { return }
+        overlayCoordinator.relayoutIfNeeded()
+        onStatusIconNeedsUpdate?()
+        logger?.log("[app] board window moved; targetDisplayName = \(movedToDisplay.name) (id=\(movedToDisplay.displayId))")
     }
 
     public func applyDisplaySelection(_ name: String, displayId: UInt32? = nil) {
