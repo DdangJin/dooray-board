@@ -860,16 +860,28 @@ public enum ChannelTitleMatcher {
         return (String(title[closeBracket.upperBound...]), true)
     }
 
+    /// The topic is whitespace-collapsed to one line (a thread title may carry the whole multi-line root
+    /// message); the parent stays as written because it is also used to match stored room titles.
     public static func splitThreadTitle(_ title: String) -> (parentRoom: String, threadTopic: String)? {
         guard let pipeRange = title.range(of: " | ") else { return nil }
         let parent = String(title[..<pipeRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !parent.isEmpty else { return nil }
-        let rawTopic = String(title[pipeRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        return (parentRoom: parent, threadTopic: rawTopic.isEmpty ? "글타래" : rawTopic)
+        let topic = collapseWhitespace(String(title[pipeRange.upperBound...]))
+        return (parentRoom: parent, threadTopic: topic.isEmpty ? "글타래" : topic)
     }
 
     public static func parentRoomTitle(fromThreadTitle title: String) -> String? {
         splitThreadTitle(title)?.parentRoom
+    }
+
+    /// Single-line form of a room or thread title for labels, menus, VoiceOver and copy headers; with
+    /// `hidingThreadTopic` a thread shows only its parent room (privacy mode). Never a storage or lookup key:
+    /// hidden/muted/VIP title sets and title→channelId caches keep the raw title.
+    public static func displayTitle(_ title: String, hidingThreadTopic: Bool = false) -> String {
+        if hidingThreadTopic, let parent = parentRoomTitle(fromThreadTitle: title) {
+            return collapseWhitespace(parent)
+        }
+        return collapseWhitespace(title)
     }
 
     /// True if `candidateTitle` matches `targetTitle` directly, OR `targetTitle` is a non-thread room
@@ -900,10 +912,9 @@ public enum ChannelTitleMatcher {
         let aIsShorter = topicA.count <= topicB.count
         let (shortTopic, longTopic) = aIsShorter ? (topicA, topicB) : (topicB, topicA)
         let shortRawTitle = aIsShorter ? lhs : rhs
-        let shortRawTopic = aIsShorter ? threadA.threadTopic : threadB.threadTopic
         // A complete topic that merely prefixes a longer sibling topic is a different thread; only a side
         // with truncation evidence (thread-feed snippet length, or the OS title cut) may prefix-match.
-        let snippetLength = collapseWhitespace(shortRawTopic).count
+        let snippetLength = (aIsShorter ? threadA.threadTopic : threadB.threadTopic).count
         let isFeedSnippet = snippetLength == threadFeedTopicSnippetLength
             || snippetLength == threadFeedTopicSnippetLength - 1
         let isOSCut = shortRawTitle.utf16.count >= osTruncatedTitleUTF16Length

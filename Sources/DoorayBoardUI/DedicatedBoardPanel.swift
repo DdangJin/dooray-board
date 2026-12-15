@@ -1641,9 +1641,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public func buildBotTickerMenu(for botCards: [ChannelCard]) -> NSMenu {
         let menu = NSMenu()
         for card in botCards {
-            let displayTitle = settings.privacyModeEnabled
-                ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: card.title) ?? card.title)
-                : card.title
+            let displayTitle = ChannelTitleMatcher.displayTitle(card.title, hidingThreadTopic: settings.privacyModeEnabled)
             let snippet: String
             if settings.privacyModeEnabled {
                 snippet = ""
@@ -1669,9 +1667,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         let manageRoot = NSMenuItem(title: "개별 관리 (고정 · 링크 · 숨기기 · 닫기)", action: nil, keyEquivalent: "")
         let manageSub = NSMenu()
         for card in botCards {
-            let displayTitle = settings.privacyModeEnabled
-                ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: card.title) ?? card.title)
-                : card.title
+            let displayTitle = ChannelTitleMatcher.displayTitle(card.title, hidingThreadTopic: settings.privacyModeEnabled)
             let subRoot = NSMenuItem(title: "[\(displayTitle)] (\(card.messages.count)건)", action: nil, keyEquivalent: "")
             let sub = NSMenu()
 
@@ -1947,9 +1943,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             onDismiss: { [weak self] in
                 guard let self else { return }
                 let currentTitle = self.snapshot.cards.first(where: { $0.id == cardId })?.title ?? roomTitle
-                let toastTitle = self.settings.privacyModeEnabled
-                    ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: currentTitle) ?? currentTitle)
-                    : currentTitle
+                let toastTitle = ChannelTitleMatcher.displayTitle(currentTitle, hidingThreadTopic: self.settings.privacyModeEnabled)
                 self.showUndoToast(
                     message: "'\(toastTitle)' 확인 처리했습니다",
                     buttonToolTip: "방금 확인 처리한 카드 복원"
@@ -1959,9 +1953,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             onMute: { [weak self] in
                 guard let self else { return }
                 let currentTitle = self.snapshot.cards.first(where: { $0.id == cardId })?.title ?? roomTitle
-                let toastTitle = self.settings.privacyModeEnabled
-                    ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: currentTitle) ?? currentTitle)
-                    : currentTitle
+                let toastTitle = ChannelTitleMatcher.displayTitle(currentTitle, hidingThreadTopic: self.settings.privacyModeEnabled)
                 self.showUndoToast(
                     message: "'\(toastTitle)' 숨김 처리했습니다",
                     buttonToolTip: "숨김 해제하고 대화방 다시 표시",
@@ -1975,9 +1967,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             onMuteTemporarily: { [weak self] duration in
                 guard let self else { return }
                 let currentTitle = self.snapshot.cards.first(where: { $0.id == cardId })?.title ?? roomTitle
-                let toastTitle = self.settings.privacyModeEnabled
-                    ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: currentTitle) ?? currentTitle)
-                    : currentTitle
+                let toastTitle = ChannelTitleMatcher.displayTitle(currentTitle, hidingThreadTopic: self.settings.privacyModeEnabled)
                 self.showUndoToast(
                     message: "'\(toastTitle)' 일시 알림 끄기 적용됨",
                     buttonToolTip: "일시 알림 끄기 해제",
@@ -1999,9 +1989,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             onSnooze: { [weak self] duration in
                 guard let self else { return }
                 let currentTitle = self.snapshot.cards.first(where: { $0.id == cardId })?.title ?? roomTitle
-                let toastTitle = self.settings.privacyModeEnabled
-                    ? (ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: currentTitle) ?? currentTitle)
-                    : currentTitle
+                let toastTitle = ChannelTitleMatcher.displayTitle(currentTitle, hidingThreadTopic: self.settings.privacyModeEnabled)
                 let now = self.nowProvider()
                 let wakeAt = now.addingTimeInterval(max(60, duration))
                 let wakeText = BoardFormatters.formatWakeTime(wakeAt, relativeTo: now, calendar: self.calendar)
