@@ -61,6 +61,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public var activeBannerCount: Int { activeBanners.count }
     public var boardPanelForTesting: DedicatedBoardPanel? { boardPanel }
     public var activeBannerPanelsForTesting: [BannerPanel] { activeBanners }
+    public private(set) var bannerReassertCountForTesting: Int = 0
 
     public init(
         displaysProvider: (@MainActor () -> [DisplayDescriptor])? = nil,
@@ -199,6 +200,14 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         renderBoardIfEligible(latestSnapshot)
     }
 
+    public func bringBannersToFrontIfNeeded() {
+        guard !isScreenLocked, !latestSnapshot.isScreenLocked, !activeBanners.isEmpty else { return }
+        bannerReassertCountForTesting += 1
+        for panel in activeBanners {
+            panel.ensureAlwaysOnTop()
+        }
+    }
+
     public func relayoutIfNeeded() {
         if settingsProvider().displayMode == .dedicatedBoard {
             renderBoardIfEligible(latestSnapshot)
@@ -231,6 +240,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         }
         for panel in activeBanners {
             panel.syncHoverFromCursor()
+            panel.ensureAlwaysOnTop()
         }
     }
 
@@ -360,6 +370,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         if let existingPanel = activeBanners.first(where: { $0.notification.id == notification.id }) {
             existingPanel.update(with: notification, settings: settings)
             relayoutIfNeeded()
+            existingPanel.ensureAlwaysOnTop()
             existingPanel.scheduleDismiss(after: settings.toastDuration)
             return
         }

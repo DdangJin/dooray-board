@@ -480,6 +480,10 @@ public final class AppSessionCoordinator {
         overlayCoordinator.refreshClock()
     }
 
+    public func handleExternalWindowActivationOrSpaceChange() {
+        overlayCoordinator.bringBannersToFrontIfNeeded()
+    }
+
     public func handleLowPowerModeChanged(_ isLowPower: Bool) {
         watcher.setLowPowerMode(isLowPower)
         doorayLogWatcher.setLowPowerMode(isLowPower)

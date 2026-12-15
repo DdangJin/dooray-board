@@ -55,6 +55,7 @@ open class NonActivatingOverlayPanel: NSPanel {
         self.appearance = NSAppearance(named: .darkAqua)
         self.isFloatingPanel = true
         self.hidesOnDeactivate = false
+        self.canHide = false
         self.isOpaque = false
         self.backgroundColor = .clear
         self.hasShadow = false

@@ -41,6 +41,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var unlockObserver: NSObjectProtocol?
     private var sessionResignObserver: NSObjectProtocol?
     private var sessionBecomeObserver: NSObjectProtocol?
+    private var activeAppObserver: NSObjectProtocol?
+    private var activeSpaceObserver: NSObjectProtocol?
     private var accessibilityObserver: NSObjectProtocol?
     private var powerObserver: NSObjectProtocol?
     private var thermalObserver: NSObjectProtocol?
@@ -327,6 +329,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if let unlockObserver { DistributedNotificationCenter.default().removeObserver(unlockObserver) }
         if let sessionResignObserver { NSWorkspace.shared.notificationCenter.removeObserver(sessionResignObserver) }
         if let sessionBecomeObserver { NSWorkspace.shared.notificationCenter.removeObserver(sessionBecomeObserver) }
+        if let activeAppObserver { NSWorkspace.shared.notificationCenter.removeObserver(activeAppObserver) }
+        if let activeSpaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(activeSpaceObserver) }
         if let accessibilityObserver { NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver) }
         if let powerObserver { NotificationCenter.default.removeObserver(powerObserver) }
         if let thermalObserver { NotificationCenter.default.removeObserver(thermalObserver) }
@@ -470,6 +474,26 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.sessionCoordinator.handleScreenUnlocked()
+            }
+        }
+
+        activeAppObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.sessionCoordinator.handleExternalWindowActivationOrSpaceChange()
+            }
+        }
+
+        activeSpaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.sessionCoordinator.handleExternalWindowActivationOrSpaceChange()
             }
         }
 

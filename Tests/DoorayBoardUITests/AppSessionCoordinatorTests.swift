@@ -1417,4 +1417,36 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.engine.snapshot.cards.first?.channelId, "thread-9001")
         XCTAssertEqual(h.engine.snapshot.cards.first?.messages.first?.sender, "박리드")
     }
+
+    func testExternalWindowActivationOrSpaceChangeReassertsActiveBannersOnly() throws {
+        let settings = SettingsSnapshot(
+            displayMode: .banner,
+            targetDisplayName: "Offscreen Display",
+            targetDisplayId: 1
+        )
+        let h = makeHarness(initialSettings: settings)
+        defer { h.overlay.stop() }
+
+        // No active banners -> no-op
+        h.coordinator.handleExternalWindowActivationOrSpaceChange()
+        XCTAssertEqual(h.overlay.bannerReassertCountForTesting, 0)
+
+        let dm = NotificationClassifier.makeNotification(
+            recId: 101,
+            title: "이디자인",
+            subtitle: nil,
+            body: "배너 항상 위 테스트",
+            deliveredDate: h.clock.now(),
+            isTest: true,
+            channelId: "1001",
+            rule: settings.mentionRule
+        )
+        h.coordinator.handleWatcherEvent(.notifications([dm]))
+        let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        panel.level = .normal
+
+        h.coordinator.handleExternalWindowActivationOrSpaceChange()
+        XCTAssertEqual(h.overlay.bannerReassertCountForTesting, 1)
+        XCTAssertEqual(panel.level, BannerPanel.alwaysOnTopLevel)
+    }
 }

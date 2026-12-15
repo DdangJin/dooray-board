@@ -125,6 +125,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     public var onSnoozeRequested: ((BannerPanel) -> Void)?
 
     public static let cardWidth: CGFloat = 360
+    public static var alwaysOnTopLevel: NSWindow.Level {
+        NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1)
+    }
     private static let minCardHeight: CGFloat = 78
     private static let maxCardHeight: CGFloat = 224
 
@@ -156,7 +159,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         super.init(contentRect: NSRect(origin: .zero, size: self.cardSize))
 
         self.sharingType = settings.hideFromScreenSharing ? .none : .readOnly
-        self.level = .statusBar
+        self.level = Self.alwaysOnTopLevel
         self.hasShadow = true
         self.isMovable = false
         self.acceptsMouseMovedEvents = true
@@ -173,6 +176,15 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     public func updateSharingType(hideFromScreenSharing: Bool) {
         settings.hideFromScreenSharing = hideFromScreenSharing
         sharingType = hideFromScreenSharing ? .none : .readOnly
+    }
+
+    public func ensureAlwaysOnTop() {
+        guard !isClosing else { return }
+        let targetLevel = Self.alwaysOnTopLevel
+        if level != targetLevel {
+            level = targetLevel
+        }
+        showWithoutActivating()
     }
 
     public func updateSettings(_ newSettings: SettingsSnapshot, updateFrameImmediately: Bool = true) {

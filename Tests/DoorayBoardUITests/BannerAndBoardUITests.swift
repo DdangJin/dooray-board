@@ -275,7 +275,7 @@ final class BannerAndBoardUITests: XCTestCase {
     }
 
     // PARITY_MATRIX §1.6 L458 + §2.2: OverlayCoordinator banner wake, bottomRight upward stacking, screen lock, sharingType
-    func testOverlayCoordinatorBannerWakeAndScreenLockAndSharingType() {
+    func testOverlayCoordinatorBannerWakeAndScreenLockAndSharingType() throws {
         let now = Date()
         var bannerSettings = SettingsSnapshot(
             displayMode: .banner,
@@ -325,8 +325,17 @@ final class BannerAndBoardUITests: XCTestCase {
         coordinator.apply([.showBanner(wokenNotif), .playHighPrioritySound])
         XCTAssertEqual(coordinator.activeBannerCount, 1)
         XCTAssertEqual(playedSound, 1)
-        XCTAssertEqual(coordinator.activeBannerPanelsForTesting.first?.level, .statusBar)
-        XCTAssertEqual(coordinator.activeBannerPanelsForTesting.first?.sharingType, NSWindow.SharingType.none)
+        let firstBanner = try XCTUnwrap(coordinator.activeBannerPanelsForTesting.first)
+        XCTAssertEqual(firstBanner.level, BannerPanel.alwaysOnTopLevel)
+        XCTAssertGreaterThan(firstBanner.level.rawValue, NSWindow.Level.statusBar.rawValue)
+        XCTAssertLessThan(firstBanner.level.rawValue, Int(CGWindowLevelForKey(.statusWindow)) + 2)
+        XCTAssertFalse(firstBanner.canHide)
+        XCTAssertFalse(firstBanner.hidesOnDeactivate)
+        XCTAssertFalse(firstBanner.canBecomeKey)
+        XCTAssertFalse(firstBanner.canBecomeMain)
+        XCTAssertTrue(firstBanner.collectionBehavior.contains(.canJoinAllSpaces))
+        XCTAssertTrue(firstBanner.collectionBehavior.contains(.fullScreenAuxiliary))
+        XCTAssertEqual(firstBanner.sharingType, NSWindow.SharingType.none)
 
         coordinator.apply([.showBanner(secondNotif)])
         XCTAssertEqual(coordinator.activeBannerCount, 2)
@@ -353,6 +362,52 @@ final class BannerAndBoardUITests: XCTestCase {
 
         coordinator.apply([.executeActivation(.activateMessenger)])
         XCTAssertEqual(executedActions, [.activateMessenger])
+    }
+
+    func testOverlayCoordinatorBringBannersToFrontIfNeededRestoresLevelAndSkipsWhenLockedOrEmpty() throws {
+        let now = Date()
+        let bannerSettings = SettingsSnapshot(displayMode: .banner, bannerPosition: .topRight)
+        let screenDescriptor = DisplayDescriptor(
+            displayId: 1,
+            name: "TestDisplay",
+            frame: DisplayRect(x: -5000, y: -5000, width: 1280, height: 800),
+            visibleFrame: DisplayRect(x: -5000, y: -5000, width: 1280, height: 775),
+            isPrimary: true
+        )
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { [screenDescriptor] },
+            settingsProvider: { bannerSettings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) }
+        )
+        defer { coordinator.stop() }
+
+        // No-op when there are no active banners
+        coordinator.bringBannersToFrontIfNeeded()
+        XCTAssertEqual(coordinator.bannerReassertCountForTesting, 0)
+
+        let notif = DoorayNotification(
+            recId: 51,
+            title: "기획팀",
+            subtitle: nil,
+            body: "항상 위 확인",
+            priority: .dm,
+            deliveredDate: now,
+            isTest: true,
+            channelId: "3051"
+        )
+        coordinator.apply([.showBanner(notif)])
+        let banner = try XCTUnwrap(coordinator.activeBannerPanelsForTesting.first)
+        banner.level = .normal
+        XCTAssertEqual(banner.level, .normal)
+
+        coordinator.bringBannersToFrontIfNeeded()
+        XCTAssertEqual(coordinator.bannerReassertCountForTesting, 1)
+        XCTAssertEqual(banner.level, BannerPanel.alwaysOnTopLevel)
+
+        // Screen lock clears banners and suppresses bringBannersToFrontIfNeeded
+        coordinator.setScreenLocked(true)
+        coordinator.bringBannersToFrontIfNeeded()
+        XCTAssertEqual(coordinator.bannerReassertCountForTesting, 1)
     }
 
     // §2.2: BoardCardView action button bounds guard before onActivate + snooze options provider + attachment click
