@@ -41,6 +41,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     private var currentWakeTimeNow: Date = Date()
     private var currentCalendar: Calendar = .autoupdatingCurrent
     private var currentPrivacyModeEnabled = false
+    private var isPausedCurrently = false
     private var lastReduceTransparency: Bool?
     private let motionInputProvider: @MainActor () -> AccessibilityMotionInput
 
@@ -49,6 +50,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     public var isPausedPillVisible: Bool { !pausedPill.isHidden }
     public var isHeaderClockHiddenForTesting: Bool { headerClockLabel.isHidden }
     public var statusTextForTesting: String { statusPillLabel.stringValue }
+    public var pauseButtonForTesting: PillActionButton { pauseButton }
     public var filterCycleButtonHasActiveTintForTesting: Bool { filterCycleButton.hasAccentTintForTesting }
     public var filterCycleButtonForTesting: PillActionButton { filterCycleButton }
     public var hideBoardButtonForTesting: PillActionButton { hideBoardButton }
@@ -165,7 +167,9 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             toolTip: "알림 일시정지 (⌃⌥⌘P)",
             onTap: { [weak self] in
                 guard let self else { return }
-                if self.onPauseDuration != nil {
+                if self.isPausedCurrently {
+                    self.onTogglePause?()
+                } else if self.onPauseDuration != nil {
                     let menu = self.buildPauseMenu()
                     menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: self.pauseButton)
                     self.pauseButton.syncHoverFromCursor()
@@ -494,7 +498,15 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         }
 
         let isPausedNow = settings.isEffectivelyPaused(at: now, calendar: calendar)
-        pauseButton.isHidden = isPausedNow
+        self.isPausedCurrently = isPausedNow
+        pauseButton.isHidden = false
+        let autoQuietForPauseBtn = settings.isQuietHoursActive(at: now, calendar: calendar)
+            || settings.isFocusSyncPauseActive(at: now)
+        pauseButton.setLeadingSymbol(isPausedNow ? "play.fill" : "pause.fill", animated: false)
+        pauseButton.setAccentTint(isPausedNow ? .systemOrange : nil)
+        pauseButton.toolTip = isPausedNow
+            ? (autoQuietForPauseBtn ? "일시정지됨 — 클릭하여 1시간 동안 알림 재개 (⌃⌥⌘P)" : "일시정지됨 — 클릭하여 알림 재개 (⌃⌥⌘P)")
+            : "알림 일시정지 (⌃⌥⌘P)"
         let filterHint: String = switch settings.filterMode {
         case .priorityAll: "현재 전체 표시 — 클릭하여 사람 대화만 보기"
         case .humanOnly: "현재 사람 대화만 — 클릭하여 DM·멘션만 보기"

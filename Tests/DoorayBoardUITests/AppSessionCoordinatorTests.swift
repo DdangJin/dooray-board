@@ -1468,12 +1468,26 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.settings.load().filterMode, .humanOnly)
         XCTAssertTrue(header.filterCycleButtonForTesting.hasAccentTintForTesting)
 
-        // 5. unmuteAllRooms updates rendered header settings badge immediately
+        // 5. Pause stays in-place on header button (switches to play.fill + accent tint, and tapping resumes)
+        XCTAssertFalse(header.pauseButtonForTesting.isHidden)
+        XCTAssertEqual(header.pauseButtonForTesting.leadingSymbolNameForTesting, "pause.fill")
+        XCTAssertFalse(header.pauseButtonForTesting.hasAccentTintForTesting)
+        h.coordinator.togglePause()
+        XCTAssertTrue(h.settings.load().isPaused)
+        XCTAssertFalse(header.pauseButtonForTesting.isHidden)
+        XCTAssertEqual(header.pauseButtonForTesting.leadingSymbolNameForTesting, "play.fill")
+        XCTAssertTrue(header.pauseButtonForTesting.hasAccentTintForTesting)
+        _ = header.pauseButtonForTesting.accessibilityPerformPress()
+        XCTAssertFalse(h.settings.load().isPaused)
+        XCTAssertEqual(header.pauseButtonForTesting.leadingSymbolNameForTesting, "pause.fill")
+        XCTAssertFalse(header.pauseButtonForTesting.hasAccentTintForTesting)
+
+        // 6. unmuteAllRooms updates rendered header settings badge immediately
         h.coordinator.unmuteAllRooms()
         XCTAssertTrue(h.settings.load().hiddenChannelTitles.isEmpty)
         XCTAssertEqual(header.settingsButtonTitleForTesting, "설정")
 
-        // 6. Clicking eye.slash hide-board button hides the dedicated board panel end-to-end
+        // 7. Clicking eye.slash hide-board button hides the dedicated board panel end-to-end
         _ = header.hideBoardButtonForTesting.accessibilityPerformPress()
         XCTAssertTrue(h.settings.load().isBoardHidden)
         XCTAssertNil(h.overlay.boardPanelForTesting)

@@ -114,7 +114,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private let customQuietEndMinutePopup = NSPopUpButton()
     private let customQuietWeekdaysCheckbox = NSButton(checkboxWithTitle: "평일(월~금)만 적용", target: nil, action: nil)
     private var customQuietRowView: NSView?
-    private let focusSyncCheckbox = NSButton(checkboxWithTitle: "macOS 집중 모드 연동 (방해 금지 시 보드 일시 중지)", target: nil, action: nil)
+    private let focusSyncCheckbox = NSButton(checkboxWithTitle: "macOS 집중 모드 연동 (방해 금지 시 알림 일시 중지)", target: nil, action: nil)
 
     // Tab 1 controls ("화면 · 보드")
     private let displayModePopup = NSPopUpButton()
@@ -136,10 +136,10 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private var pendingFontScalePercent: Int?
     private static let fontScaleDragDebounce: TimeInterval = 0.15
     private let backdropOpacityPopup = NSPopUpButton()
-    private let dimStandbyCheckbox = NSButton(checkboxWithTitle: "대기 화면 어둡게 (눈부심 방지)", target: nil, action: nil)
+    private let dimStandbyCheckbox = NSButton(checkboxWithTitle: "대기 화면 어둡게 (보드 전용 · 눈부심 방지)", target: nil, action: nil)
     private let durationPopup = NSPopUpButton()
     private let bannerPositionPopup = NSPopUpButton()
-    private let hideFromScreenSharingCheckbox = NSButton(checkboxWithTitle: "화면 공유·녹화에서 보드 숨기기", target: nil, action: nil)
+    private let hideFromScreenSharingCheckbox = NSButton(checkboxWithTitle: "화면 공유·녹화에서 알림 숨기기", target: nil, action: nil)
     private let privacyModeCheckbox = NSButton(checkboxWithTitle: "프라이버시 모드 (메시지 내용 가리기)", target: nil, action: nil)
 
     public var privacyModeCheckboxForTesting: NSButton { privacyModeCheckbox }
@@ -321,20 +321,20 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         if let opacityIdx = BackdropOpacityOption.allCases.firstIndex(of: s.backdropOpacity) {
             backdropOpacityPopup.selectItem(at: opacityIdx)
         }
-        backdropOpacityPopup.isEnabled = s.displayMode == .dedicatedBoard
+        backdropOpacityPopup.isEnabled = true
         dimStandbyCheckbox.state = s.dimStandbyMode ? .on : .off
-        dimStandbyCheckbox.isEnabled = s.displayMode == .dedicatedBoard
+        dimStandbyCheckbox.isEnabled = true
 
         let closestDurationIdx = durationValues.enumerated().min(by: {
             abs($0.element - s.toastDuration) < abs($1.element - s.toastDuration)
         })?.offset ?? 1
         durationPopup.selectItem(at: closestDurationIdx)
-        durationPopup.isEnabled = s.displayMode == .banner
+        durationPopup.isEnabled = true
 
         if let posIdx = BannerPosition.allCases.firstIndex(of: s.bannerPosition) {
             bannerPositionPopup.selectItem(at: posIdx)
         }
-        bannerPositionPopup.isEnabled = s.displayMode == .banner
+        bannerPositionPopup.isEnabled = true
         hideFromScreenSharingCheckbox.state = s.hideFromScreenSharing ? .on : .off
         privacyModeCheckbox.state = s.privacyModeEnabled ? .on : .off
 
@@ -441,6 +441,14 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
 
     public var isBackdropOpacityEnabledForTesting: Bool {
         backdropOpacityPopup.isEnabled
+    }
+
+    public var isDurationPopupEnabledForTesting: Bool {
+        durationPopup.isEnabled
+    }
+
+    public var isBannerPositionPopupEnabledForTesting: Bool {
+        bannerPositionPopup.isEnabled
     }
 
     public var isAISummaryCheckboxEnabledForTesting: Bool {
@@ -1001,9 +1009,9 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         stack.addArrangedSubview(makeIndentedRow(boardWindowResetButton))
 
         addDivider(to: stack)
-        stack.addArrangedSubview(makeSectionHeader("보드 외관"))
+        stack.addArrangedSubview(makeSectionHeader("표시 외관"))
 
-        stack.addArrangedSubview(makeLabeledRow(label: "보드 글자 크기", control: makeFontScaleControl()))
+        stack.addArrangedSubview(makeLabeledRow(label: "글자 크기", control: makeFontScaleControl()))
 
         backdropOpacityPopup.removeAllItems()
         for option in BackdropOpacityOption.allCases {
@@ -1011,7 +1019,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         }
         backdropOpacityPopup.target = self
         backdropOpacityPopup.action = #selector(backdropOpacityChanged(_:))
-        stack.addArrangedSubview(makeLabeledRow(label: "보드 배경 투명도", control: backdropOpacityPopup))
+        stack.addArrangedSubview(makeLabeledRow(label: "보드 배경 투명도 (보드 전용)", control: backdropOpacityPopup))
 
         dimStandbyCheckbox.target = self
         dimStandbyCheckbox.action = #selector(dimStandbyToggled)
@@ -1034,7 +1042,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         }
         bannerPositionPopup.target = self
         bannerPositionPopup.action = #selector(bannerPositionChanged(_:))
-        stack.addArrangedSubview(makeLabeledRow(label: "배너 표시 위치", control: bannerPositionPopup))
+        stack.addArrangedSubview(makeLabeledRow(label: "배너 표시 위치 (배너 전용)", control: bannerPositionPopup))
 
         hideFromScreenSharingCheckbox.target = self
         hideFromScreenSharingCheckbox.action = #selector(hideFromScreenSharingToggled)
@@ -1051,7 +1059,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private func buildHiddenRoomsTab() -> NSView {
         let container = NSView()
 
-        let intro = NSTextField(wrappingLabelWithString: "숨긴 대화방은 알림 보드에서 카드로 표시되지 않습니다. 이름을 직접 추가하거나 일시/영구 숨김을 관리할 수 있습니다.")
+        let intro = NSTextField(wrappingLabelWithString: "숨긴 대화방은 보드와 배너에 표시되지 않습니다. 이름을 직접 추가하거나 일시/영구 숨김을 관리할 수 있습니다.")
         intro.font = NSFont.systemFont(ofSize: 12, weight: .regular)
         intro.textColor = .secondaryLabelColor
         intro.preferredMaxLayoutWidth = 500
@@ -1165,7 +1173,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         globalHotKeysCheckbox.action = #selector(globalHotKeysToggled)
         stack.addArrangedSubview(makeCheckboxRow(globalHotKeysCheckbox))
 
-        let hotkeyHelp = NSTextField(wrappingLabelWithString: "⌃⌥⌘B 보드 숨김 · ⌃⌥⌘P 일시정지 · ⌃⌥⌘C 알림 지우기 · ⌃⌥⌘Z 다시 보기 · ⌃⌥⌘O 중요 이동")
+        let hotkeyHelp = NSTextField(wrappingLabelWithString: "⌃⌥⌘B 보드 표시/숨김 · ⌃⌥⌘P 일시정지 · ⌃⌥⌘C 알림 지우기 · ⌃⌥⌘Z 다시 보기 · ⌃⌥⌘O 중요 이동")
         hotkeyHelp.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         hotkeyHelp.textColor = .secondaryLabelColor
         hotkeyHelp.preferredMaxLayoutWidth = 500

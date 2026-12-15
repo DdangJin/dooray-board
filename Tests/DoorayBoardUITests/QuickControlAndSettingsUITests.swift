@@ -464,8 +464,22 @@ final class QuickControlAndSettingsUITests: XCTestCase {
 
         XCTAssertEqual(controller.isDurationValuesForTesting, [4.0, 6.0, 10.0, 0.0])
         XCTAssertFalse(controller.isAISummaryCheckboxEnabledForTesting)
-        XCTAssertFalse(controller.isBackdropOpacityEnabledForTesting)
+        // Mode-specific display options remain enabled for pre-configuration regardless of active mode
+        XCTAssertTrue(controller.isBackdropOpacityEnabledForTesting)
+        XCTAssertTrue(controller.isDurationPopupEnabledForTesting)
+        XCTAssertTrue(controller.isBannerPositionPopupEnabledForTesting)
         XCTAssertEqual(controller.hiddenRoomRowTitlesForTesting, ["가방", "나방"])
+
+        let tab0Texts = collectSubviews(ofType: NSTextField.self, in: controller.tabViewForTesting.tabViewItem(at: 0).view!).map(\.stringValue)
+        let tab0Buttons = collectSubviews(ofType: NSButton.self, in: controller.tabViewForTesting.tabViewItem(at: 0).view!).map(\.title)
+        XCTAssertTrue(tab0Buttons.contains("macOS 집중 모드 연동 (방해 금지 시 알림 일시 중지)"))
+        _ = tab0Texts
+
+        let tab1View = controller.tabViewForTesting.tabViewItem(at: 1).view!
+        let tab1Texts = collectSubviews(ofType: NSTextField.self, in: tab1View).map(\.stringValue)
+        let tab1Buttons = collectSubviews(ofType: NSButton.self, in: tab1View).map(\.title)
+        XCTAssertTrue(tab1Texts.contains("글자 크기"))
+        XCTAssertTrue(tab1Buttons.contains("화면 공유·녹화에서 알림 숨기기"))
 
         controller.setRoomsSearchQueryForTesting("나")
         XCTAssertEqual(controller.hiddenRoomRowTitlesForTesting, ["나방"])
