@@ -36,12 +36,47 @@ struct DoorayBoardScreenshotsMain {
         exit(exitCode)
     }
 
+    private struct RenderFailure: Error, CustomStringConvertible {
+        let path: String
+        let reason: String
+
+        var description: String { "\(path): \(reason)" }
+    }
+
     private static func renderAll(to outputDir: String) -> Int32 {
         NSApplication.shared.setActivationPolicy(.prohibited)
 
-        let fm = FileManager.default
-        try? fm.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
+        do {
+            try createOutputDirectory(outputDir)
+            try renderScreenshots(to: outputDir)
+        } catch {
+            fputs("Error: \(error)\n", stderr)
+            return 1
+        }
+        print("Rendered 5 screenshots cleanly to \(outputDir)")
+        return 0
+    }
 
+    private static func createOutputDirectory(_ path: String) throws {
+        do {
+            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        } catch {
+            throw RenderFailure(path: path, reason: "could not create directory: \(error.localizedDescription)")
+        }
+    }
+
+    private static func writePNG(_ bitmap: NSBitmapImageRep, to path: String) throws {
+        guard let png = bitmap.representation(using: .png, properties: [:]) else {
+            throw RenderFailure(path: path, reason: "could not encode PNG")
+        }
+        do {
+            try png.write(to: URL(fileURLWithPath: path))
+        } catch {
+            throw RenderFailure(path: path, reason: "could not write PNG: \(error.localizedDescription)")
+        }
+    }
+
+    private static func renderScreenshots(to outputDir: String) throws {
         var kstCalendar = Calendar(identifier: .gregorian)
         kstCalendar.timeZone = TimeZone(secondsFromGMT: 9 * 3600) ?? .current
         let now = kstCalendar.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 10, minute: 13, second: 0))
@@ -116,39 +151,44 @@ struct DoorayBoardScreenshotsMain {
                 ),
             ]
         )
+        let boardThread = ThreadIdentity(channelId: "103", parentRoom: "백엔드 개발팀", topic: "아키텍처 논의")
+        let boardThreadTitle = "\(boardThread.parentRoom) | \(boardThread.topic)"
         let multiGroupThread = ChannelCard(
-            channelId: "103",
-            title: "백엔드 아키텍처 논의",
+            channelId: boardThread.channelId,
+            title: boardThreadTitle,
             messages: [
                 NotificationClassifier.makeNotification(
                     recId: 105,
-                    title: "백엔드 아키텍처 논의",
+                    title: boardThreadTitle,
                     subtitle: nil,
                     body: "정서버: p99 레이턴시 18ms -> 7ms 로 안정화 확인됐습니다.",
                     deliveredDate: now.addingTimeInterval(-420),
                     isTest: false,
-                    channelId: "103",
-                    rule: rule
+                    channelId: boardThread.channelId,
+                    rule: rule,
+                    thread: boardThread
                 ),
                 NotificationClassifier.makeNotification(
                     recId: 104,
-                    title: "백엔드 아키텍처 논의",
+                    title: boardThreadTitle,
                     subtitle: nil,
                     body: "최인프라: 캐시 워밍업 배치 14:20에 자동 실행 예약했습니다.",
                     deliveredDate: now.addingTimeInterval(-780),
                     isTest: false,
-                    channelId: "103",
-                    rule: rule
+                    channelId: boardThread.channelId,
+                    rule: rule,
+                    thread: boardThread
                 ),
                 NotificationClassifier.makeNotification(
                     recId: 1030,
-                    title: "백엔드 아키텍처 논의",
+                    title: boardThreadTitle,
                     subtitle: nil,
                     body: "김개발: Redis 커넥션 풀 상한 64로 조정 반영했습니다.",
                     deliveredDate: now.addingTimeInterval(-1020),
                     isTest: false,
-                    channelId: "103",
-                    rule: rule
+                    channelId: boardThread.channelId,
+                    rule: rule,
+                    thread: boardThread
                 ),
             ],
             summaryText: "p99 7ms 안정화 확인 및 14:20 캐시 워밍업 배치 예약 공유",
@@ -156,7 +196,7 @@ struct DoorayBoardScreenshotsMain {
         )
         var coalescedMonitorMsg = NotificationClassifier.makeNotification(
             recId: 103,
-            title: "주간 기술 공유회",
+            title: "개발팀 | 운영",
             subtitle: nil,
             body: "한QA: 내일 오전 스터디 발표 자료 링크 공유드립니다.",
             deliveredDate: now.addingTimeInterval(-4200),
@@ -167,7 +207,7 @@ struct DoorayBoardScreenshotsMain {
         coalescedMonitorMsg.repeatCount = 2
         let multiDecayed = ChannelCard(
             channelId: "104",
-            title: "주간 기술 공유회",
+            title: "개발팀 | 운영",
             messages: [coalescedMonitorMsg]
         )
         let botNews = ChannelCard(
@@ -219,7 +259,7 @@ struct DoorayBoardScreenshotsMain {
             dailyHandledCount: 14,
             lastHandledAt: now
         )
-        renderBoardPNG(
+        try renderBoardPNG(
             size: boardSize,
             snapshot: multiSnapshot,
             settings: settings,
@@ -299,7 +339,7 @@ struct DoorayBoardScreenshotsMain {
             watcherStatus: .watching(appId: 59, lastRecId: 114041),
             highlightedCardId: newsCard.id
         )
-        renderBoardPNG(
+        try renderBoardPNG(
             size: boardSize,
             snapshot: attachmentsSnapshot,
             settings: settings,
@@ -343,7 +383,7 @@ struct DoorayBoardScreenshotsMain {
             watcherStatus: .watching(appId: 59, lastRecId: 114041),
             highlightedCardId: heroCard.id
         )
-        renderBoardPNG(
+        try renderBoardPNG(
             size: boardSize,
             snapshot: heroSnapshot,
             settings: settings,
@@ -359,7 +399,7 @@ struct DoorayBoardScreenshotsMain {
             dailyHandledCount: 14,
             lastHandledAt: now
         )
-        renderBoardPNG(
+        try renderBoardPNG(
             size: boardSize,
             snapshot: standbySnapshot,
             settings: settings,
@@ -378,6 +418,18 @@ struct DoorayBoardScreenshotsMain {
             toastDuration: 6.0,
             bannerPosition: .topRight
         )
+        let bannerThread = ThreadIdentity(channelId: "402", parentRoom: "인프라운영방", topic: "장애 대응 체크리스트")
+        let threadNotification = NotificationClassifier.makeNotification(
+            recId: 402,
+            title: "\(bannerThread.parentRoom) | \(bannerThread.topic)",
+            subtitle: nil,
+            body: "이데브옵스: 전환 후 오류가 없는 것을 확인했습니다.",
+            deliveredDate: now.addingTimeInterval(-48),
+            isTest: false,
+            channelId: bannerThread.channelId,
+            rule: rule,
+            thread: bannerThread
+        )
         let bannerNotifications: [DoorayNotification] = [
             NotificationClassifier.makeNotification(
                 recId: 401,
@@ -390,48 +442,36 @@ struct DoorayBoardScreenshotsMain {
                 attachment: mentionAtt,
                 rule: rule
             ),
-            NotificationClassifier.makeNotification(
-                recId: 402,
-                title: "인프라운영방 | 장애 대응 체크리스트",
-                subtitle: nil,
-                body: "이데브옵스: 카나리 롤아웃 완료했고 에러율 0% 확인했습니다.",
-                deliveredDate: now.addingTimeInterval(-48),
-                isTest: false,
-                channelId: "402",
-                rule: rule
-            ),
+            threadNotification,
             NotificationClassifier.makeNotification(
                 recId: 403,
-                title: "이디자인",
+                title: "개발팀 | 운영",
                 subtitle: nil,
-                body: "오늘 오후 3시 디자인 리뷰 피그마 링크 공유드립니다!",
+                body: "서버 점검 일정을 공유드립니다.",
                 deliveredDate: now.addingTimeInterval(-110),
                 isTest: false,
                 channelId: "403",
                 rule: rule
             ),
         ]
-        renderBannerShowcasePNG(
+        var protectedBannerSettings = bannerSettings
+        protectedBannerSettings.privacyModeEnabled = true
+        try renderBannerShowcasePNG(
             size: NSSize(width: 1600, height: 900),
-            notifications: bannerNotifications,
-            settings: bannerSettings,
+            banners: bannerNotifications.map { ($0, bannerSettings) } + [(threadNotification, protectedBannerSettings)],
             now: now,
             calendar: kstCalendar,
             to: (outputDir as NSString).appendingPathComponent("banner-mode.png")
         )
-
-        print("Rendered 5 screenshots cleanly to \(outputDir)")
-        return 0
     }
 
     private static func renderBannerShowcasePNG(
         size: NSSize,
-        notifications: [DoorayNotification],
-        settings: SettingsSnapshot,
+        banners: [(notification: DoorayNotification, settings: SettingsSnapshot)],
         now: Date,
         calendar: Calendar,
         to outputPath: String
-    ) {
+    ) throws {
         let width = Int(size.width)
         let height = Int(size.height)
         guard let canvasRep = NSBitmapImageRep(
@@ -446,28 +486,27 @@ struct DoorayBoardScreenshotsMain {
             bytesPerRow: 0,
             bitsPerPixel: 0
         ) else {
-            return
+            throw RenderFailure(path: outputPath, reason: "could not allocate banner canvas")
         }
         canvasRep.size = size
 
-        var panels: [BannerPanel] = []
-        defer {
-            for panel in panels {
-                panel.close()
-            }
+        guard let ctx = NSGraphicsContext(bitmapImageRep: canvasRep) else {
+            throw RenderFailure(path: outputPath, reason: "could not create banner graphics context")
         }
-
-        NSGraphicsContext.saveGraphicsState()
-        if let ctx = NSGraphicsContext(bitmapImageRep: canvasRep) {
+        do {
+            NSGraphicsContext.saveGraphicsState()
+            defer { NSGraphicsContext.restoreGraphicsState() }
             NSGraphicsContext.current = ctx
             ctx.imageInterpolation = .high
 
-            let bgGrad = NSGradient(colors: [
+            guard let bgGrad = NSGradient(colors: [
                 NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.17, alpha: 1.0),
                 NSColor(calibratedRed: 0.11, green: 0.15, blue: 0.27, alpha: 1.0),
                 NSColor(calibratedRed: 0.08, green: 0.09, blue: 0.15, alpha: 1.0),
-            ])
-            bgGrad?.draw(in: NSRect(origin: .zero, size: size), angle: 32)
+            ]) else {
+                throw RenderFailure(path: outputPath, reason: "could not create banner background")
+            }
+            bgGrad.draw(in: NSRect(origin: .zero, size: size), angle: 32)
 
             // Mock desktop top menu bar (28pt height, AppKit coordinates y = size.height - 28)
             let menuBarH: CGFloat = 28
@@ -547,20 +586,24 @@ struct DoorayBoardScreenshotsMain {
             }
 
             var cursorTopY = size.height - menuBarH - 18
-            for note in notifications {
+            for (index, (notification, settings)) in banners.enumerated() {
                 let panel = BannerPanel(
-                    notification: note,
+                    notification: notification,
                     settings: settings,
                     mentionMatcher: MentionHighlighter(),
                     motionInputProvider: { AccessibilityMotionInput() },
                     nowProvider: { now },
                     calendar: calendar
                 )
-                panels.append(panel)
-                guard let contentView = panel.contentView else { continue }
+                defer { panel.close() }
+                guard let contentView = panel.contentView else {
+                    throw RenderFailure(path: outputPath, reason: "banner \(index + 1) has no content view")
+                }
                 contentView.layoutSubtreeIfNeeded()
                 let bounds = contentView.bounds
-                guard let panelRep = contentView.bitmapImageRepForCachingDisplay(in: bounds) else { continue }
+                guard let panelRep = contentView.bitmapImageRepForCachingDisplay(in: bounds) else {
+                    throw RenderFailure(path: outputPath, reason: "could not allocate bitmap for banner \(index + 1)")
+                }
                 panelRep.size = bounds.size
                 contentView.cacheDisplay(in: bounds, to: panelRep)
 
@@ -570,29 +613,30 @@ struct DoorayBoardScreenshotsMain {
                     width: bounds.width,
                     height: bounds.height
                 )
+                guard destRect.minY >= 0 else {
+                    throw RenderFailure(path: outputPath, reason: "banner \(index + 1) does not fit on the canvas")
+                }
                 NSGraphicsContext.saveGraphicsState()
+                defer { NSGraphicsContext.restoreGraphicsState() }
                 let shadow = NSShadow()
                 shadow.shadowColor = NSColor.black.withAlphaComponent(0.45)
                 shadow.shadowBlurRadius = 18
                 shadow.shadowOffset = NSSize(width: 0, height: -6)
                 shadow.set()
-                panelRep.draw(
+                guard panelRep.draw(
                     in: destRect,
                     from: .zero,
                     operation: .sourceOver,
                     fraction: 1.0,
                     respectFlipped: false,
                     hints: nil
-                )
-                NSGraphicsContext.restoreGraphicsState()
+                ) else {
+                    throw RenderFailure(path: outputPath, reason: "could not draw banner \(index + 1)")
+                }
                 cursorTopY = destRect.minY - 12
             }
         }
-        NSGraphicsContext.restoreGraphicsState()
-
-        if let pngData = canvasRep.representation(using: .png, properties: [:]) {
-            try? pngData.write(to: URL(fileURLWithPath: outputPath))
-        }
+        try writePNG(canvasRep, to: outputPath)
     }
 
     private static func renderBoardPNG(
@@ -603,7 +647,7 @@ struct DoorayBoardScreenshotsMain {
         now: Date,
         calendar: Calendar,
         to outputPath: String
-    ) {
+    ) throws {
         let board = DedicatedBoardPanel(
             frame: NSRect(origin: .zero, size: size),
             settings: settings,
@@ -613,6 +657,7 @@ struct DoorayBoardScreenshotsMain {
             nowProvider: { now },
             calendar: calendar
         )
+        defer { board.close() }
         board.update(
             snapshot: snapshot,
             settings: settings,
@@ -620,14 +665,12 @@ struct DoorayBoardScreenshotsMain {
             pulseHighPriority: false
         )
         guard let contentView = board.contentView else {
-            board.close()
-            return
+            throw RenderFailure(path: outputPath, reason: "board has no content view")
         }
         contentView.layoutSubtreeIfNeeded()
         let bounds = contentView.bounds
         guard let panelRep = contentView.bitmapImageRepForCachingDisplay(in: bounds) else {
-            board.close()
-            return
+            throw RenderFailure(path: outputPath, reason: "could not allocate board bitmap")
         }
         panelRep.size = bounds.size
         contentView.cacheDisplay(in: bounds, to: panelRep)
@@ -646,35 +689,41 @@ struct DoorayBoardScreenshotsMain {
             bytesPerRow: 0,
             bitsPerPixel: 0
         ) else {
-            board.close()
-            return
+            throw RenderFailure(path: outputPath, reason: "could not allocate board canvas")
         }
         canvasRep.size = size
 
-        NSGraphicsContext.saveGraphicsState()
-        if let ctx = NSGraphicsContext(bitmapImageRep: canvasRep) {
+        guard let ctx = NSGraphicsContext(bitmapImageRep: canvasRep) else {
+            throw RenderFailure(path: outputPath, reason: "could not create board graphics context")
+        }
+        do {
+            NSGraphicsContext.saveGraphicsState()
+            defer { NSGraphicsContext.restoreGraphicsState() }
             NSGraphicsContext.current = ctx
-            let bgGrad = NSGradient(colors: [
+            guard let bgGrad = NSGradient(colors: [
                 NSColor(calibratedRed: 0.04, green: 0.07, blue: 0.14, alpha: 1.0),
                 NSColor(calibratedRed: 0.08, green: 0.12, blue: 0.22, alpha: 1.0),
                 NSColor(calibratedRed: 0.05, green: 0.06, blue: 0.11, alpha: 1.0),
-            ])
-            bgGrad?.draw(in: NSRect(origin: .zero, size: size), angle: 35)
-            panelRep.draw(in: NSRect(origin: .zero, size: size), from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: false, hints: nil)
+            ]) else {
+                throw RenderFailure(path: outputPath, reason: "could not create board background")
+            }
+            bgGrad.draw(in: NSRect(origin: .zero, size: size), angle: 35)
+            guard panelRep.draw(in: NSRect(origin: .zero, size: size), from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: false, hints: nil) else {
+                throw RenderFailure(path: outputPath, reason: "could not draw board")
+            }
         }
-        NSGraphicsContext.restoreGraphicsState()
-
-        if let pngData = canvasRep.representation(using: .png, properties: [:]) {
-            try? pngData.write(to: URL(fileURLWithPath: outputPath))
-        }
-        board.close()
+        try writePNG(canvasRep, to: outputPath)
     }
 
     private static func generateIconset(to iconsetDir: String) -> Int32 {
         NSApplication.shared.setActivationPolicy(.prohibited)
 
-        let fm = FileManager.default
-        try? fm.createDirectory(atPath: iconsetDir, withIntermediateDirectories: true)
+        do {
+            try createOutputDirectory(iconsetDir)
+        } catch {
+            fputs("Error: \(error)\n", stderr)
+            return 1
+        }
 
         let specs: [(filename: String, pixels: Int)] = [
             ("icon_16x16.png", 16),
