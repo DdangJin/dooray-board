@@ -158,6 +158,12 @@ public final class AppSessionCoordinator {
         overlayCoordinator.onBoardWindowFrameCommitted = { [weak self] frame, movedToDisplay in
             self?.commitBoardWindowFrame(frame, movedToDisplay: movedToDisplay)
         }
+        overlayCoordinator.onResetBoardWindowFrame = { [weak self] in
+            self?.resetBoardWindowFrame()
+        }
+        overlayCoordinator.onStepResizeBoardWindow = { [weak self] grow in
+            self?.stepResizeBoardWindow(grow: grow)
+        }
         overlayCoordinator.onOpenSettingsMenu = { [weak self] anchor in
             self?.onOpenSettingsMenu?(anchor)
         }
@@ -1162,6 +1168,18 @@ public final class AppSessionCoordinator {
         let updated = settingsStore.update { $0.boardWindowAlwaysOnTop.toggle() }
         overlayCoordinator.relayoutIfNeeded()
         logger?.log("[app] boardWindowAlwaysOnTop = \(updated.boardWindowAlwaysOnTop)")
+    }
+
+    /// Window-mode recovery: recenters the board at the default size on the target display and saves it.
+    public func resetBoardWindowFrame() {
+        overlayCoordinator.resetBoardWindowFrame()
+        logger?.log("[app] board window frame reset")
+    }
+
+    /// Accessible window-mode resize step («창 크게» / «창 작게»); the new frame is saved.
+    public func stepResizeBoardWindow(grow: Bool) {
+        overlayCoordinator.stepResizeBoardWindow(grow: grow)
+        logger?.log("[app] board window step resize (\(grow ? "grow" : "shrink"))")
     }
 
     /// Saves the window-mode frame; when the user dragged the board onto another monitor, that monitor

@@ -162,6 +162,11 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var onClearAll: (() -> Void)?
     /// Fired once when a user drag or resize of the window-mode board ends, with the final frame.
     public var onWindowFrameCommitted: ((NSRect) -> Void)?
+    /// Window mode only: non-drag recovery and VoiceOver paths for moving/resizing the board window.
+    public var onResetWindowFrame: (() -> Void)?
+    public var onStepResizeWindow: ((_ grow: Bool) -> Void)?
+
+    public static let resetWindowFrameTitle = "보드 창 위치·크기 초기화"
 
     public init(
         frame: NSRect,
@@ -305,6 +310,14 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         (hitTestContent(atWindowPoint: point) as? BoardWindowResizeHandleView)?.edges
     }
 
+    public func displayMenuForTesting() -> NSMenu {
+        buildDisplayMenu()
+    }
+
+    public var headerDisplayButtonAccessibilityActionsForTesting: [NSAccessibilityCustomAction] {
+        headerView.displayAccessibilityActionsForTesting
+    }
+
     /// Drives the same move/resize path as real mouse events, with explicit screen-space mouse points.
     public func simulateWindowInteractionForTesting(
         resizeEdges: BoardWindowGeometry.ResizeEdges? = nil,
@@ -377,6 +390,29 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         }
         syncResizeHandles()
         applyWindowChrome()
+        headerView.setDisplayAccessibilityActions(windowAccessibilityActions())
+    }
+
+    override public func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        windowAccessibilityActions()
+    }
+
+    private func windowAccessibilityActions() -> [NSAccessibilityCustomAction] {
+        guard placement == .window else { return [] }
+        return [
+            NSAccessibilityCustomAction(name: "창 크게") { [weak self] in
+                self?.onStepResizeWindow?(true)
+                return true
+            },
+            NSAccessibilityCustomAction(name: "창 작게") { [weak self] in
+                self?.onStepResizeWindow?(false)
+                return true
+            },
+            NSAccessibilityCustomAction(name: Self.resetWindowFrameTitle) { [weak self] in
+                self?.onResetWindowFrame?()
+                return true
+            },
+        ]
     }
 
     override public func sendEvent(_ event: NSEvent) {
@@ -400,9 +436,19 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 beginWindowInteraction(.move, mouse: NSEvent.mouseLocation)
             }
         case .leftMouseDragged:
+            if case .resize(let edges)? = windowInteraction?.kind {
+                // The pointer can outrun the handle; keep the resize cursor for the whole drag.
+                BoardWindowResizeHandleView.cursor(for: edges).set()
+            }
             continueWindowInteraction(mouse: NSEvent.mouseLocation)
         case .leftMouseUp:
+            let wasResizing: Bool
+            if case .resize? = windowInteraction?.kind { wasResizing = true } else { wasResizing = false }
             endWindowInteraction()
+            if wasResizing {
+                let handle = hitTestContent(atWindowPoint: event.locationInWindow) as? BoardWindowResizeHandleView
+                (handle?.resizeCursor ?? NSCursor.arrow).set()
+            }
         default:
             break
         }
@@ -1102,6 +1148,11 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
 
     private func showDisplayMenu(from anchor: NSView) {
+        buildDisplayMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: anchor)
+        headerView.syncControlsHoverFromCursor()
+    }
+
+    private func buildDisplayMenu() -> NSMenu {
         let menu = NSMenu()
         let displays = displaysProvider()
         let activeName = Self.resolvedDisplayTitle(settings: settings, displays: displays)
@@ -1139,8 +1190,21 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         customItem.target = self
         menu.addItem(customItem)
 
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: anchor)
-        headerView.syncControlsHoverFromCursor()
+        if placement == .window {
+            menu.addItem(.separator())
+            let resetItem = NSMenuItem(
+                title: Self.resetWindowFrameTitle,
+                action: #selector(resetWindowFrameTapped),
+                keyEquivalent: ""
+            )
+            resetItem.target = self
+            menu.addItem(resetItem)
+        }
+        return menu
+    }
+
+    @objc private func resetWindowFrameTapped() {
+        onResetWindowFrame?()
     }
 
     @objc private func boardDisplaySelected(_ sender: NSMenuItem) {

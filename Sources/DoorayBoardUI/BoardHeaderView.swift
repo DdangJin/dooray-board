@@ -725,6 +725,15 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         }
     }
 
+    /// VoiceOver actions on the display button (where display options live); empty removes them.
+    public func setDisplayAccessibilityActions(_ actions: [NSAccessibilityCustomAction]) {
+        displayButton.setAccessibilityCustomActions(actions.isEmpty ? nil : actions)
+    }
+
+    public var displayAccessibilityActionsForTesting: [NSAccessibilityCustomAction] {
+        displayButton.accessibilityCustomActions() ?? []
+    }
+
     public func syncControlsHoverFromCursor() {
         pauseButton.syncHoverFromCursor()
         privacyButton.syncHoverFromCursor()

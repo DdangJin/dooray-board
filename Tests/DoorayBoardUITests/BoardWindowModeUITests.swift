@@ -268,12 +268,25 @@ final class BoardWindowModeUITests: XCTestCase {
             visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 775)
         )
         XCTAssertEqual(panel.segmentedRowLabelsForTesting, ["표시 방식", "보드 배치", "항상 위", "글자 크기"])
+        var quickResets = 0
+        var quickCallbacks = QuickControlCallbacks()
+        quickCallbacks.onResetBoardWindowFrame = { quickResets += 1 }
+        panel.updateCallbacks(quickCallbacks)
+        panel.update(state: controlState(settings: windowMode))
+        let quickReset = try XCTUnwrap(panel.boardWindowResetButtonForTesting)
+        XCTAssertEqual(quickReset.accessibilityHelp(), "보드 창 위치·크기 초기화")
+        XCTAssertTrue(quickReset.accessibilityPerformPress())
+        XCTAssertEqual(quickResets, 1)
+        panel.update(state: controlState(settings: SettingsSnapshot(displayMode: .dedicatedBoard)))
+        XCTAssertNil(panel.boardWindowResetButtonForTesting, "reset only applies to window mode")
 
         var placements: [BoardPlacement] = []
         var onTopToggles = 0
         var callbacks = SettingsWindowCallbacks()
         callbacks.onSelectBoardPlacement = { placements.append($0) }
         callbacks.onToggleBoardWindowAlwaysOnTop = { onTopToggles += 1 }
+        var settingsResets = 0
+        callbacks.onResetBoardWindowFrame = { settingsResets += 1 }
         let fullScreen = SettingsSnapshot(displayMode: .dedicatedBoard)
         let controller = SettingsWindowController(state: controlState(settings: fullScreen), callbacks: callbacks)
         defer { controller.close() }
@@ -284,6 +297,9 @@ final class BoardWindowModeUITests: XCTestCase {
         XCTAssertEqual(popup.indexOfSelectedItem, 0)
         XCTAssertTrue(popup.isEnabled)
         XCTAssertFalse(checkbox.isEnabled, "always-on-top only applies to window mode")
+        let resetButton = controller.boardWindowResetButtonForTesting
+        XCTAssertEqual(resetButton.title, "보드 창 위치·크기 초기화")
+        XCTAssertFalse(resetButton.isEnabled, "reset only applies to window mode")
 
         popup.selectItem(at: 1)
         popup.sendAction(popup.action, to: popup.target)
@@ -297,10 +313,91 @@ final class BoardWindowModeUITests: XCTestCase {
         XCTAssertEqual(checkbox.state, .on)
         checkbox.sendAction(checkbox.action, to: checkbox.target)
         XCTAssertEqual(onTopToggles, 1)
+        XCTAssertTrue(resetButton.isEnabled)
+        resetButton.sendAction(resetButton.action, to: resetButton.target)
+        XCTAssertEqual(settingsResets, 1)
 
         controller.refresh(state: controlState(settings: SettingsSnapshot(displayMode: .banner, boardPlacement: .window)))
         XCTAssertFalse(popup.isEnabled)
         XCTAssertFalse(checkbox.isEnabled)
+        XCTAssertFalse(resetButton.isEnabled)
+    }
+
+    func testWindowModeResetAndStepResizeActionsClampPersistAndOnlyExistInWindowMode() throws {
+        let saved = DisplayRect(x: -4990, y: -4990, width: 1000, height: 600)
+        var settings = windowSettings(target: displayA, saved: saved)
+        let displays = [displayA, displayB]
+        var commits: [(DisplayRect, DisplayDescriptor?)] = []
+        var resetRequests = 0
+        var stepRequests: [Bool] = []
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { displays },
+            settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            snoozeOptionsProvider: { [] }
+        )
+        coordinator.onBoardWindowFrameCommitted = { commits.append(($0, $1)) }
+        coordinator.onResetBoardWindowFrame = { resetRequests += 1 }
+        coordinator.onStepResizeBoardWindow = { stepRequests.append($0) }
+        defer { coordinator.stop() }
+
+        coordinator.apply([.renderBoard(boardSnapshot())])
+        let panel = try XCTUnwrap(coordinator.boardPanelForTesting)
+        XCTAssertEqual(panel.frame, NSRect(displayRect: saved))
+
+        // VoiceOver reaches the same actions from the window and from the header display button.
+        let actionNames = ["창 크게", "창 작게", "보드 창 위치·크기 초기화"]
+        let windowActions = try XCTUnwrap(panel.accessibilityCustomActions())
+        XCTAssertEqual(windowActions.map(\.name), actionNames)
+        XCTAssertEqual(panel.headerDisplayButtonAccessibilityActionsForTesting.map(\.name), actionNames)
+        for action in windowActions {
+            XCTAssertEqual(action.handler?(), true)
+        }
+        XCTAssertEqual(stepRequests, [true, false])
+        XCTAssertEqual(resetRequests, 1)
+
+        let menu = panel.displayMenuForTesting()
+        let resetIndex = try XCTUnwrap(menu.items.firstIndex { $0.title == "보드 창 위치·크기 초기화" })
+        menu.performActionForItem(at: resetIndex)
+        XCTAssertEqual(resetRequests, 2)
+        XCTAssertTrue(commits.isEmpty, "requests only route outward; the overlay applies them when asked")
+
+        // Step resize grows around the center, clamped into the target visibleFrame, and persists each step.
+        coordinator.stepResizeBoardWindow(grow: true)
+        let grown = BoardWindowGeometry.stepResized(saved, grow: true, in: displayA.visibleFrame)
+        XCTAssertEqual(panel.frame, NSRect(displayRect: grown))
+        XCTAssertEqual(commits.last?.0, grown)
+        XCTAssertNil(commits.last?.1)
+        for _ in 0..<6 { coordinator.stepResizeBoardWindow(grow: true) }
+        XCTAssertEqual(panel.frame, NSRect(displayRect: displayA.visibleFrame))
+        for _ in 0..<12 { coordinator.stepResizeBoardWindow(grow: false) }
+        XCTAssertEqual(panel.frame.width, CGFloat(BoardWindowGeometry.minimumWidth))
+        XCTAssertEqual(panel.frame.height, CGFloat(BoardWindowGeometry.minimumHeight))
+        XCTAssertTrue(NSRect(displayRect: displayA.visibleFrame).contains(panel.frame))
+        XCTAssertEqual(commits.last?.0, DisplayRect(nsRect: panel.frame))
+
+        // Reset recenters at the default size on the target display and persists it.
+        panel.simulateWindowInteractionForTesting(mouseFrom: .zero, to: NSPoint(x: 9000, y: 9000))
+        let expectedDefault = BoardWindowGeometry.defaultFrame(in: displayA.visibleFrame)
+        coordinator.resetBoardWindowFrame()
+        XCTAssertEqual(panel.frame, NSRect(displayRect: expectedDefault))
+        XCTAssertEqual(commits.last?.0, expectedDefault)
+        XCTAssertNil(commits.last?.1)
+        settings.boardWindowFrame = expectedDefault
+        coordinator.refreshBoardIfEligible()
+        XCTAssertEqual(panel.frame, NSRect(displayRect: expectedDefault))
+
+        // Full-screen mode exposes none of the window actions and ignores stray requests.
+        settings.boardPlacement = .fullScreen
+        coordinator.refreshBoardIfEligible()
+        let commitCount = commits.count
+        XCTAssertTrue(panel.accessibilityCustomActions()?.isEmpty ?? true)
+        XCTAssertTrue(panel.headerDisplayButtonAccessibilityActionsForTesting.isEmpty)
+        XCTAssertFalse(panel.displayMenuForTesting().items.contains { $0.title == "보드 창 위치·크기 초기화" })
+        coordinator.resetBoardWindowFrame()
+        coordinator.stepResizeBoardWindow(grow: true)
+        XCTAssertEqual(panel.frame, NSRect(displayRect: displayA.frame))
+        XCTAssertEqual(commits.count, commitCount)
     }
 
     func testSelectingAnotherDisplayMovesTheWindowCenteredAndPersists() throws {

@@ -6,6 +6,8 @@ public enum BoardWindowGeometry {
     public static let minimumWidth: Double = 720
     public static let minimumHeight: Double = 480
     public static let defaultScreenFraction: Double = 0.6
+    /// Fraction of the visibleFrame added or removed per accessible «창 크게» / «창 작게» step.
+    public static let resizeStepFraction: Double = 0.1
 
     public struct ResizeEdges: OptionSet, Hashable, Sendable {
         public let rawValue: Int
@@ -15,6 +17,28 @@ public enum BoardWindowGeometry {
         public static let right = ResizeEdges(rawValue: 1 << 1)
         public static let top = ResizeEdges(rawValue: 1 << 2)
         public static let bottom = ResizeEdges(rawValue: 1 << 3)
+    }
+
+    /// Direction a resize handle's cursor points, independent of how the cursor image is produced.
+    public enum ResizeCursorAxis: Equatable, Sendable {
+        case horizontal
+        case vertical
+        /// `↖↘`: top-left and bottom-right corners.
+        case diagonalTopLeftBottomRight
+        /// `↗↙`: top-right and bottom-left corners.
+        case diagonalTopRightBottomLeft
+    }
+
+    public static func cursorAxis(for edges: ResizeEdges) -> ResizeCursorAxis {
+        let horizontal = edges.contains(.left) || edges.contains(.right)
+        let vertical = edges.contains(.top) || edges.contains(.bottom)
+        switch (horizontal, vertical) {
+        case (true, false): return .horizontal
+        case (false, _): return .vertical
+        case (true, true):
+            let mainDiagonal = edges.contains(.top) == edges.contains(.left)
+            return mainDiagonal ? .diagonalTopLeftBottomRight : .diagonalTopRightBottomLeft
+        }
     }
 
     public struct Placement: Equatable, Sendable {
@@ -127,6 +151,29 @@ public enum BoardWindowGeometry {
             y = start.y + start.height - h
         }
         return DisplayRect(x: x, y: y, width: w, height: h)
+    }
+
+    /// Grows or shrinks `frame` around its center by `resizeStepFraction` of `visibleFrame`, never below the
+    /// minimum size nor beyond `visibleFrame`, shifting it back inside when a grown edge would leave it.
+    public static func stepResized(_ frame: DisplayRect, grow: Bool, in visibleFrame: DisplayRect) -> DisplayRect {
+        let sign: Double = grow ? 1 : -1
+        let w = clampedLength(
+            frame.width + sign * (visibleFrame.width * resizeStepFraction).rounded(),
+            minimum: minimumWidth,
+            available: visibleFrame.width
+        )
+        let h = clampedLength(
+            frame.height + sign * (visibleFrame.height * resizeStepFraction).rounded(),
+            minimum: minimumHeight,
+            available: visibleFrame.height
+        )
+        let stepped = DisplayRect(
+            x: (frame.x + (frame.width - w) / 2).rounded(),
+            y: (frame.y + (frame.height - h) / 2).rounded(),
+            width: w,
+            height: h
+        )
+        return clamped(stepped, into: visibleFrame)
     }
 
     private static func withMinimumSize(_ frame: DisplayRect) -> DisplayRect {

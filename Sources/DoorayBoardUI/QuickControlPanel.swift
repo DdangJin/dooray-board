@@ -130,6 +130,7 @@ public struct QuickControlCallbacks {
     public var onSelectDisplayMode: (DisplayMode) -> Void = { _ in }
     public var onSelectBoardPlacement: (BoardPlacement) -> Void = { _ in }
     public var onToggleBoardWindowAlwaysOnTop: () -> Void = {}
+    public var onResetBoardWindowFrame: () -> Void = {}
     public var onSelectFontScale: (FontScaleOption) -> Void = { _ in }
     public var onSelectDuration: (Double) -> Void = { _ in }
     public var onSelectBannerPosition: (BannerPosition) -> Void = { _ in }
@@ -290,6 +291,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     private var openSettingsButton: PillActionButton?
     private var closePanelButton: PillActionButton?
     private var switchToCurrentDisplayButton: PillActionButton?
+    private var boardWindowResetButton: PillActionButton?
     private var highPriorityRows: [ClickableActionRow] = []
 
     public private(set) var rebuildCountForTesting: Int = 0
@@ -310,6 +312,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     public var undoRecoveryButtonForTesting: PillActionButton? { undoRecoveryActionButton }
     public var segmentedRowLabelsForTesting: [String] { segmentedRowLabels }
     public var closeButtonForTesting: PillActionButton? { closePanelButton }
+    public var boardWindowResetButtonForTesting: PillActionButton? { boardWindowResetButton }
     public var isUsingScrollFallbackForTesting: Bool { isUsingScrollFallback }
     public var hasOpaqueBgTintForTesting: Bool { hasOpaqueBgTint }
     public var surfaceIdentifierForTesting: ObjectIdentifier? {
@@ -440,6 +443,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         openSettingsButton = nil
         closePanelButton = nil
         switchToCurrentDisplayButton = nil
+        boardWindowResetButton = nil
         monitorButton = nil
         snoozedMenuButton = nil
         clearActionButton = nil
@@ -1634,6 +1638,30 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                 segmentedRowLabels.append("항상 위")
                 stack.addArrangedSubview(onTopRow)
                 onTopRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+                let resetBtn = PillActionButton(
+                    title: "위치·크기 초기화",
+                    leadingSymbol: "arrow.counterclockwise",
+                    fontSize: 11,
+                    iconSize: 10,
+                    height: 24,
+                    horizontalPadding: 9,
+                    cornerRadius: 8,
+                    baseAlpha: 0.12,
+                    hoverAlpha: 0.24,
+                    borderAlpha: 0.20,
+                    toolTip: DedicatedBoardPanel.resetWindowFrameTitle,
+                    onTap: { [weak self] in self?.callbacks.onResetBoardWindowFrame() }
+                )
+                boardWindowResetButton = resetBtn
+                let resetSpacer = NSView()
+                resetSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+                let resetControl = NSStackView(views: [resetBtn, resetSpacer])
+                resetControl.orientation = .horizontal
+                resetControl.alignment = .centerY
+                let resetRow = labeledControlRow(title: "보드 창", control: resetControl, increaseContrast: increaseContrast)
+                stack.addArrangedSubview(resetRow)
+                resetRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             }
 
             segmentedRowLabels.append("글자 크기")
