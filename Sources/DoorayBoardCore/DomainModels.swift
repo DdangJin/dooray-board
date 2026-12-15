@@ -210,6 +210,26 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     }
 }
 
+extension DoorayNotification {
+    /// Banners for the same conversation coalesce into one. A thread is its own conversation: its
+    /// title-resolved channelId may be the parent room's, so threads compare by full `parent | topic` title.
+    public func isSameBannerConversation(as other: DoorayNotification) -> Bool {
+        guard isTest == other.isTest, isThread == other.isThread else { return false }
+        let lhsChannel = channelId.flatMap { $0.isEmpty ? nil : $0 }
+        let rhsChannel = other.channelId.flatMap { $0.isEmpty ? nil : $0 }
+        if let lhsChannel, let rhsChannel {
+            if lhsChannel != rhsChannel { return false }
+            if !isThread { return true }
+        }
+        return ChannelTitleMatcher.titlesMatch(title, other.title)
+    }
+
+    /// Identical deliveries (same sender, text and attachment) count once in a coalesced banner.
+    public var bannerContentKey: String {
+        [sender ?? "", cleanBody, attachment?.title ?? "", attachment?.text ?? ""].joined(separator: "\u{1F}")
+    }
+}
+
 public struct ChannelCard: Equatable, Sendable, Identifiable {
     public let id: UUID
     public var channelId: String?

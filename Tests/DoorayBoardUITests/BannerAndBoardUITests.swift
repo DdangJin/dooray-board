@@ -1876,4 +1876,143 @@ final class BannerAndBoardUITests: XCTestCase {
         var value: Bool
         init(_ value: Bool) { self.value = value }
     }
+
+    // MARK: - Banner stacking & coalescing
+
+    /// Dooray thread titles embed the multi-line root message after " | ".
+    private static let multiLineThreadTitle = "질문방 | ★공지★ 첫 줄 안내 문구가 길게 이어집니다\n☞즉시 참여☜ 알림에 지친 분들을 위한 ♬안내♬\n※혜택※ 쾌적한 업무 환경◈피드백 환영◈\n☞ https://example.com/very/long/path"
+
+    private func makeBannerCoordinator(
+        settings: SettingsSnapshot,
+        reduceMotion: Bool = true
+    ) -> OverlayCoordinator {
+        let display = DisplayDescriptor(
+            displayId: 1,
+            name: "TestDisplay",
+            frame: DisplayRect(x: -5000, y: -5000, width: 1280, height: 900),
+            visibleFrame: DisplayRect(x: -5000, y: -5000, width: 1280, height: 875),
+            isPrimary: true
+        )
+        return OverlayCoordinator(
+            displaysProvider: { [display] },
+            settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: reduceMotion) }
+        )
+    }
+
+    private func assertStackedWithoutOverlap(_ panels: [BannerPanel], file: StaticString = #filePath, line: UInt = #line) {
+        for panel in panels {
+            panel.contentView?.layoutSubtreeIfNeeded()
+            panel.layoutIfNeeded()
+            XCTAssertEqual(panel.frame.height, panel.cardSize.height, accuracy: 0.5, "window grew past its measured card", file: file, line: line)
+            XCTAssertEqual(panel.compressedLabelsForTesting, [], "content clipped", file: file, line: line)
+            XCTAssertGreaterThanOrEqual(panel.contentBottomInsetForTesting ?? -1, 12, "text runs into the bottom edge", file: file, line: line)
+        }
+        let frames = panels.map(\.frame).sorted { $0.minY < $1.minY }
+        for (lower, upper) in zip(frames, frames.dropFirst()) {
+            XCTAssertEqual(upper.minY - lower.maxY, 10, accuracy: 0.5, "banners overlap or drift apart", file: file, line: line)
+        }
+    }
+
+    func testStackedBannersFitTheirContentAndNeverOverlap() {
+        let now = Date(timeIntervalSince1970: 1_796_173_260)
+        let link = NotificationAttachment(title: "배포 결과 문서 제목이 아주 길게 이어지는 경우", text: "첫 줄 설명\n둘째 줄 설명\n셋째 줄은 잘려야 함", titleLink: "https://example.dooray.com/1", colorHex: "#ff9f0a")
+        let shapes: [DoorayNotification] = [
+            DoorayNotification(recId: 1, title: Self.multiLineThreadTitle, subtitle: nil, body: "이원경: 좋습니당", sender: "이원경", cleanBody: "좋습니당", deliveredDate: now, isTest: false),
+            DoorayNotification(recId: 2, title: "[IaaS] 패키지 배달 알림", subtitle: nil, body: "", sender: "문 앞에 두고 갑니다", cleanBody: "✅ 빌드 완료 `service-api`\n패키지(1):\n  `service-api_1.2.3_all.deb`\n넷째 줄", deliveredDate: now, isTest: false),
+            DoorayNotification(recId: 3, title: "개발팀", subtitle: "긴 부제\n두 번째 줄", body: "", sender: "김개발", cleanBody: String(repeating: "아주 긴 본문 텍스트 내용입니다. ", count: 8), priority: .mention, deliveredDate: now, isTest: false, attachment: link),
+            DoorayNotification(recId: 4, title: "짧은방", subtitle: nil, body: "안녕", deliveredDate: now, isTest: false),
+        ]
+        for scale in FontScaleOption.allCases {
+            for position in [BannerPosition.topRight, .bottomRight] {
+                let settings = SettingsSnapshot(displayMode: .banner, toastDuration: 0, bannerPosition: position, fontScale: scale)
+                let coordinator = makeBannerCoordinator(settings: settings)
+                coordinator.apply(shapes.map { .showBanner($0) })
+                XCTAssertEqual(coordinator.activeBannerCount, 4)
+                assertStackedWithoutOverlap(coordinator.activeBannerPanelsForTesting)
+
+                // Same-id content growth re-measures and restacks siblings.
+                var grown = shapes[3]
+                grown.cleanBody = String(repeating: "내용이 늘어났습니다. ", count: 10)
+                coordinator.apply([.showBanner(grown)])
+                assertStackedWithoutOverlap(coordinator.activeBannerPanelsForTesting)
+                coordinator.stop()
+            }
+        }
+
+        let threadBanner = BannerPanel(notification: shapes[0])
+        defer { threadBanner.close() }
+        XCTAssertEqual(threadBanner.subtitleTextForTesting, "글타래 · ★공지★ 첫 줄 안내 문구가 길게 이어집니다 ☞즉시 참여☜ 알림에 지친 분들을 위한 ♬안내♬ ※혜택※ 쾌적한 업무 환경◈피드백 환영◈ ☞ https://example.com/very/long/path")
+        XCTAssertEqual(threadBanner.bodyTextForTesting, "이원경: 좋습니당")
+    }
+
+    func testSameConversationBannersCoalesceWithCountAndClearTogether() throws {
+        let now = Date(timeIntervalSince1970: 1_796_173_260)
+        let settings = SettingsSnapshot(displayMode: .banner, toastDuration: 6)
+        let coordinator = makeBannerCoordinator(settings: settings, reduceMotion: false)
+        defer { coordinator.stop() }
+        var dismissedIds: [UUID] = []
+        coordinator.onBannerDismissed = { dismissedIds.append($0.id) }
+
+        let replyTexts = ["조금만 더 찾아볼게요", "지금 껐는데 아직 안되네요", "좋습니당"]
+        let replies = replyTexts.indices.map { (idx: Int) -> DoorayNotification in
+            let text = replyTexts[idx]
+            return DoorayNotification(recId: Int64(10 + idx), title: Self.multiLineThreadTitle, subtitle: nil, body: "이원경: \(text)", sender: "이원경", cleanBody: text, priority: idx == 0 ? .mention : .group, deliveredDate: now.addingTimeInterval(Double(idx)), isTest: false)
+        }
+        let parentRoom = DoorayNotification(recId: 20, title: "질문방", subtitle: nil, body: "신우영: 기안", deliveredDate: now, isTest: false, channelId: "ch-room")
+        let otherRoom = DoorayNotification(recId: 21, title: "다른방", subtitle: nil, body: "김: 안녕", deliveredDate: now, isTest: false, channelId: "ch-other")
+
+        coordinator.apply([.showBanner(replies[0]), .showBanner(replies[1]), .showBanner(parentRoom), .showBanner(otherRoom)])
+        coordinator.apply([.showBanner(replies[2])])
+        XCTAssertEqual(coordinator.activeBannerCount, 3, "a thread, its parent room and another room stay separate")
+
+        let threadPanel = try XCTUnwrap(coordinator.activeBannerPanelsForTesting.first { $0.containsNotification(id: replies[0].id) })
+        XCTAssertEqual(threadPanel.coalescedMessageCount, 3)
+        XCTAssertEqual(threadPanel.countBadgeTextForTesting, "3건")
+        XCTAssertEqual(threadPanel.bodyTextForTesting, "이원경: 좋습니당")
+        XCTAssertEqual(threadPanel.notification.id, replies[2].id)
+        XCTAssertEqual(threadPanel.notification.priority, .mention, "the group keeps its highest priority")
+        XCTAssertTrue(threadPanel.accessibilitySummaryForTesting?.hasSuffix("새 메시지 3건") == true)
+        XCTAssertTrue(threadPanel.hasDismissTimerForTesting)
+        XCTAssertEqual(threadPanel.coalesceAnimationCountForTesting, 2)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        assertStackedWithoutOverlap(coordinator.activeBannerPanelsForTesting)
+
+        // An identical re-delivery under a new id is tracked but does not inflate the count.
+        let latest = replies[2]
+        let duplicate = DoorayNotification(recId: 30, title: latest.title, subtitle: nil, body: latest.body, sender: latest.sender, cleanBody: latest.cleanBody, deliveredDate: latest.deliveredDate, isTest: false)
+        coordinator.apply([.showBanner(duplicate)])
+        XCTAssertEqual(threadPanel.coalescedMessageCount, 3)
+        XCTAssertTrue(threadPanel.containsNotification(id: duplicate.id))
+        XCTAssertEqual(threadPanel.coalesceAnimationCountForTesting, 2)
+
+        // Core dismissing merged ids one by one (e.g. read-sync) shrinks the count, then closes the banner.
+        coordinator.apply([.dismissBanner(replies[2].id), .dismissBanner(duplicate.id)])
+        XCTAssertEqual(threadPanel.countBadgeTextForTesting, "2건")
+        XCTAssertEqual(threadPanel.bodyTextForTesting, "이원경: 지금 껐는데 아직 안되네요")
+        coordinator.apply([.dismissBanner(replies[0].id), .dismissBanner(replies[1].id)])
+        XCTAssertEqual(coordinator.activeBannerCount, 2)
+
+        // Closing a coalesced banner reports the displayed notification once; Core clears its whole group.
+        let otherPanel = try XCTUnwrap(coordinator.activeBannerPanelsForTesting.first { $0.containsNotification(id: otherRoom.id) })
+        coordinator.apply([.showBanner(DoorayNotification(recId: 22, title: "다른방", subtitle: nil, body: "김: 또", deliveredDate: now, isTest: false, channelId: "ch-other"))])
+        XCTAssertEqual(otherPanel.countBadgeTextForTesting, "2건")
+        otherPanel.onDismissRequested?(otherPanel)
+        XCTAssertEqual(dismissedIds, [otherPanel.notification.id])
+        XCTAssertEqual(coordinator.activeBannerCount, 1)
+    }
+
+    func testCoalescedBannerUpdateHonorsReduceMotion() {
+        let now = Date(timeIntervalSince1970: 1_796_173_260)
+        let settings = SettingsSnapshot(displayMode: .banner, toastDuration: 6)
+        let coordinator = makeBannerCoordinator(settings: settings, reduceMotion: true)
+        defer { coordinator.stop() }
+        let first = DoorayNotification(recId: 1, title: "개발팀", subtitle: nil, body: "김: 하나", deliveredDate: now, isTest: false, channelId: "ch-1")
+        let second = DoorayNotification(recId: 2, title: "개발팀", subtitle: nil, body: "김: 둘", deliveredDate: now, isTest: false, channelId: "ch-1")
+        coordinator.apply([.showBanner(first), .showBanner(second)])
+        let panel = coordinator.activeBannerPanelsForTesting.first
+        XCTAssertEqual(coordinator.activeBannerCount, 1)
+        XCTAssertEqual(panel?.countBadgeTextForTesting, "2건")
+        XCTAssertEqual(panel?.coalesceAnimationCountForTesting, 0)
+    }
 }

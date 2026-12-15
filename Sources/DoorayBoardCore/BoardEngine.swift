@@ -148,7 +148,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         if _snapshot.displayMode == .dedicatedBoard {
             return _snapshot.cards.filter { $0.highestPriority.isHighPriority }.count
         }
-        return bannerNotifications.filter { $0.priority.isHighPriority }.count
+        return bannerGroupsLocked.filter { Self.bannerGroupPriority($0).isHighPriority }.count
     }
 
     public var totalHighPriorityRoomCount: Int {
@@ -157,7 +157,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         if _snapshot.displayMode == .dedicatedBoard {
             return _snapshot.cards.filter { $0.highestPriority.isHighPriority }.count
         }
-        return bannerNotifications.filter { $0.priority.isHighPriority }.count
+        return bannerGroupsLocked.filter { Self.bannerGroupPriority($0).isHighPriority }.count
     }
 
     public var hasLatestNotification: Bool {
@@ -184,15 +184,16 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     )
                 }
         }
-        return bannerNotifications
+        return bannerGroupsLocked
             .reversed()
-            .filter { $0.priority.isHighPriority }
+            .filter { Self.bannerGroupPriority($0).isHighPriority }
             .prefix(8)
-            .map { notif in
-                HighPriorityMenuItem(
+            .compactMap { group -> HighPriorityMenuItem? in
+                guard let notif = group.last else { return nil }
+                return HighPriorityMenuItem(
                     id: notif.id,
                     title: notif.title,
-                    priority: notif.priority,
+                    priority: Self.bannerGroupPriority(group),
                     snippet: notif.cleanBody.replacingOccurrences(of: "\n", with: " ")
                 )
             }
@@ -637,14 +638,15 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        guard let idx = bannerNotifications.firstIndex(where: { $0.id == notificationId }) else { return [] }
-        let removed = bannerNotifications.remove(at: idx)
-        recordHandledMessagesLocked([removed])
+        let removed = removeBannerGroupLocked(containing: notificationId)
+        guard !removed.isEmpty else { return [] }
+        recordHandledMessagesLocked(removed)
+        let removedIds = Set(removed.map(\.id))
         // Ensure a banner that was also merged into board cards (e.g. snooze wake in banner mode) does not resurrect when switching to dedicatedBoard.
         var cardsMutated = false
         for cIdx in _snapshot.cards.indices {
             let before = _snapshot.cards[cIdx].messages.count
-            _snapshot.cards[cIdx].messages.removeAll { $0.id == notificationId }
+            _snapshot.cards[cIdx].messages.removeAll { removedIds.contains($0.id) }
             if _snapshot.cards[cIdx].messages.count != before {
                 cardsMutated = true
             }
@@ -654,7 +656,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             let liveIds = Set(_snapshot.cards.map(\.id))
             autoExpireGraceByCardId = autoExpireGraceByCardId.filter { liveIds.contains($0.key) }
         }
-        return [.notifyActiveCountChanged(visibleCountLocked)]
+        var effects: [BoardEffect] = removed.filter { $0.id != notificationId }.map { .dismissBanner($0.id) }
+        effects.append(.notifyActiveCountChanged(visibleCountLocked))
+        return effects
     }
 
     @discardableResult

@@ -37,7 +37,10 @@ private final class BannerProgressTrackView: NSView {
 
 @MainActor
 public final class BannerPanel: NonActivatingOverlayPanel {
+    /// The displayed notification: the newest coalesced message, carrying the group's highest priority.
     public private(set) var notification: DoorayNotification
+    /// Every notification coalesced into this banner, in arrival order.
+    public private(set) var groupedNotifications: [DoorayNotification]
     public private(set) var cardSize: NSSize
 
     private var settings: SettingsSnapshot
@@ -50,6 +53,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private let dismissTimer = MainActorTimerBox()
     private weak var copyButton: PillActionButton?
     private weak var persistentCardView: BannerCardView?
+    private var persistentCountBox: NSView?
+    private var persistentCountLabel: NSTextField?
     private var persistentSurfaceContainer: NSView?
     private var persistentContentHost: NSView?
     private var lastReduceTransparency: Bool?
@@ -90,6 +95,28 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     public var progressRemainingFractionForTesting: Double { pausedProgressFraction }
     public var progressFillAlphaForTesting: CGFloat { progressFillView?.alphaValue ?? 1.0 }
     public private(set) var contentRebuildCountForTesting: Int = 0
+    public private(set) var coalesceAnimationCountForTesting: Int = 0
+    public var countBadgeTextForTesting: String? {
+        guard let box = persistentCountBox, !box.isHidden else { return nil }
+        return persistentCountLabel?.stringValue
+    }
+    public var accessibilitySummaryForTesting: String? { persistentCardView?.accessibilitySummary }
+    /// Distance between the bottom of the laid-out text column and the card's bottom edge; negative means clipped.
+    public var contentBottomInsetForTesting: CGFloat? {
+        guard let host = persistentContentHost,
+              let stack = persistentBodyLabel?.superview as? NSStackView else { return nil }
+        host.layoutSubtreeIfNeeded()
+        return stack.frame.minY
+    }
+    /// Text fields of the text column whose laid-out height is below what their content needs.
+    public var compressedLabelsForTesting: [String] {
+        let labels = [persistentTitleLabel, persistentSubtitleLabel, persistentBodyLabel, persistentAttTitleLabel, persistentAttTextLabel]
+        persistentContentHost?.layoutSubtreeIfNeeded()
+        return labels.compactMap { label -> String? in
+            guard let label, label.window != nil, !label.isHidden, label.superview?.isHidden == false else { return nil }
+            return label.frame.height + 0.5 < label.intrinsicContentSize.height ? label.stringValue : nil
+        }
+    }
     public var titleLabelIdentifierForTesting: ObjectIdentifier? {
         persistentTitleLabel.map(ObjectIdentifier.init)
     }
@@ -127,6 +154,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     public static let cardWidth: CGFloat = 360
     private static let minCardHeight: CGFloat = 78
     private static let maxCardHeight: CGFloat = 224
+    private static let textTopInset: CGFloat = 12
+    private static let textBottomInset: CGFloat = 14
+    private static let textStackSpacing: CGFloat = 3
+    private static let textColumnWidth: CGFloat = cardWidth - 14 - 38 - 12 - 14
 
     public init(
         notification: DoorayNotification,
@@ -139,6 +170,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         onSnoozeRequested: ((BannerPanel) -> Void)? = nil
     ) {
         self.notification = notification
+        self.groupedNotifications = [notification]
         self.settings = settings
         self.mentionMatcher = mentionMatcher
         self.motionInputProvider = motionInputProvider ?? { SystemAccessibilityMotionReader.current() }
@@ -146,12 +178,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         self.nowProvider = nowProvider
         self.calendar = calendar
         self.onSnoozeRequested = onSnoozeRequested
-        let calculatedHeight = BannerPanel.measureHeight(
-            for: notification,
-            fontMultiplier: settings.fontScale.multiplier,
-            privacyModeEnabled: settings.privacyModeEnabled
-        )
-        self.cardSize = NSSize(width: BannerPanel.cardWidth, height: calculatedHeight)
+        self.cardSize = NSSize(width: BannerPanel.cardWidth, height: BannerPanel.minCardHeight)
 
         super.init(contentRect: NSRect(origin: .zero, size: self.cardSize))
 
@@ -163,6 +190,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         self.ignoresMouseEvents = false
 
         buildUI()
+        setContentSize(cardSize)
     }
 
     deinit {
@@ -185,7 +213,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
         self.settings = newSettings
         updateSharingType(hideFromScreenSharing: newSettings.hideFromScreenSharing)
-        update(with: notification, settings: newSettings, applyFrame: updateFrameImmediately)
+        render(applyFrame: updateFrameImmediately)
         if abs(previousDuration - newSettings.toastDuration) > 0.001 || totalDismissDuration <= 0 {
             scheduleDismiss(after: newSettings.toastDuration)
         } else if isHovered || isClosing {
@@ -196,21 +224,81 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
     }
 
+    /// Replaces the coalesced notification with the same id, or restarts the group with `notification`.
     public func update(with notification: DoorayNotification, settings: SettingsSnapshot? = nil, applyFrame: Bool = true) {
         if let settings {
             self.settings = settings
             self.sharingType = settings.hideFromScreenSharing ? .none : .readOnly
         }
+        if let idx = groupedNotifications.firstIndex(where: { $0.id == notification.id }) {
+            groupedNotifications[idx] = notification
+        } else {
+            groupedNotifications = [notification]
+        }
+        render(applyFrame: applyFrame)
+    }
+
+    public func containsNotification(id: UUID) -> Bool {
+        groupedNotifications.contains { $0.id == id }
+    }
+
+    /// Mirrors Core's banner grouping (`BoardEngine.bannerGroupsLocked`): a group is keyed by its first notification.
+    public func isSameConversation(as notification: DoorayNotification) -> Bool {
+        groupedNotifications.first?.isSameBannerConversation(as: notification) ?? false
+    }
+
+    /// Distinct messages coalesced into this banner; identical re-deliveries count once.
+    public var coalescedMessageCount: Int {
+        Set(groupedNotifications.map(\.bannerContentKey)).count
+    }
+
+    /// Adds a newer message of the same conversation and shows it in place of the previous one.
+    public func coalesce(_ notification: DoorayNotification, settings: SettingsSnapshot? = nil) {
+        if let settings {
+            self.settings = settings
+            self.sharingType = settings.hideFromScreenSharing ? .none : .readOnly
+        }
+        let previousCount = coalescedMessageCount
+        if let idx = groupedNotifications.firstIndex(where: { $0.id == notification.id }) {
+            groupedNotifications[idx] = notification
+        } else {
+            groupedNotifications.append(notification)
+        }
+        render(applyFrame: true)
+        if coalescedMessageCount != previousCount {
+            animateInPlaceUpdate()
+        }
+    }
+
+    /// Drops one coalesced notification; returns false when none remain and the banner should close.
+    public func removeNotification(id: UUID) -> Bool {
+        guard let idx = groupedNotifications.firstIndex(where: { $0.id == id }) else { return true }
+        groupedNotifications.remove(at: idx)
+        guard !groupedNotifications.isEmpty else { return false }
+        render(applyFrame: true)
+        return true
+    }
+
+    private func animateInPlaceUpdate() {
+        guard !MotionPolicy.shouldReduceMotion(input: motionInputProvider()) else { return }
+        persistentContentHost?.wantsLayer = true
+        guard let layer = persistentContentHost?.layer else { return }
+        let fade = CATransition()
+        fade.type = .fade
+        fade.duration = 0.2
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.add(fade, forKey: "coalesceFade")
+        coalesceAnimationCountForTesting += 1
+    }
+
+    private func render(applyFrame: Bool) {
         copyFeedbackWorkItem.cancel()
-        self.notification = notification
-        let newHeight = BannerPanel.measureHeight(
-            for: notification,
-            fontMultiplier: self.settings.fontScale.multiplier,
-            privacyModeEnabled: self.settings.privacyModeEnabled
-        )
+        var displayed = groupedNotifications[groupedNotifications.count - 1]
+        displayed.priority = groupedNotifications.map(\.priority).min() ?? displayed.priority
+        self.notification = displayed
         let oldFrame = self.frame
-        self.cardSize = NSSize(width: BannerPanel.cardWidth, height: newHeight)
         buildUI()
+        let newHeight = cardSize.height
         let deltaH = newHeight - oldFrame.height
         let newY = (self.settings.bannerPosition == .bottomRight)
             ? oldFrame.origin.y
@@ -351,13 +439,6 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
     // MARK: - Measurement & Layout Helpers
 
-    private static func displayBodyText(for notification: DoorayNotification) -> String {
-        if let sender = notification.sender, !sender.isEmpty {
-            return notification.cleanBody.isEmpty ? sender : "\(sender): \(notification.cleanBody)"
-        }
-        return notification.cleanBody
-    }
-
     private static func formattedAttachmentTitle(for att: NotificationAttachment, linkURL: URL?) -> String? {
         let extraSuffix = att.extraCount > 0 ? " (+\(att.extraCount)개 첨부)" : ""
         if let attTitle = att.title, !attTitle.isEmpty {
@@ -370,70 +451,6 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             return "첨부 +\(att.extraCount)개"
         }
         return nil
-    }
-
-    public static func measureHeight(
-        for notification: DoorayNotification,
-        fontMultiplier: Double = 1.0,
-        privacyModeEnabled: Bool = false
-    ) -> CGFloat {
-        let scale = CGFloat(max(0.85, fontMultiplier))
-        let textWidth = cardWidth - 14 - 38 - 12 - 14
-        var contentHeight: CGFloat = 14 + ceil(20 * scale)
-
-        if privacyModeEnabled {
-            if notification.isThread {
-                contentHeight += 2 + ceil(16 * scale)
-            }
-            contentHeight += 4 + ceil(17 * scale) + 16
-            let scaledMax = ceil(maxCardHeight * max(1.0, scale))
-            return min(max(contentHeight, minCardHeight), scaledMax)
-        }
-
-        if (notification.subtitle?.isEmpty == false) || notification.isThread {
-            contentHeight += 2 + ceil(16 * scale)
-        }
-
-        let bodyText = displayBodyText(for: notification)
-        if !bodyText.isEmpty {
-            let bodyFont = NSFont.systemFont(ofSize: round(13 * scale), weight: .regular)
-            let rect = (bodyText as NSString).boundingRect(
-                with: NSSize(width: textWidth, height: 80),
-                options: [.usesLineFragmentOrigin, .usesFontLeading],
-                attributes: [.font: bodyFont]
-            )
-            let lineHeight: CGFloat = ceil(17 * scale)
-            let clampedBodyHeight = min(ceil(rect.height), lineHeight * 3)
-            contentHeight += 4 + max(lineHeight, clampedBodyHeight)
-        }
-
-        if let att = notification.attachment, att.hasContent {
-            var attHeight: CGFloat = 12
-            let linkURL = att.validLinkURL
-            if let displayAttTitle = formattedAttachmentTitle(for: att, linkURL: linkURL) {
-                let titleFont = NSFont.systemFont(ofSize: round(12 * scale), weight: .semibold)
-                let rect = (displayAttTitle as NSString).boundingRect(
-                    with: NSSize(width: textWidth - 18, height: 28),
-                    options: [.usesLineFragmentOrigin, .usesFontLeading],
-                    attributes: [.font: titleFont]
-                )
-                attHeight += min(ceil(rect.height), ceil(18 * scale))
-            }
-            if let attText = att.text, !attText.isEmpty {
-                let textFont = NSFont.systemFont(ofSize: round(11.5 * scale), weight: .regular)
-                let rect = (attText as NSString).boundingRect(
-                    with: NSSize(width: textWidth - 18, height: 52),
-                    options: [.usesLineFragmentOrigin, .usesFontLeading],
-                    attributes: [.font: textFont]
-                )
-                attHeight += 4 + min(ceil(rect.height), ceil(32 * scale))
-            }
-            contentHeight += 6 + attHeight
-        }
-
-        contentHeight += 16
-        let scaledMax = ceil(maxCardHeight * max(1.0, scale))
-        return min(max(contentHeight, minCardHeight), scaledMax)
     }
 
     private func buildUI() {
@@ -481,7 +498,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             guard let self, !self.isClosing else { return }
             self.onSnoozeRequested?(self)
         } : nil
-        cardView.accessibilitySummary = viewState.accessibilityLabel
+        let messageCount = coalescedMessageCount
+        cardView.accessibilitySummary = messageCount > 1
+            ? "\(viewState.accessibilityLabel), 새 메시지 \(messageCount)건"
+            : viewState.accessibilityLabel
         cardView.attachmentBoxes.removeAll()
         cardView.actionButtons.removeAll()
 
@@ -651,7 +671,27 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 }
             )
 
-            let headerRow = NSStackView(views: [badgeBox, threadBadgeBox, titleLabel, timeLabel, bannerCopyButton, bannerSnoozeButton, closeButton])
+            let countBox = NSView()
+            countBox.translatesAutoresizingMaskIntoConstraints = false
+            countBox.wantsLayer = true
+            countBox.layer?.cornerRadius = 5
+            let countLbl = NSTextField(labelWithString: "")
+            countLbl.translatesAutoresizingMaskIntoConstraints = false
+            countLbl.setContentHuggingPriority(.required, for: .horizontal)
+            countLbl.setContentCompressionResistancePriority(.required, for: .horizontal)
+            countBox.addSubview(countLbl)
+            NSLayoutConstraint.activate([
+                countLbl.leadingAnchor.constraint(equalTo: countBox.leadingAnchor, constant: 5),
+                countLbl.trailingAnchor.constraint(equalTo: countBox.trailingAnchor, constant: -5),
+                countLbl.topAnchor.constraint(equalTo: countBox.topAnchor, constant: 1.5),
+                countLbl.bottomAnchor.constraint(equalTo: countBox.bottomAnchor, constant: -1.5),
+            ])
+            countBox.setContentHuggingPriority(.required, for: .horizontal)
+            countBox.setContentCompressionResistancePriority(.required, for: .horizontal)
+            countBox.setAccessibilityElement(false)
+            countLbl.setAccessibilityElement(false)
+
+            let headerRow = NSStackView(views: [badgeBox, threadBadgeBox, titleLabel, countBox, timeLabel, bannerCopyButton, bannerSnoozeButton, closeButton])
             headerRow.orientation = .horizontal
             headerRow.alignment = .centerY
             headerRow.distribution = .fill
@@ -666,8 +706,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
             let bodyLabel = NSTextField(wrappingLabelWithString: "")
             bodyLabel.usesSingleLineMode = false
-            bodyLabel.lineBreakMode = .byTruncatingTail
-            bodyLabel.maximumNumberOfLines = 3
+            Self.configureLineLimitedLabel(bodyLabel, maxLines: 3)
             bodyLabel.isSelectable = false
             bodyLabel.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
 
@@ -685,8 +724,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
             let attTextLbl = NSTextField(wrappingLabelWithString: "")
             attTextLbl.usesSingleLineMode = false
-            attTextLbl.lineBreakMode = .byTruncatingTail
-            attTextLbl.maximumNumberOfLines = 2
+            Self.configureLineLimitedLabel(attTextLbl, maxLines: 2)
             attTextLbl.isSelectable = false
             attTextLbl.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
 
@@ -717,7 +755,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             textStack.translatesAutoresizingMaskIntoConstraints = false
             textStack.orientation = .vertical
             textStack.alignment = .leading
-            textStack.spacing = 3
+            textStack.spacing = Self.textStackSpacing
             textStack.detachesHiddenViews = true
             contentHost.addSubview(textStack)
 
@@ -736,8 +774,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
                 textStack.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 12),
                 textStack.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor, constant: -14),
-                textStack.topAnchor.constraint(equalTo: contentHost.topAnchor, constant: 12),
-                textStack.bottomAnchor.constraint(lessThanOrEqualTo: contentHost.bottomAnchor, constant: -12),
+                textStack.topAnchor.constraint(equalTo: contentHost.topAnchor, constant: Self.textTopInset),
+                textStack.bottomAnchor.constraint(lessThanOrEqualTo: contentHost.bottomAnchor, constant: -Self.textBottomInset),
                 headerRow.widthAnchor.constraint(equalTo: textStack.widthAnchor),
                 subtitleLabel.widthAnchor.constraint(equalTo: textStack.widthAnchor),
                 bodyLabel.widthAnchor.constraint(equalTo: textStack.widthAnchor),
@@ -750,6 +788,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             ])
 
             self.copyButton = bannerCopyButton
+            self.persistentCountBox = countBox
+            self.persistentCountLabel = countLbl
             self.persistentHeaderRow = headerRow
             self.persistentSnoozeButton = bannerSnoozeButton
             self.persistentCloseButton = closeButton
@@ -800,8 +840,19 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
         let threadParts = notification.threadComponents
         if let titleLabel = persistentTitleLabel {
-            titleLabel.stringValue = threadParts?.parentRoom ?? notification.title
+            titleLabel.stringValue = Self.singleLine(threadParts?.parentRoom ?? notification.title)
             titleLabel.font = NSFont.systemFont(ofSize: round(14 * mult), weight: .semibold)
+        }
+        if let countBox = persistentCountBox, let countLbl = persistentCountLabel {
+            if messageCount > 1 {
+                countBox.isHidden = false
+                countBox.layer?.backgroundColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.34 : 0.18).cgColor
+                countLbl.stringValue = "\(messageCount)건"
+                countLbl.font = NSFont.monospacedDigitSystemFont(ofSize: round(10 * mult), weight: .bold)
+                countLbl.textColor = BoardColors.textPrimary
+            } else {
+                countBox.isHidden = true
+            }
         }
         if let timeLabel = persistentTimeLabel {
             timeLabel.stringValue = notification.isTest
@@ -861,15 +912,15 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                           !subtitle.isEmpty,
                           subtitle != threadParts.parentRoom,
                           subtitle != (notification.sender ?? "") {
-                    subtitleLabel.stringValue = "글타래 · \(threadParts.threadTopic) (\(subtitle))"
+                    subtitleLabel.stringValue = Self.singleLine("글타래 · \(threadParts.threadTopic) (\(subtitle))")
                 } else {
-                    subtitleLabel.stringValue = "글타래 · \(threadParts.threadTopic)"
+                    subtitleLabel.stringValue = Self.singleLine("글타래 · \(threadParts.threadTopic)")
                 }
                 subtitleLabel.font = NSFont.systemFont(ofSize: round(12 * mult), weight: .medium)
                 subtitleLabel.textColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.90 : 0.68)
             } else if !privacyMasked, let subtitle = notification.subtitle, !subtitle.isEmpty {
                 subtitleLabel.isHidden = false
-                subtitleLabel.stringValue = subtitle
+                subtitleLabel.stringValue = Self.singleLine(subtitle)
                 subtitleLabel.font = NSFont.systemFont(ofSize: round(12 * mult), weight: .medium)
                 subtitleLabel.textColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.90 : 0.68)
             } else {
@@ -908,7 +959,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                         baseColor: bodyColor
                     ))
                 }
-                bodyLabel.attributedStringValue = attrBody
+                bodyLabel.attributedStringValue = Self.limitingParagraphs(attrBody, to: bodyLabel.maximumNumberOfLines)
             } else {
                 bodyLabel.isHidden = true
             }
@@ -936,10 +987,13 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 if let attText = att.text, !attText.isEmpty {
                     attTextLbl.isHidden = false
                     let textFont = NSFont.systemFont(ofSize: round(11.5 * mult), weight: .regular)
-                    attTextLbl.attributedStringValue = mentionBuilder.attributedString(
-                        text: attText,
-                        baseFont: textFont,
-                        baseColor: BoardColors.textWhite(alpha: 0.84)
+                    attTextLbl.attributedStringValue = Self.limitingParagraphs(
+                        mentionBuilder.attributedString(
+                            text: attText,
+                            baseFont: textFont,
+                            baseColor: BoardColors.textWhite(alpha: 0.84)
+                        ),
+                        to: attTextLbl.maximumNumberOfLines
                     )
                 } else {
                     attTextLbl.isHidden = true
@@ -981,9 +1035,73 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             pFill.layer?.backgroundColor = fillColor.cgColor
         }
 
+        cardSize = NSSize(width: Self.cardWidth, height: measuredCardHeight())
+        let measuredRect = NSRect(origin: .zero, size: cardSize)
+        cardView.frame = measuredRect
+        container.frame = measuredRect
+
         if self.contentView !== cardView {
             self.contentView = cardView
         }
+    }
+
+    /// Dooray thread titles carry the root message, often multi-line; header labels must stay one line or
+    /// their required vertical compression resistance grows the window past `cardSize` into the next banner.
+    private static func singleLine(_ text: String) -> String {
+        text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    /// A truncating line break mode turns cell wrapping off, which makes the label ignore `maximumNumberOfLines`
+    /// and size to every line; word wrapping plus a truncated last line keeps soft wraps within the limit.
+    private static func configureLineLimitedLabel(_ label: NSTextField, maxLines: Int) {
+        label.lineBreakMode = .byWordWrapping
+        label.cell?.truncatesLastVisibleLine = true
+        label.maximumNumberOfLines = maxLines
+    }
+
+    /// `maximumNumberOfLines` does not cap hard line breaks in NSTextField's intrinsic height, so drop
+    /// paragraphs that could never be visible and mark the cut with an ellipsis.
+    private static func limitingParagraphs(_ text: NSAttributedString, to maxLines: Int) -> NSAttributedString {
+        let string = text.string as NSString
+        var paragraphEnds: [Int] = []
+        string.enumerateSubstrings(in: NSRange(location: 0, length: string.length), options: [.byParagraphs, .substringNotRequired]) { _, range, _, stop in
+            paragraphEnds.append(NSMaxRange(range))
+            if paragraphEnds.count > maxLines { stop.pointee = true }
+        }
+        guard maxLines > 0, paragraphEnds.count > maxLines else { return text }
+        let keptLength = paragraphEnds[maxLines - 1]
+        let limited = NSMutableAttributedString(attributedString: text.attributedSubstring(from: NSRange(location: 0, length: keptLength)))
+        let ellipsisAttributes = keptLength > 0 ? text.attributes(at: keptLength - 1, effectiveRange: nil) : [:]
+        limited.append(NSAttributedString(string: "…", attributes: ellipsisAttributes))
+        return limited
+    }
+
+    /// Height from the configured views' own line metrics, so the window never needs to grow to fit them.
+    private func measuredCardHeight() -> CGFloat {
+        var rows: [CGFloat] = []
+        if let headerRow = persistentHeaderRow {
+            rows.append(headerRow.fittingSize.height)
+        }
+        if let subtitle = persistentSubtitleLabel, !subtitle.isHidden {
+            rows.append(subtitle.intrinsicContentSize.height)
+        }
+        if let body = persistentBodyLabel, !body.isHidden {
+            body.preferredMaxLayoutWidth = Self.textColumnWidth
+            rows.append(body.intrinsicContentSize.height)
+        }
+        if let attBox = persistentAttBox, !attBox.isHidden {
+            // attStack sits 3pt bar + 8pt + 8pt inside the column.
+            persistentAttTextLabel?.preferredMaxLayoutWidth = Self.textColumnWidth - 19
+            persistentAttTitleLabel?.preferredMaxLayoutWidth = Self.textColumnWidth - 19
+            rows.append(attBox.fittingSize.height)
+        }
+        let stackHeight = rows.reduce(0) { $0 + ceil($1) } + Self.textStackSpacing * CGFloat(max(0, rows.count - 1))
+        let contentHeight = Self.textTopInset + stackHeight + Self.textBottomInset
+        let scaledMax = ceil(Self.maxCardHeight * max(1.0, CGFloat(settings.fontScale.multiplier)))
+        return min(max(contentHeight, Self.minCardHeight), scaledMax)
     }
 
     private func copyNotificationPayload() {
