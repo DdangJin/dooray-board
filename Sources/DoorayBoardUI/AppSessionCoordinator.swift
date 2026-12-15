@@ -404,8 +404,11 @@ public final class AppSessionCoordinator {
         let mode = settingsStore.load().displayMode
         switch action {
         case .toggleHideBoard:
-            guard mode == .dedicatedBoard else { return }
-            toggleHideBoard()
+            if mode == .dedicatedBoard {
+                toggleHideBoard()
+            } else {
+                selectDisplayMode(.dedicatedBoard)
+            }
         case .togglePause:
             togglePause()
         case .clearBoard:
@@ -700,7 +703,7 @@ public final class AppSessionCoordinator {
     }
 
     public func undoOrRecallLastDisappeared() {
-        if !engine.snapshot.dismissedHistory.isEmpty {
+        if settingsStore.load().displayMode == .dedicatedBoard && !engine.snapshot.dismissedHistory.isEmpty {
             restoreLastDismissed()
         } else {
             replayLatest()
@@ -729,6 +732,7 @@ public final class AppSessionCoordinator {
 
     public func toggleVIPRoom(title: String) {
         applyEffects(engine.toggleVIPChannel(title: title))
+        overlayCoordinator.refreshAppearance()
         onStatusIconNeedsUpdate?()
         logger?.log("[app] toggled VIP channel: \(title)")
     }
@@ -904,6 +908,11 @@ public final class AppSessionCoordinator {
 
     public func activateCardFromMenu(cardId: UUID, optionPressed: Bool) {
         applyEffects(engine.activateCard(cardId: cardId, optionPressed: optionPressed))
+        onStatusIconNeedsUpdate?()
+    }
+
+    public func activateRecentNotification(id: UUID, optionPressed: Bool = false) {
+        applyEffects(engine.activateNotification(notificationId: id, fallbackCandidates: watcherFallbackCandidates, optionPressed: optionPressed))
         onStatusIconNeedsUpdate?()
     }
 
@@ -1139,6 +1148,12 @@ public final class AppSessionCoordinator {
         applyEffects(engine.setDisplayMode(mode))
         onStatusIconNeedsUpdate?()
         logger?.log("[app] displayStyle = \(mode.rawValue)")
+    }
+
+    public func switchDisplayMode() {
+        applyEffects(engine.switchDisplayMode())
+        onStatusIconNeedsUpdate?()
+        logger?.log("[app] switched displayStyle = \(settingsStore.load().displayMode.rawValue)")
     }
 
     public func selectDuration(_ sec: Double) {

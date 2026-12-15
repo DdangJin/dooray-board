@@ -151,6 +151,77 @@ extension BoardEngine {
     }
 
     @discardableResult
+    public func activateNotification(
+        notificationId: UUID,
+        fallbackCandidates: [DoorayNotification] = [],
+        optionPressed: Bool = false
+    ) -> [BoardEffect] {
+        enum Target {
+            case cardOrBanner(UUID)
+            case recentContext(ActivationContext)
+        }
+        let resolved: Target? = lock.withLock {
+            if bannerNotifications.contains(where: { $0.id == notificationId }) {
+                return .cardOrBanner(notificationId)
+            }
+            if let card = _snapshot.cards.first(where: { $0.id == notificationId || $0.messages.contains(where: { $0.id == notificationId }) }) {
+                return .cardOrBanner(card.id)
+            }
+            let settings = settingsStore.load()
+            let candidates = mergedRecentCandidatesLocked(fallbackCandidates: fallbackCandidates, settings: settings)
+            guard let recent = candidates.first(where: { $0.id == notificationId }) else {
+                return nil
+            }
+            var directChannelId = recent.channelId
+            if directChannelId == nil,
+               !recent.isTest,
+               let mapped = lookupChannelIdForTitleLocked(recent.title, settings: settings),
+               !mapped.isEmpty {
+                directChannelId = mapped
+            }
+            var navChannelId = directChannelId
+            if navChannelId == nil, let parentTitle = ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: recent.title) {
+                navChannelId = lookupChannelIdForTitleLocked(parentTitle, settings: settings)
+                if navChannelId == nil {
+                    let strippedParent = ChannelTitleMatcher.strippingMultiTenantPrefix(parentTitle)
+                    if strippedParent != parentTitle {
+                        navChannelId = lookupChannelIdForTitleLocked(strippedParent, settings: settings)
+                    }
+                }
+            }
+            let memberId: String?
+            if let configured = settings.doorayMemberId, !configured.isEmpty {
+                memberId = configured
+            } else if let liveMember = readSyncWatcher?.lookupChannelId(forTitle: "Dooray! News") {
+                memberId = liveMember
+            } else {
+                memberId = ChannelTitleMatcher.lookupChannelId(forTitle: "Dooray! News", in: settings.cachedTitleToChannelId)
+            }
+            let context = ActivationContext(
+                cardTitle: recent.title,
+                navChannelId: navChannelId,
+                directChannelId: directChannelId,
+                memberId: memberId,
+                settings: settings,
+                dismissedBannerId: nil,
+                boardCardsMutated: false,
+                cancelledEffects: [],
+                visibleCountAfter: visibleCountLocked,
+                snapshotAfter: _snapshot
+            )
+            return .recentContext(context)
+        }
+        switch resolved {
+        case .cardOrBanner(let targetId):
+            return activateCard(cardId: targetId, optionPressed: optionPressed)
+        case .recentContext(let context):
+            return completeActivation(context: context, optionPressed: optionPressed)
+        case nil:
+            return []
+        }
+    }
+
+    @discardableResult
     public func openTopPriorityCard(optionPressed: Bool = false) -> (activated: Bool, effects: [BoardEffect]) {
         lock.lock()
         let settings = settingsStore.load()
@@ -159,6 +230,7 @@ extension BoardEngine {
             targetId = (_snapshot.cards.first(where: { $0.highestPriority.isHighPriority }) ?? _snapshot.cards.first)?.id
         } else {
             targetId = (bannerNotifications.reversed().first(where: { $0.priority.isHighPriority }) ?? bannerNotifications.last)?.id
+                ?? _snapshot.cards.first(where: { $0.highestPriority.isHighPriority })?.id
         }
         lock.unlock()
 
@@ -208,7 +280,19 @@ extension BoardEngine {
 
         var effects: [BoardEffect] = []
         if updatedSettings.displayMode == .dedicatedBoard {
-            bannerNotifications.removeAll()
+            if !bannerNotifications.isEmpty {
+                for banner in bannerNotifications {
+                    let isVIP = updatedSettings.isVIPChannel(title: banner.title)
+                    _ = upsertBoardNotificationLocked(
+                        banner,
+                        rule: updatedSettings.mentionRule,
+                        isVIP: isVIP,
+                        effects: &effects
+                    )
+                }
+                sortAndCapCardsLocked(effects: &effects)
+                bannerNotifications.removeAll()
+            }
             effects.append(.dismissAllBanners)
             if !_snapshot.isScreenLocked && !updatedSettings.isBoardHidden {
                 syncSummaryAndAppendRequestsLocked(settings: updatedSettings, to: &effects)

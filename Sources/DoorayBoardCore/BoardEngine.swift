@@ -184,18 +184,31 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     )
                 }
         }
-        return bannerNotifications
-            .reversed()
-            .filter { $0.priority.isHighPriority }
-            .prefix(8)
-            .map { notif in
-                HighPriorityMenuItem(
-                    id: notif.id,
-                    title: notif.title,
-                    priority: notif.priority,
-                    snippet: notif.cleanBody.replacingOccurrences(of: "\n", with: " ")
-                )
-            }
+        var items: [HighPriorityMenuItem] = []
+        var seenChannelKeys: Set<String> = []
+        for notif in bannerNotifications.reversed() where notif.priority.isHighPriority {
+            let key = notif.channelId ?? ChannelTitleMatcher.normalize(notif.title)
+            guard seenChannelKeys.insert(key).inserted else { continue }
+            items.append(HighPriorityMenuItem(
+                id: notif.id,
+                title: notif.title,
+                priority: notif.priority,
+                snippet: notif.cleanBody.replacingOccurrences(of: "\n", with: " ")
+            ))
+        }
+        for card in _snapshot.cards where card.highestPriority.isHighPriority {
+            let key = card.channelId ?? ChannelTitleMatcher.normalize(card.title)
+            guard seenChannelKeys.insert(key).inserted else { continue }
+            let latest = card.messages.first
+            let snippet = latest?.cleanBody.replacingOccurrences(of: "\n", with: " ") ?? ""
+            items.append(HighPriorityMenuItem(
+                id: card.id,
+                title: card.title,
+                priority: card.highestPriority,
+                snippet: snippet
+            ))
+        }
+        return Array(items.prefix(8))
     }
 
     public init(

@@ -1531,4 +1531,101 @@ struct BoardEngineTests {
             return false
         }))
     }
+
+    @Test("Switching from banner to dedicatedBoard migrates active banners into board cards")
+    func setDisplayModeDedicatedBoardMigratesActiveBanners() {
+        let h = makeHarness(
+            settings: SettingsSnapshot(displayMode: .banner, mentionKeywords: ["@김개발"])
+        )
+        let n1 = makeNotif(recId: 11, title: "이디자인", body: "DM 배너", deliveredDate: h.clock.now(), channelId: "1011")
+        let n2 = makeNotif(recId: 12, title: "일반방", body: "박리드: 일반 배너", deliveredDate: h.clock.now().addingTimeInterval(5), channelId: "1012")
+        h.engine.showBatch([n1, n2], bypassFilter: false)
+        #expect(h.engine.visibleCount == 2)
+
+        let effects = h.engine.setDisplayMode(.dedicatedBoard)
+        #expect(h.engine.snapshot.displayMode == .dedicatedBoard)
+        #expect(h.engine.snapshot.cards.count == 2)
+        #expect(h.engine.snapshot.cards.contains(where: { $0.channelId == "1011" }))
+        #expect(h.engine.snapshot.cards.contains(where: { $0.channelId == "1012" }))
+        #expect(effects.contains(.dismissAllBanners))
+        #expect(effects.contains(where: {
+            if case .renderBoard(let snap) = $0 {
+                return snap.displayMode == .dedicatedBoard && snap.cards.count == 2
+            }
+            return false
+        }))
+    }
+
+    @Test("Banner mode preserves unread board P1 items in activeHighPriorityItems and openTopPriorityCard")
+    func bannerModePreservesUnreadBoardP1InHighPriorityItemsAndOpenTopPriority() {
+        let h = makeHarness(
+            settings: SettingsSnapshot(displayMode: .dedicatedBoard, doorayMemberId: "123456", useDeepLinkOnCardClick: true)
+        )
+        let dm = makeNotif(recId: 21, title: "이디자인", body: "안 읽은 DM", deliveredDate: h.clock.now(), channelId: "2021")
+        h.engine.show(dm)
+        #expect(h.engine.activeHighPriorityItems.count == 1)
+
+        // Switch to banner mode with no banners shown yet -> board P1 remains reachable
+        _ = h.engine.setDisplayMode(.banner)
+        #expect(h.engine.activeHighPriorityItems.contains(where: { $0.title == "이디자인" }))
+
+        // Same channel arrives as a banner -> deduplicated without duplicate P1 entry
+        let dmBanner = makeNotif(recId: 22, title: "이디자인", body: "후속 DM", deliveredDate: h.clock.now().addingTimeInterval(10), channelId: "2021")
+        h.engine.show(dmBanner)
+        #expect(h.engine.activeHighPriorityItems.filter { $0.title == "이디자인" }.count == 1)
+
+        // Clear active banner -> openTopPriorityCard falls back to remaining unread board P1 card
+        _ = h.engine.dismissBanner(notificationId: dmBanner.id)
+        let (activated, effects) = h.engine.openTopPriorityCard(optionPressed: false)
+        #expect(activated)
+        #expect(effects.contains(where: {
+            if case .executeActivation(.openDeepLink(let url)) = $0 {
+                return url.absoluteString.contains("2021")
+            }
+            return false
+        }))
+    }
+
+    @Test("activateNotification matches board message ID, active banner ID, and disappeared recent history")
+    func activateNotificationMatchesBoardMessageIdBannerIdAndRecentHistory() {
+        let h = makeHarness(
+            settings: SettingsSnapshot(displayMode: .dedicatedBoard, doorayMemberId: "123456", useDeepLinkOnCardClick: true)
+        )
+        let msg = makeNotif(recId: 31, title: "플랫폼팀", body: "박리드: 확인", deliveredDate: h.clock.now(), channelId: "3031")
+        h.engine.show(msg)
+
+        // 1) Board message ID (distinct from ChannelCard.id)
+        let boardEffects = h.engine.activateNotification(notificationId: msg.id)
+        #expect(boardEffects.contains(where: {
+            if case .executeActivation(.openDeepLink(let url)) = $0 {
+                return url.absoluteString.contains("3031")
+            }
+            return false
+        }))
+
+        // 2) Disappeared recent history ID (even after card dismissed)
+        let cardId = h.engine.snapshot.cards.first!.id
+        _ = h.engine.dismissCard(cardId: cardId)
+        #expect(h.engine.snapshot.cards.isEmpty)
+        let recentEffects = h.engine.activateNotification(notificationId: msg.id)
+        #expect(recentEffects.contains(where: {
+            if case .executeActivation(.openDeepLink(let url)) = $0 {
+                return url.absoluteString.contains("3031")
+            }
+            return false
+        }))
+
+        // 3) Active banner ID
+        _ = h.engine.setDisplayMode(.banner)
+        let banner = makeNotif(recId: 32, title: "김개발", body: "배너 DM", deliveredDate: h.clock.now().addingTimeInterval(5), channelId: "3032")
+        h.engine.show(banner)
+        let bannerEffects = h.engine.activateNotification(notificationId: banner.id)
+        #expect(bannerEffects.contains(where: {
+            if case .executeActivation(.openDeepLink(let url)) = $0 {
+                return url.absoluteString.contains("3032")
+            }
+            return false
+        }))
+        #expect(bannerEffects.contains(.dismissBanner(banner.id)))
+    }
 }

@@ -653,7 +653,19 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.coordinator.handleHotKeyAction(.openTopPriorityRoom)
         XCTAssertEqual(h.workspace.openedURLs.count, 1)
 
-        // In banner mode: toggleHideBoard is ignored, while undoDismissed, togglePause & openTopPriorityRoom work
+        // In banner mode: toggleHideBoard switches back to dedicatedBoard; undoDismissed recalls a banner even if board dismissedHistory is non-empty
+        h.coordinator.applyEffects(h.engine.dismissCard(cardId: cardId))
+        XCTAssertFalse(h.engine.snapshot.dismissedHistory.isEmpty)
+
+        h.coordinator.selectDisplayMode(.banner)
+        XCTAssertEqual(h.settings.load().displayMode, .banner)
+
+        // Pressing Ctrl+Opt+Cmd+B in banner mode switches to dedicatedBoard
+        h.coordinator.handleHotKeyAction(.toggleHideBoard)
+        XCTAssertEqual(h.settings.load().displayMode, .dedicatedBoard)
+        XCTAssertFalse(h.settings.load().isBoardHidden)
+
+        // Switch back to banner mode and verify undoDismissed recalls a banner (not dead board restore)
         h.coordinator.selectDisplayMode(.banner)
         let bannerItem = NotificationClassifier.makeNotification(
             recId: 2,
@@ -668,13 +680,11 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.coordinator.handleWatcherEvent(.notifications([bannerItem]))
         XCTAssertEqual(h.engine.visibleCount, 1)
 
-        h.coordinator.handleHotKeyAction(.toggleHideBoard)
-        XCTAssertFalse(h.settings.load().isBoardHidden)
-
         h.coordinator.handleHotKeyAction(.clearBoard)
         XCTAssertEqual(h.engine.visibleCount, 0)
         h.coordinator.handleHotKeyAction(.undoDismissed)
         XCTAssertEqual(h.engine.visibleCount, 1)
+        XCTAssertEqual(h.overlay.activeBannerCount, 1)
 
         h.coordinator.handleHotKeyAction(.togglePause)
         XCTAssertTrue(h.settings.load().isPaused)
