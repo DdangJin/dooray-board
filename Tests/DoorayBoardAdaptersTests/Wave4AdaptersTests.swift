@@ -159,7 +159,7 @@ struct Wave4AdaptersTests {
                 if request.prompt.contains("HungRoom") {
                     // Simulate uncooperative cancellation in XPC call (ignores Task.isCancelled)
                     await withCheckedContinuation { cont in
-                        DispatchQueue.global().asyncAfter(deadline: .now() + 0.45) {
+                        DispatchQueue.global().asyncAfter(deadline: .now() + 3.0) {
                             cont.resume()
                         }
                     }
@@ -202,8 +202,8 @@ struct Wave4AdaptersTests {
         }
         let elapsed = Date().timeIntervalSince(start)
         #expect(waitResult == .success)
-        // Must NOT wait for the 0.45s hung sleep to finish!
-        #expect(elapsed < 0.35)
+        // Must NOT wait for the 3s hung sleep; the wide margin keeps slow CI runners from flaking.
+        #expect(elapsed < 1.5)
 
         let hungOutcomes = outcomes.elements.filter { $0.0 == hungCard.id }.map(\.1)
         let okOutcomes = outcomes.elements.filter { $0.0 == okCard.id }.map(\.1)
