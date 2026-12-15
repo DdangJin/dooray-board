@@ -6,7 +6,7 @@
 
 [![macOS](https://img.shields.io/badge/macOS-14.0%2B-black?logo=apple)](https://www.apple.com/macos/)
 [![Swift](https://img.shields.io/badge/Swift_6-Zero_Dependencies-orange?logo=swift)](https://www.swift.org/)
-[![Release](https://img.shields.io/badge/Release-v1.13.2-blue)](https://github.com/DdangJin/dooray-board/releases)
+[![Release](https://img.shields.io/badge/Release-v1.14.0-blue)](https://github.com/DdangJin/dooray-board/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 [빠른 시작](#빠른-시작) · [모드 비교](#전용-보드-vs-배너-모드) · [첨부 미리보기](#두레이-첨부attachment-미리보기) · [상세 사용 가이드](docs/USAGE.md) · [아키텍처 & 보안](docs/ARCHITECTURE.md)
