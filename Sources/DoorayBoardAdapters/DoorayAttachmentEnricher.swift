@@ -1146,6 +1146,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
     }
 
+    public func makeThreadEventStream() -> any ThreadEventStreaming {
+        ThreadSocket(logger: logger, authorize: { [weak self] in await self?.authorizeThreadSocket() })
+    }
+
     func authorizeThreadSocket() async -> (request: URLRequest, memberId: String)? {
         await withCheckedContinuation { continuation in
             enrichQueue.async { [weak self] in

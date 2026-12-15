@@ -217,8 +217,13 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 
 ## 6. 로그 확인 & 문제 해결
 
+`--status`와 `--status --json`의 `lastThreadSocketStatus`는 마지막 연결 로그와 시각입니다.
+`connected`는 연결 성공, `pong`은 실제 서버 응답입니다. 첫 응답 이후 약 1분마다 누적 응답 수를 기록합니다.
+`disconnected`에는 끊긴 원인과 재시도 대기 시간이, `stopped`에는 앱 종료·화면 잠자기·저전력 모드 등으로 감시를 중지한 시각이 남습니다.
+
 ```bash
 tail -f ~/Library/Logs/dooray-board.log   # 실시간 로그 확인
+grep -F '[thread-socket]' ~/Library/Logs/dooray-board.log | tail -10
 pgrep -fl DoorayBoard                      # 실행 PID 확인
 codesign -dvvv /Applications/DoorayBoard.app
 ./test.sh                                  # 전체 테스트 & 불변식 점검

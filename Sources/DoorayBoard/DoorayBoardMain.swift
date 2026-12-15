@@ -66,6 +66,8 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     let lastThreadWatcherLine = logTailLines
         .filter { $0.contains("[thread-watcher] baselined") || $0.contains("[thread-watcher] detected") || $0.contains("[thread-watcher] remote read") }
         .last ?? "(no thread-watcher activity logged yet)"
+    let lastThreadSocketLine = logTailLines.last { $0.contains("] [thread-socket] ") }
+        ?? "(no thread socket status logged yet)"
     let lastDoorayLogLine = logTailLines
         .filter { $0.contains("[dooray-log]") }
         .last ?? "(no dooray-log activity logged yet)"
@@ -147,6 +149,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
             "usernotedReadOnly": userNotedStatus,
             "lastWatcherStatus": lastWatcherLine,
             "lastThreadWatcherStatus": lastThreadWatcherLine,
+            "lastThreadSocketStatus": lastThreadSocketLine,
             "lastDoorayLogStatus": lastDoorayLogLine,
         ]
         if let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
@@ -189,6 +192,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     print("usernotedReadOnly: \(userNotedStatus)")
     print("lastWatcherStatus: \(lastWatcherLine)")
     print("lastThreadWatcherStatus: \(lastThreadWatcherLine)")
+    print("lastThreadSocketStatus: \(lastThreadSocketLine)")
     print("lastDoorayLogStatus: \(lastDoorayLogLine)")
 }
 

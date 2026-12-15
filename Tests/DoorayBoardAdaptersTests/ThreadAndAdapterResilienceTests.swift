@@ -1222,6 +1222,7 @@ struct ThreadAndAdapterResilienceTests {
         #expect(obj?["customQuietEndMinute"] != nil)
         #expect(obj?["customQuietWeekdaysOnly"] != nil)
         #expect(obj?["lastThreadWatcherStatus"] != nil)
+        #expect(obj?["lastThreadSocketStatus"] is String)
         #expect(!statusJSON.out.contains("SESSION="))
     }
 }

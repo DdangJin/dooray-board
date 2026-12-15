@@ -24,6 +24,33 @@ struct ThreadSocketTests {
         #expect(!ThreadSocket.decode(Data(#"{"type":"ping","content":{"type":"pong"}}"#.utf8), memberId: "7").pong)
     }
 
+    @Test(.timeLimit(.minutes(1))) func rejectedHandshakeLogsRetryWithoutRequestDetails() async throws {
+        let logger = StubLogger()
+        let (delays, waits) = AsyncStream<Duration>.makeStream()
+        let (hold, release) = AsyncStream<Void>.makeStream()
+        let socket = ThreadSocket(logger: logger, authorize: {
+            var request = URLRequest(url: URL(string: "https://example.invalid/private?token=private-value")!)
+            request.setValue("SESSION=private-cookie", forHTTPHeaderField: "Cookie")
+            return (request, "543210")
+        }, sleep: { delay in
+            waits.yield(delay)
+            var iterator = hold.makeAsyncIterator()
+            _ = await iterator.next()
+        })
+        defer { release.finish(); socket.stop() }
+        socket.start { _ in Issue.record("Rejected request reported a connection") }
+        var iterator = delays.makeAsyncIterator()
+        let delay = try #require(await iterator.next())
+        socket.stop()
+        socket.stop()
+        #expect(delay == .seconds(1))
+        #expect(logger.messages == [
+            "[thread-socket] connecting",
+            "[thread-socket] disconnected reason=authorization retry=1s",
+            "[thread-socket] stopped",
+        ])
+    }
+
     @Test(.timeLimit(.minutes(1))) func retriesWithFreshAuthorizationAndCancelsPendingBackoffOnStop() async throws {
         let (retries, waits) = AsyncStream<Retry>.makeStream()
         let (cancellations, cancelled) = AsyncStream<Void>.makeStream()

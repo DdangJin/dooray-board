@@ -1,4 +1,5 @@
 import CoreFoundation
+import DoorayBoardCore
 import Foundation
 
 public protocol ThreadEventStreaming: AnyObject, Sendable {
@@ -53,6 +54,7 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
         let heartbeat: DispatchSourceTimer
         var opened = false
         var awaitingPong = false
+        var pongCount = 0
 
         init(memberId: String, session: URLSession, socket: URLSessionWebSocketTask, heartbeat: DispatchSourceTimer) {
             self.memberId = memberId
@@ -68,6 +70,12 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
         }
     }
 
+    // ConsoleLogger publishes its input. Never interpolate socket URLs, errors, frames or close reasons.
+    private enum Failure: String {
+        case authorization, handshakeTimeout, pongTimeout, send, receive, peerClosed
+    }
+
+    private let logger: (any LoggerPort)?
     private let authorize: @Sendable () async -> (request: URLRequest, memberId: String)?
     private let sleep: @Sendable (Duration) async -> Void
     private let queue = DispatchQueue(label: "io.github.ddangjin.dooray-board.thread-socket", qos: .utility)
@@ -78,14 +86,12 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
     private var generation: UInt64 = 0
     private var retrySeconds = 1
 
-    convenience init(authorize: @escaping @Sendable () async -> (request: URLRequest, memberId: String)?) {
-        self.init(authorize: authorize, sleep: { try? await Task.sleep(for: $0) })
-    }
-
     init(
+        logger: (any LoggerPort)? = nil,
         authorize: @escaping @Sendable () async -> (request: URLRequest, memberId: String)?,
-        sleep: @escaping @Sendable (Duration) async -> Void
+        sleep: @escaping @Sendable (Duration) async -> Void = { try? await Task.sleep(for: $0) }
     ) {
+        self.logger = logger
         self.authorize = authorize
         self.sleep = sleep
         queue.setSpecific(key: queueKey, value: true)
@@ -101,12 +107,15 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
             guard receiver == nil else { return }
             receiver = receive
             retrySeconds = 1
+            logger?.log("[thread-socket] connecting")
             authorize(after: .zero)
         }
     }
 
     func stop() {
         onQueue {
+            guard receiver != nil else { return }
+            logger?.log("[thread-socket] stopped")
             receiver = nil
             generation &+= 1
             pendingAuthorization?.cancel()
@@ -141,7 +150,7 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
         guard let (request, memberId) = authorization,
               request.url?.scheme?.lowercased() == "wss", request.url?.host?.isEmpty == false,
               DoorayDeepLinkResolver.isStrictAsciiDigits(memberId) else {
-            retry()
+            retry(reason: .authorization)
             return
         }
 
@@ -150,7 +159,7 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
                 self?.queue.async { [weak self] in self?.markConnected(token: token) }
             },
             closed: { [weak self] in
-                self?.queue.async { [weak self] in self?.disconnect(token: token) }
+                self?.queue.async { [weak self] in self?.disconnect(token: token, reason: .peerClosed) }
             }
         )
         let configuration = URLSessionConfiguration.ephemeral
@@ -174,6 +183,7 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
     private func markConnected(token: UInt64) {
         guard token == generation, let connection, !connection.opened else { return }
         connection.opened = true
+        logger?.log("[thread-socket] connected")
         connection.heartbeat.schedule(deadline: .now() + .seconds(10), repeating: .seconds(10))
         receiver?(.connected(memberId: connection.memberId))
     }
@@ -181,13 +191,13 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
     private func heartbeat(token: UInt64) {
         guard token == generation, let connection else { return }
         guard connection.opened, !connection.awaitingPong else {
-            disconnect(token: token)
+            disconnect(token: token, reason: connection.opened ? .pongTimeout : .handshakeTimeout)
             return
         }
         connection.awaitingPong = true
         connection.socket.send(.string(#"{"type":"ping"}"#)) { [weak self] error in
             guard error != nil else { return }
-            self?.queue.async { [weak self] in self?.disconnect(token: token) }
+            self?.queue.async { [weak self] in self?.disconnect(token: token, reason: .send) }
         }
     }
 
@@ -200,7 +210,7 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
     private func handle(_ result: Result<URLSessionWebSocketTask.Message, any Error>, token: UInt64) {
         guard token == generation, let connection else { return }
         guard case let .success(message) = result else {
-            disconnect(token: token)
+            disconnect(token: token, reason: .receive)
             return
         }
         markConnected(token: token)
@@ -212,6 +222,10 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
         }
         if decoded.pong, connection.awaitingPong {
             connection.awaitingPong = false
+            connection.pongCount += 1
+            if connection.pongCount % 6 == 1 {
+                logger?.log("[thread-socket] pong count=\(connection.pongCount)")
+            }
             // Reset only after the server has shown the connection is healthy.
             retrySeconds = 1
         }
@@ -223,15 +237,18 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
         receive(from: connection.socket, token: token)
     }
 
-    private func disconnect(token: UInt64) {
+    private func disconnect(token: UInt64, reason: Failure) {
         guard token == generation, let connection else { return }
         self.connection = nil
+        let status = (connection.socket.response as? HTTPURLResponse)?.statusCode
         connection.cancel()
-        retry()
+        retry(reason: reason, status: status)
         if connection.opened { receiver?(.disconnected) }
     }
 
-    private func retry() {
+    private func retry(reason: Failure, status: Int? = nil) {
+        let http = status.map { " http=\($0)" } ?? ""
+        logger?.log("[thread-socket] disconnected reason=\(reason.rawValue)\(http) retry=\(retrySeconds)s")
         let delay = Duration.seconds(retrySeconds)
         retrySeconds = min(retrySeconds * 2, 60)
         authorize(after: delay)

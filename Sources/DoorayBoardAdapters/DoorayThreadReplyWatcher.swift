@@ -1,12 +1,6 @@
 import DoorayBoardCore
 import Foundation
 
-public extension DoorayAttachmentEnricher {
-    func makeThreadEventStream() -> any ThreadEventStreaming {
-        ThreadSocket { [weak self] in await self?.authorizeThreadSocket() }
-    }
-}
-
 public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWatcherPort {
     private struct TrackedThread {
         let channelId: String
