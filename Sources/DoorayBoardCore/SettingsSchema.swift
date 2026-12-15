@@ -75,28 +75,52 @@ public enum BannerPosition: String, CaseIterable, Sendable {
     }
 }
 
-public enum FontScaleOption: String, CaseIterable, Sendable {
-    case compact
-    case normal
-    case large
-    case extraLarge
+/// Board/banner text scale as an integer percent; every stored or user-entered value goes through `normalized`.
+public enum FontScale {
+    public static let minPercent = 70
+    public static let maxPercent = 160
+    public static let stepPercent = 5
+    public static let defaultPercent = 100
+    /// Former fixed options, kept as slider tick marks.
+    public static let presetPercents = [85, 100, 115, 130]
+    /// Pre-percent UserDefaults key holding a `compact`/`normal`/`large`/`extraLarge` raw value; read only for migration.
+    public static let legacyStorageKey = "fontScale"
 
-    public var displayTitle: String {
-        switch self {
-        case .compact: return "작게 (85%)"
-        case .normal: return "보통 (100%)"
-        case .large: return "크게 (115%)"
-        case .extraLarge: return "매우 크게 (130%)"
+    public static func normalized(_ percent: Int) -> Int {
+        normalized(Double(percent))
+    }
+
+    public static func normalized(_ percent: Double) -> Int {
+        guard percent.isFinite else { return defaultPercent }
+        let step = Double(stepPercent)
+        let snapped = Int((percent / step).rounded()) * stepPercent
+        return max(minPercent, min(maxPercent, snapped))
+    }
+
+    public static func stepped(_ percent: Int, by steps: Int) -> Int {
+        normalized(normalized(percent) + steps * stepPercent)
+    }
+
+    public static func multiplier(forPercent percent: Int) -> Double {
+        Double(normalized(percent)) / 100
+    }
+
+    public static func migratedPercent(fromLegacyRawValue raw: String) -> Int? {
+        switch raw {
+        case "compact": return 85
+        case "normal": return 100
+        case "large": return 115
+        case "extraLarge": return 130
+        default: return nil
         }
     }
 
-    public var multiplier: Double {
-        switch self {
-        case .compact: return 0.85
-        case .normal: return 1.0
-        case .large: return 1.15
-        case .extraLarge: return 1.3
-        }
+    public static func displayText(forPercent percent: Int) -> String {
+        "\(normalized(percent))%"
+    }
+
+    public static func accessibilityValue(forPercent percent: Int) -> String {
+        "글자 크기 \(displayText(forPercent: percent))"
     }
 }
 
@@ -306,7 +330,7 @@ public enum SettingsKey: String, CaseIterable, Sendable {
     case quietHoursOverrideUntil
     case focusSyncOverrideUntil
     case syncWithMacOSFocus
-    case fontScale
+    case fontScalePercent
     case backdropOpacity
     case autoExpireMinutes
     case keepHighPriorityOnAutoExpire
@@ -359,7 +383,10 @@ public struct SettingsSnapshot: Equatable, Sendable {
     public var quietHoursOverrideUntil: Date?
     public var focusSyncOverrideUntil: Date?
     public var syncWithMacOSFocus: Bool
-    public var fontScale: FontScaleOption
+    /// Always within `FontScale.minPercent...maxPercent` on a `FontScale.stepPercent` grid.
+    public var fontScalePercent: Int {
+        didSet { fontScalePercent = FontScale.normalized(fontScalePercent) }
+    }
     public var backdropOpacity: BackdropOpacityOption
     public var autoExpireOption: AutoExpireOption
     public var keepHighPriorityOnAutoExpire: Bool
@@ -406,7 +433,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
         quietHoursOverrideUntil: Date? = nil,
         focusSyncOverrideUntil: Date? = nil,
         syncWithMacOSFocus: Bool = false,
-        fontScale: FontScaleOption = .normal,
+        fontScalePercent: Int = FontScale.defaultPercent,
         backdropOpacity: BackdropOpacityOption = .normal,
         autoExpireOption: AutoExpireOption = .off,
         keepHighPriorityOnAutoExpire: Bool = true,
@@ -448,7 +475,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
         self.quietHoursOverrideUntil = quietHoursOverrideUntil
         self.focusSyncOverrideUntil = focusSyncOverrideUntil
         self.syncWithMacOSFocus = syncWithMacOSFocus
-        self.fontScale = fontScale
+        self.fontScalePercent = FontScale.normalized(fontScalePercent)
         self.backdropOpacity = backdropOpacity
         self.autoExpireOption = autoExpireOption
         self.keepHighPriorityOnAutoExpire = keepHighPriorityOnAutoExpire
@@ -471,6 +498,10 @@ public struct SettingsSnapshot: Equatable, Sendable {
         self.boardWindowFrame = boardWindowFrame
         self.cliDisplayOverride = cliDisplayOverride
         self.isMacOSFocusActive = isMacOSFocusActive
+    }
+
+    public var fontScaleMultiplier: Double {
+        FontScale.multiplier(forPercent: fontScalePercent)
     }
 
     public var effectiveTargetDisplayId: UInt32? {

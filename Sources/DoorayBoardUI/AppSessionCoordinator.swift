@@ -1024,10 +1024,12 @@ public final class AppSessionCoordinator {
         logger?.log("[app] keepHighPriorityOnAutoExpire = \(updated.keepHighPriorityOnAutoExpire)")
     }
 
-    public func selectFontScale(_ opt: FontScaleOption) {
-        settingsStore.update { $0.fontScale = opt }
+    public func selectFontScalePercent(_ percent: Int) {
+        let normalized = FontScale.normalized(percent)
+        guard settingsStore.load().fontScalePercent != normalized else { return }
+        settingsStore.update { $0.fontScalePercent = normalized }
         overlayCoordinator.refreshAppearance()
-        logger?.log("[app] fontScale = \(opt.rawValue)")
+        logger?.log("[app] fontScalePercent = \(normalized)")
     }
 
     public func selectBackdropOpacity(_ opt: BackdropOpacityOption) {

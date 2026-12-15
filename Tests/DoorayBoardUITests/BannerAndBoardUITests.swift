@@ -1394,7 +1394,7 @@ final class BannerAndBoardUITests: XCTestCase {
         var snoozed = false
         let banner = BannerPanel(
             notification: notif,
-            settings: SettingsSnapshot(displayMode: .banner, toastDuration: 6.0, fontScale: .large),
+            settings: SettingsSnapshot(displayMode: .banner, toastDuration: 6.0, fontScalePercent: 115),
             motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
             onSnoozeRequested: { _ in snoozed = true }
         )
@@ -1415,7 +1415,7 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertTrue(snoozed)
 
         // Updating banner preserves glass surface instance and hides progress bar when duration == 0
-        banner.update(with: notif, settings: SettingsSnapshot(displayMode: .banner, toastDuration: 0, fontScale: .large))
+        banner.update(with: notif, settings: SettingsSnapshot(displayMode: .banner, toastDuration: 0, fontScalePercent: 115))
         banner.scheduleDismiss(after: 0)
         XCTAssertEqual(banner.glassSurfaceIdentifierForTesting, initialSurfaceId)
         XCTAssertFalse(banner.isProgressBarVisibleForTesting)
@@ -1831,7 +1831,7 @@ final class BannerAndBoardUITests: XCTestCase {
         )
         defer { bannerPanel.close() }
         bannerPanel.setHoveredForTesting(true)
-        bannerPanel.updateSettings(SettingsSnapshot(displayMode: .banner, toastDuration: 10.0, fontScale: .large))
+        bannerPanel.updateSettings(SettingsSnapshot(displayMode: .banner, toastDuration: 10.0, fontScalePercent: 115))
         XCTAssertLessThan(bannerPanel.progressFillAlphaForTesting, 0.9)
 
         // BoardStandbyView dims CTA and subtitle during dimStandby
@@ -1923,9 +1923,9 @@ final class BannerAndBoardUITests: XCTestCase {
             DoorayNotification(recId: 3, title: "개발팀", subtitle: "긴 부제\n두 번째 줄", body: "", sender: "김개발", cleanBody: String(repeating: "아주 긴 본문 텍스트 내용입니다. ", count: 8), priority: .mention, deliveredDate: now, isTest: false, attachment: link),
             DoorayNotification(recId: 4, title: "짧은방", subtitle: nil, body: "안녕", deliveredDate: now, isTest: false),
         ]
-        for scale in FontScaleOption.allCases {
+        for percent in [FontScale.minPercent, FontScale.defaultPercent, FontScale.maxPercent] {
             for position in [BannerPosition.topRight, .bottomRight] {
-                let settings = SettingsSnapshot(displayMode: .banner, toastDuration: 0, bannerPosition: position, fontScale: scale)
+                let settings = SettingsSnapshot(displayMode: .banner, toastDuration: 0, bannerPosition: position, fontScalePercent: percent)
                 let coordinator = makeBannerCoordinator(settings: settings)
                 coordinator.apply(shapes.map { .showBanner($0) })
                 XCTAssertEqual(coordinator.activeBannerCount, 4)

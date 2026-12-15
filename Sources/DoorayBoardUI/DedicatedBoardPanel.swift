@@ -239,6 +239,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var isClockTimerRunningForTesting: Bool { clockTimer.isRunning }
     public var botTickerFrameForTesting: NSRect? { botTickerView?.frame }
     public var botTickerViewForTesting: BotTickerBarView? { botTickerView }
+    public var botTickerLayoutIssuesForTesting: [String] { botTickerView?.layoutIssuesForTesting ?? ["missing ticker"] }
     public var clockTimerFireIntervalForTesting: TimeInterval? { clockTimerFireInterval }
     public var cardViewsForTesting: [BoardCardView] { cardViews }
     public var standbyViewForTesting: BoardStandbyView? { standbyView }
@@ -1305,14 +1306,14 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         let upperCanvasH: CGFloat
 
         if !mainCards.isEmpty && !botCards.isEmpty {
-            let tickerH: CGFloat = ceil(38 * CGFloat(settings.fontScale.multiplier))
+            let tickerH: CGFloat = ceil(38 * CGFloat(settings.fontScaleMultiplier))
             let tickerGap: CGFloat = 10
             let tickerFrame = NSRect(x: pad, y: pad, width: canvasW, height: tickerH)
             if let existingTicker = botTickerView {
                 existingTicker.configure(
                     frame: tickerFrame,
                     botCards: botCards,
-                    fontMultiplier: settings.fontScale.multiplier,
+                    fontMultiplier: settings.fontScaleMultiplier,
                     privacyModeEnabled: settings.privacyModeEnabled,
                     motionInput: motionInput,
                     onActivate: { [weak self] anchor in
@@ -1327,7 +1328,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 let ticker = BotTickerBarView(
                     frame: tickerFrame,
                     botCards: botCards,
-                    fontMultiplier: settings.fontScale.multiplier,
+                    fontMultiplier: settings.fontScaleMultiplier,
                     privacyModeEnabled: settings.privacyModeEnabled,
                     motionInput: motionInput,
                     onActivate: { [weak self] anchor in
@@ -1478,8 +1479,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             cols = min(6, max(4, Int(floor((contentW + gap) / 556))))
         }
         let cardW = floor((contentW - gap * CGFloat(cols - 1)) / CGFloat(cols))
-        let baseCardH: CGFloat = ceil(186 * CGFloat(settings.fontScale.multiplier))
-        let expandedCardH: CGFloat = ceil(300 * CGFloat(settings.fontScale.multiplier))
+        let baseCardH: CGFloat = ceil(186 * CGFloat(settings.fontScaleMultiplier))
+        let expandedCardH: CGFloat = ceil(300 * CGFloat(settings.fontScaleMultiplier))
         let rows = Int(ceil(Double(displayCards.count) / Double(cols)))
 
         var rowHeights: [CGFloat] = []
@@ -1592,7 +1593,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                     scale: item.scale,
                     isDense: item.isDense,
                     isExpanded: expandedCardIds.contains(cardId),
-                    fontMultiplier: settings.fontScale.multiplier,
+                    fontMultiplier: settings.fontScaleMultiplier,
                     useDeepLinkOnCardClick: settings.useDeepLinkOnCardClick,
                     privacyModeEnabled: settings.privacyModeEnabled,
                     mentionMatcher: mentionMatcher,
@@ -1932,7 +1933,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             scale: scale,
             isDense: isDense,
             isExpanded: expandedCardIds.contains(cardId),
-            fontMultiplier: settings.fontScale.multiplier,
+            fontMultiplier: settings.fontScaleMultiplier,
             useDeepLinkOnCardClick: settings.useDeepLinkOnCardClick,
             privacyModeEnabled: settings.privacyModeEnabled,
             mentionMatcher: mentionMatcher,

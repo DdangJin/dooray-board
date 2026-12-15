@@ -32,6 +32,11 @@ public final class BoardStandbyView: NSView {
 
     public var subtitleMaximumNumberOfLinesForTesting: Int { subtitleLabel.maximumNumberOfLines }
     public var clockFontSizeForTesting: CGFloat { clockLabel.font?.pointSize ?? 0 }
+    public var layoutIssuesForTesting: [String] {
+        superview?.layoutSubtreeIfNeeded()
+        guard let host = superview else { return ["not installed"] }
+        return LayoutAudit.clippedViews(in: self, container: host)
+    }
 
     public var currentPixelShiftOffset: NSPoint {
         NSPoint(x: centerXConstraint.constant, y: centerYConstraint.constant)
@@ -240,7 +245,7 @@ public final class BoardStandbyView: NSView {
 
         clockLabel.stringValue = BoardFormatters.formatTime(now, calendar: calendar)
         dateLabel.stringValue = BoardFormatters.formatKoreanDate(now, calendar: calendar)
-        let mult = CGFloat(settings.fontScale.multiplier)
+        let mult = CGFloat(settings.fontScaleMultiplier)
         if abs(mult - lastFontMultiplier) > 0.001 {
             lastFontMultiplier = mult
             clockLabel.font = NSFont.monospacedDigitSystemFont(ofSize: round(56 * mult), weight: .light)
@@ -363,7 +368,7 @@ public final class BoardStandbyView: NSView {
     ) {
         clockLabel.stringValue = BoardFormatters.formatTime(now, calendar: calendar)
         dateLabel.stringValue = BoardFormatters.formatKoreanDate(now, calendar: calendar)
-        let mult = CGFloat(currentSettings.fontScale.multiplier)
+        let mult = CGFloat(currentSettings.fontScaleMultiplier)
         if abs(mult - lastFontMultiplier) > 0.001 {
             lastFontMultiplier = mult
             clockLabel.font = NSFont.monospacedDigitSystemFont(ofSize: round(56 * mult), weight: .light)

@@ -17,6 +17,10 @@ public final class BotTickerBarView: AccessibleCardContainerView {
 
     public var closeButtonForTesting: PillActionButton { closeButton }
     public var summaryTextForTesting: String { summaryLabel.stringValue }
+    public var layoutIssuesForTesting: [String] {
+        layoutSubtreeIfNeeded()
+        return LayoutAudit.clippedViews(in: self, container: self)
+    }
 
     private var isHovered = false {
         didSet {

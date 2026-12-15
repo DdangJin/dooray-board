@@ -457,7 +457,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         let rootRect = NSRect(origin: .zero, size: cardSize)
         let viewState = presenter.buildViewState(notification: notification, settings: settings)
         let motionInput = motionInputProvider()
-        let mult = CGFloat(settings.fontScale.multiplier)
+        let mult = CGFloat(settings.fontScaleMultiplier)
         let mentionBuilder = MentionAttributedTextBuilder(
             matcher: mentionMatcher,
             rule: MentionRule(
@@ -1100,7 +1100,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
         let stackHeight = rows.reduce(0) { $0 + ceil($1) } + Self.textStackSpacing * CGFloat(max(0, rows.count - 1))
         let contentHeight = Self.textTopInset + stackHeight + Self.textBottomInset
-        let scaledMax = ceil(Self.maxCardHeight * max(1.0, CGFloat(settings.fontScale.multiplier)))
+        let scaledMax = ceil(Self.maxCardHeight * max(1.0, CGFloat(settings.fontScaleMultiplier)))
         return min(max(contentHeight, Self.minCardHeight), scaledMax)
     }
 

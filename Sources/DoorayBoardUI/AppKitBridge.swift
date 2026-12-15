@@ -251,3 +251,52 @@ public enum GlassSurfaceFactory {
         return (effectView, effectView)
     }
 }
+
+// MARK: - Layout Audit (testing hooks)
+
+@MainActor
+enum LayoutAudit {
+    /// Visible text fields, buttons and images under `root` that spill outside `container` or are squeezed below one text line.
+    static func clippedViews(in root: NSView, container: NSView) -> [String] {
+        var issues: [String] = []
+        visit(root, container: container, issues: &issues)
+        return issues
+    }
+
+    private static func visit(_ view: NSView, container: NSView, issues: inout [String]) {
+        guard !view.isHidden else { return }
+        let name = describe(view)
+        if view is NSTextField || view is PillActionButton || view is NSImageView {
+            let rect = view.convert(view.bounds, to: container)
+            if rect.minX < -0.5 || rect.minY < -0.5 || rect.maxX > container.bounds.width + 0.5 || rect.maxY > container.bounds.height + 0.5 {
+                issues.append("outside: \(name)")
+            }
+            if let label = view as? NSTextField, !label.stringValue.isEmpty,
+               let font = (label.attributedStringValue.attribute(.font, at: 0, effectiveRange: nil) as? NSFont) ?? label.font {
+                let oneLine = ceil(font.ascender - font.descender)
+                if view.frame.height + 1 < oneLine {
+                    issues.append("squeezed: \(name)")
+                }
+                if label.maximumNumberOfLines == 1, view.frame.height + 0.5 < label.intrinsicContentSize.height {
+                    issues.append("compressed: \(name)")
+                }
+                let truncates = [.byTruncatingTail, .byTruncatingMiddle, .byTruncatingHead].contains(label.lineBreakMode)
+                if !truncates, label.cell?.wraps != true, view.frame.width + 1 < label.intrinsicContentSize.width {
+                    issues.append("cut off: \(name)")
+                }
+            }
+            if view.frame.width < 0.5 {
+                issues.append("collapsed: \(name)")
+            }
+        }
+        for sub in view.subviews {
+            visit(sub, container: container, issues: &issues)
+        }
+    }
+
+    private static func describe(_ view: NSView) -> String {
+        if let label = view as? NSTextField { return label.stringValue }
+        if let button = view as? PillActionButton { return "button \(button.toolTip ?? "")" }
+        return String(describing: type(of: view))
+    }
+}

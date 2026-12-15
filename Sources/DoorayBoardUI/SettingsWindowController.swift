@@ -22,7 +22,7 @@ public struct SettingsWindowCallbacks {
     public var onPromptCustomDisplay: () -> Void = {}
     public var onSelectBoardPlacement: (BoardPlacement) -> Void = { _ in }
     public var onToggleBoardWindowAlwaysOnTop: () -> Void = {}
-    public var onSelectFontScale: (FontScaleOption) -> Void = { _ in }
+    public var onSelectFontScalePercent: (Int) -> Void = { _ in }
     public var onSelectBackdropOpacity: (BackdropOpacityOption) -> Void = { _ in }
     public var onToggleDimStandby: () -> Void = {}
     public var onSelectDuration: (Double) -> Void = { _ in }
@@ -120,7 +120,19 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private let targetDisplayPopup = NSPopUpButton()
     private let boardPlacementPopup = NSPopUpButton()
     private let boardAlwaysOnTopCheckbox = NSButton(checkboxWithTitle: "창 모드에서 항상 위에 표시", target: nil, action: nil)
-    private let fontScalePopup = NSPopUpButton()
+    private let fontScaleSlider = NSSlider(
+        value: Double(FontScale.defaultPercent),
+        minValue: Double(FontScale.minPercent),
+        maxValue: Double(FontScale.maxPercent),
+        target: nil,
+        action: nil
+    )
+    private let fontScaleStepper = NSStepper()
+    private let fontScaleValueLabel = NSTextField(labelWithString: FontScale.displayText(forPercent: FontScale.defaultPercent))
+    private let fontScaleCommitWorkItem = WorkItemBox()
+    /// Non-nil while a slider drag value is shown but not yet sent; `refresh(state:)` must not overwrite it.
+    private var pendingFontScalePercent: Int?
+    private static let fontScaleDragDebounce: TimeInterval = 0.15
     private let backdropOpacityPopup = NSPopUpButton()
     private let dimStandbyCheckbox = NSButton(checkboxWithTitle: "대기 화면 어둡게 (눈부심 방지)", target: nil, action: nil)
     private let durationPopup = NSPopUpButton()
@@ -222,6 +234,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         mutedKeywordAutoSaveWorkItem.cancel()
         keywordSavedFadeWorkItem.cancel()
         mutedKeywordSavedFadeWorkItem.cancel()
+        fontScaleCommitWorkItem.cancel()
     }
 
     @available(*, unavailable)
@@ -298,8 +311,8 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         boardAlwaysOnTopCheckbox.state = s.boardWindowAlwaysOnTop ? .on : .off
         boardAlwaysOnTopCheckbox.isEnabled = s.displayMode == .dedicatedBoard && s.boardPlacement == .window
 
-        if let fontIdx = FontScaleOption.allCases.firstIndex(of: s.fontScale) {
-            fontScalePopup.selectItem(at: fontIdx)
+        if pendingFontScalePercent == nil {
+            showFontScale(s.fontScalePercent)
         }
         if let opacityIdx = BackdropOpacityOption.allCases.firstIndex(of: s.backdropOpacity) {
             backdropOpacityPopup.selectItem(at: opacityIdx)
@@ -400,6 +413,26 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
 
     public var isMentionSavedBadgeVisibleForTesting: Bool {
         !mentionKeywordsSavedLabel.isHidden
+    }
+
+    public var fontScaleSliderForTesting: NSSlider { fontScaleSlider }
+    public var fontScaleStepperForTesting: NSStepper { fontScaleStepper }
+    public var fontScaleValueTextForTesting: String { fontScaleValueLabel.stringValue }
+    public var isFontScaleCommitPendingForTesting: Bool { pendingFontScalePercent != nil }
+
+    public func dragFontScaleSliderForTesting(to value: Double) {
+        fontScaleSlider.doubleValue = value
+        handleFontScaleInput(value, isDragging: true)
+    }
+
+    public func endFontScaleSliderDragForTesting(at value: Double) {
+        fontScaleSlider.doubleValue = value
+        handleFontScaleInput(value, isDragging: false)
+    }
+
+    public func clickFontScaleStepperForTesting(to value: Double) {
+        fontScaleStepper.doubleValue = value
+        fontScaleStepperChanged(fontScaleStepper)
     }
 
     public var isBackdropOpacityEnabledForTesting: Bool {
@@ -959,13 +992,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         addDivider(to: stack)
         stack.addArrangedSubview(makeSectionHeader("보드 외관"))
 
-        fontScalePopup.removeAllItems()
-        for scale in FontScaleOption.allCases {
-            fontScalePopup.addItem(withTitle: scale.displayTitle)
-        }
-        fontScalePopup.target = self
-        fontScalePopup.action = #selector(fontScaleChanged(_:))
-        stack.addArrangedSubview(makeLabeledRow(label: "보드 글자 크기", control: fontScalePopup))
+        stack.addArrangedSubview(makeLabeledRow(label: "보드 글자 크기", control: makeFontScaleControl()))
 
         backdropOpacityPopup.removeAllItems()
         for option in BackdropOpacityOption.allCases {
@@ -1568,10 +1595,84 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         callbacks.onToggleBoardWindowAlwaysOnTop()
     }
 
-    @objc private func fontScaleChanged(_ sender: NSPopUpButton) {
-        let idx = sender.indexOfSelectedItem
-        guard FontScaleOption.allCases.indices.contains(idx) else { return }
-        callbacks.onSelectFontScale(FontScaleOption.allCases[idx])
+    private func makeFontScaleControl() -> NSView {
+        let presetSpacing = FontScale.presetPercents[1] - FontScale.presetPercents[0]
+        fontScaleSlider.numberOfTickMarks = (FontScale.maxPercent - FontScale.minPercent) / presetSpacing + 1
+        fontScaleSlider.allowsTickMarkValuesOnly = false
+        fontScaleSlider.isContinuous = true
+        fontScaleSlider.altIncrementValue = Double(FontScale.stepPercent)
+        fontScaleSlider.target = self
+        fontScaleSlider.action = #selector(fontScaleSliderChanged(_:))
+        fontScaleSlider.setAccessibilityLabel("글자 크기")
+        fontScaleSlider.translatesAutoresizingMaskIntoConstraints = false
+        fontScaleSlider.widthAnchor.constraint(equalToConstant: 200).isActive = true
+
+        fontScaleStepper.minValue = Double(FontScale.minPercent)
+        fontScaleStepper.maxValue = Double(FontScale.maxPercent)
+        fontScaleStepper.increment = Double(FontScale.stepPercent)
+        fontScaleStepper.valueWraps = false
+        fontScaleStepper.autorepeat = true
+        fontScaleStepper.target = self
+        fontScaleStepper.action = #selector(fontScaleStepperChanged(_:))
+        fontScaleStepper.setAccessibilityLabel("글자 크기")
+
+        fontScaleValueLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
+        fontScaleValueLabel.alignment = .right
+        fontScaleValueLabel.translatesAutoresizingMaskIntoConstraints = false
+        fontScaleValueLabel.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        fontScaleValueLabel.setAccessibilityElement(false)
+
+        let row = NSStackView(views: [fontScaleSlider, fontScaleValueLabel, fontScaleStepper])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        row.setAccessibilityElement(false)
+        return row
+    }
+
+    private func showFontScale(_ percent: Int) {
+        let normalized = FontScale.normalized(percent)
+        if FontScale.normalized(fontScaleSlider.doubleValue) != normalized {
+            fontScaleSlider.doubleValue = Double(normalized)
+        }
+        fontScaleStepper.doubleValue = Double(normalized)
+        fontScaleValueLabel.stringValue = FontScale.displayText(forPercent: normalized)
+        let spoken = FontScale.accessibilityValue(forPercent: normalized)
+        fontScaleSlider.setAccessibilityValueDescription(spoken)
+        fontScaleStepper.setAccessibilityValueDescription(spoken)
+    }
+
+    @objc private func fontScaleSliderChanged(_ sender: NSSlider) {
+        handleFontScaleInput(sender.doubleValue, isDragging: NSApp.currentEvent?.type == .leftMouseDragged)
+    }
+
+    @objc private func fontScaleStepperChanged(_ sender: NSStepper) {
+        handleFontScaleInput(sender.doubleValue, isDragging: false)
+    }
+
+    /// Drags only refresh the label and debounce the commit; any non-drag input (mouse-up, keyboard, VoiceOver, stepper) commits at once.
+    private func handleFontScaleInput(_ value: Double, isDragging: Bool) {
+        let percent = FontScale.normalized(value)
+        showFontScale(percent)
+        guard isDragging else {
+            commitFontScale(percent)
+            return
+        }
+        pendingFontScalePercent = percent
+        let commitItem = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, let pending = self.pendingFontScalePercent else { return }
+                self.commitFontScale(pending)
+            }
+        }
+        fontScaleCommitWorkItem.replace(with: commitItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.fontScaleDragDebounce, execute: commitItem)
+    }
+
+    private func commitFontScale(_ percent: Int) {
+        fontScaleCommitWorkItem.cancel()
+        pendingFontScalePercent = nil
+        callbacks.onSelectFontScalePercent(percent)
     }
 
     @objc private func backdropOpacityChanged(_ sender: NSPopUpButton) {

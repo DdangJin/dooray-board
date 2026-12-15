@@ -132,7 +132,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
 
         // 2x2 grid titles
         XCTAssertEqual(panel.toggleTileTitlesForTesting, ["일시정지", "보드 표시 중", "알림 필터", "AI 요약"])
-        // Dedicated board shows displayMode + placement + fontScale (no banner duration)
+        // Dedicated board shows displayMode + placement + font size (no banner duration)
         XCTAssertEqual(panel.segmentedRowLabelsForTesting, ["표시 방식", "보드 배치", "글자 크기"])
 
         // Accessibility, acceptsFirstMouse & layout geometry on surface, tiles, and SegmentedPillControl
@@ -158,7 +158,8 @@ final class QuickControlAndSettingsUITests: XCTestCase {
             XCTAssertGreaterThanOrEqual(rectInContent.height, 50)
             XCTAssertGreaterThanOrEqual(rectInContent.width, 140)
         }
-        let segControls = collectSubviews(ofType: SegmentedPillControl.self, in: contentView)
+        let segControls: [NSView] = collectSubviews(ofType: SegmentedPillControl.self, in: contentView)
+            + collectSubviews(ofType: FontScaleStepperControl.self, in: contentView)
         XCTAssertEqual(segControls.count, 3)
         for seg in segControls {
             XCTAssertTrue(seg.acceptsFirstMouse(for: nil))
@@ -753,6 +754,144 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         controller.selectTabForTesting(index: 3)
         XCTAssertEqual(window.title, "DoorayBoard 설정 — 동작 · 시스템")
         XCTAssertEqual(window.frame.maxY, initialMaxY, accuracy: 1.0)
+    }
+
+    private func makeFontScaleState(percent: Int, displayMode: DisplayMode = .dedicatedBoard) -> QuickControlState {
+        let display = DisplayDescriptor(
+            displayId: 31,
+            name: "Offscreen Display",
+            frame: DisplayRect(x: -5000, y: -5000, width: 1280, height: 800),
+            visibleFrame: DisplayRect(x: -5000, y: -5000, width: 1280, height: 775),
+            isPrimary: true
+        )
+        return QuickControlState(
+            settings: SettingsSnapshot(displayMode: displayMode, fontScalePercent: percent),
+            watcherStatus: .watching(appId: 59, lastRecId: 100),
+            displays: [display],
+            resolvedDisplay: display,
+            targetDisplayName: display.name,
+            highPriorityItems: [],
+            recentItems: [],
+            dismissedHistory: [],
+            snoozedCards: [],
+            recentTitles: [],
+            visibleCount: 0,
+            hasPinnedCards: false,
+            hasUnpinnedCards: false,
+            isSummarizerAvailable: true,
+            updateStatus: .idle,
+            loginItemState: nil,
+            appVersion: "1.12.0",
+            now: Date(timeIntervalSince1970: 1_800_000_000),
+            calendar: Calendar(identifier: .gregorian)
+        )
+    }
+
+    func testQuickControlFontScaleStepperStepsResetsAndIsAdjustableForVoiceOver() throws {
+        var selected: [Int] = []
+        var callbacks = QuickControlCallbacks()
+        callbacks.onSelectFontScalePercent = { selected.append($0) }
+        let panel = QuickControlPanel(callbacks: callbacks, motionInputProvider: { AccessibilityMotionInput() })
+        defer { panel.dismiss() }
+        let anchor = NSRect(x: -4000, y: -4240, width: 48, height: 24)
+        let visibleFrame = NSRect(x: -5000, y: -5000, width: 1280, height: 775)
+
+        for displayMode in [DisplayMode.dedicatedBoard, .banner] {
+            panel.show(anchoredTo: anchor, state: makeFontScaleState(percent: 100, displayMode: displayMode), visibleFrameOverride: visibleFrame)
+            let stepper = try XCTUnwrap(panel.fontScaleStepperForTesting)
+            XCTAssertEqual(stepper.percentTextForTesting, "100%")
+            panel.layoutIfNeeded()
+            let decrement = stepper.partFrameForTesting(.decrement)
+            let reset = stepper.partFrameForTesting(.reset)
+            let increment = stepper.partFrameForTesting(.increment)
+            XCTAssertLessThanOrEqual(decrement.maxX, reset.minX + 0.5)
+            XCTAssertLessThanOrEqual(reset.maxX, increment.minX + 0.5)
+            XCTAssertTrue(stepper.bounds.contains(decrement) && stepper.bounds.contains(increment))
+            XCTAssertGreaterThanOrEqual(reset.width, 40)
+        }
+
+        let stepper = try XCTUnwrap(panel.fontScaleStepperForTesting)
+        stepper.simulateTapForTesting(.decrement)
+        stepper.simulateTapForTesting(.increment)
+        stepper.simulateTapForTesting(.reset)
+        XCTAssertEqual(selected, [95, 105], "reset at the default is a no-op")
+        XCTAssertTrue(panel.isPanelVisibleForTesting)
+
+        XCTAssertTrue(stepper.isAccessibilityElement())
+        XCTAssertEqual(stepper.accessibilityRole(), .slider)
+        XCTAssertEqual(stepper.accessibilityLabel(), "글자 크기")
+        XCTAssertEqual(stepper.accessibilityValueDescription(), "글자 크기 100%")
+        XCTAssertTrue(stepper.accessibilityPerformIncrement())
+        XCTAssertTrue(stepper.accessibilityPerformDecrement())
+        XCTAssertEqual(selected, [95, 105, 105, 95])
+
+        panel.update(state: makeFontScaleState(percent: 70))
+        let smallest = try XCTUnwrap(panel.fontScaleStepperForTesting)
+        XCTAssertEqual(smallest.percentTextForTesting, "70%")
+        XCTAssertEqual(smallest.accessibilityValueDescription(), "글자 크기 70%")
+        smallest.simulateTapForTesting(.decrement)
+        _ = smallest.accessibilityPerformDecrement()
+        XCTAssertEqual(selected, [95, 105, 105, 95], "cannot go below 70%")
+        let resetAction = try XCTUnwrap(smallest.accessibilityCustomActions()?.first { $0.name == "글자 크기 100%로 되돌리기" })
+        XCTAssertTrue(resetAction.handler?() ?? false)
+        XCTAssertEqual(selected.last, 100)
+
+        panel.update(state: makeFontScaleState(percent: 160))
+        let largest = try XCTUnwrap(panel.fontScaleStepperForTesting)
+        largest.simulateTapForTesting(.increment)
+        XCTAssertEqual(selected.last, 100, "cannot go above 160%")
+        largest.simulateTapForTesting(.decrement)
+        XCTAssertEqual(selected.last, 155)
+    }
+
+    func testSettingsFontScaleSliderDebouncesDragsAndAlwaysCommitsFinalValue() throws {
+        var selected: [Int] = []
+        var callbacks = SettingsWindowCallbacks()
+        callbacks.onSelectFontScalePercent = { selected.append($0) }
+        let controller = SettingsWindowController(state: makeFontScaleState(percent: 100), callbacks: callbacks)
+        defer { controller.close() }
+
+        let slider = controller.fontScaleSliderForTesting
+        let stepper = controller.fontScaleStepperForTesting
+        XCTAssertEqual(slider.minValue, 70)
+        XCTAssertEqual(slider.maxValue, 160)
+        XCTAssertEqual(slider.numberOfTickMarks, 7, "ticks land on 70/85/100/115/130/145/160")
+        XCTAssertEqual(stepper.increment, 5)
+        XCTAssertEqual(controller.fontScaleValueTextForTesting, "100%")
+        XCTAssertEqual(slider.accessibilityValueDescription(), "글자 크기 100%")
+        XCTAssertEqual(slider.accessibilityLabel(), "글자 크기")
+
+        controller.dragFontScaleSliderForTesting(to: 123)
+        controller.dragFontScaleSliderForTesting(to: 141.2)
+        XCTAssertEqual(controller.fontScaleValueTextForTesting, "140%", "label follows the drag live")
+        XCTAssertEqual(slider.accessibilityValueDescription(), "글자 크기 140%")
+        XCTAssertEqual(selected, [], "drags are debounced")
+        XCTAssertTrue(controller.isFontScaleCommitPendingForTesting)
+
+        var refreshedMidDrag = makeFontScaleState(percent: 100)
+        refreshedMidDrag.settings.mentionKeywords = ["@새키워드"]
+        controller.refresh(state: refreshedMidDrag)
+        XCTAssertEqual(controller.fontScaleValueTextForTesting, "140%", "an unrelated refresh keeps the dragged value")
+
+        controller.endFontScaleSliderDragForTesting(at: 152)
+        XCTAssertEqual(selected, [150], "mouse-up commits the final value at once")
+        XCTAssertFalse(controller.isFontScaleCommitPendingForTesting)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        XCTAssertEqual(selected, [150], "the cancelled debounce never fires a stale value")
+
+        controller.dragFontScaleSliderForTesting(to: 88)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        XCTAssertEqual(selected, [150, 90], "a paused drag applies live")
+
+        controller.clickFontScaleStepperForTesting(to: 95)
+        XCTAssertEqual(selected, [150, 90, 95])
+        XCTAssertEqual(stepper.accessibilityValueDescription(), "글자 크기 95%")
+        XCTAssertEqual(slider.doubleValue, 95)
+
+        controller.refresh(state: makeFontScaleState(percent: 130))
+        XCTAssertEqual(controller.fontScaleValueTextForTesting, "130%")
+        XCTAssertEqual(slider.doubleValue, 130)
+        XCTAssertEqual(stepper.doubleValue, 130)
     }
 
     private func collectSubviews<T: NSView>(ofType type: T.Type, in root: NSView) -> [T] {

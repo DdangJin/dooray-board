@@ -520,6 +520,34 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertTrue(withUpdate.tooltip.contains("새 버전 v1.12.0 사용 가능"))
     }
 
+    func testSelectFontScalePercentNormalizesPersistsAndSkipsRedundantRebuilds() throws {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        let dm = NotificationClassifier.makeNotification(
+            recId: 1,
+            title: "이디자인",
+            subtitle: nil,
+            body: "확인 부탁해요",
+            deliveredDate: h.clock.now(),
+            isTest: false,
+            channelId: "1001",
+            rule: h.settings.load().mentionRule
+        )
+        h.coordinator.applyEffects(h.engine.showBatch([dm], bypassFilter: false))
+        let card = try XCTUnwrap(h.overlay.boardPanelForTesting?.cardViewsForTesting.first)
+        let rebuildsBefore = card.contentRebuildCountForTesting
+
+        h.coordinator.selectFontScalePercent(147)
+        XCTAssertEqual(h.settings.load().fontScalePercent, 145)
+        XCTAssertEqual(card.contentRebuildCountForTesting, rebuildsBefore + 1, "the board re-renders at the new size")
+
+        h.coordinator.selectFontScalePercent(146)
+        XCTAssertEqual(card.contentRebuildCountForTesting, rebuildsBefore + 1, "a value that snaps to the current percent changes nothing")
+
+        h.coordinator.selectFontScalePercent(10)
+        XCTAssertEqual(h.settings.load().fontScalePercent, FontScale.minPercent)
+    }
+
     func testScreenLockAndUnlockSinglePassAndBannerModeGuard() throws {
         let h = makeHarness()
         defer { h.overlay.stop() }

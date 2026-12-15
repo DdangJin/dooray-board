@@ -284,7 +284,7 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
         // BoardStandbyView: Filter Reset CTA + fontScale + wrapping subtitle
         var resetCalled = 0
         settings.filterMode = .dmAndMentionOnly
-        settings.fontScale = .extraLarge
+        settings.fontScalePercent = 130
         let standby = BoardStandbyView(
             watcherStatus: .watching(appId: 1, lastRecId: 10),
             snoozedCards: [],

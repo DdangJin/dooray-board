@@ -151,8 +151,13 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         let focusSyncOverrideUntil = readOptionalDate(forKey: SettingsKey.focusSyncOverrideUntil.rawValue)
         let syncWithMacOSFocus = defaults.bool(forKey: SettingsKey.syncWithMacOSFocus.rawValue)
 
-        let fontScale = defaults.string(forKey: SettingsKey.fontScale.rawValue)
-            .flatMap(FontScaleOption.init(rawValue:)) ?? .normal
+        let fontScalePercent: Int = {
+            if let stored = defaults.object(forKey: SettingsKey.fontScalePercent.rawValue) as? NSNumber {
+                return FontScale.normalized(stored.doubleValue)
+            }
+            return defaults.string(forKey: FontScale.legacyStorageKey)
+                .flatMap(FontScale.migratedPercent(fromLegacyRawValue:)) ?? FontScale.defaultPercent
+        }()
         let backdropOpacity = defaults.string(forKey: SettingsKey.backdropOpacity.rawValue)
             .flatMap(BackdropOpacityOption.init(rawValue:)) ?? .normal
         let autoExpireOption: AutoExpireOption = {
@@ -200,7 +205,7 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             quietHoursOverrideUntil: quietHoursOverrideUntil,
             focusSyncOverrideUntil: focusSyncOverrideUntil,
             syncWithMacOSFocus: syncWithMacOSFocus,
-            fontScale: fontScale,
+            fontScalePercent: fontScalePercent,
             backdropOpacity: backdropOpacity,
             autoExpireOption: autoExpireOption,
             keepHighPriorityOnAutoExpire: keepHighPriorityOnAutoExpire,
@@ -292,8 +297,8 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         if previous == nil || previous?.syncWithMacOSFocus != snapshot.syncWithMacOSFocus {
             defaults.set(snapshot.syncWithMacOSFocus, forKey: SettingsKey.syncWithMacOSFocus.rawValue)
         }
-        if previous == nil || previous?.fontScale != snapshot.fontScale {
-            defaults.set(snapshot.fontScale.rawValue, forKey: SettingsKey.fontScale.rawValue)
+        if previous == nil || previous?.fontScalePercent != snapshot.fontScalePercent {
+            defaults.set(snapshot.fontScalePercent, forKey: SettingsKey.fontScalePercent.rawValue)
         }
         if previous == nil || previous?.backdropOpacity != snapshot.backdropOpacity {
             defaults.set(snapshot.backdropOpacity.rawValue, forKey: SettingsKey.backdropOpacity.rawValue)

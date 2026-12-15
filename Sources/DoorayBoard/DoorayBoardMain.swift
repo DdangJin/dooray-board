@@ -127,7 +127,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
             "autoExpire": settings.autoExpireOption.displayTitle,
             "keepHighPriorityOnAutoExpire": settings.keepHighPriorityOnAutoExpire,
             "alertSoundName": settings.alertSoundName,
-            "fontScale": settings.fontScale.rawValue,
+            "fontScalePercent": settings.fontScalePercent,
             "backdropOpacity": settings.backdropOpacity.rawValue,
             "dimStandby": settings.dimStandbyMode,
             "focusSync": settings.syncWithMacOSFocus,
@@ -173,7 +173,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     print("quietHours: \(settings.quietHoursOption.rawValue) (active=\(settings.isQuietHoursActive(at: now, calendar: cal)), custom=\(settings.customQuietStartMinute)-\(settings.customQuietEndMinute) weekdaysOnly=\(settings.customQuietWeekdaysOnly))")
     print("autoExpire: \(settings.autoExpireOption.displayTitle) (keepP1=\(settings.keepHighPriorityOnAutoExpire))")
     print("alertSound: \(settings.alertSoundName)")
-    print("appearance: fontScale=\(settings.fontScale.rawValue), backdropOpacity=\(settings.backdropOpacity.rawValue), dimStandby=\(settings.dimStandbyMode)")
+    print("appearance: fontScale=\(FontScale.displayText(forPercent: settings.fontScalePercent)), backdropOpacity=\(settings.backdropOpacity.rawValue), dimStandby=\(settings.dimStandbyMode)")
     print("focusSync: \(settings.syncWithMacOSFocus) (macOSFocus=\(settings.isMacOSFocusActive))")
     print("hideFromScreenSharing: \(settings.hideFromScreenSharing)")
     print("globalHotKeys: \(settings.enableGlobalHotKeys)")

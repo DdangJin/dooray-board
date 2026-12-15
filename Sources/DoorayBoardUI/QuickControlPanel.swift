@@ -130,7 +130,7 @@ public struct QuickControlCallbacks {
     public var onSelectDisplayMode: (DisplayMode) -> Void = { _ in }
     public var onSelectBoardPlacement: (BoardPlacement) -> Void = { _ in }
     public var onToggleBoardWindowAlwaysOnTop: () -> Void = {}
-    public var onSelectFontScale: (FontScaleOption) -> Void = { _ in }
+    public var onSelectFontScalePercent: (Int) -> Void = { _ in }
     public var onSelectDuration: (Double) -> Void = { _ in }
     public var onSelectBannerPosition: (BannerPosition) -> Void = { _ in }
     public var onSelectDisplay: (String, UInt32?) -> Void = { _, _ in }
@@ -285,6 +285,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
     private var toggleTiles: [QuickControlTile] = []
     private var segmentedRowLabels: [String] = []
+    private weak var fontScaleStepper: FontScaleStepperControl?
     private var recallButton: PillActionButton?
     private var recentDrawerButton: PillActionButton?
     private var openSettingsButton: PillActionButton?
@@ -309,6 +310,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     public var clearButtonForTesting: PillActionButton? { clearActionButton }
     public var undoRecoveryButtonForTesting: PillActionButton? { undoRecoveryActionButton }
     public var segmentedRowLabelsForTesting: [String] { segmentedRowLabels }
+    public var fontScaleStepperForTesting: FontScaleStepperControl? { fontScaleStepper }
     public var closeButtonForTesting: PillActionButton? { closePanelButton }
     public var isUsingScrollFallbackForTesting: Bool { isUsingScrollFallback }
     public var hasOpaqueBgTintForTesting: Bool { hasOpaqueBgTint }
@@ -1566,22 +1568,13 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         stack.addArrangedSubview(modeRow)
         modeRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
-        let fontSeg = SegmentedPillControl(
-            segments: [
-                ("85%", FontScaleOption.compact),
-                ("100%", FontScaleOption.normal),
-                ("115%", FontScaleOption.large),
-                ("130%", FontScaleOption.extraLarge),
-            ].map { label, opt in
-                SegmentedPillControl.Segment(
-                    title: label,
-                    isSelected: state.settings.fontScale == opt,
-                    onSelect: { [weak self] in self?.callbacks.onSelectFontScale(opt) }
-                )
-            },
-            increaseContrast: increaseContrast
+        let fontStepper = FontScaleStepperControl(
+            percent: state.settings.fontScalePercent,
+            increaseContrast: increaseContrast,
+            onChange: { [weak self] percent in self?.callbacks.onSelectFontScalePercent(percent) }
         )
-        let fontRow = labeledControlRow(title: "글자 크기", control: fontSeg, increaseContrast: increaseContrast)
+        fontScaleStepper = fontStepper
+        let fontRow = labeledControlRow(title: "글자 크기", control: fontStepper, increaseContrast: increaseContrast)
 
         if state.settings.displayMode == .dedicatedBoard {
             let isWindowMode = state.settings.boardPlacement == .window

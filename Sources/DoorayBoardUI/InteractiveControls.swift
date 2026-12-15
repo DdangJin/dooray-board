@@ -1,4 +1,5 @@
 import AppKit
+import DoorayBoardCore
 import Foundation
 
 // MARK: - Shared Hover & Tracking Area Helpers
@@ -966,4 +967,210 @@ public final class SegmentedPillControl: NSView {
     override public func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override public func isAccessibilityElement() -> Bool { false }
     override public func accessibilityRole() -> NSAccessibility.Role? { .radioGroup }
+}
+
+/// `−` / `NN%` / `+` font-scale control for overlay panels; the centre segment resets to the default percent.
+/// VoiceOver sees one adjustable slider (`글자 크기 NN%`) instead of three buttons.
+@MainActor
+public final class FontScaleStepperControl: NSView {
+    public enum Part {
+        case decrement
+        case reset
+        case increment
+    }
+
+    private final class PartView: NSView {
+        let label = NSTextField(labelWithString: "")
+        private var trackingArea: NSTrackingArea?
+        private let increaseContrast: Bool
+        private let isEmphasized: Bool
+        private let isActionable: Bool
+        private let onTap: () -> Void
+        private var isHovered = false { didSet { updateAppearance() } }
+        private var isPressed = false { didSet { updateAppearance() } }
+
+        init(title: String, toolTip: String, isEmphasized: Bool, isActionable: Bool, increaseContrast: Bool, onTap: @escaping () -> Void) {
+            self.increaseContrast = increaseContrast
+            self.isEmphasized = isEmphasized
+            self.isActionable = isActionable
+            self.onTap = onTap
+            super.init(frame: .zero)
+            translatesAutoresizingMaskIntoConstraints = false
+            wantsLayer = true
+            layer?.cornerRadius = 6
+            layer?.masksToBounds = true
+            self.toolTip = toolTip
+
+            label.stringValue = title
+            label.font = isEmphasized
+                ? NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+                : NSFont.systemFont(ofSize: 13, weight: .semibold)
+            label.alignment = .center
+            label.lineBreakMode = .byClipping
+            label.maximumNumberOfLines = 1
+            label.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(label)
+            NSLayoutConstraint.activate([
+                label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+                label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+                label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            ])
+            updateAppearance()
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        private func updateAppearance() {
+            let pressedOrHovered = isActionable && (isPressed || isHovered)
+            layer?.backgroundColor = pressedOrHovered
+                ? NSColor.white.withAlphaComponent(isPressed ? 0.18 : 0.12).cgColor
+                : NSColor.clear.cgColor
+            let restAlpha: CGFloat = isEmphasized ? (increaseContrast ? 1.0 : 0.92) : (increaseContrast ? 0.86 : 0.72)
+            label.textColor = NSColor.white.withAlphaComponent(isActionable || isEmphasized ? restAlpha : 0.28)
+        }
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func isAccessibilityElement() -> Bool { false }
+        override func resetCursorRects() {
+            super.resetCursorRects()
+            if isActionable { addCursorRect(bounds, cursor: .pointingHand) }
+        }
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            let inside = reinstallHoverTrackingArea(&trackingArea)
+            if isHovered != inside { isHovered = inside }
+        }
+        override func mouseEntered(with event: NSEvent) {
+            super.mouseEntered(with: event)
+            isHovered = true
+        }
+        override func mouseExited(with event: NSEvent) {
+            super.mouseExited(with: event)
+            isHovered = false
+        }
+        override func viewDidHide() {
+            super.viewDidHide()
+            isHovered = false
+            isPressed = false
+        }
+        override func mouseDown(with event: NSEvent) { isPressed = isActionable }
+        override func mouseUp(with event: NSEvent) {
+            let wasPressed = isPressed
+            isPressed = false
+            guard wasPressed else { return }
+            if bounds.contains(convert(event.locationInWindow, from: nil)) { onTap() }
+        }
+    }
+
+    public let percent: Int
+    private let onChange: (Int) -> Void
+    private var partViews: [Part: PartView] = [:]
+
+    public init(percent: Int, increaseContrast: Bool = false, onChange: @escaping (Int) -> Void) {
+        self.percent = FontScale.normalized(percent)
+        self.onChange = onChange
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.backgroundColor = NSColor.white.withAlphaComponent(increaseContrast ? 0.14 : 0.08).cgColor
+        layer?.borderWidth = 1.0
+        layer?.borderColor = NSColor.white.withAlphaComponent(increaseContrast ? 0.24 : 0.12).cgColor
+
+        let decrement = PartView(
+            title: "−",
+            toolTip: "글자 크기 \(FontScale.stepPercent)% 줄이기",
+            isEmphasized: false,
+            isActionable: self.percent > FontScale.minPercent,
+            increaseContrast: increaseContrast,
+            onTap: { [weak self] in self?.perform(.decrement) }
+        )
+        let reset = PartView(
+            title: FontScale.displayText(forPercent: self.percent),
+            toolTip: "클릭하면 \(FontScale.displayText(forPercent: FontScale.defaultPercent))로 되돌리기",
+            isEmphasized: true,
+            isActionable: self.percent != FontScale.defaultPercent,
+            increaseContrast: increaseContrast,
+            onTap: { [weak self] in self?.perform(.reset) }
+        )
+        let increment = PartView(
+            title: "+",
+            toolTip: "글자 크기 \(FontScale.stepPercent)% 키우기",
+            isEmphasized: false,
+            isActionable: self.percent < FontScale.maxPercent,
+            increaseContrast: increaseContrast,
+            onTap: { [weak self] in self?.perform(.increment) }
+        )
+        partViews = [.decrement: decrement, .reset: reset, .increment: increment]
+
+        let stack = NSStackView(views: [decrement, reset, increment])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .horizontal
+        stack.distribution = .fillEqually
+        stack.spacing = 2
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 26),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    public var percentTextForTesting: String { partViews[.reset]?.label.stringValue ?? "" }
+
+    public func partFrameForTesting(_ part: Part) -> NSRect {
+        guard let view = partViews[part] else { return .zero }
+        return view.convert(view.bounds, to: self)
+    }
+
+    public func simulateTapForTesting(_ part: Part) {
+        perform(part)
+    }
+
+    private func target(for part: Part) -> Int {
+        switch part {
+        case .decrement: return FontScale.stepped(percent, by: -1)
+        case .increment: return FontScale.stepped(percent, by: 1)
+        case .reset: return FontScale.defaultPercent
+        }
+    }
+
+    private func perform(_ part: Part) {
+        let next = target(for: part)
+        guard next != percent else { return }
+        onChange(next)
+    }
+
+    override public func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override public func isAccessibilityElement() -> Bool { true }
+    override public func accessibilityRole() -> NSAccessibility.Role? { .slider }
+    override public func accessibilityLabel() -> String? { "글자 크기" }
+    override public func accessibilityValue() -> Any? { percent }
+    override public func accessibilityValueDescription() -> String? { FontScale.accessibilityValue(forPercent: percent) }
+    override public func accessibilityMinValue() -> Any? { FontScale.minPercent }
+    override public func accessibilityMaxValue() -> Any? { FontScale.maxPercent }
+    override public func accessibilityPerformIncrement() -> Bool {
+        perform(.increment)
+        return true
+    }
+    override public func accessibilityPerformDecrement() -> Bool {
+        perform(.decrement)
+        return true
+    }
+    override public func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        [NSAccessibilityCustomAction(name: "글자 크기 \(FontScale.displayText(forPercent: FontScale.defaultPercent))로 되돌리기") { [weak self] in
+            self?.perform(.reset)
+            return true
+        }]
+    }
 }
