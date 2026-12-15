@@ -1,9 +1,11 @@
+import CoreFoundation
 import DoorayBoardCore
 import Foundation
 import SQLite3
 
 public struct DoorayChannelLogEntry: Equatable, Sendable {
     public let id: String
+    public let channelLogId: String?
     public let channelId: String
     public let seq: Int64
     public let type: Int
@@ -41,9 +43,11 @@ public struct DoorayChannelLogEntry: Equatable, Sendable {
         isBotMessage: Bool,
         attachment: NotificationAttachment?,
         fileName: String? = nil,
-        isImageFile: Bool = false
+        isImageFile: Bool = false,
+        channelLogId: String? = nil
     ) {
         self.id = id
+        self.channelLogId = channelLogId
         self.channelId = channelId
         self.seq = seq
         self.type = type
@@ -416,7 +420,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                       self.clock.now().timeIntervalSince(cached.fetchedAt) < self.channelLogsCacheTTL else {
                     return nil
                 }
-                return self.matchAttachment(in: cached.logs, for: notification)
+                return self.matchAttachment(in: cached.logs, for: notification, channelId: channelId)
             }()
             if let cachedMatch {
                 self.inFlightIds.remove(notification.id)
@@ -457,7 +461,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                     return
                 }
                 if notification.mediaKind == nil, let logs,
-                   let matched = self.matchAttachment(in: logs, for: notification) {
+                   let matched = self.matchAttachment(in: logs, for: notification, channelId: channelId) {
                     self.inFlightIds.remove(notification.id)
                     self.markAttemptedLocked(notification.id)
                     self.deliverPendingCompletions(for: notification.id, on: cbQueue, attachment: matched)
@@ -536,14 +540,15 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             self.fetchChannelLogsOnQueue(channelId: channelId, limit: 5, bypassLogCache: true) { [weak self] logs, _ in
                 if let self, let logs {
                     for log in logs.reversed() {
-                        if let att = self.extractAttachment(from: log) {
-                            let rawText = log["text"] as? String
-                            let summary = self.cleanAttachmentText(rawText) ?? ""
-                            box.lock.lock()
-                            box.result = (summary, att)
-                            box.lock.unlock()
-                            break
-                        }
+                        let rawText = log["text"] as? String
+                        guard (log["channelId"] as? String ?? channelId) == channelId,
+                              !Self.isChannelEvent(rawText),
+                              let att = self.extractAttachment(from: log) else { continue }
+                        let summary = self.cleanAttachmentText(rawText) ?? ""
+                        box.lock.lock()
+                        box.result = (summary, att)
+                        box.lock.unlock()
+                        break
                     }
                 }
                 semaphore.signal()
@@ -720,69 +725,72 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     }
 
     public func matchAttachment(in logs: [[String: Any]], for notification: DoorayNotification) -> NotificationAttachment? {
-        struct Candidate {
-            let attachment: NotificationAttachment
-            let normalizedText: String
-            let timeDelta: TimeInterval
+        matchAttachment(in: logs, for: notification, channelId: notification.channelId)
+    }
+
+    private func matchAttachment(
+        in logs: [[String: Any]],
+        for notification: DoorayNotification,
+        channelId: String?
+    ) -> NotificationAttachment? {
+        func normalizedName(_ name: String?) -> String? {
+            guard let name else { return nil }
+            let normalized = name.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            return normalized.isEmpty ? nil : normalized
         }
 
+        let targetSender = normalizedName(notification.sender)
         let targetClean = notification.cleanBody
         let normalizedTargetRaw = mentionNormalizer(notification.body)
-        var candidates: [Candidate] = []
+        let hasSubstringTarget = targetClean.count >= 3
+        var bestText: (attachment: NotificationAttachment, exact: Bool, delta: TimeInterval)?
+        var fallback: NotificationAttachment?
+        var ambiguousFallback = false
 
         for log in logs {
-            let sentMs: Double
-            if let d = log["sentAt"] as? Double {
-                sentMs = d
-            } else if let n = log["sentAt"] as? Int64 {
-                sentMs = Double(n)
-            } else if let n = log["sentAt"] as? Int {
-                sentMs = Double(n)
-            } else {
-                continue
-            }
-            let sentDate = Date(timeIntervalSince1970: sentMs / 1000.0)
-            let delta = abs(sentDate.timeIntervalSince(notification.deliveredDate))
-            guard delta <= 120.0 else { continue }
-            guard let att = extractAttachment(from: log) else { continue }
-            let normText = cleanAttachmentText(log["text"] as? String)
-                ?? cleanAttachmentText((log["bot"] as? [String: Any])?["name"] as? String)
-                ?? cleanAttachmentText(((log["sender"] as? [String: Any])?["bot"] as? [String: Any])?["name"] as? String)
+            if let channelId, let logChannelId = log["channelId"] as? String, logChannelId != channelId { continue }
+            guard let sentMs = Self.parseTimestampMs(log["sentAt"]) else { continue }
+            let delta = abs(sentMs / 1000.0 - notification.deliveredDate.timeIntervalSince1970)
+            let rawText = log["text"] as? String
+            guard delta <= 120.0, !Self.isChannelEvent(rawText) else { continue }
+
+            let sender = log["sender"] as? [String: Any]
+            let bot = log["bot"] as? [String: Any]
+            let senderBot = sender?["bot"] as? [String: Any]
+            if let targetSender, let logSender = normalizedName(logSenderName(log, sender: sender, bot: bot)),
+               logSender != targetSender { continue }
+            guard let attachment = extractAttachment(from: log) else { continue }
+
+            let logText = cleanAttachmentText(rawText)
+            let matchText = logText
+                ?? cleanAttachmentText(bot?["name"] as? String)
+                ?? cleanAttachmentText(senderBot?["name"] as? String)
                 ?? cleanAttachmentText(log["senderName"] as? String)
                 ?? ""
-            candidates.append(Candidate(attachment: att, normalizedText: normText, timeDelta: delta))
+            let wholeMatch = !matchText.isEmpty && matchText.caseInsensitiveCompare(targetClean) == .orderedSame
+            let exact = logText != nil && wholeMatch
+            let matches = wholeMatch
+                || (matchText.count >= 3 && normalizedTargetRaw.range(of: matchText, options: .caseInsensitive) != nil)
+                || (hasSubstringTarget && (
+                    matchText.range(of: targetClean, options: .caseInsensitive) != nil
+                        || attachment.title?.range(of: targetClean, options: .caseInsensitive) != nil
+                        || attachment.text?.range(of: targetClean, options: .caseInsensitive) != nil
+                ))
+            if matches {
+                if let bestText, (bestText.exact && !exact) || (bestText.exact == exact && bestText.delta <= delta) {
+                    continue
+                }
+                bestText = (attachment, exact, delta)
+            } else if delta <= 15.0 && (logText == nil || targetClean.isEmpty) {
+                if fallback != nil {
+                    ambiguousFallback = true
+                } else {
+                    fallback = attachment
+                }
+            }
         }
 
-        let textMatches = candidates.filter { cand in
-            let logText = cand.normalizedText
-            if !logText.isEmpty && !targetClean.isEmpty && logText.caseInsensitiveCompare(targetClean) == .orderedSame {
-                return true
-            }
-            if logText.count >= 3 && normalizedTargetRaw.range(of: logText, options: .caseInsensitive) != nil {
-                return true
-            }
-            if targetClean.count >= 3 && logText.range(of: targetClean, options: .caseInsensitive) != nil {
-                return true
-            }
-            let attTitle = cand.attachment.title ?? ""
-            let attText = cand.attachment.text ?? ""
-            if targetClean.count >= 3 && (
-                attTitle.range(of: targetClean, options: .caseInsensitive) != nil
-                    || attText.range(of: targetClean, options: .caseInsensitive) != nil
-            ) {
-                return true
-            }
-            return false
-        }
-
-        if let bestText = textMatches.min(by: { $0.timeDelta < $1.timeDelta }) {
-            return bestText.attachment
-        }
-
-        let closeTimeCandidates = candidates.filter { cand in
-            cand.timeDelta <= 15.0 && (cand.normalizedText.isEmpty || targetClean.isEmpty)
-        }
-        return closeTimeCandidates.min(by: { $0.timeDelta < $1.timeDelta })?.attachment
+        return bestText?.attachment ?? (ambiguousFallback ? nil : fallback)
     }
 
     private static func deliverOnQueue(
@@ -1257,10 +1265,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let channelLogMap = references?["channelLogMap"] as? [String: [String: Any]] ?? [:]
 
         var entriesByChannel: [String: [DoorayChannelLogEntry]] = [:]
-        for rawLog in channelLogMap.values {
+        for (logId, rawLog) in channelLogMap {
             guard let logChannelId = rawLog["channelId"] as? String,
                   DoorayDeepLinkResolver.isStrictAsciiDigits(logChannelId),
-                  let parsed = parseChannelLogEntry(rawLog, fallbackChannelId: logChannelId) else {
+                  let parsed = parseChannelLogEntry(rawLog, fallbackChannelId: logChannelId, referencedLogId: logId) else {
                 continue
             }
             entriesByChannel[logChannelId, default: []].append(parsed)
@@ -1287,7 +1295,11 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             let resolvedParentLogId = parentLogRaw?.isEmpty == false ? parentLogRaw : nil
             let rootMessageText: String? = resolvedParentLogId.flatMap { logId in
                 guard let rootRaw = channelLogMap[logId],
-                      let parsedRoot = parseChannelLogEntry(rootRaw, fallbackChannelId: resolvedParentId ?? channelId) else {
+                      let parsedRoot = parseChannelLogEntry(
+                        rootRaw,
+                        fallbackChannelId: resolvedParentId ?? (rootRaw["channelId"] as? String) ?? channelId,
+                        referencedLogId: logId
+                      ) else {
                     return nil
                 }
                 if !parsedRoot.displayText.isEmpty {
@@ -1304,14 +1316,16 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
             let threadLogIds = (item["threadLogs"] as? [String]) ?? []
             var mergedById: [String: DoorayChannelLogEntry] = [:]
+            for parsed in entriesByChannel[channelId] ?? [] {
+                mergedById[parsed.id] = parsed
+            }
             for logId in threadLogIds {
-                if let rawLog = channelLogMap[logId],
-                   let parsed = parseChannelLogEntry(rawLog, fallbackChannelId: channelId) {
+                // Entries with an explicit channel are already indexed under that channel.
+                if let rawLog = channelLogMap[logId], rawLog["channelId"] as? String == nil,
+                   let parsed = parseChannelLogEntry(rawLog, fallbackChannelId: channelId, referencedLogId: logId),
+                   mergedById[parsed.id] == nil {
                     mergedById[parsed.id] = parsed
                 }
-            }
-            for parsed in entriesByChannel[channelId] ?? [] where mergedById[parsed.id] == nil {
-                mergedById[parsed.id] = parsed
             }
             let recentEntries = mergedById.values.sorted { lhs, rhs in
                 if lhs.seq != rhs.seq { return lhs.seq < rhs.seq }
@@ -1324,6 +1338,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             let updatedAt = Self.parseTimestampMs(item["updatedAt"])
                 .map { Date(timeIntervalSince1970: $0 / 1000.0) } ?? clock.now()
 
+            let rawTitle = item["title"] as? String
             summaries.append(
                 DoorayThreadChannelSummary(
                     channelId: channelId,
@@ -1332,7 +1347,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                     parentChannelOpponentId: parentOpponentId,
                     parentChannelLogId: resolvedParentLogId,
                     rootMessageText: rootMessageText,
-                    title: cleanAttachmentText(item["title"] as? String),
+                    title: Self.isChannelEvent(rawTitle) ? nil : cleanAttachmentText(rawTitle),
                     seq: seq,
                     readSeq: readSeq,
                     unreadCount: unreadCount,
@@ -1351,18 +1366,36 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         return DoorayThreadChannelsSnapshot(threads: summaries)
     }
 
-    private static func isChannelEvent(_ text: String) -> Bool {
-        guard text.first == "{",
+    private static func isChannelEvent(_ text: String?) -> Bool {
+        guard let text, text.first(where: { !$0.isWhitespace }) == "{",
               let event = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
               let kind = event["type"] as? String,
-              kind == "createChannel" || kind == "joinMember",
               let payload = event[kind] as? [String: Any],
-              payload["host"] != nil else { return false }
-        return kind == "createChannel" || payload["members"] is [Any]
+              let host = payload["host"] else { return false }
+        if kind == "createChannel" { return true }
+        if kind == "joinMember" { return payload["members"] is [Any] }
+
+        guard kind.hasSuffix("Member") || kind.hasSuffix("Channel") else { return false }
+        if let id = host as? String { return DoorayDeepLinkResolver.isStrictAsciiDigits(id) }
+        guard let id = host as? NSNumber, CFGetTypeID(id) != CFBooleanGetTypeID() else { return false }
+        return DoorayDeepLinkResolver.isStrictAsciiDigits(id.stringValue)
     }
 
-    private func parseChannelLogEntry(_ log: [String: Any], fallbackChannelId: String) -> DoorayChannelLogEntry? {
-        guard let sentMs = Self.parseTimestampMs(log["sentAt"]) else {
+    private func logSenderName(_ log: [String: Any], sender: [String: Any]?, bot: [String: Any]?) -> String? {
+        cleanAttachmentText(log["senderName"] as? String)
+            ?? cleanAttachmentText(log["customName"] as? String)
+            ?? cleanAttachmentText(bot?["name"] as? String)
+            ?? cleanAttachmentText((sender?["bot"] as? [String: Any])?["name"] as? String)
+            ?? cleanAttachmentText((sender?["member"] as? [String: Any])?["name"] as? String)
+    }
+
+    private func parseChannelLogEntry(
+        _ log: [String: Any],
+        fallbackChannelId: String,
+        referencedLogId: String? = nil
+    ) -> DoorayChannelLogEntry? {
+        guard let sentMs = Self.parseTimestampMs(log["sentAt"]),
+              (log["channelId"] as? String ?? fallbackChannelId) == fallbackChannelId else {
             return nil
         }
         let seq = Self.parseInt64(log["seq"]) ?? 0
@@ -1376,21 +1409,18 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             ?? (senderMember?["id"] as? String)
         let senderId = rawSenderId?.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let senderName = cleanAttachmentText(log["senderName"] as? String)
-            ?? cleanAttachmentText(log["customName"] as? String)
-            ?? cleanAttachmentText(botDict?["name"] as? String)
-            ?? cleanAttachmentText(senderBot?["name"] as? String)
-            ?? cleanAttachmentText(senderMember?["name"] as? String)
+        let senderName = logSenderName(log, sender: senderDict, bot: botDict)
 
         let isBotMessage = (type == 2 || botDict != nil || senderBot != nil)
-        let text = type == 5 ? "[스티커]" : (cleanAttachmentText(log["text"] as? String) ?? "")
+        let rawText = log["text"] as? String
         // Keep the sequence number even when a page contains only system events.
-        let isEvent = Self.isChannelEvent(text)
-        let id = (log["id"] as? String) ?? "\(fallbackChannelId):\(seq)"
-        let chId = (log["channelId"] as? String) ?? fallbackChannelId
-        let attachment = extractAttachment(from: log)
+        let isEvent = Self.isChannelEvent(rawText)
+        let text = isEvent ? "" : (type == 5 ? "[스티커]" : (cleanAttachmentText(rawText) ?? ""))
+        let embeddedID = log["id"] as? String
+        let channelLogId = embeddedID?.isEmpty == false ? embeddedID : referencedLogId
+        let id = channelLogId ?? "\(fallbackChannelId):\(seq)"
 
-        let fileDict = log["file"] as? [String: Any]
+        let fileDict = isEvent ? nil : log["file"] as? [String: Any]
         let mimeType = (fileDict?["mimeType"] as? String)?.lowercased() ?? ""
         let isImageFile = mimeType.hasPrefix("image/")
         let parsedFileName = cleanAttachmentText(fileDict?["fileName"] as? String)
@@ -1399,17 +1429,18 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
         return DoorayChannelLogEntry(
             id: id,
-            channelId: chId,
+            channelId: fallbackChannelId,
             seq: seq,
             type: type,
             senderId: senderId?.isEmpty == false ? senderId : nil,
             senderName: senderName,
             sentAt: Date(timeIntervalSince1970: sentMs / 1000.0),
-            text: isEvent ? "" : text,
+            text: text,
             isBotMessage: isBotMessage,
-            attachment: isEvent ? nil : attachment,
-            fileName: isEvent ? nil : parsedFileName,
-            isImageFile: !isEvent && isImageFile
+            attachment: isEvent ? nil : extractAttachment(from: log),
+            fileName: parsedFileName,
+            isImageFile: isImageFile,
+            channelLogId: channelLogId
         )
     }
 

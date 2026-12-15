@@ -201,6 +201,62 @@ struct DoorayAttachmentEnricherTests {
             ],
         ]
         #expect(enricher.matchAttachment(in: onlyNonEmptyLogs, for: notifMismatchedNonEmpty) == nil)
+
+        let target = NotificationClassifier.makeNotification(
+            recId: 5, title: "테스트 대화방", subtitle: nil, body: "배포 결과 확인",
+            deliveredDate: baseTime, isTest: false, channelId: "701", rule: MentionRule(keywords: []),
+            explicitSender: "발신 예시"
+        )
+        let rankedLogs: [[String: Any]] = [
+            [
+                "sentAt": baseMs,
+                "channelId": "701",
+                "sender": ["member": ["name": "다른 발신자"]],
+                "text": target.cleanBody,
+                "attachments": [["title": "다른 발신자"]],
+            ],
+            [
+                "sentAt": baseMs,
+                "channelId": "702",
+                "senderName": "발신 예시",
+                "text": target.cleanBody,
+                "attachments": [["title": "다른 대화방"]],
+            ],
+            [
+                "sentAt": baseMs - 1_000,
+                "text": "\(target.cleanBody) 부탁드립니다",
+                "attachments": [["title": "부분 일치"]],
+            ],
+            [
+                "sentAt": baseMs - 50_000,
+                "text": target.cleanBody,
+                "attachments": [["title": "먼 일치"]],
+            ],
+            [
+                "sentAt": baseMs - 30_000,
+                "text": target.cleanBody,
+                "senderName": "  발신\t예시  ",
+                "customName": "우선순위가 낮은 이름",
+                "attachments": [["title": "가까운 일치"]],
+            ],
+        ]
+        #expect(enricher.matchAttachment(in: Array(rankedLogs.prefix(2)), for: target) == nil)
+        #expect(enricher.matchAttachment(in: rankedLogs, for: target)?.title == "가까운 일치")
+
+        let emptyLogs: [[String: Any]] = [
+            ["sentAt": baseMs, "text": "", "attachments": [["title": "첫 번째 첨부"]]],
+            ["sentAt": baseMs - 3_000, "text": "", "attachments": [["title": "두 번째 첨부"]]],
+        ]
+        #expect(enricher.matchAttachment(in: emptyLogs, for: target) == nil)
+
+        let event = #"{"type":"sampleMember","sampleMember":{"host":123}}"#
+        let pasted = NotificationClassifier.makeNotification(
+            recId: 6, title: "테스트 대화방", subtitle: nil, body: event,
+            deliveredDate: baseTime, isTest: false, channelId: "701", rule: MentionRule(keywords: [])
+        )
+        #expect(enricher.matchAttachment(in: [[
+            "sentAt": baseMs, "text": event, "attachments": [["title": "시스템 기록 첨부"]],
+        ]], for: pasted) == nil)
     }
 
     @Test("In-memory SQLite cookie lookup supports SSO parent fallback, exact-host priority, domain isolation, and 0 temp files")
@@ -968,7 +1024,7 @@ struct DoorayAttachmentEnricherTests {
             let requestsSeen = LockedArray<String>()
             let t1Ms = Int64(baseTime.addingTimeInterval(-60).timeIntervalSince1970 * 1000)
             let t2Ms = Int64(baseTime.timeIntervalSince1970 * 1000)
-            let threadPayload = """
+            let threadPayload = #"""
             {
               "result": {
                 "contents": [
@@ -976,23 +1032,23 @@ struct DoorayAttachmentEnricherTests {
                     "channelId": "7001001",
                     "parentChannelId": "5001001",
                     "parentChannelLogId": "8001001",
-                    "threadLogs": ["8001002", "8001003"],
-                    "title": "",
-                    "seq": 5,
+                    "threadLogs": ["8001002", "8001003", "8001004", "8002002", "8001006"],
+                    "title": "{\"type\":\"createChannel\",\"createChannel\":{\"host\":\"9001\"}}",
+                    "seq": 8,
                     "readSeq": 3,
-                    "unreadCount": 2,
-                    "updatedAt": \(t2Ms)
+                    "unreadCount": 5,
+                    "updatedAt": \#(t2Ms)
                   },
                   {
                     "channelId": "7001002",
                     "parentChannelId": "5001002",
                     "parentChannelLogId": "8002001",
                     "threadLogs": ["8002002"],
-                    "title": "",
+                    "title": "{\"type\":\"joinMember\",\"example\":true}",
                     "seq": 2,
                     "readSeq": 2,
                     "unreadCount": 0,
-                    "updatedAt": \(t1Ms)
+                    "updatedAt": \#(t1Ms)
                   }
                 ],
                 "references": {
@@ -1001,16 +1057,27 @@ struct DoorayAttachmentEnricherTests {
                     "5001002": {"channelId": "5001002", "title": "", "opponentId": "9002", "type": "direct"}
                   },
                   "channelLogMap": {
-                    "8001001": {"id": "8001001", "channelId": "5001001", "seq": 10, "type": 0, "senderId": "9001", "sentAt": \(t1Ms), "text": "repo 서버에 잠깐 올려서 넘기기"},
-                    "8001002": {"id": "8001002", "channelId": "7001001", "seq": 4, "type": 0, "senderId": "9002", "sentAt": \(t2Ms - 5000), "text": "굿"},
-                    "8001003": {"id": "8001003", "channelId": "7001001", "seq": 5, "type": 0, "senderId": "9003", "sentAt": \(t2Ms), "text": "", "file": {"fileName": "deploy.png", "mimeType": "image/png"}},
-                    "8002001": {"id": "8002001", "channelId": "5001002", "seq": 4, "type": 0, "senderId": "9002", "sentAt": \(t1Ms), "text": "DM 스레드 원글"},
-                    "8002002": {"id": "8002002", "channelId": "7001002", "seq": 2, "type": 0, "senderId": "9002", "sentAt": \(t1Ms), "text": "", "file": {"fileName": "report.pdf", "mimeType": "application/pdf"}}
+                    "8001001": {"id": "8001001", "channelId": "5001001", "seq": 10, "type": 0, "senderId": "9001", "sentAt": \#(t1Ms), "text": "repo 서버에 잠깐 올려서 넘기기"},
+                    "8001002": {"id": "8001002", "channelId": "7001001", "seq": 4, "type": 0, "senderId": "9002", "sentAt": \#(t2Ms - 5000), "text": "굿"},
+                    "8001003": {"id": "8001003", "channelId": "7001001", "seq": 5, "type": 0, "senderId": "9003", "sentAt": \#(t2Ms), "text": "", "file": {"fileName": "deploy.png", "mimeType": "image/png"}},
+                    "8001004": {"id": "8001004", "channelId": "7001001", "seq": 6, "type": 0, "sentAt": \#(t2Ms), "text": "{\"type\":\"sampleChannel\",\"sampleChannel\":{\"host\":123}}", "attachments": [{"title":"표시하면 안 되는 첨부"}], "file": {"fileName": "event.png", "mimeType": "image/png"}},
+                    "8001005": {"id": "8001005", "channelId": "7001001", "seq": 7, "type": 5, "sentAt": \#(t2Ms), "text": "{\"stickerPackId\":12,\"stickerId\":\"01\"}"},
+                    "8001006": {"seq": 8, "type": 0, "sentAt": \#(t2Ms), "text": "{\"type\":\"sampleChannel\",\"sampleChannel\":{\"host\":true}}"},
+                    "8002001": {"id": "8002001", "channelId": "5001002", "seq": 4, "type": 0, "senderId": "9002", "sentAt": \#(t1Ms), "text": "{\"type\":\"joinMember\",\"joinMember\":{\"host\":\"9002\",\"members\":[\"9001\"]}}", "attachments": [{"title":"표시하면 안 되는 원글"}]},
+                    "8002002": {"id": "8002002", "channelId": "7001002", "seq": 2, "type": 0, "senderId": "9002", "sentAt": \#(t1Ms), "text": "", "file": {"fileName": "report.pdf", "mimeType": "application/pdf"}}
                   }
                 }
               }
             }
-            """
+            """#
+            let logsPayload = #"""
+            {"result":{"content":{"logs":[
+              {"seq":1,"sentAt":\#(t1Ms),"text":"{\"type\":\"sampleChannel\",\"sampleChannel\":{\"host\":\"9001\"}}"},
+              {"id":"8001007","seq":2,"sentAt":\#(t2Ms),"text":"일반 답글"},
+              {"id":"8001008","seq":3,"sentAt":\#(t2Ms),"text":"{잘못된 JSON"},
+              {"id":"8001009","seq":4,"sentAt":\#(t2Ms),"text":"발신자가 대화방에 초대했습니다"}
+            ]}}}
+            """#
             let memberPayload = """
             {
               "result": {
@@ -1029,6 +1096,8 @@ struct DoorayAttachmentEnricherTests {
                 let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
                 if pathAndQuery.hasPrefix("/messenger/v1/api/thread-channels") {
                     return (resp, Data(threadPayload.utf8))
+                } else if pathAndQuery.hasPrefix("/messenger/v1/api/channel/7001001/logs") {
+                    return (resp, Data(logsPayload.utf8))
                 } else {
                     return (resp, Data(memberPayload.utf8))
                 }
@@ -1049,12 +1118,34 @@ struct DoorayAttachmentEnricherTests {
             #expect(snapshot.threads[0].channelId == "7001001")
             #expect(snapshot.threads[0].parentChannelTitle == "[팀] 서비스 배포")
             #expect(snapshot.threads[0].rootMessageText == "repo 서버에 잠깐 올려서 넘기기")
-            #expect(snapshot.threads[0].recentEntries.count == 2)
-            #expect(snapshot.threads[0].recentEntries[0].displayText == "굿")
-            #expect(snapshot.threads[0].recentEntries[1].displayText == "[사진] deploy.png")
+            #expect(snapshot.threads[0].title == nil)
+            let firstEntries = snapshot.threads[0].recentEntries
+            #expect(firstEntries.map(\.seq) == [4, 5, 6, 7, 8])
+            #expect(firstEntries.map(\.displayText) == [
+                "굿", "[사진] deploy.png", "", "[스티커]",
+                #"{"type":"sampleChannel","sampleChannel":{"host":true}}"#,
+            ])
+            let eventEntry = try #require(firstEntries.first(where: { $0.seq == 6 }))
+            #expect(eventEntry.attachment == nil)
+            #expect(eventEntry.fileName == nil)
+            #expect(!eventEntry.isImageFile)
+            #expect(firstEntries.last?.channelLogId == "8001006")
             #expect(snapshot.threads[1].parentChannelOpponentId == "9002")
-            #expect(snapshot.threads[1].recentEntries[0].displayText == "[파일] report.pdf")
+            #expect(snapshot.threads[1].rootMessageText == nil)
+            #expect(snapshot.threads[1].title == #"{"type":"joinMember","example":true}"#)
+            #expect(snapshot.threads[1].recentEntries.map(\.displayText) == ["[파일] report.pdf"])
             #expect(requestsSeen.elements.filter { $0 == "/messenger/v1/api/thread-channels" }.count == 1)
+
+            let page: DoorayChannelLogsPage? = await withCheckedContinuation { continuation in
+                enricher.fetchRecentChannelLogs(channelId: "7001001", limit: 5, bypassLogCache: true) {
+                    continuation.resume(returning: $0)
+                }
+            }
+            let logEntries = try #require(page?.entries)
+            #expect(logEntries.map(\.displayText) == ["", "일반 답글", "{잘못된 JSON", "발신자가 대화방에 초대했습니다"])
+            #expect(logEntries.first?.id == "7001001:1")
+            #expect(logEntries.first?.channelLogId == nil)
+            #expect(logEntries.dropFirst().first?.channelLogId == "8001007")
 
             // Batch resolveMemberNames (invalid non-digit IDs filtered out, valid IDs cached on reuse)
             let names1 = LockedBox<[String: String]?>(nil)
@@ -1090,6 +1181,120 @@ struct DoorayAttachmentEnricherTests {
             }
             #expect(names3.value == ["9001": "김개발"])
             #expect(requestsSeen.elements.filter { $0.hasPrefix("/v2/wapi/members") }.count == 2)
+        }
+    }
+
+    @Test("System records stay out of watcher output, recent history, and board summaries")
+    func systemRecordsDoNotBecomeReplies() async throws {
+        try await withTempDirectoryAsync { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('.example.dooray.com', 'SESSION', 'synthetic-event-token', 100, 100);")
+            }
+            let host = "event-separation.example.dooray.com"
+            let channelId = "7101"
+            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+            let scheduler = FakeScheduler(clock: clock)
+            let settings = InMemorySettingsStore()
+            let calendar = SystemCalendar()
+            let ms = Int64(clock.now().timeIntervalSince1970 * 1000)
+            let previous = "초기 답글에서 확인한 테스트 결과를 바탕으로 다음 번에 검사할 항목을 정리했습니다."
+            let reply = "새 답글에서 남은 검사 항목을 모두 확인했으며 수정할 부분은 별도 목록에 정리했습니다."
+            let event = #"{"type":"sampleMember","sampleMember":{"host":"9001"}}"#
+            func log(_ id: String, seq: Int, text: String, at: Int64) -> [String: Any] {
+                ["id": id, "seq": seq, "channelId": channelId, "sentAt": at, "text": text, "senderName": "발신 예시"]
+            }
+            let visibleLogs = [
+                "1": log("1", seq: 1, text: previous, at: ms),
+                "2": log("2", seq: 2, text: event, at: ms + 1),
+            ]
+            var eventLog = log("3", seq: 3, text: event, at: ms + 500)
+            eventLog["attachments"] = [["title": "보이면 안 되는 첨부"]]
+            var liveLogs = visibleLogs
+            liveLogs["3"] = eventLog
+            liveLogs["4"] = log("4", seq: 4, text: reply, at: ms + 1_000)
+            func payload(seq: Int, readSeq: Int, logs: [String: [String: Any]]) throws -> Data {
+                try JSONSerialization.data(withJSONObject: ["result": [
+                    "contents": [[
+                        "channelId": channelId, "parentChannelId": "7100", "parentChannelLogId": "0",
+                        "title": event, "seq": seq, "readSeq": readSeq, "unreadCount": seq - readSeq,
+                        "updatedAt": ms,
+                    ]],
+                    "references": [
+                        "channelMap": ["7100": ["title": "테스트 대화방"]],
+                        "channelLogMap": logs.merging(["0": ["channelId": "7100", "sentAt": ms, "text": event]]) { old, _ in old },
+                    ],
+                ]])
+            }
+            let payloads = [
+                try payload(seq: 2, readSeq: 0, logs: visibleLogs),
+                try payload(seq: 4, readSeq: 0, logs: liveLogs),
+                try payload(seq: 4, readSeq: 4, logs: liveLogs),
+            ]
+            let phase = LockedBox(0)
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            StubURLProtocol.register(host: host) { request in
+                let isFeed = request.url?.path == "/messenger/v1/api/thread-channels"
+                let response = HTTPURLResponse(url: request.url!, statusCode: isFeed ? 200 : 404, httpVersion: nil, headerFields: nil)!
+                return (response, isFeed ? payloads[phase.value] : Data())
+            }
+            defer { StubURLProtocol.unregister(host: host) }
+
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host),
+                session: session, clock: clock, scheduler: scheduler, callbackQueue: nil
+            )
+            let watcher = DoorayThreadReplyWatcher(
+                logsFetcher: enricher, settingsStore: settings, memberIdProvider: { "9000" },
+                activeChannelIdProvider: { nil }, clock: clock, calendar: calendar,
+                scheduler: scheduler, callbackQueue: nil, initialLowPowerMode: false
+            )
+            let emitted = LockedArray<DoorayNotification>()
+            let reads = LockedArray<String>()
+            watcher.onNotifications = { $0.forEach { emitted.append($0) } }
+            watcher.onThreadRead = { id, _ in reads.append(id) }
+            watcher.start()
+            defer { watcher.stop() }
+
+            for _ in 0..<80 where watcher.recentNotifications.isEmpty {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            #expect(watcher.recentNotifications.map(\.cleanBody) == [previous])
+            #expect(emitted.elements.isEmpty)
+
+            phase.value = 1
+            watcher.recordThreadsOverviewUnreadDecreased()
+            watcher.flushForTesting()
+            scheduler.advance(by: 2, drain: watcher.flushForTesting)
+            for _ in 0..<80 where emitted.elements.isEmpty {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            #expect(emitted.elements.map(\.cleanBody) == [reply])
+            #expect(emitted.elements.first?.title == "테스트 대화방 | 글타래")
+            let recent = watcher.recentNotifications
+            #expect(recent.map(\.cleanBody) == [reply, previous])
+
+            let board = BoardEngine(clock: clock, calendar: calendar, settingsStore: settings, scheduler: scheduler)
+            let summaryInputs = board.showBatch(recent).compactMap { effect -> ChannelCard? in
+                guard case let .requestCardSummary(card, _) = effect else { return nil }
+                return card
+            }
+            let summary = try #require(summaryInputs.first)
+            #expect(Set(summary.messages.map(\.cleanBody)) == Set([reply, previous]))
+            #expect(summary.messages.allSatisfy { $0.attachment == nil })
+
+            phase.value = 2
+            watcher.recordThreadsOverviewUnreadDecreased()
+            watcher.flushForTesting()
+            scheduler.advance(by: 2, drain: watcher.flushForTesting)
+            for _ in 0..<80 where reads.elements.isEmpty {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            #expect(reads.elements == [channelId])
+            #expect(emitted.elements.map(\.cleanBody) == [reply])
         }
     }
 }
