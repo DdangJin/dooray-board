@@ -50,6 +50,10 @@ flowchart LR
 - **1.5초 지연 억제 창**: 방별 `lastReadAt`과 `lastAllReadAt`을 기록해 이미 읽은 뒤 늦게 도착한 macOS 알림을 차단합니다. 카드·첨부 클릭만으로 선제 삭제하지 않습니다.
 
 ### ③ `DoorayAttachmentEnricher` & `DoorayThreadReplyWatcher` (첨부 보강 & 알림 끈 방 글타래)
+- **스티커와 사진**: 알림 문구로 이미지 종류를 구분하고 같은 대화방의 최근 메시지 10건 중 알림 시각과 5초 이내로 가장 가까운 같은 종류의 메시지를 찾습니다.
+  양쪽에 발신자 이름이 있으면 이름이 다른 후보는 제외합니다.
+- **원본 요청**: 메시지에 적힌 URL을 따라가지 않고 숫자로 검증한 스티커 팩과 스티커 ID 또는 대화방과 파일 ID로 메신저 API 경로를 구성합니다.
+  응답을 받은 뒤 크기와 이미지 형식을 검사하고 GIF 프레임을 변환하지 않은 채 보드와 배너에 전달합니다.
 - **`:memory:` 쿠키 + WAPI 첨부 보강**: `config.json` 기반 `apiHost`로 `Cookies`(+`-wal`) 변경을 감지할 때만 `sqlite3_backup_init`으로 `:memory:` 복제(900s 적중/30s 미적중/60s 거부 쿨다운 및 401/403 동일 시그니처 재클론 단락)해 `/messenger/v1/api/channel/<id>/logs`를 비동기 조회합니다. 인플라이트 병합, `purgeGeneration` 스테일 차단, `±120s` + 정규화 본문/발신자 매칭, `1.0s` 1회 재시도로 첨부 제목·본문·링크·색상·멘션 승격을 반영합니다.
 - **글타래 답글 감시 (`DoorayThreadReplyWatcher`)**: 시작 시 `/messenger/v1/api/thread-channels`(참여 최신 20개)를 베이스라인으로 삼고 오프라인·저전력 시작·초기 0스레드 정지를 자동 복구합니다. 기읽음(`seq <= readSeq`)을 차단하고, `recentEntries`·`/logs`·배치 멤버 이름(`/v2/wapi/members?ids=...`, 50건 청크) 및 사진/파일 답글(`[사진]`/`[파일]`)을 해석하며, 단문 한국어·미디어 OS 알림 중복을 제거하고 원격 읽음 감지 시 `onThreadRead`로 보드/배너를 자동 닫습니다.
 - **이중 소스 병합 & 부모방 상속**: `BoardEngine`은 `usernoted`(`recId > 0`)와 `DoorayThreadReplyWatcher`(`recId == 0`)의 동일 글타래 알림을 자동 병합하고, `ChannelTitleMatcher.matchesRoomOrParent`로 부모 대화방의 숨김·일시숨김·VIP 규칙을 하위 글타래에 상속합니다.
