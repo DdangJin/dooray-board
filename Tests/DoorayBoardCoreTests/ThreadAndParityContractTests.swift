@@ -551,7 +551,7 @@ struct ThreadAndParityContractTests {
         static var noti: String { osFull.replacingOccurrences(of: "$$", with: "$") }
         static var feedSnippet: String {
             let collapsed = rootText.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
-            return "\(parent) | \(collapsed.prefix(60))"
+            return "\(parent) | \(collapsed.prefix(ChannelTitleMatcher.threadFeedTopicSnippetLength))\(ChannelTitleMatcher.threadFeedTruncationMarker)"
         }
         static let sibling = "개발팀 공지방 | ★☆긴급 점검 안내☆★ 어제 작업 결과 공유드립니다"
         static let parentChannelId = "100100"
@@ -581,6 +581,13 @@ struct ThreadAndParityContractTests {
         // A complete 40+ character topic is not a truncation of a longer sibling topic either.
         let completeTopic = "개발팀 공지방 | 2026년 하반기 정기 점검 일정 안내 및 서비스 영향 범위 공유 드립니다 참고 바랍니다"
         #expect(!ChannelTitleMatcher.threadTitlesMatch(completeTopic, "\(completeTopic) 후속 조치 결과"))
+        // Nor is a complete topic whose length happens to equal the feed snippet length.
+        let sixtyCharTopic = String(repeating: "가", count: ChannelTitleMatcher.threadFeedTopicSnippetLength)
+        #expect(!ChannelTitleMatcher.threadTitlesMatch("개발팀 공지방 | \(sixtyCharTopic)", "개발팀 공지방 | \(sixtyCharTopic) 후속"))
+        #expect(ChannelTitleMatcher.threadTitlesMatch("개발팀 공지방 | \(sixtyCharTopic)…", "개발팀 공지방 | \(sixtyCharTopic) 후속"))
+        // A thread hidden under its pre-marker snippet title keeps matching the marked title.
+        let legacySnippet = String(ThreadTitles.feedSnippet.dropLast())
+        #expect(ChannelTitleMatcher.titlesMatch(legacySnippet, ThreadTitles.feedSnippet))
     }
 
     @Test("Thread banner resolves the thread channelId from the `$`-collapsed log title, so click opens the thread and thread read dismisses it")

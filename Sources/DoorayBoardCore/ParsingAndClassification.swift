@@ -823,7 +823,12 @@ public enum ChannelTitleMatcher {
     /// Matching-only form of a title (never for display or prompts): `normalize` plus every run of `$`
     /// collapsed to one, because Dooray's `노티 ::` log line records an OS banner title `a$$b` as `a$b`.
     public static func comparisonKey(_ title: String) -> String {
-        let norm = normalize(title)
+        var norm = normalize(title)
+        // The feed snippet marker is display-only; titles stored before it existed must still match.
+        if norm.hasSuffix(threadFeedTruncationMarker) {
+            norm = String(norm.dropLast(threadFeedTruncationMarker.count))
+                .trimmingCharacters(in: .whitespaces)
+        }
         guard norm.contains("$$") else { return norm }
         var result = ""
         result.reserveCapacity(norm.utf8.count)
@@ -913,18 +918,18 @@ public enum ChannelTitleMatcher {
         let (shortTopic, longTopic) = aIsShorter ? (topicA, topicB) : (topicB, topicA)
         let shortRawTitle = aIsShorter ? lhs : rhs
         // A complete topic that merely prefixes a longer sibling topic is a different thread; only a side
-        // with truncation evidence (thread-feed snippet length, or the OS title cut) may prefix-match.
-        let snippetLength = (aIsShorter ? threadA.threadTopic : threadB.threadTopic).count
-        let isFeedSnippet = snippetLength == threadFeedTopicSnippetLength
-            || snippetLength == threadFeedTopicSnippetLength - 1
+        // with truncation evidence (the feed snippet marker, or the OS title cut) may prefix-match.
+        let isFeedSnippet = (aIsShorter ? threadA.threadTopic : threadB.threadTopic)
+            .hasSuffix(threadFeedTruncationMarker)
         let isOSCut = shortRawTitle.utf16.count >= osTruncatedTitleUTF16Length
             && shortTopic.count >= minOSTruncatedTopicLength
         return (isFeedSnippet || isOSCut) && longTopic.hasPrefix(shortTopic)
     }
 
-    /// Topic snippet length of thread titles built from the thread feed; `snippet - 1` covers a cut that
-    /// landed on a space and was trimmed.
+    /// Topic snippet length of thread titles built from the thread feed.
     public static let threadFeedTopicSnippetLength = 60
+    /// Appended to a cut feed snippet so a complete topic of the same length is never mistaken for a cut one.
+    public static let threadFeedTruncationMarker = "…"
 
     public static func collapseWhitespace(_ text: String) -> String {
         text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
