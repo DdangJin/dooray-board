@@ -1,0 +1,199 @@
+import AppKit
+import DoorayBoardCore
+@testable import DoorayBoardUI
+import XCTest
+
+@MainActor
+final class BoardMediaTests: XCTestCase {
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+    private let photoPlaceholder = "사진을 보냈습니다."
+    private let stickerPlaceholder = "스티커를 보냈습니다."
+
+    override func setUp() async throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+    }
+
+    func testAnimatedOriginalSurvivesPauseResumeAndRespectsReducedMotion() throws {
+        let gif = try XCTUnwrap(Data(base64Encoded: "R0lGODlhDAAMAPAAAP8A/wAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQADAAAACwAAAAADAAMAAACCoSPqcvtD6OclBUAIfkEAAwAAAAsAAAAAAwADACAAIAAAAAAAgqEj6nL7Q+jnJQVADs="))
+        for reduceMotion in [false, true] {
+            let card = makeCard(body: "스티커를 전송했습니다.", previewData: gif)
+            let view = makeView(card, size: NSSize(width: 320, height: 212), dense: false, reduceMotion: reduceMotion)
+            let preview = try XCTUnwrap(subviews(BoardMediaPreviewView.self, in: view).first)
+            let rep = try XCTUnwrap(preview.image?.representations.first as? NSBitmapImageRep)
+            XCTAssertEqual(rep.value(forProperty: .frameCount) as? Int, 2)
+            XCTAssertEqual(preview.animates, !reduceMotion)
+            view.setAnimationsPaused(true)
+            XCTAssertFalse(preview.animates)
+            view.setAnimationsPaused(false)
+            XCTAssertEqual(preview.animates, !reduceMotion)
+        }
+    }
+
+    func testLatePreviewReplacesPlaceholderAndInvalidatesOnReplacementAndRemoval() throws {
+        var card = makeCard(body: photoPlaceholder)
+        let view = makeView(card, size: NSSize(width: 284, height: 186), dense: true)
+        XCTAssertTrue(hasVisibleText(photoPlaceholder, in: view))
+        XCTAssertTrue(subviews(BoardMediaPreviewView.self, in: view).isEmpty)
+
+        card.messages[0].attachment = attachment(try previewPNG(width: 192, height: 84, color: .magenta))
+        update(view, card: card, dense: true)
+        XCTAssertFalse(hasVisibleText(photoPlaceholder, in: view))
+        XCTAssertTrue(hasVisibleText("Sample sender", in: view))
+        XCTAssertTrue(try XCTUnwrap(view.accessibilityLabel()).contains(photoPlaceholder))
+        XCTAssertTrue(view.layoutIssuesForTesting.isEmpty)
+        let photo = try XCTUnwrap(subviews(BoardMediaPreviewView.self, in: view).first)
+        XCTAssertFalse(photo.isAccessibilityElement())
+        XCTAssertGreaterThan(photo.bounds.height, 0)
+        XCTAssertLessThanOrEqual(photo.bounds.height, 66)
+        let initial = try render(view)
+        XCTAssertTrue(containsMediaColor(in: initial, magenta: true))
+
+        card.messages[0].attachment = attachment(try previewPNG(width: 192, height: 84, color: .green))
+        update(view, card: card, dense: true)
+        let replacement = try render(view)
+        XCTAssertTrue(containsMediaColor(in: replacement, magenta: false))
+        XCTAssertFalse(containsMediaColor(in: replacement, magenta: true))
+
+        card.messages[0].attachment = attachment(Data("not an image".utf8))
+        update(view, card: card, dense: true)
+        XCTAssertTrue(hasVisibleText(photoPlaceholder, in: view))
+        XCTAssertTrue(subviews(BoardMediaPreviewView.self, in: view).isEmpty)
+        XCTAssertFalse(containsMediaColor(in: try render(view), magenta: false))
+
+        card.messages[0].attachment = nil
+        update(view, card: card, dense: true)
+        XCTAssertTrue(hasVisibleText(photoPlaceholder, in: view))
+        XCTAssertTrue(subviews(BoardMediaPreviewView.self, in: view).isEmpty)
+    }
+
+    func testPrivacyRemovesStickerFromBitmapAndAccessibilityAndCanRestoreIt() throws {
+        let card = makeCard(body: stickerPlaceholder, previewData: try previewPNG(width: 100, height: 100, color: .magenta))
+        let view = makeView(card, size: NSSize(width: 380, height: 230), dense: false)
+        XCTAssertTrue(containsMediaColor(in: try render(view), magenta: true))
+        XCTAssertFalse(hasVisibleText(stickerPlaceholder, in: view))
+        XCTAssertTrue(try XCTUnwrap(view.accessibilityLabel()).contains(stickerPlaceholder))
+
+        update(view, card: card, dense: false, privacy: true)
+        XCTAssertTrue(subviews(BoardMediaPreviewView.self, in: view).isEmpty)
+        XCTAssertFalse(hasVisibleText("Sample sender", in: view))
+        XCTAssertFalse(try XCTUnwrap(view.accessibilityLabel()).contains(stickerPlaceholder))
+        XCTAssertFalse(containsMediaColor(in: try render(view), magenta: true))
+
+        update(view, card: card, dense: false)
+        XCTAssertTrue(containsMediaColor(in: try render(view), magenta: true))
+    }
+
+    func testStickerAndPhotoRenderWithoutReplacingOrdinaryText() throws {
+        let sticker = makeCard(body: stickerPlaceholder, previewData: try previewPNG(width: 100, height: 100, color: .magenta))
+        let photo = makeCard(body: photoPlaceholder, previewData: try previewPNG(width: 240, height: 110, color: .green))
+        var conversation = photo
+        conversation.messages.append(contentsOf: makeCard(body: "Sample caption").messages)
+        let photoView = makeView(conversation, size: NSSize(width: 456, height: 280), dense: false)
+        let stickerView = makeView(sticker, size: NSSize(width: 284, height: 186), dense: true)
+        XCTAssertTrue(hasVisibleText("Sample caption", in: photoView))
+        XCTAssertTrue(photoView.layoutIssuesForTesting.isEmpty)
+        XCTAssertTrue(stickerView.layoutIssuesForTesting.isEmpty)
+
+        let canvas = NSView(frame: NSRect(x: 0, y: 0, width: 788, height: 328))
+        stickerView.setFrameOrigin(NSPoint(x: 24, y: 118))
+        photoView.setFrameOrigin(NSPoint(x: 324, y: 24))
+        canvas.addSubview(stickerView)
+        canvas.addSubview(photoView)
+        let bitmap = try render(canvas)
+        XCTAssertTrue(containsMediaColor(in: bitmap, magenta: true))
+        XCTAssertTrue(containsMediaColor(in: bitmap, magenta: false))
+        if ProcessInfo.processInfo.environment["BOARD_MEDIA_CAPTURE"] == "1" {
+            let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+            try png.write(to: URL(fileURLWithPath: "/tmp/dooray-board-media.png"), options: .atomic)
+        }
+
+        conversation.messages[0].cleanBody = "Sample photo caption"
+        update(photoView, card: conversation, dense: false)
+        XCTAssertTrue(hasVisibleText("Sample photo caption", in: photoView))
+        XCTAssertTrue(containsMediaColor(in: try render(photoView), magenta: false))
+    }
+
+    private func makeCard(body: String, previewData: Data? = nil) -> ChannelCard {
+        ChannelCard(channelId: "sample", title: "Sample conversation", messages: [
+            DoorayNotification(
+                recId: 1, title: "Sample conversation", subtitle: nil, body: body, sender: "Sample sender",
+                deliveredDate: now, isTest: false, channelId: "sample", attachment: previewData.map(attachment)
+            ),
+        ])
+    }
+
+    private func attachment(_ data: Data) -> NotificationAttachment {
+        NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: data)
+    }
+
+    private func makeView(_ card: ChannelCard, size: NSSize, dense: Bool, reduceMotion: Bool = true) -> BoardCardView {
+        let now = self.now
+        return BoardCardView(
+            frame: NSRect(origin: .zero, size: size), card: card, isHighlighted: false,
+            scale: dense ? .compact : .medium, isDense: dense,
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: reduceMotion, reduceTransparency: true) },
+            nowProvider: { now }, onActivate: { _ in }, onDismiss: {}, onMute: {}, onTogglePin: {},
+            onOpenAttachmentLink: { _ in }
+        )
+    }
+
+    private func update(_ view: BoardCardView, card: ChannelCard, dense: Bool, privacy: Bool = false) {
+        view.configure(
+            frame: view.frame, card: card, isHighlighted: false, scale: dense ? .compact : .medium,
+            isDense: dense, isExpanded: false, fontMultiplier: 1, useDeepLinkOnCardClick: true,
+            privacyModeEnabled: privacy, mentionMatcher: DefaultMentionRangeMatcher(), mentionRule: MentionRule()
+        )
+        view.layoutSubtreeIfNeeded()
+    }
+
+    private func subviews<T: NSView>(_ type: T.Type, in root: NSView) -> [T] {
+        root.subviews.flatMap { child in
+            (child as? T).map { [$0] } ?? subviews(type, in: child)
+        }
+    }
+
+    private func hasVisibleText(_ text: String, in view: NSView) -> Bool {
+        subviews(NSTextField.self, in: view).contains { !$0.isHiddenOrHasHiddenAncestor && $0.stringValue.contains(text) }
+    }
+
+    private func previewPNG(width: Int, height: Int, color: NSColor) throws -> Data {
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height, bitsPerSample: 8,
+            samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        let context = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: bitmap))
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = context
+        let bounds = NSRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height))
+        context.cgContext.clear(bounds)
+        color.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 16, yRadius: 16).fill()
+        NSColor.black.setFill()
+        NSBezierPath(ovalIn: bounds.insetBy(dx: bounds.width * 0.35, dy: bounds.height * 0.35)).fill()
+        return try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+    }
+
+    private func render(_ view: NSView) throws -> NSBitmapImageRep {
+        view.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        return bitmap
+    }
+
+    private func containsMediaColor(in bitmap: NSBitmapImageRep, magenta: Bool) -> Bool {
+        for y in stride(from: 0, to: bitmap.pixelsHigh, by: 4) {
+            for x in stride(from: 0, to: bitmap.pixelsWide, by: 4) {
+                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB), color.alphaComponent > 0.6 else {
+                    continue
+                }
+                let (red, green, blue) = (color.redComponent, color.greenComponent, color.blueComponent)
+                if magenta ? (red > 0.7 && blue > 0.7 && green < 0.25) : (green > 0.7 && red < 0.25 && blue < 0.25) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+}

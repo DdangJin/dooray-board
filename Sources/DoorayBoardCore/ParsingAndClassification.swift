@@ -669,7 +669,7 @@ public enum NotificationClassifier {
               DeepLinkValidator.isStrictAsciiDigits(notification.channelId) else {
             return false
         }
-        if notification.priority == .bot
+        if notification.mediaKind != nil || notification.priority == .bot
             || isBotLike(title: notification.title, parsedSender: notification.sender, rawBody: notification.cleanBody) {
             return true
         }

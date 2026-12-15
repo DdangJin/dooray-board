@@ -73,6 +73,14 @@ public final class BoardCardView: AccessibleCardContainerView {
     private var lastIncreaseContrast = false
     private var lastReduceTransparency = false
     private var lastDifferentiateWithoutColor = false
+    private struct CachedMessagePreview {
+        let data: Data
+        let image: NSImage?
+    }
+    private var messagePreviewCache: [UUID: CachedMessagePreview] = [:]
+    private var mediaViews: [BoardMediaPreviewView] = []
+    private var animationsPaused = false
+
     private struct MessageTextCacheKey: Hashable {
         let messageId: UUID
         let repeatCount: Int
@@ -82,7 +90,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         let showTimeCue: Bool
         let priority: PriorityTier
         let sender: String
-        let cleanBody: String
+        let displayBody: String
         let timeZoneIdentifier: String
     }
     private var formattedMessageCache: [MessageTextCacheKey: NSAttributedString] = [:]
@@ -152,6 +160,8 @@ public final class BoardCardView: AccessibleCardContainerView {
         applySwipeVisualOffset(offset, animated: false)
     }
     public func setAnimationsPaused(_ paused: Bool) {
+        animationsPaused = paused
+        if paused { mediaViews.forEach { $0.animates = false } }
         if paused {
             layer?.removeAnimation(forKey: "priorityPulse")
             summaryBadgePill?.layer?.removeAnimation(forKey: "summaryShimmer")
@@ -325,7 +335,8 @@ public final class BoardCardView: AccessibleCardContainerView {
         self.scale = scale
         self.isDense = isDense
         self.isExpanded = isExpanded
-        if abs(self.fontMultiplier - fontMultiplier) >= 0.001 {
+        if abs(self.fontMultiplier - fontMultiplier) >= 0.001
+            || (privacyModeEnabled && !self.privacyModeEnabled) {
             self.formattedMessageCache.removeAll()
         }
         self.fontMultiplier = fontMultiplier
@@ -578,6 +589,9 @@ public final class BoardCardView: AccessibleCardContainerView {
     private func updateAppearance() {
         let prio = card.highestPriority
         let motionInput = motionInputProvider()
+        for preview in mediaViews {
+            preview.animates = !animationsPaused && !MotionPolicy.shouldReduceMotion(input: motionInput)
+        }
         let contrastBoost: CGFloat = motionInput.increaseContrast ? 0.15 : 0
         // Eliminate idle double-blended overdraw; cardForegroundView owns background tint.
         layer?.backgroundColor = nil
@@ -664,6 +678,8 @@ public final class BoardCardView: AccessibleCardContainerView {
     private func rebuildContent() {
         contentRebuildCountForTesting += 1
         clickableAttachmentBoxes.removeAll()
+        mediaViews.forEach { $0.animates = false }
+        mediaViews.removeAll(keepingCapacity: true)
         expandButton = nil
         expandedScrollViewRef = nil
         mainStackView = nil
@@ -930,6 +946,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         var messageViews: [NSView] = []
 
         if privacyModeEnabled {
+            messagePreviewCache.removeAll()
             let maskedLabel = NSTextField(labelWithString: "새 메시지 \(card.messages.count)건")
             maskedLabel.font = NSFont.systemFont(ofSize: bodyFontSize, weight: .medium)
             maskedLabel.textColor = BoardColors.textWhite(alpha: highContrast ? 0.92 : 0.78)
@@ -946,6 +963,7 @@ public final class BoardCardView: AccessibleCardContainerView {
                 messageViews.append(overflowLabel)
             }
 
+            var visiblePreviewIDs: Set<UUID> = []
             for (msgIdx, msg) in visibleMessages.enumerated() {
                 if msgIdx > 0 {
                     let sep = NSView()
@@ -957,10 +975,28 @@ public final class BoardCardView: AccessibleCardContainerView {
                 }
 
                 let isPrimaryMsg = (msgIdx == visibleMessages.count - 1)
+                let attachment = msg.attachment
+                let previewImage: NSImage?
+                if let data = attachment?.previewData {
+                    visiblePreviewIDs.insert(msg.id)
+                    previewImage = messagePreviewImage(for: msg.id, data: data)
+                } else {
+                    previewImage = nil
+                }
+                let displayBody = previewImage != nil && msg.mediaKind != nil ? "" : msg.cleanBody
+                let richAttachment = attachment.flatMap { attachment -> NotificationAttachment? in
+                    guard attachment.hasContent else { return nil }
+                    if attachment.previewData == nil || attachment.title?.isEmpty == false
+                        || attachment.text?.isEmpty == false || attachment.validLinkURL != nil || attachment.extraCount > 0 {
+                        return attachment
+                    }
+                    return nil
+                }
+                let hasAttachment = richAttachment != nil || previewImage != nil
                 let fontSize = isPrimaryMsg ? bodyFontSize : min(bodyFontSize, max(scaledFontFloor(12), bodyFontSize - 3))
                 let maxLines: Int
                 if isExpanded {
-                    maxLines = (msg.attachment?.hasContent == true) ? 3 : 6
+                    maxLines = hasAttachment ? 3 : 6
                 } else if visibleMessages.count == 1 {
                     maxLines = bodyMaxLines
                 } else if isPrimaryMsg {
@@ -969,11 +1005,12 @@ public final class BoardCardView: AccessibleCardContainerView {
                     maxLines = 2
                 }
 
-                let hasBodyOrSender = !msg.cleanBody.isEmpty || !(msg.sender ?? "").isEmpty
-                if hasBodyOrSender || msg.attachment?.hasContent != true {
+                let hasBodyOrSender = !displayBody.isEmpty || !(msg.sender ?? "").isEmpty
+                if hasBodyOrSender || !hasAttachment {
                     let msgLabel = NSTextField(wrappingLabelWithString: "")
                     msgLabel.attributedStringValue = formatMessageAttributedString(
                         message: msg,
+                        displayBody: displayBody,
                         fontSize: fontSize,
                         isPrimary: isPrimaryMsg,
                         isBotCard: prio == .bot,
@@ -981,7 +1018,7 @@ public final class BoardCardView: AccessibleCardContainerView {
                     )
                     msgLabel.usesSingleLineMode = false
                     msgLabel.lineBreakMode = .byTruncatingTail
-                    msgLabel.maximumNumberOfLines = (msg.attachment?.hasContent == true) ? min(maxLines, 2) : maxLines
+                    msgLabel.maximumNumberOfLines = hasAttachment ? min(maxLines, 2) : maxLines
                     msgLabel.isSelectable = false
                     msgLabel.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
 
@@ -1002,15 +1039,21 @@ public final class BoardCardView: AccessibleCardContainerView {
                     }
                 }
 
-                if let att = msg.attachment, att.hasContent {
+                if let previewImage {
+                    messageViews.append(makePreviewView(image: previewImage, isPrimary: isPrimaryMsg))
+                }
+                if let richAttachment {
                     messageViews.append(
                         makeAttachmentView(
-                            attachment: att,
+                            attachment: richAttachment,
                             isPrimary: isPrimaryMsg,
                             messageCount: visibleMessages.count
                         )
                     )
                 }
+            }
+            if visiblePreviewIDs.count != messagePreviewCache.count {
+                messagePreviewCache = messagePreviewCache.filter { visiblePreviewIDs.contains($0.key) }
             }
         }
 
@@ -1458,6 +1501,47 @@ public final class BoardCardView: AccessibleCardContainerView {
         }
     }
 
+    private func messagePreviewImage(for messageID: UUID, data: Data) -> NSImage? {
+        if let cached = messagePreviewCache[messageID], cached.data == data {
+            return cached.image
+        }
+        let image = NSImage(data: data).flatMap {
+            $0.size.width > 0 && $0.size.height > 0 ? $0 : nil
+        }
+        messagePreviewCache[messageID] = CachedMessagePreview(data: data, image: image)
+        return image
+    }
+
+    private func makePreviewView(image: NSImage, isPrimary: Bool) -> NSView {
+        let maxHeight: CGFloat = switch scale {
+        case .hero: 140
+        case .large: 108
+        case .medium: 84
+        case .compact: 66
+        }
+        let height = min(image.size.height, isPrimary ? maxHeight : min(maxHeight, 44))
+        let preview = BoardMediaPreviewView(image: image)
+        preview.animates = !animationsPaused && !MotionPolicy.shouldReduceMotion(input: motionInputProvider())
+        mediaViews.append(preview)
+        preview.translatesAutoresizingMaskIntoConstraints = false
+        preview.imageScaling = .scaleProportionallyDown
+        preview.imageAlignment = .alignLeft
+
+        let preferredHeight = preview.heightAnchor.constraint(equalToConstant: height)
+        // Keep the preview flexible in short cards, after reserving space for the text and actions.
+        preferredHeight.priority = NSLayoutConstraint.Priority(isPrimary ? 249 : 248)
+        NSLayoutConstraint.activate([
+            preview.heightAnchor.constraint(greaterThanOrEqualToConstant: 0),
+            preview.heightAnchor.constraint(lessThanOrEqualToConstant: height),
+            preview.heightAnchor.constraint(
+                lessThanOrEqualTo: preview.widthAnchor,
+                multiplier: image.size.height / image.size.width
+            ),
+            preferredHeight,
+        ])
+        return preview
+    }
+
     private func makeAttachmentView(
         attachment: NotificationAttachment,
         isPrimary: Bool,
@@ -1645,6 +1729,7 @@ public final class BoardCardView: AccessibleCardContainerView {
 
     private func formatMessageAttributedString(
         message: DoorayNotification,
+        displayBody: String,
         fontSize: CGFloat,
         isPrimary: Bool,
         isBotCard: Bool,
@@ -1659,7 +1744,7 @@ public final class BoardCardView: AccessibleCardContainerView {
             showTimeCue: showTimeCue,
             priority: message.priority,
             sender: message.sender ?? "",
-            cleanBody: message.cleanBody,
+            displayBody: displayBody,
             timeZoneIdentifier: calendar.timeZone.identifier
         )
         if let cached = formattedMessageCache[key] {
@@ -1683,14 +1768,14 @@ public final class BoardCardView: AccessibleCardContainerView {
                 .font: NSFont.systemFont(ofSize: fontSize, weight: .semibold),
                 .foregroundColor: senderColor,
             ]
-            let senderText = message.cleanBody.isEmpty ? sender : "\(sender)  "
+            let senderText = displayBody.isEmpty ? sender : "\(sender)  "
             result.append(NSAttributedString(string: senderText, attributes: senderAttr))
         }
 
-        if !message.cleanBody.isEmpty {
+        if !displayBody.isEmpty {
             result.append(
                 mentionBuilder.attributedString(
-                    text: message.cleanBody,
+                    text: displayBody,
                     baseFont: NSFont.systemFont(ofSize: fontSize, weight: .regular),
                     baseColor: bodyColor
                 )
@@ -2208,4 +2293,16 @@ public final class BoardCardView: AccessibleCardContainerView {
     public func performSnoozeForTesting(_ duration: TimeInterval) {
         onSnooze?(duration)
     }
+}
+
+/// The notification text remains in the card's accessibility summary; this view is decorative.
+@MainActor
+final class BoardMediaPreviewView: NSImageView {
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
+    }
+
+    override func isAccessibilityElement() -> Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }

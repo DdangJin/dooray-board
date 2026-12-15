@@ -340,7 +340,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
               DoorayDeepLinkResolver.isStrictAsciiDigits(notification.channelId) else {
             return false
         }
-        return notification.priority == .bot
+        return notification.mediaKind != nil || notification.priority == .bot
             || isBotLike(notification)
             || (notification.sender == nil
                 && NotificationClassifier.looksLikeAttachmentOnlyWebhookCandidate(notification.cleanBody))
@@ -411,7 +411,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             }
 
             let cachedMatch: NotificationAttachment? = {
-                guard attempt == 1,
+                guard notification.mediaKind == nil, attempt == 1,
                       let cached = self.channelLogsCache[channelId],
                       self.clock.now().timeIntervalSince(cached.fetchedAt) < self.channelLogsCacheTTL else {
                     return nil
@@ -437,7 +437,26 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                     self.deliverPendingCompletions(for: notification.id, on: cbQueue, attachment: nil)
                     return
                 }
-                if let logs,
+                if let logs, let path = MediaPreview.path(in: logs, for: notification, channelId: channelId) {
+                    self.fetchAuthenticatedWAPIAsync(path: path, logTag: "media preview") { [weak self] data, success in
+                        guard let self else { return }
+                        let preview = success ? data.flatMap(MediaPreview.validatedImage) : nil
+                        self.enrichQueue.async {
+                            self.inFlightIds.remove(notification.id)
+                            guard self.purgeGeneration == attemptStartGen else {
+                                self.deliverPendingCompletions(for: notification.id, on: cbQueue, attachment: nil)
+                                return
+                            }
+                            self.markAttemptedLocked(notification.id)
+                            let attachment = preview.map {
+                                NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: $0)
+                            }
+                            self.deliverPendingCompletions(for: notification.id, on: cbQueue, attachment: attachment)
+                        }
+                    }
+                    return
+                }
+                if notification.mediaKind == nil, let logs,
                    let matched = self.matchAttachment(in: logs, for: notification) {
                     self.inFlightIds.remove(notification.id)
                     self.markAttemptedLocked(notification.id)
@@ -1354,7 +1373,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             ?? cleanAttachmentText(senderMember?["name"] as? String)
 
         let isBotMessage = (type == 2 || botDict != nil || senderBot != nil)
-        let text = cleanAttachmentText(log["text"] as? String) ?? ""
+        let text = type == 5 ? "[스티커]" : (cleanAttachmentText(log["text"] as? String) ?? "")
         let id = (log["id"] as? String) ?? "\(fallbackChannelId):\(seq)"
         let chId = (log["channelId"] as? String) ?? fallbackChannelId
         let attachment = extractAttachment(from: log)
@@ -1542,7 +1561,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         request.setValue("1.1", forHTTPHeaderField: "Dooray-Api-Version")
         request.setValue("WEB", forHTTPHeaderField: "Dooray-Caller")
         request.setValue("https://\(host)", forHTTPHeaderField: "Origin")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("application/json, image/*", forHTTPHeaderField: "Accept")
 
         final class RequestState: @unchecked Sendable {
             let lock = NSLock()

@@ -46,6 +46,26 @@ private final class StubReadSyncWatcher: ReadSyncWatcherPort {
 
 @Suite("BoardEngine State Machine")
 struct BoardEngineTests {
+    @Test(arguments: ["스티커를 전송했습니다.", "이테스트: 이미지를 전송했습니다.", "사진을 보냈습니다."])
+    func mediaEnrichmentUpdatesVisibleNotification(body: String) {
+        for mode in [DisplayMode.dedicatedBoard, .banner] {
+            let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
+            let item = makeNotif(recId: 1, title: "테스트", body: body, deliveredDate: h.clock.now(), channelId: "123")
+            let effects = h.engine.show(item)
+            #expect(effects.contains(.requestAttachmentEnrichment(notification: item, channelId: "123")))
+            let preview = NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: Data([1]))
+            let result = h.engine.applyAttachment(notificationId: item.id, attachment: preview)
+            #expect(result.applied)
+            if mode == .banner {
+                var updated = item
+                updated.attachment = preview
+                #expect(result.effects.contains(.updateBanner(updated)))
+            } else {
+                #expect(h.engine.snapshot.cards.first?.messages.first?.attachment == preview)
+            }
+        }
+    }
+
     private func makeHarness(
         settings: SettingsSnapshot = SettingsSnapshot(mentionKeywords: ["@김개발"]),
         deepLinkResolver: (any DeepLinkResolverPort)? = StubDeepLinkResolver(),

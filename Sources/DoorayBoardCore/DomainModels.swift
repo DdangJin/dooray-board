@@ -122,6 +122,7 @@ public struct NotificationAttachment: Equatable, Sendable {
     public let colorHex: String?
     public let extraCount: Int
     public let extraSearchableText: String?
+    public let previewData: Data?
 
     public init(
         title: String?,
@@ -129,7 +130,8 @@ public struct NotificationAttachment: Equatable, Sendable {
         titleLink: String?,
         colorHex: String?,
         extraCount: Int = 0,
-        extraSearchableText: String? = nil
+        extraSearchableText: String? = nil,
+        previewData: Data? = nil
     ) {
         self.title = title
         self.text = text
@@ -137,10 +139,11 @@ public struct NotificationAttachment: Equatable, Sendable {
         self.colorHex = colorHex
         self.extraCount = extraCount
         self.extraSearchableText = extraSearchableText
+        self.previewData = previewData
     }
 
     public var hasContent: Bool {
-        !(title ?? "").isEmpty || !(text ?? "").isEmpty
+        previewData != nil || !(title ?? "").isEmpty || !(text ?? "").isEmpty
     }
 
     public var validLinkURL: URL? {
@@ -153,6 +156,22 @@ public struct NotificationAttachment: Equatable, Sendable {
             return nil
         }
         return url
+    }
+}
+
+public enum MediaKind: Sendable {
+    case sticker, photo
+
+    public init?(body: String) {
+        switch body {
+        case "스티커를 전송했습니다.", "스티커를 보냈습니다.", "[스티커]":
+            self = .sticker
+        case "이미지를 전송했습니다.", "사진을 전송했습니다.", "이미지를 보냈습니다.", "사진을 보냈습니다.", "[사진]":
+            self = .photo
+        default:
+            guard body.hasPrefix("[사진] ") else { return nil }
+            self = .photo
+        }
     }
 }
 
@@ -170,6 +189,8 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public var channelId: String?
     public var attachment: NotificationAttachment?
     public var repeatCount: Int
+
+    public var mediaKind: MediaKind? { MediaKind(body: cleanBody) }
 
     public var threadComponents: (parentRoom: String, threadTopic: String)? {
         ChannelTitleMatcher.splitThreadTitle(title)

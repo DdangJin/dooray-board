@@ -1336,13 +1336,11 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     }
 
     private func isMediaEquivalent(entryText: String, osBody: String) -> Bool {
-        func isPhoto(_ s: String) -> Bool {
-            s.hasPrefix("[사진]") || s.contains("사진을 보냈습니다") || s.contains("이미지를 보냈습니다")
-        }
+        if let kind = MediaKind(body: entryText), kind == MediaKind(body: osBody) { return true }
         func isFile(_ s: String) -> Bool {
             s.hasPrefix("[파일]") || s.contains("파일을 보냈습니다")
         }
-        return (isPhoto(entryText) && isPhoto(osBody)) || (isFile(entryText) && isFile(osBody))
+        return isFile(entryText) && isFile(osBody)
     }
 
     private func wasAlreadyDeliveredByOSLocked(

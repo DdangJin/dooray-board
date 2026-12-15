@@ -3,6 +3,33 @@ import DoorayBoardCore
 import Foundation
 
 @MainActor
+final class BannerMediaPreviewView: NSImageView {
+    private var previewData: Data?
+    private var previewSize: NSSize = .zero
+
+    override var intrinsicContentSize: NSSize { previewSize }
+
+    // The preview is part of the banner body, not a separate control.
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func update(data: Data?, maxSize: NSSize) {
+        guard data != previewData else { return }
+        previewData = data
+        if let data, let decoded = NSImage(data: data), decoded.size.width > 0, decoded.size.height > 0 {
+            let size = decoded.size
+            let scale = min(1, maxSize.width / size.width, maxSize.height / size.height)
+            previewSize = NSSize(width: size.width * scale, height: size.height * scale)
+            image = decoded
+        } else {
+            image = nil
+            previewSize = .zero
+        }
+        isHidden = image == nil
+        invalidateIntrinsicContentSize()
+    }
+}
+
+@MainActor
 public final class BannerCardView: AccessibleCardContainerView {
     public var onActivate: ((Bool) -> Void)?
     public var onDismiss: (() -> Void)?

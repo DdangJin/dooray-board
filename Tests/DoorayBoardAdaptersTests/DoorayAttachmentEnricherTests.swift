@@ -1,10 +1,43 @@
-import DoorayBoardAdapters
+@testable import DoorayBoardAdapters
 import DoorayBoardCore
 import Foundation
 import Testing
 
 @Suite("DoorayAttachmentEnricher Parity & Offline HTTP")
 struct DoorayAttachmentEnricherTests {
+    @Test("Only matching, recent media from the right channel can supply a preview")
+    func mediaRoutes() {
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let ms = date.timeIntervalSince1970 * 1000
+        let sticker: [String: Any] = [
+            "type": 5, "sentAt": ms, "channelId": "12",
+            "text": #"{"prefixUrl":"https://example.invalid/","stickerPackId":16,"stickerId":"01"}"#,
+        ]
+        let photo: [String: Any] = [
+            "type": 4, "sentAt": ms - 500, "file": ["id": "34", "mimeType": "image/png"],
+        ]
+        func path(_ logs: [[String: Any]], _ body: String) -> String? {
+            let item = NotificationClassifier.makeNotification(
+                recId: 1, title: "테스트", subtitle: nil, body: body, deliveredDate: date,
+                isTest: false, channelId: "12", rule: MentionRule(keywords: [])
+            )
+            return MediaPreview.path(in: logs, for: item, channelId: "12")
+        }
+        let body = "스티커를 전송했습니다."
+        #expect(path([photo, sticker], body) == "/messenger/v1/api/stickers/16/01?size=large")
+        #expect(path([sticker, photo], "이미지를 전송했습니다.") == "/messenger/v2/api/channel/12/file/34")
+        #expect(path([sticker], "스티커를 전송했습니다. 확인 부탁드립니다.") == nil)
+        for change: [String: Any] in [
+            ["channelId": "99"], ["sentAt": ms - 60_000], ["type": 1],
+            ["text": #"{"stickerPackId":16,"stickerId":"../01"}"#],
+        ] {
+            #expect(path([sticker.merging(change) { $1 }], body) == nil)
+        }
+        #expect(MediaPreview.validatedImage(Data("not an image".utf8)) == nil)
+        let animation = Data(base64Encoded: "R0lGODlhDAAMAPAAAP8A/wAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQADAAAACwAAAAADAAMAAACCoSPqcvtD6OclBUAIfkEAAwAAAAsAAAAAAwADACAAIAAAAAAAgqEj6nL7Q+jnJQVADs=")!
+        #expect(MediaPreview.validatedImage(animation) == animation)
+    }
+
     private struct StubDeepLinkResolver: DeepLinkResolverPort {
         let apiHost: String?
         func buildChannelURL(channelId: String?, memberId: String?) -> URL? { nil }

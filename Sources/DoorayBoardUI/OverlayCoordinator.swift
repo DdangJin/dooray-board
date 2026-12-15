@@ -113,6 +113,15 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             case .showBanner(let notification):
                 showBanner(notification)
 
+            case .updateBanner(let notification):
+                guard !isScreenLocked, !latestSnapshot.isScreenLocked,
+                      let panel = activeBanners.first(where: { $0.containsNotification(id: notification.id) }) else { continue }
+                let previousSize = panel.cardSize
+                panel.update(with: notification, settings: settingsProvider(), applyFrame: false)
+                if panel.cardSize != previousSize {
+                    relayoutIfNeeded()
+                }
+
             case .dismissBanner(let id):
                 if let panel = activeBanners.first(where: { $0.containsNotification(id: id) }) {
                     if panel.removeNotification(id: id) {

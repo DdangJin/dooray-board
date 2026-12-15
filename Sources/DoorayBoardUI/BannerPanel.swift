@@ -71,6 +71,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var persistentCloseButton: PillActionButton?
     private var persistentSubtitleLabel: NSTextField?
     private var persistentBodyLabel: NSTextField?
+    private var persistentMediaPreview: BannerMediaPreviewView?
     private var persistentAttBox: ClickableAttachmentBox?
     private var persistentAttBar: NSView?
     private var persistentAttTitleLabel: NSTextField?
@@ -182,6 +183,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private static let textBottomInset: CGFloat = 14
     private static let textStackSpacing: CGFloat = 3
     private static let textColumnWidth: CGFloat = cardWidth - 14 - 38 - 12 - 14
+    private static let mediaMaxSize = NSSize(width: textColumnWidth, height: 112)
 
     public init(
         notification: DoorayNotification,
@@ -789,7 +791,16 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 attTextLbl.widthAnchor.constraint(equalTo: attStack.widthAnchor),
             ])
 
-            let textStack = NSStackView(views: [headerRow, subtitleLabel, bodyLabel, attBox])
+            let mediaPreview = BannerMediaPreviewView()
+            mediaPreview.imageScaling = .scaleProportionallyDown
+            mediaPreview.isHidden = true
+            mediaPreview.setAccessibilityElement(false)
+            mediaPreview.setContentHuggingPriority(.required, for: .horizontal)
+            mediaPreview.setContentHuggingPriority(.required, for: .vertical)
+            mediaPreview.setContentCompressionResistancePriority(.required, for: .horizontal)
+            mediaPreview.setContentCompressionResistancePriority(.required, for: .vertical)
+
+            let textStack = NSStackView(views: [headerRow, subtitleLabel, bodyLabel, mediaPreview, attBox])
             textStack.translatesAutoresizingMaskIntoConstraints = false
             textStack.orientation = .vertical
             textStack.alignment = .leading
@@ -839,6 +850,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             self.persistentTimeLabel = timeLabel
             self.persistentSubtitleLabel = subtitleLabel
             self.persistentBodyLabel = bodyLabel
+            self.persistentMediaPreview = mediaPreview
             self.persistentAttBox = attBox
             self.persistentAttBar = bar
             self.persistentAttTitleLabel = attTitleLbl
@@ -941,6 +953,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
 
         let privacyMasked = settings.privacyModeEnabled
+        if privacyMasked {
+            // A coalescing transition can still hold pixels from the previous, unmasked banner.
+            contentHost.layer?.removeAnimation(forKey: "coalesceFade")
+        }
         if let subtitleLabel = persistentSubtitleLabel {
             if let threadParts {
                 subtitleLabel.isHidden = false
@@ -966,7 +982,13 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             }
         }
 
-        let hasBannerBody = !notification.cleanBody.isEmpty || !(notification.sender ?? "").isEmpty
+        persistentMediaPreview?.update(
+            data: privacyMasked ? nil : notification.attachment?.previewData,
+            maxSize: Self.mediaMaxSize
+        )
+        persistentMediaPreview?.animates = !privacyMasked && !MotionPolicy.shouldReduceMotion(input: motionInput)
+        let visibleBody = persistentMediaPreview?.image == nil ? notification.cleanBody : ""
+        let hasBannerBody = !visibleBody.isEmpty || !(notification.sender ?? "").isEmpty
         if let bodyLabel = persistentBodyLabel {
             if privacyMasked {
                 bodyLabel.isHidden = false
@@ -984,15 +1006,15 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 let attrBody = NSMutableAttributedString()
                 if let sender = notification.sender, !sender.isEmpty {
                     let senderColor = BoardColors.senderColor(priority: notification.priority, isPrimary: true)
-                    let senderText = notification.cleanBody.isEmpty ? sender : "\(sender): "
+                    let senderText = visibleBody.isEmpty ? sender : "\(sender): "
                     attrBody.append(NSAttributedString(string: senderText, attributes: [
                         .font: NSFont.systemFont(ofSize: round(13 * mult), weight: .semibold),
                         .foregroundColor: senderColor,
                     ]))
                 }
-                if !notification.cleanBody.isEmpty {
+                if !visibleBody.isEmpty {
                     attrBody.append(mentionBuilder.attributedString(
-                        text: notification.cleanBody,
+                        text: visibleBody,
                         baseFont: bodyFont,
                         baseColor: bodyColor
                     ))
@@ -1007,7 +1029,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
            let bar = persistentAttBar,
            let attTitleLbl = persistentAttTitleLabel,
            let attTextLbl = persistentAttTextLabel {
-            if !privacyMasked, let att = notification.attachment, att.hasContent {
+            if !privacyMasked, let att = notification.attachment, att.hasContent,
+               att.title?.isEmpty == false || att.text?.isEmpty == false || att.extraCount > 0 || att.validLinkURL != nil {
                 attBox.isHidden = false
                 bar.layer?.backgroundColor = BoardColors.doorayAccent(from: att.colorHex).cgColor
                 let linkURL = att.validLinkURL
@@ -1129,6 +1152,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         if let body = persistentBodyLabel, !body.isHidden {
             body.preferredMaxLayoutWidth = Self.textColumnWidth
             rows.append(body.intrinsicContentSize.height)
+        }
+        if let preview = persistentMediaPreview, !preview.isHidden {
+            rows.append(preview.intrinsicContentSize.height)
         }
         if let attBox = persistentAttBox, !attBox.isHidden {
             // attStack sits 3pt bar + 8pt + 8pt inside the column.

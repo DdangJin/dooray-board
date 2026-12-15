@@ -187,7 +187,7 @@ extension BoardEngine {
                     effects.append(.renderBoard(_snapshot))
                 } else if settings.displayMode != .dedicatedBoard, !_snapshot.isScreenLocked,
                           bannerNotifications.contains(where: { $0.id == notificationId }) {
-                    effects.append(.showBanner(updatedMsg))
+                    effects.append(attachment.previewData == nil ? .showBanner(updatedMsg) : .updateBanner(updatedMsg))
                 }
                 if upgradedToMention {
                     effects.append(.notifyPromotedToMention)
@@ -269,7 +269,7 @@ extension BoardEngine {
                 effects.append(.notifyActiveCountChanged(visibleCountLocked))
             }
             if !_snapshot.isScreenLocked {
-                effects.append(.showBanner(updated))
+                effects.append(attachment.previewData == nil ? .showBanner(updated) : .updateBanner(updated))
             }
             if upgradedToMention {
                 effects.append(.notifyPromotedToMention)

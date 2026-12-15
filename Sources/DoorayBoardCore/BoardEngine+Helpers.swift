@@ -68,6 +68,8 @@ extension BoardEngine {
     }
 
     func cacheAttachmentLocked(_ attachment: NotificationAttachment, for notificationId: UUID) {
+        // Visible cards, recent items and undo history already retain previews.
+        guard attachment.previewData == nil else { return }
         if attachmentCache[notificationId] != nil {
             attachmentCache[notificationId] = attachment
             attachmentCacheOrder.removeAll { $0 == notificationId }
@@ -178,13 +180,11 @@ extension BoardEngine {
     }
 
     private func isMediaEquivalentBody(_ lhs: String, _ rhs: String) -> Bool {
-        func isPhoto(_ text: String) -> Bool {
-            text.hasPrefix("[사진]") || text.contains("사진을 보냈습니다") || text.contains("이미지를 보냈습니다")
-        }
+        if let kind = MediaKind(body: lhs), kind == MediaKind(body: rhs) { return true }
         func isFile(_ text: String) -> Bool {
             text.hasPrefix("[파일]") || text.contains("파일을 보냈습니다")
         }
-        return (isPhoto(lhs) && isPhoto(rhs)) || (isFile(lhs) && isFile(rhs))
+        return isFile(lhs) && isFile(rhs)
     }
 
     private func isThreadDualSourcePair(_ lhs: DoorayNotification, _ rhs: DoorayNotification) -> Bool {

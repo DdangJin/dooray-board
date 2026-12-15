@@ -425,7 +425,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     hasNonTestHighPriority = true
                 }
             }
-            let isWAPIParsedThread = (item.recId == 0 && item.isThread && item.attachment == nil)
+            let isWAPIParsedThread = (item.recId == 0 && item.isThread && item.mediaKind == nil)
             if !wasCoalesced, !isWAPIParsedThread, NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
                 enrichmentRequests.append((item, chId))
             }
@@ -555,7 +555,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             if item.priority.isHighPriority && !item.isTest {
                 hasNonTestHighPriority = true
             }
-            let isWAPIParsedThread = (item.recId == 0 && item.isThread && item.attachment == nil)
+            let isWAPIParsedThread = (item.recId == 0 && item.isThread && item.mediaKind == nil)
             if !isWAPIParsedThread, NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
                 enrichmentRequests.append((item, chId))
             }

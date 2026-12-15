@@ -296,7 +296,7 @@ public final class AppSessionCoordinator {
                 summarizer?.cancelSummary(forCardId: cardId)
             case .notifyActiveCountChanged, .notifyPromotedToMention:
                 onStatusIconNeedsUpdate?()
-            case .renderBoard, .showBanner, .dismissBanner, .dismissAllBanners:
+            case .renderBoard, .showBanner, .updateBanner, .dismissBanner, .dismissAllBanners:
                 didChangeBoardOrBanners = true
             case .executeActivation, .playHighPrioritySound, .scheduleNextSnoozeWake:
                 break
@@ -665,11 +665,10 @@ public final class AppSessionCoordinator {
                         return false
                     }
                     if existing.cleanBody == t.cleanBody { return true }
-                    let isPhotoBoth = (existing.cleanBody.contains("사진을 보냈습니다") || existing.cleanBody.hasPrefix("[사진]"))
-                        && (t.cleanBody.contains("사진을 보냈습니다") || t.cleanBody.hasPrefix("[사진]"))
+                    let sameMedia = existing.mediaKind != nil && existing.mediaKind == t.mediaKind
                     let isFileBoth = (existing.cleanBody.contains("파일을 보냈습니다") || existing.cleanBody.hasPrefix("[파일]"))
                         && (t.cleanBody.contains("파일을 보냈습니다") || t.cleanBody.hasPrefix("[파일]"))
-                    return isPhotoBoth || isFileBoth
+                    return sameMedia || isFileBoth
                 }
                 if !duplicate {
                     items.append(t)
