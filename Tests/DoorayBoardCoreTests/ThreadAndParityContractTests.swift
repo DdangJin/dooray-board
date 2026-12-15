@@ -578,6 +578,9 @@ struct ThreadAndParityContractTests {
         #expect(!ChannelTitleMatcher.threadTitlesMatch("다른 방 | \(ThreadTitles.rootText)", ThreadTitles.feedSnippet))
         // A short complete topic is never treated as a truncated prefix of a longer sibling topic.
         #expect(!ChannelTitleMatcher.threadTitlesMatch("개발팀 공지방 | 점검 안내", "개발팀 공지방 | 점검 안내 후속 일정"))
+        // A complete 40+ character topic is not a truncation of a longer sibling topic either.
+        let completeTopic = "개발팀 공지방 | 2026년 하반기 정기 점검 일정 안내 및 서비스 영향 범위 공유 드립니다 참고 바랍니다"
+        #expect(!ChannelTitleMatcher.threadTitlesMatch(completeTopic, "\(completeTopic) 후속 조치 결과"))
     }
 
     @Test("Thread banner resolves the thread channelId from the `$`-collapsed log title, so click opens the thread and thread read dismisses it")

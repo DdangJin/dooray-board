@@ -900,14 +900,25 @@ public enum ChannelTitleMatcher {
         let aIsShorter = topicA.count <= topicB.count
         let (shortTopic, longTopic) = aIsShorter ? (topicA, topicB) : (topicB, topicA)
         let shortRawTitle = aIsShorter ? lhs : rhs
-        // A short complete topic must not swallow a longer sibling topic; require a snippet-length prefix
-        // or evidence that the shorter title itself was cut by the OS.
-        let looksTruncated = shortTopic.count >= minTruncatedTopicLength
-            || (shortRawTitle.utf16.count >= osTruncatedTitleUTF16Length && shortTopic.count >= minOSTruncatedTopicLength)
-        return looksTruncated && longTopic.hasPrefix(shortTopic)
+        let shortRawTopic = aIsShorter ? threadA.threadTopic : threadB.threadTopic
+        // A complete topic that merely prefixes a longer sibling topic is a different thread; only a side
+        // with truncation evidence (thread-feed snippet length, or the OS title cut) may prefix-match.
+        let snippetLength = collapseWhitespace(shortRawTopic).count
+        let isFeedSnippet = snippetLength == threadFeedTopicSnippetLength
+            || snippetLength == threadFeedTopicSnippetLength - 1
+        let isOSCut = shortRawTitle.utf16.count >= osTruncatedTitleUTF16Length
+            && shortTopic.count >= minOSTruncatedTopicLength
+        return (isFeedSnippet || isOSCut) && longTopic.hasPrefix(shortTopic)
     }
 
-    private static let minTruncatedTopicLength = 40
+    /// Topic snippet length of thread titles built from the thread feed; `snippet - 1` covers a cut that
+    /// landed on a space and was trimmed.
+    public static let threadFeedTopicSnippetLength = 60
+
+    public static func collapseWhitespace(_ text: String) -> String {
+        text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
+    }
+
     private static let osTruncatedTitleUTF16Length = 120
     private static let minOSTruncatedTopicLength = 10
 
