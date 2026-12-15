@@ -4,6 +4,7 @@ import Foundation
 
 public final class GlobalHotKeyManager: @unchecked Sendable, HotKeyPort {
     private static let signature: OSType = 0x4442_484B // 'DBHK'
+    private static let escapeSignature: OSType = 0x4442_4553 // 'DBES'
 
     private let settingsStore: (any SettingsStorePort)?
     private let logger: (any LoggerPort)?
@@ -14,11 +15,26 @@ public final class GlobalHotKeyManager: @unchecked Sendable, HotKeyPort {
         init(_ manager: GlobalHotKeyManager) { self.manager = manager }
     }
 
+    private final class EscapeCallbackBox: @unchecked Sendable {
+        weak var manager: GlobalHotKeyManager?
+        let token: UInt64
+        init(_ manager: GlobalHotKeyManager, token: UInt64) {
+            self.manager = manager
+            self.token = token
+        }
+    }
+
     private let lock = NSLock()
     private var hotKeyRefs: [EventHotKeyRef] = []
     private var eventHandler: EventHandlerRef?
     private var callbackBox: CallbackBox?
     private var _onAction: (@Sendable (HotKeyAction) -> Void)?
+
+    private var escapeHotKeyRef: EventHotKeyRef?
+    private var escapeEventHandler: EventHandlerRef?
+    private var escapeCallbackBox: EscapeCallbackBox?
+    private var escapeAction: (@Sendable () -> Void)?
+    private var escapeTokenCounter: UInt64 = 0
 
     public var onAction: (@Sendable (HotKeyAction) -> Void)? {
         get {
@@ -45,6 +61,7 @@ public final class GlobalHotKeyManager: @unchecked Sendable, HotKeyPort {
 
     deinit {
         unregisterAll()
+        unregisterTransientEscape()
     }
 
     public func registerAll() {
@@ -154,6 +171,134 @@ public final class GlobalHotKeyManager: @unchecked Sendable, HotKeyPort {
                 Unmanaged.passUnretained(box).release()
             }
         }
+    }
+
+    @discardableResult
+    public func registerTransientEscape(_ handler: @escaping @Sendable () -> Void) -> @Sendable () -> Void {
+        unregisterTransientEscape()
+
+        lock.lock()
+        escapeTokenCounter &+= 1
+        let token = escapeTokenCounter
+        escapeAction = handler
+        lock.unlock()
+
+        var eventType = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+        let box = EscapeCallbackBox(self, token: token)
+        let userData = Unmanaged.passRetained(box).toOpaque()
+        var installedHandler: EventHandlerRef?
+        let installStatus = InstallEventHandler(
+            GetApplicationEventTarget(),
+            { _, theEvent, userData -> OSStatus in
+                guard let userData, let theEvent else { return OSStatus(eventNotHandledErr) }
+                var hotKeyID = EventHotKeyID()
+                let status = GetEventParameter(
+                    theEvent,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &hotKeyID
+                )
+                guard status == noErr, hotKeyID.signature == GlobalHotKeyManager.escapeSignature else {
+                    return OSStatus(eventNotHandledErr)
+                }
+                let box = Unmanaged<EscapeCallbackBox>.fromOpaque(userData).takeUnretainedValue()
+                let tok = box.token
+                DispatchQueue.main.async {
+                    box.manager?.handleTransientEscape(token: tok)
+                }
+                return noErr
+            },
+            1,
+            &eventType,
+            userData,
+            &installedHandler
+        )
+        guard installStatus == noErr else {
+            Unmanaged.passUnretained(box).release()
+            return { [weak self] in self?.unregisterTransientEscapeIfToken(token) }
+        }
+
+        var ref: EventHotKeyRef?
+        let hkID = EventHotKeyID(signature: Self.escapeSignature, id: 1)
+        let regStatus = RegisterEventHotKey(
+            UInt32(kVK_Escape),
+            0,
+            hkID,
+            GetApplicationEventTarget(),
+            0,
+            &ref
+        )
+        guard regStatus == noErr, let ref else {
+            RemoveEventHandler(installedHandler)
+            Unmanaged.passUnretained(box).release()
+            return { [weak self] in self?.unregisterTransientEscapeIfToken(token) }
+        }
+
+        lock.lock()
+        escapeEventHandler = installedHandler
+        escapeCallbackBox = box
+        escapeHotKeyRef = ref
+        lock.unlock()
+
+        return { [weak self] in
+            self?.unregisterTransientEscapeIfToken(token)
+        }
+    }
+
+    public func unregisterTransientEscape() {
+        lock.lock()
+        let ref = escapeHotKeyRef
+        let handler = escapeEventHandler
+        let box = escapeCallbackBox
+        escapeHotKeyRef = nil
+        escapeEventHandler = nil
+        escapeCallbackBox = nil
+        escapeAction = nil
+        lock.unlock()
+
+        if let ref {
+            UnregisterEventHotKey(ref)
+        }
+        if let handler {
+            RemoveEventHandler(handler)
+            if let box {
+                Unmanaged.passUnretained(box).release()
+            }
+        }
+    }
+
+    public func dispatchTransientEscapeForTesting() {
+        lock.lock()
+        let token = escapeTokenCounter
+        lock.unlock()
+        handleTransientEscape(token: token)
+    }
+
+    private func unregisterTransientEscapeIfToken(_ token: UInt64) {
+        lock.lock()
+        guard escapeTokenCounter == token else {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        unregisterTransientEscape()
+    }
+
+    private func handleTransientEscape(token: UInt64) {
+        lock.lock()
+        guard escapeTokenCounter == token, let action = escapeAction else {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        guard !isScreenLocked() else { return }
+        action()
     }
 
     public func dispatchHotKeyForTesting(id: UInt32) {

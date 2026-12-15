@@ -121,6 +121,16 @@ extension AppDelegate {
         if quickControlPanel == nil {
             quickControlPanel = QuickControlPanel(
                 callbacks: buildQuickControlCallbacks(),
+                registerEscapeDismiss: { [weak self] onEscape in
+                    guard let self else { return {} }
+                    return self.hotKeyManager.registerTransientEscape {
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated {
+                                onEscape()
+                            }
+                        }
+                    }
+                },
                 onDismiss: { [weak self] in
                     self?.overlayCoordinator.syncBoardHeaderHover()
                 }
@@ -173,6 +183,13 @@ extension AppDelegate {
         )
         hideItem.isEnabled = (settings.displayMode == .dedicatedBoard)
         menu.addItem(hideItem)
+
+        let switchModeItem = makeSymbolMenuItem(
+            title: settings.displayMode == .dedicatedBoard ? "배너 모드로 전환" : "전용 보드로 전환",
+            symbolName: settings.displayMode == .dedicatedBoard ? "rectangle.topthird.inset.filled" : "macwindow",
+            action: #selector(switchDisplayMode)
+        )
+        menu.addItem(switchModeItem)
 
         let privacyTitle = settings.privacyModeEnabled ? "프라이버시 모드 끄기" : "프라이버시 모드 켜기"
         let privacyItem = makeSymbolMenuItem(

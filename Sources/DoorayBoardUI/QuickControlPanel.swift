@@ -121,6 +121,7 @@ public struct QuickControlCallbacks {
     public var onActivateHighPriority: (UUID, Bool) -> Void = { _, _ in }
     public var onReplayLatest: () -> Void = {}
     public var onReplayNotification: (UUID) -> Void = { _ in }
+    public var onActivateRecentNotification: (UUID, Bool) -> Void = { _, _ in }
     public var onReplayAllDisappeared: () -> Void = {}
     public var onDismissVisible: () -> Void = {}
     public var onRestoreLastDismissed: () -> Void = {}
@@ -176,10 +177,28 @@ private final class EventMonitorBox: @unchecked Sendable {
     }
 }
 
+private final class EscapeCancelBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancel: (() -> Void)?
+
+    func replace(with next: (() -> Void)?) {
+        lock.lock()
+        let old = cancel
+        cancel = next
+        lock.unlock()
+        old?()
+    }
+
+    func clear() {
+        replace(with: nil)
+    }
+}
+
 @MainActor
 public final class QuickControlPanel: NonActivatingOverlayPanel {
     private var callbacks: QuickControlCallbacks
     private let motionInputProvider: @MainActor () -> AccessibilityMotionInput
+    private let registerEscapeDismiss: ((@escaping @MainActor () -> Void) -> (() -> Void))?
     private let onDismissCallback: (() -> Void)?
 
     private var currentState: QuickControlState?
@@ -198,6 +217,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     private var hasOpaqueBgTint = false
 
     private let monitorBox = EventMonitorBox()
+    private let escapeCancelBox = EscapeCancelBox()
 
     private var persistentShellView: NSView?
     private var persistentSurfaceContainer: NSView?
@@ -289,9 +309,11 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     private var closePanelButton: PillActionButton?
     private var switchToCurrentDisplayButton: PillActionButton?
     private var highPriorityRows: [ClickableActionRow] = []
+    private var recentActionRows: [ClickableActionRow] = []
 
     public private(set) var rebuildCountForTesting: Int = 0
     private var recentRowLabelsForTesting: [String] = []
+    private var recentRowToolTipsStorage: [String?] = []
     private var highPriorityRowLabelsForTesting: [String] = []
     private weak var clearActionButton: PillActionButton?
     private weak var undoRecoveryActionButton: PillActionButton?
@@ -304,6 +326,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     public var toggleTileAccentColorsForTesting: [NSColor] { toggleTiles.map(\.accentColorForTesting) }
     public var highPriorityRowLabelsListForTesting: [String] { highPriorityRowLabelsForTesting }
     public var recentDrawerRowLabelsListForTesting: [String] { recentRowLabelsForTesting }
+    public var recentRowToolTipsForTesting: [String?] { recentRowToolTipsStorage }
     public var clearButtonForTesting: PillActionButton? { clearActionButton }
     public var undoRecoveryButtonForTesting: PillActionButton? { undoRecoveryActionButton }
     public var segmentedRowLabelsForTesting: [String] { segmentedRowLabels }
@@ -341,13 +364,20 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         _ = highPriorityRows[index].accessibilityPerformPress()
     }
 
+    public func simulateRecentRowTapForTesting(index: Int) {
+        guard recentActionRows.indices.contains(index) else { return }
+        _ = recentActionRows[index].accessibilityPerformPress()
+    }
+
     public init(
         callbacks: QuickControlCallbacks,
         motionInputProvider: (@MainActor () -> AccessibilityMotionInput)? = nil,
+        registerEscapeDismiss: ((@escaping @MainActor () -> Void) -> (() -> Void))? = nil,
         onDismiss: (() -> Void)? = nil
     ) {
         self.callbacks = callbacks
         self.motionInputProvider = motionInputProvider ?? { SystemAccessibilityMotionReader.current() }
+        self.registerEscapeDismiss = registerEscapeDismiss
         self.onDismissCallback = onDismiss
         super.init(contentRect: NSRect(x: 0, y: 0, width: QuickControlLayout.defaultPanelWidth, height: 320))
         self.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
@@ -358,6 +388,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
     deinit {
         monitorBox.clear()
+        escapeCancelBox.clear()
     }
 
     public func updateCallbacks(_ callbacks: QuickControlCallbacks) {
@@ -376,6 +407,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         rebuildAndPosition(state: state)
         installDismissMonitors()
         isShown = true
+        installEscapeDismiss()
         showWithoutActivating()
     }
 
@@ -388,6 +420,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
     public func dismiss() {
         removeDismissMonitors()
+        escapeCancelBox.clear()
         savedRecentDrawerScrollY = 0
         savedPanelScrollY = 0
         recentDrawerScrollView = nil
@@ -397,6 +430,17 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         isShown = false
         orderOut(nil)
         onDismissCallback?()
+    }
+
+    private func installEscapeDismiss() {
+        guard isShown, let registerEscapeDismiss else {
+            escapeCancelBox.clear()
+            return
+        }
+        let cancel = registerEscapeDismiss { [weak self] in
+            self?.dismiss()
+        }
+        escapeCancelBox.replace(with: cancel)
     }
 
     // MARK: - Layout & Rendering
@@ -431,8 +475,10 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         toggleTiles.removeAll()
         segmentedRowLabels.removeAll()
         highPriorityRows.removeAll()
+        recentActionRows.removeAll()
         highPriorityRowLabelsForTesting.removeAll()
         recentRowLabelsForTesting.removeAll()
+        recentRowToolTipsStorage.removeAll()
         recallButton = nil
         recentDrawerButton = nil
         openSettingsButton = nil
@@ -1067,6 +1113,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                 trailingText: nil,
                 isActiveDot: false,
                 increaseContrast: increaseContrast,
+                toolTip: "클릭하여 두레이 메신저에서 열기",
                 onTap: { [weak self] optionPressed in
                     self?.dismiss()
                     self?.callbacks.onActivateHighPriority(item.id, optionPressed)
@@ -1407,6 +1454,10 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                 rowTitle = "\(displayTitle)\(snippet)"
             }
             recentRowLabelsForTesting.append(rowTitle)
+            let rowToolTip = entry.isCurrentlyVisible
+                ? "표시 중 — 클릭하여 두레이 메신저에서 열기"
+                : (state.settings.displayMode == .dedicatedBoard ? "클릭하여 보드에 다시 표시" : "클릭하여 배너로 다시 표시")
+            recentRowToolTipsStorage.append(rowToolTip)
             let timeText = BoardFormatters.formatTime(entry.deliveredDate, calendar: state.calendar)
             let row = ClickableActionRow(
                 badgeText: badge,
@@ -1415,10 +1466,17 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                 trailingText: timeText,
                 isActiveDot: entry.isCurrentlyVisible,
                 increaseContrast: increaseContrast,
-                onTap: { [weak self] _ in
-                    self?.callbacks.onReplayNotification(entry.id)
+                toolTip: rowToolTip,
+                onTap: { [weak self] optionPressed in
+                    if entry.isCurrentlyVisible {
+                        self?.dismiss()
+                        self?.callbacks.onActivateRecentNotification(entry.id, optionPressed)
+                    } else {
+                        self?.callbacks.onReplayNotification(entry.id)
+                    }
                 }
             )
+            recentActionRows.append(row)
             listStack.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: listStack.widthAnchor).isActive = true
         }
@@ -1781,6 +1839,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         menu.addItem(customItem)
 
         isPopupMenuOpen = true
+        escapeCancelBox.clear()
         if let btn = monitorButton {
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: btn)
             btn.syncHoverFromCursor()
@@ -1789,6 +1848,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             menu.popUp(positioning: nil, at: anchorPt, in: contentView)
         }
         isPopupMenuOpen = false
+        installEscapeDismiss()
     }
 
     private func showSnoozedMenu(state: QuickControlState) {
@@ -1815,6 +1875,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             menu.addItem(allItem)
         }
         isPopupMenuOpen = true
+        escapeCancelBox.clear()
         if let btn = snoozedMenuButton {
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: btn)
             btn.syncHoverFromCursor()
@@ -1822,6 +1883,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             menu.popUp(positioning: nil, at: NSPoint(x: 16, y: 120), in: contentView)
         }
         isPopupMenuOpen = false
+        installEscapeDismiss()
     }
 
     @objc private func displayMenuItemSelected(_ sender: NSMenuItem) {
@@ -1914,6 +1976,7 @@ private final class ClickableActionRow: NSView {
         trailingText: String?,
         isActiveDot: Bool,
         increaseContrast: Bool,
+        toolTip: String? = nil,
         onTap: @escaping (Bool) -> Void
     ) {
         self.increaseContrast = increaseContrast
@@ -1927,6 +1990,7 @@ private final class ClickableActionRow: NSView {
         }
         self.accessibilityText = parts.joined(separator: ", ")
         super.init(frame: .zero)
+        self.toolTip = toolTip
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
         layer?.cornerRadius = 7
@@ -2055,6 +2119,7 @@ private final class ClickableActionRow: NSView {
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { .button }
     override func accessibilityLabel() -> String? { accessibilityText }
+    override func accessibilityHelp() -> String? { toolTip }
     override func accessibilityPerformPress() -> Bool {
         onTap(false)
         return true

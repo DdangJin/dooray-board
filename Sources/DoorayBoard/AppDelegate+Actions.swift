@@ -37,6 +37,10 @@ extension AppDelegate {
         sessionCoordinator.toggleHideBoard()
     }
 
+    @objc func switchDisplayMode() {
+        sessionCoordinator.switchDisplayMode()
+    }
+
     @objc func togglePrivacyMode() {
         sessionCoordinator.togglePrivacyMode()
     }

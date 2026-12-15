@@ -775,6 +775,116 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         XCTAssertEqual(window.frame.maxY, initialMaxY, accuracy: 1.0)
     }
 
+    func testQuickControlEscapeDismissHookAndRecentRowVisibleOpenVsDisappearedReplay() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let cal = Calendar(identifier: .gregorian)
+        let display = DisplayDescriptor(
+            displayId: 22,
+            name: "Main Display",
+            frame: DisplayRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: DisplayRect(x: 0, y: 0, width: 1440, height: 875),
+            isPrimary: true
+        )
+
+        let visibleId = UUID()
+        let disappearedId = UUID()
+        var activatedRecent: [(UUID, Bool)] = []
+        var replayedIds: [UUID] = []
+
+        var callbacks = QuickControlCallbacks()
+        callbacks.onActivateRecentNotification = { id, opt in activatedRecent.append((id, opt)) }
+        callbacks.onReplayNotification = { id in replayedIds.append(id) }
+
+        let state = QuickControlState(
+            settings: SettingsSnapshot(displayMode: .dedicatedBoard),
+            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            displays: [display],
+            resolvedDisplay: display,
+            targetDisplayName: display.name,
+            highPriorityItems: [],
+            recentItems: [
+                RecentNotificationMenuItem(
+                    id: visibleId,
+                    title: "표시중인방",
+                    sender: "김개발",
+                    snippet: "열어주세요",
+                    priority: .dm,
+                    deliveredDate: now,
+                    isCurrentlyVisible: true
+                ),
+                RecentNotificationMenuItem(
+                    id: disappearedId,
+                    title: "사라진방",
+                    sender: "박리드",
+                    snippet: "다시 띄워주세요",
+                    priority: .group,
+                    deliveredDate: now.addingTimeInterval(-30),
+                    isCurrentlyVisible: false
+                ),
+            ],
+            dismissedHistory: [],
+            snoozedCards: [],
+            recentTitles: [],
+            visibleCount: 1,
+            hasPinnedCards: false,
+            hasUnpinnedCards: true,
+            isSummarizerAvailable: true,
+            updateStatus: .idle,
+            loginItemState: nil,
+            appVersion: "1.12.0",
+            now: now,
+            calendar: cal
+        )
+
+        var registerCalls = 0
+        var cancelCalls = 0
+        var capturedEscapeHandler: (@MainActor () -> Void)?
+
+        let panel = QuickControlPanel(
+            callbacks: callbacks,
+            motionInputProvider: { AccessibilityMotionInput() },
+            registerEscapeDismiss: { handler in
+                registerCalls += 1
+                capturedEscapeHandler = handler
+                return {
+                    cancelCalls += 1
+                }
+            }
+        )
+        defer { panel.dismiss() }
+
+        let anchor = NSRect(x: -4000, y: -4240, width: 48, height: 24)
+        let visibleFrame = NSRect(x: -5000, y: -5000, width: 1280, height: 775)
+        panel.show(anchoredTo: anchor, state: state, visibleFrameOverride: visibleFrame)
+        XCTAssertEqual(registerCalls, 1)
+        XCTAssertTrue(panel.isPanelVisibleForTesting)
+
+        // Triggering registered Escape handler dismisses panel and cleans up transient hotkey
+        capturedEscapeHandler?()
+        XCTAssertFalse(panel.isPanelVisibleForTesting)
+        XCTAssertEqual(cancelCalls, 1)
+
+        // Re-open, expand recent drawer, check tooltips and tap disappeared vs visible rows
+        panel.show(anchoredTo: anchor, state: state, visibleFrameOverride: visibleFrame)
+        XCTAssertEqual(registerCalls, 2)
+        panel.simulateRecentDrawerToggleForTesting()
+        XCTAssertEqual(panel.recentRowToolTipsForTesting.count, 2)
+        XCTAssertTrue(panel.recentRowToolTipsForTesting[0]?.contains("두레이 메신저에서 열기") ?? false)
+        XCTAssertTrue(panel.recentRowToolTipsForTesting[1]?.contains("다시 표시") ?? false)
+
+        // Disappeared row replays and keeps panel open
+        panel.simulateRecentRowTapForTesting(index: 1)
+        XCTAssertEqual(replayedIds, [disappearedId])
+        XCTAssertTrue(panel.isPanelVisibleForTesting)
+
+        // Visible row opens in Dooray and dismisses panel (also cancelling escape registration)
+        panel.simulateRecentRowTapForTesting(index: 0)
+        XCTAssertEqual(activatedRecent.count, 1)
+        XCTAssertEqual(activatedRecent.first?.0, visibleId)
+        XCTAssertFalse(panel.isPanelVisibleForTesting)
+        XCTAssertEqual(cancelCalls, 2)
+    }
+
     private func collectSubviews<T: NSView>(ofType type: T.Type, in root: NSView) -> [T] {
         var result: [T] = []
         for sub in root.subviews {

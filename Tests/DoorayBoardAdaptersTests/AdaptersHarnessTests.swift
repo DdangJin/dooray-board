@@ -350,4 +350,34 @@ struct AdaptersHarnessTests {
         #expect(filteredPrompt.contains("v1.12.0 QA 진행 요청드립니다"))
         #expect(!filteredPrompt.contains("- 김개발: 확인했습니다"))
     }
+
+    @Test("GlobalHotKeyManager transient Escape works with global hotkeys disabled and cancels cleanly")
+    func transientEscapeRegistrationAndCancellation() {
+        let store = InMemorySettingsStore(initial: SettingsSnapshot(enableGlobalHotKeys: false))
+        let manager = GlobalHotKeyManager(settingsStore: store, isScreenLocked: { false })
+        final class Counter: @unchecked Sendable {
+            var escapeCount = 0
+            var hotkeyCount = 0
+        }
+        let counter = Counter()
+        manager.onAction = { _ in counter.hotkeyCount += 1 }
+
+        let cancel = manager.registerTransientEscape {
+            counter.escapeCount += 1
+        }
+        manager.dispatchTransientEscapeForTesting()
+        #expect(counter.escapeCount == 1)
+        #expect(counter.hotkeyCount == 0)
+
+        cancel()
+        manager.dispatchTransientEscapeForTesting()
+        #expect(counter.escapeCount == 1)
+
+        _ = manager.registerTransientEscape {
+            counter.escapeCount += 1
+        }
+        manager.unregisterTransientEscape()
+        manager.dispatchTransientEscapeForTesting()
+        #expect(counter.escapeCount == 1)
+    }
 }

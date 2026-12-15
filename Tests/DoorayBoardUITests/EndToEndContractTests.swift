@@ -711,6 +711,25 @@ final class EndToEndContractTests: XCTestCase {
         qc.simulateRecentDrawerToggleForTesting()
         XCTAssertEqual(qc.recentDrawerRowLabelsListForTesting.count, 20)
         XCTAssertTrue(qc.recentDrawerRowLabelsListForTesting.first?.contains("백엔드 · PR #99") ?? false)
+
+        // Production QuickControlCallbacks wires onActivateRecentNotification to open active board notification in Dooray
+        let activeMsg = NotificationClassifier.makeNotification(
+            recId: 501,
+            title: "활성대화방",
+            subtitle: nil,
+            body: "열어주세요",
+            deliveredDate: now,
+            isTest: false,
+            channelId: "5501",
+            rule: h.settings.load().mentionRule
+        )
+        h.settings.update { $0.doorayMemberId = "123456"; $0.useDeepLinkOnCardClick = true }
+        coordinator.handleWatcherEvent(.notifications([activeMsg]))
+        let openedBefore = h.workspace.openedURLs.count
+        let liveCallbacks = coordinator.buildQuickControlCallbacks()
+        liveCallbacks.onActivateRecentNotification(activeMsg.id, false)
+        XCTAssertEqual(h.workspace.openedURLs.count, openedBefore + 1)
+        XCTAssertTrue(h.workspace.openedURLs.last?.absoluteString.contains("5501") ?? false)
     }
 
     // 4. Production-wired SettingsWindowController 4-tab E2E loop

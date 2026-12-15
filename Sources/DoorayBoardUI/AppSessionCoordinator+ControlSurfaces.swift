@@ -117,6 +117,9 @@ extension AppSessionCoordinator {
         callbacks.onReplayNotification = { [weak self] id in
             performAction { self?.replayNotification(id: id) }
         }
+        callbacks.onActivateRecentNotification = { [weak self] id, optionPressed in
+            performAction { self?.activateRecentNotification(id: id, optionPressed: optionPressed) }
+        }
         callbacks.onReplayAllDisappeared = { [weak self] in
             performAction { self?.replayAllDisappeared() }
         }
