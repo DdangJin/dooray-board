@@ -35,30 +35,36 @@ ICONSET_DIR="$STAGE_PARENT/AppIcon.iconset"
 mkdir -p "$MACOS_DIR" "$RES_DIR"
 
 HOST_ARCH="$(uname -m)"
+echo "Building ${HOST_ARCH} Binary v${VERSION}..."
+swift build --package-path "$SCRIPT_DIR" -c release -Xswiftc -warnings-as-errors
+BIN_PATH="$(swift build --package-path "$SCRIPT_DIR" -c release --show-bin-path)"
+
+echo "Generating original AppIcon.icns..."
+"$BIN_PATH/DoorayBoardScreenshots" --generate-icon "$ICONSET_DIR"
+iconutil -c icns "$ICONSET_DIR" -o "$RES_DIR/AppIcon.icns"
+
 if [[ "$DMG_UNIVERSAL" == "1" ]]; then
-    echo "Building Universal Binary (arm64 + x86_64) v${VERSION}..."
-    swift build --package-path "$SCRIPT_DIR" -c release --triple arm64-apple-macosx -Xswiftc -warnings-as-errors
-    ARM_BIN_PATH="$(swift build --package-path "$SCRIPT_DIR" -c release --triple arm64-apple-macosx --show-bin-path)/DoorayBoard"
-    cp -f "$ARM_BIN_PATH" "$STAGE_PARENT/DoorayBoard.arm64"
-
-    swift build --package-path "$SCRIPT_DIR" -c release --triple x86_64-apple-macosx -Xswiftc -warnings-as-errors
-    X86_BIN_PATH="$(swift build --package-path "$SCRIPT_DIR" -c release --triple x86_64-apple-macosx --show-bin-path)/DoorayBoard"
-    cp -f "$X86_BIN_PATH" "$STAGE_PARENT/DoorayBoard.x86_64"
-
-    lipo -create "$STAGE_PARENT/DoorayBoard.arm64" "$STAGE_PARENT/DoorayBoard.x86_64" -output "$MACOS_DIR/DoorayBoard"
+    case "$HOST_ARCH" in
+        arm64) OTHER_ARCH=x86_64 ;;
+        x86_64) OTHER_ARCH=arm64 ;;
+        *) echo "Unsupported Universal build host: $HOST_ARCH" >&2; exit 1 ;;
+    esac
+    echo "Building ${OTHER_ARCH} Binary v${VERSION}..."
+    # Some SwiftPM build systems share the same release directory across triples.
+    CROSS_BUILD=(swift build --package-path "$SCRIPT_DIR" -c release
+        --scratch-path "$SCRIPT_DIR/.build/cross-$OTHER_ARCH" --triple "$OTHER_ARCH-apple-macosx")
+    "${CROSS_BUILD[@]}" --product DoorayBoard -Xswiftc -warnings-as-errors
+    OTHER_BIN_PATH="$("${CROSS_BUILD[@]}" --show-bin-path)"
+    lipo -create "$BIN_PATH/DoorayBoard" "$OTHER_BIN_PATH/DoorayBoard" -output "$MACOS_DIR/DoorayBoard"
+    for arch in arm64 x86_64; do
+        lipo "$MACOS_DIR/DoorayBoard" -verify_arch "$arch"
+    done
     ARCH_TAG="universal"
 else
-    echo "Building ${HOST_ARCH} Binary v${VERSION}..."
-    swift build --package-path "$SCRIPT_DIR" -c release -Xswiftc -warnings-as-errors
-    BIN_PATH="$(swift build --package-path "$SCRIPT_DIR" -c release --show-bin-path)/DoorayBoard"
-    cp -f "$BIN_PATH" "$MACOS_DIR/DoorayBoard"
+    cp "$BIN_PATH/DoorayBoard" "$MACOS_DIR/DoorayBoard"
     ARCH_TAG="$HOST_ARCH"
 fi
 chmod +x "$MACOS_DIR/DoorayBoard"
-
-echo "Generating original AppIcon.icns..."
-swift run --package-path "$SCRIPT_DIR" -c release DoorayBoardScreenshots --generate-icon "$ICONSET_DIR"
-iconutil -c icns "$ICONSET_DIR" -o "$RES_DIR/AppIcon.icns"
 
 cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
