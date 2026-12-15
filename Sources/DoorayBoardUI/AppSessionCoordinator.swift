@@ -152,6 +152,12 @@ public final class AppSessionCoordinator {
         overlayCoordinator.onSelectDisplay = { [weak self] name, dispId in
             self?.applyDisplaySelection(name, displayId: dispId)
         }
+        overlayCoordinator.onSelectBoardPlacement = { [weak self] placement in
+            self?.selectBoardPlacement(placement)
+        }
+        overlayCoordinator.onToggleBoardWindowAlwaysOnTop = { [weak self] in
+            self?.toggleBoardWindowAlwaysOnTop()
+        }
         overlayCoordinator.onPromptCustomDisplay = { [weak self] in
             self?.onPromptCustomDisplay?()
         }
@@ -1048,6 +1054,7 @@ public final class AppSessionCoordinator {
         guard settingsStore.load().fontScalePercent != normalized else { return }
         settingsStore.update { $0.fontScalePercent = normalized }
         overlayCoordinator.refreshAppearance()
+        onStatusIconNeedsUpdate?()
         logger?.log("[app] fontScalePercent = \(normalized)")
     }
 
@@ -1181,19 +1188,26 @@ public final class AppSessionCoordinator {
 
     public func selectBoardPlacement(_ placement: BoardPlacement) {
         settingsStore.update { $0.boardPlacement = placement }
+        unhideBoardIfNeeded()
         overlayCoordinator.relayoutIfNeeded()
+        onStatusIconNeedsUpdate?()
         logger?.log("[app] boardPlacement = \(placement.rawValue)")
     }
 
     public func toggleBoardWindowAlwaysOnTop() {
         let updated = settingsStore.update { $0.boardWindowAlwaysOnTop.toggle() }
         overlayCoordinator.relayoutIfNeeded()
+        onStatusIconNeedsUpdate?()
         logger?.log("[app] boardWindowAlwaysOnTop = \(updated.boardWindowAlwaysOnTop)")
     }
 
     /// Window-mode recovery: recenters the board at the default size on the target display and saves it.
     public func resetBoardWindowFrame() {
+        if settingsStore.load().boardPlacement == .window {
+            unhideBoardIfNeeded()
+        }
         overlayCoordinator.resetBoardWindowFrame()
+        onStatusIconNeedsUpdate?()
         logger?.log("[app] board window frame reset")
     }
 

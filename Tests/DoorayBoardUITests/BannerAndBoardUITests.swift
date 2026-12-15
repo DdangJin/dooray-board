@@ -2314,4 +2314,71 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertEqual(quickRows.count, 2)
         XCTAssertFalse(quickRows.contains { $0.contains("\n") })
     }
+
+    func testCoalescedBannerContextMenuCopiesAllMergedMessages() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Asia/Seoul")!
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+        let first = DoorayNotification(
+            recId: 501,
+            title: "플랫폼개발팀",
+            subtitle: nil,
+            body: "김개발: 배포 준비 완료",
+            sender: "김개발",
+            cleanBody: "배포 준비 완료",
+            priority: .group,
+            deliveredDate: now,
+            isTest: false,
+            channelId: "8801"
+        )
+        let duplicate = DoorayNotification(
+            recId: 502,
+            title: "플랫폼개발팀",
+            subtitle: nil,
+            body: "김개발: 배포 준비 완료",
+            sender: "김개발",
+            cleanBody: "배포 준비 완료",
+            priority: .group,
+            deliveredDate: now.addingTimeInterval(3),
+            isTest: false,
+            channelId: "8801"
+        )
+        let second = DoorayNotification(
+            recId: 503,
+            title: "플랫폼개발팀",
+            subtitle: nil,
+            body: "박리드: @김개발 지금 배포하세요",
+            sender: "박리드",
+            cleanBody: "@김개발 지금 배포하세요",
+            priority: .mention,
+            deliveredDate: now.addingTimeInterval(65),
+            isTest: false,
+            channelId: "8801"
+        )
+
+        let banner = BannerPanel(
+            notification: first,
+            settings: SettingsSnapshot(displayMode: .banner),
+            calendar: cal
+        )
+        defer { banner.close() }
+
+        let singleMenu = banner.contextMenuForTesting()
+        XCTAssertFalse(singleMenu.items.contains(where: { $0.title.contains("묶인 메시지 모두 복사") }))
+
+        banner.coalesce(duplicate)
+        banner.coalesce(second)
+        XCTAssertEqual(banner.coalescedMessageCount, 2)
+
+        let mergedMenu = banner.contextMenuForTesting()
+        let copyAllIdx = try XCTUnwrap(mergedMenu.items.firstIndex(where: { $0.title == "묶인 메시지 모두 복사 (2건)" }))
+        NSPasteboard.general.clearContents()
+        mergedMenu.performActionForItem(at: copyAllIdx)
+
+        let copied = try XCTUnwrap(NSPasteboard.general.string(forType: .string))
+        let t1 = BoardFormatters.formatTime(first.deliveredDate, calendar: cal)
+        let t2 = BoardFormatters.formatTime(second.deliveredDate, calendar: cal)
+        XCTAssertEqual(copied, "[플랫폼개발팀]\n(\(t1)) 김개발: 배포 준비 완료\n(\(t2)) 박리드: @김개발 지금 배포하세요")
+    }
 }

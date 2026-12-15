@@ -44,6 +44,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public var onDismissBotCards: (() -> Void)?
     public var onHideBoard: (() -> Void)?
     public var onSelectDisplay: ((String, UInt32?) -> Void)?
+    public var onSelectBoardPlacement: ((BoardPlacement) -> Void)?
+    public var onToggleBoardWindowAlwaysOnTop: (() -> Void)?
     public var onPromptCustomDisplay: (() -> Void)?
     public var onOpenSettingsMenu: ((NSView) -> Void)?
     public var onOpenFullDiskAccess: (() -> Void)?
@@ -381,6 +383,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         panel.onDismissBotCards = { [weak self] in self?.onDismissBotCards?() }
         panel.onHideBoard = { [weak self] in self?.onHideBoard?() }
         panel.onSelectDisplay = { [weak self] name, dispId in self?.onSelectDisplay?(name, dispId) }
+        panel.onSelectBoardPlacement = { [weak self] placement in self?.onSelectBoardPlacement?(placement) }
+        panel.onToggleBoardWindowAlwaysOnTop = { [weak self] in self?.onToggleBoardWindowAlwaysOnTop?() }
         panel.onPromptCustomDisplay = { [weak self] in self?.onPromptCustomDisplay?() }
         panel.onOpenSettingsMenu = { [weak self] anchor in self?.onOpenSettingsMenu?(anchor) }
         panel.onOpenFullDiskAccess = { [weak self] in self?.onOpenFullDiskAccess?() }

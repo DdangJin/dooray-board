@@ -103,4 +103,57 @@ final class FontScaleLayoutUITests: XCTestCase {
             ((sub as? T).map { [$0] } ?? []) + collectSubviews(ofType: type, in: sub)
         }
     }
+
+    func testSettingsWindowFontScaleResetButtonRestoresDefault100Percent() {
+        var selectedPercents: [Int] = []
+        var callbacks = SettingsWindowCallbacks()
+        callbacks.onSelectFontScalePercent = { selectedPercents.append($0) }
+
+        func makeState(percent: Int) -> QuickControlState {
+            let display = DisplayDescriptor(
+                displayId: 1,
+                name: "Offscreen Display",
+                frame: DisplayRect(x: 0, y: 0, width: 1280, height: 800),
+                visibleFrame: DisplayRect(x: 0, y: 0, width: 1280, height: 775),
+                isPrimary: true
+            )
+            return QuickControlState(
+                settings: SettingsSnapshot(fontScalePercent: percent),
+                watcherStatus: .watching(appId: 59, lastRecId: 10),
+                displays: [display],
+                resolvedDisplay: display,
+                targetDisplayName: display.name,
+                highPriorityItems: [],
+                recentItems: [],
+                dismissedHistory: [],
+                snoozedCards: [],
+                recentTitles: [],
+                visibleCount: 0,
+                hasPinnedCards: false,
+                hasUnpinnedCards: false,
+                isSummarizerAvailable: true,
+                updateStatus: .idle,
+                loginItemState: nil,
+                appVersion: "1.13.1",
+                now: Date(timeIntervalSince1970: 1_800_000_000),
+                calendar: Calendar(identifier: .gregorian)
+            )
+        }
+
+        let controller = SettingsWindowController(state: makeState(percent: 100), callbacks: callbacks)
+        defer { controller.close() }
+
+        let resetBtn = controller.fontScaleResetButtonForTesting
+        XCTAssertEqual(resetBtn.title, "100%")
+        XCTAssertFalse(resetBtn.isEnabled)
+
+        controller.refresh(state: makeState(percent: 135))
+        XCTAssertTrue(resetBtn.isEnabled)
+        XCTAssertEqual(controller.fontScaleValueTextForTesting, "135%")
+
+        resetBtn.sendAction(resetBtn.action, to: resetBtn.target)
+        XCTAssertEqual(selectedPercents, [100])
+        XCTAssertEqual(controller.fontScaleValueTextForTesting, "100%")
+        XCTAssertFalse(resetBtn.isEnabled)
+    }
 }

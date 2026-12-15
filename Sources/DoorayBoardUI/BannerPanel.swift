@@ -1168,6 +1168,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(payload, forType: .string)
+        applyCopyFeedback()
+    }
+
+    private func applyCopyFeedback() {
         NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
         copyFeedbackWorkItem.cancel()
         let animated = !MotionPolicy.shouldReduceMotion(input: motionInputProvider())
@@ -1218,6 +1222,17 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         let copyItem = NSMenuItem(title: "메시지 복사", action: #selector(contextCopyPayload), keyEquivalent: "")
         copyItem.target = self
         menu.addItem(copyItem)
+
+        let mergedCount = coalescedMessageCount
+        if mergedCount > 1 {
+            let copyAllItem = NSMenuItem(
+                title: "묶인 메시지 모두 복사 (\(mergedCount)건)",
+                action: #selector(contextCopyCoalescedConversation),
+                keyEquivalent: ""
+            )
+            copyAllItem.target = self
+            menu.addItem(copyAllItem)
+        }
 
         if notification.attachment?.validLinkURL != nil {
             let copyLinkItem = NSMenuItem(title: "첨부 링크 복사", action: #selector(contextCopyAttachmentLink), keyEquivalent: "")
@@ -1322,6 +1337,23 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     @objc private func contextCopyPayload() {
         guard !isClosing else { return }
         copyNotificationPayload()
+    }
+
+    @objc private func contextCopyCoalescedConversation() {
+        guard !isClosing else { return }
+        var lines: [String] = ["[\(ChannelTitleMatcher.displayTitle(notification.title))]"]
+        var seenContentKeys: Set<String> = []
+        for msg in groupedNotifications {
+            guard seenContentKeys.insert(msg.bannerContentKey).inserted else { continue }
+            let timeText = msg.isTest ? "테스트" : BoardFormatters.formatTime(msg.deliveredDate, calendar: calendar)
+            let senderPart = (msg.sender?.isEmpty == false) ? "\(msg.sender!): " : ""
+            let bodyPart = msg.cleanBody.isEmpty ? (msg.attachment?.title ?? "") : msg.cleanBody
+            lines.append("(\(timeText)) \(senderPart)\(bodyPart)")
+        }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(lines.joined(separator: "\n"), forType: .string)
+        applyCopyFeedback()
     }
 
     @objc private func contextCopyAttachmentLink() {

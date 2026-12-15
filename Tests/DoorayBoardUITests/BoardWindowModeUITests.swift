@@ -485,4 +485,49 @@ final class BoardWindowModeUITests: XCTestCase {
         XCTAssertEqual(panel.frame, expected)
         XCTAssertEqual(commits.count, 1)
     }
+
+    func testBoardDisplayMenuIncludesPlacementAndAlwaysOnTopControls() throws {
+        var settings = SettingsSnapshot(displayMode: .dedicatedBoard, targetDisplayName: displayA.name, targetDisplayId: displayA.displayId)
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { [self.displayA] },
+            settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            snoozeOptionsProvider: { [] }
+        )
+        defer { coordinator.stop() }
+        var selectedPlacements: [BoardPlacement] = []
+        var onTopToggles = 0
+        coordinator.onSelectBoardPlacement = { selectedPlacements.append($0) }
+        coordinator.onToggleBoardWindowAlwaysOnTop = { onTopToggles += 1 }
+
+        coordinator.apply([.renderBoard(boardSnapshot())])
+        let panel = try XCTUnwrap(coordinator.boardPanelForTesting)
+
+        let fullMenu = panel.displayMenuForTesting()
+        let fullItem = try XCTUnwrap(fullMenu.items.first(where: { $0.title == "전체 화면" }))
+        let winItem = try XCTUnwrap(fullMenu.items.first(where: { $0.title == "창 모드" }))
+        XCTAssertEqual(fullItem.state, .on)
+        XCTAssertEqual(winItem.state, .off)
+        XCTAssertFalse(fullMenu.items.contains(where: { $0.title == "창 모드에서 항상 위에 표시" }))
+        XCTAssertFalse(fullMenu.items.contains(where: { $0.title == DedicatedBoardPanel.resetWindowFrameTitle }))
+
+        let winIdx = try XCTUnwrap(fullMenu.items.firstIndex(where: { $0.title == "창 모드" }))
+        fullMenu.performActionForItem(at: winIdx)
+        XCTAssertEqual(selectedPlacements, [.window])
+
+        settings.boardPlacement = .window
+        settings.boardWindowAlwaysOnTop = true
+        coordinator.refreshBoardIfEligible()
+
+        let winMenu = panel.displayMenuForTesting()
+        XCTAssertEqual(winMenu.items.first(where: { $0.title == "창 모드" })?.state, .on)
+        XCTAssertEqual(winMenu.items.first(where: { $0.title == "전체 화면" })?.state, .off)
+        let onTopItem = try XCTUnwrap(winMenu.items.first(where: { $0.title == "창 모드에서 항상 위에 표시" }))
+        XCTAssertEqual(onTopItem.state, .on)
+        XCTAssertTrue(winMenu.items.contains(where: { $0.title == DedicatedBoardPanel.resetWindowFrameTitle }))
+
+        let onTopIdx = try XCTUnwrap(winMenu.items.firstIndex(where: { $0.title == "창 모드에서 항상 위에 표시" }))
+        winMenu.performActionForItem(at: onTopIdx)
+        XCTAssertEqual(onTopToggles, 1)
+    }
 }

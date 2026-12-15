@@ -1668,4 +1668,64 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertTrue(h.settings.load().hiddenChannelTitles.contains("영구숨김방"))
         XCTAssertEqual(h.overlay.activeBannerCount, 0)
     }
+
+    func testBoardPlacementAlwaysOnTopResetAndFontScaleSyncSurfacesAndUnhideBoard() throws {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        var surfaceUpdates = 0
+        h.coordinator.onStatusIconNeedsUpdate = { surfaceUpdates += 1 }
+        h.coordinator.applyEffects([.renderBoard(h.engine.snapshot)])
+
+        // 1. Font scale, placement, always-on-top, and frame reset all notify control surfaces to stay in sync.
+        h.coordinator.selectFontScalePercent(115)
+        XCTAssertEqual(h.settings.load().fontScalePercent, 115)
+        XCTAssertEqual(surfaceUpdates, 1)
+
+        // 2. Selecting board placement while board is hidden unhides it automatically.
+        h.coordinator.toggleHideBoard()
+        XCTAssertTrue(h.settings.load().isBoardHidden)
+        XCTAssertNil(h.overlay.boardPanelForTesting)
+
+        let beforePlacementUpdates = surfaceUpdates
+        h.coordinator.selectBoardPlacement(.window)
+        XCTAssertEqual(h.settings.load().boardPlacement, .window)
+        XCTAssertFalse(h.settings.load().isBoardHidden)
+        let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        XCTAssertEqual(panel.placement, .window)
+        XCTAssertGreaterThan(surfaceUpdates, beforePlacementUpdates)
+
+        let beforeOnTopUpdates = surfaceUpdates
+        h.coordinator.toggleBoardWindowAlwaysOnTop()
+        XCTAssertTrue(h.settings.load().boardWindowAlwaysOnTop)
+        XCTAssertTrue(panel.isAlwaysOnTop)
+        XCTAssertGreaterThan(surfaceUpdates, beforeOnTopUpdates)
+
+        // 3. Resetting window frame while hidden in window mode also unhides the board and notifies surfaces.
+        h.coordinator.toggleHideBoard()
+        XCTAssertTrue(h.settings.load().isBoardHidden)
+        let beforeResetUpdates = surfaceUpdates
+        h.coordinator.resetBoardWindowFrame()
+        XCTAssertFalse(h.settings.load().isBoardHidden)
+        XCTAssertNotNil(h.overlay.boardPanelForTesting)
+        XCTAssertGreaterThan(surfaceUpdates, beforeResetUpdates)
+
+        // 4. Display menu inside DedicatedBoardPanel routes always-on-top & placement back to coordinator.
+        let activePanel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        let menuInWindow = activePanel.displayMenuForTesting()
+        let onTopMenuIdx = try XCTUnwrap(menuInWindow.items.firstIndex(where: { $0.title == "창 모드에서 항상 위에 표시" }))
+        menuInWindow.performActionForItem(at: onTopMenuIdx)
+        XCTAssertFalse(h.settings.load().boardWindowAlwaysOnTop)
+
+        let fullMenuIdx = try XCTUnwrap(menuInWindow.items.firstIndex(where: { $0.title == "전체 화면" }))
+        menuInWindow.performActionForItem(at: fullMenuIdx)
+        XCTAssertEqual(h.settings.load().boardPlacement, .fullScreen)
+        XCTAssertEqual(activePanel.placement, .fullScreen)
+
+        // 5. In banner mode, pre-configuring boardPlacement does NOT show a board panel.
+        h.coordinator.selectDisplayMode(.banner)
+        XCTAssertNil(h.overlay.boardPanelForTesting)
+        h.coordinator.selectBoardPlacement(.window)
+        XCTAssertEqual(h.settings.load().boardPlacement, .window)
+        XCTAssertNil(h.overlay.boardPanelForTesting)
+    }
 }

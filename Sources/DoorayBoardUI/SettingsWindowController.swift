@@ -131,6 +131,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     )
     private let fontScaleStepper = NSStepper()
     private let fontScaleValueLabel = NSTextField(labelWithString: FontScale.displayText(forPercent: FontScale.defaultPercent))
+    private let fontScaleResetButton = NSButton(title: FontScale.displayText(forPercent: FontScale.defaultPercent), target: nil, action: nil)
     private let fontScaleCommitWorkItem = WorkItemBox()
     /// Non-nil while a slider drag value is shown but not yet sent; `refresh(state:)` must not overwrite it.
     private var pendingFontScalePercent: Int?
@@ -146,6 +147,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     public var boardPlacementPopupForTesting: NSPopUpButton { boardPlacementPopup }
     public var boardAlwaysOnTopCheckboxForTesting: NSButton { boardAlwaysOnTopCheckbox }
     public var boardWindowResetButtonForTesting: NSButton { boardWindowResetButton }
+    public var fontScaleResetButtonForTesting: NSButton { fontScaleResetButton }
     public var toolbarTabImagesForTesting: [String: NSImage] {
         guard let toolbar = window?.toolbar else { return [:] }
         var result: [String: NSImage] = [:]
@@ -1628,7 +1630,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         fontScaleSlider.action = #selector(fontScaleSliderChanged(_:))
         fontScaleSlider.setAccessibilityLabel("글자 크기")
         fontScaleSlider.translatesAutoresizingMaskIntoConstraints = false
-        fontScaleSlider.widthAnchor.constraint(equalToConstant: 200).isActive = true
+        fontScaleSlider.widthAnchor.constraint(equalToConstant: 176).isActive = true
 
         fontScaleStepper.minValue = Double(FontScale.minPercent)
         fontScaleStepper.maxValue = Double(FontScale.maxPercent)
@@ -1645,7 +1647,14 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         fontScaleValueLabel.widthAnchor.constraint(equalToConstant: 44).isActive = true
         fontScaleValueLabel.setAccessibilityElement(false)
 
-        let row = NSStackView(views: [fontScaleSlider, fontScaleValueLabel, fontScaleStepper])
+        fontScaleResetButton.bezelStyle = .rounded
+        fontScaleResetButton.controlSize = .small
+        fontScaleResetButton.toolTip = "글자 크기를 기본값(\(FontScale.displayText(forPercent: FontScale.defaultPercent)))으로 되돌립니다"
+        fontScaleResetButton.setAccessibilityLabel("글자 크기 기본값 100%로 되돌리기")
+        fontScaleResetButton.target = self
+        fontScaleResetButton.action = #selector(fontScaleResetClicked)
+
+        let row = NSStackView(views: [fontScaleSlider, fontScaleValueLabel, fontScaleStepper, fontScaleResetButton])
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 8
@@ -1660,9 +1669,14 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         }
         fontScaleStepper.doubleValue = Double(normalized)
         fontScaleValueLabel.stringValue = FontScale.displayText(forPercent: normalized)
+        fontScaleResetButton.isEnabled = (normalized != FontScale.defaultPercent)
         let spoken = FontScale.accessibilityValue(forPercent: normalized)
         fontScaleSlider.setAccessibilityValueDescription(spoken)
         fontScaleStepper.setAccessibilityValueDescription(spoken)
+    }
+
+    @objc private func fontScaleResetClicked() {
+        handleFontScaleInput(Double(FontScale.defaultPercent), isDragging: false)
     }
 
     @objc private func fontScaleSliderChanged(_ sender: NSSlider) {

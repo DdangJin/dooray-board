@@ -148,6 +148,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var onDismissBotCards: (() -> Void)?
     public var onHideBoard: (() -> Void)?
     public var onSelectDisplay: ((String, UInt32?) -> Void)?
+    public var onSelectBoardPlacement: ((BoardPlacement) -> Void)?
+    public var onToggleBoardWindowAlwaysOnTop: (() -> Void)?
     public var onPromptCustomDisplay: (() -> Void)?
     public var onOpenSettingsMenu: ((NSView) -> Void)?
     public var onOpenFullDiskAccess: (() -> Void)?
@@ -1197,8 +1199,36 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         customItem.target = self
         menu.addItem(customItem)
 
+        menu.addItem(.separator())
+        let fullItem = NSMenuItem(
+            title: BoardPlacement.fullScreen.displayTitle,
+            action: #selector(boardPlacementFullScreenTapped),
+            keyEquivalent: ""
+        )
+        fullItem.target = self
+        fullItem.state = (placement == .fullScreen) ? .on : .off
+        menu.addItem(fullItem)
+
+        let windowItem = NSMenuItem(
+            title: BoardPlacement.window.displayTitle,
+            action: #selector(boardPlacementWindowTapped),
+            keyEquivalent: ""
+        )
+        windowItem.target = self
+        windowItem.state = (placement == .window) ? .on : .off
+        menu.addItem(windowItem)
+
         if placement == .window {
             menu.addItem(.separator())
+            let alwaysOnTopItem = NSMenuItem(
+                title: "창 모드에서 항상 위에 표시",
+                action: #selector(boardWindowAlwaysOnTopTapped),
+                keyEquivalent: ""
+            )
+            alwaysOnTopItem.target = self
+            alwaysOnTopItem.state = isAlwaysOnTop ? .on : .off
+            menu.addItem(alwaysOnTopItem)
+
             let resetItem = NSMenuItem(
                 title: Self.resetWindowFrameTitle,
                 action: #selector(resetWindowFrameTapped),
@@ -1208,6 +1238,18 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             menu.addItem(resetItem)
         }
         return menu
+    }
+
+    @objc private func boardPlacementFullScreenTapped() {
+        onSelectBoardPlacement?(.fullScreen)
+    }
+
+    @objc private func boardPlacementWindowTapped() {
+        onSelectBoardPlacement?(.window)
+    }
+
+    @objc private func boardWindowAlwaysOnTopTapped() {
+        onToggleBoardWindowAlwaysOnTop?()
     }
 
     @objc private func resetWindowFrameTapped() {
