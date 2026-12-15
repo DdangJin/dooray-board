@@ -56,6 +56,54 @@ final class BannerAndBoardUITests: XCTestCase {
         view.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, in: window, at: viewPoint, from: view, optionPressed: optionPressed))
     }
 
+    func testBannerDragNeverOpensRoomEvenWhenReturningToOrigin() throws {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 100),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let card = BannerCardView(frame: window.frame)
+        window.contentView = card
+        var opens = 0, closes = 0
+        card.onActivate = { _ in opens += 1 }
+        card.onDismiss = { closes += 1 }
+        let start = NSPoint(x: 150, y: 40)
+        for distance in [0, 30, -90] {
+            card.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, in: window, at: start, from: card))
+            card.mouseDragged(with: try makeMouseEvent(type: .leftMouseDragged, in: window, at: NSPoint(x: 60, y: 40), from: card))
+            let end = NSPoint(x: start.x + CGFloat(distance), y: start.y)
+            card.mouseUp(with: try makeMouseUpEvent(in: window, at: end, from: card))
+            XCTAssertEqual(opens, 0)
+            XCTAssertEqual(closes, distance == -90 ? 1 : 0)
+        }
+        try performClick(on: card, in: window, at: start)
+        XCTAssertEqual(opens, 1)
+    }
+
+    func testBannerSwipeCancellationDirectionAndOrphanEvents() {
+        let card = BannerCardView(frame: NSRect(x: 0, y: 0, width: 360, height: 100))
+        var closed = 0
+        card.onDismiss = { closed += 1 }
+        for (x, y, endX, phase) in [
+            (100.0, 0.0, 0.0, NSEvent.Phase.cancelled),
+            (63, 0, 0, .ended), (90, 0, -70, .ended), (1, 18, 100, .ended)
+        ] {
+            card.trackSwipe(phase: .began, dx: x, dy: y)
+            card.trackSwipe(phase: phase, dx: endX, dy: 0)
+            XCTAssertEqual(card.alphaValue, 1)
+            XCTAssertEqual(closed, 0)
+        }
+        card.trackSwipe(phase: .changed, dx: 120, dy: 0)
+        card.trackSwipe(phase: .ended, dx: 0, dy: 0)
+        XCTAssertEqual(closed, 0)
+        card.motionInputProvider = { AccessibilityMotionInput(reduceMotion: true) }
+        card.trackSwipe(phase: .began, dx: -64, dy: 1)
+        XCTAssertEqual(card.layer?.affineTransform().tx ?? 0, 0)
+        card.trackSwipe(phase: .ended, dx: 0, dy: 0)
+        card.trackSwipe(phase: .ended, dx: -100, dy: 0)
+        XCTAssertEqual(closed, 1)
+        XCTAssertTrue(card.isAccessibilityElement())
+    }
+
     // PARITY_MATRIX §1.7 L477-502: BannerPanel & BannerCardView + Light Mode luminance
     func testBannerPanelNonActivatingAccessibilityAndLightModeLuminance() throws {
         let httpAtt = NotificationAttachment(
@@ -92,7 +140,8 @@ final class BannerAndBoardUITests: XCTestCase {
 
             if let root = bannerPanel.contentView {
                 XCTAssertTrue(root is BannerCardView)
-                XCTAssertFalse(root.isAccessibilityElement())
+                XCTAssertTrue(root.isAccessibilityElement())
+                XCTAssertTrue(root.accessibilityCustomActions()?.contains { $0.name == "닫기" } == true)
                 XCTAssertEqual(root.accessibilityRole(), .group)
                 XCTAssertTrue((root.accessibilityLabel() ?? "").contains("Dooray! News"))
 
@@ -1754,7 +1803,8 @@ final class BannerAndBoardUITests: XCTestCase {
             bannerCard.mouseUp(with: syntheticBannerUp)
         }
         XCTAssertEqual(bannerActivated, 0)
-        bannerCard.simulateSwipeForTesting(deltaX: 90, deltaY: 4)
+        bannerCard.trackSwipe(phase: .began, dx: 45, dy: 4)
+        bannerCard.trackSwipe(phase: .ended, dx: 45, dy: 0)
         XCTAssertEqual(bannerDismissed, 1)
 
         // VoiceOver help + SegmentedPillControl radioGroup role

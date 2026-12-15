@@ -248,7 +248,8 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         var updateStatus: AppUpdateStatus
         var loginItemState: LoginItemMenuState?
         var appVersion: String
-        var pauseStatusText: String?
+        var pauseState: AlertPauseState
+        var resumesForOneHour: Bool
         var snoozeRemainingMinutes: [Int]
         var recentDrawerExpanded: Bool
         var reduceMotion: Bool
@@ -286,7 +287,11 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             self.updateStatus = state.updateStatus
             self.loginItemState = state.loginItemState
             self.appVersion = state.appVersion
-            self.pauseStatusText = state.settings.pauseStatusText(at: state.now, calendar: state.calendar)
+            let pauseState = state.settings.pauseState(at: state.now, calendar: state.calendar)
+            self.pauseState = pauseState
+            self.resumesForOneHour = pauseState != .active
+                && (state.settings.isQuietHoursActive(at: state.now, calendar: state.calendar)
+                    || state.settings.isFocusSyncPauseActive(at: state.now))
             self.snoozeRemainingMinutes = state.snoozedCards.map {
                 max(0, Int(ceil($0.wakeAt.timeIntervalSince(state.now) / 60.0)))
             }
@@ -504,6 +509,9 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         rootStack.spacing = 10
 
         rootStack.addArrangedSubview(buildHeaderRow(state: state, increaseContrast: motion.increaseContrast))
+        rootStack.addArrangedSubview(
+            buildStatusSummary(state: state, pauseState: renderKey.pauseState, increaseContrast: motion.increaseContrast)
+        )
 
         if state.resolvedDisplay == nil, !state.displays.isEmpty {
             rootStack.addArrangedSubview(buildDisconnectedDisplayNotice(state: state))
@@ -527,13 +535,21 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         }
 
         if !state.highPriorityItems.isEmpty {
-            rootStack.addArrangedSubview(makeSeparator())
             rootStack.addArrangedSubview(buildHighPrioritySection(state: state, increaseContrast: motion.increaseContrast))
         }
 
-        rootStack.addArrangedSubview(makeSeparator())
-        rootStack.addArrangedSubview(buildToggleGrid(state: state, increaseContrast: motion.increaseContrast))
-        rootStack.addArrangedSubview(buildQuickPauseRow(state: state))
+        let alertHeading = sectionHeading("알림 제어", increaseContrast: motion.increaseContrast)
+        rootStack.addArrangedSubview(alertHeading)
+        rootStack.setCustomSpacing(5, after: alertHeading)
+        let isPaused = renderKey.pauseState != .active
+        rootStack.addArrangedSubview(buildToggleGrid(state: state, isPaused: isPaused, increaseContrast: motion.increaseContrast))
+        rootStack.addArrangedSubview(
+            buildQuickPauseRow(isPaused: isPaused, resumesForOneHour: renderKey.resumesForOneHour, increaseContrast: motion.increaseContrast)
+        )
+
+        let historyHeading = sectionHeading("알림 기록", increaseContrast: motion.increaseContrast)
+        rootStack.addArrangedSubview(historyHeading)
+        rootStack.setCustomSpacing(5, after: historyHeading)
         rootStack.addArrangedSubview(buildRecoveryRow(state: state))
 
         var recentDrawerBuild: (rootContainer: NSView, outer: NSStackView, scrollContainer: NSScrollView?, listStack: NSStackView)?
@@ -552,10 +568,12 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             rootStack.addArrangedSubview(buildSecondaryRecoveryRow(state: state))
         }
 
-        rootStack.addArrangedSubview(makeSeparator())
+        let displayHeading = buildDisplayHeading(state: state, increaseContrast: motion.increaseContrast)
+        rootStack.addArrangedSubview(displayHeading)
+        rootStack.setCustomSpacing(5, after: displayHeading)
         rootStack.addArrangedSubview(buildAdaptiveControls(state: state, increaseContrast: motion.increaseContrast))
-        rootStack.addArrangedSubview(makeSeparator())
-        rootStack.addArrangedSubview(buildFooterRow(state: state))
+        rootStack.addArrangedSubview(makeSeparator(increaseContrast: motion.increaseContrast))
+        rootStack.addArrangedSubview(buildFooterRow())
 
         for sub in rootStack.arrangedSubviews {
             sub.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
@@ -766,126 +784,199 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     // MARK: - Sections
 
     private func buildHeaderRow(state: QuickControlState, increaseContrast: Bool) -> NSView {
-        let dot = NSView()
-        dot.translatesAutoresizingMaskIntoConstraints = false
-        dot.wantsLayer = true
-        dot.layer?.cornerRadius = 4
+        let title = NSTextField(labelWithString: "빠른 제어판")
+        title.font = .systemFont(ofSize: 19, weight: .bold)
+        title.textColor = .white
+        title.setContentHuggingPriority(.required, for: .horizontal)
 
-        let statusText: String
-        let dotColor: NSColor
-        if state.watcherStatus.isPermissionDenied {
-            dotColor = .systemYellow
-            statusText = "권한 필요"
-        } else if case .error = state.watcherStatus {
-            dotColor = .systemRed
-            statusText = "감시 오류"
-        } else if state.settings.isEffectivelyPaused(at: state.now, calendar: state.calendar) {
-            dotColor = .systemOrange
-            statusText = state.settings.pauseStatusText(at: state.now, calendar: state.calendar) ?? "일시정지됨"
-        } else if state.watcherStatus == .appNotFound {
-            dotColor = .systemGray
-            statusText = "두레이 대기 중"
-        } else {
-            dotColor = .systemGreen
-            if state.visibleCount > 0 {
-                statusText = state.settings.displayMode == .banner
-                    ? "감시 중 · 미확인 \(state.visibleCount)건"
-                    : "감시 중 · 대화방 \(state.visibleCount)개"
-            } else {
-                statusText = "알림 감시 중"
+        let isPrivate = state.settings.privacyModeEnabled
+        let privacyBtn = PillActionButton(
+            title: isPrivate ? "내용 가림 켜짐" : "내용 가리기",
+            leadingSymbol: isPrivate ? "lock.fill" : "lock.open",
+            fontSize: 11.5,
+            iconSize: 11,
+            height: 28,
+            horizontalPadding: 9,
+            cornerRadius: 14,
+            baseAlpha: isPrivate ? 0.28 : 0.12,
+            hoverAlpha: 0.32,
+            borderAlpha: increaseContrast ? 0.38 : 0.22,
+            toolTip: isPrivate ? "프라이버시 모드 끄기" : "프라이버시 모드 켜기",
+            onTap: { [weak self] in self?.callbacks.onTogglePrivacyMode() }
+        )
+        if isPrivate { privacyBtn.setAccentTint(.systemIndigo) }
+
+        let closeBtn = PillActionButton(
+            leadingSymbol: "xmark",
+            iconSize: 10,
+            height: 28,
+            horizontalPadding: 9,
+            cornerRadius: 14,
+            baseAlpha: 0.10,
+            hoverAlpha: 0.24,
+            borderAlpha: increaseContrast ? 0.32 : 0.16,
+            toolTip: "닫기",
+            onTap: { [weak self] in self?.dismiss() }
+        )
+        self.closePanelButton = closeBtn
+
+        let row = NSStackView(views: [title, NSView(), privacyBtn, closeBtn])
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        return row
+    }
+
+    private func buildStatusSummary(
+        state: QuickControlState,
+        pauseState: AlertPauseState,
+        increaseContrast: Bool
+    ) -> NSView {
+        let status: (title: String, symbol: String, color: NSColor)
+        switch state.watcherStatus {
+        case .initializing:
+            status = ("알림 감시 준비 중", "clock", .systemGray)
+        case .appNotFound:
+            status = ("두레이 알림 대기 중", "bell", .systemGray)
+        case .permissionDenied:
+            status = ("전체 디스크 접근 권한 필요", "exclamationmark.triangle.fill", .systemYellow)
+        case .error:
+            status = ("알림 감시 오류", "exclamationmark.circle.fill", .systemRed)
+        case .watching:
+            switch pauseState {
+            case .active:
+                status = ("알림 감시 중", "checkmark.circle.fill", .systemGreen)
+            case .manualPaused:
+                status = ("알림 일시정지 중", "pause.circle.fill", .systemOrange)
+            case .pausedUntil(let until):
+                let time = BoardFormatters.formatTime(until, calendar: state.calendar)
+                status = ("\(time)까지 일시정지", "pause.circle.fill", .systemOrange)
+            case .focusSyncPaused:
+                status = ("macOS 집중 모드로 일시정지", "moon.fill", .systemOrange)
+            case .quietHoursPaused:
+                status = ("방해 금지 시간으로 일시정지", "moon.fill", .systemOrange)
             }
         }
-        dot.layer?.backgroundColor = dotColor.cgColor
-        NSLayoutConstraint.activate([
-            dot.widthAnchor.constraint(equalToConstant: 8),
-            dot.heightAnchor.constraint(equalToConstant: 8),
-        ])
 
-        let statusLabel = NSTextField(labelWithString: statusText)
-        statusLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-        statusLabel.textColor = state.watcherStatus.isPermissionDenied
-            ? NSColor.systemYellow
-            : BoardColors.textWhite(alpha: increaseContrast ? 0.98 : 0.90)
-        statusLabel.lineBreakMode = .byTruncatingTail
-        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let surface = NSView()
+        surface.translatesAutoresizingMaskIntoConstraints = false
+        surface.wantsLayer = true
+        surface.layer?.cornerRadius = 12
+        surface.layer?.cornerCurve = .continuous
+        surface.layer?.backgroundColor = NSColor(calibratedWhite: 0.13, alpha: 1).cgColor
+        surface.layer?.borderWidth = 1
+        surface.layer?.borderColor = NSColor.white.withAlphaComponent(increaseContrast ? 0.36 : 0.13).cgColor
 
-        let leftView: NSView
+        let icon = NSImageView()
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        if let image = NSImage(systemSymbolName: status.symbol, accessibilityDescription: nil) {
+            let config = NSImage.SymbolConfiguration(pointSize: 17, weight: .semibold)
+            icon.image = image.withSymbolConfiguration(config) ?? image
+        }
+        icon.contentTintColor = status.color
+        icon.setAccessibilityElement(false)
+
+        let title = NSTextField(labelWithString: status.title)
+        title.font = .systemFont(ofSize: 13, weight: .semibold)
+        title.textColor = .white
+        let displaySummary: String
+        if state.settings.displayMode == .banner {
+            displaySummary = "배너 모드 · 미확인 \(state.visibleCount)건"
+        } else {
+            let mode = state.settings.isBoardHidden ? "보드 숨김" : "전용 보드"
+            displaySummary = "\(mode) · 대화방 \(state.visibleCount)개"
+        }
+        let count = NSTextField(labelWithString: displaySummary)
+        count.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        count.textColor = BoardColors.textWhite(alpha: increaseContrast ? 0.95 : 0.77)
+
+        for label in [title, count] {
+            label.lineBreakMode = .byTruncatingTail
+            label.maximumNumberOfLines = 1
+            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        }
+
+        let labels = NSStackView(views: [title, count])
+        labels.orientation = .vertical
+        labels.alignment = .leading
+        labels.spacing = 3
+        labels.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        labels.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let row = NSStackView(views: [icon, labels])
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 10
         if state.watcherStatus.isPermissionDenied {
-            let fdaBtn = PillActionButton(
+            let allowButton = PillActionButton(
                 title: "권한 허용",
-                leadingSymbol: "exclamationmark.triangle.fill",
                 fontSize: 11.5,
-                iconSize: 11,
-                height: 24,
-                horizontalPadding: 8,
+                height: 28,
+                horizontalPadding: 9,
                 cornerRadius: 8,
                 baseAlpha: 0.20,
                 hoverAlpha: 0.32,
-                borderAlpha: 0.40,
-                toolTip: "클릭하여 전체 디스크 접근 권한 설정 열기",
+                borderAlpha: increaseContrast ? 0.52 : 0.32,
+                toolTip: "전체 디스크 접근 권한 설정 열기",
                 onTap: { [weak self] in
                     self?.dismiss()
                     self?.callbacks.onOpenFullDiskAccess()
                 }
             )
-            leftView = fdaBtn
-        } else {
-            let stack = NSStackView(views: [dot, statusLabel])
-            stack.orientation = .horizontal
-            stack.alignment = .centerY
-            stack.spacing = 6
-            leftView = stack
+            allowButton.setAccentTint(.systemYellow)
+            row.addArrangedSubview(allowButton)
         }
 
-        let monitorLabel = state.resolvedDisplay?.name ?? state.targetDisplayName
+        surface.addSubview(row)
+        NSLayoutConstraint.activate([
+            icon.widthAnchor.constraint(equalToConstant: 24),
+            icon.heightAnchor.constraint(equalToConstant: 24),
+            row.leadingAnchor.constraint(equalTo: surface.leadingAnchor, constant: 11),
+            row.trailingAnchor.constraint(equalTo: surface.trailingAnchor, constant: -11),
+            row.topAnchor.constraint(equalTo: surface.topAnchor, constant: 9),
+            row.bottomAnchor.constraint(equalTo: surface.bottomAnchor, constant: -9),
+        ])
+        return surface
+    }
+
+    private func sectionHeading(_ title: String, increaseContrast: Bool) -> NSTextField {
+        let heading = NSTextField(labelWithString: title)
+        heading.font = .systemFont(ofSize: 12, weight: .semibold)
+        heading.textColor = BoardColors.textWhite(alpha: increaseContrast ? 0.94 : 0.76)
+        return heading
+    }
+
+    private func buildDisplayHeading(state: QuickControlState, increaseContrast: Bool) -> NSView {
+        let title = sectionHeading("화면 설정", increaseContrast: increaseContrast)
+        let monitorName = state.resolvedDisplay?.name ?? state.targetDisplayName
         let monitorBtn = PillActionButton(
-            title: monitorLabel,
+            title: monitorName,
             leadingSymbol: "display",
             trailingSymbol: "chevron.down",
-            fontSize: 11,
+            fontSize: 11.5,
             iconSize: 11,
-            height: 24,
+            height: 26,
             horizontalPadding: 8,
             cornerRadius: 8,
             baseAlpha: 0.12,
             hoverAlpha: 0.24,
-            borderAlpha: 0.20,
-            toolTip: "알림 보드를 표시할 모니터 변경",
+            borderAlpha: increaseContrast ? 0.34 : 0.20,
+            toolTip: "알림을 표시할 모니터 변경 · \(monitorName)",
             onTap: { [weak self] in
                 guard let self, let current = self.currentState else { return }
                 self.showDisplayMenu(state: current)
             }
         )
-        monitorBtn.widthAnchor.constraint(lessThanOrEqualToConstant: 128).isActive = true
+        monitorBtn.widthAnchor.constraint(lessThanOrEqualToConstant: 208).isActive = true
         self.monitorButton = monitorBtn
 
-        let closeBtn = PillActionButton(
-            leadingSymbol: "xmark",
-            iconSize: 9.5,
-            height: 24,
-            horizontalPadding: 6,
-            cornerRadius: 12,
-            baseAlpha: 0.10,
-            hoverAlpha: 0.24,
-            borderAlpha: 0.16,
-            toolTip: "닫기",
-            onTap: { [weak self] in
-                self?.dismiss()
-            }
-        )
-        self.closePanelButton = closeBtn
-
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let row = NSStackView(views: [leftView, spacer, monitorBtn, closeBtn])
+        let row = NSStackView(views: [title, NSView(), monitorBtn])
         row.translatesAutoresizingMaskIntoConstraints = false
         row.orientation = .horizontal
         row.alignment = .centerY
-        row.distribution = .fill
-        row.spacing = 6
-        leftView.setContentHuggingPriority(.required, for: .horizontal)
-        monitorBtn.setContentHuggingPriority(.required, for: .horizontal)
+        row.spacing = 8
         return row
     }
 
@@ -1082,9 +1173,10 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         box.spacing = 4
 
         let shortcutHint = state.settings.enableGlobalHotKeys ? " (⌃⌥⌘O)" : ""
-        let headerLabel = NSTextField(labelWithString: "중요 알림 바로 이동 · \(state.highPriorityItems.count)건\(shortcutHint)")
-        headerLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        headerLabel.textColor = BoardColors.textWhite(alpha: increaseContrast ? 0.85 : 0.64)
+        let headerLabel = sectionHeading(
+            "중요 알림 바로 이동 · \(state.highPriorityItems.count)건\(shortcutHint)",
+            increaseContrast: increaseContrast
+        )
         let headerRow = NSStackView()
         headerRow.orientation = .horizontal
         headerRow.alignment = .centerY
@@ -1094,6 +1186,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             let iv = NSImageView(image: boltImg.withSymbolConfiguration(cfg) ?? boltImg)
             iv.contentTintColor = .systemOrange
             iv.translatesAutoresizingMaskIntoConstraints = false
+            iv.setAccessibilityElement(false)
             headerRow.addArrangedSubview(iv)
         }
         headerRow.addArrangedSubview(headerLabel)
@@ -1141,11 +1234,10 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         return masked ? parent : "\(parent) · \(ChannelTitleMatcher.displayTitle(thread.topic))"
     }
 
-    private func buildToggleGrid(state: QuickControlState, increaseContrast: Bool) -> NSView {
-        let isPaused = state.settings.isEffectivelyPaused(at: state.now, calendar: state.calendar)
+    private func buildToggleGrid(state: QuickControlState, isPaused: Bool, increaseContrast: Bool) -> NSView {
         let pauseTile = QuickControlTile(
             title: isPaused ? "알림 정지 중" : "일시정지",
-            subtitle: isPaused ? "클릭하여 재개" : "클릭하여 멈춤",
+            subtitle: isPaused ? "다음: 알림 재개" : "재개할 때까지",
             symbolName: isPaused ? "play.fill" : "pause.fill",
             isActive: isPaused,
             accentColor: .systemOrange,
@@ -1233,7 +1325,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         let aiTile = QuickControlTile(
             title: "AI 요약",
             subtitle: state.summarizerAvailability.isAvailable
-                ? (aiOn ? "Apple Intelligence 켜짐" : "끔")
+                ? (aiOn ? "켜짐" : "끔")
                 : state.summarizerAvailability.userDescription,
             symbolName: "sparkles",
             isActive: aiOn,
@@ -1267,15 +1359,11 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         return grid
     }
 
-    private func buildQuickPauseRow(state: QuickControlState) -> NSView {
-        let isPaused = state.settings.isEffectivelyPaused(at: state.now, calendar: state.calendar)
-        let isQuietOrFocus = state.settings.isQuietHoursActive(at: state.now, calendar: state.calendar)
-            || state.settings.isFocusSyncPauseActive(at: state.now)
-
+    private func buildQuickPauseRow(isPaused: Bool, resumesForOneHour: Bool, increaseContrast: Bool) -> NSView {
         var views: [NSView] = []
         if isPaused {
             let resumeBtn = PillActionButton(
-                title: isQuietOrFocus ? "1시간 재개" : "지금 재개",
+                title: resumesForOneHour ? "1시간 재개" : "지금 재개",
                 leadingSymbol: "play.fill",
                 fontSize: 11,
                 iconSize: 10,
@@ -1290,12 +1378,12 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                     self?.callbacks.onResumePause()
                 }
             )
+            resumeBtn.setAccentTint(.systemBlue)
             views.append(resumeBtn)
         } else {
-            let lbl = NSTextField(labelWithString: "빠른 정지")
-            lbl.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-            lbl.textColor = BoardColors.textWhite(alpha: 0.65)
-            lbl.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            let lbl = NSTextField(labelWithString: "일시정지 시간")
+            lbl.font = .systemFont(ofSize: 12, weight: .medium)
+            lbl.textColor = BoardColors.textWhite(alpha: increaseContrast ? 0.90 : 0.74)
             views.append(lbl)
         }
 
@@ -1332,7 +1420,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     private func buildRecoveryRow(state: QuickControlState) -> NSView {
         let disappearedCount = state.recentItems.filter { !$0.isCurrentlyVisible }.count
         let hasRecent = !state.recentItems.isEmpty
-        let recallTitle = disappearedCount > 0 ? "다시 보기 · \(disappearedCount)" : "다시 보기"
+        let recallTitle = disappearedCount > 0 ? "다시 보기 \(disappearedCount)건" : "다시 보기"
 
         let recallBtn = PillActionButton(
             title: recallTitle,
@@ -1355,7 +1443,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         self.recallButton = recallBtn
 
         let drawerBtn = PillActionButton(
-            title: "기록 (\(state.recentItems.count))",
+            title: "최근 기록 \(state.recentItems.count)건",
             trailingSymbol: isRecentDrawerExpanded ? "chevron.up" : "chevron.down",
             fontSize: 11.5,
             iconSize: 10,
@@ -1791,8 +1879,8 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
     private func labeledControlRow(title: String, control: NSView, increaseContrast: Bool) -> NSView {
         let label = NSTextField(labelWithString: title)
-        label.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-        label.textColor = BoardColors.textWhite(alpha: increaseContrast ? 0.88 : 0.72)
+        label.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        label.textColor = BoardColors.textWhite(alpha: increaseContrast ? 0.92 : 0.78)
         label.setContentHuggingPriority(.required, for: .horizontal)
         label.widthAnchor.constraint(equalToConstant: 64).isActive = true
 
@@ -1809,7 +1897,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         return row
     }
 
-    private func buildFooterRow(state: QuickControlState) -> NSView {
+    private func buildFooterRow() -> NSView {
         let settingsBtn = PillActionButton(
             title: "세부 설정…",
             leadingSymbol: "gearshape.fill",
@@ -1829,30 +1917,6 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         )
         self.openSettingsButton = settingsBtn
 
-        let privacyBtn = PillActionButton(
-            title: state.settings.privacyModeEnabled ? "가림 켜짐" : "프라이버시",
-            leadingSymbol: state.settings.privacyModeEnabled ? "lock.fill" : "lock.open",
-            fontSize: 11.5,
-            iconSize: 11,
-            height: 26,
-            horizontalPadding: 9,
-            cornerRadius: 8,
-            baseAlpha: state.settings.privacyModeEnabled ? 0.28 : 0.14,
-            hoverAlpha: 0.34,
-            borderAlpha: state.settings.privacyModeEnabled ? 0.45 : 0.22,
-            toolTip: "프라이버시 모드 (메시지 내용 가리기)",
-            onTap: { [weak self] in
-                self?.callbacks.onTogglePrivacyMode()
-            }
-        )
-        privacyBtn.setAccentTint(state.settings.privacyModeEnabled ? .systemIndigo : nil)
-
-        var views: [NSView] = [settingsBtn, privacyBtn]
-
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        views.append(spacer)
-
         let quitBtn = PillActionButton(
             title: "종료",
             leadingSymbol: "power",
@@ -1870,9 +1934,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                 self?.callbacks.onQuit()
             }
         )
-        views.append(quitBtn)
-
-        let row = NSStackView(views: views)
+        let row = NSStackView(views: [settingsBtn, NSView(), quitBtn])
         row.translatesAutoresizingMaskIntoConstraints = false
         row.orientation = .horizontal
         row.alignment = .centerY
@@ -1880,11 +1942,11 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         return row
     }
 
-    private func makeSeparator() -> NSView {
+    private func makeSeparator(increaseContrast: Bool) -> NSView {
         let sep = NSView()
         sep.translatesAutoresizingMaskIntoConstraints = false
         sep.wantsLayer = true
-        sep.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        sep.layer?.backgroundColor = NSColor.white.withAlphaComponent(increaseContrast ? 0.28 : 0.12).cgColor
         sep.heightAnchor.constraint(equalToConstant: 1).isActive = true
         return sep
     }

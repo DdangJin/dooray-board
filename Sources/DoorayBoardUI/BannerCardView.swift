@@ -42,15 +42,16 @@ public final class BannerCardView: AccessibleCardContainerView {
 
     private var trackingArea: NSTrackingArea?
     private var isCursorInside = false
-    private var isBodyPressed = false
-    private var swipeDeltaX: CGFloat = 0
-    private var swipeDeltaY: CGFloat = 0
+    private var pressOrigin: NSPoint?
+    private var didDrag = false
+    private var scrollOffset: NSPoint?
+    private var verticalGesture = false
     public var motionInputProvider: @MainActor () -> AccessibilityMotionInput = { AccessibilityMotionInput() }
 
-    public func simulateSwipeForTesting(deltaX: CGFloat, deltaY: CGFloat) {
-        if abs(deltaX) > abs(deltaY) && abs(deltaX) >= 64 {
-            onDismiss?()
-        }
+    override public func isAccessibilityElement() -> Bool { true }
+
+    override public func accessibilityHelp() -> String? {
+        "클릭하면 대화방을 엽니다. 좌우로 쓸거나 드래그하면 배너만 닫습니다."
     }
 
     public func applyDragVisualForTesting(deltaX: CGFloat) {
@@ -84,10 +85,8 @@ public final class BannerCardView: AccessibleCardContainerView {
 
     override public func viewDidHide() {
         super.viewDidHide()
-        isBodyPressed = false
-        alphaValue = 1.0
-        swipeDeltaX = 0
-        swipeDeltaY = 0
+        pressOrigin = nil
+        scrollOffset = nil
         resetDragVisual(animated: false)
         if isCursorInside {
             isCursorInside = false
@@ -141,10 +140,19 @@ public final class BannerCardView: AccessibleCardContainerView {
         return true
     }
 
+    override public func hitTest(_ point: NSPoint) -> NSView? {
+        guard let hit = super.hitTest(point) else { return nil }
+        // Keep the drag on the card even when it starts over text or glass.
+        return isEventInSubview(convert(point, from: superview)) ? hit : self
+    }
+
     override public func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         guard bounds.contains(pt), !isEventInSubview(pt) else { return }
-        isBodyPressed = true
+        scrollOffset = nil
+        resetDragVisual(animated: false)
+        pressOrigin = event.locationInWindow
+        didDrag = false
         alphaValue = 0.88
         if !MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
             wantsLayer = true
@@ -152,60 +160,90 @@ public final class BannerCardView: AccessibleCardContainerView {
         }
     }
 
-    override public func mouseUp(with event: NSEvent) {
-        let wasPressed = isBodyPressed
-        isBodyPressed = false
-        alphaValue = 1.0
-        if wasPressed {
-            layer?.setAffineTransform(.identity)
+    override public func mouseDragged(with event: NSEvent) {
+        guard let origin = pressOrigin else { return }
+        let point = event.locationInWindow
+        let dx = point.x - origin.x, dy = point.y - origin.y
+        guard didDrag || max(abs(dx), abs(dy)) >= 5 else { return }
+        if !didDrag {
+            didDrag = true
+            verticalGesture = abs(dy) >= abs(dx)
         }
-        guard wasPressed else { return }
-        let pt = convert(event.locationInWindow, from: nil)
-        if isEventInSubview(pt) {
+        updateSwipe(dx, dy)
+    }
+
+    override public func mouseUp(with event: NSEvent) {
+        guard let origin = pressOrigin else { return }
+        pressOrigin = nil
+        let point = event.locationInWindow
+        let dx = point.x - origin.x, dy = point.y - origin.y
+        if didDrag || max(abs(dx), abs(dy)) >= 5 {
+            if !didDrag { verticalGesture = abs(dy) >= abs(dx) }
+            finishSwipe(dx, dy)
             return
         }
-        if bounds.contains(pt) {
+        resetDragVisual(animated: false)
+        let pt = convert(point, from: nil)
+        if bounds.contains(pt), !isEventInSubview(pt) {
             onActivate?(event.modifierFlags.contains(.option))
         }
     }
 
     override public func scrollWheel(with event: NSEvent) {
-        if !event.momentumPhase.isEmpty || event.phase.isEmpty {
+        guard event.momentumPhase.isEmpty, !event.phase.isEmpty else {
             super.scrollWheel(with: event)
             return
         }
-        switch event.phase {
-        case .began:
-            swipeDeltaX = 0
-            swipeDeltaY = 0
-        case .changed:
-            swipeDeltaX += event.scrollingDeltaX
-            swipeDeltaY += event.scrollingDeltaY
-            if abs(swipeDeltaX) > abs(swipeDeltaY) {
-                applyDragVisual(deltaX: swipeDeltaX)
-            }
-        case .ended:
-            if abs(swipeDeltaX) > abs(swipeDeltaY) && abs(swipeDeltaX) >= 64 {
-                NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
-                onDismiss?()
-            } else {
-                resetDragVisual(animated: true)
-            }
-            swipeDeltaX = 0
-            swipeDeltaY = 0
-        case .cancelled:
-            swipeDeltaX = 0
-            swipeDeltaY = 0
-            resetDragVisual(animated: true)
-        default:
-            break
+        trackSwipe(phase: event.phase, dx: event.scrollingDeltaX, dy: event.scrollingDeltaY)
+    }
+
+    func trackSwipe(phase: NSEvent.Phase, dx: CGFloat, dy: CGFloat) {
+        guard pressOrigin == nil else { return }
+        if phase.contains(.began) {
+            scrollOffset = .zero
+            verticalGesture = false
         }
+        guard var offset = scrollOffset else { return }
+        if phase.contains(.cancelled) {
+            scrollOffset = nil
+            resetDragVisual(animated: true)
+            return
+        }
+        offset.x += dx
+        offset.y += dy
+        scrollOffset = offset
+        if abs(offset.y) >= 8 && abs(offset.y) >= abs(offset.x) {
+            verticalGesture = true
+        }
+        if phase.contains(.ended) {
+            scrollOffset = nil
+            finishSwipe(offset.x, offset.y)
+        } else {
+            updateSwipe(offset.x, offset.y)
+        }
+    }
+
+    private func updateSwipe(_ dx: CGFloat, _ dy: CGFloat) {
+        applyDragVisual(deltaX: !verticalGesture && abs(dx) > abs(dy) ? dx : 0)
+    }
+
+    private func finishSwipe(_ dx: CGFloat, _ dy: CGFloat) {
+        guard !verticalGesture, abs(dx) > abs(dy), abs(dx) >= 64 else {
+            resetDragVisual(animated: true)
+            return
+        }
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
+        onDismiss?()
     }
 
     private func applyDragVisual(deltaX: CGFloat) {
         let clamped = max(-140.0, min(140.0, deltaX))
-        alphaValue = max(0.28, 1.0 - abs(clamped) / 140.0)
-        guard !MotionPolicy.shouldReduceMotion(input: motionInputProvider()) else { return }
+        layer?.removeAnimation(forKey: "bannerSwipeSnap")
+        alphaValue = max(0.45, 1.0 - abs(clamped) / 180.0)
+        guard !MotionPolicy.shouldReduceMotion(input: motionInputProvider()) else {
+            layer?.setAffineTransform(.identity)
+            return
+        }
         wantsLayer = true
         layer?.setAffineTransform(CGAffineTransform(translationX: clamped, y: 0))
     }

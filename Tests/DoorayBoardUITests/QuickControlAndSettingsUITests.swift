@@ -721,7 +721,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         XCTAssertEqual(openedLog, 1)
     }
 
-    func testMilestone10SettingsTopAnchoredResizeTitleSyncAndTempMuteHeader() throws {
+    func testSettingsStableFrameTitleSyncAndTempMuteHeader() throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let cal = Calendar(identifier: .gregorian)
         let display = DisplayDescriptor(
@@ -771,13 +771,13 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         XCTAssertEqual(window.title, "DoorayBoard 설정 — 화면 · 보드")
         XCTAssertEqual(window.frame.maxY, initialMaxY, accuracy: 1.0)
         let tab1Height = window.frame.height
-        XCTAssertNotEqual(tab1Height, tab0Height, accuracy: 2.0)
+        XCTAssertEqual(tab1Height, tab0Height, accuracy: 1.0)
 
         controller.selectTabForTesting(index: 2)
         XCTAssertEqual(window.title, "DoorayBoard 설정 — 숨긴 대화방")
         XCTAssertEqual(window.frame.maxY, initialMaxY, accuracy: 1.0)
         let tab2Height = window.frame.height
-        XCTAssertGreaterThan(tab2Height, tab1Height)
+        XCTAssertEqual(tab2Height, tab1Height, accuracy: 1.0)
 
         // Filtered query still shows total active temporary mute count (2개) in section header
         controller.setRoomsSearchQueryForTesting("알파")

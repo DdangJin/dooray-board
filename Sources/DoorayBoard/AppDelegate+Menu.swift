@@ -72,6 +72,8 @@ extension AppDelegate {
                 button.title = viewState.countTitle.isEmpty ? "D" : "D\(viewState.countTitle)"
             }
             button.toolTip = viewState.tooltip
+            button.setAccessibilityLabel(viewState.tooltip)
+            button.setAccessibilityHelp("클릭하면 빠른 제어, 우클릭하면 작업 메뉴를 엽니다.")
         }
         if !isInsideControlAction {
             refreshControlSurfacesIfVisible()
@@ -164,9 +166,9 @@ extension AppDelegate {
         let recentItems = sessionCoordinator.recentNotificationMenuItems()
         let disappearedCount = recentItems.filter { !$0.isCurrentlyVisible }.count
 
-        menu.addItem(.sectionHeader(title: "DoorayBoard 빠른 작업"))
-
         let isPaused = settings.isEffectivelyPaused(at: now, calendar: cal)
+        let mode = settings.displayMode == .banner ? "배너" : (settings.isBoardHidden ? "보드 숨김" : "전용 보드")
+        menu.addItem(.sectionHeader(title: "DoorayBoard · \(mode)"))
         let pauseItem = makeSymbolMenuItem(
             title: isPaused ? "일시정지 해제" : "알림 일시정지",
             symbolName: isPaused ? "play.circle" : "pause.circle",
@@ -175,14 +177,13 @@ extension AppDelegate {
         )
         menu.addItem(pauseItem)
 
-        let hideTitle = settings.isBoardHidden ? "보드 다시 보이기" : "보드 일시 숨김"
-        let hideItem = makeSymbolMenuItem(
-            title: hideTitle,
-            symbolName: settings.isBoardHidden ? "eye" : "eye.slash",
-            action: #selector(toggleHideBoard)
-        )
-        hideItem.isEnabled = (settings.displayMode == .dedicatedBoard)
-        menu.addItem(hideItem)
+        if settings.displayMode == .dedicatedBoard {
+            menu.addItem(makeSymbolMenuItem(
+                title: settings.isBoardHidden ? "보드 다시 보기" : "보드 숨기기",
+                symbolName: settings.isBoardHidden ? "eye" : "eye.slash",
+                action: #selector(toggleHideBoard)
+            ))
+        }
 
         let switchModeItem = makeSymbolMenuItem(
             title: settings.displayMode == .dedicatedBoard ? "배너 모드로 전환" : "전용 보드로 전환",
@@ -199,6 +200,8 @@ extension AppDelegate {
         )
         menu.addItem(privacyItem)
 
+        menu.addItem(.separator())
+        menu.addItem(.sectionHeader(title: "알림 관리"))
         let replayBadge = disappearedCount > 0 ? NSMenuItemBadge(count: disappearedCount) : nil
         let replayItem = makeSymbolMenuItem(
             title: "최근 알림 다시 보기",

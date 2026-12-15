@@ -697,14 +697,14 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             )
             let closeButton = PillActionButton(
                 leadingSymbol: "xmark",
-                iconSize: 9.5,
-                height: 20,
-                horizontalPadding: 5,
-                cornerRadius: 10,
-                baseAlpha: 0.12,
-                hoverAlpha: 0.24,
-                borderAlpha: 0.18,
-                toolTip: "배너 닫기",
+                iconSize: 11,
+                height: 24,
+                horizontalPadding: 6,
+                cornerRadius: 12,
+                baseAlpha: 0.20,
+                hoverAlpha: 0.34,
+                borderAlpha: 0.24,
+                toolTip: "배너 닫기 · 좌우로 쓸거나 드래그",
                 onTap: { [weak self] in
                     guard let self, !self.isClosing else { return }
                     self.onDismissRequested?(self)
@@ -939,7 +939,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         if let badgeBox = persistentBadgeBox, let badgeLbl = persistentBadgeLabel {
             if notification.priority.isHighPriority, let badgeText = notification.priority.badgeText {
                 badgeBox.isHidden = false
-                badgeBox.layer?.backgroundColor = (notification.priority == .mention ? NSColor.systemOrange : NSColor.systemBlue).cgColor
+                let tint: NSColor = notification.priority == .mention ? .systemOrange : .systemBlue
+                badgeBox.layer?.backgroundColor = tint.withAlphaComponent(motionInput.increaseContrast ? 0.12 : 0.23).cgColor
+                badgeLbl.textColor = BoardColors.textPrimary
                 badgeLbl.stringValue = badgeText
                 badgeLbl.font = NSFont.systemFont(ofSize: round(9.5 * mult), weight: .bold)
             } else {

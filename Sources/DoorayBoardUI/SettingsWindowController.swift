@@ -50,12 +50,56 @@ public struct SettingsWindowCallbacks {
 
 @MainActor
 public final class SettingsWindowController: NSWindowController, NSSearchFieldDelegate, NSToolbarDelegate {
-    private static let tabIdentifiers: [NSToolbarItem.Identifier] = [
-        NSToolbarItem.Identifier("notifications"),
-        NSToolbarItem.Identifier("display"),
-        NSToolbarItem.Identifier("rooms"),
-        NSToolbarItem.Identifier("system"),
-    ]
+    private enum Page: String, CaseIterable {
+        case notifications, display, rooms, system
+
+        var identifier: NSToolbarItem.Identifier { NSToolbarItem.Identifier(rawValue) }
+
+        var presentation: (title: String, subtitle: String, symbol: String) {
+            switch self {
+            case .notifications:
+                ("알림 · 필터", "표시할 메시지를 고르고 알림 소리와 방해 금지 시간을 정합니다.", "bell.badge")
+            case .display:
+                ("화면 · 보드", "보드와 배너의 위치, 글자 크기, 화면 공유 시 표시 여부를 정합니다.", "macwindow")
+            case .rooms:
+                ("숨긴 대화방", "숨긴 대화방과 VIP 대화방을 이름으로 찾아 관리합니다.", "bell.slash.fill")
+            case .system:
+                ("동작 · 시스템", "단축키, 자동 시작, 권한과 업데이트를 관리합니다.", "gearshape")
+            }
+        }
+    }
+
+    private enum NotificationSection: Int, CaseIterable {
+        case filter, sound, quietHours
+
+        var presentation: (link: String, heading: String) {
+            switch self {
+            case .filter: ("필터 및 키워드", "필터 및 키워드")
+            case .sound: ("소리 및 요약", "중요 알림 소리 및 AI 요약")
+            case .quietHours: ("방해 금지", "자동 정리 및 방해 금지")
+            }
+        }
+    }
+
+    private final class SettingsWindow: NSWindow {
+        var onSelectPage: ((Page) -> Void)?
+
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            if modifiers == .command,
+               let key = event.charactersIgnoringModifiers,
+               let number = Int(key),
+               (1...Page.allCases.count).contains(number),
+               let onSelectPage {
+                onSelectPage(Page.allCases[number - 1])
+                return true
+            }
+            return super.performKeyEquivalent(with: event)
+        }
+    }
+
+    private static let contentSize = NSSize(width: 640, height: 560)
+    private static let tabIdentifiers = Page.allCases.map(\.identifier)
 
     private struct RoomsRenderKey: Equatable {
         struct TempMute: Equatable {
@@ -74,6 +118,10 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private let confirmUnmuteAll: @MainActor () -> Bool
 
     private let tabView = NSTabView()
+    private let pageTitle = NSTextField(labelWithString: "")
+    private let pageSubtitle = NSTextField(wrappingLabelWithString: "")
+    private let notificationLinks = NSStackView()
+    private var notificationDestinations: [NotificationSection: (heading: NSTextField, control: NSControl)] = [:]
     private let durationValues: [Double] = [4.0, 6.0, 10.0, 0.0]
 
     // Tab 0 controls ("알림 · 필터")
@@ -216,22 +264,26 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             return alert.runModal() == .alertFirstButtonReturn
         }
 
-        let initialContentHeight = Self.preferredContentHeight(for: Self.tabIdentifiers[0].rawValue)
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 580, height: initialContentHeight),
+        let window = SettingsWindow(
+            contentRect: NSRect(origin: .zero, size: Self.contentSize),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
         )
-        window.title = "DoorayBoard 설정 — 알림 · 필터"
+        window.title = "DoorayBoard 설정"
         window.isReleasedWhenClosed = false
         window.level = .normal
         window.toolbarStyle = .preference
         window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
-        window.center()
 
         super.init(window: window)
+        window.onSelectPage = { [weak self] in self?.selectPage($0) }
         configureToolbar(for: window)
+        window.center()
+        if let visibleFrame = (window.screen ?? NSScreen.main)?.visibleFrame {
+            let frame = Self.clampedTabFrame(currentFrame: window.frame, targetSize: window.frame.size, visibleFrame: visibleFrame)
+            window.setFrame(frame, display: false)
+        }
         buildUI(in: window)
         refresh(state: state)
     }
@@ -518,10 +570,8 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     }
 
     public func selectTabForTesting(index: Int) {
-        guard Self.tabIdentifiers.indices.contains(index) else { return }
-        let identifier = Self.tabIdentifiers[index]
-        window?.toolbar?.selectedItemIdentifier = identifier
-        selectTab(identifier: identifier)
+        guard Page.allCases.indices.contains(index) else { return }
+        selectPage(Page.allCases[index])
     }
 
     public func addDirectMutedRoomForTesting(_ title: String) {
@@ -540,8 +590,8 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         toolbar.delegate = self
         toolbar.displayMode = .iconAndLabel
         toolbar.allowsUserCustomization = false
-        toolbar.selectedItemIdentifier = Self.tabIdentifiers[0]
         window.toolbar = toolbar
+        toolbar.selectedItemIdentifier = Page.notifications.identifier
     }
 
     public func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -561,40 +611,21 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
         willBeInsertedIntoToolbar flag: Bool
     ) -> NSToolbarItem? {
+        guard let page = Page(rawValue: itemIdentifier.rawValue),
+              let index = Self.tabIdentifiers.firstIndex(of: itemIdentifier) else { return nil }
+        let presentation = page.presentation
         let item = NSToolbarItem(itemIdentifier: itemIdentifier)
         item.target = self
         item.action = #selector(toolbarTabSelected(_:))
-        switch itemIdentifier.rawValue {
-        case "notifications":
-            item.label = "알림 · 필터"
-            item.image = NSImage(systemSymbolName: "bell.badge", accessibilityDescription: "알림 · 필터")
-        case "display":
-            item.label = "화면 · 보드"
-            item.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: "화면 · 보드")
-        case "rooms":
-            item.label = "숨긴 대화방"
-            item.image = NSImage(systemSymbolName: "bell.slash.fill", accessibilityDescription: "숨긴 대화방")
-        case "system":
-            item.label = "동작 · 시스템"
-            item.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "동작 · 시스템")
-        default:
-            return nil
-        }
+        item.label = presentation.title
+        item.image = NSImage(systemSymbolName: presentation.symbol, accessibilityDescription: presentation.title)
+        item.toolTip = "\(presentation.title) (⌘\(index + 1))"
         return item
     }
 
     @objc private func toolbarTabSelected(_ sender: NSToolbarItem) {
-        selectTab(identifier: sender.itemIdentifier)
-    }
-
-    private static func preferredContentHeight(for tabIdentifier: String) -> CGFloat {
-        switch tabIdentifier {
-        case "notifications": return 460
-        case "display": return 410
-        case "rooms": return 520
-        case "system": return 410
-        default: return 460
-        }
+        guard let page = Page(rawValue: sender.itemIdentifier.rawValue) else { return }
+        selectPage(page)
     }
 
     public static func clampedTabFrame(
@@ -618,72 +649,114 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         return NSRect(x: originX, y: originY, width: clampedW, height: clampedH)
     }
 
-    private func selectTab(identifier: NSToolbarItem.Identifier) {
-        tabView.selectTabViewItem(withIdentifier: identifier.rawValue)
-        if let selected = tabView.selectedTabViewItem {
-            window?.title = "DoorayBoard 설정 — \(selected.label)"
+    private func selectPage(_ page: Page) {
+        guard let window else { return }
+        let previous = tabView.selectedTabViewItem
+        if previous?.identifier as? String != page.rawValue {
+            // Let active editors finish and save while their controls are still visible.
+            if let responder = window.firstResponder as? NSView,
+               let previousView = previous?.view,
+               (responder.isDescendant(of: previousView) || (responder as? NSTextView)?.isFieldEditor == true),
+               !window.makeFirstResponder(nil) {
+                if let rawValue = previous?.identifier as? String {
+                    window.toolbar?.selectedItemIdentifier = Page(rawValue: rawValue)?.identifier
+                }
+                return
+            }
+            tabView.selectTabViewItem(withIdentifier: page.rawValue)
         }
-        guard let win = window else { return }
-        let targetContentH = Self.preferredContentHeight(for: identifier.rawValue)
-        let targetWinFrame = win.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 580, height: targetContentH))
-        let currentFrame = win.frame
-        if abs(currentFrame.height - targetWinFrame.height) > 0.5 || abs(currentFrame.width - targetWinFrame.width) > 0.5 {
-            let visible = win.screen?.visibleFrame
-                ?? NSScreen.main?.visibleFrame
-                ?? NSRect(x: 0, y: 0, width: 1440, height: 875)
-            let nextFrame = Self.clampedTabFrame(
-                currentFrame: currentFrame,
-                targetSize: targetWinFrame.size,
-                visibleFrame: visible
-            )
-            let animate = !MotionPolicy.shouldReduceMotion(input: SystemAccessibilityMotionReader.current()) && win.isVisible
-            win.setFrame(nextFrame, display: true, animate: animate)
-        }
+        window.toolbar?.selectedItemIdentifier = page.identifier
+        let presentation = page.presentation
+        window.title = "DoorayBoard 설정 — \(presentation.title)"
+        pageTitle.stringValue = presentation.title
+        pageSubtitle.stringValue = presentation.subtitle
+        notificationLinks.isHidden = page != .notifications
+        window.recalculateKeyViewLoop()
+    }
+
+    @objc private func jumpToNotificationSection(_ sender: NSButton) {
+        guard let section = NotificationSection(rawValue: sender.tag),
+              let destination = notificationDestinations[section],
+              let scroll = destination.heading.enclosingScrollView,
+              let doc = scroll.documentView,
+              let window else { return }
+
+        _ = window.makeFirstResponder(destination.control)
+        window.contentView?.layoutSubtreeIfNeeded()
+        let top = max(0, doc.convert(destination.heading.bounds, from: destination.heading).minY - 12)
+        let height = min(scroll.contentView.bounds.height, doc.bounds.maxY - top)
+        _ = doc.scrollToVisible(NSRect(x: 0, y: top, width: 1, height: height))
     }
 
     // MARK: - UI Construction
 
     private func buildUI(in window: NSWindow) {
-        let initialH = Self.preferredContentHeight(for: Self.tabIdentifiers[0].rawValue)
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 580, height: initialH))
+        let root = NSView(frame: NSRect(origin: .zero, size: window.contentRect(forFrameRect: window.frame).size))
         window.contentView = root
 
-        tabView.frame = NSRect(x: 12, y: 12, width: 556, height: initialH - 24)
+        pageTitle.font = NSFont.systemFont(ofSize: 25, weight: .bold)
+        pageSubtitle.font = NSFont.systemFont(ofSize: 13, weight: .regular)
+        pageSubtitle.textColor = .secondaryLabelColor
+
+        notificationLinks.orientation = .horizontal
+        notificationLinks.alignment = .centerY
+        notificationLinks.spacing = 8
+        for section in NotificationSection.allCases {
+            let button = NSButton(title: section.presentation.link, target: self, action: #selector(jumpToNotificationSection(_:)))
+            button.tag = section.rawValue
+            button.bezelStyle = .rounded
+            button.toolTip = "\(section.presentation.heading) 설정으로 이동"
+            button.setAccessibilityHelp(button.toolTip)
+            notificationLinks.addArrangedSubview(button)
+        }
+
+        let heading = NSStackView(views: [pageTitle, pageSubtitle, notificationLinks])
+        heading.orientation = .vertical
+        heading.alignment = .leading
+        heading.spacing = 6
+        heading.setCustomSpacing(12, after: pageSubtitle)
+        heading.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(heading)
+
+        let divider = NSBox()
+        divider.boxType = .separator
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(divider)
+
         tabView.translatesAutoresizingMaskIntoConstraints = false
         tabView.tabViewType = .noTabsNoBorder
         root.addSubview(tabView)
 
         NSLayoutConstraint.activate([
-            tabView.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
+            heading.topAnchor.constraint(equalTo: root.topAnchor, constant: 22),
+            heading.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 34),
+            heading.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -34),
+            pageSubtitle.widthAnchor.constraint(equalTo: heading.widthAnchor),
+            divider.topAnchor.constraint(equalTo: heading.bottomAnchor, constant: 14),
+            divider.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
+            divider.trailingAnchor.constraint(equalTo: heading.trailingAnchor),
+
+            tabView.topAnchor.constraint(equalTo: divider.bottomAnchor),
             tabView.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
             tabView.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
             tabView.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
         ])
-        root.layoutSubtreeIfNeeded()
 
-        let tab0 = NSTabViewItem(identifier: "notifications")
-        tab0.label = "알림 · 필터"
-        tab0.view = buildNotificationsTab()
-
-        let tab1 = NSTabViewItem(identifier: "display")
-        tab1.label = "화면 · 보드"
-        tab1.view = buildDisplayTab()
-
-        let tab2 = NSTabViewItem(identifier: "rooms")
-        tab2.label = "숨긴 대화방"
-        tab2.view = buildHiddenRoomsTab()
-
-        let tab3 = NSTabViewItem(identifier: "system")
-        tab3.label = "동작 · 시스템"
-        tab3.view = buildSystemTab()
-
-        tabView.addTabViewItem(tab0)
-        tabView.addTabViewItem(tab1)
-        tabView.addTabViewItem(tab2)
-        tabView.addTabViewItem(tab3)
+        for page in Page.allCases {
+            let item = NSTabViewItem(identifier: page.rawValue)
+            item.label = page.presentation.title
+            switch page {
+            case .notifications: item.view = buildNotificationsTab()
+            case .display: item.view = buildDisplayTab()
+            case .rooms: item.view = buildHiddenRoomsTab()
+            case .system: item.view = buildSystemTab()
+            }
+            tabView.addTabViewItem(item)
+        }
+        selectPage(.notifications)
     }
 
-    private func makeTabContainerStack(scrollable: Bool = false) -> (container: NSView, stack: NSStackView) {
+    private func makeScrollablePage() -> (container: NSView, stack: NSStackView) {
         let container = NSView(frame: NSRect(x: 0, y: 0, width: 540, height: 440))
         let stack = NSStackView()
         stack.orientation = .vertical
@@ -691,52 +764,47 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         stack.spacing = 12
         stack.translatesAutoresizingMaskIntoConstraints = false
 
-        if scrollable {
-            let scroll = NSScrollView()
-            scroll.translatesAutoresizingMaskIntoConstraints = false
-            scroll.drawsBackground = false
-            scroll.hasVerticalScroller = true
-            scroll.hasHorizontalScroller = false
-            scroll.autohidesScrollers = true
-            scroll.borderType = .noBorder
+        let scroll = NSScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.borderType = .noBorder
 
-            let doc = FlippedView(frame: NSRect(x: 0, y: 0, width: 540, height: 440))
-            doc.translatesAutoresizingMaskIntoConstraints = false
-            doc.addSubview(stack)
-            scroll.documentView = doc
-            container.addSubview(scroll)
+        let doc = FlippedView(frame: container.bounds)
+        doc.translatesAutoresizingMaskIntoConstraints = false
+        doc.addSubview(stack)
+        scroll.documentView = doc
+        container.addSubview(scroll)
 
-            NSLayoutConstraint.activate([
-                scroll.topAnchor.constraint(equalTo: container.topAnchor),
-                scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-                scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-                scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: container.topAnchor),
+            scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor),
 
-                doc.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
-                doc.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor),
-                doc.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
-                doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
-                stack.topAnchor.constraint(equalTo: doc.topAnchor, constant: 16),
-                stack.leadingAnchor.constraint(equalTo: doc.leadingAnchor, constant: 18),
-                stack.trailingAnchor.constraint(equalTo: doc.trailingAnchor, constant: -18),
-                stack.bottomAnchor.constraint(lessThanOrEqualTo: doc.bottomAnchor, constant: -16),
-            ])
-        } else {
-            container.addSubview(stack)
-            NSLayoutConstraint.activate([
-                stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 16),
-                stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 18),
-                stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -18),
-            ])
-        }
+            doc.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+            doc.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+            doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            stack.topAnchor.constraint(equalTo: doc.topAnchor, constant: 16),
+            stack.leadingAnchor.constraint(equalTo: doc.leadingAnchor, constant: 18),
+            stack.trailingAnchor.constraint(equalTo: doc.trailingAnchor, constant: -18),
+            stack.bottomAnchor.constraint(equalTo: doc.bottomAnchor, constant: -16),
+        ])
         return (container, stack)
     }
 
     private func makeSectionHeader(_ title: String) -> NSTextField {
         let label = NSTextField(labelWithString: title)
-        label.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        label.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
         label.textColor = .labelColor
         return label
+    }
+
+    private func addNotificationSection(_ section: NotificationSection, firstControl: NSControl, to stack: NSStackView) {
+        let heading = makeSectionHeader(section.presentation.heading)
+        stack.addArrangedSubview(heading)
+        notificationDestinations[section] = (heading, firstControl)
     }
 
     private func makeLabeledRow(label title: String, control: NSView) -> NSStackView {
@@ -790,9 +858,9 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     }
 
     private func buildNotificationsTab() -> NSView {
-        let (container, stack) = makeTabContainerStack(scrollable: true)
+        let (container, stack) = makeScrollablePage()
 
-        stack.addArrangedSubview(makeSectionHeader("알림 필터 & 멘션"))
+        addNotificationSection(.filter, firstControl: filterModePopup, to: stack)
 
         filterModePopup.removeAllItems()
         for mode in FilterMode.allCases {
@@ -874,7 +942,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         stack.addArrangedSubview(mutedKeywordRow)
 
         addDivider(to: stack)
-        stack.addArrangedSubview(makeSectionHeader("AI 요약 & 중요 알림"))
+        addNotificationSection(.sound, firstControl: soundCheckbox, to: stack)
 
         aiSummaryCheckbox.target = self
         aiSummaryCheckbox.action = #selector(onDeviceSummaryToggled)
@@ -900,7 +968,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         stack.addArrangedSubview(makeLabeledRow(label: "알림 사운드", control: alertSoundPopup))
 
         addDivider(to: stack)
-        stack.addArrangedSubview(makeSectionHeader("자동 정리 & 방해 금지"))
+        addNotificationSection(.quietHours, firstControl: quietHoursPopup, to: stack)
 
         autoExpirePopup.removeAllItems()
         for option in AutoExpireOption.allCases {
@@ -980,7 +1048,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     }
 
     private func buildDisplayTab() -> NSView {
-        let (container, stack) = makeTabContainerStack(scrollable: true)
+        let (container, stack) = makeScrollablePage()
 
         stack.addArrangedSubview(makeSectionHeader("표시 방식 & 모니터"))
 
@@ -1173,7 +1241,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     }
 
     private func buildSystemTab() -> NSView {
-        let (container, stack) = makeTabContainerStack(scrollable: true)
+        let (container, stack) = makeScrollablePage()
 
         stack.addArrangedSubview(makeSectionHeader("단축키 & 카드 동작"))
 

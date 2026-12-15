@@ -184,17 +184,23 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         calendar: Calendar = .autoupdatingCurrent
     ) {
         let resolvedDisplaysProvider: @MainActor () -> [DisplayDescriptor] = displaysProvider ?? { ScreenBridge.descriptors() }
+        let resolvedMotionInputProvider: @MainActor () -> AccessibilityMotionInput =
+            motionInputProvider ?? { SystemAccessibilityMotionReader.current() }
         self.settings = settings
         self.presenter = presenter
         self.mentionMatcher = mentionMatcher
-        self.motionInputProvider = motionInputProvider ?? { SystemAccessibilityMotionReader.current() }
+        self.motionInputProvider = resolvedMotionInputProvider
         self.snoozeOptionsProvider = snoozeOptionsProvider ?? { BoardFormatters.contextualSnoozeOptions(now: nowProvider(), calendar: calendar) }
         self.displaysProvider = resolvedDisplaysProvider
         self.nowProvider = nowProvider
         self.calendar = calendar
 
         let targetDisplayTitle = Self.resolvedDisplayTitle(settings: settings, displays: resolvedDisplaysProvider())
-        self.headerView = BoardHeaderView(boardWidth: frame.width, targetDisplayTitle: targetDisplayTitle)
+        self.headerView = BoardHeaderView(
+            boardWidth: frame.width,
+            targetDisplayTitle: targetDisplayTitle,
+            motionInputProvider: resolvedMotionInputProvider
+        )
         self.undoToastButton = PillActionButton(
             title: "실행 취소",
             leadingSymbol: "arrow.uturn.backward",
@@ -525,7 +531,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         case .move:
             setFrameOrigin(NSPoint(x: interaction.startFrame.minX + dx, y: interaction.startFrame.minY + dy))
         case .resize(let edges):
-            // Live resize only reflows autoresizing/auto-layout views; the card canvas is rebuilt once on mouse-up.
+            // Reflow the controls across breakpoints; rebuild the card canvas only on mouse-up.
+            let previousHeaderLayout = HeaderLayoutCompactness.forWidth(Double(frame.width))
             let resized = BoardWindowGeometry.resized(
                 DisplayRect(nsRect: interaction.startFrame),
                 edges: edges,
@@ -533,6 +540,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 dy: Double(dy)
             )
             setFrame(NSRect(displayRect: resized), display: true)
+            if previousHeaderLayout != HeaderLayoutCompactness.forWidth(resized.width) {
+                refreshHeaderControls()
+            }
         }
     }
 
@@ -832,21 +842,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         headerView.onHoverChanged = { [weak self] inside in
             guard let self else { return }
             self.isHeaderHovered = inside
-            let now = self.nowProvider()
-            let dimStandby = self.snapshot.cards.isEmpty && (
-                self.settings.dimStandbyMode
-                    || self.settings.isQuietHoursActive(at: now, calendar: self.calendar)
-                    || self.settings.isFocusSyncPauseActive(at: now)
-            )
-            let keepHeaderBright = !self.snapshot.snoozedCards.isEmpty || self.snapshot.watcherStatus.isPermissionDenied
-            let targetAlpha: CGFloat
-            if dimStandby && !keepHeaderBright {
-                let dimAlpha: CGFloat = self.motionInputProvider().increaseContrast ? 0.78 : 0.38
-                targetAlpha = inside ? 1.0 : dimAlpha
-            } else {
-                targetAlpha = 1.0
-            }
-            self.applyHeaderAlpha(targetAlpha)
+            self.updateBackdropForCurrentState()
         }
         backdropTintView.addSubview(headerView)
 
@@ -1349,8 +1345,12 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             if backdropTintView.layer?.backgroundColor != oledCG {
                 backdropTintView.layer?.backgroundColor = oledCG
             }
-            let keepHeaderBright = !snapshot.snoozedCards.isEmpty || snapshot.watcherStatus.isPermissionDenied
-            let dimAlpha: CGFloat = motionInput.increaseContrast ? 0.78 : 0.38
+            let hasWatcherWarning = switch snapshot.watcherStatus {
+            case .permissionDenied, .error: true
+            default: false
+            }
+            let keepHeaderBright = !snapshot.snoozedCards.isEmpty || hasWatcherWarning
+            let dimAlpha: CGFloat = motionInput.increaseContrast ? 0.86 : 0.52
             let targetAlpha: CGFloat = (isHeaderHovered || keepHeaderBright) ? 1.0 : dimAlpha
             applyHeaderAlpha(targetAlpha)
         } else {
