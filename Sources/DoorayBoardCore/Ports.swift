@@ -98,7 +98,10 @@ public enum ReadSyncEvent: Equatable, Sendable {
 public protocol ThreadReplyWatcherPort: AnyObject {
     var recentNotifications: [DoorayNotification] { get }
     var onNotifications: (@Sendable ([DoorayNotification]) -> Void)? { get set }
+    var onThreadsConfirmed: (@Sendable ([ThreadIdentity]) -> Void)? { get set }
+    var onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)? { get set }
     var onThreadRead: (@Sendable (_ channelId: String, _ knownTitles: Set<String>) -> Void)? { get set }
+    var onThreadReadThrough: (@Sendable (_ channelId: String, _ seq: Int64) -> Void)? { get set }
 
     func start()
     func stop()
@@ -109,7 +112,7 @@ public protocol ThreadReplyWatcherPort: AnyObject {
     func recordUnreadCountIncreased(activeChannelId: String?)
     func recordUnreadCountIncreased(delta: Int, activeChannelId: String?)
     func recordThreadsOverviewUnreadDecreased()
-    func recordOSNotificationDelivered(channelId: String?, title: String, cleanBody: String, deliveredDate: Date)
+    func recordOSNotificationDelivered(_ notification: DoorayNotification)
     func recordChannelRead(channelId: String)
     func recordAllRead()
     func purgeCachesOnMemoryPressure(critical: Bool)

@@ -110,6 +110,9 @@ final class EndToEndContractTests: XCTestCase {
         var recentNotifications: [DoorayNotification] = []
         var onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
         var onThreadRead: (@Sendable (_ channelId: String, _ knownTitles: Set<String>) -> Void)?
+        var onThreadReadThrough: (@Sendable (String, Int64) -> Void)?
+        var onThreadsConfirmed: (@Sendable ([ThreadIdentity]) -> Void)?
+        var onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)?
         func start() {}
         func stop() {}
         func setDisplaySleeping(_ sleeping: Bool) { _ = sleeping }
@@ -123,9 +126,7 @@ final class EndToEndContractTests: XCTestCase {
         func recordUnreadCountIncreased(activeChannelId: String?) { _ = activeChannelId }
         func recordUnreadCountIncreased(delta: Int, activeChannelId: String?) { _ = (delta, activeChannelId) }
         func recordThreadsOverviewUnreadDecreased() {}
-        func recordOSNotificationDelivered(channelId: String?, title: String, cleanBody: String, deliveredDate: Date) {
-            _ = (channelId, title, cleanBody, deliveredDate)
-        }
+        func recordOSNotificationDelivered(_ notification: DoorayNotification) { _ = notification }
         func recordChannelRead(channelId: String) { _ = channelId }
         func recordAllRead() {}
         func purgeCachesOnMemoryPressure(critical: Bool) { _ = critical }
@@ -438,11 +439,154 @@ final class EndToEndContractTests: XCTestCase {
         )
     }
 
+    func testSameTitleRoomsConvertOnlyWhenBothChannelMappingAndThreadConfirmationAreKnown() throws {
+        let title = "개발팀 | 운영"
+        let thread = ThreadIdentity(channelId: "th-operations", parentRoom: "개발팀", topic: "운영")
+        for confirmationFirst in [false, true] {
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: .dedicatedBoard,
+                mentionKeywords: ["@테스트"],
+                targetDisplayName: "Offscreen Display",
+                targetDisplayId: 1,
+                vipChannelTitles: [thread.parentRoom]
+            ))
+            defer { h.overlay.stop() }
+            let message = NotificationClassifier.makeNotification(
+                recId: 801,
+                title: title,
+                subtitle: nil,
+                body: "개발자: @테스트 배포 확인",
+                deliveredDate: h.clock.now(),
+                isTest: false,
+                rule: h.settings.load().mentionRule
+            )
+            h.coordinator.handleWatcherEvent(.notifications([message]))
+            let original = try XCTUnwrap(h.engine.snapshot.cards.first)
+            XCTAssertFalse(original.isThread)
+            XCTAssertFalse(original.isVIP)
+            XCTAssertEqual(original.title, title)
+
+            let mapping = ReadSyncEvent.channelMappingDiscovered(title: title, channelId: thread.channelId)
+            if confirmationFirst {
+                h.threadReplyWatcher.onThreadsConfirmed?([thread])
+            } else {
+                h.coordinator.handleReadSyncEvent(mapping)
+            }
+            XCTAssertFalse(try XCTUnwrap(h.engine.snapshot.cards.first).isThread)
+            if confirmationFirst {
+                h.coordinator.handleReadSyncEvent(mapping)
+            } else {
+                h.threadReplyWatcher.onThreadsConfirmed?([thread])
+            }
+            let confirmed = try XCTUnwrap(h.engine.snapshot.cards.first)
+            XCTAssertEqual(h.engine.snapshot.cards.count, 1)
+            XCTAssertEqual(confirmed.id, original.id)
+            XCTAssertEqual(confirmed.messages.map(\.id), [message.id])
+            XCTAssertTrue(confirmed.isThread)
+            XCTAssertTrue(confirmed.isVIP)
+
+            let other = NotificationClassifier.makeNotification(
+                recId: 802,
+                title: title,
+                subtitle: nil,
+                body: "개발자: @테스트 배포 확인",
+                deliveredDate: message.deliveredDate.addingTimeInterval(1),
+                isTest: false,
+                channelId: "regular-room",
+                rule: h.settings.load().mentionRule
+            )
+            h.coordinator.handleWatcherEvent(.notifications([other]))
+            let distinct = try XCTUnwrap(h.engine.snapshot.cards.first { $0.channelId == other.channelId })
+            XCTAssertEqual(h.engine.snapshot.cards.count, 2)
+            XCTAssertFalse(distinct.isThread)
+            XCTAssertFalse(distinct.isVIP)
+
+            let state = h.coordinator.buildQuickControlState(displays: [h.display])
+            XCTAssertEqual(state.highPriorityItems.first { $0.id == confirmed.id }?.thread, thread)
+            XCTAssertNil(try XCTUnwrap(state.highPriorityItems.first { $0.id == distinct.id }).thread)
+            XCTAssertEqual(state.recentItems.first { $0.id == message.id }?.thread, thread)
+            XCTAssertNil(try XCTUnwrap(state.recentItems.first { $0.id == other.id }).thread)
+        }
+    }
+
+    func testConfirmingThreadUpdatesOpenBannerWithoutDeliveringItAgain() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .banner,
+            targetDisplayName: "Offscreen Display",
+            targetDisplayId: 1
+        ))
+        defer { h.overlay.stop() }
+        let thread = ThreadIdentity(channelId: "th-operations", parentRoom: "개발팀", topic: "운영")
+        let title = "개발팀 | 운영"
+        let message = NotificationClassifier.makeNotification(
+            recId: 810,
+            title: title,
+            subtitle: nil,
+            body: "개발자: 배포 확인",
+            deliveredDate: h.clock.now(),
+            isTest: false,
+            channelId: thread.channelId,
+            rule: MentionRule()
+        )
+        h.coordinator.handleWatcherEvent(.notifications([message]))
+        let banner = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        XCTAssertEqual(banner.titleTextForTesting, title)
+        XCTAssertFalse(banner.isThreadBadgeVisibleForTesting)
+
+        h.threadReplyWatcher.onThreadsConfirmed?([thread])
+        XCTAssertEqual(h.overlay.activeBannerCount, 1)
+        XCTAssertTrue(h.overlay.activeBannerPanelsForTesting.first === banner)
+        XCTAssertEqual(banner.notification.id, message.id)
+        XCTAssertTrue(banner.isThreadBadgeVisibleForTesting)
+        XCTAssertEqual(banner.titleTextForTesting, thread.parentRoom)
+        XCTAssertTrue(banner.subtitleTextForTesting?.contains(thread.topic) ?? false)
+        let recent = h.coordinator.recentNotificationMenuItems()
+        XCTAssertEqual(recent.map(\.id), [message.id])
+        XCTAssertEqual(recent.first?.thread, thread)
+    }
+
+    func testTitleOnlyBannerMasksInPrivacyModeWithoutBadgeAndClosesOnParentMuteConfirmation() throws {
+        let thread = ThreadIdentity(channelId: "th-operations", parentRoom: "개발팀", topic: "운영")
+        let title = "개발팀 | 운영"
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .banner,
+            hiddenChannelTitles: [thread.parentRoom],
+            targetDisplayName: "Offscreen Display",
+            targetDisplayId: 1
+        ))
+        defer { h.overlay.stop() }
+        let message = NotificationClassifier.makeNotification(
+            recId: 811,
+            title: title,
+            subtitle: nil,
+            body: "개발자: 배포 확인",
+            deliveredDate: h.clock.now(),
+            isTest: false,
+            channelId: thread.channelId,
+            rule: MentionRule()
+        )
+        h.coordinator.handleWatcherEvent(.notifications([message]))
+        let banner = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        XCTAssertEqual(banner.titleTextForTesting, title)
+        XCTAssertFalse(banner.isThreadBadgeVisibleForTesting)
+
+        h.coordinator.togglePrivacyMode()
+        let protectedBanner = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        XCTAssertFalse(protectedBanner.titleTextForTesting?.contains(thread.topic) ?? true)
+        XCTAssertFalse(protectedBanner.isThreadBadgeVisibleForTesting)
+        XCTAssertFalse(DefaultBannerPresenter.accessibilitySummary(for: message, privacyModeEnabled: true).contains(thread.topic))
+
+        h.threadReplyWatcher.onThreadsConfirmed?([thread])
+        XCTAssertEqual(h.overlay.activeBannerCount, 0)
+        XCTAssertFalse(h.coordinator.recentNotificationMenuItems().contains { $0.id == message.id })
+    }
+
     // 2. Full-surface Privacy Mode & QuickControlPanel screen-sharing hiding contract
     func testFullSurfacePrivacyModeAndScreenSharingContract() {
         let now = Date(timeIntervalSince1970: 1_796_173_200)
         let h = makeHarness(now: now)
         let threadTitle = "인프라방 | 비밀 장애 토픽"
+        let thread = ThreadIdentity(channelId: "th-1", parentRoom: "인프라방", topic: "비밀 장애 토픽")
         let secretSender = "김대외비"
         let secretBody = "비밀본문토큰_XYZ"
         let msg = DoorayNotification(
@@ -455,7 +599,8 @@ final class EndToEndContractTests: XCTestCase {
             deliveredDate: now,
             isTest: false,
             channelId: "th-1",
-            attachment: NotificationAttachment(title: "비밀첨부제목", text: "비밀첨부본문", titleLink: nil, colorHex: nil)
+            attachment: NotificationAttachment(title: "비밀첨부제목", text: "비밀첨부본문", titleLink: nil, colorHex: nil),
+            thread: thread
         )
         let card = ChannelCard(channelId: "th-1", title: threadTitle, messages: [msg], isPinned: false)
 
@@ -549,8 +694,8 @@ final class EndToEndContractTests: XCTestCase {
             displays: [h.display],
             resolvedDisplay: h.display,
             targetDisplayName: h.display.name,
-            highPriorityItems: [HighPriorityMenuItem(id: card.id, title: threadTitle, priority: .mention, snippet: secretBody)],
-            recentItems: [RecentNotificationMenuItem(id: msg.id, title: threadTitle, sender: secretSender, snippet: secretBody, priority: .mention, deliveredDate: now, isCurrentlyVisible: true)],
+            highPriorityItems: [HighPriorityMenuItem(id: card.id, title: threadTitle, priority: .mention, snippet: secretBody, thread: thread)],
+            recentItems: [RecentNotificationMenuItem(id: msg.id, title: threadTitle, sender: secretSender, snippet: secretBody, priority: .mention, deliveredDate: now, isCurrentlyVisible: true, thread: thread)],
             dismissedHistory: [card],
             snoozedCards: [],
             recentTitles: [threadTitle],
@@ -682,7 +827,8 @@ final class EndToEndContractTests: XCTestCase {
                 snippet: "내용 \(idx)",
                 priority: idx == 0 ? .mention : .group,
                 deliveredDate: now.addingTimeInterval(-Double(idx * 30)),
-                isCurrentlyVisible: true
+                isCurrentlyVisible: true,
+                thread: idx == 0 ? ThreadIdentity(channelId: "th-99", parentRoom: "백엔드", topic: "PR #99") : nil
             )
         }
         let state25 = QuickControlState(
@@ -860,7 +1006,8 @@ final class EndToEndContractTests: XCTestCase {
             priority: .group,
             deliveredDate: now,
             isTest: false,
-            channelId: "th-51"
+            channelId: "th-51",
+            thread: ThreadIdentity(channelId: "th-51", parentRoom: "기획방", topic: "릴리즈 일정")
         )
         let banner = BannerPanel(
             notification: threadBannerNote,

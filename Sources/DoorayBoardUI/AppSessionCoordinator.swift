@@ -231,22 +231,46 @@ public final class AppSessionCoordinator {
             }
         }
 
+        threadReplyWatcher?.onDeliveryMatched = { [weak self] reply, id in
+            Self.dispatchToMain { [weak self] in
+                guard let self else { return }
+                self.applyNotificationEffects { self.engine.correlateReply(reply, with: id) }
+            }
+        }
+        threadReplyWatcher?.onThreadsConfirmed = { [weak self] threads in
+            Self.dispatchToMain { [weak self] in
+                guard let self else { return }
+                self.applyNotificationEffects { self.engine.confirmThreads(threads) }
+            }
+        }
         threadReplyWatcher?.onNotifications = { [weak self] items in
             Self.dispatchToMain { [weak self] in
                 guard let self else { return }
-                let beforePaused = self.engine.snapshot.pausedArrivalCount
-                self.applyEffects(self.engine.showBatch(items, bypassFilter: false))
-                if self.engine.snapshot.pausedArrivalCount != beforePaused {
-                    self.onStatusIconNeedsUpdate?()
-                }
+                self.applyNotificationEffects { self.engine.showBatch(items, bypassFilter: false) }
             }
         }
         threadReplyWatcher?.onThreadRead = { [weak self] channelId, knownTitles in
             Self.dispatchToMain { [weak self] in
                 guard let self else { return }
                 self.doorayLogWatcher.recordSimulatedRead(channelId: channelId)
-                self.applyEffects(self.engine.markChannelRead(channelId: channelId, knownTitles: knownTitles))
+                self.applyNotificationEffects {
+                    self.engine.markChannelRead(channelId: channelId, knownTitles: knownTitles)
+                }
             }
+        }
+        threadReplyWatcher?.onThreadReadThrough = { [weak self] channelId, seq in
+            Self.dispatchToMain { [weak self] in
+                guard let self else { return }
+                self.applyNotificationEffects { self.engine.markThreadRead(channelId: channelId, through: seq) }
+            }
+        }
+    }
+
+    private func applyNotificationEffects(_ update: () -> [BoardEffect]) {
+        let beforePaused = engine.snapshot.pausedArrivalCount
+        applyEffects(update())
+        if engine.snapshot.pausedArrivalCount != beforePaused {
+            onStatusIconNeedsUpdate?()
         }
     }
 
@@ -356,19 +380,20 @@ public final class AppSessionCoordinator {
             applyEffects(engine.updateWatcherStatus(status))
             onStatusIconNeedsUpdate?()
         case .notifications(let items):
-            for item in items {
-                let resolvedId = item.channelId ?? doorayLogWatcher.lookupChannelId(forTitle: item.title)
-                threadReplyWatcher?.recordOSNotificationDelivered(
-                    channelId: resolvedId,
-                    title: item.title,
-                    cleanBody: item.cleanBody,
-                    deliveredDate: item.deliveredDate
-                )
-            }
-            let beforePaused = engine.snapshot.pausedArrivalCount
-            applyEffects(engine.showBatch(items, bypassFilter: false))
-            if engine.snapshot.pausedArrivalCount != beforePaused {
-                onStatusIconNeedsUpdate?()
+            applyNotificationEffects { engine.showBatch(items, bypassFilter: false) }
+            if let threadReplyWatcher {
+                let recent = engine.snapshot.recentNotifications
+                for var item in items {
+                    if item.channelId == nil {
+                        item.channelId = doorayLogWatcher.lookupChannelId(forTitle: item.title)
+                    }
+                    // A server-first delivery has already consumed this OS sample.
+                    if item.recId > 0, let merged = recent.first(where: { $0.recId == item.recId }) {
+                        item.channelSeq = merged.channelSeq
+                        item.channelLogId = merged.channelLogId
+                    }
+                    threadReplyWatcher.recordOSNotificationDelivered(item)
+                }
             }
         }
     }
@@ -376,8 +401,7 @@ public final class AppSessionCoordinator {
     public func handleReadSyncEvent(_ event: ReadSyncEvent) {
         switch event {
         case .channelMappingDiscovered(let title, let channelId):
-            let (_, effects) = engine.backfillChannelId(title: title, channelId: channelId)
-            applyEffects(effects)
+            applyNotificationEffects { engine.backfillChannelId(title: title, channelId: channelId).effects }
         case .channelRead(let channelId, let knownTitles):
             threadReplyWatcher?.recordChannelRead(channelId: channelId)
             applyEffects(engine.markChannelRead(channelId: channelId, knownTitles: knownTitles))
@@ -649,37 +673,8 @@ public final class AppSessionCoordinator {
            !items.contains(where: { $0.id == latest.id || (latest.recId > 0 && $0.recId == latest.recId) }) {
             items.insert(latest, at: 0)
         }
-        if let threadItems = threadReplyWatcher?.recentNotifications, !threadItems.isEmpty {
-            for t in threadItems {
-                let duplicate = items.contains { existing in
-                    if existing.id == t.id || (t.recId > 0 && existing.recId == t.recId) {
-                        return true
-                    }
-                    let sameChannel: Bool = {
-                        if let chA = t.channelId, !chA.isEmpty, let chB = existing.channelId, !chB.isEmpty {
-                            return chA == chB
-                        }
-                        return ChannelTitleMatcher.titlesMatch(existing.title, t.title)
-                    }()
-                    guard sameChannel, abs(existing.deliveredDate.timeIntervalSince(t.deliveredDate)) <= 5.0 else {
-                        return false
-                    }
-                    if existing.cleanBody == t.cleanBody { return true }
-                    let sameMedia = existing.mediaKind != nil && existing.mediaKind == t.mediaKind
-                    let isFileBoth = (existing.cleanBody.contains("파일을 보냈습니다") || existing.cleanBody.hasPrefix("[파일]"))
-                        && (t.cleanBody.contains("파일을 보냈습니다") || t.cleanBody.hasPrefix("[파일]"))
-                    return sameMedia || isFileBoth
-                }
-                if !duplicate {
-                    items.append(t)
-                }
-            }
-            items.sort { lhs, rhs in
-                if lhs.deliveredDate != rhs.deliveredDate {
-                    return lhs.deliveredDate > rhs.deliveredDate
-                }
-                return lhs.title < rhs.title
-            }
+        if let threadItems = threadReplyWatcher?.recentNotifications {
+            items.append(contentsOf: threadItems)
         }
         return items
     }

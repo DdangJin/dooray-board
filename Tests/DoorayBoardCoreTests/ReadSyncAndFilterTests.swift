@@ -1,0 +1,199 @@
+import DoorayBoardCore
+import Foundation
+import Testing
+
+@Suite("Sequence read sync and confirmed thread settings")
+struct ReadSyncAndFilterTests {
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+    private let room = "개발팀 | 운영"
+
+    private func makeEngine(_ settings: SettingsSnapshot = SettingsSnapshot()) -> (BoardEngine, InMemorySettingsStore) {
+        let clock = FakeClock(initialDate: now)
+        let store = InMemorySettingsStore(initial: settings)
+        return (
+            BoardEngine(clock: clock, calendar: FakeCalendar(), settingsStore: store, scheduler: FakeScheduler(clock: clock)),
+            store
+        )
+    }
+
+    private func message(
+        _ n: Int64,
+        title: String? = nil,
+        channelId: String = "101",
+        seq: Int64? = nil,
+        thread: ThreadIdentity? = nil,
+        priority: PriorityTier = .group,
+        body: String? = nil
+    ) -> DoorayNotification {
+        DoorayNotification(
+            recId: seq == nil ? n : 0, title: title ?? room, subtitle: nil,
+            body: body ?? "기록 \(n)", priority: priority,
+            deliveredDate: now.addingTimeInterval(TimeInterval(n)), isTest: false,
+            channelId: channelId, thread: thread, channelSeq: seq
+        )
+    }
+
+    @Test func partialReadKeepsNewerAndUnknownMessagesInTheSameCard() {
+        let (engine, _) = makeEngine()
+        let thread = ThreadIdentity(channelId: "101", parentRoom: "개발팀", topic: "운영")
+        let old = message(1, seq: 5, thread: thread)
+        let new = message(2, seq: 6, thread: thread)
+        let unknown = message(3, thread: thread)
+        let other = message(4, channelId: "102", seq: 5)
+        engine.showBatch([old, new, unknown, other], bypassFilter: false)
+        let original = engine.snapshot.cards.first { $0.channelId == "101" }
+
+        let effects = engine.markThreadRead(channelId: "101", through: 5)
+        let remaining = engine.snapshot.cards.first { $0.channelId == "101" }
+        #expect(remaining?.id == original?.id)
+        #expect(remaining?.messages.map(\.id) == [unknown.id, new.id])
+        #expect(engine.snapshot.cards.first { $0.channelId == "102" }?.messages.map(\.id) == [other.id])
+        #expect(engine.snapshot.dailyHandledCount == 1)
+        #expect(effects.contains(.renderBoard(engine.snapshot)))
+
+        engine.markThreadRead(channelId: "101", through: 5)
+        #expect(engine.snapshot.dailyHandledCount == 1)
+        engine.markChannelRead(channelId: "101", knownTitles: [room])
+        #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == [other.id])
+        #expect(engine.snapshot.dailyHandledCount == 3)
+    }
+
+    @Test func partialReadPreservesSnoozeUntilItsLastMessageIsRead() throws {
+        let (engine, _) = makeEngine()
+        let old = message(1, seq: 5)
+        let new = message(2, seq: 6)
+        engine.showBatch([old, new], bypassFilter: false)
+        let id = try #require(engine.snapshot.cards.first?.id)
+        engine.snoozeCard(cardId: id, duration: 600)
+        let wake = try #require(engine.snapshot.snoozedCards.first?.wakeAt)
+
+        engine.markThreadRead(channelId: "101", through: 5)
+        #expect(engine.snapshot.snoozedCards.first?.card.messages.map(\.id) == [new.id])
+        #expect(engine.snapshot.snoozedCards.first?.wakeAt == wake)
+        let effects = engine.markThreadRead(channelId: "101", through: 6)
+        #expect(engine.snapshot.snoozedCards.isEmpty)
+        #expect(effects.contains(.scheduleNextSnoozeWake(at: nil)))
+        #expect(engine.snapshot.dailyHandledCount == 2)
+    }
+
+    @Test func partialReadDismissesOnlyMatchingBannerAndOnlyMatchingPausedArrival() {
+        let (engine, store) = makeEngine(SettingsSnapshot(displayMode: .banner))
+        let old = message(1, seq: 5)
+        let new = message(2, seq: 6)
+        let unknown = message(3)
+        engine.showBatch([old, new, unknown], bypassFilter: false)
+        let effects = engine.markThreadRead(channelId: "101", through: 5)
+        #expect(effects.contains(.dismissBanner(old.id)))
+        #expect(!effects.contains(.dismissBanner(new.id)))
+        #expect(!effects.contains(.dismissBanner(unknown.id)))
+
+        store.update { $0.isPaused = true }
+        let pausedOld = message(4, seq: 7)
+        let pausedNew = message(5, seq: 8)
+        engine.showBatch([pausedOld, pausedNew], bypassFilter: false)
+        engine.markThreadRead(channelId: "101", through: 7)
+        #expect(engine.snapshot.pausedArrivalCount == 1)
+        store.update { $0.isPaused = false }
+        let replay = engine.openPausedArrivals()
+        #expect(replay.contains(.showBanner(pausedNew)))
+        #expect(!replay.contains(.showBanner(pausedOld)))
+    }
+
+    @Test func partialReadPreventsLateEnrichmentFromRevivingAReadReply() {
+        let (engine, _) = makeEngine(SettingsSnapshot(filterMode: .dmAndMentionOnly, mentionKeywords: ["@담당"]))
+        let thread = ThreadIdentity(channelId: "101", parentRoom: "개발팀", topic: "운영")
+        let old = message(1, seq: 5, thread: thread, body: "사진을 보냈습니다.")
+        let new = message(2, seq: 6, thread: thread, body: "사진을 보냈습니다.")
+        let shown = engine.showBatch([old, new], bypassFilter: false)
+        #expect(shown.contains(.requestAttachmentEnrichment(notification: old, channelId: "101")))
+        #expect(shown.contains(.requestAttachmentEnrichment(notification: new, channelId: "101")))
+        engine.markThreadRead(channelId: "101", through: 5)
+
+        let attachment = NotificationAttachment(title: "@담당 확인", text: nil, titleLink: nil, colorHex: nil)
+        #expect(!engine.applyAttachment(notificationId: old.id, attachment: attachment).applied)
+        #expect(engine.applyAttachment(notificationId: new.id, attachment: attachment).applied)
+        #expect(engine.snapshot.cards.first?.messages.map(\.id) == [new.id])
+    }
+
+    @Test func titleWithSeparatorDoesNotInheritVIPOrHideUntilConfirmed() {
+        let (engine, store) = makeEngine()
+        let raw = message(1)
+        let parent = "개발팀"
+        engine.show(raw)
+        engine.toggleVIPChannel(title: parent)
+        #expect(engine.snapshot.cards.first?.isVIP == false)
+        engine.hideChannel(title: parent)
+        #expect(engine.snapshot.cards.first?.messages.map(\.id) == [raw.id])
+        engine.undoMuteChannel(title: parent)
+
+        let identity = ThreadIdentity(channelId: "101", parentChannelId: "100", parentRoom: parent, topic: "운영")
+        engine.confirmThreads([identity])
+        #expect(engine.snapshot.cards.first?.isVIP == true)
+        engine.hideChannel(title: parent)
+        #expect(engine.snapshot.cards.isEmpty)
+        engine.undoMuteChannel(title: parent)
+        #expect(engine.snapshot.cards.first?.messages.map(\.id) == [raw.id])
+        #expect(engine.snapshot.cards.first?.messages.first?.thread == identity)
+
+        store.update { $0.filterMode = .dmAndMentionOnly }
+        engine.applyFilterChanges()
+        #expect(engine.snapshot.cards.first?.isVIP == true)
+        engine.toggleVIPChannel(title: parent)
+        #expect(engine.snapshot.cards.isEmpty)
+    }
+
+    @Test func titleActionsDoNotTreatUnconfirmedTopicSnippetsAsAliases() {
+        let snippet = room + "…"
+        let longTitle = room + " 진행"
+        let (engine, store) = makeEngine(SettingsSnapshot(
+            hiddenChannelTitles: [snippet], mutedUntilByTitle: [snippet: now.addingTimeInterval(600)], vipChannelTitles: [snippet]
+        ))
+        engine.show(message(1, title: longTitle))
+        engine.unmuteTemporaryChannel(title: longTitle)
+        engine.undoMuteChannel(title: longTitle)
+        engine.toggleVIPChannel(title: longTitle)
+        #expect(store.load().mutedUntilByTitle[snippet] != nil)
+        #expect(store.load().hiddenChannelTitles == [snippet])
+        #expect(store.load().vipChannelTitles == [snippet, longTitle])
+    }
+
+    @Test func undoTemporaryMuteUsesConfirmedTitleInUndoBufferWithoutTouchingParentVIP() {
+        let (engine, store) = makeEngine(SettingsSnapshot(vipChannelTitles: [room]))
+        let snippet = room + " | 배포…"
+        let full = room + " | 배포 보고서"
+        let identity = ThreadIdentity(channelId: "101", parentRoom: room, topic: "배포 보고서")
+        let item = message(1, title: full, thread: identity)
+        engine.show(item)
+
+        engine.muteChannelTemporarily(title: snippet, duration: 600)
+        #expect(engine.snapshot.cards.isEmpty)
+        #expect(engine.snapshot.recentNotifications.isEmpty)
+        engine.undoTemporaryMuteChannel(title: full)
+        #expect(store.load().mutedUntilByTitle[snippet] == nil)
+        #expect(engine.snapshot.cards.first?.messages.map(\.id) == [item.id])
+
+        engine.toggleVIPChannel(title: full)
+        #expect(store.load().vipChannelTitles == [room, full])
+        engine.toggleVIPChannel(title: full)
+        #expect(store.load().vipChannelTitles == [room])
+        #expect(engine.snapshot.cards.first?.isVIP == true)
+    }
+
+    @Test(arguments: [false, true]) func snoozedWebhookReclassificationUsesHumanFilter(isVIP: Bool) throws {
+        let (engine, _) = makeEngine(SettingsSnapshot(filterMode: .humanOnly, vipChannelTitles: isVIP ? [room] : []))
+        let item = message(1, priority: .dm, body: "Grafana")
+        engine.show(item)
+        let id = try #require(engine.snapshot.cards.first?.id)
+        engine.snoozeCard(cardId: id, duration: 600)
+        let result = engine.applyAttachment(
+            notificationId: item.id,
+            attachment: NotificationAttachment(title: "Alert", text: nil, titleLink: nil, colorHex: nil)
+        )
+        if isVIP {
+            #expect(engine.snapshot.snoozedCards.first?.card.messages.first?.priority == .bot)
+        } else {
+            #expect(engine.snapshot.snoozedCards.isEmpty)
+            #expect(result.effects.contains(.scheduleNextSnoozeWake(at: nil)))
+        }
+    }
+}

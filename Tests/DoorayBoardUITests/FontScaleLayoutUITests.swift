@@ -12,13 +12,14 @@ final class FontScaleLayoutUITests: XCTestCase {
     private static let percents = [FontScale.minPercent, FontScale.defaultPercent, FontScale.maxPercent]
 
     private func sampleCards(now: Date) -> [ChannelCard] {
-        let threadTitle = "질문방 | 배포 일정 관련 글타래 제목이 길게 이어지는 경우"
+        let identity = ThreadIdentity(channelId: "301", parentRoom: "질문방", topic: "배포 일정 관련 글타래 제목이 길게 이어지는 경우")
+        let threadTitle = "\(identity.parentRoom) | \(identity.topic)"
         let thread = ChannelCard(
             channelId: "301",
             title: threadTitle,
             messages: [
-                DoorayNotification(recId: 3, title: threadTitle, subtitle: nil, body: "김개발: 최신 답글", sender: "김개발", cleanBody: "최신 답글이 여러 줄로 길게 이어집니다. 확인 부탁드립니다. 오늘 오후까지 반영 예정입니다.", priority: .mention, deliveredDate: now, isTest: false, channelId: "301"),
-                DoorayNotification(recId: 2, title: threadTitle, subtitle: nil, body: "박리드: 이전 답글", sender: "박리드", cleanBody: "이전 답글", priority: .group, deliveredDate: now.addingTimeInterval(-60), isTest: false, channelId: "301"),
+                DoorayNotification(recId: 3, title: threadTitle, subtitle: nil, body: "김개발: 최신 답글", sender: "김개발", cleanBody: "최신 답글이 여러 줄로 길게 이어집니다. 확인 부탁드립니다. 오늘 오후까지 반영 예정입니다.", priority: .mention, deliveredDate: now, isTest: false, channelId: "301", thread: identity),
+                DoorayNotification(recId: 2, title: threadTitle, subtitle: nil, body: "박리드: 이전 답글", sender: "박리드", cleanBody: "이전 답글", priority: .group, deliveredDate: now.addingTimeInterval(-60), isTest: false, channelId: "301", thread: identity),
             ],
             isPinned: true,
             summaryText: "배포 일정 확인 요청"

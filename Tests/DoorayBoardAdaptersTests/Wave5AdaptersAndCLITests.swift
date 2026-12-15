@@ -23,6 +23,11 @@ struct Wave5AdaptersAndCLITests {
         private let lock = NSLock()
         private var pagesByChannel: [String: DoorayChannelLogsPage] = [:]
         private var fetchCountByChannel: [String: Int] = [:]
+        let snapshot = LockedBox<DoorayThreadChannelsSnapshot?>(nil)
+
+        func fetchThreadChannels(completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void) {
+            completion(snapshot.value)
+        }
 
         func setPage(_ page: DoorayChannelLogsPage?, for channelId: String) {
             lock.lock()
@@ -255,11 +260,16 @@ struct Wave5AdaptersAndCLITests {
             calendar: StubCalendar(),
             scheduler: scheduler,
             callbackQueue: nil,
-            unreadCheckDelay: 1.5
+            unreadCheckDelay: 1.5,
+            initialLowPowerMode: false
         )
         let delivered = LockedArray<[DoorayNotification]>()
         watcher.onNotifications = { delivered.append($0) }
+        fetcher.snapshot.value = threadWatcherSnapshot("9001", seq: 1, readSeq: 1, at: clock.now())
         watcher.start()
+        defer { watcher.stop() }
+        watcher.flushForTesting()
+        fetcher.snapshot.value = DoorayThreadChannelsSnapshot(threads: [])
 
         watcher.recordChannelTransition(
             ChannelTransitionRecord(
@@ -276,12 +286,9 @@ struct Wave5AdaptersAndCLITests {
         let beforePollCount = fetcher.fetchCount(for: "9001")
         watcher.recordUnreadCountIncreased(activeChannelId: nil)
         watcher.flushForTesting()
-        watcher.recordOSNotificationDelivered(
-            channelId: "other-room",
-            title: "다른방",
-            cleanBody: "첫 알림",
-            deliveredDate: clock.now()
-        )
+        watcher.recordOSNotificationDelivered(threadWatcherOSNotification(
+            "other-room", title: "다른 대화방", body: "첫 알림", at: clock.now()
+        ))
         watcher.recordUnreadCountIncreased(activeChannelId: nil)
         watcher.flushForTesting()
 

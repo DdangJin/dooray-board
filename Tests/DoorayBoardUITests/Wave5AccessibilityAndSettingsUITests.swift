@@ -359,21 +359,23 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
 
     func testThreadCardAndBannerRenderThreadBadgeParentRoomTopicSenderAndVoiceOver() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let thread = ThreadIdentity(channelId: "7001001", parentRoom: "[팀] 서비스 배포 | 검증", topic: "repo 서버 반영 확인")
         let threadMsg = NotificationClassifier.makeNotification(
             recId: 0,
-            title: "[팀] 서비스 배포 | repo 서버 반영 확인",
+            title: "\(thread.parentRoom) | \(thread.topic)",
             subtitle: nil,
             body: "굿",
             deliveredDate: now,
             isTest: false,
             channelId: "7001001",
             rule: MentionRule(),
-            explicitSender: "박리드"
+            explicitSender: "박리드",
+            thread: thread
         )
         let threadCard = ChannelCard(channelId: "7001001", title: threadMsg.title, messages: [threadMsg])
         let normalMsg = NotificationClassifier.makeNotification(
             recId: 1,
-            title: "일반 대화방",
+            title: "개발팀 | 운영",
             subtitle: nil,
             body: "김개발: 안녕하세요",
             deliveredDate: now,
@@ -397,7 +399,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
             onOpenAttachmentLink: { _ in }
         )
         XCTAssertTrue(threadCardView.isThreadBadgeVisibleForTesting)
-        XCTAssertEqual(threadCardView.displayedTitleTextForTesting, "[팀] 서비스 배포")
+        XCTAssertEqual(threadCardView.displayedTitleTextForTesting, thread.parentRoom)
         XCTAssertEqual(threadCardView.threadTopicTextForTesting, "repo 서버 반영 확인")
 
         let cardSummary = DefaultBoardPresenter.cardAccessibilitySummary(for: threadCard)
@@ -436,13 +438,39 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
             onOpenAttachmentLink: { _ in }
         )
         XCTAssertFalse(normalCardView.isThreadBadgeVisibleForTesting)
-        XCTAssertEqual(normalCardView.displayedTitleTextForTesting, "일반 대화방")
+        XCTAssertEqual(normalCardView.displayedTitleTextForTesting, "개발팀 | 운영")
         XCTAssertNil(normalCardView.threadTopicTextForTesting)
+        let unmaskedRoomVO = DefaultBoardPresenter.cardAccessibilitySummary(for: normalCard)
+        XCTAssertTrue(unmaskedRoomVO.contains("개발팀 | 운영"))
+        XCTAssertFalse(unmaskedRoomVO.contains("글타래"))
+        let maskedRoomVO = DefaultBoardPresenter.cardAccessibilitySummary(for: normalCard, privacyModeEnabled: true)
+        XCTAssertFalse(maskedRoomVO.contains("운영"))
+        XCTAssertFalse(maskedRoomVO.contains("글타래"))
+
+        var confirmedMsg = normalMsg
+        confirmedMsg.thread = ThreadIdentity(channelId: "5001001", parentRoom: "개발팀", topic: "운영")
+        var confirmedCard = normalCard
+        confirmedCard.messages = [confirmedMsg]
+        normalCardView.configure(
+            frame: normalCardView.frame,
+            card: confirmedCard,
+            isHighlighted: false,
+            scale: .medium,
+            isDense: false,
+            isExpanded: false,
+            fontMultiplier: 1,
+            useDeepLinkOnCardClick: true,
+            mentionMatcher: MentionHighlighter(),
+            mentionRule: MentionRule()
+        )
+        XCTAssertTrue(normalCardView.isThreadBadgeVisibleForTesting)
+        XCTAssertEqual(normalCardView.displayedTitleTextForTesting, "개발팀")
+        XCTAssertEqual(normalCardView.threadTopicTextForTesting, "운영")
 
         // BannerPanel renders parentRoom as title and "글타래 · <topic>" as subtitle, allocating subtitle height
         let bannerSettings = SettingsSnapshot(displayMode: .banner)
         let bannerPanel = BannerPanel(notification: threadMsg, settings: bannerSettings)
-        XCTAssertEqual(bannerPanel.titleTextForTesting, "[팀] 서비스 배포")
+        XCTAssertEqual(bannerPanel.titleTextForTesting, thread.parentRoom)
         XCTAssertEqual(bannerPanel.subtitleTextForTesting, "글타래 · repo 서버 반영 확인")
         let normalBannerPanel = BannerPanel(notification: normalMsg, settings: bannerSettings)
         defer {
@@ -450,6 +478,16 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
             bannerPanel.close()
         }
         XCTAssertGreaterThanOrEqual(bannerPanel.cardSize.height, normalBannerPanel.cardSize.height)
+        XCTAssertFalse(normalBannerPanel.isThreadBadgeVisibleForTesting)
+        XCTAssertEqual(normalBannerPanel.titleTextForTesting, "개발팀 | 운영")
+        XCTAssertTrue(normalBannerPanel.accessibilitySummaryForTesting?.contains("개발팀 | 운영") == true)
+        normalBannerPanel.updateSettings(SettingsSnapshot(displayMode: .banner, privacyModeEnabled: true))
+        XCTAssertFalse(normalBannerPanel.isThreadBadgeVisibleForTesting)
+        XCTAssertEqual(normalBannerPanel.titleTextForTesting, "개발팀")
+        XCTAssertFalse(normalBannerPanel.accessibilitySummaryForTesting?.contains("운영") ?? true)
+        normalBannerPanel.update(with: confirmedMsg, settings: bannerSettings)
+        XCTAssertTrue(normalBannerPanel.isThreadBadgeVisibleForTesting)
+        XCTAssertEqual(normalBannerPanel.subtitleTextForTesting, "글타래 · 운영")
 
         let bannerSummary = DefaultBannerPresenter.accessibilitySummary(for: threadMsg)
         XCTAssertTrue(bannerSummary.contains("글타래"))

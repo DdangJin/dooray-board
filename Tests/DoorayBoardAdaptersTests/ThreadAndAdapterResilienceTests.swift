@@ -41,6 +41,48 @@ struct ThreadAndAdapterResilienceTests {
         private var failThreadFeed = false
         private var threadFeedCount = 0
         private var memberNames: [String: String] = [:]
+        private var holdPages = false
+        private var holdNames = false
+        private var feeds: [@Sendable (DoorayThreadChannelsSnapshot?) -> Void] = []
+        private var holdFeed = false
+
+        func deferFeed(_ enabled: Bool) {
+            lock.withLock { holdFeed = enabled }
+        }
+
+        func resolveFeed() {
+            let (completion, snapshot) = lock.withLock {
+                (feeds.isEmpty ? nil : feeds.removeFirst(), threadSnapshot)
+            }
+            completion?(snapshot)
+        }
+        private var pages: [(String, Int, @Sendable (DoorayChannelLogsPage?) -> Void)] = []
+        private var names: [@Sendable ([String: String]) -> Void] = []
+
+        func deferLookups(logs: Bool = false, members: Bool = false) {
+            lock.withLock {
+                holdPages = logs
+                holdNames = members
+            }
+        }
+
+        func pendingPages() -> [(String, Int)] { lock.withLock { pages.map { ($0.0, $0.1) } } }
+
+        func resolvePage(_ page: DoorayChannelLogsPage?, for channelId: String) {
+            let completion = lock.withLock {
+                pages.firstIndex(where: { $0.0 == channelId }).map { pages.remove(at: $0).2 }
+            }
+            completion?(page)
+        }
+
+        func resolveNames(_ names: [String: String]) {
+            let completions = lock.withLock {
+                let completions = self.names
+                self.names.removeAll()
+                return completions
+            }
+            for completion in completions { completion(names) }
+        }
 
         func setThreadSnapshot(_ snap: DoorayThreadChannelsSnapshot?, fail: Bool = false) {
             lock.withLock {
@@ -68,25 +110,292 @@ struct ThreadAndAdapterResilienceTests {
             bypassLogCache: Bool,
             completion: @escaping @Sendable (DoorayChannelLogsPage?) -> Void
         ) {
-            _ = (limit, bypassLogCache)
-            let page = lock.withLock { pagesByChannel[channelId] }
-            completion(page)
+            let deferred = lock.withLock {
+                guard holdPages else { return false }
+                pages.append((channelId, limit, completion))
+                return true
+            }
+            if !deferred {
+                completion(lock.withLock { pagesByChannel[channelId] })
+            }
         }
 
         func fetchThreadChannels(completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void) {
-            let result: DoorayThreadChannelsSnapshot? = lock.withLock {
+            let (deferred, result) = lock.withLock {
                 threadFeedCount += 1
-                return failThreadFeed ? nil : threadSnapshot
+                if holdFeed { feeds.append(completion) }
+                return (holdFeed, failThreadFeed ? nil : threadSnapshot)
             }
-            completion(result)
+            if !deferred { completion(result) }
         }
 
         func resolveMemberNames(memberIds: Set<String>, completion: @escaping @Sendable ([String: String]) -> Void) {
-            let resolved = lock.withLock {
-                memberNames.filter { memberIds.contains($0.key) }
+            let deferred = lock.withLock {
+                guard holdNames else { return false }
+                names.append(completion)
+                return true
             }
-            completion(resolved)
+            if !deferred {
+                completion(lock.withLock { memberNames.filter { memberIds.contains($0.key) } })
+            }
         }
+    }
+
+    private struct WatcherHarness {
+        let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+        let scheduler: FakeScheduler
+        let fetcher = MockLogsFetcher()
+        let watcher: DoorayThreadReplyWatcher
+        let emitted = LockedArray<DoorayNotification>()
+        let reads = LockedArray<String>()
+        let partialReads = LockedArray<Int64>()
+
+        init(lowPower: Bool = false) {
+            scheduler = FakeScheduler(clock: clock)
+            watcher = DoorayThreadReplyWatcher(
+                logsFetcher: fetcher, settingsStore: MemSettings(), memberIdProvider: { nil },
+                activeChannelIdProvider: { nil }, clock: clock, calendar: StubCal(), scheduler: scheduler,
+                callbackQueue: nil, minPollCooldown: 0, initialLowPowerMode: lowPower
+            )
+            let emitted = self.emitted
+            let reads = self.reads
+            let partialReads = self.partialReads
+            watcher.onNotifications = { for item in $0 { emitted.append(item) } }
+            watcher.onThreadRead = { id, _ in reads.append(id) }
+            watcher.onThreadReadThrough = { _, seq in partialReads.append(seq) }
+        }
+
+        func entry(_ seq: Int64, channel: String = "9101", sender: String? = "김개발", body: String? = nil, at: Date? = nil) -> DoorayChannelLogEntry {
+            DoorayChannelLogEntry(
+                id: "m\(seq)", channelId: channel, seq: seq, type: 0, senderId: "12", senderName: sender,
+                sentAt: at ?? clock.now(), text: body ?? "답글 \(seq)", isBotMessage: false, attachment: nil
+            )
+        }
+
+        func setFeed(_ seq: Int64, read: Int64, entries: [DoorayChannelLogEntry] = []) {
+            fetcher.setThreadSnapshot(threadWatcherSnapshot("9101", seq: seq, readSeq: read, at: clock.now(), entries: entries))
+        }
+
+        func start() {
+            watcher.start()
+            watcher.flushForTesting()
+        }
+
+        func poll() {
+            watcher.recordThreadsOverviewUnreadDecreased()
+            watcher.flushForTesting()
+            scheduler.advance(by: 1.5)
+            watcher.flushForTesting()
+        }
+    }
+
+    @Test("Partial remote read preserves new unread replies and rechecks after author lookup")
+    func remoteReadWhileRepliesArrive() {
+        let h = WatcherHarness()
+        defer { h.watcher.stop() }
+        h.setFeed(4, read: 4)
+        h.start()
+        h.setFeed(5, read: 4, entries: [h.entry(5)])
+        h.poll()
+        h.setFeed(6, read: 5, entries: [h.entry(6)])
+        h.poll()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [5, 6])
+        #expect(h.partialReads.elements == [5])
+        #expect(h.reads.elements.isEmpty)
+
+        h.fetcher.deferLookups(members: true)
+        h.setFeed(7, read: 6, entries: [h.entry(7, sender: nil)])
+        h.poll()
+        h.setFeed(7, read: 7)
+        h.poll()
+        h.fetcher.resolveNames(["12": "김개발"])
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [5, 6])
+        #expect(h.partialReads.elements == [5, 6])
+        #expect(h.reads.elements == ["9101"])
+    }
+
+    @Test("Duplicate suppression needs the same sender, full body and conversation, with one near OS sample per reply")
+    func dedupOnlyMatchingDelivery() {
+        let h = WatcherHarness()
+        defer { h.watcher.stop() }
+        h.setFeed(0, read: 0)
+        h.start()
+        let time = h.clock.now()
+        let body = "긴 본문이어도 다른 대화방 메시지"
+        let title = "개발팀 | 첫 댓글"
+        let matches = LockedArray<(Int64?, UUID)>()
+        h.watcher.onDeliveryMatched = { reply, osID in matches.append((reply.channelSeq, osID)) }
+        let os = [
+            threadWatcherOSNotification("9101", title: title, body: "김개발: 확인", at: time),
+            threadWatcherOSNotification("9101", title: title, body: "김개발: 네", at: time, recId: 2),
+            threadWatcherOSNotification(nil, title: "다른 대화방", body: body, at: time, recId: 3),
+            threadWatcherOSNotification("9101", title: title, body: "넵", at: time, recId: 4),
+        ]
+        for item in os { h.watcher.recordOSNotificationDelivered(item) }
+        h.setFeed(7, read: 0, entries: [
+            h.entry(1, body: "확인"),
+            h.entry(2, body: "확인 부탁드립니다"),
+            h.entry(3, sender: "이개발", body: "네"),
+            h.entry(4, body: "네"),
+            h.entry(5, body: body),
+            h.entry(6, body: "넵", at: time.addingTimeInterval(1)),
+            h.entry(7, sender: "이개발", body: "넵", at: time.addingTimeInterval(2)),
+        ])
+        h.poll()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [2, 3, 5, 7])
+        #expect(h.watcher.recentNotifications.compactMap(\.channelSeq).sorted() == [2, 3, 5, 7])
+        #expect(matches.elements.compactMap(\.0) == [1, 4, 6])
+        #expect(matches.elements.map(\.1) == [os[0].id, os[1].id, os[3].id])
+    }
+
+    @Test("Low power read-only feeds leave unread ranges for the next normal poll")
+    func lowPowerDoesNotAdvanceUnreadCursor() {
+        let h = WatcherHarness()
+        defer { h.watcher.stop() }
+        h.setFeed(5, read: 5, entries: [h.entry(5)])
+        h.start()
+        #expect(h.emitted.elements.isEmpty)
+        h.watcher.setLowPowerMode(true)
+        h.setFeed(6, read: 5, entries: [h.entry(6)])
+        h.poll()
+        #expect(h.emitted.elements.isEmpty)
+        h.watcher.setLowPowerMode(false)
+        h.watcher.flushForTesting()
+        h.poll()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [6])
+    }
+
+    @Test("Leaving low power during a read-only request schedules one normal follow-up")
+    func lowPowerExitWhileFeedInFlight() {
+        let h = WatcherHarness()
+        defer { h.watcher.stop() }
+        h.setFeed(5, read: 5)
+        h.start()
+        h.watcher.setLowPowerMode(true)
+        h.fetcher.deferFeed(true)
+        h.setFeed(6, read: 5, entries: [h.entry(6)])
+        h.poll()
+        #expect(h.fetcher.feedPollCount() == 2)
+        h.watcher.setLowPowerMode(false)
+        h.watcher.flushForTesting()
+        #expect(h.fetcher.feedPollCount() == 2)
+        h.fetcher.deferFeed(false)
+        h.fetcher.resolveFeed()
+        h.watcher.flushForTesting()
+        #expect(h.fetcher.feedPollCount() == 3)
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [6])
+    }
+
+    @Test("The authoritative feed allows a reply just after a local read")
+    func localReadDoesNotSuppressLaterFeedReply() {
+        let h = WatcherHarness()
+        defer { h.watcher.stop() }
+        h.setFeed(5, read: 5)
+        h.start()
+        let readAt = h.clock.now()
+        h.watcher.recordChannelRead(channelId: "9101")
+        h.setFeed(7, read: 5, entries: [
+            h.entry(6, at: readAt.addingTimeInterval(-0.5)),
+            h.entry(7, at: readAt.addingTimeInterval(0.5)),
+        ])
+        h.poll()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [7])
+    }
+
+    @Test("A read-only first feed defers startup arrivals but never replays past replies")
+    func lowPowerStartupSkipsPreStartHistory() {
+        let h = WatcherHarness(lowPower: true)
+        defer { h.watcher.stop() }
+        h.start()
+        let initial = h.clock.now()
+        h.setFeed(2, read: 0, entries: [
+            h.entry(1, at: initial.addingTimeInterval(-1)),
+            h.entry(2, at: initial.addingTimeInterval(1)),
+        ])
+        h.poll()
+        #expect(h.emitted.elements.isEmpty)
+        h.watcher.setLowPowerMode(false)
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [2])
+        #expect(h.watcher.recentNotifications.compactMap(\.channelSeq) == [2, 1])
+    }
+
+    @Test("A hole between list entries survives failed and empty backfills")
+    func middleGapIsRetriedWithoutRedelivery() {
+        let h = WatcherHarness()
+        defer { h.watcher.stop() }
+        h.fetcher.deferLookups(logs: true)
+        h.setFeed(5, read: 5)
+        h.start()
+        h.setFeed(8, read: 5, entries: [h.entry(8), h.entry(6), h.entry(6)])
+        h.poll()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [6, 8])
+        #expect(h.fetcher.pendingPages().map(\.0) == ["9101"])
+
+        h.fetcher.resolvePage(nil, for: "9101")
+        h.watcher.flushForTesting()
+        #expect(h.fetcher.pendingPages().isEmpty)
+        h.poll()
+        h.fetcher.resolvePage(DoorayChannelLogsPage(entries: [], hasPrev: true), for: "9101")
+        h.watcher.flushForTesting()
+        #expect(h.fetcher.pendingPages().isEmpty)
+        h.poll()
+        h.fetcher.resolvePage(DoorayChannelLogsPage(entries: [h.entry(8), h.entry(7), h.entry(9)], hasPrev: false), for: "9101")
+        h.watcher.flushForTesting()
+        h.poll()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [6, 8, 7])
+        #expect(h.fetcher.pendingPages().isEmpty)
+    }
+
+    @Test("Gap queue limits fan-out, drops read entries and invalidates late callbacks across stop")
+    func boundedGapQueueAndStaleCompletion() throws {
+        let h = WatcherHarness()
+        defer { h.watcher.stop() }
+        h.fetcher.deferLookups(logs: true)
+        let channels = (9101...9106).map(String.init)
+        h.fetcher.setThreadSnapshot(DoorayThreadChannelsSnapshot(threads: channels.flatMap {
+            threadWatcherSnapshot($0, seq: 5, readSeq: 5, at: h.clock.now()).threads
+        }))
+        h.start()
+        h.fetcher.setThreadSnapshot(DoorayThreadChannelsSnapshot(threads: channels.flatMap {
+            threadWatcherSnapshot($0, seq: 120, readSeq: 5, at: h.clock.now()).threads
+        }))
+        h.poll()
+        let initial = h.fetcher.pendingPages()
+        #expect(initial.count == 5)
+        #expect(initial.allSatisfy { $0.1 == 100 })
+        let first = try #require(initial.first?.0)
+        h.fetcher.resolvePage(DoorayChannelLogsPage(entries: [h.entry(120, channel: first)], hasPrev: true), for: first)
+        h.watcher.flushForTesting()
+        let remaining = h.fetcher.pendingPages()
+        #expect(remaining.count == 5)
+        #expect(Set(initial.map(\.0)).union(remaining.map(\.0)) == Set(channels))
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [120])
+        let sixth = try #require(remaining.first(where: { item in !initial.contains { $0.0 == item.0 } })?.0)
+        h.fetcher.resolvePage(DoorayChannelLogsPage(entries: [h.entry(120, channel: sixth)], hasPrev: true), for: sixth)
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.filter { $0.channelId == sixth }.compactMap(\.channelSeq) == [120])
+
+        let readChannel = try #require(remaining.first(where: { $0.0 != sixth })?.0)
+        h.fetcher.setThreadSnapshot(DoorayThreadChannelsSnapshot(threads: channels.flatMap {
+            threadWatcherSnapshot($0, seq: 120, readSeq: $0 == readChannel ? 119 : 5, at: h.clock.now()).threads
+        }))
+        h.poll()
+        h.fetcher.resolvePage(DoorayChannelLogsPage(
+            entries: [h.entry(119, channel: readChannel), h.entry(120, channel: readChannel)], hasPrev: true
+        ), for: readChannel)
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.filter { $0.channelId == readChannel }.compactMap(\.channelSeq) == [120])
+        #expect(h.fetcher.pendingPages().contains { $0.0 == first })
+
+        let late = try #require(h.fetcher.pendingPages().first?.0)
+        h.watcher.stop()
+        h.fetcher.setThreadSnapshot(DoorayThreadChannelsSnapshot(threads: []))
+        h.start()
+        h.fetcher.resolvePage(DoorayChannelLogsPage(entries: [h.entry(120, channel: late)], hasPrev: true), for: late)
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.count == 3)
     }
 
     private static func makeMockSession() -> URLSession {
@@ -380,12 +689,9 @@ struct ThreadAndAdapterResilienceTests {
             // Jump +2 in unread count, covered by only 1 OS alert
             watcher.recordUnreadCountIncreased(delta: 2, activeChannelId: nil)
             watcher.flushForTesting()
-            watcher.recordOSNotificationDelivered(
-                channelId: "other-ch",
-                title: "일반방",
-                cleanBody: "일반 메시지",
-                deliveredDate: clock.now()
-            )
+            watcher.recordOSNotificationDelivered(threadWatcherOSNotification(
+                "other-ch", title: "일반방", body: "일반 메시지", at: clock.now()
+            ))
             scheduler.advance(by: 1.5)
             watcher.flushForTesting()
             #expect(emitted.elements.contains(where: { $0.channelId == "9003" }))
@@ -429,18 +735,12 @@ struct ThreadAndAdapterResilienceTests {
 
         // OS usernoted delivered short reply (<12 chars) & photo without channelId
         let t1 = clock.now().addingTimeInterval(2.0)
-        watcher.recordOSNotificationDelivered(
-            channelId: nil,
-            title: "[팀] 개발 | 명시적 스레드 제목",
-            cleanBody: "넵",
-            deliveredDate: t1
-        )
-        watcher.recordOSNotificationDelivered(
-            channelId: nil,
-            title: "[팀] 개발 | 명시적 스레드 제목",
-            cleanBody: "사진을 보냈습니다.",
-            deliveredDate: t1.addingTimeInterval(0.5)
-        )
+        watcher.recordOSNotificationDelivered(threadWatcherOSNotification(
+            nil, title: "[팀] 개발 | 명시적 스레드 제목", body: "넵", at: t1
+        ))
+        watcher.recordOSNotificationDelivered(threadWatcherOSNotification(
+            nil, title: "[팀] 개발 | 명시적 스레드 제목", body: "사진을 보냈습니다.", at: t1.addingTimeInterval(0.5), recId: 2
+        ))
         watcher.flushForTesting()
 
         // Backfill scenario (seq jumped by 3 with incomplete recentEntries -> triggers fetchRecentChannelLogs)

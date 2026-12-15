@@ -175,7 +175,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     }
 
     public static let defaultIsBotLike: @Sendable (DoorayNotification) -> Bool = { notification in
-        NotificationClassifier.isBotLike(title: notification.title, parsedSender: notification.sender, rawBody: notification.cleanBody)
+        NotificationClassifier.isBotLike(title: notification.title, parsedSender: notification.sender, rawBody: notification.cleanBody, isThread: notification.isThread)
     }
 
     private static let publicMultiPartSuffixes: Set<String> = [

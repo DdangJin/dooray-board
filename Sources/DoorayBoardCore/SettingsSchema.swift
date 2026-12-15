@@ -597,18 +597,19 @@ public struct SettingsSnapshot: Equatable, Sendable {
             : nil
     }
 
-    public func isChannelMuted(_ title: String, at now: Date) -> Bool {
+    public func isChannelMuted(_ title: String, at now: Date, thread: ThreadIdentity? = nil) -> Bool {
         if hiddenChannelTitles.contains(title)
-            || hiddenChannelTitles.contains(where: { ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: title, targetTitle: $0) }) {
+            || hiddenChannelTitles.contains(where: {
+                ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: title, targetTitle: $0, thread: thread)
+            }) {
             return true
         }
         if let until = mutedUntilByTitle[title], until > now {
             return true
         }
-        if mutedUntilByTitle.contains(where: { $0.value > now && ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: title, targetTitle: $0.key) }) {
-            return true
+        return mutedUntilByTitle.contains {
+            $0.value > now && ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: title, targetTitle: $0.key, thread: thread)
         }
-        return false
     }
 
     public func matchesMutedKeyword(text: String) -> Bool {
@@ -637,10 +638,11 @@ public struct SettingsSnapshot: Equatable, Sendable {
         mutedUntilByTitle = mutedUntilByTitle.filter { $0.value > now }
     }
 
-    public func isVIPChannel(title: String) -> Bool {
-        guard !vipChannelTitles.isEmpty else { return false }
+    public func isVIPChannel(title: String, thread: ThreadIdentity? = nil) -> Bool {
         if vipChannelTitles.contains(title) { return true }
-        return vipChannelTitles.contains { ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: title, targetTitle: $0) }
+        return vipChannelTitles.contains {
+            ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: title, targetTitle: $0, thread: thread)
+        }
     }
 
     private static func formatHourMinute(_ date: Date, calendar: Calendar) -> String {

@@ -359,7 +359,7 @@ public enum NotificationClassifier {
         MentionHighlighter.containsMatch(in: text, rule: rule)
     }
 
-    public static func isBotLike(title: String, parsedSender: String?, rawBody: String? = nil) -> Bool {
+    public static func isBotLike(title: String, parsedSender: String?, rawBody: String? = nil, isThread: Bool = false) -> Bool {
         let strippedTitle = ChannelTitleMatcher.strippingMultiTenantPrefix(title)
         if pureBotTitles.contains(title) || pureBotTitles.contains(strippedTitle)
             || title.lowercased().hasPrefix("dooray!")
@@ -392,10 +392,8 @@ public enum NotificationClassifier {
         if let rawBody, isStandaloneBotSenderBody(rawBody) {
             return true
         }
-        // Thread replies inside alert/monitoring rooms ("Monitor Alerts | ...") should classify as .group/.mention unless bot-authored above.
-        if ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: strippedTitle) != nil {
-            return false
-        }
+        // A confirmed reply in an alert room does not inherit the title-based BOT heuristic.
+        if isThread { return false }
         let lowerTitle = strippedTitle.lowercased()
         if lowerTitle.contains("alert") || lowerTitle.contains("alarm") || lowerTitle.contains("watchdog")
             || lowerTitle.contains("monitoring") || lowerTitle.contains("webhook")
@@ -473,7 +471,8 @@ public enum NotificationClassifier {
         title: String,
         rawBody: String,
         parsedSender: String?,
-        rule: MentionRule
+        rule: MentionRule,
+        isThread: Bool = false
     ) -> PriorityTier {
         // 1. Direct mention check (highest priority, even inside Dooray! News)
         if containsMentionKeyword(in: rawBody, rule: rule) {
@@ -481,12 +480,12 @@ public enum NotificationClassifier {
         }
 
         // 2. Pure bot feeds, bot senders, or attachment-only standalone bot sender bodies
-        if isBotLike(title: title, parsedSender: parsedSender, rawBody: rawBody) {
+        if isBotLike(title: title, parsedSender: parsedSender, rawBody: rawBody, isThread: isThread) {
             return .bot
         }
 
-        // 3. Human messages: sender prefix, group system event, or group/thread room title -> group room, else -> 1:1 DM
-        if parsedSender != nil || isGroupSystemMessage(rawBody) || isGroupRoomTitle(title) {
+        // 3. Human messages: sender prefix, group system event, or group room/thread -> group; otherwise DM.
+        if isThread || parsedSender != nil || isGroupSystemMessage(rawBody) || isGroupRoomTitle(title) {
             return .group
         }
         return .dm
@@ -501,9 +500,7 @@ public enum NotificationClassifier {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !stripped.isEmpty else { return false }
 
-        if ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: stripped) != nil {
-            return true
-        }
+        if stripped.contains(" | ") { return true }
         var analysisTitle = stripped
         if stripped.hasPrefix("["), let closeIdx = stripped.range(of: "] ") {
             let afterBracket = stripped[closeIdx.upperBound...].trimmingCharacters(in: .whitespaces)
@@ -618,7 +615,10 @@ public enum NotificationClassifier {
         channelId: String? = nil,
         attachment: NotificationAttachment? = nil,
         rule: MentionRule,
-        explicitSender: String? = nil
+        explicitSender: String? = nil,
+        thread: ThreadIdentity? = nil,
+        channelLogId: String? = nil,
+        channelSeq: Int64? = nil
     ) -> DoorayNotification {
         let trimmedExplicitSender = explicitSender?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedSender: String?
@@ -635,7 +635,8 @@ public enum NotificationClassifier {
             title: title,
             rawBody: resolvedCleanBody,
             parsedSender: resolvedSender,
-            rule: rule
+            rule: rule,
+            isThread: thread != nil
         )
         if let attachment, resolvedPriority != .mention {
             let combined = [attachment.title ?? "", attachment.text ?? "", attachment.extraSearchableText ?? ""].joined(separator: "\n")
@@ -659,7 +660,10 @@ public enum NotificationClassifier {
             deliveredDate: deliveredDate,
             isTest: isTest,
             channelId: channelId,
-            attachment: attachment
+            attachment: attachment,
+            thread: thread,
+            channelLogId: channelLogId,
+            channelSeq: channelSeq
         )
     }
 
@@ -670,7 +674,10 @@ public enum NotificationClassifier {
             return false
         }
         if notification.mediaKind != nil || notification.priority == .bot
-            || isBotLike(title: notification.title, parsedSender: notification.sender, rawBody: notification.cleanBody) {
+            || isBotLike(
+                title: notification.title, parsedSender: notification.sender,
+                rawBody: notification.cleanBody, isThread: notification.isThread
+            ) {
             return true
         }
         return notification.sender == nil && looksLikeAttachmentOnlyWebhookCandidate(notification.cleanBody)
@@ -823,12 +830,7 @@ public enum ChannelTitleMatcher {
     /// Matching-only form of a title (never for display or prompts): `normalize` plus every run of `$`
     /// collapsed to one, because Dooray's `노티 ::` log line records an OS banner title `a$$b` as `a$b`.
     public static func comparisonKey(_ title: String) -> String {
-        var norm = normalize(title)
-        // Only thread titles carry the feed snippet marker; stripping it lets titles stored before the marker
-        // existed still match. Room names are left intact so `공지` and `공지…` stay distinct rooms.
-        if splitThreadTitle(title) != nil {
-            norm = strippingFeedTruncationMarker(norm)
-        }
+        let norm = normalize(title)
         guard norm.contains("$$") else { return norm }
         var result = ""
         result.reserveCapacity(norm.utf8.count)
@@ -879,51 +881,75 @@ public enum ChannelTitleMatcher {
         splitThreadTitle(title)?.parentRoom
     }
 
-    /// Single-line form of a room or thread title for labels, menus, VoiceOver and copy headers; with
-    /// `hidingThreadTopic` a thread shows only its parent room (privacy mode). Never a storage or lookup key:
-    /// hidden/muted/VIP title sets and title→channelId caches keep the raw title.
-    public static func displayTitle(_ title: String, hidingThreadTopic: Bool = false) -> String {
-        if hidingThreadTopic, let parent = parentRoomTitle(fromThreadTitle: title) {
+    /// Single-line form for labels, never a storage or lookup key. In privacy mode, mask an
+    /// unconfirmed title conservatively without treating the separator as proof of a thread.
+    public static func displayTitle(
+        _ title: String, hidingThreadTopic: Bool = false, thread: ThreadIdentity? = nil
+    ) -> String {
+        if hidingThreadTopic, let parent = thread?.parentRoom ?? parentRoomTitle(fromThreadTitle: title) {
             return collapseWhitespace(parent)
         }
         return collapseWhitespace(title)
     }
 
-    /// True if `candidateTitle` matches `targetTitle` directly, OR `targetTitle` is a non-thread room
-    /// matching the parent room of a thread `candidateTitle`.
-    public static func matchesRoomOrParent(candidateTitle: String, targetTitle: String) -> Bool {
-        if candidateTitle == targetTitle || threadTitlesMatch(candidateTitle, targetTitle) {
-            return true
-        }
-        guard splitThreadTitle(targetTitle) == nil,
-              let parent = parentRoomTitle(fromThreadTitle: candidateTitle) else {
-            return false
-        }
-        return titlesMatch(parent, targetTitle)
+    public static func matchesRoomOrParent(
+        candidateTitle: String, targetTitle: String, thread: ThreadIdentity? = nil
+    ) -> Bool {
+        if completeTitlesMatch(candidateTitle, targetTitle) { return true }
+        guard let thread else { return false }
+        return completeTitlesMatch(thread.parentRoom, targetTitle)
+            || matchesThreadTitleVariant(candidateTitle: candidateTitle, targetTitle: targetTitle, thread: thread)
     }
 
-    /// `titlesMatch`, plus two threads of the same parent room whose topics differ only by truncation:
-    /// macOS cuts banner titles at 128 UTF-16 while the thread feed keeps a 60-character topic snippet,
-    /// so neither side satisfies the >120 UTF-16 / >=80 prefix rule of `titlesMatch`.
+    /// Compare title variants only when the caller knows they describe threads. For titles backed
+    /// by an identity, `matchesThreadTitleVariant` also handles separators inside the verified parent name.
     public static func threadTitlesMatch(_ lhs: String, _ rhs: String) -> Bool {
-        if titlesMatch(lhs, rhs) { return true }
+        if completeTitlesMatch(lhs, rhs) { return true }
         guard let threadA = splitThreadTitle(lhs),
               let threadB = splitThreadTitle(rhs),
-              titlesMatch(threadA.parentRoom, threadB.parentRoom) else {
-            return false
+              completeTitlesMatch(threadA.parentRoom, threadB.parentRoom) else { return false }
+        return threadTopicsMatch(threadA.threadTopic, in: lhs, threadB.threadTopic, in: rhs)
+    }
+
+    static func matchesThreadTitleVariant(candidateTitle: String, targetTitle: String, thread: ThreadIdentity) -> Bool {
+        guard let targetTopic = threadTopic(in: targetTitle, parent: thread.parentRoom) else { return false }
+        let sourceTopic = threadTopic(in: candidateTitle, parent: thread.parentRoom)
+        return threadTopicsMatch(
+            sourceTopic ?? thread.topic, in: sourceTopic == nil ? "" : candidateTitle, targetTopic, in: targetTitle
+        )
+    }
+
+    private static func threadTopic(in title: String, parent: String) -> String? {
+        var start = title.startIndex
+        while let separator = title.range(of: " | ", range: start..<title.endIndex) {
+            if completeTitlesMatch(String(title[..<separator.lowerBound]), parent) {
+                let topic = collapseWhitespace(String(title[separator.upperBound...]))
+                return topic.isEmpty ? "글타래" : topic
+            }
+            start = separator.upperBound
         }
-        let topicA = comparisonKey(strippingFeedTruncationMarker(threadA.threadTopic))
-        let topicB = comparisonKey(strippingFeedTruncationMarker(threadB.threadTopic))
+        return nil
+    }
+
+    private static func threadTopicsMatch(_ lhs: String, in lhsTitle: String, _ rhs: String, in rhsTitle: String) -> Bool {
+        let topicA = comparisonKey(strippingFeedTruncationMarker(lhs))
+        let topicB = comparisonKey(strippingFeedTruncationMarker(rhs))
+        if topicA == topicB { return true }
         let aIsShorter = topicA.count <= topicB.count
         let (shortTopic, longTopic) = aIsShorter ? (topicA, topicB) : (topicB, topicA)
-        let shortRawTitle = aIsShorter ? lhs : rhs
-        // A complete topic that merely prefixes a longer sibling topic is a different thread; only a side
-        // with truncation evidence (the feed snippet marker, or the OS title cut) may prefix-match.
-        let isFeedSnippet = (aIsShorter ? threadA.threadTopic : threadB.threadTopic)
-            .hasSuffix(threadFeedTruncationMarker)
+        let shortRawTitle = aIsShorter ? lhsTitle : rhsTitle
+        // A complete topic that prefixes a sibling is distinct; require evidence of truncation.
+        let isFeedSnippet = (aIsShorter ? lhs : rhs).hasSuffix(threadFeedTruncationMarker)
         let isOSCut = shortRawTitle.utf16.count >= osTruncatedTitleUTF16Length
             && shortTopic.count >= minOSTruncatedTopicLength
-        return (isFeedSnippet || isOSCut) && longTopic.hasPrefix(shortTopic)
+        return !shortTopic.isEmpty && (isFeedSnippet || isOSCut) && longTopic.hasPrefix(shortTopic)
+    }
+
+    static func completeTitlesMatch(_ lhs: String, _ rhs: String) -> Bool {
+        if lhs == rhs { return true }
+        let normA = comparisonKey(lhs)
+        guard !normA.isEmpty else { return false }
+        return isExactNormalizedMatch(normA: normA, infoA: stripTenantInfo(from: normA), rhs: rhs)
     }
 
     /// Topic snippet length of thread titles built from the thread feed.

@@ -82,7 +82,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             clock: clock,
             logger: logger,
             mentionNormalizer: { DoorayTextNormalizer.normalizeMentions($0) },
-            isBotLike: { NotificationClassifier.isBotLike(title: $0.title, parsedSender: $0.sender, rawBody: $0.cleanBody) }
+            isBotLike: { NotificationClassifier.isBotLike(title: $0.title, parsedSender: $0.sender, rawBody: $0.cleanBody, isThread: $0.isThread) }
         )
         let threadReplyWatcher = DoorayThreadReplyWatcher(
             logsFetcher: attachmentEnricher,

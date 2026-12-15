@@ -135,6 +135,71 @@ final class IntegrationWiringTests: XCTestCase {
         XCTAssertTrue(engine.snapshot.dismissedHistory.isEmpty)
     }
 
+    func testSnoozedBannerRestoresItsWholeConversationAndClosesWithoutBoardRemainder() throws {
+        let now = Date(timeIntervalSince1970: 1_796_173_200)
+        let clock = FixedClock(now)
+        let cal = FixedCalendar()
+        let screenRect = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let display = DisplayDescriptor(displayId: 1, name: "Offscreen Display", frame: screenRect, visibleFrame: screenRect, isPrimary: true)
+
+        enum WakeMode: CaseIterable { case manual, all, due, mention }
+        for wakeMode in WakeMode.allCases {
+            let settings = MemorySettings(SettingsSnapshot(displayMode: .dedicatedBoard, toastDuration: 0))
+            let engine = BoardEngine(clock: clock, calendar: cal, settingsStore: settings, scheduler: InlineScheduler())
+            let coordinator = OverlayCoordinator(
+                displaysProvider: { [display] },
+                settingsProvider: { settings.load() },
+                motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+                nowProvider: { clock.now() },
+                calendar: cal.calendar
+            )
+            defer { coordinator.stop() }
+            coordinator.onBannerDismissed = { [weak coordinator] in
+                coordinator?.apply(engine.dismissBanner(notificationId: $0.id))
+            }
+
+            clock.current = now
+            let notes = ["첫 메시지", "다음 메시지"].enumerated().map { index, body in
+                DoorayNotification(recId: Int64(index + 1), title: "개발팀", subtitle: nil, body: body,
+                    cleanBody: body, priority: .group, deliveredDate: now.addingTimeInterval(Double(index - 5)),
+                    isTest: false, channelId: "1001")
+            }
+            coordinator.apply(engine.showBatch(notes, bypassFilter: false))
+            let card = try XCTUnwrap(engine.snapshot.cards.first)
+            coordinator.apply(engine.snoozeCard(cardId: card.id, duration: 1800))
+            coordinator.apply(engine.setDisplayMode(.banner))
+
+            switch wakeMode {
+            case .manual:
+                coordinator.apply(engine.wakeSnoozedCard(cardId: card.id))
+            case .all:
+                coordinator.apply(engine.wakeAllSnoozedCards())
+            case .due:
+                clock.current = now.addingTimeInterval(1801)
+                coordinator.apply(engine.wakeDueSnoozedCards())
+            case .mention:
+                let attachment = NotificationAttachment(title: nil, text: "@개발자 확인 요청", titleLink: nil, colorHex: nil)
+                settings.update { $0.mentionKeywords = ["@개발자"] }
+                coordinator.apply(engine.applyAttachment(notificationId: notes[0].id, attachment: attachment).1)
+            }
+
+            XCTAssertEqual(coordinator.activeBannerCount, 1)
+            let banner = try XCTUnwrap(coordinator.activeBannerPanelsForTesting.first)
+            XCTAssertEqual(banner.coalescedMessageCount, 2)
+            XCTAssertTrue(notes.allSatisfy { banner.containsNotification(id: $0.id) })
+            XCTAssertEqual(banner.notification.id, notes[wakeMode == .mention ? 0 : 1].id)
+            if wakeMode == .all {
+                coordinator.apply(engine.dismissVisible())
+            } else {
+                banner.onDismissRequested?(banner)
+            }
+            XCTAssertEqual(coordinator.activeBannerCount, 0)
+
+            coordinator.apply(engine.setDisplayMode(.dedicatedBoard))
+            XCTAssertTrue(engine.snapshot.cards.isEmpty)
+        }
+    }
+
     func testBannerAttachmentLinkRoutesThroughEngineAndUpdatesActiveCount() throws {
         let now = Date(timeIntervalSince1970: 1_796_173_200)
         let clock = FixedClock(now)

@@ -24,6 +24,11 @@ struct Wave4AdaptersTests {
         private let lock = NSLock()
         private var pagesByChannel: [String: DoorayChannelLogsPage] = [:]
         private var fetchCountByChannel: [String: Int] = [:]
+        let snapshot = LockedBox<DoorayThreadChannelsSnapshot?>(nil)
+
+        func fetchThreadChannels(completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void) {
+            completion(snapshot.value)
+        }
 
         func setPage(_ page: DoorayChannelLogsPage?, for channelId: String) {
             lock.lock()
@@ -232,7 +237,8 @@ struct Wave4AdaptersTests {
             clock: clock,
             calendar: StubCalendar(),
             scheduler: scheduler,
-            callbackQueue: nil
+            callbackQueue: nil,
+            initialLowPowerMode: false
         )
         let emitted = LockedArray<DoorayNotification>()
         watcher.onNotifications = { batch in
@@ -251,10 +257,14 @@ struct Wave4AdaptersTests {
             ], hasPrev: true),
             for: "888001"
         )
+        fetcher.snapshot.value = threadWatcherSnapshot("888001", seq: 1, readSeq: 1, at: clock.now())
         watcher.start()
+        defer { watcher.stop() }
+        watcher.flushForTesting()
         watcher.recordChannelTransition(transition, activeChannelId: "888001")
         watcher.flushForTesting()
-        #expect(fetcher.fetchCount(for: "888001") == 1)
+        #expect(fetcher.fetchCount(for: "888001") == 0)
+        fetcher.snapshot.value = DoorayThreadChannelsSnapshot(threads: [])
 
         // Move away from 888001 so it becomes eligible
         watcher.recordChannelTransition(
@@ -264,7 +274,7 @@ struct Wave4AdaptersTests {
         watcher.flushForTesting()
 
         // Empty-body record (like old channelMappingDiscovered) 5s ago MUST NOT suppress a real reply!
-        watcher.recordOSNotificationDelivered(channelId: "888001", title: "글타래", cleanBody: "", deliveredDate: clock.now())
+        watcher.recordOSNotificationDelivered(threadWatcherOSNotification("888001", title: "글타래", body: "", at: clock.now()))
         clock.advance(by: 5.0)
         fetcher.setPage(
             DoorayChannelLogsPage(entries: [
@@ -277,7 +287,7 @@ struct Wave4AdaptersTests {
         // 1. Unread bump WITH matching OS alert during 8s window suppresses WAPI fan-out poll
         watcher.recordUnreadCountIncreased(activeChannelId: "888002")
         watcher.flushForTesting()
-        watcher.recordOSNotificationDelivered(channelId: "888002", title: "Other", cleanBody: "일반방 메시지", deliveredDate: clock.now())
+        watcher.recordOSNotificationDelivered(threadWatcherOSNotification("888002", title: "Other", body: "일반방 메시지", at: clock.now(), recId: 2))
         watcher.flushForTesting()
         scheduler.advance(by: 9.0)
         watcher.flushForTesting()

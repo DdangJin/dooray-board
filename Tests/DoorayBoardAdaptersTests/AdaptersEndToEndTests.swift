@@ -91,7 +91,7 @@ struct AdaptersEndToEndTests {
                 logger: logger,
                 callbackQueue: nil,
                 mentionNormalizer: { DoorayTextNormalizer.normalizeMentions($0) },
-                isBotLike: { NotificationClassifier.isBotLike(title: $0.title, parsedSender: $0.sender) }
+                isBotLike: { NotificationClassifier.isBotLike(title: $0.title, parsedSender: $0.sender, rawBody: $0.cleanBody, isThread: $0.isThread) }
             )
 
             let engine = BoardEngine(

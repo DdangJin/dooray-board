@@ -7,23 +7,8 @@ extension BoardEngine {
         _snapshot.displayMode == .dedicatedBoard ? _snapshot.cards.count : bannerGroupsLocked.count
     }
 
-    func isTitleHiddenLocked(_ title: String, in hiddenTitles: Set<String>) -> Bool {
-        guard !hiddenTitles.isEmpty else { return false }
-        if hiddenTitles.contains(title) { return true }
-        return hiddenTitles.contains { ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: title, targetTitle: $0) }
-    }
-
-    func isChannelMutedLocked(_ title: String, settings: SettingsSnapshot, now: Date) -> Bool {
-        if isTitleHiddenLocked(title, in: settings.hiddenChannelTitles) {
-            return true
-        }
-        guard !settings.mutedUntilByTitle.isEmpty else { return false }
-        for (mutedTitle, until) in settings.mutedUntilByTitle where until > now {
-            if mutedTitle == title || ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: title, targetTitle: mutedTitle) {
-                return true
-            }
-        }
-        return false
+    func isChannelMutedLocked(_ title: String, settings: SettingsSnapshot, now: Date, thread: ThreadIdentity? = nil) -> Bool {
+        settings.isChannelMuted(title, at: now, thread: thread)
     }
 
     func recordFailedSummaryLocked(_ fingerprint: String) {
@@ -40,6 +25,10 @@ extension BoardEngine {
         var copy = notification
         if copy.channelId == nil {
             copy.channelId = lookupChannelIdForTitleLocked(copy.title, settings: settings)
+        }
+        if !copy.isTest, let id = copy.channelId, let thread = confirmedThreads[id], copy.thread != thread {
+            copy.thread = thread
+            copy = reclassifyNotification(copy, rule: settings.mentionRule)
         }
         return copy
     }
@@ -179,50 +168,92 @@ extension BoardEngine {
         }
     }
 
-    private func isMediaEquivalentBody(_ lhs: String, _ rhs: String) -> Bool {
-        if let kind = MediaKind(body: lhs), kind == MediaKind(body: rhs) { return true }
-        func isFile(_ text: String) -> Bool {
-            text.hasPrefix("[파일]") || text.contains("파일을 보냈습니다")
+    private func deliveryIndex(_ item: DoorayNotification, in messages: [DoorayNotification]) -> Int? {
+        var closest: Int?
+        var distance = TimeInterval.infinity
+        for (index, other) in messages.enumerated() where other.matchesDelivery(of: item, within: 5) {
+            if other.id == item.id || (item.recId > 0 && item.recId == other.recId) { return index }
+            let delta = abs(other.deliveredDate.timeIntervalSince(item.deliveredDate))
+            if delta < distance { closest = index; distance = delta }
         }
-        return isFile(lhs) && isFile(rhs)
+        return closest
     }
 
-    private func isThreadDualSourcePair(_ lhs: DoorayNotification, _ rhs: DoorayNotification) -> Bool {
-        guard (lhs.recId == 0) != (rhs.recId == 0) else { return false }
-        guard abs(lhs.deliveredDate.timeIntervalSince(rhs.deliveredDate)) <= 5.0 else { return false }
-        if let sA = lhs.sender?.trimmingCharacters(in: .whitespacesAndNewlines), !sA.isEmpty,
-           let sB = rhs.sender?.trimmingCharacters(in: .whitespacesAndNewlines), !sB.isEmpty,
-           sA != sB {
-            return false
-        }
-        let bA = lhs.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines)
-        let bB = rhs.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines)
-        return bA == bB || isMediaEquivalentBody(bA, bB)
+    private func mergedDelivery(_ existing: DoorayNotification, _ item: DoorayNotification) -> DoorayNotification {
+        DoorayNotification(
+            id: existing.id, recId: max(existing.recId, item.recId), title: existing.title,
+            subtitle: existing.subtitle ?? item.subtitle, body: existing.body,
+            sender: existing.sender ?? item.sender, cleanBody: existing.cleanBody.isEmpty ? item.cleanBody : existing.cleanBody,
+            priority: min(existing.priority, item.priority), deliveredDate: existing.deliveredDate,
+            isTest: existing.isTest, channelId: existing.channelId ?? item.channelId,
+            attachment: existing.attachment ?? item.attachment, repeatCount: max(existing.repeatCount, item.repeatCount),
+            thread: existing.thread ?? item.thread, channelLogId: existing.channelLogId ?? item.channelLogId,
+            channelSeq: existing.channelSeq ?? item.channelSeq
+        )
     }
 
-    private func isDuplicateRecentNotificationLocked(
-        _ candidate: DoorayNotification,
-        existing: DoorayNotification
-    ) -> Bool {
-        if existing.id == candidate.id { return true }
-        if candidate.recId > 0 && existing.recId == candidate.recId { return true }
-        let sameChannel: Bool = {
-            if let chA = candidate.channelId, !chA.isEmpty,
-               let chB = existing.channelId, !chB.isEmpty {
-                return chA == chB
+    // A second source enriches an existing delivery; it must not wake a snooze or replay a sound.
+    public func correlateReply(_ reply: DoorayNotification, with notificationID: UUID) -> [BoardEffect] {
+        lock.lock()
+        defer { lock.unlock() }
+        var effects: [BoardEffect] = []
+        _ = mergeDeliveredLocked(reply, matchedID: notificationID, effects: &effects)
+        return effects
+    }
+
+    func mergeDeliveredLocked(_ item: DoorayNotification, matchedID: UUID? = nil, effects: inout [BoardEffect]) -> Bool {
+        guard !item.isTest else { return false }
+        let recent: Int?
+        if let matchedID {
+            recent = _snapshot.recentNotifications.firstIndex { $0.id == matchedID }
+        } else {
+            recent = deliveryIndex(item, in: _snapshot.recentNotifications)
+        }
+        let identity = matchedID ?? recent.map { _snapshot.recentNotifications[$0].id }
+        var matched = false
+        func merge(_ messages: inout [DoorayNotification]) -> Int? {
+            let index: Int?
+            if let identity { index = messages.firstIndex { $0.id == identity } }
+            else { index = deliveryIndex(item, in: messages) }
+            guard let index else { return nil }
+            matched = true
+            messages[index] = mergedDelivery(messages[index], item)
+            return index
+        }
+        if let recent {
+            _snapshot.recentNotifications[recent] = mergedDelivery(_snapshot.recentNotifications[recent], item)
+        }
+        if let index = merge(&bannerNotifications) { effects.append(.updateBanner(bannerNotifications[index])) }
+        if matchedID != nil {
+            if merge(&pausedArrivals) != nil { updatePausedCatchUpSnapshotLocked() }
+        } else if let index = deliveryIndex(item, in: pausedArrivals) {
+            let queued = pausedArrivals[index]
+            if queued.id == item.id && !settingsStore.load().isEffectivelyPaused(at: clock.now(), calendar: calendar.calendar) {
+                pausedArrivals.remove(at: index)
+            } else {
+                _ = merge(&pausedArrivals)
             }
-            return ChannelTitleMatcher.titlesMatch(candidate.title, existing.title)
-        }()
-        guard sameChannel else { return false }
-        if isThreadDualSourcePair(candidate, existing) {
-            return true
+            updatePausedCatchUpSnapshotLocked()
         }
-        if let chA = candidate.channelId, !chA.isEmpty, chA == existing.channelId,
-           abs(candidate.deliveredDate.timeIntervalSince(existing.deliveredDate)) <= 5.0,
-           candidate.cleanBody == existing.cleanBody {
-            return true
+        for index in _snapshot.snoozedCards.indices {
+            _ = merge(&_snapshot.snoozedCards[index].card.messages)
         }
-        return false
+        for index in _snapshot.cards.indices {
+            let before = _snapshot.cards[index]
+            if merge(&_snapshot.cards[index].messages) != nil {
+                if CardSummaryPolicy.fingerprint(for: before) != CardSummaryPolicy.fingerprint(for: _snapshot.cards[index]) {
+                    cancelInFlightSummaryIfNeededLocked(for: before, to: &effects)
+                    _snapshot.cards[index].isSummarizing = false
+                }
+                let settings = settingsStore.load()
+                if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
+                    syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
+                    effects.append(.renderBoard(_snapshot))
+                }
+                break
+            }
+        }
+        return matched
     }
 
     func recordRecentNotificationLocked(_ notification: DoorayNotification, insertAtFront: Bool) {
@@ -230,29 +261,8 @@ extension BoardEngine {
         if copy.attachment == nil, let cachedAtt = attachmentCache[copy.id] {
             copy.attachment = cachedAtt
         }
-        if let idx = _snapshot.recentNotifications.firstIndex(where: { existing in
-            isDuplicateRecentNotificationLocked(copy, existing: existing)
-        }) {
-            let existing = _snapshot.recentNotifications[idx]
-            let mergedRecId = max(copy.recId, existing.recId)
-            let mergedAtt = copy.attachment ?? existing.attachment
-            let mergedChId = copy.channelId ?? existing.channelId
-            let mergedSender = copy.sender ?? existing.sender
-            copy = DoorayNotification(
-                id: copy.id,
-                recId: mergedRecId,
-                title: copy.title,
-                subtitle: copy.subtitle ?? existing.subtitle,
-                body: copy.body,
-                sender: mergedSender,
-                cleanBody: copy.cleanBody.count >= existing.cleanBody.count ? copy.cleanBody : existing.cleanBody,
-                priority: min(copy.priority, existing.priority),
-                deliveredDate: max(copy.deliveredDate, existing.deliveredDate),
-                isTest: copy.isTest && existing.isTest,
-                channelId: mergedChId,
-                attachment: mergedAtt,
-                repeatCount: max(copy.repeatCount, existing.repeatCount)
-            )
+        if let idx = deliveryIndex(copy, in: _snapshot.recentNotifications) {
+            copy = mergedDelivery(_snapshot.recentNotifications[idx], copy)
             if insertAtFront {
                 _snapshot.recentNotifications.remove(at: idx)
                 _snapshot.recentNotifications.insert(copy, at: 0)
@@ -278,8 +288,8 @@ extension BoardEngine {
         let now = clock.now()
         // Filter existing snapshot entries when muted room or muted keywords changed in Settings
         _snapshot.recentNotifications.removeAll { item in
-            if isChannelMutedLocked(item.title, settings: settings, now: now) { return true }
-            let isVIP = settings.isVIPChannel(title: item.title)
+            if isChannelMutedLocked(item.title, settings: settings, now: now, thread: item.thread) { return true }
+            let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
             if isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP) { return true }
             return false
         }
@@ -289,25 +299,8 @@ extension BoardEngine {
 
         for raw in fallbackCandidates {
             var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
-            if let dupIdx = _snapshot.recentNotifications.firstIndex(where: { isDuplicateRecentNotificationLocked(item, existing: $0) }) {
-                let existing = _snapshot.recentNotifications[dupIdx]
-                if existing.recId == 0 && item.recId > 0 {
-                    _snapshot.recentNotifications[dupIdx] = DoorayNotification(
-                        id: existing.id,
-                        recId: item.recId,
-                        title: existing.title,
-                        subtitle: existing.subtitle ?? item.subtitle,
-                        body: existing.body,
-                        sender: existing.sender ?? item.sender,
-                        cleanBody: existing.cleanBody.isEmpty ? item.cleanBody : existing.cleanBody,
-                        priority: min(existing.priority, item.priority),
-                        deliveredDate: max(existing.deliveredDate, item.deliveredDate),
-                        isTest: existing.isTest && item.isTest,
-                        channelId: existing.channelId ?? item.channelId,
-                        attachment: existing.attachment ?? item.attachment,
-                        repeatCount: max(existing.repeatCount, item.repeatCount)
-                    )
-                }
+            if let dupIdx = deliveryIndex(item, in: _snapshot.recentNotifications) {
+                _snapshot.recentNotifications[dupIdx] = mergedDelivery(_snapshot.recentNotifications[dupIdx], item)
                 continue
             }
             let isFull = _snapshot.recentNotifications.count >= maxRecentNotifications
@@ -322,8 +315,8 @@ extension BoardEngine {
                 item.attachment = cachedAtt
             }
             item = reclassifyNotification(item, rule: settings.mentionRule)
-            if isChannelMutedLocked(item.title, settings: settings, now: now) { continue }
-            let isVIP = settings.isVIPChannel(title: item.title)
+            if isChannelMutedLocked(item.title, settings: settings, now: now, thread: item.thread) { continue }
+            let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
             if isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP) { continue }
             if !isVIP && !settings.filterMode.allows(item.priority) { continue }
 
@@ -360,7 +353,7 @@ extension BoardEngine {
     func grantReplayGraceLocked(for notifications: [DoorayNotification]) {
         let now = clock.now()
         for item in notifications {
-            if let idx = findCardIndexLocked(channelId: item.channelId, title: item.title) {
+            if let idx = findCardIndexLocked(item) {
                 autoExpireGraceByCardId[_snapshot.cards[idx].id] = now
             }
         }
@@ -426,7 +419,7 @@ extension BoardEngine {
         }
         let settings = settingsStore.load()
         let p1OrVIP = pausedArrivals.filter {
-            $0.priority.isHighPriority || settings.isVIPChannel(title: $0.title)
+            $0.priority.isHighPriority || settings.isVIPChannel(title: $0.title, thread: $0.thread)
         }.count
         var roomCounts: [String: Int] = [:]
         var roomOrder: [String] = []
@@ -476,7 +469,9 @@ extension BoardEngine {
     }
 
     func recordMutedCardForUndoLocked(_ card: ChannelCard) {
-        mutedCardRestoreBuffer.removeAll { ChannelTitleMatcher.titlesMatch($0.title, card.title) }
+        if let message = card.messages.first {
+            mutedCardRestoreBuffer.removeAll { $0.isSameConversation(as: message) }
+        }
         mutedCardRestoreBuffer.insert(card, at: 0)
         if mutedCardRestoreBuffer.count > 10 {
             mutedCardRestoreBuffer = Array(mutedCardRestoreBuffer.prefix(10))
@@ -484,13 +479,15 @@ extension BoardEngine {
     }
 
     func restoreMutedCardsFromBufferLocked(matchingTitle title: String, to effects: inout [BoardEffect]) -> Bool {
+        let current = settingsStore.load()
+        let now = clock.now()
         let matching = mutedCardRestoreBuffer.filter {
-            ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: $0.title, targetTitle: title)
+            !current.isChannelMuted($0.title, at: now, thread: $0.thread) &&
+            ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: $0.title, targetTitle: title, thread: $0.thread)
         }
         guard !matching.isEmpty else { return false }
-        mutedCardRestoreBuffer.removeAll {
-            ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: $0.title, targetTitle: title)
-        }
+        let ids = Set(matching.map(\.id))
+        mutedCardRestoreBuffer.removeAll { ids.contains($0.id) }
         var restoredId: UUID?
         for card in matching.reversed() {
             restoredId = mergeRestoredOrWokenCardLocked(card, to: &effects)
@@ -526,18 +523,8 @@ extension BoardEngine {
         }
     }
 
-    func findCardIndexLocked(channelId: String?, title: String) -> Int? {
-        if let chId = channelId, !chId.isEmpty {
-            if let idx = _snapshot.cards.firstIndex(where: { $0.channelId == chId }) {
-                return idx
-            }
-        }
-        return _snapshot.cards.firstIndex(where: {
-            ChannelTitleMatcher.titlesMatch($0.title, title)
-                && ($0.channelId == nil || $0.channelId?.isEmpty == true
-                    || channelId == nil || channelId?.isEmpty == true
-                    || $0.channelId == channelId)
-        })
+    func findCardIndexLocked(_ item: DoorayNotification) -> Int? {
+        _snapshot.cards.firstIndex { $0.isSameConversation(as: item) }
     }
 
     func upsertBoardNotificationLocked(
@@ -546,43 +533,17 @@ extension BoardEngine {
         isVIP: Bool = false,
         effects: inout [BoardEffect]
     ) -> (cardId: UUID, messageCount: Int, wasCoalesced: Bool) {
-        if let existingIdx = findCardIndexLocked(channelId: notification.channelId, title: notification.title) {
+        if let existingIdx = findCardIndexLocked(notification) {
             let beforeCard = _snapshot.cards[existingIdx]
             let beforeFP = CardSummaryPolicy.fingerprint(for: beforeCard)
             var incoming = notification
             var didCoalesce = false
-            if let dupIdx = _snapshot.cards[existingIdx].messages.firstIndex(where: {
-                $0.id == incoming.id
-                    || (incoming.recId > 0 && $0.recId == incoming.recId)
-                    || isThreadDualSourcePair($0, incoming)
-            }) {
-                let prev = _snapshot.cards[existingIdx].messages[dupIdx]
-                let mergedRecId = max(incoming.recId, prev.recId)
-                let mergedAtt = incoming.attachment ?? prev.attachment
-                let mergedChId = incoming.channelId ?? prev.channelId
-                let mergedSender = incoming.sender ?? prev.sender
-                var mergedPrio = min(incoming.priority, prev.priority)
-                if mergedPrio != .mention, let att = mergedAtt {
-                    let combined = [att.title ?? "", att.text ?? "", att.extraSearchableText ?? ""].joined(separator: "\n")
-                    if NotificationClassifier.containsMentionKeyword(in: combined, rule: rule) {
-                        mergedPrio = .mention
-                    }
+            if let dupIdx = deliveryIndex(incoming, in: beforeCard.messages) {
+                incoming = mergedDelivery(beforeCard.messages[dupIdx], incoming)
+                if let att = incoming.attachment {
+                    let combined = [att.title, att.text, att.extraSearchableText].compactMap { $0 }.joined(separator: "\n")
+                    if NotificationClassifier.containsMentionKeyword(in: combined, rule: rule) { incoming.priority = .mention }
                 }
-                incoming = DoorayNotification(
-                    id: incoming.id,
-                    recId: mergedRecId,
-                    title: incoming.title,
-                    subtitle: incoming.subtitle ?? prev.subtitle,
-                    body: incoming.body.count >= prev.body.count ? incoming.body : prev.body,
-                    sender: mergedSender,
-                    cleanBody: incoming.cleanBody.count >= prev.cleanBody.count ? incoming.cleanBody : prev.cleanBody,
-                    priority: mergedPrio,
-                    deliveredDate: max(incoming.deliveredDate, prev.deliveredDate),
-                    isTest: incoming.isTest && prev.isTest,
-                    channelId: mergedChId,
-                    attachment: mergedAtt,
-                    repeatCount: max(incoming.repeatCount, prev.repeatCount)
-                )
                 _snapshot.cards[existingIdx].messages[dupIdx] = incoming
             } else if incoming.priority == .bot,
                       let burstIdx = _snapshot.cards[existingIdx].messages.firstIndex(where: { existing in
@@ -606,7 +567,8 @@ extension BoardEngine {
                     isTest: folded.isTest && incoming.isTest,
                     channelId: folded.channelId ?? incoming.channelId,
                     attachment: folded.attachment ?? incoming.attachment,
-                    repeatCount: newRepeatCount
+                    repeatCount: newRepeatCount, thread: incoming.thread ?? folded.thread,
+                    channelLogId: incoming.channelLogId, channelSeq: incoming.channelSeq
                 )
                 _snapshot.cards[existingIdx].messages[burstIdx] = folded
             } else {
@@ -720,20 +682,14 @@ extension BoardEngine {
         return group
     }
 
-    func wakeMatchingSnoozedCardIfNeededLocked(channelId: String?, title: String, mergeIntoBoard: Bool = true, to effects: inout [BoardEffect]) -> Bool {
+    func wakeMatchingSnoozedCardIfNeededLocked(_ item: DoorayNotification, mergeIntoBoard: Bool = true, to effects: inout [BoardEffect]) -> Bool {
         var wokeAny = false
-        while let idx = _snapshot.snoozedCards.firstIndex(where: { entry in
-            if let chId = channelId, !chId.isEmpty,
-               let entryChId = entry.card.channelId, !entryChId.isEmpty {
-                return entryChId == chId
-            }
-            return (entry.card.channelId == nil || entry.card.channelId?.isEmpty == true
-                    || channelId == nil || channelId?.isEmpty == true)
-                && ChannelTitleMatcher.titlesMatch(entry.card.title, title)
-        }) {
+        while let idx = _snapshot.snoozedCards.firstIndex(where: { $0.card.isSameConversation(as: item) }) {
             let entry = _snapshot.snoozedCards.remove(at: idx)
             if mergeIntoBoard {
                 _ = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
+            } else {
+                restoreBannerGroupLocked(entry.card, preferredID: nil, to: &effects)
             }
             wokeAny = true
             logger?.log("[board] auto-woke snoozed room '\(entry.card.title)' on new message")
@@ -749,19 +705,8 @@ extension BoardEngine {
         target.isPinned = target.isPinned || source.isPinned
         target.isVIP = target.isVIP || source.isVIP
         for var msg in source.messages {
-            if let existingIdx = target.messages.firstIndex(where: {
-                $0.id == msg.id || (msg.recId > 0 && $0.recId == msg.recId)
-            }) {
-                if target.messages[existingIdx].attachment == nil, let att = msg.attachment {
-                    target.messages[existingIdx].attachment = att
-                }
-                if target.messages[existingIdx].channelId == nil, let chId = msg.channelId, !chId.isEmpty {
-                    target.messages[existingIdx].channelId = chId
-                }
-                if target.messages[existingIdx].priority != .mention && msg.priority == .mention {
-                    target.messages[existingIdx].priority = .mention
-                }
-                target.messages[existingIdx].repeatCount = max(target.messages[existingIdx].repeatCount, msg.repeatCount)
+            if let existingIdx = deliveryIndex(msg, in: target.messages) {
+                target.messages[existingIdx] = mergedDelivery(target.messages[existingIdx], msg)
             } else {
                 if msg.channelId == nil, let chId = target.channelId, !chId.isEmpty {
                     msg.channelId = chId
@@ -827,9 +772,9 @@ extension BoardEngine {
     func mergeRestoredOrWokenCardLocked(_ card: ChannelCard, to effects: inout [BoardEffect]) -> UUID {
         let now = clock.now()
         var syncedCard = card
-        syncedCard.isVIP = settingsStore.load().isVIPChannel(title: card.title)
+        syncedCard.isVIP = settingsStore.load().isVIPChannel(title: card.title, thread: card.thread)
         let resultId: UUID
-        if let existingIdx = findCardIndexLocked(channelId: card.channelId, title: card.title) {
+        if let message = card.messages.first, let existingIdx = findCardIndexLocked(message) {
             let before = _snapshot.cards[existingIdx]
             cancelInFlightSummaryIfNeededLocked(for: before, to: &effects)
             cancelInFlightSummaryIfNeededLocked(for: syncedCard, to: &effects)
@@ -847,8 +792,8 @@ extension BoardEngine {
     func mergeCardsWithSameChannelIdLocked(to effects: inout [BoardEffect]) {
         var merged: [ChannelCard] = []
         for card in _snapshot.cards {
-            if let chId = card.channelId, !chId.isEmpty,
-               let existingIdx = merged.firstIndex(where: { $0.channelId == chId }) {
+            if let message = card.messages.first,
+               let existingIdx = merged.firstIndex(where: { $0.isSameConversation(as: message) }) {
                 cancelInFlightSummaryIfNeededLocked(for: merged[existingIdx], to: &effects)
                 cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
                 mergeCardData(into: &merged[existingIdx], from: card, updateTitleFromLatest: true)
@@ -899,7 +844,7 @@ extension BoardEngine {
             title: updated.title,
             rawBody: updated.cleanBody,
             parsedSender: updated.sender,
-            rule: rule
+            rule: rule, isThread: updated.isThread
         )
         if let att = updated.attachment, prio != .mention {
             let combined = [att.title ?? "", att.text ?? "", att.extraSearchableText ?? ""].joined(separator: "\n")

@@ -118,10 +118,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
         var recentNotifications: [DoorayNotification] = []
         var onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
         var onThreadRead: (@Sendable (_ channelId: String, _ knownTitles: Set<String>) -> Void)?
+        var onThreadReadThrough: (@Sendable (String, Int64) -> Void)?
+        var onThreadsConfirmed: (@Sendable ([ThreadIdentity]) -> Void)?
+        var onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)?
         var transitions: [ChannelTransitionRecord] = []
         var unreadIncreaseCalls = 0
         var overviewUnreadDecreaseCalls = 0
-        var deliveredOSNotifications: [(String?, String, String, Date)] = []
+        var deliveredOSNotifications: [DoorayNotification] = []
         var readChannelIds: [String] = []
         var sleepingStates: [Bool] = []
         var lowPowerStates: [Bool] = []
@@ -145,8 +148,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
         func recordThreadsOverviewUnreadDecreased() {
             overviewUnreadDecreaseCalls += 1
         }
-        func recordOSNotificationDelivered(channelId: String?, title: String, cleanBody: String, deliveredDate: Date) {
-            deliveredOSNotifications.append((channelId, title, cleanBody, deliveredDate))
+        func recordOSNotificationDelivered(_ notification: DoorayNotification) {
+            deliveredOSNotifications.append(notification)
         }
         func recordChannelRead(channelId: String) {
             readChannelIds.append(channelId)
@@ -1232,40 +1235,158 @@ final class AppSessionCoordinatorTests: XCTestCase {
             body: "일반 DM",
             deliveredDate: h.clock.now(),
             isTest: false,
-            channelId: "ch-dm",
-            rule: h.settings.load().mentionRule
+            rule: h.settings.load().mentionRule,
+            explicitSender: "이디자인"
         )
+        h.readSyncWatcher.titleToChannelId[osNotif.title] = "ch-dm"
         h.coordinator.handleWatcherEvent(.notifications([osNotif]))
-        XCTAssertEqual(h.threadReplyWatcher.deliveredOSNotifications.count, 1)
+        var resolvedOSNotification = osNotif
+        resolvedOSNotification.channelId = "ch-dm"
+        XCTAssertEqual(h.threadReplyWatcher.deliveredOSNotifications, [resolvedOSNotification])
 
-        let threadReply = NotificationClassifier.makeNotification(
+        let thread = ThreadIdentity(channelId: "44830001", parentChannelId: "32520001", parentRoom: "Monitor Alerts", topic: "메모리 오류")
+        let title = "Monitor Alerts | 메모리 오류"
+        let reply5 = NotificationClassifier.makeNotification(
             recId: 0,
-            title: "Monitor Alerts | 메모리 오류",
+            title: title,
             subtitle: nil,
             body: "박리드: RE: 정상 확인되었습니다",
             deliveredDate: h.clock.now().addingTimeInterval(2),
             isTest: false,
-            channelId: "44830001",
+            channelId: thread.channelId,
+            rule: h.settings.load().mentionRule,
+            thread: thread,
+            channelLogId: "log-5",
+            channelSeq: 5
+        )
+        let reply6 = NotificationClassifier.makeNotification(
+            recId: 0,
+            title: title,
+            subtitle: nil,
+            body: "박리드: 추가 조사 중입니다",
+            deliveredDate: h.clock.now().addingTimeInterval(3),
+            isTest: false,
+            channelId: thread.channelId,
+            rule: h.settings.load().mentionRule,
+            thread: thread,
+            channelLogId: "log-6",
+            channelSeq: 6
+        )
+        let unknownSeq = NotificationClassifier.makeNotification(
+            recId: 501,
+            title: title,
+            subtitle: nil,
+            body: "박리드: 운영 담당자에게도 알렸습니다",
+            deliveredDate: h.clock.now(),
+            isTest: false,
+            channelId: thread.channelId,
             rule: h.settings.load().mentionRule
         )
-        h.threadReplyWatcher.onNotifications?([threadReply])
-
-        let mainRunLoopDrain = expectation(description: "thread reply dispatched to main actor")
-        DispatchQueue.main.async {
-            mainRunLoopDrain.fulfill()
+        h.coordinator.handleWatcherEvent(.notifications([unknownSeq]))
+        let engine = h.engine
+        var confirmedBeforeFirstReply: Bool?
+        var partialReadBeforeNewReply: Bool?
+        h.coordinator.onMaintenanceScheduleNeedsUpdate = {
+            let messages = engine.snapshot.cards.first { $0.channelId == thread.channelId }?.messages ?? []
+            if confirmedBeforeFirstReply == nil, messages.contains(where: { $0.id == reply5.id }) {
+                confirmedBeforeFirstReply = messages.first { $0.id == unknownSeq.id }?.thread == thread
+            }
+            if partialReadBeforeNewReply == nil, messages.contains(where: { $0.id == reply6.id }) {
+                partialReadBeforeNewReply = !messages.contains { $0.id == reply5.id }
+            }
         }
-        wait(for: [mainRunLoopDrain], timeout: 1.0)
-
-        XCTAssertTrue(h.engine.snapshot.cards.contains(where: { $0.channelId == "44830001" && $0.highestPriority == .group }))
-
-        // Remote read synced from DoorayThreadReplyWatcher auto-dismisses the thread card
-        h.threadReplyWatcher.onThreadRead?("44830001", ["Monitor Alerts | 메모리 오류"])
-        let readDrain = expectation(description: "thread remote read dispatched to main actor")
-        DispatchQueue.main.async {
-            readDrain.fulfill()
+        let watcher = h.threadReplyWatcher
+        let drain = expectation(description: "thread confirmation, reads, and replies arrive on main in order")
+        DispatchQueue.global().async {
+            watcher.onThreadsConfirmed?([thread])
+            watcher.onNotifications?([reply5])
+            watcher.onThreadReadThrough?(thread.channelId, 5)
+            watcher.onNotifications?([reply6])
+            DispatchQueue.main.async { drain.fulfill() }
         }
-        wait(for: [readDrain], timeout: 1.0)
-        XCTAssertFalse(h.engine.snapshot.cards.contains(where: { $0.channelId == "44830001" }))
+        wait(for: [drain], timeout: 1.0)
+
+        XCTAssertEqual(confirmedBeforeFirstReply, true)
+        XCTAssertEqual(partialReadBeforeNewReply, true)
+        let threadCard = engine.snapshot.cards.first { $0.channelId == thread.channelId }
+        XCTAssertEqual(threadCard?.highestPriority, .group)
+        XCTAssertEqual(threadCard?.messages.first { $0.id == unknownSeq.id }?.thread, thread)
+        XCTAssertEqual(Set(threadCard?.messages.map(\.id) ?? []), [unknownSeq.id, reply6.id])
+        XCTAssertTrue(h.readSyncWatcher.recordedSimulatedReads.isEmpty)
+
+        var correlated = unknownSeq
+        correlated.channelSeq = 5
+        correlated.channelLogId = "matched"
+        correlated.thread = thread
+        watcher.onDeliveryMatched?(correlated, unknownSeq.id)
+        watcher.onThreadReadThrough?(thread.channelId, 5)
+        XCTAssertEqual(h.engine.snapshot.cards.first { $0.channelId == thread.channelId }?.messages.map(\.id), [reply6.id])
+
+        watcher.onThreadRead?(thread.channelId, [title])
+        XCTAssertFalse(h.engine.snapshot.cards.contains(where: { $0.channelId == thread.channelId }))
+        XCTAssertEqual(h.readSyncWatcher.recordedSimulatedReads, [thread.channelId])
+    }
+
+    func testRecentHistoryKeepsDistinctSendersAndMessagesButMergesMatchingDeliveries() {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        let thread = ThreadIdentity(channelId: "thread-1", parentRoom: "개발팀", topic: "운영")
+        func os(_ id: Int64, _ sender: String, _ body: String, channelId: String = "thread-1") -> DoorayNotification {
+            NotificationClassifier.makeNotification(
+                recId: id,
+                title: "개발팀 | 운영",
+                subtitle: nil,
+                body: body,
+                deliveredDate: h.clock.now(),
+                isTest: false,
+                channelId: channelId,
+                rule: MentionRule(),
+                explicitSender: sender
+            )
+        }
+        func server(_ seq: Int64, _ sender: String, _ body: String) -> DoorayNotification {
+            NotificationClassifier.makeNotification(
+                recId: 0,
+                title: "개발팀 | 운영",
+                subtitle: nil,
+                body: body,
+                deliveredDate: h.clock.now().addingTimeInterval(1),
+                isTest: false,
+                channelId: thread.channelId,
+                rule: MentionRule(),
+                explicitSender: sender,
+                thread: thread,
+                channelLogId: "log-\(seq)",
+                channelSeq: seq
+            )
+        }
+        let check = os(1, "개발자A", "확인")
+        let yes = os(2, "개발자A", "네")
+        let media = os(3, "개발자A", "사진을 보냈습니다.")
+        let otherRoom = os(4, "개발자A", "배포 결과를 다시 확인했습니다", channelId: "regular-room")
+        h.watcher.recentNotifications = [check, yes, media, otherRoom]
+        h.threadReplyWatcher.recentNotifications = [
+            server(1, "개발자A", "확인 부탁드립니다"),
+            server(2, "개발자B", "네"),
+            server(3, "개발자A", "[사진]"),
+            server(4, "개발자A", "배포 결과를 다시 확인했습니다")
+        ]
+
+        let recent = h.coordinator.recentNotificationMenuItems()
+        XCTAssertEqual(recent.count, 7)
+        XCTAssertEqual(Set(recent.filter { $0.snippet == "네" }.compactMap(\.sender)), ["개발자A", "개발자B"])
+        XCTAssertEqual(recent.filter { $0.snippet == "배포 결과를 다시 확인했습니다" }.count, 2)
+        XCTAssertEqual(recent.first { $0.id == media.id }?.thread, thread)
+        XCTAssertEqual(h.coordinator.recentNotificationMenuItems().map(\.id), recent.map(\.id))
+
+        let live = makeHarness()
+        defer { live.overlay.stop() }
+        live.coordinator.wire()
+        live.threadReplyWatcher.onNotifications?([server(8, "개발자A", "네")])
+        live.coordinator.handleWatcherEvent(.notifications([yes]))
+        XCTAssertEqual(live.threadReplyWatcher.deliveredOSNotifications.last?.channelSeq, 8)
+        live.threadReplyWatcher.onNotifications?([server(9, "개발자A", "네")])
+        XCTAssertEqual(Set(live.engine.snapshot.recentNotifications.compactMap(\.channelSeq)), [8, 9])
     }
 
     func testPauseTransitionWakesDueSnoozedCardsImmediately() {
@@ -1524,7 +1645,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
             isTest: false,
             channelId: "thread-9001",
             rule: MentionRule(),
-            explicitSender: "박리드"
+            explicitSender: "박리드",
+            thread: ThreadIdentity(channelId: "thread-9001", parentRoom: "[팀] 서비스 배포", topic: "repo 서버 반영 확인")
         )
         h.watcher.recentNotifications = [osOld]
         h.threadReplyWatcher.recentNotifications = [threadNew]

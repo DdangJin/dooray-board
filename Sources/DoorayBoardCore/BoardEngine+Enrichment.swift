@@ -38,70 +38,108 @@ extension BoardEngine {
 
         guard !channelId.isEmpty else { return ([], []) }
 
+        return reconcileChannelsLocked(mapping: (title, channelId))
+    }
+
+    @discardableResult
+    public func confirmThreads(_ threads: [ThreadIdentity]) -> [BoardEffect] {
+        lock.lock()
+        defer { lock.unlock() }
+        var changed = false
+        for thread in threads where !thread.channelId.isEmpty && confirmedThreads[thread.channelId] != thread {
+            changed = true
+            confirmedThreads[thread.channelId] = thread
+            confirmedThreadOrder.removeAll { $0 == thread.channelId }
+            confirmedThreadOrder.append(thread.channelId)
+            if confirmedThreadOrder.count > 500 {
+                confirmedThreads.removeValue(forKey: confirmedThreadOrder.removeFirst())
+            }
+        }
+        return changed ? reconcileChannelsLocked(mapping: nil).effects : []
+    }
+
+    private func reconcileChannelsLocked(mapping: (title: String, id: String)?) -> (backfilled: [DoorayNotification], effects: [BoardEffect]) {
+        let settings = settingsStore.load()
+        let now = clock.now()
         var backfilled: [DoorayNotification] = []
-        var boardUpdated = false
-
-        for i in _snapshot.cards.indices where !_snapshot.cards[i].containsOnlyTest {
-            if _snapshot.cards[i].channelId == nil && ChannelTitleMatcher.titlesMatch(_snapshot.cards[i].title, title) {
-                _snapshot.cards[i].channelId = channelId
-                for j in _snapshot.cards[i].messages.indices where _snapshot.cards[i].messages[j].channelId == nil {
-                    _snapshot.cards[i].messages[j].channelId = channelId
-                    backfilled.append(_snapshot.cards[i].messages[j])
-                }
-                boardUpdated = true
-            }
-        }
-
-        for i in _snapshot.snoozedCards.indices where !_snapshot.snoozedCards[i].card.containsOnlyTest {
-            if _snapshot.snoozedCards[i].card.channelId == nil && ChannelTitleMatcher.titlesMatch(_snapshot.snoozedCards[i].card.title, title) {
-                _snapshot.snoozedCards[i].card.channelId = channelId
-                for j in _snapshot.snoozedCards[i].card.messages.indices where _snapshot.snoozedCards[i].card.messages[j].channelId == nil {
-                    _snapshot.snoozedCards[i].card.messages[j].channelId = channelId
-                    backfilled.append(_snapshot.snoozedCards[i].card.messages[j])
-                }
-            }
-        }
-
-        for i in bannerNotifications.indices where !bannerNotifications[i].isTest {
-            if bannerNotifications[i].channelId == nil && ChannelTitleMatcher.titlesMatch(bannerNotifications[i].title, title) {
-                bannerNotifications[i].channelId = channelId
-                backfilled.append(bannerNotifications[i])
-            }
-        }
-
-        for rIdx in _snapshot.recentNotifications.indices where !_snapshot.recentNotifications[rIdx].isTest {
-            if _snapshot.recentNotifications[rIdx].channelId == nil
-                && ChannelTitleMatcher.titlesMatch(_snapshot.recentNotifications[rIdx].title, title) {
-                _snapshot.recentNotifications[rIdx].channelId = channelId
-            }
-        }
-
-        for dIdx in _snapshot.dismissedHistory.indices where !_snapshot.dismissedHistory[dIdx].containsOnlyTest {
-            if _snapshot.dismissedHistory[dIdx].channelId == nil
-                && ChannelTitleMatcher.titlesMatch(_snapshot.dismissedHistory[dIdx].title, title) {
-                _snapshot.dismissedHistory[dIdx].channelId = channelId
-                for j in _snapshot.dismissedHistory[dIdx].messages.indices where _snapshot.dismissedHistory[dIdx].messages[j].channelId == nil {
-                    _snapshot.dismissedHistory[dIdx].messages[j].channelId = channelId
-                }
-            }
-        }
-
         var effects: [BoardEffect] = []
-        if boardUpdated {
-            mergeCardsWithSameChannelIdLocked(to: &effects)
-            sortAndCapCardsLocked(effects: &effects)
-            _snapshot.highlightedCardId = nil
-            _snapshot.pulseHighPriority = false
-            effects.append(.notifyActiveCountChanged(visibleCountLocked))
-            let settings = settingsStore.load()
-            if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
-                syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
-                effects.append(.renderBoard(_snapshot))
+        var changed = false
+        var changedBanners = Set<UUID>()
+        func muted(_ message: DoorayNotification) -> Bool {
+            !message.isTest && settings.isChannelMuted(message.title, at: now, thread: message.thread)
+        }
+        func update(_ message: inout DoorayNotification, enrich: Bool = false) -> Bool {
+            guard !message.isTest else { return false }
+            var mapped = false
+            if message.channelId == nil, let mapping, ChannelTitleMatcher.titlesMatch(message.title, mapping.title) {
+                message.channelId = mapping.id
+                mapped = true
+            }
+            guard let id = message.channelId else { return false }
+            if let thread = confirmedThreads[id], thread != message.thread {
+                message.thread = thread
+                message = reclassifyNotification(message, rule: settings.mentionRule)
+            } else if !mapped { return false }
+            if mapped && enrich && !muted(message) { backfilled.append(message) }
+            changed = true
+            return true
+        }
+        func updateCard(_ card: inout ChannelCard, enrich: Bool = false) -> Bool {
+            var updated = false
+            for i in card.messages.indices {
+                if update(&card.messages[i], enrich: enrich) { updated = true }
+            }
+            guard updated, let latest = card.messages.first else { return false }
+            card.channelId = latest.channelId ?? card.channelId
+            card.isVIP = settings.isVIPChannel(title: card.title, thread: latest.thread)
+            card.summaryText = nil
+            card.summaryActionTag = nil
+            card.isSummarizing = false
+            return muted(latest)
+        }
+        for i in mutedCardRestoreBuffer.indices { _ = updateCard(&mutedCardRestoreBuffer[i]) }
+        for i in _snapshot.dismissedHistory.indices.reversed() {
+            if updateCard(&_snapshot.dismissedHistory[i]) { _snapshot.dismissedHistory.remove(at: i) }
+        }
+        for i in _snapshot.cards.indices.reversed() {
+            let old = _snapshot.cards[i]
+            let remove = updateCard(&_snapshot.cards[i], enrich: true)
+            if old != _snapshot.cards[i] { cancelInFlightSummaryIfNeededLocked(for: old, to: &effects) }
+            if remove {
+                recordMutedCardForUndoLocked(_snapshot.cards.remove(at: i))
+                autoExpireGraceByCardId.removeValue(forKey: old.id)
             }
         }
-
-        for item in backfilled where NotificationClassifier.shouldEnrich(item) {
-            effects.append(.requestAttachmentEnrichment(notification: item, channelId: channelId))
+        let before = _snapshot.snoozedCards.count
+        for i in _snapshot.snoozedCards.indices.reversed() {
+            if updateCard(&_snapshot.snoozedCards[i].card, enrich: true) { _snapshot.snoozedCards.remove(at: i) }
+        }
+        if before != _snapshot.snoozedCards.count { effects.append(.scheduleNextSnoozeWake(at: rescheduleSnoozeWakeLocked())) }
+        for i in bannerNotifications.indices.reversed() where update(&bannerNotifications[i], enrich: true) {
+            if muted(bannerNotifications[i]) { effects.append(.dismissBanner(bannerNotifications.remove(at: i).id)) }
+            else { changedBanners.insert(bannerNotifications[i].id) }
+        }
+        for i in _snapshot.recentNotifications.indices.reversed() where update(&_snapshot.recentNotifications[i]) {
+            if muted(_snapshot.recentNotifications[i]) { _snapshot.recentNotifications.remove(at: i) }
+        }
+        for i in pausedArrivals.indices.reversed() where update(&pausedArrivals[i]) {
+            if muted(pausedArrivals[i]) { pausedArrivals.remove(at: i) }
+        }
+        for (id, var item) in pendingFilteredForEnrichment where update(&item) {
+            if muted(item) {
+                pendingFilteredForEnrichment.removeValue(forKey: id)
+                pendingFilteredOrder.removeAll { $0 == id }
+            } else { pendingFilteredForEnrichment[id] = item }
+        }
+        guard changed else { return ([], []) }
+        updatePausedCatchUpSnapshotLocked()
+        mergeCardsWithSameChannelIdLocked(to: &effects)
+        effects += applyFilterChangesLocked()
+        for item in bannerNotifications where changedBanners.contains(item.id) { effects.append(.updateBanner(item)) }
+        if let mapping {
+            for item in backfilled where NotificationClassifier.shouldEnrich(item) {
+                effects.append(.requestAttachmentEnrichment(notification: item, channelId: mapping.id))
+            }
         }
         return (backfilled, effects)
     }
@@ -140,7 +178,7 @@ extension BoardEngine {
                 let updatedMsg = _snapshot.cards[cIdx].messages[mIdx]
                 let cardId = _snapshot.cards[cIdx].id
                 var effects: [BoardEffect] = []
-                let cardIsVIP = _snapshot.cards[cIdx].isVIP || settings.isVIPChannel(title: _snapshot.cards[cIdx].title)
+                let cardIsVIP = _snapshot.cards[cIdx].isVIP || settings.isVIPChannel(title: _snapshot.cards[cIdx].title, thread: _snapshot.cards[cIdx].thread)
                 if !_snapshot.cards[cIdx].isPinned
                     && isNotificationMutedByKeywordLocked(updatedMsg, settings: settings, isVIP: cardIsVIP) {
                     let beforeCard = _snapshot.cards[cIdx]
@@ -210,14 +248,17 @@ extension BoardEngine {
                 let isTest = promotedMsg.isTest
 
                 var effects: [BoardEffect] = []
-                let cardIsVIP = _snapshot.snoozedCards[sIdx].card.isVIP || settings.isVIPChannel(title: _snapshot.snoozedCards[sIdx].card.title)
+                let cardIsVIP = _snapshot.snoozedCards[sIdx].card.isVIP || settings.isVIPChannel(title: _snapshot.snoozedCards[sIdx].card.title, thread: _snapshot.snoozedCards[sIdx].card.thread)
                 if !_snapshot.snoozedCards[sIdx].card.isPinned
-                    && isNotificationMutedByKeywordLocked(promotedMsg, settings: settings, isVIP: cardIsVIP) {
+                    && shouldRemoveMessageLocked(promotedMsg, settings: settings, isVIP: cardIsVIP) {
                     _snapshot.snoozedCards[sIdx].card.messages.remove(at: mIdx)
                     if _snapshot.snoozedCards[sIdx].card.messages.isEmpty {
                         _snapshot.snoozedCards.remove(at: sIdx)
                         let nextWake = rescheduleSnoozeWakeLocked()
                         effects.append(.scheduleNextSnoozeWake(at: nextWake))
+                        if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
+                            effects.append(.renderBoard(_snapshot))
+                        }
                     }
                     return (true, effects)
                 }
@@ -235,8 +276,7 @@ extension BoardEngine {
                             effects.append(.renderBoard(_snapshot))
                         }
                     } else if !_snapshot.isScreenLocked {
-                        upsertBannerLocked(promotedMsg)
-                        effects.append(.showBanner(promotedMsg))
+                        restoreBannerGroupLocked(entry.card, preferredID: promotedMsg.id, to: &effects)
                     }
                     effects.append(.notifyActiveCountChanged(visibleCountLocked))
                     effects.append(.notifyPromotedToMention)
@@ -257,7 +297,7 @@ extension BoardEngine {
             )
             let updated = bannerNotifications[bIdx]
             var effects: [BoardEffect] = []
-            let isVIP = settings.isVIPChannel(title: updated.title)
+            let isVIP = settings.isVIPChannel(title: updated.title, thread: updated.thread)
             if isNotificationMutedByKeywordLocked(updated, settings: settings, isVIP: isVIP)
                 || (!isVIP && !settings.filterMode.allows(updated.priority) && !updated.isTest) {
                 bannerNotifications.remove(at: bIdx)

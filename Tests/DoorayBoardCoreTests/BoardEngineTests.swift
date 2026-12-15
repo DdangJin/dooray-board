@@ -571,7 +571,7 @@ struct BoardEngineTests {
         #expect(h.engine.snapshot.dailyHandledCount == 2)
     }
 
-    @Test("Truncated thread title resolves thread channelId, supports backfill/read-sync, and falls back to parent room on click")
+    @Test("Truncated thread title resolves thread channelId, supports backfill/read-sync, and avoids parent navigation until confirmed")
     func threadTitleResolutionBackfillReadAndParentFallback() {
         let fullThreadTitle = "서버 배포 도구 (DEPLOY/CI) | [릴리즈 작업 TASK-412](https://example.dooray.com/task/412)에서 배포 전 검증이 정상적으로 완료되었는지 담당자 확인 요청드립니다. 추가 세부 내역이 이어지는 매우 긴 글타래 제목입니다."
         let truncatedTitle = String(fullThreadTitle.prefix(128))
@@ -618,10 +618,9 @@ struct BoardEngineTests {
         let card2 = h2.engine.snapshot.cards.first!
         #expect(card2.channelId == nil)
 
-        // Parent room fallback on click WITHOUT mutating card.channelId
+        // A delimiter alone does not authorize navigation to another room.
         let fallbackEffects = h2.engine.activateCard(cardId: card2.id, optionPressed: false)
-        let expectedParentURL = URL(string: "dooray-messenger-pubo://example.dooray.com/messenger/channel/100100?memberId=123456")!
-        #expect(fallbackEffects == [.executeActivation(.openDeepLink(expectedParentURL))])
+        #expect(fallbackEffects == [.executeActivation(.activateMessenger)])
         #expect(h2.engine.snapshot.cards.first?.channelId == nil)
 
         // Reading parent room must NOT dismiss unmapped thread card
@@ -1505,7 +1504,9 @@ struct BoardEngineTests {
             isTest: false,
             channelId: "thread-7001",
             rule: MentionRule(),
-            explicitSender: "박리드"
+            explicitSender: "박리드",
+            thread: ThreadIdentity(channelId: "thread-7001", parentRoom: "[팀] 서비스 배포", topic: "repo 서버 반영 확인"),
+            channelSeq: 42
         )
         let duplicateThreadCopy = NotificationClassifier.makeNotification(
             id: UUID(),
@@ -1517,7 +1518,9 @@ struct BoardEngineTests {
             isTest: false,
             channelId: "thread-7001",
             rule: MentionRule(),
-            explicitSender: "박리드"
+            explicitSender: "박리드",
+            thread: ThreadIdentity(channelId: "thread-7001", parentRoom: "[팀] 서비스 배포", topic: "repo 서버 반영 확인"),
+            channelSeq: 42
         )
 
         let history = h.engine.recentHistory(fallbackCandidates: [threadReply, duplicateThreadCopy])

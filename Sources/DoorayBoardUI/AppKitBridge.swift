@@ -206,6 +206,14 @@ final class MainActorTimerBox: @unchecked Sendable {
     func invalidate() {
         set(nil)
     }
+
+    @MainActor
+    func fireForTesting() {
+        lock.lock()
+        let scheduled = timer
+        lock.unlock()
+        scheduled?.fire()
+    }
 }
 
 final class WorkItemBox: @unchecked Sendable {

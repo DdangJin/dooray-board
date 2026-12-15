@@ -832,7 +832,10 @@ public final class BoardCardView: AccessibleCardContainerView {
             topRowViews.append(tBadge)
         }
 
-        let displayedTitle = ChannelTitleMatcher.displayTitle(card.title, hidingThreadTopic: true)
+        let displayedTitle = ChannelTitleMatcher.displayTitle(
+            threadParts?.parentRoom ?? card.title,
+            hidingThreadTopic: threadParts == nil && privacyModeEnabled
+        )
         let titleLabel = NSTextField(wrappingLabelWithString: displayedTitle)
         titleLabel.font = NSFont.systemFont(ofSize: scale.titleFontSize(multiplier: fontMultiplier, isDense: isDense), weight: .bold)
         titleLabel.textColor = prio == .bot ? BoardColors.textWhite(alpha: 0.84) : BoardColors.textPrimary
@@ -911,7 +914,7 @@ public final class BoardCardView: AccessibleCardContainerView {
 
         var verticalViews: [NSView] = [topRow]
         if let threadParts, !privacyModeEnabled {
-            let topicRow = makeThreadTopicRow(topic: threadParts.threadTopic, highContrast: highContrast)
+            let topicRow = makeThreadTopicRow(topic: ChannelTitleMatcher.displayTitle(threadParts.threadTopic), highContrast: highContrast)
             verticalViews.append(topicRow)
         }
         verticalViews.append(persistentSummaryBox)

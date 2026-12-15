@@ -1100,19 +1100,12 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         box.addArrangedSubview(headerRow)
 
         for item in state.highPriorityItems.prefix(3) {
-            let split = ChannelTitleMatcher.splitThreadTitle(item.title)
-            let isThread = (split != nil)
             let baseBadgeText = item.priority == .mention ? "@멘션" : "DM"
-            let badgeText = isThread ? "\(baseBadgeText) · 글타래" : baseBadgeText
+            let badgeText = item.thread == nil ? baseBadgeText : "\(baseBadgeText) · 글타래"
             let badgeColor: NSColor = item.priority == .mention ? .systemOrange : .systemBlue
-            let rowTitle: String
-            if state.settings.privacyModeEnabled {
-                rowTitle = ChannelTitleMatcher.displayTitle(item.title, hidingThreadTopic: true)
-            } else {
-                let displayTitle = split.map { "\($0.parentRoom) · \($0.threadTopic)" } ?? ChannelTitleMatcher.displayTitle(item.title)
-                let snippet = item.snippet.isEmpty ? "" : " — \(item.snippet)"
-                rowTitle = "\(displayTitle)\(snippet)"
-            }
+            let masked = state.settings.privacyModeEnabled
+            let displayTitle = Self.conversationTitle(item.title, thread: item.thread, masked: masked)
+            let rowTitle = masked || item.snippet.isEmpty ? displayTitle : "\(displayTitle) — \(item.snippet)"
             highPriorityRowLabelsForTesting.append(rowTitle)
             let row = ClickableActionRow(
                 badgeText: badgeText,
@@ -1138,6 +1131,14 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             box.addArrangedSubview(moreLbl)
         }
         return box
+    }
+
+    private static func conversationTitle(_ title: String, thread: ThreadIdentity?, masked: Bool) -> String {
+        guard let thread else {
+            return ChannelTitleMatcher.displayTitle(title, hidingThreadTopic: masked)
+        }
+        let parent = ChannelTitleMatcher.displayTitle(thread.parentRoom)
+        return masked ? parent : "\(parent) · \(ChannelTitleMatcher.displayTitle(thread.topic))"
     }
 
     private func buildToggleGrid(state: QuickControlState, increaseContrast: Bool) -> NSView {
@@ -1430,8 +1431,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
         let entries = Array(state.recentItems.prefix(20))
         for entry in entries {
-            let split = ChannelTitleMatcher.splitThreadTitle(entry.title)
-            let isThread = (split != nil)
+            let isThread = entry.thread != nil
             let badge: String
             let badgeColor: NSColor
             switch entry.priority {
@@ -1451,11 +1451,12 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                 badge = isThread ? "\(base) · 글타래" : base
                 badgeColor = .systemTeal
             }
+            let masked = state.settings.privacyModeEnabled
+            let displayTitle = Self.conversationTitle(entry.title, thread: entry.thread, masked: masked)
             let rowTitle: String
-            if state.settings.privacyModeEnabled {
-                rowTitle = ChannelTitleMatcher.displayTitle(entry.title, hidingThreadTopic: true)
+            if masked {
+                rowTitle = displayTitle
             } else {
-                let displayTitle = split.map { "\($0.parentRoom) · \($0.threadTopic)" } ?? ChannelTitleMatcher.displayTitle(entry.title)
                 let senderPrefix = (entry.sender?.isEmpty == false) ? "\(entry.sender!): " : ""
                 let previewBody = "\(senderPrefix)\(entry.snippet)"
                 let snippet = previewBody.isEmpty ? "" : " — \(String(previewBody.prefix(28)))"

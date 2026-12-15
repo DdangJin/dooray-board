@@ -4,43 +4,53 @@ import Foundation
 public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWatcherPort {
     private struct TrackedThread {
         let channelId: String
-        let parentTitle: String
-        let topic: String
-        var lastSeenSeq: Int64?
         var lastActivityAt: Date
-        var lastPolledAt: Date
-        var inFlight: Bool
+        var lastPolledAt: Date = .distantPast
     }
 
     private struct TrackedFeedThread {
         let channelId: String
+        var parentChannelId: String?
         var parentTitle: String?
         var parentOpponentId: String?
         var resolvedParentName: String?
-        var threadTitle: String?
+        var rawThreadTitle: String?
         var rootMessageText: String?
         var lastSeenSeq: Int64
         var lastReadSeq: Int64
-        var lastEmittedSeq: Int64?
-        var wasUnread: Bool
+        var targetSeq: Int64
+        var processedAhead: Set<Int64> = []
+        var minimumSentAt: Date?
         var lastActivityAt: Date
+
+        var identity: ThreadIdentity {
+            let parent = parentTitle ?? resolvedParentName
+            return ThreadIdentity(
+                channelId: channelId,
+                parentChannelId: parentChannelId,
+                parentRoom: parent ?? "글타래",
+                topic: DoorayThreadReplyWatcher.threadTopic(rawThreadTitle, rootMessageText: rootMessageText)
+                    ?? (parent == nil ? "새 답글" : "글타래")
+            )
+        }
+
+        mutating func advanceCursor() {
+            if lastReadSeq > lastSeenSeq {
+                lastSeenSeq = lastReadSeq
+                processedAhead = processedAhead.filter { $0 > lastSeenSeq }
+            }
+            while lastSeenSeq < targetSeq, processedAhead.remove(lastSeenSeq + 1) != nil {
+                lastSeenSeq += 1
+            }
+            if lastSeenSeq >= targetSeq {
+                minimumSentAt = nil
+            }
+        }
     }
 
     private struct PendingReplyCandidate: Sendable {
-        let channelId: String
         let entry: DoorayChannelLogEntry
-        let parentTitle: String?
-        let parentOpponentId: String?
-        let resolvedParentName: String?
-        let rawThreadTitle: String?
-        let rootMessageText: String?
-    }
-
-    private struct RecentOSNotification {
-        let channelId: String?
-        let title: String
-        let cleanBody: String
-        let deliveredDate: Date
+        let fromFeed: Bool
     }
 
     private let logsFetcher: any ChannelLogsFetching
@@ -64,6 +74,10 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private let stateLock = NSLock()
     private var _onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
     private var _onThreadRead: (@Sendable (_ channelId: String, _ knownTitles: Set<String>) -> Void)?
+    private var _onThreadReadThrough: (@Sendable (String, Int64) -> Void)?
+    private var _onThreadsConfirmed: (@Sendable ([ThreadIdentity]) -> Void)?
+    private var _onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)?
+    private var generation: UInt64 = 0
     private var _recentNotifications: [DoorayNotification] = []
     private let maxRecentNotifications = 20
 
@@ -79,13 +93,19 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private var lastFeedPollAt: Date = .distantPast
     private var lastFeedFailureAt: Date = .distantPast
     private var feedThreads: [String: TrackedFeedThread] = [:]
+    private var listedThreadIds: Set<String> = []
+    private var resumeFeedAfterRequest = false
+    private var gapQueue: [String] = []
+    private var visitedQueue: [String] = []
+    private var logRequestsInFlight: Set<String> = []
+    private var isDrainingLogQueue = false
     private var pendingUnreadObservedAt: Date?
     private var pendingUnreadDelta = 0
     private var osDeliveredDuringUnreadWindow = 0
     private var lastPollAt: Date = .distantPast
     private var trackedThreads: [String: TrackedThread] = [:]
     private var lastReadAtByChannel: [String: Date] = [:]
-    private var recentOSNotifications: [RecentOSNotification] = []
+    private var recentOSNotifications: [DoorayNotification] = []
 
     public var recentNotifications: [DoorayNotification] {
         stateLock.withLock { _recentNotifications }
@@ -107,6 +127,21 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         set {
             stateLock.withLock { _onThreadRead = newValue }
         }
+    }
+
+    public var onThreadReadThrough: (@Sendable (String, Int64) -> Void)? {
+        get { stateLock.withLock { _onThreadReadThrough } }
+        set { stateLock.withLock { _onThreadReadThrough = newValue } }
+    }
+
+    public var onThreadsConfirmed: (@Sendable ([ThreadIdentity]) -> Void)? {
+        get { stateLock.withLock { _onThreadsConfirmed } }
+        set { stateLock.withLock { _onThreadsConfirmed = newValue } }
+    }
+
+    public var onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)? {
+        get { stateLock.withLock { _onDeliveryMatched } }
+        set { stateLock.withLock { _onDeliveryMatched = newValue } }
     }
 
     public var trackedThreadCountForTesting: Int {
@@ -136,7 +171,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         safetyPollInterval: TimeInterval = 60.0,
         threadTTL: TimeInterval = 4 * 3600,
         maxTrackedThreads: Int = 6,
-        osNotificationSuppressionWindow: TimeInterval = 25.0,
+        osNotificationSuppressionWindow: TimeInterval = 5.0,
         initialLowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
     ) {
         self.logsFetcher = logsFetcher
@@ -164,13 +199,11 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
 
     public func start() {
         watchQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isRunning else { return }
             self.isRunning = true
-            if self.watcherStartedAt == nil {
-                self.watcherStartedAt = self.clock.now()
-            }
+            self.watcherStartedAt = self.clock.now()
             self.scheduleSafetyTimerLocked()
-            self.pollThreadFeedLocked(respectCooldown: false, isBaseline: !self.feedBaselined)
+            self.pollThreadFeedLocked(respectCooldown: false)
         }
     }
 
@@ -188,6 +221,24 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         unreadCheckToken = nil
         overviewReadCheckToken?.cancel()
         overviewReadCheckToken = nil
+        stateLock.withLock { generation &+= 1 }
+        feedInFlight = false
+        feedBaselined = false
+        lastFeedFailureAt = .distantPast
+        lastFeedPollAt = .distantPast
+        lastPollAt = .distantPast
+        resumeFeedAfterRequest = false
+        feedThreads.removeAll()
+        listedThreadIds.removeAll()
+        trackedThreads.removeAll()
+        gapQueue.removeAll()
+        visitedQueue.removeAll()
+        logRequestsInFlight.removeAll()
+        lastReadAtByChannel.removeAll()
+        recentOSNotifications.removeAll()
+        pendingUnreadObservedAt = nil
+        pendingUnreadDelta = 0
+        osDeliveredDuringUnreadWindow = 0
     }
 
     public func setDisplaySleeping(_ sleeping: Bool) {
@@ -208,8 +259,12 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             self.isLowPowerMode = enabled
             guard self.isRunning else { return }
             self.scheduleSafetyTimerLocked()
-            if !enabled && !self.feedBaselined && !self.isDisplaySleeping {
-                self.pollThreadFeedLocked(respectCooldown: false, isBaseline: true)
+            if !enabled && !self.isDisplaySleeping {
+                if self.feedInFlight {
+                    self.resumeFeedAfterRequest = true
+                } else {
+                    self.pollThreadFeedLocked(respectCooldown: false)
+                }
             }
         }
     }
@@ -221,20 +276,14 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 self.applyTransitionLocked(transition, activeChannelId: activeChannelId)
             }
             self.scheduleSafetyTimerLocked()
-            for cid in Array(self.trackedThreads.keys) where cid != activeChannelId {
-                self.baselineThreadLocked(for: cid)
-            }
         }
     }
 
     public func recordChannelTransition(_ transition: ChannelTransitionRecord, activeChannelId: String?) {
         watchQueue.async { [weak self] in
             guard let self else { return }
-            let cidToBaseline = self.applyTransitionLocked(transition, activeChannelId: activeChannelId)
+            self.applyTransitionLocked(transition, activeChannelId: activeChannelId)
             self.scheduleSafetyTimerLocked()
-            for cid in cidToBaseline {
-                self.baselineThreadLocked(for: cid)
-            }
         }
     }
 
@@ -257,10 +306,11 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             let elapsed = now.timeIntervalSince(lastPoll)
             let cooldownRemaining = (lastPoll == .distantPast) ? 0 : max(0, self.minPollCooldown - elapsed)
             let delay = max(self.unreadCheckDelay, cooldownRemaining)
+            let generation = self.generation
             self.unreadCheckToken = self.scheduler.scheduleOnce(after: delay) { [weak self] in
                 guard let self else { return }
                 self.runOnWatchQueue { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.generation == generation else { return }
                     self.unreadCheckToken = nil
                     let coveredByOS = self.osDeliveredDuringUnreadWindow >= max(1, self.pendingUnreadDelta)
                     self.pendingUnreadObservedAt = nil
@@ -279,39 +329,35 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                   self.isRunning,
                   !self.isDisplaySleeping else { return }
             self.overviewReadCheckToken?.cancel()
+            let generation = self.generation
             self.overviewReadCheckToken = self.scheduler.scheduleOnce(after: 1.5) { [weak self] in
                 guard let self else { return }
                 self.runOnWatchQueue { [weak self] in
-                    guard let self else { return }
+                    guard let self, self.generation == generation else { return }
                     self.overviewReadCheckToken = nil
-                    self.pollThreadFeedLocked(respectCooldown: false, isBaseline: !self.feedBaselined, readSyncOnly: self.isLowPowerMode)
+                    self.pollThreadFeedLocked(respectCooldown: false, readSyncOnly: self.isLowPowerMode)
                 }
             }
         }
     }
 
-    public func recordOSNotificationDelivered(channelId: String?, title: String, cleanBody: String, deliveredDate: Date) {
+    public func recordOSNotificationDelivered(_ notification: DoorayNotification) {
         watchQueue.async { [weak self] in
-            guard let self else { return }
-            let trimmedBody = cleanBody.trimmingCharacters(in: .whitespacesAndNewlines)
-            if self.unreadCheckToken != nil,
-               !trimmedBody.isEmpty,
-               let pendingAt = self.pendingUnreadObservedAt,
-               deliveredDate >= pendingAt.addingTimeInterval(-1.0) {
+            guard let self, self.isRunning, !notification.isTest, notification.recId > 0,
+                  !self.recentOSNotifications.contains(where: {
+                      $0.id == notification.id || $0.recId == notification.recId
+                  }) else { return }
+            let hasBody = !notification.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            guard hasBody || notification.channelLogId != nil || notification.channelSeq != nil else { return }
+            if hasBody, self.unreadCheckToken != nil, let pendingAt = self.pendingUnreadObservedAt,
+               notification.deliveredDate >= pendingAt.addingTimeInterval(-1.0) {
                 self.osDeliveredDuringUnreadWindow += 1
             }
-            guard !trimmedBody.isEmpty else { return }
-            let now = self.clock.now()
-            self.recentOSNotifications.append(
-                RecentOSNotification(
-                    channelId: channelId,
-                    title: title,
-                    cleanBody: trimmedBody,
-                    deliveredDate: deliveredDate
-                )
-            )
-            let cutoff = now.addingTimeInterval(-120.0)
-            self.recentOSNotifications = self.recentOSNotifications.filter { $0.deliveredDate >= cutoff }
+            var sample = notification
+            sample.attachment = nil
+            self.recentOSNotifications.append(sample)
+            let cutoff = self.clock.now().addingTimeInterval(-120)
+            self.recentOSNotifications.removeAll { $0.deliveredDate < cutoff }
             if self.recentOSNotifications.count > 60 {
                 self.recentOSNotifications.removeFirst(self.recentOSNotifications.count - 60)
             }
@@ -323,12 +369,6 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             guard let self else { return }
             let now = self.clock.now()
             self.lastReadAtByChannel[channelId] = now
-            if var feed = self.feedThreads[channelId] {
-                feed.lastReadSeq = max(feed.lastReadSeq, feed.lastSeenSeq)
-                feed.wasUnread = false
-                feed.lastEmittedSeq = nil
-                self.feedThreads[channelId] = feed
-            }
             if self.lastReadAtByChannel.count > 200 {
                 let staleCutoff = now.addingTimeInterval(-43_200)
                 self.lastReadAtByChannel = self.lastReadAtByChannel.filter { $0.value >= staleCutoff }
@@ -340,14 +380,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         watchQueue.async { [weak self] in
             guard let self else { return }
             let now = self.clock.now()
-            for (cid, var feed) in self.feedThreads {
-                feed.lastReadSeq = max(feed.lastReadSeq, feed.lastSeenSeq)
-                feed.wasUnread = false
-                feed.lastEmittedSeq = nil
-                self.feedThreads[cid] = feed
-                self.lastReadAtByChannel[cid] = now
-            }
-            for cid in self.trackedThreads.keys {
+            for cid in self.feedThreads.keys {
                 self.lastReadAtByChannel[cid] = now
             }
         }
@@ -395,53 +428,27 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
               safetyPollInterval > 0 else {
             return
         }
+        let generation = self.generation
         safetyTimerToken = scheduler.scheduleRepeating(interval: safetyPollInterval) { [weak self] in
             guard let self else { return }
             self.runOnWatchQueue { [weak self] in
-                self?.pollTrackedThreadsLocked(respectCooldown: true)
+                guard let self, self.generation == generation else { return }
+                self.pollTrackedThreadsLocked(respectCooldown: true)
             }
         }
     }
 
-    @discardableResult
-    private func applyTransitionLocked(_ transition: ChannelTransitionRecord, activeChannelId: String?) -> [String] {
+    private func applyTransitionLocked(_ transition: ChannelTransitionRecord, activeChannelId: String?) {
         let now = clock.now()
-        var baselineTargets: Set<String> = []
-        let overviewId = AppConstants.doorayThreadsOverviewChannelId
-
-        // The overview is also reachable from ordinary rooms. Only a known thread
-        // title can authorize /logs polling outside the thread-channels feed.
-        func visit(_ id: String, parts: (parentRoom: String, threadTopic: String)?, hasTitle: Bool) {
-            guard id != overviewId, DoorayDeepLinkResolver.isStrictAsciiDigits(id) else { return }
-            if let parts {
-                let previous = trackedThreads[id]
-                trackedThreads[id] = TrackedThread(
-                    channelId: id,
-                    parentTitle: parts.parentRoom,
-                    topic: parts.threadTopic,
-                    lastSeenSeq: previous?.lastSeenSeq ?? feedThreads[id]?.lastSeenSeq,
-                    lastActivityAt: now,
-                    lastPolledAt: previous?.lastPolledAt ?? .distantPast,
-                    inFlight: previous?.inFlight ?? false
-                )
-            } else if hasTitle {
-                trackedThreads.removeValue(forKey: id)
-                return
-            } else if trackedThreads[id] != nil {
-                trackedThreads[id]?.lastActivityAt = now
-            } else {
-                return
-            }
-            baselineTargets.insert(id)
-        }
-
-        if let fromId = transition.fromChannelId {
-            visit(fromId, parts: transition.fromTitle.flatMap(ChannelTitleMatcher.splitThreadTitle), hasTitle: transition.fromTitle != nil)
-        }
-        let titles = transition.toKnownTitles
-        visit(transition.toChannelId, parts: titles.lazy.compactMap(ChannelTitleMatcher.splitThreadTitle).first, hasTitle: !titles.isEmpty)
+        if let fromId = transition.fromChannelId { visitThreadLocked(fromId, now: now) }
+        visitThreadLocked(transition.toChannelId, now: now)
         pruneThreadsLocked(now: now, keepActiveId: activeChannelId)
-        return Array(baselineTargets).filter { trackedThreads[$0] != nil }
+    }
+
+    private func visitThreadLocked(_ id: String, now: Date) {
+        guard feedThreads[id] != nil else { return }
+        let lastPolledAt = trackedThreads[id]?.lastPolledAt ?? .distantPast
+        trackedThreads[id] = TrackedThread(channelId: id, lastActivityAt: now, lastPolledAt: lastPolledAt)
     }
 
     private func pruneThreadsLocked(now: Date, keepActiveId: String? = nil) {
@@ -449,519 +456,362 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         trackedThreads = trackedThreads.filter { cid, thread in
             cid == keepActiveId || thread.lastActivityAt >= ttlCutoff
         }
-        guard trackedThreads.count > maxTrackedThreads else { return }
-        let sortedOldestFirst = trackedThreads.values.sorted { lhs, rhs in
-            if lhs.channelId == keepActiveId { return false }
-            if rhs.channelId == keepActiveId { return true }
-            if lhs.lastActivityAt != rhs.lastActivityAt {
-                return lhs.lastActivityAt < rhs.lastActivityAt
+        if trackedThreads.count > maxTrackedThreads {
+            let oldest = trackedThreads.values.filter { $0.channelId != keepActiveId }.sorted { lhs, rhs in
+                if lhs.lastActivityAt != rhs.lastActivityAt { return lhs.lastActivityAt < rhs.lastActivityAt }
+                return lhs.channelId < rhs.channelId
             }
-            return lhs.channelId < rhs.channelId
-        }
-        let excess = trackedThreads.count - maxTrackedThreads
-        for victim in sortedOldestFirst.prefix(excess) {
-            trackedThreads.removeValue(forKey: victim.channelId)
-        }
-    }
-
-    private func baselineThreadLocked(for channelId: String) {
-        guard var thread = trackedThreads[channelId], !thread.inFlight else { return }
-        if let feed = feedThreads[channelId] {
-            thread.lastSeenSeq = max(thread.lastSeenSeq ?? 0, feed.lastSeenSeq)
-            trackedThreads[channelId] = thread
-            return
-        }
-        thread.inFlight = true
-        trackedThreads[channelId] = thread
-
-        logsFetcher.fetchRecentChannelLogs(channelId: channelId, limit: 10, bypassLogCache: true) { [weak self] page in
-            guard let self else { return }
-            self.runOnWatchQueue { [weak self] in
-                guard let self else { return }
-                guard var current = self.trackedThreads[channelId] else { return }
-                current.inFlight = false
-                self.trackedThreads[channelId] = current
-                guard let page else { return }
-                self.applyBaselinePageLocked(page, to: channelId)
+            for victim in oldest.prefix(trackedThreads.count - maxTrackedThreads) {
+                trackedThreads.removeValue(forKey: victim.channelId)
             }
         }
+        feedThreads = feedThreads.filter { cid, thread in
+            listedThreadIds.contains(cid) || trackedThreads[cid] != nil || cid == keepActiveId || thread.lastActivityAt >= ttlCutoff
+        }
+        gapQueue.removeAll { feedThreads[$0] == nil }
+        visitedQueue.removeAll { trackedThreads[$0] == nil }
     }
 
-    private func applyBaselinePageLocked(_ page: DoorayChannelLogsPage, to channelId: String) {
-        guard var thread = trackedThreads[channelId] else { return }
-        guard let maxSeq = page.entries.lazy.map(\.seq).max() else { return }
-        thread.lastSeenSeq = max(thread.lastSeenSeq ?? 0, maxSeq)
-        trackedThreads[channelId] = thread
+    private static func nonempty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        return trimmed
     }
 
-    private static func buildThreadTitle(
-        parentTitle: String?,
-        rawThreadTitle: String?,
-        rootMessageText: String?
-    ) -> String {
-        let topicSource: String
-        if let rawThreadTitle, !rawThreadTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            topicSource = rawThreadTitle
-        } else {
-            topicSource = rootMessageText ?? ""
+    private static func threadTopic(_ rawTitle: String?, rootMessageText: String?) -> String? {
+        let source = nonempty(rawTitle) ?? rootMessageText ?? ""
+        let collapsed = source.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !collapsed.isEmpty else { return nil }
+        let limit = ChannelTitleMatcher.threadFeedTopicSnippetLength
+        if collapsed.count > limit {
+            return collapsed.prefix(limit).trimmingCharacters(in: .whitespaces) + ChannelTitleMatcher.threadFeedTruncationMarker
         }
-        let collapsed = topicSource
-            .components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-        let snippet: String
-        if collapsed.count > ChannelTitleMatcher.threadFeedTopicSnippetLength {
-            snippet = collapsed.prefix(ChannelTitleMatcher.threadFeedTopicSnippetLength)
-                .trimmingCharacters(in: .whitespaces) + ChannelTitleMatcher.threadFeedTruncationMarker
-        } else {
-            snippet = collapsed
-        }
-
-        if let parentTitle, !parentTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let trimmedParent = parentTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-            return snippet.isEmpty ? "\(trimmedParent) | 글타래" : "\(trimmedParent) | \(snippet)"
-        }
-        return snippet.isEmpty ? "글타래 | 새 답글" : "글타래 | \(snippet)"
+        return collapsed
     }
 
-    private func pollThreadFeedLocked(respectCooldown: Bool, isBaseline: Bool, readSyncOnly: Bool = false) {
-        guard isRunning, !feedInFlight, !isDisplaySleeping else { return }
-        if !readSyncOnly && isLowPowerMode { return }
+    private func pollThreadFeedLocked(
+        respectCooldown: Bool,
+        readSyncOnly: Bool = false,
+        afterPoll: (@Sendable () -> Void)? = nil
+    ) {
+        guard isRunning, !isDisplaySleeping, readSyncOnly || !isLowPowerMode else { return }
+        guard !feedInFlight else { return }
+        let baseline = !feedBaselined && !readSyncOnly
         let now = clock.now()
-        if !isBaseline && !readSyncOnly {
+        if !baseline && !readSyncOnly {
             let settings = settingsStore.load()
-            guard !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) else { return }
-            if respectCooldown && now.timeIntervalSince(lastFeedPollAt) < minPollCooldown {
+            guard !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar),
+                  !respectCooldown || now.timeIntervalSince(lastFeedPollAt) >= minPollCooldown else {
+                afterPoll?()
                 return
             }
-        }
-        feedInFlight = true
-        if !isBaseline && !readSyncOnly {
             lastFeedPollAt = now
         }
+        feedInFlight = true
+        let generation = self.generation
         logsFetcher.fetchThreadChannels { [weak self] snapshot in
             guard let self else { return }
             self.runOnWatchQueue { [weak self] in
-                guard let self else { return }
+                guard let self, self.generation == generation else { return }
                 self.feedInFlight = false
-                self.handleThreadChannelsSnapshotLocked(snapshot, isBaseline: isBaseline, readSyncOnly: readSyncOnly)
+                let readOnly = readSyncOnly || self.isLowPowerMode
+                self.handleThreadChannelsSnapshotLocked(snapshot, readSyncOnly: readOnly)
+                afterPoll?()
+                if self.resumeFeedAfterRequest {
+                    self.resumeFeedAfterRequest = false
+                    self.pollThreadFeedLocked(respectCooldown: false)
+                }
             }
         }
     }
 
-    private func handleThreadChannelsSnapshotLocked(_ snapshot: DoorayThreadChannelsSnapshot?, isBaseline: Bool, readSyncOnly: Bool = false) {
-        guard isRunning else { return }
+    private func handleThreadChannelsSnapshotLocked(_ snapshot: DoorayThreadChannelsSnapshot?, readSyncOnly: Bool) {
         let now = clock.now()
         guard let snapshot else {
             lastFeedFailureAt = now
             return
         }
         lastFeedFailureAt = .distantPast
-
-        if isBaseline || !feedBaselined {
-            for summary in snapshot.threads {
-                let derivedTitle = Self.buildThreadTitle(
-                    parentTitle: summary.parentChannelTitle,
-                    rawThreadTitle: summary.title,
-                    rootMessageText: summary.rootMessageText
-                )
-                let initialSeq = max(summary.seq, summary.readSeq)
-                feedThreads[summary.channelId] = TrackedFeedThread(
-                    channelId: summary.channelId,
-                    parentTitle: summary.parentChannelTitle,
-                    parentOpponentId: summary.parentChannelOpponentId,
-                    resolvedParentName: nil,
-                    threadTitle: derivedTitle,
-                    rootMessageText: summary.rootMessageText,
-                    lastSeenSeq: initialSeq,
-                    lastReadSeq: summary.readSeq,
-                    lastEmittedSeq: nil,
-                    wasUnread: summary.seq > summary.readSeq,
-                    lastActivityAt: summary.updatedAt
-                )
-                if var tracked = trackedThreads[summary.channelId] {
-                    tracked.lastSeenSeq = max(tracked.lastSeenSeq ?? 0, initialSeq)
-                    trackedThreads[summary.channelId] = tracked
-                }
-            }
-            feedBaselined = true
-            logger?.log("[thread-watcher] baselined \(snapshot.threads.count) thread(s) from thread-channels feed")
-            seedRecentHistoryFromBaselineLocked(snapshot)
-            scheduleSafetyTimerLocked()
-            return
-        }
-
         let activeChannel = activeChannelIdProvider()
-        let startupCutoff = (watcherStartedAt ?? now).addingTimeInterval(-15.0)
-        var seenInFeed: Set<String> = []
-        var readEvents: [(channelId: String, knownTitles: Set<String>)] = []
-        var directReplies: [PendingReplyCandidate] = []
-        var backfillTargets: [(channelId: String, prevSeq: Int64, minReadSeq: Int64, rawThreadTitle: String?, minSentAt: Date?, thread: TrackedFeedThread)] = []
+        let startedAt = watcherStartedAt ?? now
+        let baseline = !feedBaselined && !readSyncOnly
+        var baselineIds: Set<String> = []
+        var confirmed: [ThreadIdentity] = []
+        var replies: [PendingReplyCandidate] = []
+        var readEvents: [(id: String, seq: Int64, title: String?)] = []
+        listedThreadIds.removeAll(keepingCapacity: true)
 
         for summary in snapshot.threads {
-            seenInFeed.insert(summary.channelId)
-            if var existing = feedThreads[summary.channelId] {
-                if let parentTitle = summary.parentChannelTitle, !parentTitle.isEmpty {
-                    existing.parentTitle = parentTitle
-                }
-                if let oppId = summary.parentChannelOpponentId, !oppId.isEmpty {
-                    existing.parentOpponentId = oppId
-                }
-                if let rootText = summary.rootMessageText, !rootText.isEmpty {
-                    existing.rootMessageText = rootText
-                }
-                let updatedTitle = Self.buildThreadTitle(
-                    parentTitle: existing.parentTitle ?? existing.resolvedParentName,
-                    rawThreadTitle: summary.title,
-                    rootMessageText: existing.rootMessageText
-                )
-                if !updatedTitle.isEmpty {
-                    existing.threadTitle = updatedTitle
-                }
+            let id = summary.channelId
+            guard id != AppConstants.doorayThreadsOverviewChannelId,
+                  DoorayDeepLinkResolver.isStrictAsciiDigits(id),
+                  listedThreadIds.insert(id).inserted else { continue }
+            let previous = feedThreads[id]
+            var thread = previous ?? TrackedFeedThread(
+                channelId: id, lastSeenSeq: baseline ? max(summary.seq, summary.readSeq) : summary.readSeq,
+                lastReadSeq: summary.readSeq, targetSeq: summary.seq,
+                minimumSentAt: baseline ? nil : (readSyncOnly ? startedAt : startedAt.addingTimeInterval(-15)),
+                lastActivityAt: summary.updatedAt
+            )
+            if baseline && previous == nil { baselineIds.insert(id) }
+            thread.parentChannelId = summary.parentChannelId ?? thread.parentChannelId
+            thread.parentTitle = Self.nonempty(summary.parentChannelTitle) ?? thread.parentTitle
+            if let opponent = Self.nonempty(summary.parentChannelOpponentId), thread.parentOpponentId != opponent {
+                thread.parentOpponentId = opponent
+                thread.resolvedParentName = nil
+            }
+            thread.rawThreadTitle = Self.nonempty(summary.title)
+            thread.rootMessageText = Self.nonempty(summary.rootMessageText) ?? thread.rootMessageText
+            thread.targetSeq = max(thread.targetSeq, summary.seq)
+            thread.lastActivityAt = max(thread.lastActivityAt, summary.updatedAt)
 
-                // Remote or overview read-sync detection (even if seq arrived via usernoted and wasn't emitted by us)
-                let targetReadSeq = max(existing.lastEmittedSeq ?? 0, existing.lastSeenSeq)
-                let readCaughtUp = (targetReadSeq > 0 && summary.readSeq >= targetReadSeq)
-                    || (summary.seq > 0 && summary.readSeq >= summary.seq && summary.unreadCount == 0 && summary.readSeq > existing.lastReadSeq)
-                if (existing.wasUnread || existing.lastEmittedSeq != nil || (summary.readSeq > existing.lastReadSeq && summary.unreadCount == 0)), readCaughtUp {
-                    var titles: Set<String> = []
-                    if let t = existing.threadTitle, !t.isEmpty {
-                        titles.insert(t)
-                    }
-                    readEvents.append((channelId: summary.channelId, knownTitles: titles))
-                    existing.wasUnread = false
-                    existing.lastEmittedSeq = nil
-                    lastReadAtByChannel[summary.channelId] = now
-                }
+            if summary.readSeq > thread.lastReadSeq {
+                thread.lastReadSeq = summary.readSeq
+                let full = thread.targetSeq <= thread.lastReadSeq
+                readEvents.append((id, thread.lastReadSeq, full ? Self.title(for: thread.identity) : nil))
+            }
+            thread.advanceCursor()
 
-                // New replies arrived since previous feed poll (never emit already-read messages)
-                let prevSeen = existing.lastSeenSeq
-                if summary.seq > prevSeen {
-                    existing.lastSeenSeq = max(prevSeen, summary.seq)
-                    existing.lastActivityAt = max(existing.lastActivityAt, summary.updatedAt)
-                    existing.wasUnread = summary.seq > summary.readSeq
-
-                    if !readSyncOnly && summary.seq > summary.readSeq {
-                        let minSeq = max(prevSeen, summary.readSeq)
-                        let newEntries = summary.recentEntries
-                            .filter { $0.seq > minSeq && $0.seq > summary.readSeq }
-                            .sorted { $0.seq < $1.seq }
-                        let expectedCount = summary.seq - prevSeen
-                        let hasCompleteWindow = !summary.recentEntries.isEmpty && (
-                            (summary.recentEntries.map(\.seq).min() ?? 0) <= prevSeen + 1
-                                || Int64(summary.recentEntries.count) >= expectedCount
-                        )
-                        if hasCompleteWindow {
-                            for entry in newEntries {
-                                directReplies.append(
-                                    PendingReplyCandidate(
-                                        channelId: summary.channelId,
-                                        entry: entry,
-                                        parentTitle: existing.parentTitle,
-                                        parentOpponentId: existing.parentOpponentId,
-                                        resolvedParentName: existing.resolvedParentName,
-                                        rawThreadTitle: summary.title,
-                                        rootMessageText: existing.rootMessageText
-                                    )
-                                )
-                            }
-                        } else if backfillTargets.count < 5 {
-                            backfillTargets.append((
-                                channelId: summary.channelId,
-                                prevSeq: minSeq,
-                                minReadSeq: summary.readSeq,
-                                rawThreadTitle: summary.title,
-                                minSentAt: nil,
-                                thread: existing
-                            ))
-                        }
-                    }
-                } else if summary.seq <= summary.readSeq {
-                    existing.wasUnread = false
-                }
-
-                existing.lastReadSeq = max(existing.lastReadSeq, summary.readSeq)
-                feedThreads[summary.channelId] = existing
-            } else {
-                // Brand-new thread created or joined after baseline
-                let derivedTitle = Self.buildThreadTitle(
-                    parentTitle: summary.parentChannelTitle,
-                    rawThreadTitle: summary.title,
-                    rootMessageText: summary.rootMessageText
-                )
-                let newThread = TrackedFeedThread(
-                    channelId: summary.channelId,
-                    parentTitle: summary.parentChannelTitle,
-                    parentOpponentId: summary.parentChannelOpponentId,
-                    resolvedParentName: nil,
-                    threadTitle: derivedTitle,
-                    rootMessageText: summary.rootMessageText,
-                    lastSeenSeq: max(summary.seq, summary.readSeq),
-                    lastReadSeq: summary.readSeq,
-                    lastEmittedSeq: nil,
-                    wasUnread: summary.seq > summary.readSeq,
-                    lastActivityAt: summary.updatedAt
-                )
-                feedThreads[summary.channelId] = newThread
-
-                if !readSyncOnly {
-                    let eligibleEntries = summary.recentEntries
-                        .filter { $0.seq > summary.readSeq && $0.sentAt >= startupCutoff }
-                        .sorted { $0.seq < $1.seq }
-                    if !eligibleEntries.isEmpty {
-                        for entry in eligibleEntries {
-                            directReplies.append(
-                                PendingReplyCandidate(
-                                    channelId: summary.channelId,
-                                    entry: entry,
-                                    parentTitle: newThread.parentTitle,
-                                    parentOpponentId: newThread.parentOpponentId,
-                                    resolvedParentName: nil,
-                                    rawThreadTitle: summary.title,
-                                    rootMessageText: newThread.rootMessageText
-                                )
-                            )
-                        }
-                    } else if summary.seq > summary.readSeq && summary.updatedAt >= startupCutoff && backfillTargets.count < 5 {
-                        backfillTargets.append((
-                            channelId: summary.channelId,
-                            prevSeq: summary.readSeq,
-                            minReadSeq: summary.readSeq,
-                            rawThreadTitle: summary.title,
-                            minSentAt: startupCutoff,
-                            thread: newThread
-                        ))
-                    }
+            if !readSyncOnly && !baselineIds.contains(id) {
+                replies.append(contentsOf: collectRepliesLocked(summary.recentEntries, for: &thread, through: summary.seq, fromFeed: true))
+                if thread.lastSeenSeq < thread.targetSeq, !logRequestsInFlight.contains(id), !gapQueue.contains(id) {
+                    gapQueue.append(id)
                 }
             }
+            feedThreads[id] = thread
+            let identity = thread.identity
+            if previous?.identity != identity { confirmed.append(identity) }
+            if id == activeChannel { visitThreadLocked(id, now: now) }
+        }
 
-            if var tracked = trackedThreads[summary.channelId], let synced = feedThreads[summary.channelId] {
-                tracked.lastSeenSeq = max(tracked.lastSeenSeq ?? 0, synced.lastSeenSeq)
-                tracked.lastPolledAt = now
-                trackedThreads[summary.channelId] = tracked
+        pruneThreadsLocked(now: now, keepActiveId: activeChannel)
+        emitThreadsConfirmed(confirmed)
+        for event in readEvents {
+            if let title = event.title {
+                emitThreadRead(channelId: event.id, knownTitles: [title])
+            } else if let handler = stateLock.withLock({ _onThreadReadThrough }) {
+                dispatchCallback { handler(event.id, event.seq) }
             }
         }
 
-        let ttlCutoff = now.addingTimeInterval(-threadTTL)
-        feedThreads = feedThreads.filter { cid, thread in
-            seenInFeed.contains(cid) || cid == activeChannel || thread.lastActivityAt >= ttlCutoff
+        if baseline {
+            feedBaselined = true
+            logger?.log("[thread-watcher] baselined \(baselineIds.count) thread(s) from thread-channels feed")
         }
-
-        for readEvt in readEvents {
-            emitThreadRead(channelId: readEvt.channelId, knownTitles: readEvt.knownTitles)
+        if !readSyncOnly {
+            let seedEntries = baseline ? baselineHistoryEntriesLocked(snapshot, baselineIds: baselineIds, startedAt: startedAt) : []
+            resolveAndEmitRepliesLocked(replies, seedEntries: seedEntries, parentChannels: listedThreadIds)
+            drainLogQueueLocked()
         }
-
-        if !directReplies.isEmpty {
-            resolveAndEmitRepliesLocked(directReplies)
-        }
-
-        for target in backfillTargets {
-            logsFetcher.fetchRecentChannelLogs(channelId: target.channelId, limit: 10, bypassLogCache: true) { [weak self] page in
-                guard let self, let page else { return }
-                self.runOnWatchQueue { [weak self] in
-                    guard let self else { return }
-                    let newEntries = page.entries
-                        .filter { entry in
-                            guard entry.seq > target.prevSeq, entry.seq > target.minReadSeq else { return false }
-                            if let minSentAt = target.minSentAt {
-                                return entry.sentAt >= minSentAt
-                            }
-                            return true
-                        }
-                        .sorted { $0.seq < $1.seq }
-                    guard !newEntries.isEmpty else { return }
-                    let current = self.feedThreads[target.channelId] ?? target.thread
-                    let candidates = newEntries.map { entry in
-                        PendingReplyCandidate(
-                            channelId: target.channelId,
-                            entry: entry,
-                            parentTitle: current.parentTitle,
-                            parentOpponentId: current.parentOpponentId,
-                            resolvedParentName: current.resolvedParentName,
-                            rawThreadTitle: target.rawThreadTitle,
-                            rootMessageText: current.rootMessageText
-                        )
-                    }
-                    self.resolveAndEmitRepliesLocked(candidates)
-                }
-            }
-        }
-
         scheduleSafetyTimerLocked()
+    }
+
+    private func collectRepliesLocked(
+        _ entries: [DoorayChannelLogEntry], for thread: inout TrackedFeedThread, through target: Int64, fromFeed: Bool
+    ) -> [PendingReplyCandidate] {
+        var candidates: [PendingReplyCandidate] = []
+        let cutoff = thread.minimumSentAt
+        // Count even intentionally silent entries, but never use a later reply to cross a hole.
+        for entry in entries.sorted(by: { $0.seq < $1.seq }) {
+            guard entry.channelId == thread.channelId, entry.seq > thread.lastSeenSeq,
+                  entry.seq > thread.lastReadSeq, entry.seq <= target else { continue }
+            if entry.seq == thread.lastSeenSeq + 1 {
+                thread.lastSeenSeq = entry.seq
+                thread.advanceCursor()
+            } else if !thread.processedAhead.insert(entry.seq).inserted {
+                continue
+            }
+            if let cutoff, entry.sentAt < cutoff { continue }
+            candidates.append(PendingReplyCandidate(entry: entry, fromFeed: fromFeed))
+        }
+        return candidates
+    }
+
+    private func drainLogQueueLocked() {
+        guard isRunning, !isLowPowerMode, !isDisplaySleeping, !isDrainingLogQueue else { return }
+        isDrainingLogQueue = true
+        defer { isDrainingLogQueue = false }
+        let generation = self.generation
+        while logRequestsInFlight.count < 5 {
+            let id: String
+            let through: Int64?
+            if !gapQueue.isEmpty {
+                id = gapQueue.removeFirst()
+                guard let thread = feedThreads[id], listedThreadIds.contains(id),
+                      thread.lastSeenSeq < thread.targetSeq else { continue }
+                through = thread.targetSeq
+            } else if !visitedQueue.isEmpty {
+                id = visitedQueue.removeFirst()
+                guard !listedThreadIds.contains(id), trackedThreads[id] != nil,
+                      id != activeChannelIdProvider() else { continue }
+                through = nil
+            } else {
+                return
+            }
+            guard let thread = feedThreads[id], logRequestsInFlight.insert(id).inserted else { continue }
+            if through == nil {
+                let now = clock.now()
+                lastPollAt = now
+                trackedThreads[id]?.lastPolledAt = now
+            }
+            logsFetcher.fetchRecentChannelLogs(channelId: id, limit: logLimit(for: thread), bypassLogCache: true) { [weak self] page in
+                guard let self else { return }
+                self.runOnWatchQueue { [weak self] in
+                    guard let self, self.generation == generation else { return }
+                    self.logRequestsInFlight.remove(id)
+                    if let through {
+                        self.handleGapPageLocked(page, channelId: id, through: through)
+                    } else if let page {
+                        self.handleVisitedPageLocked(page, channelId: id)
+                    }
+                    self.drainLogQueueLocked()
+                }
+            }
+        }
+    }
+
+    private func handleGapPageLocked(_ page: DoorayChannelLogsPage?, channelId: String, through upper: Int64) {
+        guard !isLowPowerMode, !isDisplaySleeping, var thread = feedThreads[channelId] else { return }
+        if let page {
+            let replies = collectRepliesLocked(page.entries, for: &thread, through: upper, fromFeed: true)
+            feedThreads[channelId] = thread
+            resolveAndEmitRepliesLocked(replies)
+        }
+        logPendingGap(for: thread, through: upper)
+    }
+
+    private func logPendingGap(for thread: TrackedFeedThread, through upper: Int64) {
+        guard let logger, upper > thread.lastSeenSeq else { return }
+        let known = thread.processedAhead.lazy.filter { $0 <= upper }.count
+        let missing = upper - thread.lastSeenSeq - Int64(known)
+        logger.log("[thread-watcher] \(missing) reply sequence(s) pending")
+    }
+
+    private func logLimit(for thread: TrackedFeedThread) -> Int {
+        Int(min(100, max(10, thread.targetSeq - thread.lastSeenSeq)))
     }
 
     private func pollTrackedThreadsLocked(respectCooldown: Bool, forceAllActive: Bool = false) {
         guard isRunning, !isDisplaySleeping, !isLowPowerMode else { return }
         let now = clock.now()
-        pruneThreadsLocked(now: now, keepActiveId: activeChannelIdProvider())
-        let shouldRetryFeedBaseline = !feedBaselined
-            && (lastFeedFailureAt == .distantPast || now.timeIntervalSince(lastFeedFailureAt) >= 60.0)
-        if trackedThreads.isEmpty && !feedBaselined && !shouldRetryFeedBaseline {
-            scheduleSafetyTimerLocked()
-            return
-        }
         let settings = settingsStore.load()
         guard !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) else { return }
 
+        pruneThreadsLocked(now: now, keepActiveId: activeChannelIdProvider())
+        let shouldRetryFeedBaseline = !feedBaselined
+            && (lastFeedFailureAt == .distantPast || now.timeIntervalSince(lastFeedFailureAt) >= 60)
         if feedBaselined || !feedThreads.isEmpty || shouldRetryFeedBaseline {
-            pollThreadFeedLocked(respectCooldown: respectCooldown, isBaseline: !feedBaselined)
+            pollThreadFeedLocked(respectCooldown: respectCooldown) { [weak self] in
+                self?.pollVisitedThreadsLocked(respectCooldown: respectCooldown, forceAllActive: forceAllActive)
+            }
+        } else {
+            scheduleSafetyTimerLocked()
         }
+    }
 
-        if respectCooldown && now.timeIntervalSince(lastPollAt) < minPollCooldown {
-            return
-        }
-
+    private func pollVisitedThreadsLocked(respectCooldown: Bool, forceAllActive: Bool) {
+        guard isRunning, !isDisplaySleeping, !isLowPowerMode else { return }
+        let now = clock.now()
+        guard !respectCooldown || now.timeIntervalSince(lastPollAt) >= minPollCooldown else { return }
         let activeChannel = activeChannelIdProvider()
-        let eligibleIds = trackedThreads.values
-            .filter { thread in
-                // Threads already present in the authoritative feed are polled via fetchThreadChannels.
-                if feedThreads[thread.channelId] != nil {
-                    return false
-                }
-                guard !thread.inFlight, thread.channelId != activeChannel else { return false }
-                guard !forceAllActive else { return true }
-                // Tiered background safety cadence to avoid waking older quiet threads every 60s
-                let idleAge = max(0, now.timeIntervalSince(thread.lastActivityAt))
-                let requiredGap: TimeInterval
-                if idleAge < 900 {
-                    requiredGap = 0
-                } else if idleAge < 3600 {
-                    requiredGap = 180
-                } else {
-                    requiredGap = 600
-                }
-                return now.timeIntervalSince(thread.lastPolledAt) >= requiredGap
-            }
-            .map(\.channelId)
-        guard !eligibleIds.isEmpty else { return }
-
-        lastPollAt = now
-        for cid in eligibleIds {
-            guard var thread = trackedThreads[cid] else { continue }
-            thread.inFlight = true
-            thread.lastPolledAt = now
-            trackedThreads[cid] = thread
-
-            logsFetcher.fetchRecentChannelLogs(channelId: cid, limit: 10, bypassLogCache: true) { [weak self] page in
-                guard let self else { return }
-                self.runOnWatchQueue { [weak self] in
-                    guard let self else { return }
-                    self.handlePolledPageLocked(page, for: cid)
-                }
-            }
+        for (cid, tracked) in trackedThreads {
+            guard cid != activeChannel, !listedThreadIds.contains(cid),
+                  !logRequestsInFlight.contains(cid), !visitedQueue.contains(cid) else { continue }
+            let idleAge = now.timeIntervalSince(tracked.lastActivityAt)
+            let requiredGap: TimeInterval = idleAge < 900 ? 0 : (idleAge < 3600 ? 180 : 600)
+            guard forceAllActive || now.timeIntervalSince(tracked.lastPolledAt) >= requiredGap else { continue }
+            visitedQueue.append(cid)
         }
+        drainLogQueueLocked()
     }
 
-    private func handlePolledPageLocked(_ page: DoorayChannelLogsPage?, for channelId: String) {
-        guard var thread = trackedThreads[channelId] else { return }
-        thread.inFlight = false
-        trackedThreads[channelId] = thread
-        guard let page else { return }
-
-        guard let prevSeq = thread.lastSeenSeq else {
-            applyBaselinePageLocked(page, to: channelId)
-            return
+    private func handleVisitedPageLocked(_ page: DoorayChannelLogsPage, channelId: String) {
+        guard !isLowPowerMode, !isDisplaySleeping, trackedThreads[channelId] != nil,
+              var thread = feedThreads[channelId],
+              let maxSeq = page.entries.lazy.filter({ $0.channelId == channelId }).map(\.seq).max() else { return }
+        // If the feed rediscovered this thread while /logs was running, honor the feed's upper bound.
+        let fromFeed = listedThreadIds.contains(channelId)
+        if !fromFeed { thread.targetSeq = max(thread.targetSeq, maxSeq) }
+        let replies = collectRepliesLocked(page.entries, for: &thread, through: thread.targetSeq, fromFeed: fromFeed)
+        feedThreads[channelId] = thread
+        logPendingGap(for: thread, through: thread.targetSeq)
+        if !replies.isEmpty {
+            trackedThreads[channelId]?.lastActivityAt = clock.now()
         }
-
-        let newEntries = page.entries
-            .filter { $0.seq > prevSeq }
-            .sorted { $0.seq < $1.seq }
-        guard !newEntries.isEmpty else { return }
-
-        let maxSeq = newEntries.map(\.seq).max() ?? prevSeq
-        thread.lastSeenSeq = max(prevSeq, maxSeq)
-        thread.lastActivityAt = clock.now()
-        trackedThreads[channelId] = thread
-
-        let candidates = newEntries.map { entry in
-            PendingReplyCandidate(
-                channelId: channelId,
-                entry: entry,
-                parentTitle: thread.parentTitle,
-                parentOpponentId: nil,
-                resolvedParentName: nil,
-                rawThreadTitle: thread.topic,
-                rootMessageText: nil
-            )
-        }
-        resolveAndEmitRepliesLocked(candidates)
+        resolveAndEmitRepliesLocked(replies)
     }
 
-    private func resolveAndEmitRepliesLocked(_ candidates: [PendingReplyCandidate]) {
-        guard !candidates.isEmpty else { return }
+    private func isUnreadLocked(_ candidate: PendingReplyCandidate, activeChannel: String?) -> Bool {
+        let entry = candidate.entry
+        guard entry.channelId != activeChannel, let thread = feedThreads[entry.channelId],
+              entry.seq > thread.lastReadSeq else { return false }
+        if let readAt = lastReadAtByChannel[entry.channelId] {
+            let cutoff = candidate.fromFeed ? readAt : readAt.addingTimeInterval(AppConstants.readSuppressionWindowSeconds)
+            return entry.sentAt > cutoff
+        }
+        return true
+    }
+
+    private func resolveAndEmitRepliesLocked(
+        _ candidates: [PendingReplyCandidate],
+        seedEntries: [DoorayChannelLogEntry] = [],
+        parentChannels: Set<String> = []
+    ) {
+        guard !candidates.isEmpty || !seedEntries.isEmpty || !parentChannels.isEmpty else { return }
         let activeChannel = activeChannelIdProvider()
         let myMemberId = memberIdProvider()
-        let settings = settingsStore.load()
-        let mentionRule = settings.mentionRule
-
-        var filtered: [PendingReplyCandidate] = []
+        let mentionRule = settingsStore.load().mentionRule
+        let filtered = candidates.filter {
+            isUnreadLocked($0, activeChannel: activeChannel)
+                && Self.isPeerConversationEntry($0.entry, myMemberId: myMemberId, rule: mentionRule)
+        }
         var idsToResolve: Set<String> = []
-
-        for candidate in candidates {
-            let entry = candidate.entry
-            if let myMemberId, !myMemberId.isEmpty, entry.senderId == myMemberId {
-                continue
+        var channels = parentChannels
+        func collectNameIds(for entry: DoorayChannelLogEntry) {
+            if Self.nonempty(entry.senderName) == nil, !entry.isBotMessage,
+               let id = entry.senderId, DoorayDeepLinkResolver.isStrictAsciiDigits(id) {
+                idsToResolve.insert(id)
             }
-            if entry.displayText.isEmpty && entry.attachment == nil {
-                continue
-            }
-            if activeChannel == candidate.channelId {
-                continue
-            }
-            if let readAt = lastReadAtByChannel[candidate.channelId],
-               entry.sentAt <= readAt.addingTimeInterval(AppConstants.readSuppressionWindowSeconds) {
-                continue
-            }
-            if wasAlreadyDeliveredByOSLocked(
-                channelId: candidate.channelId,
-                threadTitle: feedThreads[candidate.channelId]?.threadTitle
-                    ?? Self.buildThreadTitle(
-                        parentTitle: candidate.parentTitle ?? candidate.resolvedParentName,
-                        rawThreadTitle: candidate.rawThreadTitle,
-                        rootMessageText: candidate.rootMessageText
-                    ),
-                entryText: entry.displayText,
-                sentAt: entry.sentAt
-            ) {
-                continue
-            }
-
-            if entry.isBotMessage && !Self.botEntryMentionsUser(entry, rule: mentionRule) {
-                continue
-            }
-
-            if (entry.senderName ?? "").isEmpty,
-               !entry.isBotMessage,
-               let sid = entry.senderId,
-               DoorayDeepLinkResolver.isStrictAsciiDigits(sid) {
-                idsToResolve.insert(sid)
-            }
-            if (candidate.parentTitle ?? candidate.resolvedParentName ?? "").isEmpty,
-               let oppId = candidate.parentOpponentId,
-               DoorayDeepLinkResolver.isStrictAsciiDigits(oppId) {
-                idsToResolve.insert(oppId)
-            }
-            filtered.append(candidate)
+            channels.insert(entry.channelId)
+        }
+        for candidate in filtered { collectNameIds(for: candidate.entry) }
+        for entry in seedEntries { collectNameIds(for: entry) }
+        for id in channels {
+            guard let thread = feedThreads[id], thread.parentTitle == nil, thread.resolvedParentName == nil,
+                  let opponent = thread.parentOpponentId, DoorayDeepLinkResolver.isStrictAsciiDigits(opponent) else { continue }
+            idsToResolve.insert(opponent)
         }
 
-        guard !filtered.isEmpty else { return }
-
-        let resolvedCandidates = filtered
+        let generation = self.generation
+        let resolvingChannels = channels
         let finishEmission: @Sendable ([String: String]) -> Void = { [weak self] nameMap in
             guard let self else { return }
             self.runOnWatchQueue { [weak self] in
-                guard let self, self.isRunning else { return }
-                self.emitResolvedRepliesLocked(resolvedCandidates, nameMap: nameMap, mentionRule: mentionRule)
+                guard let self, self.generation == generation, self.isRunning else { return }
+                self.updateResolvedParentNamesLocked(resolvingChannels, nameMap: nameMap)
+                let seeded = seedEntries.compactMap { self.makeNotification(for: $0, nameMap: nameMap, mentionRule: mentionRule) }
+                self.recordRecentNotifications(seeded)
+                self.emitResolvedRepliesLocked(filtered, nameMap: nameMap, mentionRule: mentionRule)
             }
         }
-
         if idsToResolve.isEmpty {
-            emitResolvedRepliesLocked(resolvedCandidates, nameMap: [:], mentionRule: mentionRule)
+            finishEmission([:])
         } else {
-            logsFetcher.resolveMemberNames(memberIds: idsToResolve) { nameMap in
-                finishEmission(nameMap)
-            }
+            logsFetcher.resolveMemberNames(memberIds: idsToResolve, completion: finishEmission)
         }
+    }
+
+    private func updateResolvedParentNamesLocked(_ channels: Set<String>, nameMap: [String: String]) {
+        guard !nameMap.isEmpty else { return }
+        var confirmed: [ThreadIdentity] = []
+        for id in channels.sorted() {
+            guard var thread = feedThreads[id], thread.parentTitle == nil, thread.resolvedParentName == nil,
+                  let opponent = thread.parentOpponentId, let name = Self.nonempty(nameMap[opponent]) else { continue }
+            let previous = thread.identity
+            thread.resolvedParentName = name
+            feedThreads[id] = thread
+            if thread.identity != previous { confirmed.append(thread.identity) }
+        }
+        emitThreadsConfirmed(confirmed)
     }
 
     private func emitResolvedRepliesLocked(
@@ -971,68 +821,30 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     ) {
         let activeChannel = activeChannelIdProvider()
         var notifications: [DoorayNotification] = []
-        var channelIdsLogged: Set<String> = []
-
         for candidate in candidates {
-            let entry = candidate.entry
-            if activeChannel == candidate.channelId {
-                continue
-            }
-
-            let resolvedSender = entry.senderName ?? entry.senderId.flatMap { nameMap[$0] }
-            let resolvedParent = candidate.parentTitle
-                ?? candidate.resolvedParentName
-                ?? candidate.parentOpponentId.flatMap { nameMap[$0] }
-
-            if var feed = feedThreads[candidate.channelId] {
-                if let resolvedParent, !resolvedParent.isEmpty {
-                    feed.resolvedParentName = resolvedParent
+            guard isUnreadLocked(candidate, activeChannel: activeChannel),
+                  let item = makeNotification(for: candidate.entry, nameMap: nameMap, mentionRule: mentionRule) else { continue }
+            if let osId = consumeMatchingOSDeliveryLocked(item) {
+                if let handler = stateLock.withLock({ _onDeliveryMatched }) {
+                    dispatchCallback { handler(item, osId) }
                 }
-                let updatedTitle = Self.buildThreadTitle(
-                    parentTitle: resolvedParent,
-                    rawThreadTitle: candidate.rawThreadTitle,
-                    rootMessageText: candidate.rootMessageText
-                )
-                feed.threadTitle = updatedTitle
-                feed.lastEmittedSeq = max(feed.lastEmittedSeq ?? 0, entry.seq)
-                feed.wasUnread = true
-                feedThreads[candidate.channelId] = feed
-            }
-
-            let resolvedTitle = feedThreads[candidate.channelId]?.threadTitle
-                ?? Self.buildThreadTitle(
-                    parentTitle: resolvedParent,
-                    rawThreadTitle: candidate.rawThreadTitle,
-                    rootMessageText: candidate.rootMessageText
-                )
-
-            let notif = makeNotification(
-                for: candidate,
-                resolvedSender: resolvedSender,
-                resolvedParent: resolvedParent,
-                resolvedTitle: resolvedTitle,
-                mentionRule: mentionRule
-            )
-            if let notif {
-                notifications.append(notif)
-                channelIdsLogged.insert(candidate.channelId)
+            } else {
+                notifications.append(item)
             }
         }
-
         guard !notifications.isEmpty else { return }
         recordRecentNotifications(notifications)
-        let emittedBatch = notifications
-        let channelDesc = channelIdsLogged.sorted().joined(separator: ",")
-        logger?.log("[thread-watcher] detected \(emittedBatch.count) new reply(ies) in tracked thread \(channelDesc)")
-        let handler = stateLock.withLock { _onNotifications }
-        guard let handler else { return }
-        if let callbackQueue {
-            callbackQueue.async {
-                handler(emittedBatch)
-            }
-        } else {
-            handler(emittedBatch)
+        logger?.log("[thread-watcher] detected \(notifications.count) new thread reply(ies)")
+        if let handler = stateLock.withLock({ _onNotifications }) {
+            let emitted = notifications
+            dispatchCallback { handler(emitted) }
         }
+    }
+
+    private static func isPeerConversationEntry(_ entry: DoorayChannelLogEntry, myMemberId: String?, rule: MentionRule) -> Bool {
+        if let myMemberId, !myMemberId.isEmpty, entry.senderId == myMemberId { return false }
+        guard !entry.displayText.isEmpty || entry.attachment != nil else { return false }
+        return !entry.isBotMessage || botEntryMentionsUser(entry, rule: rule)
     }
 
     private static func botEntryMentionsUser(_ entry: DoorayChannelLogEntry, rule: MentionRule) -> Bool {
@@ -1051,140 +863,47 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         return NotificationClassifier.containsMentionKeyword(in: combinedMentionText, rule: rule)
     }
 
+    private static func title(for identity: ThreadIdentity) -> String {
+        "\(identity.parentRoom) | \(identity.topic)"
+    }
+
     private func makeNotification(
-        for candidate: PendingReplyCandidate,
-        resolvedSender: String?,
-        resolvedParent: String?,
-        resolvedTitle: String,
+        for entry: DoorayChannelLogEntry,
+        nameMap: [String: String],
         mentionRule: MentionRule
     ) -> DoorayNotification? {
-        let entry = candidate.entry
-        let bodyText = entry.displayText
-        let rawNotificationBody: String
-        if !bodyText.isEmpty {
-            rawNotificationBody = bodyText
-        } else if let attTitle = entry.attachment?.title, !attTitle.isEmpty {
-            rawNotificationBody = attTitle
-        } else if let sender = resolvedSender, !sender.isEmpty {
-            rawNotificationBody = sender
-        } else {
-            return nil
-        }
-
+        guard let identity = feedThreads[entry.channelId]?.identity else { return nil }
+        let sender = Self.nonempty(entry.senderName) ?? entry.senderId.flatMap { nameMap[$0] }
+        let body = entry.displayText
         return NotificationClassifier.makeNotification(
             recId: 0,
-            title: resolvedTitle,
+            title: Self.title(for: identity),
             subtitle: nil,
-            body: rawNotificationBody,
+            body: body.isEmpty ? (entry.attachment?.title ?? "") : body,
             deliveredDate: entry.sentAt,
             isTest: false,
-            channelId: candidate.channelId,
+            channelId: entry.channelId,
             attachment: entry.attachment,
             rule: mentionRule,
-            explicitSender: resolvedSender
+            explicitSender: sender,
+            thread: identity,
+            channelLogId: entry.channelLogId,
+            channelSeq: entry.seq
         )
     }
 
-    private func seedRecentHistoryFromBaselineLocked(_ snapshot: DoorayThreadChannelsSnapshot) {
+    private func baselineHistoryEntriesLocked(
+        _ snapshot: DoorayThreadChannelsSnapshot, baselineIds: Set<String>, startedAt: Date
+    ) -> [DoorayChannelLogEntry] {
         let myMemberId = memberIdProvider()
         let mentionRule = settingsStore.load().mentionRule
-        var baselineCandidates: [PendingReplyCandidate] = []
-        var idsToResolve: Set<String> = []
-
-        for summary in snapshot.threads.prefix(10) {
-            guard let feed = feedThreads[summary.channelId] else { continue }
-            guard let latestPeer = summary.recentEntries
-                .filter({ entry in
-                    if let myMemberId, !myMemberId.isEmpty, entry.senderId == myMemberId {
-                        return false
-                    }
-                    if entry.displayText.isEmpty && entry.attachment == nil {
-                        return false
-                    }
-                    if entry.isBotMessage && !Self.botEntryMentionsUser(entry, rule: mentionRule) {
-                        return false
-                    }
-                    return true
-                })
-                .max(by: { $0.seq < $1.seq }) else {
-                continue
-            }
-
-            let candidate = PendingReplyCandidate(
-                channelId: summary.channelId,
-                entry: latestPeer,
-                parentTitle: feed.parentTitle,
-                parentOpponentId: feed.parentOpponentId,
-                resolvedParentName: feed.resolvedParentName,
-                rawThreadTitle: summary.title,
-                rootMessageText: feed.rootMessageText
-            )
-            baselineCandidates.append(candidate)
-
-            if (latestPeer.senderName ?? "").isEmpty,
-               !latestPeer.isBotMessage,
-               let sid = latestPeer.senderId,
-               DoorayDeepLinkResolver.isStrictAsciiDigits(sid) {
-                idsToResolve.insert(sid)
-            }
-            if (feed.parentTitle ?? feed.resolvedParentName ?? "").isEmpty,
-               let oppId = feed.parentOpponentId,
-               DoorayDeepLinkResolver.isStrictAsciiDigits(oppId) {
-                idsToResolve.insert(oppId)
-            }
-        }
-
-        guard !baselineCandidates.isEmpty else { return }
-
-        let resolvedBaselineCandidates = baselineCandidates
-        let finishBaselineHistory: @Sendable ([String: String]) -> Void = { [weak self] nameMap in
-            guard let self else { return }
-            self.runOnWatchQueue { [weak self] in
-                guard let self, self.isRunning else { return }
-                var seeded: [DoorayNotification] = []
-                for candidate in resolvedBaselineCandidates {
-                    let entry = candidate.entry
-                    let resolvedSender = entry.senderName ?? entry.senderId.flatMap { nameMap[$0] }
-                    let resolvedParent = candidate.parentTitle
-                        ?? candidate.resolvedParentName
-                        ?? candidate.parentOpponentId.flatMap { nameMap[$0] }
-                    if var feed = self.feedThreads[candidate.channelId],
-                       let resolvedParent, !resolvedParent.isEmpty,
-                       feed.resolvedParentName == nil {
-                        feed.resolvedParentName = resolvedParent
-                        feed.threadTitle = Self.buildThreadTitle(
-                            parentTitle: resolvedParent,
-                            rawThreadTitle: candidate.rawThreadTitle,
-                            rootMessageText: candidate.rootMessageText
-                        )
-                        self.feedThreads[candidate.channelId] = feed
-                    }
-                    let title = self.feedThreads[candidate.channelId]?.threadTitle
-                        ?? Self.buildThreadTitle(
-                            parentTitle: resolvedParent,
-                            rawThreadTitle: candidate.rawThreadTitle,
-                            rootMessageText: candidate.rootMessageText
-                        )
-                    if let notif = self.makeNotification(
-                        for: candidate,
-                        resolvedSender: resolvedSender,
-                        resolvedParent: resolvedParent,
-                        resolvedTitle: title,
-                        mentionRule: mentionRule
-                    ) {
-                        seeded.append(notif)
-                    }
-                }
-                self.recordRecentNotifications(seeded)
-            }
-        }
-
-        if idsToResolve.isEmpty {
-            finishBaselineHistory([:])
-        } else {
-            logsFetcher.resolveMemberNames(memberIds: idsToResolve) { nameMap in
-                finishBaselineHistory(nameMap)
-            }
+        return snapshot.threads.prefix(10).compactMap { summary in
+            guard listedThreadIds.contains(summary.channelId) else { return nil }
+            let isInitial = baselineIds.contains(summary.channelId)
+            return summary.recentEntries.lazy.filter {
+                $0.channelId == summary.channelId && (isInitial || $0.sentAt < startedAt)
+                    && Self.isPeerConversationEntry($0, myMemberId: myMemberId, rule: mentionRule)
+            }.max { $0.seq < $1.seq }
         }
     }
 
@@ -1192,12 +911,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         guard !newItems.isEmpty else { return }
         stateLock.withLock {
             for item in newItems {
-                _recentNotifications.removeAll { existing in
-                    existing.id == item.id
-                        || (existing.channelId == item.channelId
-                            && abs(existing.deliveredDate.timeIntervalSince(item.deliveredDate)) <= 2.0
-                            && existing.cleanBody == item.cleanBody)
-                }
+                _recentNotifications.removeAll { $0.matchesDelivery(of: item, within: osNotificationSuppressionWindow) }
                 _recentNotifications.append(item)
             }
             _recentNotifications.sort { lhs, rhs in
@@ -1212,62 +926,49 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         }
     }
 
-    private func emitThreadRead(channelId: String, knownTitles: Set<String>) {
-        let handler = stateLock.withLock { _onThreadRead }
-        guard let handler else { return }
-        logger?.log("[thread-watcher] remote read detected for thread \(channelId)")
+    private func dispatchCallback(_ work: @escaping @Sendable () -> Void) {
         if let callbackQueue {
-            callbackQueue.async {
-                handler(channelId, knownTitles)
+            let generation = self.generation
+            callbackQueue.async { [weak self] in
+                guard let self, self.stateLock.withLock({ self.generation == generation }) else { return }
+                work()
             }
         } else {
-            handler(channelId, knownTitles)
+            work()
         }
     }
 
-    private func isMediaEquivalent(entryText: String, osBody: String) -> Bool {
-        if let kind = MediaKind(body: entryText), kind == MediaKind(body: osBody) { return true }
-        func isFile(_ s: String) -> Bool {
-            s.hasPrefix("[파일]") || s.contains("파일을 보냈습니다")
+    private func emitThreadRead(channelId: String, knownTitles: Set<String>) {
+        if let handler = stateLock.withLock({ _onThreadRead }) {
+            dispatchCallback { handler(channelId, knownTitles) }
         }
-        return isFile(entryText) && isFile(osBody)
     }
 
-    private func wasAlreadyDeliveredByOSLocked(
-        channelId: String,
-        threadTitle: String?,
-        entryText: String,
-        sentAt: Date
-    ) -> Bool {
-        for os in recentOSNotifications {
-            guard !os.cleanBody.isEmpty else { continue }
-            let mediaMatch = !entryText.isEmpty && isMediaEquivalent(entryText: entryText, osBody: os.cleanBody)
-            let bodiesOverlap = entryText.isEmpty
-                || os.cleanBody == entryText
-                || os.cleanBody.contains(entryText)
-                || entryText.contains(os.cleanBody)
-                || mediaMatch
-            if os.channelId == channelId,
-               abs(os.deliveredDate.timeIntervalSince(sentAt)) <= osNotificationSuppressionWindow,
-               bodiesOverlap {
-                return true
+    private func emitThreadsConfirmed(_ threads: [ThreadIdentity]) {
+        guard !threads.isEmpty else { return }
+        let handler = stateLock.withLock {
+            for index in _recentNotifications.indices {
+                if let thread = threads.first(where: { $0.channelId == _recentNotifications[index].channelId }) {
+                    _recentNotifications[index].thread = thread
+                }
             }
-            if os.channelId == nil || os.channelId == channelId {
-                let matchingTitle = threadTitle.map { !$0.isEmpty && ChannelTitleMatcher.titlesMatch(os.title, $0) } ?? false
-                if matchingTitle,
-                   abs(os.deliveredDate.timeIntervalSince(sentAt)) <= osNotificationSuppressionWindow,
-                   !entryText.isEmpty,
-                   (os.cleanBody == entryText || mediaMatch) {
-                    return true
-                }
-                if !entryText.isEmpty,
-                   min(entryText.count, os.cleanBody.count) >= 12,
-                   abs(os.deliveredDate.timeIntervalSince(sentAt)) <= 30.0,
-                   (os.cleanBody == entryText || os.cleanBody.contains(entryText) || entryText.contains(os.cleanBody)) {
-                    return true
-                }
+            return _onThreadsConfirmed
+        }
+        if let handler { dispatchCallback { handler(threads) } }
+    }
+
+    private func consumeMatchingOSDeliveryLocked(_ notification: DoorayNotification) -> UUID? {
+        var nearest: Int?
+        var shortest = Double.infinity
+        for index in recentOSNotifications.indices {
+            let item = recentOSNotifications[index]
+            let distance = abs(item.deliveredDate.timeIntervalSince(notification.deliveredDate))
+            if distance < shortest, item.matchesDelivery(of: notification, within: osNotificationSuppressionWindow) {
+                nearest = index
+                shortest = distance
             }
         }
-        return false
+        guard let nearest else { return nil }
+        return recentOSNotifications.remove(at: nearest).id
     }
 }

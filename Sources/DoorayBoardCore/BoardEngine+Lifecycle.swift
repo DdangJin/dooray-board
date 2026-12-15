@@ -49,11 +49,13 @@ extension BoardEngine {
         let settings = settingsStore.load()
         var channelId: String?
         let cardTitle: String
+        let thread: ThreadIdentity?
         var dismissedBannerIds: [UUID] = []
         var boardCardsMutated = false
         var preEffects: [BoardEffect] = []
 
         if let cardIdx = _snapshot.cards.firstIndex(where: { $0.id == cardId }) {
+            thread = _snapshot.cards[cardIdx].thread
             cardTitle = _snapshot.cards[cardIdx].title
             channelId = _snapshot.cards[cardIdx].channelId
             if channelId == nil,
@@ -74,6 +76,7 @@ extension BoardEngine {
         } else if let banner = bannerNotifications.first(where: { $0.id == cardId }) {
             // Opening the conversation handles every message coalesced into its banner.
             let group = removeBannerGroupLocked(containing: cardId)
+            thread = banner.thread
             cardTitle = banner.title
             channelId = banner.channelId ?? lookupChannelIdForTitleLocked(cardTitle, settings: settings)
             recordHandledMessagesLocked(group)
@@ -83,7 +86,7 @@ extension BoardEngine {
         }
 
         var navChannelId = channelId
-        if navChannelId == nil, let parentTitle = ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: cardTitle) {
+        if navChannelId == nil, let parentTitle = thread?.parentRoom {
             navChannelId = lookupChannelIdForTitleLocked(parentTitle, settings: settings)
             if navChannelId == nil {
                 let strippedParent = ChannelTitleMatcher.strippingMultiTenantPrefix(parentTitle)
@@ -181,7 +184,7 @@ extension BoardEngine {
                 directChannelId = mapped
             }
             var navChannelId = directChannelId
-            if navChannelId == nil, let parentTitle = ChannelTitleMatcher.parentRoomTitle(fromThreadTitle: recent.title) {
+            if navChannelId == nil, let parentTitle = recent.thread?.parentRoom {
                 navChannelId = lookupChannelIdForTitleLocked(parentTitle, settings: settings)
                 if navChannelId == nil {
                     let strippedParent = ChannelTitleMatcher.strippingMultiTenantPrefix(parentTitle)
@@ -284,7 +287,7 @@ extension BoardEngine {
         if updatedSettings.displayMode == .dedicatedBoard {
             if !bannerNotifications.isEmpty {
                 for banner in bannerNotifications {
-                    let isVIP = updatedSettings.isVIPChannel(title: banner.title)
+                    let isVIP = updatedSettings.isVIPChannel(title: banner.title, thread: banner.thread)
                     _ = upsertBoardNotificationLocked(
                         banner,
                         rule: updatedSettings.mentionRule,
@@ -322,7 +325,8 @@ extension BoardEngine {
                 snippet: snippet,
                 priority: item.priority,
                 deliveredDate: item.deliveredDate,
-                isCurrentlyVisible: isRecentNotificationVisibleLocked(item, displayMode: settings.displayMode)
+                isCurrentlyVisible: isRecentNotificationVisibleLocked(item, displayMode: settings.displayMode),
+                thread: item.thread
             )
         }
     }
@@ -404,9 +408,7 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
 
-        guard maxCount > 0 else { return [] }
-        pausedArrivals.removeAll()
-        updatePausedCatchUpSnapshotLocked()
+        guard maxCount > 0, !_snapshot.isScreenLocked else { return [] }
         let initialSettings = settingsStore.load()
         let candidates = mergedRecentCandidatesLocked(fallbackCandidates: fallbackCandidates, settings: initialSettings)
         guard !candidates.isEmpty else { return [] }
@@ -433,7 +435,15 @@ extension BoardEngine {
         _snapshot.isBoardHidden = settings.isBoardHidden
 
         let prepared = missing.map { prepareForReplayLocked($0, settings: settings) }
-        let effects = showBatchLocked(Array(prepared.reversed()), bypassFilter: true, recordInRecentHistory: false)
+        var effects = showBatchLocked(Array(prepared.reversed()), bypassFilter: true, recordInRecentHistory: false)
+        if !pausedArrivals.isEmpty {
+            let restored = Set(prepared.filter { isRecentNotificationVisibleLocked($0, displayMode: settings.displayMode) }.map(\.id))
+            prunePausedArrivalsLocked { restored.contains($0.id) }
+            if settings.displayMode == .dedicatedBoard {
+                effects.removeAll { if case .renderBoard = $0 { return true }; return false }
+                effects.append(.renderBoard(_snapshot))
+            }
+        }
         if settings.displayMode == .dedicatedBoard {
             grantReplayGraceLocked(for: prepared)
         }
@@ -463,17 +473,17 @@ extension BoardEngine {
         let initialSettings = settingsStore.load()
         let now = clock.now()
         let candidates = buffered.filter { item in
-            if isChannelMutedLocked(item.title, settings: initialSettings, now: now) {
+            if isChannelMutedLocked(item.title, settings: initialSettings, now: now, thread: item.thread) {
                 return false
             }
-            let isVIP = initialSettings.isVIPChannel(title: item.title)
+            let isVIP = initialSettings.isVIPChannel(title: item.title, thread: item.thread)
             if isNotificationMutedByKeywordLocked(item, settings: initialSettings, isVIP: isVIP) {
                 return false
             }
             if !isVIP && !initialSettings.filterMode.allows(item.priority) {
                 return false
             }
-            if let readSyncWatcher,
+            if !(item.isThread && item.channelSeq != nil), let readSyncWatcher,
                readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate) {
                 return false
             }

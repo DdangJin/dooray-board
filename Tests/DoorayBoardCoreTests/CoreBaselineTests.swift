@@ -88,6 +88,118 @@ struct CoreBaselineTests {
         #expect(settings.mutedUntilByTitle["만료뮤트방"] == nil)
     }
 
+    @Test("Only confirmed threads inherit room settings and group by the verified channel")
+    func confirmedThreadsUseVerifiedParentAndChannel() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let parent = "개발팀 | 운영"
+        let topic = "재시작 일정"
+        let title = "\(parent) | \(topic)"
+        let identity = ThreadIdentity(channelId: "42", parentRoom: parent, topic: topic)
+        let settings = SettingsSnapshot(
+            hiddenChannelTitles: [parent],
+            mutedUntilByTitle: ["개발팀": now.addingTimeInterval(60)],
+            vipChannelTitles: [parent]
+        )
+        let room = NotificationClassifier.makeNotification(
+            recId: 0, title: title, subtitle: nil, body: "확인", deliveredDate: now,
+            isTest: false, channelId: "41", rule: MentionRule()
+        )
+        let thread = NotificationClassifier.makeNotification(
+            recId: 0, title: title, subtitle: nil, body: "확인", deliveredDate: now,
+            isTest: false, channelId: "42", rule: MentionRule(), thread: identity
+        )
+        #expect(!room.isThread)
+        #expect(room.priority == .group)
+        #expect(!settings.isChannelMuted(room.title, at: now, thread: room.thread))
+        #expect(!settings.isVIPChannel(title: room.title, thread: room.thread))
+        #expect(ChannelTitleMatcher.displayTitle(room.title) == title)
+        #expect(ChannelTitleMatcher.displayTitle(room.title, hidingThreadTopic: true) == "개발팀")
+        #expect(thread.threadComponents?.parentRoom == parent)
+        #expect(thread.threadComponents?.threadTopic == topic)
+        #expect(settings.isChannelMuted(thread.title, at: now, thread: thread.thread))
+        #expect(settings.isVIPChannel(title: thread.title, thread: thread.thread))
+        #expect(ChannelTitleMatcher.displayTitle(thread.title, hidingThreadTopic: true, thread: identity) == parent)
+        #expect(!ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: title, targetTitle: "개발팀", thread: identity))
+
+        let sameThreadNewTitle = DoorayNotification(
+            recId: 0, title: "변경된 제목", subtitle: nil, body: "다음 답글",
+            deliveredDate: now, isTest: false, channelId: "42", thread: identity
+        )
+        let otherThread = DoorayNotification(
+            recId: 0, title: title, subtitle: nil, body: "다른 답글",
+            deliveredDate: now, isTest: false, channelId: "43",
+            thread: ThreadIdentity(channelId: "43", parentRoom: parent, topic: topic)
+        )
+        let snapshot = BoardSnapshot(cards: [
+            ChannelCard(channelId: "42", title: title, messages: [thread]),
+        ])
+        #expect(snapshot.isRoomVisible(for: sameThreadNewTitle))
+        #expect(!snapshot.isRoomVisible(for: otherThread))
+        #expect(!snapshot.isRoomVisible(for: room))
+
+        let shortened = String(repeating: "가", count: 60) + "…"
+        let full = String(repeating: "가", count: 70)
+        let shortenedIdentity = ThreadIdentity(channelId: "43", parentRoom: parent, topic: shortened)
+        #expect(ChannelTitleMatcher.matchesRoomOrParent(
+            candidateTitle: "\(parent) | \(shortened)", targetTitle: "\(parent) | \(full)", thread: shortenedIdentity
+        ))
+        #expect(!ChannelTitleMatcher.matchesRoomOrParent(
+            candidateTitle: "\(parent) | \(shortened)", targetTitle: "\(parent) | \(full)"
+        ))
+        #expect(!ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: "개발 | 공지…", targetTitle: "개발 | 공지"))
+
+        let os = DoorayNotification(
+            recId: 7, title: "\(parent) | \(full)", subtitle: nil, body: "확인",
+            deliveredDate: now, isTest: false
+        )
+        let reply = DoorayNotification(
+            recId: 0, title: "\(parent) | \(shortened)", subtitle: nil, body: "확인", sender: "김 테스트",
+            deliveredDate: now, isTest: false, channelId: "43", thread: shortenedIdentity, channelSeq: 9
+        )
+        #expect(os.matchesDelivery(of: reply, within: 5))
+        #expect(reply.matchesDelivery(of: os, within: 5))
+        #expect(!reply.isSameBannerConversation(as: os))
+    }
+
+    @Test("Delivery matching does not collapse distinct messages with shared content")
+    func deliveryMatchingUsesConversationSourceAndFullContent() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func message(
+            _ body: String, rec: Int64 = 0, channel: String? = "42", sender: String? = "김 테스트",
+            offset: TimeInterval = 0, log: String? = nil, seq: Int64? = nil
+        ) -> DoorayNotification {
+            DoorayNotification(
+                recId: rec, title: "테스트방", subtitle: nil, body: body, sender: sender,
+                deliveredDate: now.addingTimeInterval(offset), isTest: false, channelId: channel,
+                channelLogId: log, channelSeq: seq
+            )
+        }
+
+        let os = message("확인", rec: 1)
+        let log = message("확인", sender: " 김  테스트 ", offset: 5, log: "100", seq: 5)
+        #expect(os.matchesDelivery(of: log, within: 5))
+        #expect(log.matchesDelivery(of: os, within: 5))
+        #expect(!os.matchesDelivery(of: message("확인 부탁드립니다"), within: 5))
+        #expect(!os.matchesDelivery(of: message("확인", sender: "박 테스트"), within: 5))
+        #expect(!os.matchesDelivery(of: message("확인", channel: "43"), within: 5))
+        #expect(!os.matchesDelivery(of: message("확인", offset: 5.01), within: 5))
+        #expect(!os.matchesDelivery(of: message("확인", rec: 2), within: 5))
+        #expect(!message("", rec: 1).matchesDelivery(of: message(""), within: 5))
+        #expect(message("사진을 보냈습니다.", rec: 1).matchesDelivery(of: message("[사진] a.png"), within: 5))
+        #expect(!message("[사진] b.png", rec: 1).matchesDelivery(of: message("[사진] a.png"), within: 5))
+        #expect(message("파일을 보냈습니다.", rec: 1).matchesDelivery(of: message("[파일] report.pdf"), within: 5))
+        #expect(log.matchesDelivery(of: message("정리된 다른 본문", log: "100", seq: 5), within: 5))
+        #expect(log.matchesDelivery(of: message("확인", seq: 5), within: 5))
+        #expect(!log.matchesDelivery(of: message("확인", log: "101", seq: 5), within: 5))
+        #expect(!log.matchesDelivery(of: message("확인", seq: 6), within: 5))
+        #expect(!log.matchesDelivery(of: message("확인", channel: nil, log: "100", seq: 5), within: 5))
+
+        let alreadyMerged = message("확인", rec: 1, log: "100", seq: 5)
+        #expect(alreadyMerged.matchesDelivery(of: log, within: 5))
+        #expect(!alreadyMerged.matchesDelivery(of: message("확인", log: "101", seq: 6), within: 5))
+        #expect(!alreadyMerged.matchesDelivery(of: message("확인"), within: 5))
+    }
+
     @Test("Legacy fullScreen displayStyle maps cleanly to dedicatedBoard")
     func legacyDisplayModeCompatibility() {
         #expect(DisplayMode.fromStoredRawValue("fullScreen") == .dedicatedBoard)

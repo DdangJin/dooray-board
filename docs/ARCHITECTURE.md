@@ -41,7 +41,7 @@ flowchart LR
 
 ### ① `UserNotedWatcher` (신규 알림 감지)
 - **엄격 읽기 전용 감시**: `~/Library/Group Containers/group.com.apple.usernoted/db2/db`를 `SQLITE_OPEN_READONLY`로만 열고 쿼리 직후 닫습니다.
-- **이벤트 기반 + 적응형 백업 폴링**: `db2/`·`db-wal` `kqueue` 감시(60ms 버스트 디바운스, `.delete`/`.revoke`/`.rename` 재오픈 시 타이머 완화 재조정)와 `stat` 백업 폴링(`15.0s`/`30.0s` 저전력/잠자기 중단)을 병행하며, 배치 알림(`LIMIT 20`)을 단일 보드 재렌더링으로 합칩니다.
+- **이벤트 기반 + 적응형 백업 폴링**: `db2/`·`db-wal` `kqueue` 감시(60ms 버스트 디바운스, `.delete`/`.revoke`/`.rename` 재오픈 시 타이머 완화 재조정)와 `stat` 백업 폴링(`15.0s`/`30.0s` 저전력/잠자기 중단)을 병행하며, 조회 시작 시점까지의 새 알림을 순번대로 20건씩 모두 수집합니다. 최근 이력은 20건만 유지합니다.
 - **커서 & 안전성**: 시작 시 `COALESCE(MAX(rec_id), 0)`로 커서를 잡고 제로 카피 바이너리 plist 파서로 `req.titl`/`subt`/`body`를 추출하며, `SQLITE_BUSY`/`LOCKED` 시 시그니처를 커밋하지 않고 재시도합니다. TCC 거부 시 우회하지 않고 3초 주기로 확인합니다.
 
 ### ② `DoorayLogWatcher` (읽음 동기화 & 유령 알림 차단)
@@ -55,8 +55,8 @@ flowchart LR
 - **원본 요청**: 메시지에 적힌 URL을 따라가지 않고 숫자로 검증한 스티커 팩과 스티커 ID 또는 대화방과 파일 ID로 메신저 API 경로를 구성합니다.
   응답을 받은 뒤 크기와 이미지 형식을 검사하고 GIF 프레임을 변환하지 않은 채 보드와 배너에 전달합니다.
 - **`:memory:` 쿠키 + WAPI 첨부 보강**: `config.json` 기반 `apiHost`로 `Cookies`(+`-wal`) 변경을 감지할 때만 `sqlite3_backup_init`으로 `:memory:` 복제(900s 적중/30s 미적중/60s 거부 쿨다운 및 401/403 동일 시그니처 재클론 단락)해 `/messenger/v1/api/channel/<id>/logs`를 비동기 조회합니다. 인플라이트 병합, `purgeGeneration` 스테일 차단, `±120s` + 정규화 본문/발신자 매칭, `1.0s` 1회 재시도로 첨부 제목·본문·링크·색상·멘션 승격을 반영합니다.
-- **글타래 답글 감시 (`DoorayThreadReplyWatcher`)**: 시작 시 `/messenger/v1/api/thread-channels`(참여 최신 20개)를 베이스라인으로 삼고 오프라인·저전력 시작·초기 0스레드 정지를 자동 복구합니다. 기읽음(`seq <= readSeq`)을 차단하고, `recentEntries`·`/logs`·배치 멤버 이름(`/v2/wapi/members?ids=...`, 50건 청크) 및 사진/파일 답글(`[사진]`/`[파일]`)을 해석하며, 단문 한국어·미디어 OS 알림 중복을 제거하고 원격 읽음 감지 시 `onThreadRead`로 보드/배너를 자동 닫습니다.
-- **글타래 판정**: 참여 글타래 목록에 있거나 `대화방 | 주제` 형식의 제목이 확인된 대화만 추적합니다. 대화방 생성·멤버 초대 기록은 글타래 주제와 답글에서 제외합니다.
+- **글타래 답글 감시 (`DoorayThreadReplyWatcher`)**: 시작 시 `/messenger/v1/api/thread-channels`(참여 최신 20개)를 베이스라인으로 삼고 오프라인·저전력 시작·초기 0스레드 정지를 자동 복구합니다. 기읽음(`seq <= readSeq`)을 차단하고, `recentEntries`·`/logs`·배치 멤버 이름(`/v2/wapi/members?ids=...`, 50건 청크) 및 사진/파일 답글(`[사진]`/`[파일]`)을 해석하며, 단문 한국어·미디어 OS 알림 중복을 제거하고 일부만 읽은 경우 읽은 순번까지 정리합니다. 누락된 순번은 최대 5개 대화방씩 재조회하며, 최근 100건 밖의 누락분은 복구되지 않을 수 있습니다.
+- **글타래 판정**: 참여 목록에서 채널 ID를 확인한 뒤에만 글타래로 표시합니다. 그 전에는 `대화방 | 주제`도 일반 대화방이며 부모방 규칙을 상속하지 않습니다. 대화방 생성·멤버 초대 기록은 주제와 답글에서 제외합니다.
 - **이중 소스 병합 & 부모방 상속**: `BoardEngine`은 `usernoted`(`recId > 0`)와 `DoorayThreadReplyWatcher`(`recId == 0`)의 동일 글타래 알림을 자동 병합하고, `ChannelTitleMatcher.matchesRoomOrParent`로 부모 대화방의 숨김·일시숨김·VIP 규칙을 하위 글타래에 상속합니다.
 
 ### ④ `NotificationClassifier`, `FocusModeWatcher`, `GlobalHotKeyManager` & `BoardEngine`

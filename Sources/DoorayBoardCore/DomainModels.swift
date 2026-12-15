@@ -175,6 +175,20 @@ public enum MediaKind: Sendable {
     }
 }
 
+public struct ThreadIdentity: Equatable, Sendable {
+    public let channelId: String
+    public let parentChannelId: String?
+    public let parentRoom: String
+    public let topic: String
+
+    public init(channelId: String, parentChannelId: String? = nil, parentRoom: String, topic: String) {
+        self.channelId = channelId
+        self.parentChannelId = parentChannelId
+        self.parentRoom = parentRoom
+        self.topic = topic
+    }
+}
+
 public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public let id: UUID
     public let recId: Int64
@@ -189,16 +203,17 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public var channelId: String?
     public var attachment: NotificationAttachment?
     public var repeatCount: Int
+    public var thread: ThreadIdentity?
+    public var channelLogId: String?
+    public var channelSeq: Int64?
 
     public var mediaKind: MediaKind? { MediaKind(body: cleanBody) }
 
     public var threadComponents: (parentRoom: String, threadTopic: String)? {
-        ChannelTitleMatcher.splitThreadTitle(title)
+        thread.map { ($0.parentRoom, $0.topic) }
     }
 
-    public var isThread: Bool {
-        threadComponents != nil
-    }
+    public var isThread: Bool { thread != nil }
 
     public init(
         id: UUID = UUID(),
@@ -213,7 +228,10 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
         isTest: Bool,
         channelId: String? = nil,
         attachment: NotificationAttachment? = nil,
-        repeatCount: Int = 1
+        repeatCount: Int = 1,
+        thread: ThreadIdentity? = nil,
+        channelLogId: String? = nil,
+        channelSeq: Int64? = nil
     ) {
         self.id = id
         self.recId = recId
@@ -228,24 +246,106 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
         self.channelId = channelId
         self.attachment = attachment
         self.repeatCount = max(1, repeatCount)
+        self.thread = thread
+        self.channelLogId = channelLogId
+        self.channelSeq = channelSeq
     }
 }
 
 extension DoorayNotification {
-    /// Banners for the same conversation coalesce into one. A thread is its own conversation: its
-    /// title-resolved channelId may be the parent room's, so threads also compare titles, with
-    /// `threadTitlesMatch` because one thread arrives under OS-truncated and feed-snippet titles.
+    private var conversationChannelId: String? {
+        thread?.channelId ?? channelId.flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    /// The same conversation may arrive under different titles. A known channel ID takes precedence.
     public func isSameBannerConversation(as other: DoorayNotification) -> Bool {
-        guard isTest == other.isTest, isThread == other.isThread else { return false }
-        let lhsChannel = channelId.flatMap { $0.isEmpty ? nil : $0 }
-        let rhsChannel = other.channelId.flatMap { $0.isEmpty ? nil : $0 }
-        if let lhsChannel, let rhsChannel {
-            if lhsChannel != rhsChannel { return false }
-            if !isThread { return true }
+        isSameConversation(
+            channelId: other.conversationChannelId, title: other.title, thread: other.thread, isTest: other.isTest
+        )
+    }
+
+    fileprivate func isSameConversation(channelId: String?, title: String, thread: ThreadIdentity?, isTest: Bool) -> Bool {
+        guard self.isTest == isTest else { return false }
+        if let lhsChannel = conversationChannelId, let channelId, !channelId.isEmpty {
+            return lhsChannel == channelId
         }
-        return isThread
-            ? ChannelTitleMatcher.threadTitlesMatch(title, other.title)
-            : ChannelTitleMatcher.titlesMatch(title, other.title)
+        guard self.thread == nil, thread == nil else { return false }
+        return ChannelTitleMatcher.titlesMatch(self.title, title)
+    }
+
+    /// Strong IDs identify a delivery; content and time are only a fallback for OS-to-server pairs.
+    /// Callers resolve ambiguity among multiple content matches by choosing the nearest unused sample.
+    public func matchesDelivery(of other: DoorayNotification, within seconds: TimeInterval = 5) -> Bool {
+        guard isTest == other.isTest else { return false }
+        if id == other.id || (recId > 0 && recId == other.recId) { return true }
+        let isOS = recId > 0
+        let otherIsOS = other.recId > 0
+        guard !isTest, !isOS || !otherIsOS else { return false }
+
+        let sameKnownChannel: Bool
+        if let lhsChannel = conversationChannelId, let rhsChannel = other.conversationChannelId {
+            guard lhsChannel == rhsChannel else { return false }
+            sameKnownChannel = true
+        } else {
+            sameKnownChannel = false
+        }
+
+        let log = channelLogId.flatMap { $0.isEmpty ? nil : $0 }
+        let otherLog = other.channelLogId.flatMap { $0.isEmpty ? nil : $0 }
+        let seq = channelSeq.flatMap { $0 > 0 ? $0 : nil }
+        let otherSeq = other.channelSeq.flatMap { $0 > 0 ? $0 : nil }
+        if let seq, let otherSeq, seq != otherSeq { return false }
+        if let log, let otherLog, log != otherLog { return false }
+        if sameKnownChannel {
+            if log != nil && log == otherLog { return true }
+            if seq != nil && seq == otherSeq { return true }
+        }
+
+        guard isOS != otherIsOS,
+              // An OS record that already represents a server delivery cannot claim another one.
+              (isOS ? log == nil && seq == nil : otherLog == nil && otherSeq == nil),
+              abs(deliveredDate.timeIntervalSince(other.deliveredDate)) <= seconds else { return false }
+        if !sameKnownChannel {
+            guard ChannelTitleMatcher.completeTitlesMatch(title, other.title)
+                || (thread.map {
+                    ChannelTitleMatcher.matchesThreadTitleVariant(candidateTitle: title, targetTitle: other.title, thread: $0)
+                } ?? false)
+                || (other.thread.map {
+                    ChannelTitleMatcher.matchesThreadTitleVariant(candidateTitle: other.title, targetTitle: title, thread: $0)
+                } ?? false) else { return false }
+        }
+
+        let lhsBody = cleanBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rhsBody = other.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !lhsBody.isEmpty, !rhsBody.isEmpty,
+              lhsBody == rhsBody || Self.hasEquivalentMedia(lhsBody, rhsBody) else { return false }
+
+        if let sender, let otherSender = other.sender, sender != otherSender {
+            let lhs = ChannelTitleMatcher.normalize(sender)
+            let rhs = ChannelTitleMatcher.normalize(otherSender)
+            if !lhs.isEmpty, !rhs.isEmpty, lhs != rhs { return false }
+        }
+        return true
+    }
+
+    private static func hasEquivalentMedia(_ lhs: String, _ rhs: String) -> Bool {
+        func filenamesMatch(prefix: String) -> Bool {
+            guard lhs.hasPrefix(prefix), rhs.hasPrefix(prefix) else { return true }
+            return lhs.dropFirst(prefix.count) == rhs.dropFirst(prefix.count)
+        }
+
+        if let kind = MediaKind(body: lhs), kind == MediaKind(body: rhs) {
+            return kind != .photo || filenamesMatch(prefix: "[사진] ")
+        }
+        func isFile(_ body: String) -> Bool {
+            switch body {
+            case "[파일]", "파일을 보냈습니다.", "파일을 전송했습니다.", "파일을 보냈습니다", "파일을 전송했습니다":
+                return true
+            default:
+                return body.hasPrefix("[파일] ")
+            }
+        }
+        return isFile(lhs) && isFile(rhs) && filenamesMatch(prefix: "[파일] ")
     }
 
     /// Identical deliveries (same sender, text and attachment) count once in a coalesced banner.
@@ -266,12 +366,22 @@ public struct ChannelCard: Equatable, Sendable, Identifiable {
     public var overflowMessageCount: Int
     public var isVIP: Bool
 
+    public var thread: ThreadIdentity? { messages.first?.thread }
+
     public var threadComponents: (parentRoom: String, threadTopic: String)? {
-        ChannelTitleMatcher.splitThreadTitle(title)
+        messages.first?.threadComponents
     }
 
-    public var isThread: Bool {
-        threadComponents != nil
+    public var isThread: Bool { thread != nil }
+
+    public func isSameConversation(as notification: DoorayNotification) -> Bool {
+        guard let latest = messages.first else { return false }
+        return notification.isSameConversation(
+            channelId: thread?.channelId ?? channelId ?? latest.channelId,
+            title: title,
+            thread: thread,
+            isTest: latest.isTest
+        )
     }
 
     public var totalMessageCount: Int {

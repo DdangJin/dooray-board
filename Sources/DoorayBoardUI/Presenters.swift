@@ -116,9 +116,9 @@ public struct DefaultBoardPresenter: BoardPresenterProtocol {
         if privacyModeEnabled {
             if let threadParts = card.threadComponents {
                 parts.append("글타래")
-                parts.append(threadParts.parentRoom)
+                parts.append(ChannelTitleMatcher.displayTitle(threadParts.parentRoom))
             } else {
-                parts.append(ChannelTitleMatcher.displayTitle(card.title))
+                parts.append(ChannelTitleMatcher.displayTitle(card.title, hidingThreadTopic: true))
             }
             parts.append("\(prioLabel) 알림 \(card.messages.count)건")
             parts.append("내용 가림 적용됨")
@@ -126,8 +126,8 @@ public struct DefaultBoardPresenter: BoardPresenterProtocol {
         }
         if let threadParts = card.threadComponents {
             parts.append("글타래")
-            parts.append(threadParts.parentRoom)
-            parts.append(threadParts.threadTopic)
+            parts.append(ChannelTitleMatcher.displayTitle(threadParts.parentRoom))
+            parts.append(ChannelTitleMatcher.displayTitle(threadParts.threadTopic))
         } else {
             parts.append(ChannelTitleMatcher.displayTitle(card.title))
         }
@@ -178,13 +178,13 @@ public struct DefaultBannerPresenter: BannerPresenterProtocol {
     ) -> String {
         if privacyModeEnabled {
             if let threadParts = notification.threadComponents {
-                return "글타래, \(threadParts.parentRoom), 새 알림, 내용 가림 적용됨"
+                return "글타래, \(ChannelTitleMatcher.displayTitle(threadParts.parentRoom)), 새 알림, 내용 가림 적용됨"
             }
-            return "\(ChannelTitleMatcher.displayTitle(notification.title)), 새 알림, 내용 가림 적용됨"
+            return "\(ChannelTitleMatcher.displayTitle(notification.title, hidingThreadTopic: true)), 새 알림, 내용 가림 적용됨"
         }
         let titlePart: String
         if let threadParts = notification.threadComponents {
-            titlePart = "글타래, \(threadParts.parentRoom), \(threadParts.threadTopic)"
+            titlePart = "글타래, \(ChannelTitleMatcher.displayTitle(threadParts.parentRoom)), \(ChannelTitleMatcher.displayTitle(threadParts.threadTopic))"
         } else {
             titlePart = ChannelTitleMatcher.displayTitle(notification.title)
         }

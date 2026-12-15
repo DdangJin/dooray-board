@@ -559,6 +559,10 @@ struct ParsingAndClassificationTests {
             rule: MentionRule()
         )
         #expect(parentRoomAlert.priority == .bot)
+        let identity = ThreadIdentity(channelId: "9101", parentChannelId: "9100", parentRoom: "Monitor Alerts", topic: "CPU check error")
+        #expect(NotificationClassifier.classify(
+            title: "Monitor Alerts | CPU check error", rawBody: "확인", parsedSender: nil, rule: MentionRule()
+        ) == .bot)
 
         let threadHumanReply = NotificationClassifier.makeNotification(
             recId: 21,
@@ -568,7 +572,8 @@ struct ParsingAndClassificationTests {
             deliveredDate: now,
             isTest: false,
             channelId: "9101",
-            rule: MentionRule()
+            rule: MentionRule(),
+            thread: identity
         )
         #expect(threadHumanReply.priority == .group)
 
@@ -580,7 +585,8 @@ struct ParsingAndClassificationTests {
             deliveredDate: now,
             isTest: false,
             channelId: "9101",
-            rule: MentionRule(keywords: ["@김개발"])
+            rule: MentionRule(keywords: ["@김개발"]),
+            thread: identity
         )
         #expect(threadMentionReply.priority == .mention)
 
@@ -592,7 +598,8 @@ struct ParsingAndClassificationTests {
             deliveredDate: now,
             isTest: false,
             channelId: "9101",
-            rule: MentionRule()
+            rule: MentionRule(),
+            thread: identity
         )
         #expect(threadBotReply.priority == .bot)
     }
@@ -607,8 +614,16 @@ struct ParsingAndClassificationTests {
         #expect(ChannelTitleMatcher.splitThreadTitle("방제목 | ")?.threadTopic == "글타래")
         #expect(ChannelTitleMatcher.splitThreadTitle("일반 대화방") == nil)
 
-        let threadA = DoorayNotification(recId: 1, title: "질문방 | 주제 A", subtitle: nil, body: "a", deliveredDate: now, isTest: false, channelId: "ch-parent")
-        let threadB = DoorayNotification(recId: 2, title: "질문방 | 주제 B", subtitle: nil, body: "b", deliveredDate: now, isTest: false, channelId: "ch-parent")
+        let threadA = DoorayNotification(
+            recId: 1, title: "질문방 | 같은 주제", subtitle: nil, body: "a", deliveredDate: now,
+            isTest: false, channelId: "ch-a",
+            thread: ThreadIdentity(channelId: "ch-a", parentChannelId: "ch-parent", parentRoom: "질문방", topic: "같은 주제")
+        )
+        let threadB = DoorayNotification(
+            recId: 2, title: "질문방 | 같은 주제", subtitle: nil, body: "b", deliveredDate: now,
+            isTest: false, channelId: "ch-b",
+            thread: ThreadIdentity(channelId: "ch-b", parentChannelId: "ch-parent", parentRoom: "질문방", topic: "같은 주제")
+        )
         let parent = DoorayNotification(recId: 3, title: "질문방", subtitle: nil, body: "c", deliveredDate: now, isTest: false)
         let renamedParent = DoorayNotification(recId: 4, title: "질문방 새이름", subtitle: nil, body: "d", deliveredDate: now, isTest: false, channelId: "ch-parent")
         let parentWithId = DoorayNotification(recId: 5, title: "질문방", subtitle: nil, body: "e", deliveredDate: now, isTest: false, channelId: "ch-parent")
@@ -627,9 +642,10 @@ struct ParsingAndClassificationTests {
             body: "참고: 14:00: 완료했습니다\n```\ncode\n```",
             deliveredDate: now,
             isTest: false,
-            channelId: "4487275976531030899",
+            channelId: "9102",
             rule: MentionRule(),
-            explicitSender: "[외부] 9팀 김개발"
+            explicitSender: "[외부] 9팀 김개발",
+            thread: ThreadIdentity(channelId: "9102", parentRoom: "[팀] 플랫폼개발", topic: "작업 완료 안내")
         )
         #expect(explicit.sender == "[외부] 9팀 김개발")
         #expect(explicit.cleanBody == "참고: 14:00: 완료했습니다\ncode")

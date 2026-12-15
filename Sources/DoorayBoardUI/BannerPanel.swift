@@ -890,7 +890,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
         let threadParts = notification.threadComponents
         if let titleLabel = persistentTitleLabel {
-            titleLabel.stringValue = ChannelTitleMatcher.displayTitle(notification.title, hidingThreadTopic: true)
+            titleLabel.stringValue = ChannelTitleMatcher.displayTitle(
+                threadParts?.parentRoom ?? notification.title,
+                hidingThreadTopic: threadParts == nil && settings.privacyModeEnabled
+            )
             titleLabel.font = NSFont.systemFont(ofSize: round(14 * mult), weight: .semibold)
         }
         if let countBox = persistentCountBox, let countLbl = persistentCountLabel {
@@ -1267,7 +1270,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
 
         if onToggleVIPRequested != nil {
-            let isVIP = settings.isVIPChannel(title: notification.title)
+            let isVIP = settings.isVIPChannel(title: notification.title, thread: notification.thread)
             let vipItem = NSMenuItem(
                 title: isVIP ? "VIP 해제" : "VIP 지정",
                 action: #selector(contextToggleVIP),

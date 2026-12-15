@@ -72,6 +72,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     private var clockTimerFireInterval: TimeInterval?
     private var expandedCardIds: Set<UUID> = []
     private var isDisplaySleeping = false
+    private var clockVisible = false
     private var isHeaderHovered = false
     private var lastAmbientP1Signature: String?
     public private(set) var placement: BoardPlacement = .fullScreen
@@ -126,6 +127,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     private var undoToastDismissStartedAt: Date?
     private var undoToastBottomConstraint: NSLayoutConstraint?
     private var undoToastCustomAction: (() -> Void)?
+    private var undoToastMaskedMessage: String?
 
     private weak var standbyView: BoardStandbyView?
     public private(set) var standbyViewRebuildCountForTesting: Int = 0
@@ -220,8 +222,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
 
         buildShell(size: frame.size)
         wireHeaderCallbacks()
-        syncClockTimerState()
         refreshAll(highlightedCardId: nil, pulseHighPriority: false)
+        clockVisible = occlusionState.contains(.visible)
+        updateClockSchedule()
     }
 
     deinit {
@@ -234,7 +237,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         delegate = nil
         windowInteraction = nil
         clockTimer.invalidate()
-        undoToastWorkItem.cancel()
+        clockTimerFireInterval = nil
+        hideUndoToast(animated: false)
         scrollObserverBox.clear()
         super.close()
     }
@@ -248,6 +252,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var botTickerViewForTesting: BotTickerBarView? { botTickerView }
     public var botTickerLayoutIssuesForTesting: [String] { botTickerView?.layoutIssuesForTesting ?? ["missing ticker"] }
     public var clockTimerFireIntervalForTesting: TimeInterval? { clockTimerFireInterval }
+    func fireClockTimerForTesting() { clockTimer.fireForTesting() }
     public var cardViewsForTesting: [BoardCardView] { cardViews }
     public var standbyViewForTesting: BoardStandbyView? { standbyView }
     public var undoToastBottomOffsetForTesting: CGFloat {
@@ -363,7 +368,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
 
     public func windowDidChangeOcclusionState(_ notification: Notification) {
-        syncClockTimerState()
+        setClockVisible(occlusionState.contains(.visible))
         updateAmbientP1Edge()
         let paused = isDisplaySleeping || !occlusionState.contains(.visible)
         for cardView in cardViews {
@@ -604,6 +609,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     ) {
         self.snapshot = snapshot
         self.settings = settings
+        maskOpenUndoToastIfNeeded()
         self.sharingType = settings.hideFromScreenSharing ? .none : .readOnly
         self.highlightedCardId = highlightedCardId
         self.pulseHighPriority = pulseHighPriority
@@ -675,6 +681,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
 
     public func refreshPauseState(settings: SettingsSnapshot) {
         self.settings = settings
+        maskOpenUndoToastIfNeeded()
         refreshHeaderControls()
         if snapshot.cards.isEmpty {
             rebuildCanvas(highlightedCardId: nil, pulseHighPriority: false)
@@ -692,6 +699,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             self.settings = settings
             self.sharingType = settings.hideFromScreenSharing ? .none : .readOnly
         }
+        maskOpenUndoToastIfNeeded()
         rebuildUndoToastSurfaceIfNeeded(motionInput: motionInputProvider())
         updateBackdropForCurrentState()
         if placement == .window {
@@ -717,13 +725,26 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             ?? ScreenMatcher.defaultDisplayName(from: displays)
     }
 
+    func setClockVisible(_ visible: Bool) {
+        clockVisible = visible
+        syncClockTimerState()
+    }
+
+    private var shouldRunClockTimer: Bool {
+        !isDisplaySleeping && clockVisible
+    }
+
     private func syncClockTimerState() {
-        let shouldRun = !isDisplaySleeping && occlusionState.contains(.visible)
-        if shouldRun {
+        if shouldRunClockTimer {
+            updateClocks()
+        }
+        updateClockSchedule()
+    }
+
+    private func updateClockSchedule() {
+        if shouldRunClockTimer {
             if !clockTimer.isRunning {
                 startClockTimer()
-            } else {
-                updateClocks()
             }
         } else {
             clockTimer.invalidate()
@@ -732,7 +753,6 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
 
     private func startClockTimer() {
-        clockTimer.invalidate()
         let now = nowProvider()
         let sec = calendar.component(.second, from: now)
         let interval = max(0.5, 60.0 - Double(sec) + 0.1)
@@ -740,14 +760,15 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                self.clockTimer.invalidate()
+                self.clockTimerFireInterval = nil
                 self.updateClocks()
-                self.syncClockTimerState()
+                self.updateClockSchedule()
             }
         }
         timer.tolerance = 1.0
         RunLoop.main.add(timer, forMode: .common)
         clockTimer.set(timer)
-        updateClockLabelsOnly()
     }
 
     private func updateClockLabelsOnly() {
@@ -964,8 +985,31 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         )
     }
 
+    private func showRoomUndoToast(
+        title: String,
+        thread: ThreadIdentity?,
+        action: String,
+        buttonToolTip: String = "방금 확인 처리한 카드 복원",
+        duration: TimeInterval = 4.0,
+        customAction: (() -> Void)? = nil
+    ) {
+        let visibleTitle = ChannelTitleMatcher.displayTitle(title)
+        let maskedTitle = ChannelTitleMatcher.displayTitle(
+            thread?.parentRoom ?? title,
+            hidingThreadTopic: thread == nil
+        )
+        showUndoToast(
+            message: "'\(visibleTitle)' \(action)",
+            maskedMessage: maskedTitle == visibleTitle ? nil : "'\(maskedTitle)' \(action)",
+            buttonToolTip: buttonToolTip,
+            duration: duration,
+            customAction: customAction
+        )
+    }
+
     private func showUndoToast(
         message: String,
+        maskedMessage: String? = nil,
         buttonTitle: String = "실행 취소",
         buttonSymbol: String = "arrow.uturn.backward",
         buttonToolTip: String = "방금 확인 처리한 카드 복원",
@@ -974,7 +1018,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     ) {
         undoToastWorkItem.cancel()
         undoToastCustomAction = customAction
-        undoToastLabel.stringValue = message
+        let displayedMessage = settings.privacyModeEnabled ? (maskedMessage ?? message) : message
+        undoToastMaskedMessage = settings.privacyModeEnabled ? nil : maskedMessage
+        undoToastLabel.stringValue = displayedMessage
         undoToastButton.setLeadingSymbol(buttonSymbol, animated: false)
         undoToastButton.setTitle(buttonTitle, toolTip: buttonToolTip)
         undoToastBar.isHidden = false
@@ -982,7 +1028,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             element: self,
             notification: .announcementRequested,
             userInfo: [
-                .announcement: message,
+                .announcement: displayedMessage,
                 .priority: NSAccessibilityPriorityLevel.medium.rawValue,
             ]
         )
@@ -1012,6 +1058,12 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             undoToastWorkItem.replace(with: dismissItem)
             DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: dismissItem)
         }
+    }
+
+    private func maskOpenUndoToastIfNeeded() {
+        guard settings.privacyModeEnabled, let maskedMessage = undoToastMaskedMessage else { return }
+        undoToastLabel.stringValue = maskedMessage
+        undoToastMaskedMessage = nil
     }
 
     private func handleUndoToastHoverChanged(_ hovered: Bool) {
@@ -1048,6 +1100,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         undoToastDismissStartedAt = nil
         undoToastWorkItem.cancel()
         undoToastCustomAction = nil
+        undoToastMaskedMessage = nil
+        undoToastLabel.stringValue = ""
         guard !undoToastBar.isHidden else { return }
         if !animated || MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
             undoToastBar.alphaValue = 0
@@ -2030,6 +2084,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     ) -> BoardCardView {
         let cardId = card.id
         let roomTitle = card.title
+        let roomThread = card.thread
         let mentionRule = MentionRule(
             keywords: settings.mentionKeywords,
             includeChannelMention: settings.includeChannelMention
@@ -2055,20 +2110,22 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             },
             onDismiss: { [weak self] in
                 guard let self else { return }
-                let currentTitle = self.snapshot.cards.first(where: { $0.id == cardId })?.title ?? roomTitle
-                let toastTitle = ChannelTitleMatcher.displayTitle(currentTitle, hidingThreadTopic: self.settings.privacyModeEnabled)
-                self.showUndoToast(
-                    message: "'\(toastTitle)' 확인 처리했습니다",
-                    buttonToolTip: "방금 확인 처리한 카드 복원"
+                let current = self.snapshot.cards.first { $0.id == cardId }
+                self.showRoomUndoToast(
+                    title: current?.title ?? roomTitle,
+                    thread: current == nil ? roomThread : current?.thread,
+                    action: "확인 처리했습니다"
                 )
                 self.onCardDismiss?(cardId)
             },
             onMute: { [weak self] in
                 guard let self else { return }
-                let currentTitle = self.snapshot.cards.first(where: { $0.id == cardId })?.title ?? roomTitle
-                let toastTitle = ChannelTitleMatcher.displayTitle(currentTitle, hidingThreadTopic: self.settings.privacyModeEnabled)
-                self.showUndoToast(
-                    message: "'\(toastTitle)' 숨김 처리했습니다",
+                let current = self.snapshot.cards.first { $0.id == cardId }
+                let currentTitle = current?.title ?? roomTitle
+                self.showRoomUndoToast(
+                    title: currentTitle,
+                    thread: current == nil ? roomThread : current?.thread,
+                    action: "숨김 처리했습니다",
                     buttonToolTip: "숨김 해제하고 대화방 다시 표시",
                     duration: 3.5,
                     customAction: { [weak self] in
@@ -2079,10 +2136,12 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             },
             onMuteTemporarily: { [weak self] duration in
                 guard let self else { return }
-                let currentTitle = self.snapshot.cards.first(where: { $0.id == cardId })?.title ?? roomTitle
-                let toastTitle = ChannelTitleMatcher.displayTitle(currentTitle, hidingThreadTopic: self.settings.privacyModeEnabled)
-                self.showUndoToast(
-                    message: "'\(toastTitle)' 일시 알림 끄기 적용됨",
+                let current = self.snapshot.cards.first { $0.id == cardId }
+                let currentTitle = current?.title ?? roomTitle
+                self.showRoomUndoToast(
+                    title: currentTitle,
+                    thread: current == nil ? roomThread : current?.thread,
+                    action: "일시 알림 끄기 적용됨",
                     buttonToolTip: "일시 알림 끄기 해제",
                     duration: 3.5,
                     customAction: { [weak self] in
@@ -2101,13 +2160,14 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             },
             onSnooze: { [weak self] duration in
                 guard let self else { return }
-                let currentTitle = self.snapshot.cards.first(where: { $0.id == cardId })?.title ?? roomTitle
-                let toastTitle = ChannelTitleMatcher.displayTitle(currentTitle, hidingThreadTopic: self.settings.privacyModeEnabled)
+                let current = self.snapshot.cards.first { $0.id == cardId }
                 let now = self.nowProvider()
                 let wakeAt = now.addingTimeInterval(max(60, duration))
                 let wakeText = BoardFormatters.formatWakeTime(wakeAt, relativeTo: now, calendar: self.calendar)
-                self.showUndoToast(
-                    message: "'\(toastTitle)' 보류됨 (\(wakeText)에 다시 알림)",
+                self.showRoomUndoToast(
+                    title: current?.title ?? roomTitle,
+                    thread: current == nil ? roomThread : current?.thread,
+                    action: "보류됨 (\(wakeText)에 다시 알림)",
                     buttonToolTip: "보류 취소하고 카드 즉시 복원",
                     duration: 3.5,
                     customAction: { [weak self] in

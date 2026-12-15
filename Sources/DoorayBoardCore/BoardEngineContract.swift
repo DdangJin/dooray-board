@@ -57,13 +57,7 @@ public struct BoardSnapshot: Equatable, Sendable {
     }
 
     public func isRoomVisible(for notification: DoorayNotification) -> Bool {
-        cards.contains { card in
-            if let chId = notification.channelId, !chId.isEmpty,
-               let cardChId = card.channelId, !cardChId.isEmpty {
-                return cardChId == chId
-            }
-            return ChannelTitleMatcher.titlesMatch(card.title, notification.title)
-        }
+        cards.contains { $0.isSameConversation(as: notification) }
     }
 
     public func isNotificationVisible(_ notification: DoorayNotification) -> Bool {

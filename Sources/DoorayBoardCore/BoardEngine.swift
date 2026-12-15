@@ -7,12 +7,14 @@ public struct HighPriorityMenuItem: Equatable, Sendable {
     public let title: String
     public let priority: PriorityTier
     public let snippet: String
+    public let thread: ThreadIdentity?
 
-    public init(id: UUID, title: String, priority: PriorityTier, snippet: String) {
+    public init(id: UUID, title: String, priority: PriorityTier, snippet: String, thread: ThreadIdentity? = nil) {
         self.id = id
         self.title = title
         self.priority = priority
         self.snippet = snippet
+        self.thread = thread
     }
 }
 
@@ -21,6 +23,7 @@ public struct RecentNotificationMenuItem: Equatable, Sendable, Identifiable {
     public let title: String
     public let sender: String?
     public let snippet: String
+    public let thread: ThreadIdentity?
     public let priority: PriorityTier
     public let deliveredDate: Date
     public let isCurrentlyVisible: Bool
@@ -32,12 +35,14 @@ public struct RecentNotificationMenuItem: Equatable, Sendable, Identifiable {
         snippet: String,
         priority: PriorityTier,
         deliveredDate: Date,
-        isCurrentlyVisible: Bool
+        isCurrentlyVisible: Bool,
+        thread: ThreadIdentity? = nil
     ) {
         self.id = id
         self.title = title
         self.sender = sender
         self.snippet = snippet
+        self.thread = thread
         self.priority = priority
         self.deliveredDate = deliveredDate
         self.isCurrentlyVisible = isCurrentlyVisible
@@ -79,12 +84,15 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var inFlightSummaryFingerprints: Set<String> = []
     var failedSummaryFingerprints: Set<String> = []
     var failedSummaryFingerprintOrder: [String] = []
+    var confirmedThreads: [String: ThreadIdentity] = [:]
+    var confirmedThreadOrder: [String] = []
     var bannerNotifications: [DoorayNotification] = []
     var pendingFilteredForEnrichment: [UUID: DoorayNotification] = [:]
     var pendingFilteredOrder: [UUID] = []
     var autoExpireGraceByCardId: [UUID: Date] = [:]
     var pausedArrivals: [DoorayNotification] = []
     var mutedCardRestoreBuffer: [ChannelCard] = []
+    var mutedTitleThreadAliases: [(title: String, thread: ThreadIdentity?)] = []
     struct StandaloneBodyObservation {
         let body: String
         let channelKey: String
@@ -180,7 +188,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                         id: card.id,
                         title: card.title,
                         priority: card.highestPriority,
-                        snippet: snippet
+                        snippet: snippet,
+                        thread: card.thread
                     )
                 }
         }
@@ -195,7 +204,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 id: notif.id,
                 title: notif.title,
                 priority: groupPriority,
-                snippet: notif.cleanBody.replacingOccurrences(of: "\n", with: " ")
+                snippet: notif.cleanBody.replacingOccurrences(of: "\n", with: " "),
+                thread: notif.thread
             ))
         }
         for card in _snapshot.cards where card.highestPriority.isHighPriority {
@@ -207,7 +217,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 id: card.id,
                 title: card.title,
                 priority: card.highestPriority,
-                snippet: snippet
+                snippet: snippet,
+                thread: card.thread
             ))
         }
         return Array(items.prefix(8))
@@ -278,6 +289,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             for raw in notifications {
                 recordRecentTitleLocked(raw.title)
                 var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
+                if recordInRecentHistory, mergeDeliveredLocked(item, effects: &pausedEffects) { continue }
                 recordChannelTypeObservationLocked(item)
                 item = applyLearnedNonDMClassificationLocked(item)
                 detectAndLearnBroadcastBotLocked(
@@ -293,10 +305,10 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 } else if let att = item.attachment {
                     cacheAttachmentLocked(att, for: item.id)
                 }
-                if isChannelMutedLocked(item.title, settings: settings, now: now) {
+                if isChannelMutedLocked(item.title, settings: settings, now: now, thread: item.thread) {
                     continue
                 }
-                let isVIP = settings.isVIPChannel(title: item.title)
+                let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
                 if isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP) {
                     continue
                 }
@@ -308,7 +320,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     }
                     continue
                 }
-                if let readSyncWatcher,
+                if !(item.isThread && item.channelSeq != nil), let readSyncWatcher,
                    readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate) {
                     if recordInRecentHistory {
                         recordRecentNotificationLocked(item, insertAtFront: true)
@@ -361,6 +373,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         for raw in notifications {
             recordRecentTitleLocked(raw.title)
             var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
+            if recordInRecentHistory, mergeDeliveredLocked(item, effects: &effects) { continue }
             recordChannelTypeObservationLocked(item)
             item = applyLearnedNonDMClassificationLocked(item)
             detectAndLearnBroadcastBotLocked(
@@ -378,9 +391,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 cacheAttachmentLocked(att, for: item.id)
             }
 
-            let isVIP = settings.isVIPChannel(title: item.title)
+            let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
             if !bypassFilter {
-                if isChannelMutedLocked(item.title, settings: settings, now: now) {
+                if isChannelMutedLocked(item.title, settings: settings, now: now, thread: item.thread) {
                     logger?.log("[board] muted title='\(item.title)'; skipping")
                     continue
                 }
@@ -398,7 +411,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     }
                     continue
                 }
-                if let readSyncWatcher,
+                if !(item.isThread && item.channelSeq != nil), let readSyncWatcher,
                    readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate) {
                     if recordInRecentHistory {
                         recordRecentNotificationLocked(item, insertAtFront: true)
@@ -412,7 +425,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 recordRecentNotificationLocked(item, insertAtFront: true)
             }
 
-            if wakeMatchingSnoozedCardIfNeededLocked(channelId: item.channelId, title: item.title, to: &effects) {
+            if wakeMatchingSnoozedCardIfNeededLocked(item, to: &effects) {
                 wokeSnoozed = true
             }
 
@@ -494,6 +507,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         for raw in notifications {
             recordRecentTitleLocked(raw.title)
             var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
+            if recordInRecentHistory, mergeDeliveredLocked(item, effects: &effects) { continue }
             recordChannelTypeObservationLocked(item)
             item = applyLearnedNonDMClassificationLocked(item)
             detectAndLearnBroadcastBotLocked(
@@ -511,9 +525,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 cacheAttachmentLocked(att, for: item.id)
             }
 
-            let isVIP = settings.isVIPChannel(title: item.title)
+            let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
             if !bypassFilter {
-                if isChannelMutedLocked(item.title, settings: settings, now: now) {
+                if isChannelMutedLocked(item.title, settings: settings, now: now, thread: item.thread) {
                     logger?.log("[toast] muted title='\(item.title)'; skipping")
                     continue
                 }
@@ -532,7 +546,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     }
                     continue
                 }
-                if let readSyncWatcher,
+                if !(item.isThread && item.channelSeq != nil), let readSyncWatcher,
                    readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate) {
                     if recordInRecentHistory {
                         recordRecentNotificationLocked(item, insertAtFront: true)
@@ -547,7 +561,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
             guard !_snapshot.isScreenLocked else { continue }
 
-            if wakeMatchingSnoozedCardIfNeededLocked(channelId: item.channelId, title: item.title, mergeIntoBoard: false, to: &effects) {
+            if wakeMatchingSnoozedCardIfNeededLocked(item, mergeIntoBoard: false, to: &effects) {
                 wokeSnoozed = true
             }
 
@@ -579,13 +593,13 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 let updatedIds = Set(updatedBannerNotifications.map(\.id))
                 let removed = bannerNotifications.filter {
                     updatedIds.contains($0.id)
-                        && !settings.isVIPChannel(title: $0.title)
+                        && !settings.isVIPChannel(title: $0.title, thread: $0.thread)
                         && !settings.filterMode.allows($0.priority)
                         && !$0.isTest
                 }
                 bannerNotifications.removeAll {
                     updatedIds.contains($0.id)
-                        && !settings.isVIPChannel(title: $0.title)
+                        && !settings.isVIPChannel(title: $0.title, thread: $0.thread)
                         && !settings.filterMode.allows($0.priority)
                         && !$0.isTest
                 }
@@ -604,7 +618,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         guard acceptedCount > 0 else { return effects }
 
         for banner in bannerItems {
-            effects.append(.showBanner(banner))
+            effects.append(.showBanner(bannerNotifications.first { $0.id == banner.id } ?? banner))
         }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         if hasNonTestHighPriority {
@@ -655,6 +669,13 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         let removed = removeBannerGroupLocked(containing: notificationId)
         guard !removed.isEmpty else { return [] }
         recordHandledMessagesLocked(removed)
+        removeBoardCopiesLocked(removed)
+        var effects: [BoardEffect] = removed.filter { $0.id != notificationId }.map { .dismissBanner($0.id) }
+        effects.append(.notifyActiveCountChanged(visibleCountLocked))
+        return effects
+    }
+
+    func removeBoardCopiesLocked(_ removed: [DoorayNotification]) {
         let removedIds = Set(removed.map(\.id))
         // Ensure a banner that was also merged into board cards (e.g. snooze wake in banner mode) does not resurrect when switching to dedicatedBoard.
         var cardsMutated = false
@@ -670,9 +691,6 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             let liveIds = Set(_snapshot.cards.map(\.id))
             autoExpireGraceByCardId = autoExpireGraceByCardId.filter { liveIds.contains($0.key) }
         }
-        var effects: [BoardEffect] = removed.filter { $0.id != notificationId }.map { .dismissBanner($0.id) }
-        effects.append(.notifyActiveCountChanged(visibleCountLocked))
-        return effects
     }
 
     @discardableResult
@@ -684,6 +702,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             return clearBoardLocked(includePinned: false)
         }
         recordHandledMessagesLocked(bannerNotifications)
+        removeBoardCopiesLocked(bannerNotifications)
         bannerNotifications.removeAll()
         return [.dismissAllBanners, .notifyActiveCountChanged(0)]
     }

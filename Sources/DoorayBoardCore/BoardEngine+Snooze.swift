@@ -3,6 +3,18 @@ import Foundation
 // MARK: - Snooze & Wake
 
 extension BoardEngine {
+    func restoreBannerGroupLocked(_ card: ChannelCard, preferredID: UUID?, to effects: inout [BoardEffect]) {
+        guard !_snapshot.isScreenLocked else { return }
+        for message in card.messages.reversed() where message.id != preferredID {
+            upsertBannerLocked(message)
+            effects.append(.showBanner(message))
+        }
+        if let preferredID, let message = card.messages.first(where: { $0.id == preferredID }) {
+            upsertBannerLocked(message)
+            effects.append(.showBanner(message))
+        }
+    }
+
     @discardableResult
     public func snoozeCard(cardId: UUID, duration: TimeInterval) -> [BoardEffect] {
         lock.lock()
@@ -12,7 +24,8 @@ extension BoardEngine {
 
         if let banner = bannerNotifications.first(where: { $0.id == cardId }) {
             let group = removeBannerGroupLocked(containing: cardId)
-            let isVIP = settingsStore.load().isVIPChannel(title: banner.title)
+            removeBoardCopiesLocked(group)
+            let isVIP = settingsStore.load().isVIPChannel(title: banner.title, thread: banner.thread)
             // Card messages are newest-first; the snoozed card keeps every message coalesced into the banner.
             var card = ChannelCard(channelId: banner.channelId, title: banner.title, messages: group.reversed(), isPinned: false, isVIP: isVIP)
             mergeIntoSnoozedCardsLocked(&card, wakeAt: wakeAt)
@@ -48,13 +61,8 @@ extension BoardEngine {
     private func mergeIntoSnoozedCardsLocked(_ card: inout ChannelCard, wakeAt: Date) {
         if let existingIdx = _snapshot.snoozedCards.firstIndex(where: { entry in
             if entry.card.id == card.id { return true }
-            if let chId = card.channelId, !chId.isEmpty,
-               let entryChId = entry.card.channelId, !entryChId.isEmpty {
-                return entryChId == chId
-            }
-            return (entry.card.channelId == nil || entry.card.channelId?.isEmpty == true
-                    || card.channelId == nil || card.channelId?.isEmpty == true)
-                && ChannelTitleMatcher.titlesMatch(entry.card.title, card.title)
+            guard let message = card.messages.first else { return false }
+            return entry.card.messages.first?.isSameBannerConversation(as: message) == true
         }) {
             let existing = _snapshot.snoozedCards.remove(at: existingIdx).card
             mergeCardData(into: &card, from: existing, updateTitleFromLatest: false)
@@ -91,10 +99,7 @@ extension BoardEngine {
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
             effects.append(.renderBoard(_snapshot))
         } else {
-            if !_snapshot.isScreenLocked, let latestMsg = entry.card.messages.first {
-                upsertBannerLocked(latestMsg)
-                effects.append(.showBanner(latestMsg))
-            }
+            restoreBannerGroupLocked(entry.card, preferredID: nil, to: &effects)
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
         }
         return effects
@@ -128,14 +133,7 @@ extension BoardEngine {
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
             effects.append(.renderBoard(_snapshot))
         } else {
-            if !_snapshot.isScreenLocked {
-                for entry in all {
-                    if let latestMsg = entry.card.messages.first {
-                        upsertBannerLocked(latestMsg)
-                        effects.append(.showBanner(latestMsg))
-                    }
-                }
-            }
+            for entry in all { restoreBannerGroupLocked(entry.card, preferredID: nil, to: &effects) }
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
         }
         return effects
@@ -190,14 +188,7 @@ extension BoardEngine {
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
             effects.append(.renderBoard(_snapshot))
         } else {
-            if !_snapshot.isScreenLocked {
-                for entry in due {
-                    if let latestMsg = entry.card.messages.first {
-                        upsertBannerLocked(latestMsg)
-                        effects.append(.showBanner(latestMsg))
-                    }
-                }
-            }
+            for entry in due { restoreBannerGroupLocked(entry.card, preferredID: nil, to: &effects) }
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
         }
         return effects

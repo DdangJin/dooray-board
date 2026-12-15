@@ -1,6 +1,6 @@
 import AppKit
 import DoorayBoardCore
-import DoorayBoardUI
+@testable import DoorayBoardUI
 import XCTest
 
 @MainActor
@@ -489,12 +489,83 @@ final class BannerAndBoardUITests: XCTestCase {
     }
 
     // §2.2: Clock timer suspension on display sleep and cleanup on close
-    func testDedicatedBoardPanelClockTimerSuspendsOnDisplaySleepAndClosesCleanly() {
-        let board = DedicatedBoardPanel(frame: NSRect(x: -5000, y: -5000, width: 1000, height: 600))
+    func testDedicatedBoardPanelClockReschedulesEachMinuteAndAfterDisplayWake() throws {
+        let screen = try XCTUnwrap(NSScreen.main)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let ten = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 1, day: 1, hour: 10)))
+        var now = ten
+        let board = DedicatedBoardPanel(
+            frame: NSRect(x: screen.visibleFrame.minX, y: screen.visibleFrame.minY, width: 900, height: 540),
+            nowProvider: { now },
+            calendar: calendar
+        )
+        defer { board.close() }
+        board.setClockVisible(true)
+        let standby = try XCTUnwrap(board.standbyViewForTesting)
+        func displayedTimes() -> [String] {
+            collectSubviews(ofType: NSTextField.self, in: standby).map(\.stringValue)
+        }
+
+        XCTAssertTrue(displayedTimes().contains("10:00"))
+        XCTAssertTrue(board.isClockTimerRunningForTesting)
+        now = ten.addingTimeInterval(60)
+        board.fireClockTimerForTesting()
+        XCTAssertTrue(displayedTimes().contains("10:01"))
+        XCTAssertTrue(board.isClockTimerRunningForTesting)
+        now = ten.addingTimeInterval(120)
+        board.fireClockTimerForTesting()
+        XCTAssertTrue(displayedTimes().contains("10:02"))
+
         board.setDisplaySleeping(true)
         XCTAssertFalse(board.isClockTimerRunningForTesting)
-        board.close()
+        now = ten.addingTimeInterval(180)
+        board.fireClockTimerForTesting()
+        XCTAssertTrue(displayedTimes().contains("10:02"))
+        board.setDisplaySleeping(false)
+        XCTAssertTrue(displayedTimes().contains("10:03"))
+        XCTAssertTrue(board.isClockTimerRunningForTesting)
+        board.setClockVisible(false)
         XCTAssertFalse(board.isClockTimerRunningForTesting)
+    }
+
+    func testOpenRoomUndoToastMasksOnEveryPrivacyUpdateAndKeepsOriginalTarget() {
+        let title = "개발팀 | 운영 안건"
+        let note = DoorayNotification(recId: 1, title: title, subtitle: nil, body: "메시지", deliveredDate: Date(timeIntervalSince1970: 1_800_000_000), isTest: false)
+        let card = ChannelCard(channelId: nil, title: title, messages: [note])
+        let snapshot = BoardSnapshot(cards: [card])
+        let open = SettingsSnapshot()
+        let masked = SettingsSnapshot(privacyModeEnabled: true)
+        let board = DedicatedBoardPanel(
+            frame: NSRect(x: -5000, y: -5000, width: 1000, height: 600),
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) }
+        )
+        defer { board.close() }
+        var restoredTitles: [String] = []
+        board.onChannelUnmute = { restoredTitles.append($0) }
+        let applySettings: [(SettingsSnapshot) -> Void] = [
+            { board.update(snapshot: snapshot, settings: $0) },
+            { board.refreshAppearance(settings: $0) },
+            { board.refreshPauseState(settings: $0) },
+        ]
+        for apply in applySettings {
+            board.update(snapshot: snapshot, settings: open)
+            board.triggerCardActionForTesting(.mute, cardId: card.id)
+            XCTAssertTrue(board.undoToastMessageForTesting.contains(title))
+            board.setUndoToastHoveredForTesting(true)
+            apply(masked)
+            XCTAssertEqual(board.undoToastMessageForTesting, "'개발팀' 숨김 처리했습니다")
+            XCTAssertFalse(board.hasScheduledUndoDismissForTesting)
+            apply(open)
+            XCTAssertEqual(board.undoToastMessageForTesting, "'개발팀' 숨김 처리했습니다")
+            board.triggerUndoToastTapForTesting()
+            XCTAssertEqual(board.undoToastMessageForTesting, "")
+        }
+        XCTAssertEqual(restoredTitles, [title, title, title])
+
+        board.update(snapshot: snapshot, settings: masked)
+        board.triggerCardActionForTesting(.mute, cardId: card.id)
+        XCTAssertEqual(board.undoToastMessageForTesting, "'개발팀' 숨김 처리했습니다")
     }
 
     // §2.2: BannerPanel bottomRight upward anchor on update & DedicatedBoardPanel standby pixel shift + scrollable grid
@@ -1944,7 +2015,8 @@ final class BannerAndBoardUITests: XCTestCase {
                 text: "상세",
                 titleLink: link.absoluteString,
                 colorHex: "#0a84ff"
-            )
+            ),
+            thread: ThreadIdentity(channelId: "ch-77", parentRoom: "플랫폼개발팀", topic: "배포 스레드")
         )
         let banner = BannerPanel(
             notification: threadNotif,
@@ -2052,7 +2124,12 @@ final class BannerAndBoardUITests: XCTestCase {
     // MARK: - Banner stacking & coalescing
 
     /// Dooray thread titles embed the multi-line root message after " | ".
-    private static let multiLineThreadTitle = "질문방 | ★공지★ 첫 줄 안내 문구가 길게 이어집니다\n☞즉시 참여☜ 알림에 지친 분들을 위한 ♬안내♬\n※혜택※ 쾌적한 업무 환경◈피드백 환영◈\n☞ https://example.com/very/long/path"
+    private static let multiLineThread = ThreadIdentity(
+        channelId: "ch-thread",
+        parentRoom: "질문방",
+        topic: "★공지★ 첫 줄 안내 문구가 길게 이어집니다\n☞즉시 참여☜ 알림에 지친 분들을 위한 ♬안내♬\n※혜택※ 쾌적한 업무 환경◈피드백 환영◈\n☞ https://example.com/very/long/path"
+    )
+    private static let multiLineThreadTitle = "\(multiLineThread.parentRoom) | \(multiLineThread.topic)"
 
     private func makeBannerCoordinator(
         settings: SettingsSnapshot,
@@ -2090,7 +2167,7 @@ final class BannerAndBoardUITests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_796_173_260)
         let link = NotificationAttachment(title: "배포 결과 문서 제목이 아주 길게 이어지는 경우", text: "첫 줄 설명\n둘째 줄 설명\n셋째 줄은 잘려야 함", titleLink: "https://example.dooray.com/1", colorHex: "#ff9f0a")
         let shapes: [DoorayNotification] = [
-            DoorayNotification(recId: 1, title: Self.multiLineThreadTitle, subtitle: nil, body: "이원경: 좋습니당", sender: "이원경", cleanBody: "좋습니당", deliveredDate: now, isTest: false),
+            DoorayNotification(recId: 1, title: Self.multiLineThreadTitle, subtitle: nil, body: "이원경: 좋습니당", sender: "이원경", cleanBody: "좋습니당", deliveredDate: now, isTest: false, channelId: Self.multiLineThread.channelId, thread: Self.multiLineThread),
             DoorayNotification(recId: 2, title: "[IaaS] 패키지 배달 알림", subtitle: nil, body: "", sender: "문 앞에 두고 갑니다", cleanBody: "✅ 빌드 완료 `service-api`\n패키지(1):\n  `service-api_1.2.3_all.deb`\n넷째 줄", deliveredDate: now, isTest: false),
             DoorayNotification(recId: 3, title: "개발팀", subtitle: "긴 부제\n두 번째 줄", body: "", sender: "김개발", cleanBody: String(repeating: "아주 긴 본문 텍스트 내용입니다. ", count: 8), priority: .mention, deliveredDate: now, isTest: false, attachment: link),
             DoorayNotification(recId: 4, title: "짧은방", subtitle: nil, body: "안녕", deliveredDate: now, isTest: false),
@@ -2129,7 +2206,7 @@ final class BannerAndBoardUITests: XCTestCase {
         let replyTexts = ["조금만 더 찾아볼게요", "지금 껐는데 아직 안되네요", "좋습니당"]
         let replies = replyTexts.indices.map { (idx: Int) -> DoorayNotification in
             let text = replyTexts[idx]
-            return DoorayNotification(recId: Int64(10 + idx), title: Self.multiLineThreadTitle, subtitle: nil, body: "이원경: \(text)", sender: "이원경", cleanBody: text, priority: idx == 0 ? .mention : .group, deliveredDate: now.addingTimeInterval(Double(idx)), isTest: false)
+            return DoorayNotification(recId: Int64(10 + idx), title: Self.multiLineThreadTitle, subtitle: nil, body: "이원경: \(text)", sender: "이원경", cleanBody: text, priority: idx == 0 ? .mention : .group, deliveredDate: now.addingTimeInterval(Double(idx)), isTest: false, channelId: Self.multiLineThread.channelId, thread: Self.multiLineThread)
         }
         let parentRoom = DoorayNotification(recId: 20, title: "질문방", subtitle: nil, body: "신우영: 기안", deliveredDate: now, isTest: false, channelId: "ch-room")
         let otherRoom = DoorayNotification(recId: 21, title: "다른방", subtitle: nil, body: "김: 안녕", deliveredDate: now, isTest: false, channelId: "ch-other")
@@ -2152,7 +2229,7 @@ final class BannerAndBoardUITests: XCTestCase {
 
         // An identical re-delivery under a new id is tracked but does not inflate the count.
         let latest = replies[2]
-        let duplicate = DoorayNotification(recId: 30, title: latest.title, subtitle: nil, body: latest.body, sender: latest.sender, cleanBody: latest.cleanBody, deliveredDate: latest.deliveredDate, isTest: false)
+        let duplicate = DoorayNotification(recId: 30, title: latest.title, subtitle: nil, body: latest.body, sender: latest.sender, cleanBody: latest.cleanBody, deliveredDate: latest.deliveredDate, isTest: false, channelId: latest.channelId, thread: latest.thread)
         coordinator.apply([.showBanner(duplicate)])
         XCTAssertEqual(threadPanel.coalescedMessageCount, 3)
         XCTAssertTrue(threadPanel.containsNotification(id: duplicate.id))
@@ -2193,8 +2270,10 @@ final class BannerAndBoardUITests: XCTestCase {
         let parent = "개발팀 공지방"
         let rootText = "★☆긴급 점검 안내☆★ 배포 비용 절감 관련\n☞오늘 18시 이후☜ 서버 재시작 예정입니다\n※주의※ 작업 중 배포 금지\n☞ https://example.com/notice ☜"
         let multiLineTitle = "\(parent) | \(rootText)"
-        func makeCard(_ title: String, priority: PriorityTier = .mention) -> ChannelCard {
-            let msg = DoorayNotification(recId: 1, title: title, subtitle: nil, body: "김개발: 확인했습니다", sender: "김개발", cleanBody: "확인했습니다", priority: priority, deliveredDate: now, isTest: false, channelId: "300300")
+        let thread = ThreadIdentity(channelId: "300300", parentRoom: parent, topic: rootText)
+        func makeCard(_ title: String, topic: String? = nil, priority: PriorityTier = .mention) -> ChannelCard {
+            let identity = topic.map { ThreadIdentity(channelId: thread.channelId, parentRoom: parent, topic: $0) } ?? thread
+            let msg = DoorayNotification(recId: 1, title: title, subtitle: nil, body: "김개발: 확인했습니다", sender: "김개발", cleanBody: "확인했습니다", priority: priority, deliveredDate: now, isTest: false, channelId: thread.channelId, thread: identity)
             return ChannelCard(channelId: "300300", title: title, messages: [msg])
         }
         func makeCardView(_ card: ChannelCard) -> BoardCardView {
@@ -2215,7 +2294,7 @@ final class BannerAndBoardUITests: XCTestCase {
 
         // Board card: the `↳ topic` row is one line high and no stacked row overlaps another.
         let multiLineView = makeCardView(card)
-        let singleLineView = makeCardView(makeCard("\(parent) | ★☆긴급 점검 안내☆★"))
+        let singleLineView = makeCardView(makeCard("\(parent) | ★☆긴급 점검 안내☆★", topic: "★☆긴급 점검 안내☆★"))
         let topic = try XCTUnwrap(multiLineView.threadTopicTextForTesting)
         XCTAssertFalse(topic.contains("\n"))
         XCTAssertTrue(topic.hasPrefix("★☆긴급 점검 안내☆★ 배포 비용 절감 관련 ☞오늘 18시 이후☜"))
@@ -2313,6 +2392,24 @@ final class BannerAndBoardUITests: XCTestCase {
         let quickRows = quickPanel.highPriorityRowLabelsListForTesting + quickPanel.recentDrawerRowLabelsListForTesting
         XCTAssertEqual(quickRows.count, 2)
         XCTAssertFalse(quickRows.contains { $0.contains("\n") })
+        XCTAssertTrue(quickRows.allSatisfy { $0.hasPrefix("\(parent) | ") })
+        var confirmedState = quickState
+        confirmedState.highPriorityItems = [
+            HighPriorityMenuItem(id: card.id, title: multiLineTitle, priority: .mention, snippet: "확인했습니다", thread: thread),
+        ]
+        confirmedState.recentItems = [
+            RecentNotificationMenuItem(id: card.messages[0].id, title: multiLineTitle, sender: "김개발", snippet: "확인했습니다", priority: .mention, deliveredDate: now, isCurrentlyVisible: true, thread: thread),
+        ]
+        quickPanel.update(state: confirmedState)
+        let confirmedRows = quickPanel.highPriorityRowLabelsListForTesting + quickPanel.recentDrawerRowLabelsListForTesting
+        XCTAssertEqual(confirmedRows.count, 2)
+        XCTAssertTrue(confirmedRows.allSatisfy { $0.hasPrefix("\(parent) · ") && !$0.contains("\n") })
+
+        var maskedState = quickState
+        maskedState.settings.privacyModeEnabled = true
+        quickPanel.update(state: maskedState)
+        XCTAssertEqual(quickPanel.highPriorityRowLabelsListForTesting, [parent])
+        XCTAssertEqual(quickPanel.recentDrawerRowLabelsListForTesting, [parent])
     }
 
     func testCoalescedBannerContextMenuCopiesAllMergedMessages() throws {
