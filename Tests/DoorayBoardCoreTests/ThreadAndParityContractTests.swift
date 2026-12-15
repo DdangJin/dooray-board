@@ -588,6 +588,13 @@ struct ThreadAndParityContractTests {
         // A thread hidden under its pre-marker snippet title keeps matching the marked title.
         let legacySnippet = String(ThreadTitles.feedSnippet.dropLast())
         #expect(ChannelTitleMatcher.titlesMatch(legacySnippet, ThreadTitles.feedSnippet))
+        // Room names ending in an ellipsis are different rooms, for matching and for banner coalescing.
+        #expect(!ChannelTitleMatcher.titlesMatch("개발팀 공지", "개발팀 공지…"))
+        #expect(ChannelTitleMatcher.lookupChannelId(forTitle: "개발팀 공지…", in: ["개발팀 공지": "100200"]) == nil)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let roomA = DoorayNotification(recId: 1, title: "개발팀 공지", subtitle: nil, body: "김개발: 확인", deliveredDate: now, isTest: false)
+        let roomB = DoorayNotification(recId: 2, title: "개발팀 공지…", subtitle: nil, body: "이운영: 확인", deliveredDate: now, isTest: false)
+        #expect(!roomA.isSameBannerConversation(as: roomB))
     }
 
     @Test("Thread banner resolves the thread channelId from the `$`-collapsed log title, so click opens the thread and thread read dismisses it")

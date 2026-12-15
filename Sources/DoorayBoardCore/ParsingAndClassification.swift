@@ -824,10 +824,10 @@ public enum ChannelTitleMatcher {
     /// collapsed to one, because Dooray's `노티 ::` log line records an OS banner title `a$$b` as `a$b`.
     public static func comparisonKey(_ title: String) -> String {
         var norm = normalize(title)
-        // The feed snippet marker is display-only; titles stored before it existed must still match.
-        if norm.hasSuffix(threadFeedTruncationMarker) {
-            norm = String(norm.dropLast(threadFeedTruncationMarker.count))
-                .trimmingCharacters(in: .whitespaces)
+        // Only thread titles carry the feed snippet marker; stripping it lets titles stored before the marker
+        // existed still match. Room names are left intact so `공지` and `공지…` stay distinct rooms.
+        if splitThreadTitle(title) != nil {
+            norm = strippingFeedTruncationMarker(norm)
         }
         guard norm.contains("$$") else { return norm }
         var result = ""
@@ -912,8 +912,8 @@ public enum ChannelTitleMatcher {
               titlesMatch(threadA.parentRoom, threadB.parentRoom) else {
             return false
         }
-        let topicA = comparisonKey(threadA.threadTopic)
-        let topicB = comparisonKey(threadB.threadTopic)
+        let topicA = comparisonKey(strippingFeedTruncationMarker(threadA.threadTopic))
+        let topicB = comparisonKey(strippingFeedTruncationMarker(threadB.threadTopic))
         let aIsShorter = topicA.count <= topicB.count
         let (shortTopic, longTopic) = aIsShorter ? (topicA, topicB) : (topicB, topicA)
         let shortRawTitle = aIsShorter ? lhs : rhs
@@ -930,6 +930,11 @@ public enum ChannelTitleMatcher {
     public static let threadFeedTopicSnippetLength = 60
     /// Appended to a cut feed snippet so a complete topic of the same length is never mistaken for a cut one.
     public static let threadFeedTruncationMarker = "…"
+
+    private static func strippingFeedTruncationMarker(_ topic: String) -> String {
+        guard topic.hasSuffix(threadFeedTruncationMarker) else { return topic }
+        return String(topic.dropLast(threadFeedTruncationMarker.count)).trimmingCharacters(in: .whitespaces)
+    }
 
     public static func collapseWhitespace(_ text: String) -> String {
         text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
