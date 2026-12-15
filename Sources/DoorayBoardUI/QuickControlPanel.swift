@@ -128,6 +128,8 @@ public struct QuickControlCallbacks {
     public var onWakeAllSnoozed: () -> Void = {}
     public var onShowPausedArrivals: () -> Void = {}
     public var onSelectDisplayMode: (DisplayMode) -> Void = { _ in }
+    public var onSelectBoardPlacement: (BoardPlacement) -> Void = { _ in }
+    public var onToggleBoardWindowAlwaysOnTop: () -> Void = {}
     public var onSelectFontScale: (FontScaleOption) -> Void = { _ in }
     public var onSelectDuration: (Double) -> Void = { _ in }
     public var onSelectBannerPosition: (BannerPosition) -> Void = { _ in }
@@ -1582,6 +1584,58 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         let fontRow = labeledControlRow(title: "글자 크기", control: fontSeg, increaseContrast: increaseContrast)
 
         if state.settings.displayMode == .dedicatedBoard {
+            let isWindowMode = state.settings.boardPlacement == .window
+            let placementSeg = SegmentedPillControl(
+                segments: [
+                    SegmentedPillControl.Segment(
+                        title: BoardPlacement.fullScreen.displayTitle,
+                        isSelected: !isWindowMode,
+                        toolTip: "대상 모니터 전체에 보드 표시",
+                        onSelect: { [weak self] in self?.callbacks.onSelectBoardPlacement(.fullScreen) }
+                    ),
+                    SegmentedPillControl.Segment(
+                        title: BoardPlacement.window.displayTitle,
+                        isSelected: isWindowMode,
+                        toolTip: "크기 조절·드래그할 수 있는 창으로 표시",
+                        onSelect: { [weak self] in self?.callbacks.onSelectBoardPlacement(.window) }
+                    ),
+                ],
+                increaseContrast: increaseContrast
+            )
+            let placementRow = labeledControlRow(title: "보드 배치", control: placementSeg, increaseContrast: increaseContrast)
+            segmentedRowLabels.append("보드 배치")
+            stack.addArrangedSubview(placementRow)
+            placementRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+            if isWindowMode {
+                let onTop = state.settings.boardWindowAlwaysOnTop
+                let onTopSeg = SegmentedPillControl(
+                    segments: [
+                        SegmentedPillControl.Segment(
+                            title: "끔",
+                            isSelected: !onTop,
+                            toolTip: "다른 앱 창에 가려질 수 있음",
+                            onSelect: { [weak self] in
+                                if onTop { self?.callbacks.onToggleBoardWindowAlwaysOnTop() }
+                            }
+                        ),
+                        SegmentedPillControl.Segment(
+                            title: "켬",
+                            isSelected: onTop,
+                            toolTip: "보드 창을 항상 다른 창 위에 표시",
+                            onSelect: { [weak self] in
+                                if !onTop { self?.callbacks.onToggleBoardWindowAlwaysOnTop() }
+                            }
+                        ),
+                    ],
+                    increaseContrast: increaseContrast
+                )
+                let onTopRow = labeledControlRow(title: "항상 위", control: onTopSeg, increaseContrast: increaseContrast)
+                segmentedRowLabels.append("항상 위")
+                stack.addArrangedSubview(onTopRow)
+                onTopRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            }
+
             segmentedRowLabels.append("글자 크기")
             stack.addArrangedSubview(fontRow)
             fontRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true

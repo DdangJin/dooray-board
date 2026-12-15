@@ -1,0 +1,338 @@
+import AppKit
+import DoorayBoardCore
+import DoorayBoardUI
+import XCTest
+
+@MainActor
+private final class DisplaysBox {
+    var displays: [DisplayDescriptor]
+    init(_ displays: [DisplayDescriptor]) { self.displays = displays }
+}
+
+@MainActor
+final class BoardWindowModeUITests: XCTestCase {
+    private let displayA = DisplayDescriptor(
+        displayId: 1,
+        name: "Offscreen A",
+        frame: DisplayRect(x: -5000, y: -5000, width: 1280, height: 800),
+        visibleFrame: DisplayRect(x: -5000, y: -5000, width: 1280, height: 775),
+        isPrimary: true
+    )
+    private let displayB = DisplayDescriptor(
+        displayId: 2,
+        name: "Offscreen B",
+        frame: DisplayRect(x: -3720, y: -5000, width: 1920, height: 1080),
+        visibleFrame: DisplayRect(x: -3720, y: -5000, width: 1920, height: 1055),
+        isPrimary: false
+    )
+    private let fullScreenLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1)
+
+    override func setUp() async throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+    }
+
+    private func boardSnapshot(cardCount: Int = 2) -> BoardSnapshot {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let cards = (0..<cardCount).map { idx in
+            ChannelCard(
+                channelId: "70\(idx)",
+                title: "테스트방 \(idx)",
+                messages: [
+                    DoorayNotification(
+                        recId: Int64(700 + idx),
+                        title: "테스트방 \(idx)",
+                        subtitle: nil,
+                        body: "창 모드 본문 \(idx)",
+                        priority: .group,
+                        deliveredDate: now,
+                        isTest: true,
+                        channelId: "70\(idx)"
+                    ),
+                ]
+            )
+        }
+        return BoardSnapshot(cards: cards, displayMode: .dedicatedBoard)
+    }
+
+    private func windowSettings(target: DisplayDescriptor, saved: DisplayRect? = nil) -> SettingsSnapshot {
+        SettingsSnapshot(
+            displayMode: .dedicatedBoard,
+            targetDisplayName: target.name,
+            targetDisplayId: target.displayId,
+            boardPlacement: .window,
+            boardWindowFrame: saved
+        )
+    }
+
+    func testFullScreenAndWindowPlacementFrameLevelAndChrome() throws {
+        var settings = SettingsSnapshot(
+            displayMode: .dedicatedBoard,
+            targetDisplayName: displayA.name,
+            targetDisplayId: displayA.displayId
+        )
+        let displays = [displayA, displayB]
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { displays },
+            settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            snoozeOptionsProvider: { [] }
+        )
+        defer { coordinator.stop() }
+
+        coordinator.apply([.renderBoard(boardSnapshot())])
+        let panel = try XCTUnwrap(coordinator.boardPanelForTesting)
+        XCTAssertEqual(panel.frame, NSRect(displayRect: displayA.frame))
+        XCTAssertEqual(panel.level, fullScreenLevel)
+        XCTAssertFalse(panel.isMovable)
+        XCTAssertFalse(panel.hasShadow)
+        XCTAssertTrue(panel.resizeHandleEdgesForTesting.isEmpty)
+        XCTAssertFalse(panel.isWindowDragSurfaceForTesting(atWindowPoint: NSPoint(x: 10, y: panel.frame.height - 24)))
+
+        settings.boardPlacement = .window
+        coordinator.refreshBoardIfEligible()
+        XCTAssertTrue(coordinator.boardPanelForTesting === panel, "placement switches in place")
+        let expectedDefault = NSRect(displayRect: BoardWindowGeometry.defaultFrame(in: displayA.visibleFrame))
+        XCTAssertEqual(panel.frame, expectedDefault)
+        XCTAssertEqual(panel.frame.width, 768, accuracy: 0.5)
+        XCTAssertEqual(panel.frame.height, CGFloat(BoardWindowGeometry.minimumHeight), accuracy: 0.5)
+        XCTAssertEqual(panel.level, .normal)
+        XCTAssertTrue(panel.isMovable)
+        XCTAssertTrue(panel.hasShadow)
+        XCTAssertTrue(panel.styleMask.contains(.borderless))
+        XCTAssertTrue(panel.styleMask.contains(.nonactivatingPanel))
+        XCTAssertFalse(panel.styleMask.contains(.titled))
+        XCTAssertFalse(panel.canBecomeKey)
+        XCTAssertFalse(panel.canBecomeMain)
+        XCTAssertEqual(Set(panel.resizeHandleEdgesForTesting), [
+            .left, .right, .top, .bottom,
+            [.top, .left], [.top, .right], [.bottom, .left], [.bottom, .right],
+        ])
+
+        settings.boardWindowAlwaysOnTop = true
+        coordinator.refreshBoardIfEligible()
+        XCTAssertEqual(panel.level, .floating)
+        XCTAssertTrue(panel.isAlwaysOnTop)
+        XCTAssertEqual(panel.frame, expectedDefault)
+
+        settings.boardPlacement = .fullScreen
+        coordinator.refreshBoardIfEligible()
+        XCTAssertEqual(panel.frame, NSRect(displayRect: displayA.frame))
+        XCTAssertEqual(panel.level, fullScreenLevel, "always-on-top only applies to window mode")
+        XCTAssertFalse(panel.isAlwaysOnTop)
+        XCTAssertFalse(panel.isMovable)
+        XCTAssertFalse(panel.hasShadow)
+        XCTAssertTrue(panel.resizeHandleEdgesForTesting.isEmpty)
+    }
+
+    func testWindowDragSurfacesResizeHandlesAndCommitWithoutFightingTheDrag() throws {
+        var settings = windowSettings(target: displayA)
+        let displays = [displayA, displayB]
+        var commits: [(DisplayRect, DisplayDescriptor?)] = []
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { displays },
+            settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            snoozeOptionsProvider: { [] }
+        )
+        coordinator.onBoardWindowFrameCommitted = { commits.append(($0, $1)) }
+        defer { coordinator.stop() }
+
+        coordinator.apply([.renderBoard(boardSnapshot())])
+        let panel = try XCTUnwrap(coordinator.boardPanelForTesting)
+        panel.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertTrue(commits.isEmpty, "first default placement is recomputed, not persisted")
+        let size = panel.frame.size
+
+        // Header background drags; cards and edges do not.
+        XCTAssertTrue(panel.isWindowDragSurfaceForTesting(atWindowPoint: NSPoint(x: 12, y: size.height - 24)))
+        let card = try XCTUnwrap(panel.cardViewsForTesting.first)
+        let cardRect = card.convert(card.bounds, to: nil)
+        XCTAssertFalse(panel.isWindowDragSurfaceForTesting(atWindowPoint: NSPoint(x: cardRect.midX, y: cardRect.midY)))
+        XCTAssertEqual(panel.resizeEdgesForTesting(atWindowPoint: NSPoint(x: 2, y: size.height / 2)), .left)
+        XCTAssertEqual(panel.resizeEdgesForTesting(atWindowPoint: NSPoint(x: size.width - 2, y: 2)), [.bottom, .right])
+        XCTAssertNil(panel.resizeEdgesForTesting(atWindowPoint: NSPoint(x: cardRect.midX, y: cardRect.midY)))
+
+        // A sub-threshold wiggle is a click, not a move.
+        let start = panel.frame
+        panel.simulateWindowInteractionForTesting(mouseFrom: .zero, to: NSPoint(x: 2, y: 1))
+        XCTAssertEqual(panel.frame, start)
+        XCTAssertTrue(commits.isEmpty)
+
+        // Mid-drag re-renders keep the user's position.
+        panel.simulateWindowInteractionForTesting(mouseFrom: .zero, to: NSPoint(x: 120, y: 40), finish: false)
+        XCTAssertTrue(panel.isWindowInteractionActive)
+        let dragged = start.offsetBy(dx: 120, dy: 40)
+        XCTAssertEqual(panel.frame, dragged)
+        coordinator.refreshBoardIfEligible()
+        XCTAssertEqual(panel.frame, dragged)
+        panel.finishWindowInteractionForTesting()
+        XCTAssertEqual(commits.count, 1)
+        XCTAssertEqual(commits.last?.0, DisplayRect(nsRect: dragged))
+        XCTAssertNil(commits.last?.1, "still on the target display")
+
+        // Dragging onto display B reports B as the new target; once synced, re-render keeps the window there.
+        panel.simulateWindowInteractionForTesting(mouseFrom: .zero, to: NSPoint(x: 1400, y: 0))
+        let onB = dragged.offsetBy(dx: 1400, dy: 0)
+        XCTAssertEqual(panel.frame, onB)
+        XCTAssertEqual(commits.count, 2)
+        XCTAssertEqual(commits.last?.1?.displayId, displayB.displayId)
+        settings.targetDisplayName = displayB.name
+        settings.targetDisplayId = displayB.displayId
+        settings.boardWindowFrame = DisplayRect(nsRect: onB)
+        coordinator.refreshBoardIfEligible()
+        XCTAssertEqual(panel.frame, onB)
+        XCTAssertEqual(commits.count, 2)
+
+        // Live resize only stretches the window; the card canvas reflows once the resize ends.
+        let cardWidthBefore = try XCTUnwrap(panel.cardViewsForTesting.first).frame.width
+        panel.simulateWindowInteractionForTesting(resizeEdges: [.right], mouseFrom: .zero, to: NSPoint(x: 300, y: 0), finish: false)
+        XCTAssertEqual(panel.frame.width, onB.width + 300)
+        XCTAssertEqual(panel.frame.minX, onB.minX)
+        XCTAssertEqual(try XCTUnwrap(panel.cardViewsForTesting.first).frame.width, cardWidthBefore)
+        panel.finishWindowInteractionForTesting()
+        XCTAssertGreaterThan(try XCTUnwrap(panel.cardViewsForTesting.first).frame.width, cardWidthBefore)
+        XCTAssertEqual(commits.count, 3)
+
+        // Resizing below the minimum stops at the minimum with the opposite edge pinned.
+        let beforeShrink = panel.frame
+        panel.simulateWindowInteractionForTesting(resizeEdges: [.left, .bottom], mouseFrom: .zero, to: NSPoint(x: 5000, y: 5000))
+        XCTAssertEqual(panel.frame.width, CGFloat(BoardWindowGeometry.minimumWidth))
+        XCTAssertEqual(panel.frame.height, CGFloat(BoardWindowGeometry.minimumHeight))
+        XCTAssertEqual(panel.frame.maxX, beforeShrink.maxX)
+        XCTAssertEqual(panel.frame.maxY, beforeShrink.maxY)
+    }
+
+    func testOffscreenSavedFrameAndDisplayRearrangementClampIntoTargetDisplay() throws {
+        let settings = windowSettings(target: displayA, saved: DisplayRect(x: 6000, y: 6000, width: 900, height: 600))
+        let box = DisplaysBox([displayA, displayB])
+        var commits = 0
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { box.displays },
+            settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            snoozeOptionsProvider: { [] }
+        )
+        coordinator.onBoardWindowFrameCommitted = { _, _ in commits += 1 }
+        defer { coordinator.stop() }
+
+        coordinator.apply([.renderBoard(boardSnapshot())])
+        let panel = try XCTUnwrap(coordinator.boardPanelForTesting)
+        XCTAssertEqual(panel.frame, NSRect(x: -4620, y: -4825, width: 900, height: 600))
+        XCTAssertEqual(commits, 0, "clamping keeps the saved placement for when the screen comes back")
+
+        // Display A is rearranged far away: the open window no longer intersects any screen.
+        let movedA = DisplayDescriptor(
+            displayId: displayA.displayId,
+            name: displayA.name,
+            frame: DisplayRect(x: -12000, y: -5000, width: 1280, height: 800),
+            visibleFrame: DisplayRect(x: -12000, y: -5000, width: 1280, height: 775),
+            isPrimary: true
+        )
+        box.displays = [movedA]
+        coordinator.relayoutIfNeeded()
+        XCTAssertEqual(panel.frame, NSRect(x: -11620, y: -4825, width: 900, height: 600))
+        XCTAssertEqual(commits, 0)
+    }
+
+    private func controlState(settings: SettingsSnapshot) -> QuickControlState {
+        QuickControlState(
+            settings: settings,
+            watcherStatus: .watching(appId: 59, lastRecId: 10),
+            displays: [displayA],
+            resolvedDisplay: displayA,
+            targetDisplayName: displayA.name,
+            highPriorityItems: [],
+            recentItems: [],
+            dismissedHistory: [],
+            snoozedCards: [],
+            recentTitles: [],
+            visibleCount: 0,
+            hasPinnedCards: false,
+            hasUnpinnedCards: false,
+            isSummarizerAvailable: true,
+            updateStatus: .idle,
+            loginItemState: nil,
+            appVersion: "1.12.0",
+            now: Date(timeIntervalSince1970: 1_800_000_000),
+            calendar: Calendar(identifier: .gregorian)
+        )
+    }
+
+    func testQuickControlAndSettingsWindowExposePlacementOptions() throws {
+        let windowMode = windowSettings(target: displayA)
+        let panel = QuickControlPanel(callbacks: QuickControlCallbacks(), motionInputProvider: { AccessibilityMotionInput() })
+        defer { panel.dismiss() }
+        panel.show(
+            anchoredTo: NSRect(x: -4000, y: -4240, width: 48, height: 24),
+            state: controlState(settings: windowMode),
+            visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 775)
+        )
+        XCTAssertEqual(panel.segmentedRowLabelsForTesting, ["표시 방식", "보드 배치", "항상 위", "글자 크기"])
+
+        var placements: [BoardPlacement] = []
+        var onTopToggles = 0
+        var callbacks = SettingsWindowCallbacks()
+        callbacks.onSelectBoardPlacement = { placements.append($0) }
+        callbacks.onToggleBoardWindowAlwaysOnTop = { onTopToggles += 1 }
+        let fullScreen = SettingsSnapshot(displayMode: .dedicatedBoard)
+        let controller = SettingsWindowController(state: controlState(settings: fullScreen), callbacks: callbacks)
+        defer { controller.close() }
+
+        let popup = controller.boardPlacementPopupForTesting
+        let checkbox = controller.boardAlwaysOnTopCheckboxForTesting
+        XCTAssertEqual(popup.itemTitles, ["전체 화면", "창 모드"])
+        XCTAssertEqual(popup.indexOfSelectedItem, 0)
+        XCTAssertTrue(popup.isEnabled)
+        XCTAssertFalse(checkbox.isEnabled, "always-on-top only applies to window mode")
+
+        popup.selectItem(at: 1)
+        popup.sendAction(popup.action, to: popup.target)
+        XCTAssertEqual(placements, [.window])
+
+        var onTop = windowMode
+        onTop.boardWindowAlwaysOnTop = true
+        controller.refresh(state: controlState(settings: onTop))
+        XCTAssertEqual(popup.indexOfSelectedItem, 1)
+        XCTAssertTrue(checkbox.isEnabled)
+        XCTAssertEqual(checkbox.state, .on)
+        checkbox.sendAction(checkbox.action, to: checkbox.target)
+        XCTAssertEqual(onTopToggles, 1)
+
+        controller.refresh(state: controlState(settings: SettingsSnapshot(displayMode: .banner, boardPlacement: .window)))
+        XCTAssertFalse(popup.isEnabled)
+        XCTAssertFalse(checkbox.isEnabled)
+    }
+
+    func testSelectingAnotherDisplayMovesTheWindowCenteredAndPersists() throws {
+        var settings = windowSettings(target: displayA, saved: DisplayRect(x: -4900, y: -4950, width: 1000, height: 655))
+        let displays = [displayA, displayB]
+        var commits: [(DisplayRect, DisplayDescriptor?)] = []
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { displays },
+            settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            snoozeOptionsProvider: { [] }
+        )
+        coordinator.onBoardWindowFrameCommitted = { commits.append(($0, $1)) }
+        defer { coordinator.stop() }
+
+        coordinator.apply([.renderBoard(boardSnapshot())])
+        let panel = try XCTUnwrap(coordinator.boardPanelForTesting)
+        XCTAssertEqual(panel.frame, NSRect(x: -4900, y: -4950, width: 1000, height: 655))
+
+        settings.targetDisplayName = displayB.name
+        settings.targetDisplayId = displayB.displayId
+        coordinator.relayoutIfNeeded()
+        let expected = NSRect(x: -3720 + 460, y: -5000 + 200, width: 1000, height: 655)
+        XCTAssertEqual(panel.frame, expected)
+        XCTAssertEqual(commits.count, 1)
+        XCTAssertEqual(commits.first?.0, DisplayRect(nsRect: expected))
+        XCTAssertNil(commits.first?.1)
+
+        // Selecting the display that already holds the window leaves it where the user put it.
+        settings.boardWindowFrame = DisplayRect(nsRect: expected)
+        coordinator.relayoutIfNeeded()
+        XCTAssertEqual(panel.frame, expected)
+        XCTAssertEqual(commits.count, 1)
+    }
+}

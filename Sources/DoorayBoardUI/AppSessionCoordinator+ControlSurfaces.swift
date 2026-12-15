@@ -138,6 +138,12 @@ extension AppSessionCoordinator {
         callbacks.onSelectDisplayMode = { [weak self] mode in
             performAction { self?.selectDisplayMode(mode) }
         }
+        callbacks.onSelectBoardPlacement = { [weak self] placement in
+            performAction { self?.selectBoardPlacement(placement) }
+        }
+        callbacks.onToggleBoardWindowAlwaysOnTop = { [weak self] in
+            performAction { self?.toggleBoardWindowAlwaysOnTop() }
+        }
         callbacks.onSelectFontScale = { [weak self] scale in
             performAction { self?.selectFontScale(scale) }
         }
@@ -228,6 +234,12 @@ extension AppSessionCoordinator {
                     self?.onPromptCustomDisplay?()
                 }
             }
+        }
+        callbacks.onSelectBoardPlacement = { [weak self] placement in
+            performAction { self?.selectBoardPlacement(placement) }
+        }
+        callbacks.onToggleBoardWindowAlwaysOnTop = { [weak self] in
+            performAction { self?.toggleBoardWindowAlwaysOnTop() }
         }
         callbacks.onSelectFontScale = { [weak self] scale in
             performAction { self?.selectFontScale(scale) }

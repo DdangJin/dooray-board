@@ -54,7 +54,10 @@ struct AdaptersHarnessTests {
             alertSoundName: "Ping",
             customQuietStartMinute: 21 * 60 + 30,
             customQuietEndMinute: 8 * 60,
-            customQuietWeekdaysOnly: true
+            customQuietWeekdaysOnly: true,
+            boardPlacement: .window,
+            boardWindowAlwaysOnTop: true,
+            boardWindowFrame: DisplayRect(x: -1280.5, y: 120, width: 960, height: 640)
         )
         store.save(input)
 
@@ -69,6 +72,16 @@ struct AdaptersHarnessTests {
 
         store.update { $0.enableOnDeviceSummary = false }
         #expect(store.load().enableOnDeviceSummary == false)
+
+        store.update { $0.boardWindowFrame = nil }
+        #expect(defaults.object(forKey: SettingsKey.boardWindowFrame.rawValue) == nil)
+        #expect(store.load().boardPlacement == .window)
+
+        defaults.set([10.0, 20.0, 0.0, 300.0], forKey: SettingsKey.boardWindowFrame.rawValue)
+        defaults.set("bogus", forKey: SettingsKey.boardPlacement.rawValue)
+        let corrupted = store.load()
+        #expect(corrupted.boardWindowFrame == nil)
+        #expect(corrupted.boardPlacement == .fullScreen)
 
         // Legacy "fullScreen" raw value compatibility
         defaults.set("fullScreen", forKey: SettingsKey.displayStyle.rawValue)

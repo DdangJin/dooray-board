@@ -15,6 +15,18 @@ public extension NSColor {
     }
 }
 
+public extension NSRect {
+    init(displayRect rect: DisplayRect) {
+        self.init(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
+    }
+}
+
+public extension DisplayRect {
+    init(nsRect rect: NSRect) {
+        self.init(x: Double(rect.origin.x), y: Double(rect.origin.y), width: Double(rect.size.width), height: Double(rect.size.height))
+    }
+}
+
 public enum ScreenBridge {
     @MainActor
     public static func descriptors(from screens: [NSScreen] = NSScreen.screens) -> [DisplayDescriptor] {

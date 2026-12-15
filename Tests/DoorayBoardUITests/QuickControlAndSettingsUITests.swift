@@ -132,8 +132,8 @@ final class QuickControlAndSettingsUITests: XCTestCase {
 
         // 2x2 grid titles
         XCTAssertEqual(panel.toggleTileTitlesForTesting, ["일시정지", "보드 표시 중", "알림 필터", "AI 요약"])
-        // Dedicated board shows displayMode + fontScale (no banner duration)
-        XCTAssertEqual(panel.segmentedRowLabelsForTesting, ["표시 방식", "글자 크기"])
+        // Dedicated board shows displayMode + placement + fontScale (no banner duration)
+        XCTAssertEqual(panel.segmentedRowLabelsForTesting, ["표시 방식", "보드 배치", "글자 크기"])
 
         // Accessibility, acceptsFirstMouse & layout geometry on surface, tiles, and SegmentedPillControl
         panel.layoutIfNeeded()
@@ -159,7 +159,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
             XCTAssertGreaterThanOrEqual(rectInContent.width, 140)
         }
         let segControls = collectSubviews(ofType: SegmentedPillControl.self, in: contentView)
-        XCTAssertEqual(segControls.count, 2)
+        XCTAssertEqual(segControls.count, 3)
         for seg in segControls {
             XCTAssertTrue(seg.acceptsFirstMouse(for: nil))
             let segInContent = seg.convert(seg.bounds, to: contentView)
