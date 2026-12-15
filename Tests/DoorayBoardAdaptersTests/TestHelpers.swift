@@ -177,12 +177,14 @@ final class FakeScheduler: @unchecked Sendable, SchedulerPort {
         return entries.filter { !$0.isCancelled }.count
     }
 
-    func advance(by seconds: TimeInterval) {
+    /// `drain` runs after every fired action; pass the subject's queue flush when actions hop to another
+    /// queue, otherwise later firings race the hopped work.
+    func advance(by seconds: TimeInterval, drain: (() -> Void)? = nil) {
         let target = clock.now().addingTimeInterval(seconds)
-        advance(to: target)
+        advance(to: target, drain: drain)
     }
 
-    func advance(to targetDate: Date) {
+    func advance(to targetDate: Date, drain: (() -> Void)? = nil) {
         while true {
             lock.lock()
             let nextIndex = entries.indices
@@ -201,8 +203,12 @@ final class FakeScheduler: @unchecked Sendable, SchedulerPort {
             let fireTime = item.fireAt
             lock.unlock()
 
-            clock.set(fireTime)
+            // Overdue timers (clock moved without the scheduler) fire late at "now"; never rewind the clock.
+            if fireTime > clock.now() {
+                clock.set(fireTime)
+            }
             item.action()
+            drain?()
         }
         clock.set(targetDate)
     }

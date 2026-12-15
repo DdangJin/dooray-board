@@ -677,8 +677,7 @@ struct DoorayThreadReplyWatcherTests {
 
         // Advance past threadTTL (300s) -> next safety poll prunes expired threadB and disarms safety timer
         clock.advance(by: 350.0)
-        scheduler.advance(by: 60.0)
-        watcher.flushForTesting()
+        scheduler.advance(by: 60.0, drain: watcher.flushForTesting)
         #expect(watcher.trackedThreadCountForTesting == 0)
         #expect(scheduler.pendingCount == 0)
     }
