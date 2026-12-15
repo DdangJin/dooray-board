@@ -1,7 +1,7 @@
 # DoorayBoard — AGENTS.md
 
 ## Overview
-- Native macOS menu-bar utility (`LSUIElement = true`, `v1.13.0`): turns a chosen display into an always-on Dooray Messenger (`com.dooray.messenger`) notification board without stealing keyboard focus.
+- Native macOS menu-bar utility (`LSUIElement = true`, `v1.13.1`): turns a chosen display into an always-on Dooray Messenger (`com.dooray.messenger`) notification board without stealing keyboard focus.
 - Zero external dependencies (`Package.swift` forbids `.package(`): modular SwiftPM architecture (`AppKit` + `Foundation` + `Carbon` + `SQLite3`) split across `DoorayBoardCore`, `DoorayBoardAdapters`, `DoorayBoardUI`, `DoorayBoard`, and `DoorayBoardScreenshots`, with Full TDD suites (`Tests/DoorayBoardCoreTests`, `Tests/DoorayBoardAdaptersTests`, `Tests/DoorayBoardUITests`) + `./test.sh`.
 
 ## Non-Negotiable Rules
