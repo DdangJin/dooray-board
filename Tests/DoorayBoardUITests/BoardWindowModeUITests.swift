@@ -202,9 +202,48 @@ final class BoardWindowModeUITests: XCTestCase {
         XCTAssertEqual(panel.frame.maxY, beforeShrink.maxY)
     }
 
-    func testResizeCursorsCanReachTheScreenWhileTheBoardAppIsInBackground() {
-        // The board never activates; without the background-cursor opt-in every resize cursor is dropped.
-        XCTAssertTrue(DedicatedBoardPanel.backgroundCursorEnabledForTesting)
+    func testWindowModeOptsIntoBackgroundCursorsOnceAndStillResizesWithoutTheSPI() throws {
+        // The board never activates, so resize cursors only show once the background-cursor opt-in ran;
+        // a macOS without the SPI must keep the handles working and only lose the cursor.
+        var optInCalls = 0
+        DedicatedBoardPanel.setBackgroundCursorEnablerForTesting {
+            optInCalls += 1
+            return false
+        }
+        defer { DedicatedBoardPanel.setBackgroundCursorEnablerForTesting(nil) }
+
+        var settings = SettingsSnapshot(displayMode: .dedicatedBoard, targetDisplayName: displayA.name, targetDisplayId: displayA.displayId)
+        let displays = [displayA]
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { displays },
+            settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            snoozeOptionsProvider: { [] }
+        )
+        defer { coordinator.stop() }
+
+        coordinator.apply([.renderBoard(boardSnapshot())])
+        XCTAssertEqual(optInCalls, 0, "full-screen placement has no resize handles and needs no opt-in")
+
+        settings = windowSettings(target: displayA)
+        coordinator.refreshBoardIfEligible()
+        let panel = try XCTUnwrap(coordinator.boardPanelForTesting)
+        panel.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertEqual(optInCalls, 1, "installing the resize handles opts in")
+        XCTAssertEqual(panel.resizeEdgesForTesting(atWindowPoint: NSPoint(x: 2, y: panel.frame.height / 2)), .left)
+
+        let start = panel.frame
+        panel.simulateWindowInteractionForTesting(resizeEdges: .right, mouseFrom: .zero, to: NSPoint(x: 80, y: 0))
+        XCTAssertEqual(panel.frame.width, start.width + 80, accuracy: 0.5)
+
+        // Leaving and re-entering window mode reinstalls the handles without retrying a failed opt-in.
+        settings.boardPlacement = .fullScreen
+        coordinator.refreshBoardIfEligible()
+        XCTAssertTrue(panel.resizeHandleEdgesForTesting.isEmpty)
+        settings.boardPlacement = .window
+        coordinator.refreshBoardIfEligible()
+        XCTAssertFalse(panel.resizeHandleEdgesForTesting.isEmpty)
+        XCTAssertEqual(optInCalls, 1, "the opt-in outcome is cached, even when it failed")
     }
 
     func testOffscreenSavedFrameAndDisplayRearrangementClampIntoTargetDisplay() throws {

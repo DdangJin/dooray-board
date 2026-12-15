@@ -311,8 +311,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         (hitTestContent(atWindowPoint: point) as? BoardWindowResizeHandleView)?.edges
     }
 
-    public static var backgroundCursorEnabledForTesting: Bool {
-        BackgroundCursorBridge.isEnabled
+    /// Swaps the background-cursor opt-in and clears its cached outcome; pass `nil` to restore the real SPI call.
+    public static func setBackgroundCursorEnablerForTesting(_ enabler: (@MainActor () -> Bool)?) {
+        BackgroundCursorBridge.reset(enabler: enabler ?? BackgroundCursorBridge.enableViaSPI)
     }
 
     public func displayMenuForTesting() -> NSMenu {
@@ -544,6 +545,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         guard let root = contentView else { return }
         if placement == .window {
             guard resizeHandles.isEmpty else { return }
+            BackgroundCursorBridge.ensureEnabled()
             let handles = BoardWindowResizeHandleView.makeAll()
             for handle in handles {
                 handle.layout(in: root.bounds)

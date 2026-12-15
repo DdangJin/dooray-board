@@ -69,10 +69,10 @@ final class BoardWindowResizeHandleView: NSView {
     // The board panel never activates DoorayBoard, and AppKit only delivers `cursorUpdate(with:)` (and honors
     // cursor rects) for the active app. `.activeAlways` enter/move/exit events do arrive while inactive, so the
     // cursor is set from them and re-asserted on every move, since other apps' cursor changes can override it.
-    // Those background `set()` calls only reach the screen through `BackgroundCursorBridge`.
+    // Those background `set()` calls only reach the screen once `BackgroundCursorBridge` has opted in, which
+    // `DedicatedBoardPanel` does when it installs the handles.
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        _ = BackgroundCursorBridge.isEnabled
         if let trackingArea {
             removeTrackingArea(trackingArea)
         }

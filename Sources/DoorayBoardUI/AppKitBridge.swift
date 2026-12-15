@@ -36,8 +36,25 @@ enum BackgroundCursorBridge {
     private typealias DefaultConnectionFn = @convention(c) () -> Int32
     private typealias SetConnectionPropertyFn = @convention(c) (Int32, Int32, CFString, CFTypeRef) -> Int32
 
-    /// Whether the opt-in succeeded; evaluated once on first use.
-    static let isEnabled: Bool = {
+    /// Replaced by tests to observe the opt-in or simulate a macOS without the SPI.
+    static var enabler: @MainActor () -> Bool = enableViaSPI
+    private static var outcome: Bool?
+
+    /// Opts in on the first call and returns the cached outcome afterwards.
+    @discardableResult
+    static func ensureEnabled() -> Bool {
+        if let outcome { return outcome }
+        let result = enabler()
+        outcome = result
+        return result
+    }
+
+    static func reset(enabler newEnabler: @escaping @MainActor () -> Bool) {
+        enabler = newEnabler
+        outcome = nil
+    }
+
+    static func enableViaSPI() -> Bool {
         let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
         guard let defaultSym = dlsym(rtldDefault, "_CGSDefaultConnection"),
               let setSym = dlsym(rtldDefault, "CGSSetConnectionProperty") else {
@@ -47,7 +64,7 @@ enum BackgroundCursorBridge {
         let setProperty = unsafeBitCast(setSym, to: SetConnectionPropertyFn.self)
         let connection = defaultConnection()
         return setProperty(connection, connection, "SetsCursorInBackground" as CFString, kCFBooleanTrue) == 0
-    }()
+    }
 }
 
 public enum ScreenBridge {
