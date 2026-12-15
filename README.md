@@ -6,7 +6,7 @@
 
 [![macOS](https://img.shields.io/badge/macOS-14.0%2B-black?logo=apple)](https://www.apple.com/macos/)
 [![Swift](https://img.shields.io/badge/Swift_6-Zero_Dependencies-orange?logo=swift)](https://www.swift.org/)
-[![Release](https://img.shields.io/badge/Release-v1.12.0-blue)](https://github.com/DdangJin/dooray-board/releases)
+[![Release](https://img.shields.io/badge/Release-v1.13.1-blue)](https://github.com/DdangJin/dooray-board/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 [빠른 시작](#빠른-시작) · [모드 비교](#전용-보드-vs-배너-모드) · [첨부 미리보기](#두레이-첨부attachment-미리보기) · [상세 사용 가이드](docs/USAGE.md) · [아키텍처 & 보안](docs/ARCHITECTURE.md)
@@ -40,12 +40,12 @@
 | 활용 상황 | 추천 방식 | 핵심 동작 |
 |---|---|---|
 | 보조 모니터가 있는 데스크 환경 | **전용 보드 모드** | 별도 모니터에 모든 미확인 대화방·`BOT N건` 티커·실시간 시계 상시 표시 |
-| 노트북 단독 사용 · 외출/회의 중 | **배너 모드** | 현재 화면 4개 모서리 중 택1로 잠깐 띄우고 설정 시간 후 자동 닫힘 |
+| 노트북 단독 사용 · 외출/회의 중 | **배너 모드** | 현재 화면 4개 모서리 중 택1로 항상 위에 띄우고 설정 시간 후 자동 닫힘 |
 | 코딩·집중 작업 (중요 알림만) | **배너 모드 + `DM·멘션 집중`** | P1(`@멘션`·`1:1 DM`)·`글타래`만 간결히 수신 후 스와이프/자동 닫힘으로 복귀 |
 
 - 표시 방식을 **`전용 보드 ↔ 배너`**로 전환해도 대기 중인 카드 큐, 보류 목록(`snoozedCards`), 읽음 동기화는 그대로 유지됩니다.
 - **보드 창 모드**: 모니터 하나를 다 쓰기 부담스러우면 `보드 배치 → 창 모드`로 바꿔 크기를 조절하고 다른 모니터로 끌어다 둘 수 있습니다(`항상 위` 선택). 글자 크기는 `70%~160%`에서 5% 단위로 고릅니다.
-- **배너 모드 전용 조작**: 호버 시 하단 2pt 진행률 바 일시정지, 트랙패드 가로 스와이프 닫기, `⏰ 30분 보류`, `doc.on.doc` 원클릭 복사, `↗` 첨부 열기, `⌃⌥⌘Z` 놓친 배너 다시 보기, 빠른 제어 **최근 알림 기록 20건 서랍**을 지원합니다.
+- **배너 모드 전용 조작**: 호버 시 하단 2pt 진행률 바 일시정지, 트랙패드 가로 스와이프 닫기, 보드와 동일한 우클릭 메뉴(`VIP`·`나중에 다시 보기`·`숨김`), `doc.on.doc` 복사, `↗` 열기, `⌃⌥⌘Z` 다시 보기, 빠른 제어 **최근 알림 기록 20건 서랍**을 지원합니다.
 
 ---
 
@@ -110,7 +110,7 @@ cd dooray-board
 #### 글로벌 단축키 (Accessibility 권한 불필요 · Carbon API)
 | 단축키 | 동작 |
 |---|---|
-| `⌃⌥⌘B` | 전용 보드 일시 숨기기 / 다시 보이기 |
+| `⌃⌥⌘B` | 전용 보드 일시 숨기기 / 다시 보이기 (배너 모드에서는 전용 보드로 전환) |
 | `⌃⌥⌘P` | 알림 감시 일시정지 / 재개 |
 | `⌃⌥⌘C` | 표시 중인 알림 비우기 (`📌` 고정 카드 보호) |
 | `⌃⌥⌘Z` | 방금 닫은 카드 되돌리기 (이력이 없으면 사라진 최근 알림 다시 보기) |
@@ -142,8 +142,8 @@ cd dooray-board
 |---|---|
 | [`Package.swift`](Package.swift) | 외부 의존성 0개(`dependencies: []`) SwiftPM 매니페스트 (Swift 6 엄격 동시성) |
 | [`Sources/`](Sources) | 5개 타깃 (`DoorayBoardCore`, `DoorayBoardAdapters`, `DoorayBoardUI`, `DoorayBoard`, `DoorayBoardScreenshots`) |
-| [`Tests/`](Tests) | 3개 Full TDD 스위트 (`Core 102` · `Adapters 80` · `UI 116` = **총 298개 테스트**, E2E 계약 3종 포함) |
-| [`test.sh`](test.sh) | 셸 문법 검사, `-warnings-as-errors` 빌드, 298개 테스트 & **15개 정적·아키텍처 불변 검증** |
+| [`Tests/`](Tests) | 3개 Full TDD 스위트 (`Core 104` · `Adapters 80` · `UI 116` = **총 300개 테스트**, E2E 계약 3종 포함) |
+| [`test.sh`](test.sh) | 셸 문법 검사, `-warnings-as-errors` 빌드, 300개 테스트 & **15개 정적·아키텍처 불변 검증** |
 | [`build.sh`](build.sh) | Release 컴파일, 앱 번들 생성, 로컬 코드 서명, LaunchServices 갱신 |
 | [`package-dmg.sh`](package-dmg.sh) | Universal(`arm64`+`x86_64`) `.dmg` 및 `SHA256SUMS.txt` 패키징 |
 | [`setup-signing-cert.sh`](setup-signing-cert.sh) | `DoorayBoard Local Signer` 인증서 1회 생성 |
