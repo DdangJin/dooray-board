@@ -230,6 +230,9 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 **한 답글 추적:** `threadId`와 `seq`가 같은 줄을 비교합니다. `detected`는 보드에 전달, `matchedOS`는 macOS 알림과 일치, `accepted`는 보드 또는 배너에서 수락했다는 뜻입니다.
 일반 대화도 포함하는 읽음 이벤트에는 `channelId`와 `readSeq`를 씁니다.
 
+파일 열기나 쓰기가 실패하면 macOS 통합 로그는 계속 기록하고, 30초가 지난 뒤 첫 로그에서 파일을 다시 엽니다.
+복구하면 `event=recovered`를 기록합니다. 장애 중 파일에 쓰지 못한 로그는 다시 저장하지 않습니다.
+
 > [!IMPORTANT]
 > 로컬 파일에는 숫자 ID가 기록됩니다. 다른 사람에게 공유할 때는 ID를 가리세요. 이전 버전의 기록은 자동으로 지우지 않으므로 대화방 제목 등이 남아 있을 수 있습니다.
 

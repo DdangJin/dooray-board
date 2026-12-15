@@ -1,5 +1,5 @@
 import Darwin
-import DoorayBoardAdapters
+@testable import DoorayBoardAdapters
 import DoorayBoardCore
 import Foundation
 import ServiceManagement
@@ -342,6 +342,80 @@ struct DeepLinkAndFocusTests {
             #expect(contents.utf8.count <= 1024)
             #expect(contents.contains("event=rotated"))
             #expect(ConsoleLogger.latestEvents(at: url.path)["watcher"]?.hasSuffix("count=100") == true)
+        }
+    }
+
+    @Test("A failed open retries at most once per 30 seconds and never follows a replacement symlink")
+    func logOpenRecovery() throws {
+        try withTempDirectory { dir in
+            let file = dir.appendingPathComponent("new/board.log")
+            let other = dir.appendingPathComponent("other.log")
+            let start = DispatchTime.now()
+            let time = LockedBox(start)
+            let logger = ConsoleLogger(filePath: file.path, retryClock: { time.value })
+            logger.flush()
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: false)
+            time.value = start + .seconds(29)
+            logger.log("thread-watcher", "detected", fields: ["threadId": .id("100")])
+            logger.flush()
+            #expect(!FileManager.default.fileExists(atPath: file.path))
+
+            try "untouched".write(to: other, atomically: false, encoding: .utf8)
+            try FileManager.default.createSymbolicLink(at: file, withDestinationURL: other)
+            time.value = start + .seconds(30)
+            logger.log("thread-watcher", "detected", fields: ["threadId": .id("101")])
+            logger.flush()
+            #expect(try String(contentsOf: other, encoding: .utf8) == "untouched")
+            try FileManager.default.removeItem(at: file)
+            time.value = start + .seconds(59)
+            logger.log("thread-watcher", "detected", fields: ["threadId": .id("102")])
+            logger.flush()
+            #expect(!FileManager.default.fileExists(atPath: file.path))
+
+            time.value = start + .seconds(60)
+            logger.log("thread-watcher", "detected", fields: ["threadId": .id("103")])
+            logger.log("thread-watcher", "detected", fields: ["threadId": .id("104")])
+            logger.flush()
+            let text = try String(contentsOf: file, encoding: .utf8)
+            #expect(text.split(separator: "\n").count == 3)
+            #expect(text.contains("event=recovered"))
+            #expect(text.contains("threadId=103\n"))
+            #expect(text.hasSuffix("threadId=104\n"))
+            let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+            #expect(attributes[.posixPermissions] as? Int == 0o600)
+        }
+    }
+
+    @Test("An interrupted write does not splice a partial line into the recovered thread record")
+    func logWriteRecovery() throws {
+        try withTempDirectory { dir in
+            let file = dir.appendingPathComponent("board.log")
+            let start = DispatchTime.now()
+            let time = LockedBox(start)
+            let writes = LockedBox(0)
+            let logger = ConsoleLogger(filePath: file.path, retryClock: { time.value }, write: { handle, data in
+                let attempt = writes.withLock { $0 += 1; return $0 }
+                if attempt == 2 {
+                    try handle.write(contentsOf: data.prefix(10))
+                    throw CocoaError(.fileWriteOutOfSpace)
+                }
+                try handle.write(contentsOf: data)
+            })
+            logger.log("app", "started")
+            logger.log("thread-socket-rx", "channelLogCreate", fields: ["threadId": .id("111")])
+            logger.flush()
+            time.value = start + .seconds(29)
+            logger.log("thread-socket-rx", "channelLogCreate", fields: ["threadId": .id("222")])
+            logger.flush()
+            #expect(writes.value == 2)
+            time.value = start + .seconds(30)
+            logger.log("thread-socket-rx", "channelLogCreate", fields: ["threadId": .id("333"), "seq": .number(4)])
+            logger.flush()
+            let text = try String(contentsOf: file, encoding: .utf8)
+            #expect(text.contains("event=started\n"))
+            #expect(!text.contains("threadId=111") && !text.contains("threadId=222"))
+            #expect(text.split(separator: "\n").filter { $0.contains("event=recovered") }.count == 1)
+            #expect(ConsoleLogger.latestEvents(at: file.path)["thread-socket-rx"]?.hasSuffix("seq=4 threadId=333") == true)
         }
     }
 

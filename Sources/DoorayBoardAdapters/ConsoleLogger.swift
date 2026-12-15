@@ -17,8 +17,22 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
     private var size: UInt64 = 0
     private let maxBytes: UInt64
     private let keepBytes: Int
+    private let filePath: String?
+    private let retryClock: @Sendable () -> DispatchTime
+    private let write: @Sendable (FileHandle, Data) throws -> Void
+    private static let retrySeconds = 30
+    private var retryAfter: DispatchTime?
 
-    public init(filePath: String? = nil, maxBytes: UInt64 = 5 * 1024 * 1024, keepBytes: Int = 256 * 1024) {
+    public convenience init(filePath: String? = nil, maxBytes: UInt64 = 5 * 1024 * 1024, keepBytes: Int = 256 * 1024) {
+        self.init(filePath: filePath, maxBytes: maxBytes, keepBytes: keepBytes, retryClock: { .now() })
+    }
+
+    init(filePath: String?, maxBytes: UInt64 = 5 * 1024 * 1024, keepBytes: Int = 256 * 1024,
+         retryClock: @escaping @Sendable () -> DispatchTime,
+         write: @escaping @Sendable (FileHandle, Data) throws -> Void = { try $0.write(contentsOf: $1) }) {
+        self.filePath = filePath
+        self.retryClock = retryClock
+        self.write = write
         self.maxBytes = maxBytes
         self.keepBytes = max(0, keepBytes)
         if let filePath {
@@ -30,13 +44,22 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
         let timestamp = Date()
         queue.async {
             self.publish(event)
+            if let deadline = self.retryAfter, let path = self.filePath, self.retryClock() >= deadline {
+                self.openFile(path)
+            }
             guard let file = self.file else { return }
             do {
                 try self.append(event, at: timestamp, to: file)
+                if self.retryAfter != nil {
+                    // Opening can succeed while the disk is still full. Confirm an actual write first.
+                    let recovered = LogEvent("logging", "recovered")
+                    try self.append(recovered, at: Date(), to: file)
+                    self.retryAfter = nil
+                    self.publish(recovered)
+                }
                 try self.rotateIfNeeded(file)
             } catch {
-                self.file = nil
-                self.publish(LogEvent("logging", "writeFailed", level: .error, fields: ["code": .number((error as NSError).code)]))
+                self.fileFailed("writeFailed", error: error)
             }
         }
     }
@@ -73,23 +96,39 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
         return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
+    private func fileFailed(_ reason: StaticString, error: Error? = nil) {
+        file = nil
+        retryAfter = retryClock() + .seconds(Self.retrySeconds)
+        publish(LogEvent("logging", reason, level: .error, fields: [
+            "code": .number(error.map { ($0 as NSError).code }), "retrySeconds": .number(Self.retrySeconds),
+        ]))
+    }
+
     private func openFile(_ path: String) {
         guard let handle = Self.handle(path, writing: true) else {
-            publish(LogEvent("logging", "openFailed", level: .error))
+            fileFailed("openFailed")
             return
         }
         do {
             size = try handle.seekToEnd()
+            if retryAfter != nil, size > 0 {
+                // A short write may have left an incomplete record before the disk filled.
+                try handle.seek(toOffset: size - 1)
+                if try handle.read(upToCount: 1)?.first != 0x0a {
+                    try handle.write(contentsOf: Data([0x0a]))
+                    size += 1
+                }
+            }
             try rotateIfNeeded(handle)
             file = handle
         } catch {
-            publish(LogEvent("logging", "setupFailed", level: .error, fields: ["code": .number((error as NSError).code)]))
+            fileFailed("setupFailed", error: error)
         }
     }
 
     private func append(_ event: LogEvent, at timestamp: Date, to file: FileHandle) throws {
         let data = Data("[\(formatter.string(from: timestamp))] \(event.message)\n".utf8)
-        try file.write(contentsOf: data)
+        try write(file, data)
         size += UInt64(data.count)
     }
 
