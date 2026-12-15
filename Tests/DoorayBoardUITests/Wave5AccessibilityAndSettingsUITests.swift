@@ -444,9 +444,12 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
         let bannerPanel = BannerPanel(notification: threadMsg, settings: bannerSettings)
         XCTAssertEqual(bannerPanel.titleTextForTesting, "[팀] 서비스 배포")
         XCTAssertEqual(bannerPanel.subtitleTextForTesting, "글타래 · repo 서버 반영 확인")
-        let normalNoSubHeight = BannerPanel.measureHeight(for: normalMsg, fontMultiplier: 1.0, privacyModeEnabled: false)
-        let threadHeight = BannerPanel.measureHeight(for: threadMsg, fontMultiplier: 1.0, privacyModeEnabled: false)
-        XCTAssertGreaterThanOrEqual(threadHeight, normalNoSubHeight)
+        let normalBannerPanel = BannerPanel(notification: normalMsg, settings: bannerSettings)
+        defer {
+            normalBannerPanel.close()
+            bannerPanel.close()
+        }
+        XCTAssertGreaterThanOrEqual(bannerPanel.cardSize.height, normalBannerPanel.cardSize.height)
 
         let bannerSummary = DefaultBannerPresenter.accessibilitySummary(for: threadMsg)
         XCTAssertTrue(bannerSummary.contains("글타래"))

@@ -107,8 +107,12 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                 showBanner(notification)
 
             case .dismissBanner(let id):
-                if let panel = activeBanners.first(where: { $0.notification.id == id }) {
-                    dismiss(panel, animated: true)
+                if let panel = activeBanners.first(where: { $0.containsNotification(id: id) }) {
+                    if panel.removeNotification(id: id) {
+                        relayoutIfNeeded()
+                    } else {
+                        dismiss(panel, animated: true)
+                    }
                 }
 
             case .dismissAllBanners:
@@ -407,16 +411,24 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
 
         closeBoardPanel()
 
-        if let existingPanel = activeBanners.first(where: { $0.notification.id == notification.id }) {
+        if let existingPanel = activeBanners.first(where: { $0.containsNotification(id: notification.id) }) {
             existingPanel.update(with: notification, settings: settings)
             relayoutIfNeeded()
             existingPanel.scheduleDismiss(after: settings.toastDuration)
             return
         }
 
+        if let conversationPanel = activeBanners.first(where: { $0.isSameConversation(as: notification) }) {
+            conversationPanel.coalesce(notification, settings: settings)
+            relayoutIfNeeded()
+            conversationPanel.scheduleDismiss(after: settings.toastDuration)
+            return
+        }
+
         while activeBanners.count >= maxVisibleBanners {
             var victimIdx = 0
             for idx in activeBanners.indices {
+                // `notification.priority` already carries the coalesced group's highest priority.
                 if activeBanners[idx].notification.priority > activeBanners[victimIdx].notification.priority {
                     victimIdx = idx
                 }

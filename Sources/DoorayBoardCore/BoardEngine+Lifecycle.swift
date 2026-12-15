@@ -35,7 +35,7 @@ extension BoardEngine {
         let directChannelId: String?
         let memberId: String?
         let settings: SettingsSnapshot
-        let dismissedBannerId: UUID?
+        let dismissedBannerIds: [UUID]
         let boardCardsMutated: Bool
         let cancelledEffects: [BoardEffect]
         let visibleCountAfter: Int
@@ -49,7 +49,7 @@ extension BoardEngine {
         let settings = settingsStore.load()
         var channelId: String?
         let cardTitle: String
-        var dismissedBanner = false
+        var dismissedBannerIds: [UUID] = []
         var boardCardsMutated = false
         var preEffects: [BoardEffect] = []
 
@@ -71,12 +71,13 @@ extension BoardEngine {
                 sortAndCapCardsLocked(effects: &preEffects)
                 boardCardsMutated = (_snapshot.cards.count != beforeCount) || (_snapshot.cards.map(\.id) != beforeIds)
             }
-        } else if let bIdx = bannerNotifications.firstIndex(where: { $0.id == cardId }) {
-            let banner = bannerNotifications.remove(at: bIdx)
+        } else if let banner = bannerNotifications.first(where: { $0.id == cardId }) {
+            // Opening the conversation handles every message coalesced into its banner.
+            let group = removeBannerGroupLocked(containing: cardId)
             cardTitle = banner.title
             channelId = banner.channelId ?? lookupChannelIdForTitleLocked(cardTitle, settings: settings)
-            recordHandledMessagesLocked([banner])
-            dismissedBanner = true
+            recordHandledMessagesLocked(group)
+            dismissedBannerIds = [cardId] + group.map(\.id).filter { $0 != cardId }
         } else {
             return nil
         }
@@ -107,7 +108,7 @@ extension BoardEngine {
             directChannelId: channelId,
             memberId: memberId,
             settings: settings,
-            dismissedBannerId: dismissedBanner ? cardId : nil,
+            dismissedBannerIds: dismissedBannerIds,
             boardCardsMutated: boardCardsMutated,
             cancelledEffects: preEffects,
             visibleCountAfter: visibleCountLocked,
@@ -143,8 +144,8 @@ extension BoardEngine {
                 effects.append(.renderBoard(context.snapshotAfter))
             }
         }
-        if let dismissedId = context.dismissedBannerId {
-            effects.append(.dismissBanner(dismissedId))
+        if !context.dismissedBannerIds.isEmpty {
+            effects.append(contentsOf: context.dismissedBannerIds.map { .dismissBanner($0) })
             effects.append(.notifyActiveCountChanged(context.visibleCountAfter))
         }
         return effects
@@ -172,10 +173,11 @@ extension BoardEngine {
         defer { lock.unlock() }
 
         var effects: [BoardEffect] = [.executeActivation(.openExternalURL(url))]
-        if let bIdx = bannerNotifications.firstIndex(where: { $0.id == cardId }) {
-            let banner = bannerNotifications.remove(at: bIdx)
-            recordHandledMessagesLocked([banner])
+        let group = removeBannerGroupLocked(containing: cardId)
+        if !group.isEmpty {
+            recordHandledMessagesLocked(group)
             effects.append(.dismissBanner(cardId))
+            effects.append(contentsOf: group.map(\.id).filter { $0 != cardId }.map { .dismissBanner($0) })
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
         }
         return effects

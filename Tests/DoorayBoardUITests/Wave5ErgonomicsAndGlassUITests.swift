@@ -85,9 +85,13 @@ final class Wave5ErgonomicsAndGlassUITests: XCTestCase {
             )
         )
 
-        let fullHeight = BannerPanel.measureHeight(for: rich, fontMultiplier: 1.0, privacyModeEnabled: false)
-        let privacyHeight = BannerPanel.measureHeight(for: rich, fontMultiplier: 1.0, privacyModeEnabled: true)
-        XCTAssertLessThan(privacyHeight, fullHeight, "Privacy mode banners should measure compact single-line height")
+        let fullPanel = BannerPanel(notification: rich, settings: SettingsSnapshot(displayMode: .banner))
+        let privacyPanel = BannerPanel(notification: rich, settings: SettingsSnapshot(displayMode: .banner, privacyModeEnabled: true))
+        defer {
+            fullPanel.close()
+            privacyPanel.close()
+        }
+        XCTAssertLessThan(privacyPanel.cardSize.height, fullPanel.cardSize.height, "Privacy mode banners should measure compact single-line height")
 
         var settings = SettingsSnapshot(displayMode: .banner)
         settings.toastDuration = 6.0

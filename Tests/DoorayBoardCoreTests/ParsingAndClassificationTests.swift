@@ -607,6 +607,18 @@ struct ParsingAndClassificationTests {
         #expect(ChannelTitleMatcher.splitThreadTitle("방제목 | ")?.threadTopic == "글타래")
         #expect(ChannelTitleMatcher.splitThreadTitle("일반 대화방") == nil)
 
+        let threadA = DoorayNotification(recId: 1, title: "질문방 | 주제 A", subtitle: nil, body: "a", deliveredDate: now, isTest: false, channelId: "ch-parent")
+        let threadB = DoorayNotification(recId: 2, title: "질문방 | 주제 B", subtitle: nil, body: "b", deliveredDate: now, isTest: false, channelId: "ch-parent")
+        let parent = DoorayNotification(recId: 3, title: "질문방", subtitle: nil, body: "c", deliveredDate: now, isTest: false)
+        let renamedParent = DoorayNotification(recId: 4, title: "질문방 새이름", subtitle: nil, body: "d", deliveredDate: now, isTest: false, channelId: "ch-parent")
+        let parentWithId = DoorayNotification(recId: 5, title: "질문방", subtitle: nil, body: "e", deliveredDate: now, isTest: false, channelId: "ch-parent")
+        #expect(threadA.isSameBannerConversation(as: threadA))
+        #expect(!threadA.isSameBannerConversation(as: threadB))
+        #expect(!threadA.isSameBannerConversation(as: parent))
+        #expect(parent.isSameBannerConversation(as: parentWithId))
+        #expect(parentWithId.isSameBannerConversation(as: renamedParent))
+        #expect(!parent.isSameBannerConversation(as: renamedParent))
+
         // Explicit sender with [외부] tag and body starting with "참고: " or "14:00: "
         let explicit = NotificationClassifier.makeNotification(
             recId: 30,
