@@ -202,6 +202,11 @@ final class BoardWindowModeUITests: XCTestCase {
         XCTAssertEqual(panel.frame.maxY, beforeShrink.maxY)
     }
 
+    func testResizeCursorsCanReachTheScreenWhileTheBoardAppIsInBackground() {
+        // The board never activates; without the background-cursor opt-in every resize cursor is dropped.
+        XCTAssertTrue(DedicatedBoardPanel.backgroundCursorEnabledForTesting)
+    }
+
     func testOffscreenSavedFrameAndDisplayRearrangementClampIntoTargetDisplay() throws {
         let settings = windowSettings(target: displayA, saved: DisplayRect(x: 6000, y: 6000, width: 900, height: 600))
         let box = DisplaysBox([displayA, displayB])

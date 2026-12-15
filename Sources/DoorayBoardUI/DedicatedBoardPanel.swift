@@ -311,6 +311,10 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         (hitTestContent(atWindowPoint: point) as? BoardWindowResizeHandleView)?.edges
     }
 
+    public static var backgroundCursorEnabledForTesting: Bool {
+        BackgroundCursorBridge.isEnabled
+    }
+
     public func displayMenuForTesting() -> NSMenu {
         buildDisplayMenu()
     }

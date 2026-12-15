@@ -27,6 +27,29 @@ public extension DisplayRect {
     }
 }
 
+/// WindowServer ignores `NSCursor.set()` from an app that is not frontmost unless its connection opts in
+/// through the private `SetsCursorInBackground` property. The board never activates, so without this the
+/// window-mode resize cursors never appear. Resolved with `dlsym` so a macOS that drops the SPI only loses
+/// the cursor instead of failing to launch.
+@MainActor
+enum BackgroundCursorBridge {
+    private typealias DefaultConnectionFn = @convention(c) () -> Int32
+    private typealias SetConnectionPropertyFn = @convention(c) (Int32, Int32, CFString, CFTypeRef) -> Int32
+
+    /// Whether the opt-in succeeded; evaluated once on first use.
+    static let isEnabled: Bool = {
+        let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+        guard let defaultSym = dlsym(rtldDefault, "_CGSDefaultConnection"),
+              let setSym = dlsym(rtldDefault, "CGSSetConnectionProperty") else {
+            return false
+        }
+        let defaultConnection = unsafeBitCast(defaultSym, to: DefaultConnectionFn.self)
+        let setProperty = unsafeBitCast(setSym, to: SetConnectionPropertyFn.self)
+        let connection = defaultConnection()
+        return setProperty(connection, connection, "SetsCursorInBackground" as CFString, kCFBooleanTrue) == 0
+    }()
+}
+
 public enum ScreenBridge {
     @MainActor
     public static func descriptors(from screens: [NSScreen] = NSScreen.screens) -> [DisplayDescriptor] {
