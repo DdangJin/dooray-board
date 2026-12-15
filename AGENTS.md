@@ -11,6 +11,7 @@
 4. No PII or internal domains in the repo; never run the scripts with `sudo`.
 5. Korean UI copy: always use natural counters — `"대화방 N개"`, `"BOT N건"`, `"중요 N건"`, `"숨긴 대화방 관리"` (never abbreviate room counts with a bare `"방"` suffix).
 6. Honor Reduce Motion / Increase Contrast / Reduce Transparency / VoiceOver on every animation or visual change.
+7. Docs readability: keep `README.md` / `docs/` scannable — concise bullets (≤2 lines), tables, GitHub Alerts (`[!IMPORTANT]`/`[!TIP]`/`[!WARNING]`), `<details>` for deep reference, full-width primary UI screenshots (avoid side-by-side squishing for text-heavy captures), and no duplicated feature lists.
 
 ## Workflow
 - TDD: write/update a failing test in `Tests/DoorayBoardCoreTests/`, `Tests/DoorayBoardAdaptersTests/`, or `Tests/DoorayBoardUITests/` first, implement in the owning `Sources/` target, then run `./test.sh` (shell lint → `-warnings-as-errors` SwiftPM build → SwiftPM Full TDD suite → 15 static & architectural invariant checks).
