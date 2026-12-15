@@ -598,12 +598,13 @@ struct ThreadAndParityContractTests {
         let clicked = makeMsg(recId: 50, title: ThreadTitles.osBanner, body: "김개발: 확인했습니다", sender: "김개발", cleanBody: "확인했습니다", deliveredDate: now)
         let pending = makeMsg(recId: 51, title: ThreadTitles.osBanner, body: "이운영: 저도 확인", sender: "이운영", cleanBody: "저도 확인", deliveredDate: now.addingTimeInterval(1))
         _ = h.engine.showBatch([clicked], bypassFilter: false)
-        _ = h.engine.showBatch([pending], bypassFilter: false)
 
         let clickEffects = h.engine.activateCard(cardId: clicked.id, optionPressed: false)
         let threadURL = URL(string: "dooray-messenger-pubo://example.dooray.com/messenger/channel/\(ThreadTitles.threadChannelId)?memberId=123456")!
         #expect(clickEffects.contains(.executeActivation(.openDeepLink(threadURL))))
 
+        // Shown after the click: activating a banner clears its whole coalesced conversation.
+        _ = h.engine.showBatch([pending], bypassFilter: false)
         let readEffects = h.engine.markChannelRead(channelId: ThreadTitles.threadChannelId, knownTitles: [ThreadTitles.feedSnippet])
         #expect(readEffects.contains(.dismissBanner(pending.id)))
     }
