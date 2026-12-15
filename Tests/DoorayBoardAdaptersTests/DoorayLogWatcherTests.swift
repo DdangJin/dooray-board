@@ -370,6 +370,46 @@ struct DoorayLogWatcherTests {
         }
     }
 
+    @Test("OS-truncated thread title with `$$` resolves the thread channelId although the `노티 ::` log line records `$`")
+    func dollarCollapsedThreadTitleLookup() throws {
+        try withTempDirectory { dir in
+            let logPath = dir.appendingPathComponent("log.log").path
+            FileManager.default.createFile(atPath: logPath, contents: Data())
+
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path,
+                logFilePath: logPath,
+                clock: clock,
+                scheduler: scheduler,
+                callbackQueue: nil
+            )
+            watcher.seedForTesting()
+
+            let parentRoom = "개발팀 공지방"
+            let osFullTitle = "\(parentRoom) | ★☆긴급 점검 안내☆★ 배포 비용 $$절감$$ 관련\n☞오늘 18시 이후☜ 서버 재시작 예정이며 관련 서비스가 잠시 중단됩니다 ♬참고♬ 바랍니다!!\n※주의※ 작업 중 배포 금지 ◈문의는 담당자에게◈\n☞ https://example.com/notice/maintenance-2026 ☜"
+            let osBannerTitle = String(decoding: Array(osFullTitle.utf16.prefix(128)), as: UTF16.self)
+            let loggedTitle = osFullTitle.replacingOccurrences(of: "$$", with: "$")
+
+            func notiLine(channelId: String, title: String) throws -> String {
+                let json = try JSONSerialization.data(withJSONObject: ["channelId": channelId, "title": title])
+                return "[info] 노티 :: \(String(decoding: json, as: UTF8.self))\n"
+            }
+            try append(try notiLine(channelId: "9001000000000001001", title: parentRoom), to: logPath)
+            try append(try notiLine(channelId: "9001000000000003003", title: loggedTitle), to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+
+            #expect(watcher.lookupChannelId(forTitle: osBannerTitle) == "9001000000000003003")
+            #expect(watcher.lookupChannelId(forTitle: osFullTitle) == "9001000000000003003")
+            #expect(watcher.lookupChannelId(forTitle: parentRoom) == "9001000000000001001")
+
+            try append("[info] TenantDataStore.data :: Set\n\"\" -> \"9001000000000003003\"\n", to: logPath)
+            watcher.readIncrementalForTesting(emitEvents: true)
+            #expect(watcher.isAlreadyRead(channelId: nil, title: osBannerTitle, deliveredDate: clock.now()))
+        }
+    }
+
     @Test("Step 4 audit: allRead stamps zeroObservedAt, clears on unread increase, and does not swallow interleaved timestamped lines")
     func zeroObservedAtClearOnIncreaseAndInterleavedLineGuard() throws {
         try withTempDirectory { dir in

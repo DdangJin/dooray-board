@@ -225,7 +225,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     private func indexTitleKeyLocked(_ title: String) {
-        let norm = ChannelTitleMatcher.normalize(title)
+        let norm = ChannelTitleMatcher.comparisonKey(title)
         guard !norm.isEmpty else { return }
         normalizedTitleKeys[norm, default: []].insert(title)
         let info = ChannelTitleMatcher.stripTenantInfo(from: norm)
@@ -239,7 +239,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
 
     private func unindexTitleKeyLocked(_ title: String) {
         longTitleKeys.remove(title)
-        let norm = ChannelTitleMatcher.normalize(title)
+        let norm = ChannelTitleMatcher.comparisonKey(title)
         guard !norm.isEmpty else { return }
         normalizedTitleKeys[norm]?.remove(title)
         if normalizedTitleKeys[norm]?.isEmpty == true {
@@ -267,7 +267,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         if let exact = titleToChannelId[title] {
             return exact
         }
-        let normTitle = ChannelTitleMatcher.normalize(title)
+        let normTitle = ChannelTitleMatcher.comparisonKey(title)
         guard !normTitle.isEmpty else { return nil }
         if let exactNormKeys = normalizedTitleKeys[normTitle], !exactNormKeys.isEmpty,
            let best = bestMatchingKeyLocked(from: Array(exactNormKeys)) {
@@ -277,7 +277,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         let titleInfo = ChannelTitleMatcher.stripTenantInfo(from: normTitle)
         if !titleInfo.stripped.isEmpty, let strippedCandidates = strippedTitleKeys[titleInfo.stripped] {
             let compatible = strippedCandidates.filter { key in
-                let keyNorm = ChannelTitleMatcher.normalize(key)
+                let keyNorm = ChannelTitleMatcher.comparisonKey(key)
                 if keyNorm == normTitle { return true }
                 let keyInfo = ChannelTitleMatcher.stripTenantInfo(from: keyNorm)
                 return !(titleInfo.hadPrefix && keyInfo.hadPrefix)

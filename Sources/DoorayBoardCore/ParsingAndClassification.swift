@@ -820,6 +820,24 @@ public enum ChannelTitleMatcher {
         return result
     }
 
+    /// Matching-only form of a title (never for display or prompts): `normalize` plus every run of `$`
+    /// collapsed to one, because Dooray's `노티 ::` log line records an OS banner title `a$$b` as `a$b`.
+    public static func comparisonKey(_ title: String) -> String {
+        let norm = normalize(title)
+        guard norm.contains("$$") else { return norm }
+        var result = ""
+        result.reserveCapacity(norm.utf8.count)
+        var previousWasDollar = false
+        for scalar in norm.unicodeScalars {
+            let isDollar = scalar == "$"
+            if !(isDollar && previousWasDollar) {
+                result.unicodeScalars.append(scalar)
+            }
+            previousWasDollar = isDollar
+        }
+        return result
+    }
+
     public static func strippingMultiTenantPrefix(_ title: String) -> String {
         stripTenantInfo(from: title).stripped
     }
@@ -867,11 +885,37 @@ public enum ChannelTitleMatcher {
         return titlesMatch(parent, targetTitle)
     }
 
+    /// `titlesMatch`, plus two threads of the same parent room whose topics differ only by truncation:
+    /// macOS cuts banner titles at 128 UTF-16 while the thread feed keeps a 60-character topic snippet,
+    /// so neither side satisfies the >120 UTF-16 / >=80 prefix rule of `titlesMatch`.
+    public static func threadTitlesMatch(_ lhs: String, _ rhs: String) -> Bool {
+        if titlesMatch(lhs, rhs) { return true }
+        guard let threadA = splitThreadTitle(lhs),
+              let threadB = splitThreadTitle(rhs),
+              titlesMatch(threadA.parentRoom, threadB.parentRoom) else {
+            return false
+        }
+        let topicA = comparisonKey(threadA.threadTopic)
+        let topicB = comparisonKey(threadB.threadTopic)
+        let aIsShorter = topicA.count <= topicB.count
+        let (shortTopic, longTopic) = aIsShorter ? (topicA, topicB) : (topicB, topicA)
+        let shortRawTitle = aIsShorter ? lhs : rhs
+        // A short complete topic must not swallow a longer sibling topic; require a snippet-length prefix
+        // or evidence that the shorter title itself was cut by the OS.
+        let looksTruncated = shortTopic.count >= minTruncatedTopicLength
+            || (shortRawTitle.utf16.count >= osTruncatedTitleUTF16Length && shortTopic.count >= minOSTruncatedTopicLength)
+        return looksTruncated && longTopic.hasPrefix(shortTopic)
+    }
+
+    private static let minTruncatedTopicLength = 40
+    private static let osTruncatedTitleUTF16Length = 120
+    private static let minOSTruncatedTopicLength = 10
+
     public static func titlesMatch(_ lhs: String, _ rhs: String) -> Bool {
         if lhs == rhs { return true }
-        let normA = normalize(lhs)
+        let normA = comparisonKey(lhs)
         guard !normA.isEmpty else { return false }
-        let normB = normalize(rhs)
+        let normB = comparisonKey(rhs)
         guard !normB.isEmpty else { return false }
         let infoA = stripTenantInfo(from: normA)
         let infoB = stripTenantInfo(from: normB)
@@ -890,7 +934,7 @@ public enum ChannelTitleMatcher {
         if let exact = titleToChannelId[title] {
             return exact
         }
-        let normTitle = normalize(title)
+        let normTitle = comparisonKey(title)
         guard !normTitle.isEmpty else { return nil }
         let titleInfo = stripTenantInfo(from: normTitle)
         let titleUTF16Count = title.utf16.count
@@ -903,7 +947,7 @@ public enum ChannelTitleMatcher {
         }
         let prefixMatches = titleToChannelId.keys.filter { key in
             guard max(titleUTF16Count, key.utf16.count) > 120 else { return false }
-            let normB = normalize(key)
+            let normB = comparisonKey(key)
             guard !normB.isEmpty else { return false }
             return isTruncatedPrefixMatch(
                 rawA: title,
@@ -925,7 +969,7 @@ public enum ChannelTitleMatcher {
         infoA: (stripped: String, hadPrefix: Bool),
         rhs: String
     ) -> Bool {
-        let normB = normalize(rhs)
+        let normB = comparisonKey(rhs)
         guard !normB.isEmpty else { return false }
         return isExactNormalizedMatch(
             normA: normA,

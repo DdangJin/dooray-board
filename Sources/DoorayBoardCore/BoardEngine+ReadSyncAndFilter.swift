@@ -9,7 +9,7 @@ extension BoardEngine {
         defer { lock.unlock() }
 
         let matchesKnownTitle: (String) -> Bool = { cardTitle in
-            knownTitles.contains(where: { ChannelTitleMatcher.titlesMatch(cardTitle, $0) })
+            knownTitles.contains(where: { ChannelTitleMatcher.threadTitlesMatch(cardTitle, $0) })
         }
         let matchesCard: (ChannelCard) -> Bool = { card in
             card.channelId == channelId
