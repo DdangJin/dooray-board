@@ -134,8 +134,61 @@ struct UserNotedWatcherTests {
         }
     }
 
-    @Test("Permission denied sets .permissionDenied(rc:) without bypassing TCC and caps bursts at 20")
-    func permissionDeniedAndBurstCap() throws {
+    @Test("Resolving a replaced or missing registration in the same database resets the cursor and recent history")
+    func sameDatabaseRegistrationChanges() throws {
+        try withTempDirectory { dir in
+            let dbPath = dir.appendingPathComponent("db").path
+            let clock = FakeClock()
+            let now = clock.now()
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, schemaSQL)
+                execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (1, 'com.dooray.messenger');")
+                insertTestRecord(db, recId: 10, appId: 1, deliveredDate: now, data: makeNotifPlist(title: "이전 등록", subtitle: "", body: "과거 메시지"))
+            }
+            let watcher = UserNotedWatcher(dbDirPath: dir.path, clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil)
+            let emitted = LockedArray<DoorayNotification>()
+            watcher.onEvent = { event in
+                if case .notifications(let batch) = event {
+                    emitted.append(contentsOf: batch)
+                }
+            }
+            watcher.pollOnceForTesting()
+            #expect(emitted.isEmpty)
+            #expect(watcher.latestNotification?.recId == 10)
+
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, "UPDATE app SET app_id = 9 WHERE app_id = 1;")
+                insertTestRecord(db, recId: 2, appId: 9, deliveredDate: now, data: makeNotifPlist(title: "교체된 등록", subtitle: "", body: "새 메시지"))
+            }
+            watcher.pollOnceForTesting(force: false)
+            #expect(watcher.currentStatus == .watching(appId: 9, lastRecId: 2))
+            #expect(watcher.recentNotifications.map(\.title) == ["교체된 등록"])
+            watcher.pollOnceForTesting()
+            #expect(emitted.elements.map(\.title) == ["교체된 등록"])
+
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, "DELETE FROM app WHERE app_id = 9; DELETE FROM record WHERE rec_id = 2;")
+            }
+            watcher.pollOnceForTesting(force: false)
+            #expect(watcher.currentStatus == .appNotFound)
+            #expect(watcher.latestNotification == nil)
+            #expect(watcher.recentNotifications.isEmpty)
+
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (9, 'com.dooray.messenger');")
+                insertTestRecord(db, recId: 2, appId: 9, deliveredDate: now, data: makeNotifPlist(title: "다시 등록", subtitle: "", body: "재등록 후 메시지"))
+            }
+            watcher.pollOnceForTesting(force: false)
+            watcher.pollOnceForTesting()
+            #expect(watcher.currentStatus == .watching(appId: 9, lastRecId: 2))
+            #expect(watcher.latestNotification?.title == "다시 등록")
+            #expect(watcher.recentNotifications.map(\.title) == ["다시 등록"])
+            #expect(emitted.elements.map(\.title) == ["교체된 등록", "다시 등록"])
+        }
+    }
+
+    @Test("Permission denied sets .permissionDenied(rc:) without bypassing TCC and delivers a recovered burst in pages")
+    func permissionDeniedAndPagedBurst() throws {
         try withTempDirectory { dir in
             let dbPath = dir.appendingPathComponent("db").path
             let clock = FakeClock()
@@ -183,7 +236,7 @@ struct UserNotedWatcherTests {
             #expect(watcher.currentStatus == .permissionDenied(rc: SQLITE_CANTOPEN))
             #expect(statuses.elements.contains(.permissionDenied(rc: SQLITE_CANTOPEN)))
 
-            // Restore read access and verify recovery + 20-item burst cap
+            // Restore read access and verify recovery and delivery of both pages.
             #expect(chmod(dbPath, 0o600) == 0)
             watcher.pollOnceForTesting(force: true)
             #expect(watcher.currentStatus.isHealthy)
@@ -200,11 +253,99 @@ struct UserNotedWatcherTests {
                 }
             }
             watcher.pollOnceForTesting(force: true)
-            let lastBatch = try #require(emittedBatches.last)
-            #expect(lastBatch.count == 20)
-            #expect(lastBatch.first?.recId == 6)
-            #expect(lastBatch.last?.recId == 25)
-            #expect(lastBatch.last?.sender == "김개발")
+            #expect(emittedBatches.elements.map { $0.map(\.recId) } == [Array(Int64(1)...20), Array(Int64(21)...25)])
+            #expect(emittedBatches.last?.last?.sender == "김개발")
+            watcher.pollOnceForTesting()
+            #expect(emittedBatches.count == 2)
+        }
+    }
+
+    @Test("Preserves the earliest mention, skips corrupt rows, and defers rows above the poll's initial upper bound")
+    func pagesThroughInitialUpperBound() throws {
+        try withTempDirectory { dir in
+            let dbPath = dir.appendingPathComponent("db").path
+            let clock = FakeClock()
+            let now = clock.now()
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, schemaSQL)
+                execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (1, 'com.dooray.messenger');")
+            }
+            let settings = InMemorySettingsStore(initial: SettingsSnapshot(mentionKeywords: ["@테스트"]))
+            let watcher = UserNotedWatcher(
+                dbDirPath: dir.path, clock: clock, scheduler: FakeScheduler(clock: clock),
+                callbackQueue: nil, settingsStore: settings
+            )
+            let emittedBatches = LockedArray<[DoorayNotification]>()
+            watcher.onEvent = { event in
+                guard case .notifications(let batch) = event else { return }
+                emittedBatches.append(batch)
+                if batch.first?.recId == 1 {
+                    withTempSQLiteDB(at: dbPath) { db in
+                        insertTestRecord(db, recId: 41, appId: 1, deliveredDate: now, data: makeNotifPlist(title: "다음 조회", subtitle: "", body: "조회 중 도착"))
+                    }
+                }
+            }
+            watcher.pollOnceForTesting()
+            withTempSQLiteDB(at: dbPath) { db in
+                for recId in Int64(1)...40 {
+                    let body = recId == 1 ? "@테스트 확인 요청" : "메시지 \(recId)"
+                    let data = recId == 20 ? Data("invalid-plist".utf8) : makeNotifPlist(title: "순서 확인", subtitle: "", body: body)
+                    insertTestRecord(db, recId: recId, appId: 1, deliveredDate: now, data: data)
+                }
+            }
+
+            watcher.pollOnceForTesting(force: false)
+            let firstPoll = [Array(Int64(1)...19), Array(Int64(21)...40)]
+            #expect(emittedBatches.elements.map { $0.map(\.recId) } == firstPoll)
+            #expect(emittedBatches.elements.first?.first?.priority == .mention)
+            #expect(watcher.currentStatus == .watching(appId: 1, lastRecId: 40))
+            #expect(watcher.recentNotifications.map(\.recId) == Array((Int64(21)...40).reversed()))
+
+            watcher.pollOnceForTesting(force: false)
+            watcher.pollOnceForTesting()
+            #expect(emittedBatches.elements.map { $0.map(\.recId) } == firstPoll + [[41]])
+            #expect(watcher.latestNotification?.recId == 41)
+        }
+    }
+
+    @Test("A failed page resumes after the last delivered page once the query recovers")
+    func resumesAfterFailedPage() throws {
+        try withTempDirectory { dir in
+            let dbPath = dir.appendingPathComponent("db").path
+            let clock = FakeClock()
+            let now = clock.now()
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, schemaSQL)
+                execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (1, 'com.dooray.messenger');")
+            }
+            let watcher = UserNotedWatcher(dbDirPath: dir.path, clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil)
+            let emitted = LockedArray<DoorayNotification>()
+            watcher.onEvent = { event in
+                guard case .notifications(let batch) = event else { return }
+                emitted.append(contentsOf: batch)
+                if batch.first?.recId == 1 {
+                    withTempSQLiteDB(at: dbPath) { db in
+                        execSQLite(db, "ALTER TABLE record RENAME TO backup_record;")
+                    }
+                }
+            }
+            watcher.pollOnceForTesting()
+            withTempSQLiteDB(at: dbPath) { db in
+                for recId in Int64(1)...21 {
+                    insertTestRecord(db, recId: recId, appId: 1, deliveredDate: now, data: makeNotifPlist(title: "조회 복구", subtitle: "", body: "메시지 \(recId)"))
+                }
+            }
+            watcher.pollOnceForTesting()
+            #expect(emitted.elements.map(\.recId) == Array(Int64(1)...20))
+            #expect(!watcher.currentStatus.isHealthy)
+            #expect(watcher.latestNotification?.recId == 20)
+
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, "ALTER TABLE backup_record RENAME TO record;")
+            }
+            watcher.pollOnceForTesting(force: false)
+            #expect(emitted.elements.map(\.recId) == Array(Int64(1)...21))
+            #expect(watcher.currentStatus == .watching(appId: 1, lastRecId: 21))
         }
     }
 

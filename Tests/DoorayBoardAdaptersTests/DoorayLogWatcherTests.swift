@@ -59,6 +59,86 @@ struct DoorayLogWatcherTests {
         }
     }
 
+    @Test("Finishes a CountStore block split between startup and incremental reading exactly once")
+    func completesSeededCountStoreBlock() throws {
+        try withTempDirectory { dir in
+            let file = dir.appendingPathComponent("log.log")
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: file.path, allReadConfirmDelay: 1.2,
+                clock: clock, scheduler: scheduler, callbackQueue: nil
+            )
+            let observed = LockedArray<Date>()
+            watcher.onEvent = { event in
+                if case .allReadBefore(let date) = event {
+                    observed.append(date)
+                }
+            }
+            try Data("[info] CountStore.data :: Set\n".utf8).write(to: file)
+            watcher.seedForTesting()
+            let zeroTime = clock.now()
+
+            try append("1 -> 0\n", to: file.path)
+            watcher.readIncrementalForTesting()
+            #expect(observed.isEmpty)
+            scheduler.advance(by: 1.2)
+            watcher.readIncrementalForTesting()
+            scheduler.advance(by: 3.0)
+            #expect(observed.elements == [zeroTime])
+        }
+    }
+
+    @Test("Retains a TenantDataStore header and its incomplete value line together when seeding")
+    func completesSeededTenantDataBlock() throws {
+        try withTempDirectory { dir in
+            let file = dir.appendingPathComponent("log.log")
+            let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: file.path, callbackQueue: nil)
+            let readChannels = LockedArray<String>()
+            watcher.onEvent = { event in
+                if case .channelRead(let channelId, _) = event {
+                    readChannels.append(channelId)
+                }
+            }
+            try Data("[info] TenantDataStore.data :: Set\n\"\" -> \"55".utf8).write(to: file)
+            watcher.seedForTesting()
+            #expect(watcher.activeChannelId == nil)
+
+            try append("501\"\n", to: file.path)
+            watcher.readIncrementalForTesting()
+            try append("\"55501\" -> \"55502\"\n", to: file.path)
+            watcher.readIncrementalForTesting()
+            #expect(watcher.activeChannelId == "55501")
+            #expect(readChannels.elements == ["55501"])
+        }
+    }
+
+    @Test("Does not pair a transition value with a header from a daily or replaced log")
+    func discardsBlocksAcrossLogFiles() throws {
+        try withTempDirectory { dir in
+            let file = dir.appendingPathComponent("log.log")
+            let daily = dir.appendingPathComponent("2026-12-01.log")
+            let replacement = dir.appendingPathComponent("log.next")
+            let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: file.path, callbackQueue: nil)
+            let header = Data("[info] TenantDataStore.data :: Set\n".utf8)
+            try header.write(to: daily)
+            try Data("\"\" -> \"55501\"\n".utf8).write(to: file)
+            watcher.seedForTesting()
+            #expect(watcher.activeChannelId == nil)
+
+            try append("[info] TenantDataStore.data :: Set\n", to: file.path)
+            watcher.readIncrementalForTesting()
+            try Data("\"\" -> \"55502\"\n".utf8).write(to: replacement)
+            try #require(rename(replacement.path, file.path) == 0)
+            watcher.readIncrementalForTesting()
+            #expect(watcher.activeChannelId == nil)
+
+            try append("[info] TenantDataStore.data :: Set\n\"\" -> \"55503\"\n", to: file.path)
+            watcher.readIncrementalForTesting()
+            #expect(watcher.activeChannelId == "55503")
+        }
+    }
+
     @Test("TenantDataStore read sync, no-op A->A suppression, 1.5s grace window, and null clear")
     func tenantDataStoreReadSyncAndSuppression() throws {
         try withTempDirectory { dir in

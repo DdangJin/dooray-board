@@ -338,17 +338,6 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
     private func checkNow(force: Bool) {
         refreshKqueueMonitorsAndTimerIfNeededLocked()
         let sig = FileSignature.capture(dbPath: dbPath, walPath: walPath)
-        if sig.db.exists {
-            if lastDbInode != 0 && sig.db.inode != lastDbInode {
-                appId = nil
-                initialized = false
-                shouldEmitOnFirstInit = true
-                lastSeenRecId = 0
-                walMonitor.reset()
-                logger?.log("[watcher] DB inode changed (\(lastDbInode) -> \(sig.db.inode)); re-resolving app_id")
-            }
-            lastDbInode = sig.db.inode
-        }
         if !force, let lastSignature, sig == lastSignature {
             return
         }
@@ -384,98 +373,100 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         defer { sqlite3_close(db) }
         sqlite3_busy_timeout(db, busyTimeoutMs)
 
-        let resolvedAppId: Int64
-        if let existing = appId {
-            resolvedAppId = existing
-        } else {
-            switch queryAppId(db: db) {
-            case .success(let found?):
-                appId = found
-                resolvedAppId = found
-            case .success(nil):
-                shouldEmitOnFirstInit = true
-                lastSignature = sig
-                setStatus(.appNotFound)
-                return
-            case .failure(let err):
-                handleSQLiteError(err)
-                return
-            }
-        }
-
-        if !initialized {
-            if shouldEmitOnFirstInit {
-                lastSeenRecId = 0
-                initialized = true
-                shouldEmitOnFirstInit = false
-                if !dirMonitor.isWatching {
-                    dirMonitor.ensureWatching()
-                }
-                setStatus(.watching(appId: resolvedAppId, lastRecId: 0))
-                refreshKqueueMonitorsAndTimerIfNeededLocked()
-                logger?.log("[watcher] DB recovered: app_id=\(resolvedAppId); emitting newly arrived notification(s)")
-            } else {
-                switch queryMaxRecId(db: db, appId: resolvedAppId) {
-                case .success(let maxId):
-                    lastSeenRecId = maxId
-                    let recent = queryRecentNotifications(db: db, appId: resolvedAppId, limit: maxRecentNotifications)
-                    statusLock.lock()
-                    _recentNotifications = recent
-                    _latestNotification = recent.first
-                    statusLock.unlock()
-                    initialized = true
-                    lastSignature = sig
-                    if !dirMonitor.isWatching {
-                        dirMonitor.ensureWatching()
-                    }
-                    setStatus(.watching(appId: resolvedAppId, lastRecId: lastSeenRecId))
-                    logger?.log("[watcher] DB access OK: app_id=\(resolvedAppId), initial lastSeenRecId=\(lastSeenRecId)")
-                case .failure(let err):
-                    handleSQLiteError(err)
-                }
-                return
-            }
-        }
-
-        switch queryMaxRecId(db: db, appId: resolvedAppId) {
-        case .success(let maxId):
-            if maxId < lastSeenRecId {
-                logger?.log("[watcher] DB rec_id decreased (\(maxId) < \(lastSeenRecId)), resetting cursor")
-                lastSeenRecId = maxId
-                lastSignature = sig
-                setStatus(.watching(appId: resolvedAppId, lastRecId: lastSeenRecId))
-                return
-            }
-            if maxId == lastSeenRecId {
-                lastSignature = sig
-                setStatus(.watching(appId: resolvedAppId, lastRecId: lastSeenRecId))
-                return
-            }
+        let resolvedAppId: Int64?
+        switch queryAppId(db: db) {
+        case .success(let found):
+            resolvedAppId = found
         case .failure(let err):
             handleSQLiteError(err)
             return
         }
 
-        switch queryNewNotifications(db: db, appId: resolvedAppId, afterRecId: lastSeenRecId) {
-        case .success(let result):
-            if result.highestRecId > lastSeenRecId {
-                lastSeenRecId = result.highestRecId
-            }
-            busyRetryToken?.cancel()
-            busyRetryToken = nil
-            busyRetryCount = 0
-            lastSignature = sig
-            setStatus(.watching(appId: resolvedAppId, lastRecId: lastSeenRecId))
-            let items = result.items
-            guard !items.isEmpty else { return }
+        let inodeChanged = lastDbInode != 0 && sig.db.inode != lastDbInode
+        if inodeChanged {
+            walMonitor.reset()
+            logger?.log("[watcher] DB inode changed (\(lastDbInode) -> \(sig.db.inode))")
+        }
+        lastDbInode = sig.db.inode
+        if inodeChanged || (appId != nil && appId != resolvedAppId) {
+            initialized = false
+            shouldEmitOnFirstInit = true
+            lastSeenRecId = 0
+            statusLock.lock()
+            _recentNotifications.removeAll()
+            _latestNotification = nil
+            statusLock.unlock()
+        }
+        appId = resolvedAppId
+        guard let resolvedAppId else {
+            shouldEmitOnFirstInit = true
+            finishCheck(signature: sig)
+            setStatus(.appNotFound)
+            return
+        }
 
-            let capped = items.count > 20 ? Array(items.suffix(20)) : items
-            logger?.log("[watcher] detected \(items.count) new Dooray notification(s), emitting \(capped.count)")
-            recordRecentNotifications(capped)
-            emit(.notifications(capped))
+        let maxId: Int64
+        switch queryMaxRecId(db: db, appId: resolvedAppId) {
+        case .success(let found):
+            maxId = found
         case .failure(let err):
             handleSQLiteError(err)
+            return
         }
+
+        if !initialized {
+            if !shouldEmitOnFirstInit {
+                switch queryRecentNotifications(db: db, appId: resolvedAppId, throughRecId: maxId) {
+                case .success(let recent):
+                    statusLock.lock()
+                    _recentNotifications = recent
+                    _latestNotification = recent.first
+                    statusLock.unlock()
+                    lastSeenRecId = maxId
+                    logger?.log("[watcher] DB access OK: app_id=\(resolvedAppId), initial lastSeenRecId=\(maxId)")
+                case .failure(let err):
+                    handleSQLiteError(err)
+                    return
+                }
+            }
+            initialized = true
+            shouldEmitOnFirstInit = false
+            if !dirMonitor.isWatching {
+                dirMonitor.ensureWatching()
+            }
+        }
+
+        if maxId < lastSeenRecId {
+            logger?.log("[watcher] DB rec_id decreased (\(maxId) < \(lastSeenRecId)), resetting cursor")
+            lastSeenRecId = maxId
+        }
+
+        pages: while lastSeenRecId < maxId {
+            let page = queryNewNotifications(db: db, appId: resolvedAppId, afterRecId: lastSeenRecId, throughRecId: maxId)
+            switch page {
+            case .success(let result):
+                guard result.highestRecId > lastSeenRecId else { break pages }
+                lastSeenRecId = result.highestRecId
+                setStatus(.watching(appId: resolvedAppId, lastRecId: lastSeenRecId))
+                if !result.items.isEmpty {
+                    logger?.log("[watcher] detected \(result.items.count) new Dooray notification(s)")
+                    recordRecentNotifications(result.items)
+                    emit(.notifications(result.items))
+                }
+            case .failure(let err):
+                handleSQLiteError(err)
+                return
+            }
+        }
+        finishCheck(signature: sig)
+        setStatus(.watching(appId: resolvedAppId, lastRecId: lastSeenRecId))
+    }
+
+    private func finishCheck(signature: FileSignature) {
+        busyRetryToken?.cancel()
+        busyRetryToken = nil
+        busyRetryCount = 0
+        lastSignature = signature
     }
 
     private func handleSQLiteError(_ error: SQLiteQueryError) {
@@ -569,32 +560,31 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         statusLock.unlock()
     }
 
-    private func queryRecentNotifications(db: OpaquePointer, appId: Int64, limit: Int) -> [DoorayNotification] {
-        let sql = "SELECT rec_id, delivered_date, data FROM record WHERE app_id = ? ORDER BY rec_id DESC LIMIT ?"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            return []
-        }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, appId)
-        sqlite3_bind_int64(stmt, 2, Int64(limit))
-        currentBatchMentionRule = usesCustomFactory ? nil : (settingsStore?.load().mentionRule ?? MentionRule())
-        defer { currentBatchMentionRule = nil }
-        var results: [DoorayNotification] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            if let item = parseNotificationRow(stmt: stmt) {
-                results.append(item)
-            }
-        }
-        return results
+    private func queryRecentNotifications(
+        db: OpaquePointer,
+        appId: Int64,
+        throughRecId: Int64
+    ) -> Result<[DoorayNotification], SQLiteQueryError> {
+        let sql = "SELECT rec_id, delivered_date, data FROM record WHERE app_id = ? AND rec_id <= ? ORDER BY rec_id DESC LIMIT ?"
+        return queryNotifications(db: db, sql: sql, bindings: (appId, throughRecId, Int64(maxRecentNotifications)))
+            .map { $0.items }
     }
 
     private func queryNewNotifications(
         db: OpaquePointer,
         appId: Int64,
-        afterRecId: Int64
+        afterRecId: Int64,
+        throughRecId: Int64
     ) -> Result<(items: [DoorayNotification], highestRecId: Int64), SQLiteQueryError> {
-        let sql = "SELECT rec_id, delivered_date, data FROM record WHERE app_id = ? AND rec_id > ? ORDER BY rec_id DESC LIMIT 20"
+        let sql = "SELECT rec_id, delivered_date, data FROM record WHERE app_id = ? AND rec_id > ? AND rec_id <= ? ORDER BY rec_id ASC LIMIT 20"
+        return queryNotifications(db: db, sql: sql, bindings: (appId, afterRecId, throughRecId))
+    }
+
+    private func queryNotifications(
+        db: OpaquePointer,
+        sql: String,
+        bindings: (Int64, Int64, Int64)
+    ) -> Result<(items: [DoorayNotification], highestRecId: Int64), SQLiteQueryError> {
         var stmt: OpaquePointer?
         let prepRC = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
         guard prepRC == SQLITE_OK, let stmt else {
@@ -602,14 +592,15 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         }
         defer { sqlite3_finalize(stmt) }
 
-        sqlite3_bind_int64(stmt, 1, appId)
-        sqlite3_bind_int64(stmt, 2, afterRecId)
+        sqlite3_bind_int64(stmt, 1, bindings.0)
+        sqlite3_bind_int64(stmt, 2, bindings.1)
+        sqlite3_bind_int64(stmt, 3, bindings.2)
 
         currentBatchMentionRule = usesCustomFactory ? nil : (settingsStore?.load().mentionRule ?? MentionRule())
         defer { currentBatchMentionRule = nil }
 
         var results: [DoorayNotification] = []
-        var highestRecId = afterRecId
+        var highestRecId: Int64 = 0
         while true {
             let stepRC = sqlite3_step(stmt)
             if stepRC == SQLITE_ROW {
@@ -624,7 +615,6 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
                 return .failure(.code(stepRC, String(cString: sqlite3_errmsg(db))))
             }
         }
-        results.reverse()
         return .success((items: results, highestRecId: highestRecId))
     }
 

@@ -204,6 +204,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
 
     private func stopLocked() {
         isRunning = false
+        resetLineParser()
         kqueueDebounceWorkItem?.cancel()
         kqueueDebounceWorkItem = nil
         mapLock.lock()
@@ -512,7 +513,21 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         mapLock.unlock()
     }
 
+    private func resetPendingBlock() {
+        pendingBlock = nil
+        pendingBlockRemainingLines = 0
+    }
+
+    private func resetLineParser() {
+        partialDataBuffer = Data()
+        resetPendingBlock()
+    }
+
     private func seedFromExistingLog() {
+        currentInode = 0
+        currentOffset = 0
+        lastLogStat = nil
+        resetLineParser()
         mapLock.lock()
         recentSeedTransitions.removeAll()
         mapLock.unlock()
@@ -575,10 +590,6 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     private func seedCurrentLogStreaming() {
-        currentInode = 0
-        currentOffset = 0
-        partialDataBuffer.removeAll(keepingCapacity: false)
-        pendingBlock = nil
         guard let fh = FileHandle(forReadingAtPath: logFilePath) else {
             lastLogStat = StatSnapshot(exists: false, mtimeSec: 0, mtimeNsec: 0, size: 0, inode: 0)
             return
@@ -617,7 +628,6 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             }
         }
         partialDataBuffer = buffer
-        pendingBlock = nil
         lastLogStat = StatSnapshot(
             exists: true,
             mtimeSec: fdStat.mtimeSec,
@@ -633,10 +643,10 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
         isSeedingRotatedFile = true
         defer {
+            resetPendingBlock()
             isSeedingRotatedFile = false
             try? fh.close()
         }
-        pendingBlock = nil
         var buffer = Data()
         let chunkSize = 256 * 1024
         let maxRotatedSeedBytes: UInt64 = 8 * 1024 * 1024
@@ -680,7 +690,6 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         if !buffer.isEmpty, shouldDecodeLineData(buffer, emitEvents: false) {
             processLine(String(decoding: buffer, as: UTF8.self), emitEvents: false)
         }
-        pendingBlock = nil
     }
 
     private func handleFileSystemEvent() {
@@ -784,8 +793,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         if currentInode != 0 && (fdStat.inode != currentInode || fileSize < currentOffset) {
             currentInode = fdStat.inode
             currentOffset = 0
-            partialDataBuffer = Data()
-            pendingBlock = nil
+            resetLineParser()
             mapLock.lock()
             isAwaitingPostReloadChannelSync = false
             mapLock.unlock()
@@ -872,8 +880,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
 
         if let block = pendingBlock {
             if handlePendingBlock(block, line: line, emitEvents: emitEvents) {
-                pendingBlock = nil
-                pendingBlockRemainingLines = 0
+                resetPendingBlock()
                 return
             }
             pendingBlockRemainingLines -= 1
@@ -978,6 +985,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                         }
                     }
                 }
+                return true
             } else if DoorayDeepLinkResolver.isStrictAsciiDigits(lhsUnquoted)
                         && (unquoted.isEmpty || unquoted == "null" || unquoted == "undefined") {
                 setActiveChannelId(nil)
