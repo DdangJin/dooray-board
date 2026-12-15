@@ -746,4 +746,61 @@ struct ThreadAndParityContractTests {
         #expect(!dismissed.contains(.dismissBanner(sibling.id)))
         #expect(h.engine.visibleCount == 1)
     }
+
+    @Test("ChannelTitleMatcher.matchesRoomOrParent matches OS-truncated and feed-snippet thread titles without loosening siblings or ellipsis rooms")
+    func matchesRoomOrParentMatchesTruncatedThreadTitles() {
+        #expect(ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: ThreadTitles.osBanner, targetTitle: ThreadTitles.feedSnippet))
+        #expect(ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: ThreadTitles.feedSnippet, targetTitle: ThreadTitles.osBanner))
+        #expect(!ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: ThreadTitles.sibling, targetTitle: ThreadTitles.feedSnippet))
+        #expect(!ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: ThreadTitles.sibling, targetTitle: ThreadTitles.osBanner))
+        #expect(!ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: "개발팀 공지", targetTitle: "개발팀 공지…"))
+        #expect(!ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: "개발팀 공지…", targetTitle: "개발팀 공지"))
+    }
+
+    @Test("Muting, unmuting, or toggling VIP on a coalesced OS+feed thread banner operates symmetrically across both title forms")
+    func coalescedThreadBannerMuteUnmuteAndVIPParity() {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let now = h.clock.now()
+
+        let osMsg = makeMsg(recId: 95, title: ThreadTitles.osBanner, body: "김개발: 1차", sender: "김개발", cleanBody: "1차", deliveredDate: now, channelId: nil)
+        let feedMsg = makeMsg(recId: 96, title: ThreadTitles.feedSnippet, body: "이운영: 2차", sender: "이운영", cleanBody: "2차", deliveredDate: now.addingTimeInterval(1), channelId: nil)
+        _ = h.engine.showBatch([osMsg], bypassFilter: false)
+        _ = h.engine.showBatch([feedMsg], bypassFilter: false)
+        #expect(h.engine.visibleCount == 1)
+
+        // Hide using the newest (feed-snippet) title: both coalesced messages must dismiss and future OS-cut arrival stays muted.
+        let hideEffects = h.engine.hideChannel(title: ThreadTitles.feedSnippet)
+        #expect(hideEffects.contains(.dismissBanner(osMsg.id)))
+        #expect(hideEffects.contains(.dismissBanner(feedMsg.id)))
+        #expect(h.engine.visibleCount == 0)
+
+        let mutedArrival = makeMsg(recId: 97, title: ThreadTitles.osBanner, body: "박리드: 3차", sender: "박리드", cleanBody: "3차", deliveredDate: now.addingTimeInterval(2), channelId: nil)
+        let mutedEffects = h.engine.showBatch([mutedArrival], bypassFilter: false)
+        #expect(!mutedEffects.contains(where: { if case .showBanner = $0 { return true }; return false }))
+
+        // Undoing hide via the OS-truncated title clears the stored feed-snippet title cleanly.
+        _ = h.engine.undoMuteChannel(title: ThreadTitles.osBanner)
+        #expect(h.store.load().hiddenChannelTitles.isEmpty)
+
+        // Temporary mute / unmute symmetry across feed-snippet and OS-truncated titles.
+        let tempBanner1 = makeMsg(recId: 98, title: ThreadTitles.osBanner, body: "김개발: 4차", sender: "김개발", cleanBody: "4차", deliveredDate: now.addingTimeInterval(3), channelId: nil)
+        let tempBanner2 = makeMsg(recId: 99, title: ThreadTitles.feedSnippet, body: "이운영: 5차", sender: "이운영", cleanBody: "5차", deliveredDate: now.addingTimeInterval(4), channelId: nil)
+        _ = h.engine.showBatch([tempBanner1, tempBanner2], bypassFilter: false)
+        let tempMuteEffects = h.engine.muteChannelTemporarily(title: ThreadTitles.feedSnippet, duration: 3600)
+        #expect(tempMuteEffects.contains(.dismissBanner(tempBanner1.id)))
+        #expect(tempMuteEffects.contains(.dismissBanner(tempBanner2.id)))
+        _ = h.engine.unmuteTemporaryChannel(title: ThreadTitles.osBanner)
+        #expect(h.store.load().mutedUntilByTitle.isEmpty)
+
+        _ = h.engine.muteChannelTemporarily(title: ThreadTitles.feedSnippet, duration: 3600)
+        _ = h.engine.undoTemporaryMuteChannel(title: ThreadTitles.osBanner)
+        #expect(h.store.load().mutedUntilByTitle.isEmpty)
+
+        // VIP toggle symmetry: toggling VIP with OS-cut title applies to feed-cut, and toggling off with feed-cut removes it cleanly.
+        _ = h.engine.toggleVIPChannel(title: ThreadTitles.osBanner)
+        #expect(h.store.load().isVIPChannel(title: ThreadTitles.feedSnippet))
+        _ = h.engine.toggleVIPChannel(title: ThreadTitles.feedSnippet)
+        #expect(h.store.load().vipChannelTitles.isEmpty)
+        #expect(!h.store.load().isVIPChannel(title: ThreadTitles.osBanner))
+    }
 }

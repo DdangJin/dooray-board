@@ -318,7 +318,16 @@ final class BoardWindowModeUITests: XCTestCase {
         XCTAssertEqual(settingsResets, 1)
 
         controller.refresh(state: controlState(settings: SettingsSnapshot(displayMode: .banner, boardPlacement: .window)))
-        XCTAssertFalse(popup.isEnabled)
+        XCTAssertTrue(popup.isEnabled, "board placement can be pre-configured in banner mode")
+        XCTAssertTrue(checkbox.isEnabled, "always-on-top can be pre-configured when window placement is selected")
+        XCTAssertTrue(resetButton.isEnabled, "window frame reset remains available when window placement is selected")
+        checkbox.sendAction(checkbox.action, to: checkbox.target)
+        XCTAssertEqual(onTopToggles, 2)
+        resetButton.sendAction(resetButton.action, to: resetButton.target)
+        XCTAssertEqual(settingsResets, 2)
+
+        controller.refresh(state: controlState(settings: SettingsSnapshot(displayMode: .banner, boardPlacement: .fullScreen)))
+        XCTAssertTrue(popup.isEnabled, "board placement can be pre-configured in banner mode")
         XCTAssertFalse(checkbox.isEnabled)
         XCTAssertFalse(resetButton.isEnabled)
     }

@@ -199,7 +199,7 @@ extension BoardEngine {
     public func unmuteTemporaryChannel(title: String) -> [BoardEffect] {
         _ = settingsStore.update { settings in
             let matchingKeys = settings.mutedUntilByTitle.keys.filter {
-                $0 == title || ChannelTitleMatcher.titlesMatch($0, title)
+                $0 == title || ChannelTitleMatcher.threadTitlesMatch($0, title)
             }
             for key in matchingKeys {
                 settings.mutedUntilByTitle.removeValue(forKey: key)
@@ -212,7 +212,7 @@ extension BoardEngine {
     public func undoMuteChannel(title: String) -> [BoardEffect] {
         _ = settingsStore.update { settings in
             settings.hiddenChannelTitles = settings.hiddenChannelTitles.filter {
-                $0 != title && !ChannelTitleMatcher.titlesMatch($0, title)
+                $0 != title && !ChannelTitleMatcher.threadTitlesMatch($0, title)
             }
         }
         lock.lock()
@@ -226,7 +226,7 @@ extension BoardEngine {
     public func undoTemporaryMuteChannel(title: String) -> [BoardEffect] {
         _ = settingsStore.update { settings in
             let matchingKeys = settings.mutedUntilByTitle.keys.filter {
-                $0 == title || ChannelTitleMatcher.titlesMatch($0, title)
+                $0 == title || ChannelTitleMatcher.threadTitlesMatch($0, title)
             }
             for key in matchingKeys {
                 settings.mutedUntilByTitle.removeValue(forKey: key)
@@ -252,7 +252,7 @@ extension BoardEngine {
     public func toggleVIPChannel(title: String) -> [BoardEffect] {
         let updatedSettings = settingsStore.update { settings in
             let matching = settings.vipChannelTitles.filter {
-                $0 == title || ChannelTitleMatcher.titlesMatch($0, title)
+                $0 == title || ChannelTitleMatcher.threadTitlesMatch($0, title)
             }
             if !matching.isEmpty {
                 for key in matching {

@@ -310,10 +310,10 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         if let placementIdx = BoardPlacement.allCases.firstIndex(of: s.boardPlacement) {
             boardPlacementPopup.selectItem(at: placementIdx)
         }
-        boardPlacementPopup.isEnabled = s.displayMode == .dedicatedBoard
+        boardPlacementPopup.isEnabled = true
         boardAlwaysOnTopCheckbox.state = s.boardWindowAlwaysOnTop ? .on : .off
-        boardAlwaysOnTopCheckbox.isEnabled = s.displayMode == .dedicatedBoard && s.boardPlacement == .window
-        boardWindowResetButton.isEnabled = boardAlwaysOnTopCheckbox.isEnabled
+        boardAlwaysOnTopCheckbox.isEnabled = s.boardPlacement == .window
+        boardWindowResetButton.isEnabled = s.boardPlacement == .window
 
         if pendingFontScalePercent == nil {
             showFontScale(s.fontScalePercent)
@@ -995,7 +995,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         boardPlacementPopup.target = self
         boardPlacementPopup.action = #selector(boardPlacementChanged(_:))
         boardPlacementPopup.toolTip = "창 모드: 크기 조절·드래그로 원하는 모니터에 배치"
-        stack.addArrangedSubview(makeLabeledRow(label: "보드 배치", control: boardPlacementPopup))
+        stack.addArrangedSubview(makeLabeledRow(label: "보드 배치 (보드 전용)", control: boardPlacementPopup))
 
         boardAlwaysOnTopCheckbox.target = self
         boardAlwaysOnTopCheckbox.action = #selector(boardAlwaysOnTopToggled)
