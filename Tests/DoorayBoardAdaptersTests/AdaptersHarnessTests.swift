@@ -37,7 +37,7 @@ struct AdaptersHarnessTests {
             quietHoursOverrideUntil: overrideDate,
             focusSyncOverrideUntil: focusOverrideDate,
             syncWithMacOSFocus: true,
-            fontScale: .large,
+            fontScalePercent: 145,
             backdropOpacity: .solid,
             autoExpireOption: .hour1,
             keepHighPriorityOnAutoExpire: false,
@@ -54,7 +54,10 @@ struct AdaptersHarnessTests {
             alertSoundName: "Ping",
             customQuietStartMinute: 21 * 60 + 30,
             customQuietEndMinute: 8 * 60,
-            customQuietWeekdaysOnly: true
+            customQuietWeekdaysOnly: true,
+            boardPlacement: .window,
+            boardWindowAlwaysOnTop: true,
+            boardWindowFrame: DisplayRect(x: -1280.5, y: 120, width: 960, height: 640)
         )
         store.save(input)
 
@@ -69,6 +72,16 @@ struct AdaptersHarnessTests {
 
         store.update { $0.enableOnDeviceSummary = false }
         #expect(store.load().enableOnDeviceSummary == false)
+
+        store.update { $0.boardWindowFrame = nil }
+        #expect(defaults.object(forKey: SettingsKey.boardWindowFrame.rawValue) == nil)
+        #expect(store.load().boardPlacement == .window)
+
+        defaults.set([10.0, 20.0, 0.0, 300.0], forKey: SettingsKey.boardWindowFrame.rawValue)
+        defaults.set("bogus", forKey: SettingsKey.boardPlacement.rawValue)
+        let corrupted = store.load()
+        #expect(corrupted.boardWindowFrame == nil)
+        #expect(corrupted.boardPlacement == .fullScreen)
 
         // Legacy "fullScreen" raw value compatibility
         defaults.set("fullScreen", forKey: SettingsKey.displayStyle.rawValue)
@@ -177,19 +190,47 @@ struct AdaptersHarnessTests {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let store = UserDefaultsSettingsStore(defaults: defaults)
-        store.save(SettingsSnapshot(targetDisplayName: "External 27", fontScale: .normal))
+        store.save(SettingsSnapshot(targetDisplayName: "External 27", fontScalePercent: 100))
         #expect(store.load().targetDisplayName == "External 27")
 
-        // Remove an unrelated key from backing store; diff-updating only fontScale must not rewrite targetDisplayName.
+        // Remove an unrelated key from backing store; diff-updating only fontScalePercent must not rewrite targetDisplayName.
         defaults.removeObject(forKey: SettingsKey.targetDisplayName.rawValue)
-        _ = store.update { $0.fontScale = .large }
+        _ = store.update { $0.fontScalePercent = 75 }
         #expect(defaults.string(forKey: SettingsKey.targetDisplayName.rawValue) == nil)
-        #expect(defaults.string(forKey: SettingsKey.fontScale.rawValue) == FontScaleOption.large.rawValue)
+        #expect(defaults.integer(forKey: SettingsKey.fontScalePercent.rawValue) == 75)
 
         // External write triggers UserDefaults.didChangeNotification -> invalidates cache cleanly.
         defaults.set("External 32", forKey: SettingsKey.targetDisplayName.rawValue)
         NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: defaults)
         #expect(store.load().targetDisplayName == "External 32")
+    }
+
+    @Test("UserDefaultsSettingsStore migrates the legacy fontScale enum and normalizes stored percents")
+    func settingsStoreFontScalePercentMigration() {
+        let legacyCases: [(String?, Int)] = [
+            ("compact", 85), ("normal", 100), ("large", 115), ("extraLarge", 130), ("bogus", 100), (nil, 100),
+        ]
+        for (legacyRaw, expected) in legacyCases {
+            let (suiteName, defaults) = makeIsolatedUserDefaults()
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            if let legacyRaw { defaults.set(legacyRaw, forKey: "fontScale") }
+            #expect(UserDefaultsSettingsStore(defaults: defaults).load().fontScalePercent == expected)
+        }
+
+        let (suiteName, defaults) = makeIsolatedUserDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set("extraLarge", forKey: "fontScale")
+        defaults.set(90, forKey: SettingsKey.fontScalePercent.rawValue)
+        #expect(UserDefaultsSettingsStore(defaults: defaults).load().fontScalePercent == 90)
+
+        for (stored, expected) in [(12, 70), (999, 160), (102, 100), (148, 150)] {
+            defaults.set(stored, forKey: SettingsKey.fontScalePercent.rawValue)
+            #expect(UserDefaultsSettingsStore(defaults: defaults).load().fontScalePercent == expected)
+        }
+
+        let store = UserDefaultsSettingsStore(defaults: defaults)
+        store.update { $0.fontScalePercent = 157 }
+        #expect(defaults.integer(forKey: SettingsKey.fontScalePercent.rawValue) == 155)
     }
 
     @Test("Step 2: AppleIntelligenceSummarizer prioritizes P1 cards, supports cancelSummary, and enforces timeout")

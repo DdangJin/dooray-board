@@ -1449,7 +1449,7 @@ final class BannerAndBoardUITests: XCTestCase {
         var snoozed = false
         let banner = BannerPanel(
             notification: notif,
-            settings: SettingsSnapshot(displayMode: .banner, toastDuration: 6.0, fontScale: .large),
+            settings: SettingsSnapshot(displayMode: .banner, toastDuration: 6.0, fontScalePercent: 115),
             motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
             onSnoozeRequested: { _ in snoozed = true }
         )
@@ -1470,7 +1470,7 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertTrue(snoozed)
 
         // Updating banner preserves glass surface instance and hides progress bar when duration == 0
-        banner.update(with: notif, settings: SettingsSnapshot(displayMode: .banner, toastDuration: 0, fontScale: .large))
+        banner.update(with: notif, settings: SettingsSnapshot(displayMode: .banner, toastDuration: 0, fontScalePercent: 115))
         banner.scheduleDismiss(after: 0)
         XCTAssertEqual(banner.glassSurfaceIdentifierForTesting, initialSurfaceId)
         XCTAssertFalse(banner.isProgressBarVisibleForTesting)
@@ -1886,7 +1886,7 @@ final class BannerAndBoardUITests: XCTestCase {
         )
         defer { bannerPanel.close() }
         bannerPanel.setHoveredForTesting(true)
-        bannerPanel.updateSettings(SettingsSnapshot(displayMode: .banner, toastDuration: 10.0, fontScale: .large))
+        bannerPanel.updateSettings(SettingsSnapshot(displayMode: .banner, toastDuration: 10.0, fontScalePercent: 115))
         XCTAssertLessThan(bannerPanel.progressFillAlphaForTesting, 0.9)
 
         // BoardStandbyView dims CTA and subtitle during dimStandby
@@ -2047,5 +2047,271 @@ final class BannerAndBoardUITests: XCTestCase {
     private final class LockedBool: @unchecked Sendable {
         var value: Bool
         init(_ value: Bool) { self.value = value }
+    }
+
+    // MARK: - Banner stacking & coalescing
+
+    /// Dooray thread titles embed the multi-line root message after " | ".
+    private static let multiLineThreadTitle = "질문방 | ★공지★ 첫 줄 안내 문구가 길게 이어집니다\n☞즉시 참여☜ 알림에 지친 분들을 위한 ♬안내♬\n※혜택※ 쾌적한 업무 환경◈피드백 환영◈\n☞ https://example.com/very/long/path"
+
+    private func makeBannerCoordinator(
+        settings: SettingsSnapshot,
+        reduceMotion: Bool = true
+    ) -> OverlayCoordinator {
+        let display = DisplayDescriptor(
+            displayId: 1,
+            name: "TestDisplay",
+            frame: DisplayRect(x: -5000, y: -5000, width: 1280, height: 900),
+            visibleFrame: DisplayRect(x: -5000, y: -5000, width: 1280, height: 875),
+            isPrimary: true
+        )
+        return OverlayCoordinator(
+            displaysProvider: { [display] },
+            settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: reduceMotion) }
+        )
+    }
+
+    private func assertStackedWithoutOverlap(_ panels: [BannerPanel], file: StaticString = #filePath, line: UInt = #line) {
+        for panel in panels {
+            panel.contentView?.layoutSubtreeIfNeeded()
+            panel.layoutIfNeeded()
+            XCTAssertEqual(panel.frame.height, panel.cardSize.height, accuracy: 0.5, "window grew past its measured card", file: file, line: line)
+            XCTAssertEqual(panel.compressedLabelsForTesting, [], "content clipped", file: file, line: line)
+            XCTAssertGreaterThanOrEqual(panel.contentBottomInsetForTesting ?? -1, 12, "text runs into the bottom edge", file: file, line: line)
+        }
+        let frames = panels.map(\.frame).sorted { $0.minY < $1.minY }
+        for (lower, upper) in zip(frames, frames.dropFirst()) {
+            XCTAssertEqual(upper.minY - lower.maxY, 10, accuracy: 0.5, "banners overlap or drift apart", file: file, line: line)
+        }
+    }
+
+    func testStackedBannersFitTheirContentAndNeverOverlap() {
+        let now = Date(timeIntervalSince1970: 1_796_173_260)
+        let link = NotificationAttachment(title: "배포 결과 문서 제목이 아주 길게 이어지는 경우", text: "첫 줄 설명\n둘째 줄 설명\n셋째 줄은 잘려야 함", titleLink: "https://example.dooray.com/1", colorHex: "#ff9f0a")
+        let shapes: [DoorayNotification] = [
+            DoorayNotification(recId: 1, title: Self.multiLineThreadTitle, subtitle: nil, body: "이원경: 좋습니당", sender: "이원경", cleanBody: "좋습니당", deliveredDate: now, isTest: false),
+            DoorayNotification(recId: 2, title: "[IaaS] 패키지 배달 알림", subtitle: nil, body: "", sender: "문 앞에 두고 갑니다", cleanBody: "✅ 빌드 완료 `service-api`\n패키지(1):\n  `service-api_1.2.3_all.deb`\n넷째 줄", deliveredDate: now, isTest: false),
+            DoorayNotification(recId: 3, title: "개발팀", subtitle: "긴 부제\n두 번째 줄", body: "", sender: "김개발", cleanBody: String(repeating: "아주 긴 본문 텍스트 내용입니다. ", count: 8), priority: .mention, deliveredDate: now, isTest: false, attachment: link),
+            DoorayNotification(recId: 4, title: "짧은방", subtitle: nil, body: "안녕", deliveredDate: now, isTest: false),
+        ]
+        for percent in [FontScale.minPercent, FontScale.defaultPercent, FontScale.maxPercent] {
+            for position in [BannerPosition.topRight, .bottomRight] {
+                let settings = SettingsSnapshot(displayMode: .banner, toastDuration: 0, bannerPosition: position, fontScalePercent: percent)
+                let coordinator = makeBannerCoordinator(settings: settings)
+                coordinator.apply(shapes.map { .showBanner($0) })
+                XCTAssertEqual(coordinator.activeBannerCount, 4)
+                assertStackedWithoutOverlap(coordinator.activeBannerPanelsForTesting)
+
+                // Same-id content growth re-measures and restacks siblings.
+                var grown = shapes[3]
+                grown.cleanBody = String(repeating: "내용이 늘어났습니다. ", count: 10)
+                coordinator.apply([.showBanner(grown)])
+                assertStackedWithoutOverlap(coordinator.activeBannerPanelsForTesting)
+                coordinator.stop()
+            }
+        }
+
+        let threadBanner = BannerPanel(notification: shapes[0])
+        defer { threadBanner.close() }
+        XCTAssertEqual(threadBanner.subtitleTextForTesting, "글타래 · ★공지★ 첫 줄 안내 문구가 길게 이어집니다 ☞즉시 참여☜ 알림에 지친 분들을 위한 ♬안내♬ ※혜택※ 쾌적한 업무 환경◈피드백 환영◈ ☞ https://example.com/very/long/path")
+        XCTAssertEqual(threadBanner.bodyTextForTesting, "이원경: 좋습니당")
+    }
+
+    func testSameConversationBannersCoalesceWithCountAndClearTogether() throws {
+        let now = Date(timeIntervalSince1970: 1_796_173_260)
+        let settings = SettingsSnapshot(displayMode: .banner, toastDuration: 6)
+        let coordinator = makeBannerCoordinator(settings: settings, reduceMotion: false)
+        defer { coordinator.stop() }
+        var dismissedIds: [UUID] = []
+        coordinator.onBannerDismissed = { dismissedIds.append($0.id) }
+
+        let replyTexts = ["조금만 더 찾아볼게요", "지금 껐는데 아직 안되네요", "좋습니당"]
+        let replies = replyTexts.indices.map { (idx: Int) -> DoorayNotification in
+            let text = replyTexts[idx]
+            return DoorayNotification(recId: Int64(10 + idx), title: Self.multiLineThreadTitle, subtitle: nil, body: "이원경: \(text)", sender: "이원경", cleanBody: text, priority: idx == 0 ? .mention : .group, deliveredDate: now.addingTimeInterval(Double(idx)), isTest: false)
+        }
+        let parentRoom = DoorayNotification(recId: 20, title: "질문방", subtitle: nil, body: "신우영: 기안", deliveredDate: now, isTest: false, channelId: "ch-room")
+        let otherRoom = DoorayNotification(recId: 21, title: "다른방", subtitle: nil, body: "김: 안녕", deliveredDate: now, isTest: false, channelId: "ch-other")
+
+        coordinator.apply([.showBanner(replies[0]), .showBanner(replies[1]), .showBanner(parentRoom), .showBanner(otherRoom)])
+        coordinator.apply([.showBanner(replies[2])])
+        XCTAssertEqual(coordinator.activeBannerCount, 3, "a thread, its parent room and another room stay separate")
+
+        let threadPanel = try XCTUnwrap(coordinator.activeBannerPanelsForTesting.first { $0.containsNotification(id: replies[0].id) })
+        XCTAssertEqual(threadPanel.coalescedMessageCount, 3)
+        XCTAssertEqual(threadPanel.countBadgeTextForTesting, "3건")
+        XCTAssertEqual(threadPanel.bodyTextForTesting, "이원경: 좋습니당")
+        XCTAssertEqual(threadPanel.notification.id, replies[2].id)
+        XCTAssertEqual(threadPanel.notification.priority, .mention, "the group keeps its highest priority")
+        XCTAssertTrue(threadPanel.accessibilitySummaryForTesting?.hasSuffix("새 메시지 3건") == true)
+        XCTAssertTrue(threadPanel.hasDismissTimerForTesting)
+        XCTAssertEqual(threadPanel.coalesceAnimationCountForTesting, 2)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        assertStackedWithoutOverlap(coordinator.activeBannerPanelsForTesting)
+
+        // An identical re-delivery under a new id is tracked but does not inflate the count.
+        let latest = replies[2]
+        let duplicate = DoorayNotification(recId: 30, title: latest.title, subtitle: nil, body: latest.body, sender: latest.sender, cleanBody: latest.cleanBody, deliveredDate: latest.deliveredDate, isTest: false)
+        coordinator.apply([.showBanner(duplicate)])
+        XCTAssertEqual(threadPanel.coalescedMessageCount, 3)
+        XCTAssertTrue(threadPanel.containsNotification(id: duplicate.id))
+        XCTAssertEqual(threadPanel.coalesceAnimationCountForTesting, 2)
+
+        // Core dismissing merged ids one by one (e.g. read-sync) shrinks the count, then closes the banner.
+        coordinator.apply([.dismissBanner(replies[2].id), .dismissBanner(duplicate.id)])
+        XCTAssertEqual(threadPanel.countBadgeTextForTesting, "2건")
+        XCTAssertEqual(threadPanel.bodyTextForTesting, "이원경: 지금 껐는데 아직 안되네요")
+        coordinator.apply([.dismissBanner(replies[0].id), .dismissBanner(replies[1].id)])
+        XCTAssertEqual(coordinator.activeBannerCount, 2)
+
+        // Closing a coalesced banner reports the displayed notification once; Core clears its whole group.
+        let otherPanel = try XCTUnwrap(coordinator.activeBannerPanelsForTesting.first { $0.containsNotification(id: otherRoom.id) })
+        coordinator.apply([.showBanner(DoorayNotification(recId: 22, title: "다른방", subtitle: nil, body: "김: 또", deliveredDate: now, isTest: false, channelId: "ch-other"))])
+        XCTAssertEqual(otherPanel.countBadgeTextForTesting, "2건")
+        otherPanel.onDismissRequested?(otherPanel)
+        XCTAssertEqual(dismissedIds, [otherPanel.notification.id])
+        XCTAssertEqual(coordinator.activeBannerCount, 1)
+    }
+
+    func testCoalescedBannerUpdateHonorsReduceMotion() {
+        let now = Date(timeIntervalSince1970: 1_796_173_260)
+        let settings = SettingsSnapshot(displayMode: .banner, toastDuration: 6)
+        let coordinator = makeBannerCoordinator(settings: settings, reduceMotion: true)
+        defer { coordinator.stop() }
+        let first = DoorayNotification(recId: 1, title: "개발팀", subtitle: nil, body: "김: 하나", deliveredDate: now, isTest: false, channelId: "ch-1")
+        let second = DoorayNotification(recId: 2, title: "개발팀", subtitle: nil, body: "김: 둘", deliveredDate: now, isTest: false, channelId: "ch-1")
+        coordinator.apply([.showBanner(first), .showBanner(second)])
+        let panel = coordinator.activeBannerPanelsForTesting.first
+        XCTAssertEqual(coordinator.activeBannerCount, 1)
+        XCTAssertEqual(panel?.countBadgeTextForTesting, "2건")
+        XCTAssertEqual(panel?.coalesceAnimationCountForTesting, 0)
+    }
+
+    func testMultiLineThreadTopicRendersOnOneLineOutsideBanner() throws {
+        let now = Date(timeIntervalSince1970: 1_796_173_260)
+        let parent = "개발팀 공지방"
+        let rootText = "★☆긴급 점검 안내☆★ 배포 비용 절감 관련\n☞오늘 18시 이후☜ 서버 재시작 예정입니다\n※주의※ 작업 중 배포 금지\n☞ https://example.com/notice ☜"
+        let multiLineTitle = "\(parent) | \(rootText)"
+        func makeCard(_ title: String, priority: PriorityTier = .mention) -> ChannelCard {
+            let msg = DoorayNotification(recId: 1, title: title, subtitle: nil, body: "김개발: 확인했습니다", sender: "김개발", cleanBody: "확인했습니다", priority: priority, deliveredDate: now, isTest: false, channelId: "300300")
+            return ChannelCard(channelId: "300300", title: title, messages: [msg])
+        }
+        func makeCardView(_ card: ChannelCard) -> BoardCardView {
+            BoardCardView(
+                frame: NSRect(x: 0, y: 0, width: 420, height: 220),
+                card: card,
+                isHighlighted: false,
+                scale: .medium,
+                nowProvider: { now },
+                onActivate: { _ in },
+                onDismiss: {},
+                onMute: {},
+                onTogglePin: {},
+                onOpenAttachmentLink: { _ in }
+            )
+        }
+        let card = makeCard(multiLineTitle)
+
+        // Board card: the `↳ topic` row is one line high and no stacked row overlaps another.
+        let multiLineView = makeCardView(card)
+        let singleLineView = makeCardView(makeCard("\(parent) | ★☆긴급 점검 안내☆★"))
+        let topic = try XCTUnwrap(multiLineView.threadTopicTextForTesting)
+        XCTAssertFalse(topic.contains("\n"))
+        XCTAssertTrue(topic.hasPrefix("★☆긴급 점검 안내☆★ 배포 비용 절감 관련 ☞오늘 18시 이후☜"))
+        let multiLineRow = try XCTUnwrap(multiLineView.threadTopicRowFrameForTesting)
+        let singleLineRow = try XCTUnwrap(singleLineView.threadTopicRowFrameForTesting)
+        XCTAssertEqual(multiLineRow.height, singleLineRow.height, accuracy: 0.5)
+        let rows = multiLineView.mainStackRowFramesForTesting
+        XCTAssertGreaterThanOrEqual(rows.count, 3)
+        for (idx, row) in rows.enumerated() {
+            for other in rows.dropFirst(idx + 1) {
+                XCTAssertFalse(row.insetBy(dx: 0, dy: 0.5).intersects(other), "\(row) overlaps \(other)")
+            }
+        }
+
+        // VoiceOver summaries
+        for privacy in [false, true] {
+            XCTAssertFalse(DefaultBoardPresenter.cardAccessibilitySummary(for: card, privacyModeEnabled: privacy).contains("\n"))
+            XCTAssertFalse(DefaultBannerPresenter.accessibilitySummary(for: card.messages[0], privacyModeEnabled: privacy).contains("\n"))
+        }
+
+        // Header snoozed menu, bot ticker
+        let header = BoardHeaderView(boardWidth: 1180, targetDisplayTitle: "Offscreen Display")
+        header.update(
+            cards: [],
+            snoozedCards: [SnoozedCard(card: card, wakeAt: now.addingTimeInterval(1800))],
+            watcherStatus: .watching(appId: 59, lastRecId: 101),
+            undoTitle: multiLineTitle,
+            settings: SettingsSnapshot(),
+            targetDisplayTitle: "Offscreen Display",
+            boardWidth: 1180,
+            now: now
+        )
+        XCTAssertFalse(try XCTUnwrap(header.undoToolTipForTesting).contains("\n"))
+        let snoozedTitles = header.buildSnoozedMenuForTesting().items.map(\.title)
+        XCTAssertTrue(snoozedTitles.contains { $0.hasPrefix("\(parent) | ★☆긴급 점검 안내☆★") })
+        XCTAssertFalse(snoozedTitles.contains { $0.contains("\n") })
+        let botCard = makeCard(multiLineTitle, priority: .bot)
+        let ticker = BotTickerBarView(frame: NSRect(x: 0, y: 0, width: 640, height: 38), botCards: [botCard], onActivate: { _ in }, onDismissAll: {})
+        XCTAssertFalse(ticker.summaryTextForTesting.contains("\n"))
+
+        // Board panel: bot ticker menu and mute toast show one line; mute still stores the raw title.
+        let display = DisplayDescriptor(displayId: 1, name: "Offscreen Display", frame: DisplayRect(x: 0, y: 0, width: 1280, height: 800), visibleFrame: DisplayRect(x: 0, y: 0, width: 1280, height: 775), isPrimary: true)
+        let boardPanel = DedicatedBoardPanel(
+            frame: NSRect(x: -5000, y: -5000, width: 1280, height: 800),
+            settings: SettingsSnapshot(),
+            motionInputProvider: { AccessibilityMotionInput() },
+            snoozeOptionsProvider: { [] },
+            displaysProvider: { [display] },
+            nowProvider: { now }
+        )
+        var mutedTitles: [String] = []
+        boardPanel.onChannelMute = { mutedTitles.append($0) }
+        boardPanel.update(
+            snapshot: BoardSnapshot(cards: [card], snoozedCards: [], dismissedHistory: [], watcherStatus: .watching(appId: 59, lastRecId: 101), displayMode: .dedicatedBoard),
+            settings: SettingsSnapshot()
+        )
+        XCTAssertFalse(boardPanel.botTickerMenuForTesting(for: [botCard]).items.contains { $0.title.contains("\n") })
+        boardPanel.triggerCardActionForTesting(.mute, cardId: card.id)
+        XCTAssertFalse(boardPanel.undoToastMessageForTesting.contains("\n"))
+        XCTAssertEqual(mutedTitles, [multiLineTitle])
+
+        // Quick Control high-priority and recent rows
+        let quickState = QuickControlState(
+            settings: SettingsSnapshot(),
+            watcherStatus: .watching(appId: 1, lastRecId: 201),
+            displays: [display],
+            resolvedDisplay: nil,
+            targetDisplayName: display.name,
+            highPriorityItems: [HighPriorityMenuItem(id: card.id, title: multiLineTitle, priority: .mention, snippet: "확인했습니다")],
+            recentItems: [RecentNotificationMenuItem(id: card.messages[0].id, title: multiLineTitle, sender: "김개발", snippet: "확인했습니다", priority: .mention, deliveredDate: now, isCurrentlyVisible: true)],
+            dismissedHistory: [],
+            snoozedCards: [],
+            recentTitles: [],
+            visibleCount: 1,
+            pausedArrivalCount: 0,
+            pausedCatchUpSummary: nil,
+            hasPinnedCards: false,
+            hasUnpinnedCards: true,
+            isSummarizerAvailable: false,
+            summarizerAvailability: .unsupportedOS,
+            updateStatus: .idle,
+            loginItemState: nil,
+            appVersion: "1.12.0",
+            now: now,
+            calendar: Calendar(identifier: .gregorian)
+        )
+        let quickPanel = QuickControlPanel(callbacks: QuickControlCallbacks())
+        defer { quickPanel.dismiss() }
+        quickPanel.show(
+            anchoredTo: NSRect(x: 800, y: 760, width: 28, height: 22),
+            state: quickState,
+            visibleFrameOverride: NSRect(x: 0, y: 0, width: 1280, height: 775)
+        )
+        quickPanel.simulateRecentDrawerToggleForTesting()
+        let quickRows = quickPanel.highPriorityRowLabelsListForTesting + quickPanel.recentDrawerRowLabelsListForTesting
+        XCTAssertEqual(quickRows.count, 2)
+        XCTAssertFalse(quickRows.contains { $0.contains("\n") })
     }
 }

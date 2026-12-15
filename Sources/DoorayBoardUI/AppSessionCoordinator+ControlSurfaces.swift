@@ -141,8 +141,17 @@ extension AppSessionCoordinator {
         callbacks.onSelectDisplayMode = { [weak self] mode in
             performAction { self?.selectDisplayMode(mode) }
         }
-        callbacks.onSelectFontScale = { [weak self] scale in
-            performAction { self?.selectFontScale(scale) }
+        callbacks.onSelectBoardPlacement = { [weak self] placement in
+            performAction { self?.selectBoardPlacement(placement) }
+        }
+        callbacks.onToggleBoardWindowAlwaysOnTop = { [weak self] in
+            performAction { self?.toggleBoardWindowAlwaysOnTop() }
+        }
+        callbacks.onResetBoardWindowFrame = { [weak self] in
+            performAction { self?.resetBoardWindowFrame() }
+        }
+        callbacks.onSelectFontScalePercent = { [weak self] percent in
+            performAction { self?.selectFontScalePercent(percent) }
         }
         callbacks.onSelectDuration = { [weak self] seconds in
             performAction { self?.selectDuration(seconds) }
@@ -232,8 +241,17 @@ extension AppSessionCoordinator {
                 }
             }
         }
-        callbacks.onSelectFontScale = { [weak self] scale in
-            performAction { self?.selectFontScale(scale) }
+        callbacks.onSelectBoardPlacement = { [weak self] placement in
+            performAction { self?.selectBoardPlacement(placement) }
+        }
+        callbacks.onToggleBoardWindowAlwaysOnTop = { [weak self] in
+            performAction { self?.toggleBoardWindowAlwaysOnTop() }
+        }
+        callbacks.onResetBoardWindowFrame = { [weak self] in
+            performAction { self?.resetBoardWindowFrame() }
+        }
+        callbacks.onSelectFontScalePercent = { [weak self] percent in
+            performAction { self?.selectFontScalePercent(percent) }
         }
         callbacks.onSelectBackdropOpacity = { [weak self] option in
             performAction { self?.selectBackdropOpacity(option) }

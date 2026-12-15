@@ -4,7 +4,7 @@ import Foundation
 
 extension BoardEngine {
     var visibleCountLocked: Int {
-        _snapshot.displayMode == .dedicatedBoard ? _snapshot.cards.count : bannerNotifications.count
+        _snapshot.displayMode == .dedicatedBoard ? _snapshot.cards.count : bannerGroupsLocked.count
     }
 
     func isTitleHiddenLocked(_ title: String, in hiddenTitles: Set<String>) -> Bool {
@@ -675,17 +675,49 @@ extension BoardEngine {
             bannerNotifications[idx] = notification
             return
         }
-        while bannerNotifications.count >= maxVisibleBanners {
-            // Evict oldest lowest-priority (bot -> group -> dm -> mention) before dropping active P1 banners
+        var groups = bannerGroupsLocked
+        // Same key as `bannerGroupsLocked` (the group's first notification), so a joining notification never
+        // opens an extra group that skipped the eviction below.
+        if groups.contains(where: { $0[0].isSameBannerConversation(as: notification) }) {
+            bannerNotifications.append(notification)
+            return
+        }
+        while groups.count >= maxVisibleBanners {
+            // Evict the oldest lowest-priority conversation (bot -> group -> dm -> mention) before dropping active P1 banners
             var victimIdx = 0
-            for idx in bannerNotifications.indices {
-                if bannerNotifications[idx].priority > bannerNotifications[victimIdx].priority {
-                    victimIdx = idx
-                }
+            for idx in groups.indices where Self.bannerGroupPriority(groups[idx]) > Self.bannerGroupPriority(groups[victimIdx]) {
+                victimIdx = idx
             }
-            bannerNotifications.remove(at: victimIdx)
+            _ = removeBannerGroupLocked(containing: groups[victimIdx][0].id)
+            groups.remove(at: victimIdx)
         }
         bannerNotifications.append(notification)
+    }
+
+    /// One entry per visible banner (notifications of one conversation share a banner), each in arrival order,
+    /// ordered by the conversation's first arrival.
+    var bannerGroupsLocked: [[DoorayNotification]] {
+        var groups: [[DoorayNotification]] = []
+        for item in bannerNotifications {
+            if let idx = groups.firstIndex(where: { $0[0].isSameBannerConversation(as: item) }) {
+                groups[idx].append(item)
+            } else {
+                groups.append([item])
+            }
+        }
+        return groups
+    }
+
+    static func bannerGroupPriority(_ group: [DoorayNotification]) -> PriorityTier {
+        group.map(\.priority).min() ?? .bot
+    }
+
+    /// Removes every banner notification coalesced with `id` (the conversation's whole banner), in arrival order.
+    func removeBannerGroupLocked(containing id: UUID) -> [DoorayNotification] {
+        guard let group = bannerGroupsLocked.first(where: { $0.contains { $0.id == id } }) else { return [] }
+        let groupIds = Set(group.map(\.id))
+        bannerNotifications.removeAll { groupIds.contains($0.id) }
+        return group
     }
 
     func wakeMatchingSnoozedCardIfNeededLocked(channelId: String?, title: String, mergeIntoBoard: Bool = true, to effects: inout [BoardEffect]) -> Bool {

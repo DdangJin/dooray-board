@@ -820,6 +820,24 @@ public enum ChannelTitleMatcher {
         return result
     }
 
+    /// Matching-only form of a title (never for display or prompts): `normalize` plus every run of `$`
+    /// collapsed to one, because Dooray's `노티 ::` log line records an OS banner title `a$$b` as `a$b`.
+    public static func comparisonKey(_ title: String) -> String {
+        let norm = normalize(title)
+        guard norm.contains("$$") else { return norm }
+        var result = ""
+        result.reserveCapacity(norm.utf8.count)
+        var previousWasDollar = false
+        for scalar in norm.unicodeScalars {
+            let isDollar = scalar == "$"
+            if !(isDollar && previousWasDollar) {
+                result.unicodeScalars.append(scalar)
+            }
+            previousWasDollar = isDollar
+        }
+        return result
+    }
+
     public static func strippingMultiTenantPrefix(_ title: String) -> String {
         stripTenantInfo(from: title).stripped
     }
@@ -842,16 +860,28 @@ public enum ChannelTitleMatcher {
         return (String(title[closeBracket.upperBound...]), true)
     }
 
+    /// The topic is whitespace-collapsed to one line (a thread title may carry the whole multi-line root
+    /// message); the parent stays as written because it is also used to match stored room titles.
     public static func splitThreadTitle(_ title: String) -> (parentRoom: String, threadTopic: String)? {
         guard let pipeRange = title.range(of: " | ") else { return nil }
         let parent = String(title[..<pipeRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !parent.isEmpty else { return nil }
-        let rawTopic = String(title[pipeRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        return (parentRoom: parent, threadTopic: rawTopic.isEmpty ? "글타래" : rawTopic)
+        let topic = collapseWhitespace(String(title[pipeRange.upperBound...]))
+        return (parentRoom: parent, threadTopic: topic.isEmpty ? "글타래" : topic)
     }
 
     public static func parentRoomTitle(fromThreadTitle title: String) -> String? {
         splitThreadTitle(title)?.parentRoom
+    }
+
+    /// Single-line form of a room or thread title for labels, menus, VoiceOver and copy headers; with
+    /// `hidingThreadTopic` a thread shows only its parent room (privacy mode). Never a storage or lookup key:
+    /// hidden/muted/VIP title sets and title→channelId caches keep the raw title.
+    public static func displayTitle(_ title: String, hidingThreadTopic: Bool = false) -> String {
+        if hidingThreadTopic, let parent = parentRoomTitle(fromThreadTitle: title) {
+            return collapseWhitespace(parent)
+        }
+        return collapseWhitespace(title)
     }
 
     /// True if `candidateTitle` matches `targetTitle` directly, OR `targetTitle` is a non-thread room
@@ -867,11 +897,47 @@ public enum ChannelTitleMatcher {
         return titlesMatch(parent, targetTitle)
     }
 
+    /// `titlesMatch`, plus two threads of the same parent room whose topics differ only by truncation:
+    /// macOS cuts banner titles at 128 UTF-16 while the thread feed keeps a 60-character topic snippet,
+    /// so neither side satisfies the >120 UTF-16 / >=80 prefix rule of `titlesMatch`.
+    public static func threadTitlesMatch(_ lhs: String, _ rhs: String) -> Bool {
+        if titlesMatch(lhs, rhs) { return true }
+        guard let threadA = splitThreadTitle(lhs),
+              let threadB = splitThreadTitle(rhs),
+              titlesMatch(threadA.parentRoom, threadB.parentRoom) else {
+            return false
+        }
+        let topicA = comparisonKey(threadA.threadTopic)
+        let topicB = comparisonKey(threadB.threadTopic)
+        let aIsShorter = topicA.count <= topicB.count
+        let (shortTopic, longTopic) = aIsShorter ? (topicA, topicB) : (topicB, topicA)
+        let shortRawTitle = aIsShorter ? lhs : rhs
+        // A complete topic that merely prefixes a longer sibling topic is a different thread; only a side
+        // with truncation evidence (thread-feed snippet length, or the OS title cut) may prefix-match.
+        let snippetLength = (aIsShorter ? threadA.threadTopic : threadB.threadTopic).count
+        let isFeedSnippet = snippetLength == threadFeedTopicSnippetLength
+            || snippetLength == threadFeedTopicSnippetLength - 1
+        let isOSCut = shortRawTitle.utf16.count >= osTruncatedTitleUTF16Length
+            && shortTopic.count >= minOSTruncatedTopicLength
+        return (isFeedSnippet || isOSCut) && longTopic.hasPrefix(shortTopic)
+    }
+
+    /// Topic snippet length of thread titles built from the thread feed; `snippet - 1` covers a cut that
+    /// landed on a space and was trimmed.
+    public static let threadFeedTopicSnippetLength = 60
+
+    public static func collapseWhitespace(_ text: String) -> String {
+        text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
+    }
+
+    private static let osTruncatedTitleUTF16Length = 120
+    private static let minOSTruncatedTopicLength = 10
+
     public static func titlesMatch(_ lhs: String, _ rhs: String) -> Bool {
         if lhs == rhs { return true }
-        let normA = normalize(lhs)
+        let normA = comparisonKey(lhs)
         guard !normA.isEmpty else { return false }
-        let normB = normalize(rhs)
+        let normB = comparisonKey(rhs)
         guard !normB.isEmpty else { return false }
         let infoA = stripTenantInfo(from: normA)
         let infoB = stripTenantInfo(from: normB)
@@ -890,7 +956,7 @@ public enum ChannelTitleMatcher {
         if let exact = titleToChannelId[title] {
             return exact
         }
-        let normTitle = normalize(title)
+        let normTitle = comparisonKey(title)
         guard !normTitle.isEmpty else { return nil }
         let titleInfo = stripTenantInfo(from: normTitle)
         let titleUTF16Count = title.utf16.count
@@ -903,7 +969,7 @@ public enum ChannelTitleMatcher {
         }
         let prefixMatches = titleToChannelId.keys.filter { key in
             guard max(titleUTF16Count, key.utf16.count) > 120 else { return false }
-            let normB = normalize(key)
+            let normB = comparisonKey(key)
             guard !normB.isEmpty else { return false }
             return isTruncatedPrefixMatch(
                 rawA: title,
@@ -925,7 +991,7 @@ public enum ChannelTitleMatcher {
         infoA: (stripped: String, hadPrefix: Bool),
         rhs: String
     ) -> Bool {
-        let normB = normalize(rhs)
+        let normB = comparisonKey(rhs)
         guard !normB.isEmpty else { return false }
         return isExactNormalizedMatch(
             normA: normA,

@@ -4,14 +4,62 @@ import Testing
 
 @Suite("DoorayBoardCore Baseline")
 struct CoreBaselineTests {
-    @Test("All 36 persisted UserDefaults keys are enumerated")
+    @Test("All 39 persisted UserDefaults keys are enumerated")
     func settingsKeyCount() {
-        #expect(SettingsKey.allCases.count == 36)
+        #expect(SettingsKey.allCases.count == 39)
+        #expect(SettingsKey.fontScalePercent.rawValue == "fontScalePercent")
+        #expect(SettingsKey(rawValue: "fontScale") == nil)
         let defaults = SettingsSnapshot()
         #expect(defaults.vipChannelTitles.isEmpty)
         #expect(defaults.privacyModeEnabled == false)
         #expect(defaults.mutedKeywords.isEmpty)
         #expect(defaults.alertSoundName == "Glass")
+        #expect(defaults.boardPlacement == .fullScreen)
+        #expect(defaults.boardWindowAlwaysOnTop == false)
+        #expect(defaults.boardWindowFrame == nil)
+    }
+
+    @Test("FontScale clamps to 70...160, snaps to 5% steps, and migrates legacy enum values")
+    func fontScalePercentNormalizationAndMigration() {
+        #expect(FontScale.minPercent == 70)
+        #expect(FontScale.maxPercent == 160)
+        #expect(FontScale.stepPercent == 5)
+        #expect(FontScale.defaultPercent == 100)
+
+        #expect(FontScale.normalized(100) == 100)
+        #expect(FontScale.normalized(40) == 70)
+        #expect(FontScale.normalized(500) == 160)
+        #expect(FontScale.normalized(72) == 70)
+        #expect(FontScale.normalized(73) == 75)
+        #expect(FontScale.normalized(158) == 160)
+        #expect(FontScale.normalized(87.4) == 85)
+        #expect(FontScale.normalized(87.6) == 90)
+        #expect(FontScale.normalized(Double.nan) == 100)
+
+        #expect(FontScale.stepped(100, by: -1) == 95)
+        #expect(FontScale.stepped(70, by: -1) == 70)
+        #expect(FontScale.stepped(160, by: 1) == 160)
+        #expect(FontScale.stepped(83, by: 1) == 90)
+
+        #expect(FontScale.multiplier(forPercent: 70) == 0.7)
+        #expect(FontScale.multiplier(forPercent: 160) == 1.6)
+        #expect(FontScale.multiplier(forPercent: 999) == 1.6)
+
+        #expect(FontScale.migratedPercent(fromLegacyRawValue: "compact") == 85)
+        #expect(FontScale.migratedPercent(fromLegacyRawValue: "normal") == 100)
+        #expect(FontScale.migratedPercent(fromLegacyRawValue: "large") == 115)
+        #expect(FontScale.migratedPercent(fromLegacyRawValue: "extraLarge") == 130)
+        #expect(FontScale.migratedPercent(fromLegacyRawValue: "bogus") == nil)
+        #expect(FontScale.accessibilityValue(forPercent: 85) == "글자 크기 85%")
+
+        var settings = SettingsSnapshot()
+        #expect(settings.fontScalePercent == 100)
+        #expect(settings.fontScaleMultiplier == 1.0)
+        settings.fontScalePercent = 61
+        #expect(settings.fontScalePercent == 70)
+        settings.fontScalePercent = 133
+        #expect(settings.fontScalePercent == 135)
+        #expect(SettingsSnapshot(fontScalePercent: 200).fontScalePercent == 160)
     }
 
     @Test("FilterMode.allows and temporary mutedUntilByTitle behave accurately")

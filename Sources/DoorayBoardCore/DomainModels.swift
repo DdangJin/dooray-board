@@ -4,7 +4,7 @@ import Foundation
 
 public enum AppConstants {
     public static let bundleID = "io.github.ddangjin.dooray-board"
-    public static let appVersion = "1.12.0"
+    public static let appVersion = "1.13.0"
     public static let doorayBundleID = "com.dooray.messenger"
     public static let doorayAppPath = "/Applications/Dooray Messenger.app"
 
@@ -207,6 +207,29 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
         self.channelId = channelId
         self.attachment = attachment
         self.repeatCount = max(1, repeatCount)
+    }
+}
+
+extension DoorayNotification {
+    /// Banners for the same conversation coalesce into one. A thread is its own conversation: its
+    /// title-resolved channelId may be the parent room's, so threads also compare titles, with
+    /// `threadTitlesMatch` because one thread arrives under OS-truncated and feed-snippet titles.
+    public func isSameBannerConversation(as other: DoorayNotification) -> Bool {
+        guard isTest == other.isTest, isThread == other.isThread else { return false }
+        let lhsChannel = channelId.flatMap { $0.isEmpty ? nil : $0 }
+        let rhsChannel = other.channelId.flatMap { $0.isEmpty ? nil : $0 }
+        if let lhsChannel, let rhsChannel {
+            if lhsChannel != rhsChannel { return false }
+            if !isThread { return true }
+        }
+        return isThread
+            ? ChannelTitleMatcher.threadTitlesMatch(title, other.title)
+            : ChannelTitleMatcher.titlesMatch(title, other.title)
+    }
+
+    /// Identical deliveries (same sender, text and attachment) count once in a coalesced banner.
+    public var bannerContentKey: String {
+        [sender ?? "", cleanBody, attachment?.title ?? "", attachment?.text ?? ""].joined(separator: "\u{1F}")
     }
 }
 

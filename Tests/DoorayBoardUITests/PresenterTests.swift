@@ -306,7 +306,7 @@ struct PresenterTests {
         #expect(mentionAttr.attribute(.backgroundColor, at: kwRange.location, effectiveRange: nil) != nil)
     }
 
-    @Test("CardScale metrics scale with FontScaleOption and dense mode")
+    @Test("CardScale metrics scale with the font multiplier and dense mode")
     func cardScaleSizingMetrics() {
         #expect(CardScale.hero.titleFontSize(multiplier: 1.0) == 30)
         #expect(CardScale.large.titleFontSize(multiplier: 1.0) == 21)

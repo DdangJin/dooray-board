@@ -1628,4 +1628,78 @@ struct BoardEngineTests {
         }))
         #expect(bannerEffects.contains(.dismissBanner(banner.id)))
     }
+
+    private func dismissedBannerIds(_ effects: [BoardEffect]) -> Set<UUID> {
+        Set(effects.compactMap { effect -> UUID? in
+            if case .dismissBanner(let id) = effect { return id }
+            return nil
+        })
+    }
+
+    private static let threadTitle = "질문방 | 공지 첫 줄\n둘째 줄 안내\n☞ https://example.com"
+
+    @Test("banner mode counts one banner per conversation; a thread is separate from its parent room")
+    func bannerConversationsCoalesce() {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, mentionKeywords: ["@김개발"]))
+        let now = h.clock.now()
+        let t1 = makeNotif(recId: 1, title: Self.threadTitle, body: "이원경: 조금만 더 찾아볼게요", deliveredDate: now)
+        let t2 = makeNotif(recId: 2, title: Self.threadTitle, body: "이원경: 지금 껐는데 아직 안되네요", deliveredDate: now.addingTimeInterval(1))
+        let room = makeNotif(recId: 3, title: "질문방", body: "신우영: 기안", deliveredDate: now.addingTimeInterval(2), channelId: "ch-room")
+        _ = h.engine.showBatch([t1, t2], bypassFilter: false)
+        let lateEffects = h.engine.show(makeNotif(recId: 4, title: Self.threadTitle, body: "이원경: 좋습니당", deliveredDate: now.addingTimeInterval(19)))
+        #expect(lateEffects.contains { if case .showBanner(let n) = $0 { return n.recId == 4 }; return false })
+        #expect(h.engine.visibleCount == 1)
+        _ = h.engine.show(room)
+        #expect(h.engine.visibleCount == 2)
+
+        // Filling the remaining slots with other rooms and adding to an existing conversation never evicts it.
+        for idx in 0..<2 {
+            _ = h.engine.show(makeNotif(recId: Int64(10 + idx), title: "다른방 \(idx)", body: "김: 안녕", deliveredDate: now.addingTimeInterval(30), channelId: "ch-\(idx)"))
+        }
+        _ = h.engine.show(makeNotif(recId: 20, title: "질문방", body: "신우영: 추가", deliveredDate: now.addingTimeInterval(40), channelId: "ch-room"))
+        #expect(h.engine.visibleCount == 4)
+        #expect(dismissedBannerIds(h.engine.dismissBanner(notificationId: room.id)).count == 1)
+        #expect(h.engine.visibleCount == 3)
+    }
+
+    @Test("dismissing, opening, reading or snoozing a coalesced banner clears every merged notification")
+    func bannerCoalescedBookkeeping() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func threadBurst() -> [DoorayNotification] {
+            (0..<3).map { idx in
+                makeNotif(recId: Int64(100 + idx), title: Self.threadTitle, body: "이원경: 메시지 \(idx)", deliveredDate: now.addingTimeInterval(Double(idx)), channelId: "thread-1")
+            }
+        }
+        let room = makeNotif(recId: 200, title: "질문방", body: "신우영: 기안", deliveredDate: now, channelId: "ch-room")
+
+        let dismissHarness = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let dismissBurst = threadBurst()
+        _ = dismissHarness.engine.showBatch(dismissBurst + [room], bypassFilter: false)
+        let dismissEffects = dismissHarness.engine.dismissBanner(notificationId: dismissBurst[2].id)
+        #expect(dismissedBannerIds(dismissEffects) == Set(dismissBurst.prefix(2).map(\.id)))
+        #expect(dismissHarness.engine.visibleCount == 1)
+
+        let activateHarness = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let activateBurst = threadBurst()
+        _ = activateHarness.engine.showBatch(activateBurst, bypassFilter: false)
+        let activateEffects = activateHarness.engine.activateCard(cardId: activateBurst[2].id)
+        #expect(activateEffects.contains { if case .executeActivation = $0 { return true }; return false })
+        #expect(dismissedBannerIds(activateEffects) == Set(activateBurst.map(\.id)))
+        #expect(activateHarness.engine.visibleCount == 0)
+
+        let readHarness = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let readBurst = threadBurst()
+        _ = readHarness.engine.showBatch(readBurst + [room], bypassFilter: false)
+        let readEffects = readHarness.engine.markChannelRead(channelId: "thread-1", knownTitles: [])
+        #expect(dismissedBannerIds(readEffects) == Set(readBurst.map(\.id)))
+        #expect(readHarness.engine.visibleCount == 1)
+
+        let snoozeHarness = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let snoozeBurst = threadBurst()
+        _ = snoozeHarness.engine.showBatch(snoozeBurst, bypassFilter: false)
+        let snoozeEffects = snoozeHarness.engine.snoozeCard(cardId: snoozeBurst[2].id, duration: 1800)
+        #expect(dismissedBannerIds(snoozeEffects) == Set(snoozeBurst.map(\.id)))
+        #expect(snoozeHarness.engine.visibleCount == 0)
+        #expect(snoozeHarness.engine.snapshot.snoozedCards.first?.card.messages.map(\.id) == snoozeBurst.reversed().map(\.id))
+    }
 }

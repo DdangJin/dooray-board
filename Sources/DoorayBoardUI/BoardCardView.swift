@@ -46,6 +46,9 @@ public final class BoardCardView: AccessibleCardContainerView {
     private let copyFeedbackWorkItem = WorkItemBox()
     private var mainStackView: NSStackView?
     private var topRowView: NSStackView?
+    /// Badges on their own line above `title · time`; chosen when one line cannot hold every badge plus a readable title.
+    private var isTopRowStacked = false
+    private var topRowSingleLineWidth: CGFloat = 0
     private var pinBadgeView: NSView?
     private var vipBadgeView: NSView?
     private var actionRowView: NSStackView?
@@ -100,7 +103,31 @@ public final class BoardCardView: AccessibleCardContainerView {
     public var pinBadgeTextForTesting: String? { pinBadgeLabelView?.stringValue }
     public var isThreadBadgeVisibleForTesting: Bool { threadBadgeView?.isHidden == false }
     public var displayedTitleTextForTesting: String? { titleLabelView?.stringValue }
+    public var isTopRowStackedForTesting: Bool { isTopRowStacked }
+    /// Empty when every visible label, pill and button sits fully inside the card and content stays above the action row.
+    public var layoutIssuesForTesting: [String] {
+        layoutSubtreeIfNeeded()
+        guard let foreground = cardForegroundView, let main = mainStackView, let actions = actionRowView else {
+            return ["missing content"]
+        }
+        var issues = LayoutAudit.clippedViews(in: main, container: foreground)
+            + LayoutAudit.clippedViews(in: actions, container: foreground)
+        if main.frame.minY + 0.5 < actions.frame.maxY {
+            issues.append("content overlaps action row")
+        }
+        return issues
+    }
     public var threadTopicTextForTesting: String? { threadTopicRow?.isHidden == false ? threadTopicLabel?.stringValue : nil }
+    public var threadTopicRowFrameForTesting: NSRect? {
+        guard let threadTopicRow, !threadTopicRow.isHidden else { return nil }
+        layoutSubtreeIfNeeded()
+        return convert(threadTopicRow.bounds, from: threadTopicRow)
+    }
+    /// Frames, in card coordinates, of the visible rows stacked in the card's main column.
+    public var mainStackRowFramesForTesting: [NSRect] {
+        layoutSubtreeIfNeeded()
+        return (mainStackView?.arrangedSubviews ?? []).filter { !$0.isHidden }.map { convert($0.bounds, from: $0) }
+    }
     public var muteButtonTitleForTesting: String { muteButton.title }
     public var muteButtonToolTipForTesting: String? { muteButton.toolTip }
     public var secondaryLabelAlphaForTesting: CGFloat { secondaryLabelAlphaValue }
@@ -255,6 +282,7 @@ public final class BoardCardView: AccessibleCardContainerView {
             && self.privacyModeEnabled == privacyModeEnabled
             && self.mentionRule == mentionRule
             && wasNarrow == isNowNarrow
+            && (topRowSingleLineWidth > frame.width - 2 * scale.padding) == isTopRowStacked
 
         if let onToggleVIP {
             self.onToggleVIP = onToggleVIP
@@ -297,6 +325,9 @@ public final class BoardCardView: AccessibleCardContainerView {
         self.scale = scale
         self.isDense = isDense
         self.isExpanded = isExpanded
+        if abs(self.fontMultiplier - fontMultiplier) >= 0.001 {
+            self.formattedMessageCache.removeAll()
+        }
         self.fontMultiplier = fontMultiplier
         self.useDeepLinkOnCardClick = useDeepLinkOnCardClick
         self.privacyModeEnabled = privacyModeEnabled
@@ -450,12 +481,13 @@ public final class BoardCardView: AccessibleCardContainerView {
         } else {
             copiedLink = false
             var parts: [String] = []
+            let title = ChannelTitleMatcher.displayTitle(card.title)
             if let sender = latest.sender, !sender.isEmpty {
-                parts.append(latest.cleanBody.isEmpty ? "[\(card.title)] \(sender)" : "[\(card.title)] \(sender): \(latest.cleanBody)")
+                parts.append(latest.cleanBody.isEmpty ? "[\(title)] \(sender)" : "[\(title)] \(sender): \(latest.cleanBody)")
             } else if !latest.cleanBody.isEmpty {
-                parts.append("[\(card.title)] \(latest.cleanBody)")
+                parts.append("[\(title)] \(latest.cleanBody)")
             } else {
-                parts.append("[\(card.title)]")
+                parts.append("[\(title)]")
             }
             if let attTitle = latest.attachment?.title, !attTitle.isEmpty {
                 parts.append(attTitle)
@@ -784,7 +816,7 @@ public final class BoardCardView: AccessibleCardContainerView {
             topRowViews.append(tBadge)
         }
 
-        let displayedTitle = threadParts?.parentRoom ?? card.title
+        let displayedTitle = ChannelTitleMatcher.displayTitle(card.title, hidingThreadTopic: true)
         let titleLabel = NSTextField(wrappingLabelWithString: displayedTitle)
         titleLabel.font = NSFont.systemFont(ofSize: scale.titleFontSize(multiplier: fontMultiplier, isDense: isDense), weight: .bold)
         titleLabel.textColor = prio == .bot ? BoardColors.textWhite(alpha: 0.84) : BoardColors.textPrimary
@@ -819,10 +851,41 @@ public final class BoardCardView: AccessibleCardContainerView {
         updateRelativeTime(now: nowProvider(), calendar: calendar)
         topRowViews.append(timeLabel)
 
-        let topRow = NSStackView(views: topRowViews)
-        topRow.orientation = .horizontal
-        topRow.alignment = .centerY
-        topRow.spacing = 8
+        let topRowSpacing: CGFloat = 8
+        let badgeViews = topRowViews.filter { $0 !== titleLabel && $0 !== spacer && $0 !== timeLabel }
+        // Hidden pin/VIP badges count too, so toggling them in place never overflows a single-line row.
+        let badgeWidth = badgeViews.reduce(CGFloat(0)) { $0 + ceil($1.fittingSize.width) + topRowSpacing }
+        let titleMinWidth = min(ceil(titleLabel.intrinsicContentSize.width), ceil(titleLabel.font?.pointSize ?? 13) * 4)
+        // Relative time text grows as it ages ("방금 전" → "59분 전"); reserve headroom so the decision holds.
+        let timeWidth = ceil(timeLabel.intrinsicContentSize.width * 1.2)
+        topRowSingleLineWidth = badgeWidth + titleMinWidth + topRowSpacing + timeWidth
+        isTopRowStacked = topRowSingleLineWidth > frame.width - 2 * pad
+
+        let topRow: NSStackView
+        if isTopRowStacked {
+            let badgeSpacer = NSView()
+            badgeSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            let badgeRow = NSStackView(views: badgeViews + [badgeSpacer])
+            badgeRow.orientation = .horizontal
+            badgeRow.alignment = .centerY
+            badgeRow.spacing = topRowSpacing
+            badgeRow.detachesHiddenViews = true
+            let titleRow = NSStackView(views: [titleLabel, spacer, timeLabel])
+            titleRow.orientation = .horizontal
+            titleRow.alignment = .centerY
+            titleRow.spacing = topRowSpacing
+            topRow = NSStackView(views: [badgeRow, titleRow])
+            topRow.orientation = .vertical
+            topRow.alignment = .leading
+            topRow.spacing = 4
+            badgeRow.widthAnchor.constraint(equalTo: topRow.widthAnchor).isActive = true
+            titleRow.widthAnchor.constraint(equalTo: topRow.widthAnchor).isActive = true
+        } else {
+            topRow = NSStackView(views: topRowViews)
+            topRow.orientation = .horizontal
+            topRow.alignment = .centerY
+            topRow.spacing = topRowSpacing
+        }
         topRow.detachesHiddenViews = true
         topRow.setContentCompressionResistancePriority(.required, for: .vertical)
         self.topRowView = topRow
@@ -844,8 +907,8 @@ public final class BoardCardView: AccessibleCardContainerView {
             let btn = PillActionButton(
                 title: isExpanded ? "메시지 접기" : "이전 메시지 \(hiddenCount)건 펼치기",
                 leadingSymbol: isExpanded ? "chevron.up" : "chevron.down",
-                fontSize: max(10, timeFontSize - 1),
-                iconSize: max(9, timeFontSize - 2),
+                fontSize: max(scaledFontFloor(10), timeFontSize - 1),
+                iconSize: max(scaledFontFloor(9), timeFontSize - 2),
                 height: isDense ? 20 : 22,
                 horizontalPadding: 8,
                 cornerRadius: 7,
@@ -878,7 +941,7 @@ public final class BoardCardView: AccessibleCardContainerView {
 
             if isExpanded && card.overflowMessageCount > 0 {
                 let overflowLabel = NSTextField(labelWithString: "이전 메시지 \(card.overflowMessageCount)건 생략됨")
-                overflowLabel.font = NSFont.systemFont(ofSize: max(11, bodyFontSize - 2.5), weight: .medium)
+                overflowLabel.font = NSFont.systemFont(ofSize: max(scaledFontFloor(11), bodyFontSize - 2.5), weight: .medium)
                 overflowLabel.textColor = BoardColors.textWhite(alpha: highContrast ? 0.88 : 0.64)
                 messageViews.append(overflowLabel)
             }
@@ -894,7 +957,7 @@ public final class BoardCardView: AccessibleCardContainerView {
                 }
 
                 let isPrimaryMsg = (msgIdx == visibleMessages.count - 1)
-                let fontSize = isPrimaryMsg ? bodyFontSize : max(12, bodyFontSize - 3)
+                let fontSize = isPrimaryMsg ? bodyFontSize : min(bodyFontSize, max(scaledFontFloor(12), bodyFontSize - 3))
                 let maxLines: Int
                 if isExpanded {
                     maxLines = (msg.attachment?.hasContent == true) ? 3 : 6
@@ -1172,6 +1235,11 @@ public final class BoardCardView: AccessibleCardContainerView {
         }
     }
 
+    /// Legibility floors follow the user's font scale so smaller settings never leave secondary text larger than primary text.
+    private func scaledFontFloor(_ size: CGFloat) -> CGFloat {
+        round(size * CGFloat(fontMultiplier) * 2) / 2
+    }
+
     private func makeThreadTopicRow(topic: String, highContrast: Bool) -> NSView {
         let row = NSStackView()
         row.translatesAutoresizingMaskIntoConstraints = false
@@ -1193,7 +1261,7 @@ public final class BoardCardView: AccessibleCardContainerView {
             row.addArrangedSubview(iv)
         }
 
-        let topicFontSize = max(10.5, scale.timeFontSize(multiplier: fontMultiplier, isDense: isDense) - 0.5)
+        let topicFontSize = max(scaledFontFloor(10.5), scale.timeFontSize(multiplier: fontMultiplier, isDense: isDense) - 0.5)
         let label = NSTextField(labelWithString: topic)
         label.font = NSFont.systemFont(ofSize: topicFontSize, weight: .medium)
         label.textColor = BoardColors.textWhite(alpha: highContrast ? 0.90 : 0.68)
@@ -1443,7 +1511,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         }
         if let host = linkURL?.host, !host.isEmpty {
             let hostLbl = NSTextField(labelWithString: host)
-            hostLbl.font = NSFont.systemFont(ofSize: max(10, metrics.textSize - 1), weight: .regular)
+            hostLbl.font = NSFont.systemFont(ofSize: max(scaledFontFloor(10), metrics.textSize - 1), weight: .regular)
             hostLbl.textColor = BoardColors.textWhite(alpha: highContrast ? 0.88 : 0.65)
             hostLbl.lineBreakMode = .byTruncatingMiddle
             hostLbl.maximumNumberOfLines = 1
@@ -1603,7 +1671,7 @@ public final class BoardCardView: AccessibleCardContainerView {
 
         if showTimeCue {
             let cueAttr: [NSAttributedString.Key: Any] = [
-                .font: NSFont.monospacedDigitSystemFont(ofSize: max(10, fontSize - 2), weight: .regular),
+                .font: NSFont.monospacedDigitSystemFont(ofSize: max(scaledFontFloor(10), fontSize - 2), weight: .regular),
                 .foregroundColor: BoardColors.textWhite(alpha: isPrimary ? 0.56 : 0.45),
             ]
             result.append(NSAttributedString(string: "\(BoardFormatters.formatTime(message.deliveredDate, calendar: calendar))  ", attributes: cueAttr))
@@ -2065,7 +2133,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     @objc private func contextCopyFullConversation() {
-        var lines: [String] = ["[\(card.title)]"]
+        var lines: [String] = ["[\(ChannelTitleMatcher.displayTitle(card.title))]"]
         for msg in card.messages.reversed() {
             let timeText = msg.isTest ? "테스트" : BoardFormatters.formatTime(msg.deliveredDate, calendar: calendar)
             let senderPart = (msg.sender?.isEmpty == false) ? "\(msg.sender!): " : ""

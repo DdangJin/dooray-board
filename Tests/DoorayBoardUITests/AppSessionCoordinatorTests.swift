@@ -289,7 +289,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
     private func makeHarness(
         now: Date = Date(timeIntervalSince1970: 1_796_173_200),
-        initialSettings: SettingsSnapshot? = nil
+        initialSettings: SettingsSnapshot? = nil,
+        extraDisplays: [DisplayDescriptor] = []
     ) -> Harness {
         let clock = FixedClock(now)
         let cal = FixedCalendar()
@@ -330,7 +331,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             readSyncWatcher: readSync
         )
         let overlay = OverlayCoordinator(
-            displaysProvider: { [display] },
+            displaysProvider: { [display] + extraDisplays },
             settingsProvider: { settings.load() },
             motionInputProvider: { workspace.accessibilityMotionInput() },
             mentionMatcher: MentionHighlighter(),
@@ -517,6 +518,34 @@ final class AppSessionCoordinatorTests: XCTestCase {
             availableUpdateVersion: "1.12.0"
         )
         XCTAssertTrue(withUpdate.tooltip.contains("새 버전 v1.12.0 사용 가능"))
+    }
+
+    func testSelectFontScalePercentNormalizesPersistsAndSkipsRedundantRebuilds() throws {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        let dm = NotificationClassifier.makeNotification(
+            recId: 1,
+            title: "이디자인",
+            subtitle: nil,
+            body: "확인 부탁해요",
+            deliveredDate: h.clock.now(),
+            isTest: false,
+            channelId: "1001",
+            rule: h.settings.load().mentionRule
+        )
+        h.coordinator.applyEffects(h.engine.showBatch([dm], bypassFilter: false))
+        let card = try XCTUnwrap(h.overlay.boardPanelForTesting?.cardViewsForTesting.first)
+        let rebuildsBefore = card.contentRebuildCountForTesting
+
+        h.coordinator.selectFontScalePercent(147)
+        XCTAssertEqual(h.settings.load().fontScalePercent, 145)
+        XCTAssertEqual(card.contentRebuildCountForTesting, rebuildsBefore + 1, "the board re-renders at the new size")
+
+        h.coordinator.selectFontScalePercent(146)
+        XCTAssertEqual(card.contentRebuildCountForTesting, rebuildsBefore + 1, "a value that snaps to the current percent changes nothing")
+
+        h.coordinator.selectFontScalePercent(10)
+        XCTAssertEqual(h.settings.load().fontScalePercent, FontScale.minPercent)
     }
 
     func testScreenLockAndUnlockSinglePassAndBannerModeGuard() throws {
@@ -770,6 +799,119 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(updated.targetDisplayName, "Offscreen Display")
         XCTAssertEqual(updated.targetDisplayId, 42)
         XCTAssertNil(updated.cliDisplayOverride)
+    }
+
+    func testBoardWindowPlacementToggleDisplaySelectionAndDragFollowTarget() throws {
+        let second = DisplayDescriptor(
+            displayId: 2,
+            name: "Offscreen Second",
+            frame: DisplayRect(x: -3720, y: -5000, width: 1920, height: 1080),
+            visibleFrame: DisplayRect(x: -3720, y: -5000, width: 1920, height: 1055),
+            isPrimary: false
+        )
+        let h = makeHarness(extraDisplays: [second])
+        defer { h.overlay.stop() }
+        h.coordinator.applyEffects(h.engine.show(DoorayNotification(
+            recId: 9001,
+            title: "창 모드방",
+            subtitle: nil,
+            body: "창 모드 테스트",
+            priority: .group,
+            deliveredDate: h.clock.now(),
+            isTest: true,
+            channelId: "9001"
+        ), bypassFilter: true))
+        let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        XCTAssertEqual(panel.placement, .fullScreen)
+
+        let callbacks = h.coordinator.buildSettingsWindowCallbacks()
+        callbacks.onSelectBoardPlacement(.window)
+        XCTAssertEqual(h.settings.load().boardPlacement, .window)
+        XCTAssertEqual(panel.placement, .window)
+        XCTAssertEqual(panel.level, .normal)
+        XCTAssertNil(h.settings.load().boardWindowFrame)
+
+        callbacks.onToggleBoardWindowAlwaysOnTop()
+        XCTAssertTrue(h.settings.load().boardWindowAlwaysOnTop)
+        XCTAssertEqual(panel.level, .floating)
+
+        // Header display menu → applyDisplaySelection moves the window and saves its new frame.
+        h.coordinator.applyDisplaySelection(second.name, displayId: second.displayId)
+        let holder = BoardWindowGeometry.holdingDisplay(for: DisplayRect(nsRect: panel.frame), in: [second])
+        XCTAssertEqual(holder?.displayId, second.displayId)
+        XCTAssertEqual(h.settings.load().boardWindowFrame, DisplayRect(nsRect: panel.frame))
+
+        // Dragging back onto the first display retargets banners/menus to it.
+        panel.simulateWindowInteractionForTesting(mouseFrom: .zero, to: NSPoint(x: -1500, y: 0))
+        let after = h.settings.load()
+        XCTAssertEqual(after.targetDisplayName, "Offscreen Display")
+        XCTAssertEqual(after.targetDisplayId, 1)
+        XCTAssertEqual(after.boardWindowFrame, DisplayRect(nsRect: panel.frame))
+        XCTAssertLessThan(panel.frame.midX, -3720, "window now sits mostly on the first display")
+
+        h.coordinator.buildQuickControlCallbacks().onSelectBoardPlacement(.fullScreen)
+        XCTAssertEqual(h.settings.load().boardPlacement, .fullScreen)
+        XCTAssertEqual(panel.frame, NSRect(x: -5000, y: -5000, width: 1280, height: 800))
+        XCTAssertEqual(panel.level, NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1))
+    }
+
+    func testBoardWindowResetAndStepResizeRouteThroughCoordinatorAndPersist() throws {
+        var initial = SettingsSnapshot(
+            displayMode: .dedicatedBoard,
+            filterMode: .priorityAll,
+            targetDisplayName: "Offscreen Display",
+            targetDisplayId: 1,
+            boardPlacement: .window,
+            boardWindowFrame: DisplayRect(x: -4980, y: -4970, width: 900, height: 560)
+        )
+        initial.toastDuration = 6.0
+        let h = makeHarness(initialSettings: initial)
+        defer { h.overlay.stop() }
+        h.coordinator.applyEffects(h.engine.show(DoorayNotification(
+            recId: 9101,
+            title: "창 초기화방",
+            subtitle: nil,
+            body: "창 초기화 테스트",
+            priority: .group,
+            deliveredDate: h.clock.now(),
+            isTest: true,
+            channelId: "9101"
+        ), bypassFilter: true))
+        let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        XCTAssertEqual(panel.frame, NSRect(x: -4980, y: -4970, width: 900, height: 560))
+        let visible = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+
+        // VoiceOver custom action on the board window → overlay → coordinator → settings.
+        let grow = try XCTUnwrap(panel.accessibilityCustomActions()?.first { $0.name == "창 크게" })
+        XCTAssertEqual(grow.handler?(), true)
+        let grown = BoardWindowGeometry.stepResized(
+            DisplayRect(x: -4980, y: -4970, width: 900, height: 560),
+            grow: true,
+            in: visible
+        )
+        XCTAssertEqual(panel.frame, NSRect(displayRect: grown))
+        XCTAssertEqual(h.settings.load().boardWindowFrame, grown)
+
+        h.coordinator.stepResizeBoardWindow(grow: false)
+        XCTAssertEqual(h.settings.load().boardWindowFrame, DisplayRect(nsRect: panel.frame))
+        XCTAssertEqual(panel.frame.width, 900, accuracy: 0.5)
+
+        let expectedDefault = BoardWindowGeometry.defaultFrame(in: visible)
+        h.coordinator.buildQuickControlCallbacks().onResetBoardWindowFrame()
+        XCTAssertEqual(panel.frame, NSRect(displayRect: expectedDefault))
+        XCTAssertEqual(h.settings.load().boardWindowFrame, expectedDefault)
+        XCTAssertEqual(h.settings.load().targetDisplayId, 1)
+
+        h.coordinator.stepResizeBoardWindow(grow: true)
+        h.coordinator.buildSettingsWindowCallbacks().onResetBoardWindowFrame()
+        XCTAssertEqual(h.settings.load().boardWindowFrame, expectedDefault)
+
+        // Full-screen mode leaves the saved window frame alone.
+        h.coordinator.selectBoardPlacement(.fullScreen)
+        h.coordinator.stepResizeBoardWindow(grow: true)
+        h.coordinator.resetBoardWindowFrame()
+        XCTAssertEqual(h.settings.load().boardWindowFrame, expectedDefault)
+        XCTAssertEqual(panel.frame, NSRect(displayRect: visible))
     }
 
     func testFocusStateAndPauseStateTransitionClearsOverridesAndNotifiesHooks() {

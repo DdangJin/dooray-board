@@ -7,8 +7,8 @@
 | Metric | Count / Scope | Status |
 |---|---|---|
 | Legacy Runtime Assertions (`Tests/DoorayBoardTests.swift` `L124–993`) | **172/172** assertions (167 active sites; 5 assertions execute ×2 in 2-size loop at `L541–563`, plus 3 `else`-branch guards at `L258/267/273`) | **172/172 `[x] Migrated`** (100% parity verified) |
-| SwiftPM Test Suite (`Core` / `Adapters` / `UI`) | Wave 3 완료 시점 **85** tests → 현행 (`v1.12.0`, 전 타깃 Swift 6 엄격 동시성) **249** tests: **78** `DoorayBoardCoreTests` (6 suites) · **77** `DoorayBoardAdaptersTests` (11 suites) · **94** `DoorayBoardUITests` (**84** XCTest + **10** Swift Testing) | Passing (`swift test -Xswiftc -warnings-as-errors`, 0 failures, 0 warnings) |
-| `UserDefaults` Key Contract (`ADR-0005`) | **27/27** 레거시 호환 + **9** 확장 설정 (`36/36` `SettingsKey.allCases`) | **36/36 `[x] Migrated`** (`AdaptersHarnessTests` + `ThreadAndAdapterResilienceTests`) |
+| SwiftPM Test Suite (`Core` / `Adapters` / `UI`) | Wave 3 완료 시점 **85** tests → 현행 (`v1.13.0`, 전 타깃 Swift 6 엄격 동시성) **298** tests: **102** `DoorayBoardCoreTests` (7 suites) · **80** `DoorayBoardAdaptersTests` (11 suites) · **116** `DoorayBoardUITests` (**106** XCTest + **10** Swift Testing) | Passing (`swift test -Xswiftc -warnings-as-errors`, 0 failures, 0 warnings) |
+| `UserDefaults` Key Contract (`ADR-0005`) | **27/27** 레거시 호환 + **12** 확장 설정 (`39/39` `SettingsKey.allCases`) | **39/39 `[x] Migrated`** (`AdaptersHarnessTests` + `ThreadAndAdapterResilienceTests`) |
 | Static & Architectural Invariants (`test.sh` stage 4/4) | **15** automated checks (기존 11종 + `QuickControlPanel` `sharingType`, `"✕ "`/`"↩ "` 금지, `SettingsWindowController` `bell.slash.fill`/`AppDelegate` `customStartMinute:`, E2E 계약 스위트 3종 검증) | Active & Passing |
 
 ### Stage 3 Worker Ownership & Strangler Legend

@@ -606,8 +606,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             .filter { !$0.isEmpty }
             .joined(separator: " ")
         let snippet: String
-        if collapsed.count > 60 {
-            snippet = String(collapsed.prefix(60))
+        if collapsed.count > ChannelTitleMatcher.threadFeedTopicSnippetLength {
+            snippet = String(collapsed.prefix(ChannelTitleMatcher.threadFeedTopicSnippetLength))
         } else {
             snippet = collapsed
         }

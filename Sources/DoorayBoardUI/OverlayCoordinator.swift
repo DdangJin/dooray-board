@@ -57,6 +57,12 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public var onUndoDismissed: (() -> Void)?
     public var onShowCatchUpArrivals: (() -> Void)?
     public var onClearAll: (() -> Void)?
+    /// Window-mode frame to persist, plus the display now holding it when that differs from the target display.
+    public var onBoardWindowFrameCommitted: ((DisplayRect, DisplayDescriptor?) -> Void)?
+    /// Board menu / VoiceOver requests; the session coordinator answers with `resetBoardWindowFrame()` /
+    /// `stepResizeBoardWindow(grow:)`.
+    public var onResetBoardWindowFrame: (() -> Void)?
+    public var onStepResizeBoardWindow: ((_ grow: Bool) -> Void)?
 
     public var activeBannerCount: Int { activeBanners.count }
     public var boardPanelForTesting: DedicatedBoardPanel? { boardPanel }
@@ -106,8 +112,12 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                 showBanner(notification)
 
             case .dismissBanner(let id):
-                if let panel = activeBanners.first(where: { $0.notification.id == id }) {
-                    dismiss(panel, animated: true)
+                if let panel = activeBanners.first(where: { $0.containsNotification(id: id) }) {
+                    if panel.removeNotification(id: id) {
+                        relayoutIfNeeded()
+                    } else {
+                        dismiss(panel, animated: true)
+                    }
                 }
 
             case .dismissAllBanners:
@@ -225,7 +235,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             in: display.visibleFrame,
             position: settings.bannerPosition
         )
-        if MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
+        if !shouldAnimateBanners(to: frames) {
             for (idx, panel) in activeBanners.enumerated() where idx < frames.count {
                 panel.setFrame(frames[idx], display: true)
             }
@@ -247,7 +257,10 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     // MARK: - Board Panel Management
 
     private func resolveTargetDisplay(settings: SettingsSnapshot) -> DisplayDescriptor? {
-        let displays = displaysProvider()
+        resolveTargetDisplay(settings: settings, displays: displaysProvider())
+    }
+
+    private func resolveTargetDisplay(settings: SettingsSnapshot, displays: [DisplayDescriptor]) -> DisplayDescriptor? {
         guard !displays.isEmpty else { return nil }
         let targetName = settings.cliDisplayOverride
             ?? settings.targetDisplayName
@@ -268,37 +281,67 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             && !snapshot.isBoardHidden
             && !settings.isBoardHidden
 
-        guard shouldShow, let display = resolveTargetDisplay(settings: settings) else {
+        let displays = displaysProvider()
+        guard shouldShow, let display = resolveTargetDisplay(settings: settings, displays: displays) else {
             closeBoardPanel()
             return
         }
 
         dismissAllBanners(animated: false)
 
-        let screenRect = NSRect(
-            x: display.frame.x,
-            y: display.frame.y,
-            width: display.frame.width,
-            height: display.frame.height
-        )
+        let placement = settings.boardPlacement
+        let boardRect: NSRect
+        var placedFrameToPersist: NSRect?
+        switch placement {
+        case .fullScreen:
+            boardRect = NSRect(displayRect: display.frame)
+        case .window:
+            if let existing = boardPanel, existing.isWindowInteractionActive {
+                // Never fight an in-flight user drag/resize; its end commits the frame and target display.
+                boardRect = existing.frame
+            } else {
+                let current = boardPanel.flatMap { $0.placement == .window ? DisplayRect(nsRect: $0.frame) : nil }
+                let resolved = BoardWindowGeometry.resolvePlacement(
+                    current: current,
+                    saved: settings.boardWindowFrame,
+                    target: display,
+                    displays: displays
+                )
+                boardRect = NSRect(displayRect: resolved.frame)
+                if resolved.shouldPersist {
+                    placedFrameToPersist = boardRect
+                }
+            }
+        }
 
         if let existing = boardPanel {
+            existing.applyPlacement(placement, alwaysOnTop: settings.boardWindowAlwaysOnTop)
             existing.updateSharingType(hideFromScreenSharing: settings.hideFromScreenSharing)
             existing.update(
-                frame: screenRect,
+                frame: boardRect,
                 snapshot: snapshot,
                 settings: settings,
                 highlightedCardId: snapshot.highlightedCardId,
                 pulseHighPriority: snapshot.pulseHighPriority
             )
-            existing.showWithoutActivating()
+            // A normal-level window must not jump above the user's other windows on every board update.
+            if placement == .fullScreen || !existing.isVisible {
+                existing.showWithoutActivating()
+            }
             latestSnapshot.highlightedCardId = nil
             latestSnapshot.pulseHighPriority = false
-            return
+        } else {
+            showNewBoardPanel(frame: boardRect, snapshot: snapshot, settings: settings)
         }
 
+        if let placedFrameToPersist {
+            onBoardWindowFrameCommitted?(DisplayRect(nsRect: placedFrameToPersist), nil)
+        }
+    }
+
+    private func showNewBoardPanel(frame: NSRect, snapshot: BoardSnapshot, settings: SettingsSnapshot) {
         let panel = DedicatedBoardPanel(
-            frame: screenRect,
+            frame: frame,
             settings: settings,
             presenter: presenter,
             mentionMatcher: mentionMatcher,
@@ -309,6 +352,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             calendar: calendar
         )
         wireBoardCallbacks(panel)
+        panel.applyPlacement(settings.boardPlacement, alwaysOnTop: settings.boardWindowAlwaysOnTop)
         panel.setDisplaySleeping(isDisplaySleeping || snapshot.isDisplaySleeping)
         panel.update(
             snapshot: snapshot,
@@ -349,6 +393,50 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         panel.onPauseStateTransition = { [weak self] in self?.onPauseStateTransition?() }
         panel.onUndoDismissed = { [weak self] in self?.onUndoDismissed?() }
         panel.onClearAll = { [weak self] in self?.onClearAll?() }
+        panel.onWindowFrameCommitted = { [weak self] frame in self?.handleBoardWindowFrameCommitted(frame) }
+        panel.onResetWindowFrame = { [weak self] in self?.onResetBoardWindowFrame?() }
+        panel.onStepResizeWindow = { [weak self] grow in self?.onStepResizeBoardWindow?(grow) }
+    }
+
+    /// Window mode: recenters the board at the default size on the target display and commits that frame.
+    public func resetBoardWindowFrame() {
+        applyBoardWindowFrame { _, visibleFrame in BoardWindowGeometry.defaultFrame(in: visibleFrame) }
+    }
+
+    /// Window mode: grows or shrinks the board one step, clamped to the target display, and commits the frame.
+    public func stepResizeBoardWindow(grow: Bool) {
+        applyBoardWindowFrame { current, visibleFrame in
+            BoardWindowGeometry.stepResized(
+                current ?? BoardWindowGeometry.defaultFrame(in: visibleFrame),
+                grow: grow,
+                in: visibleFrame
+            )
+        }
+    }
+
+    private func applyBoardWindowFrame(_ makeFrame: (DisplayRect?, DisplayRect) -> DisplayRect) {
+        let settings = settingsProvider()
+        guard settings.boardPlacement == .window,
+              boardPanel?.isWindowInteractionActive != true,
+              let display = resolveTargetDisplay(settings: settings, displays: displaysProvider()) else { return }
+        let windowPanel = boardPanel.flatMap { $0.placement == .window ? $0 : nil }
+        let current = windowPanel.map { DisplayRect(nsRect: $0.frame) } ?? settings.boardWindowFrame
+        let frame = makeFrame(current, display.visibleFrame)
+        windowPanel?.updateBoardFrame(NSRect(displayRect: frame))
+        onBoardWindowFrameCommitted?(frame, nil)
+    }
+
+    private func handleBoardWindowFrameCommitted(_ frame: NSRect) {
+        let displays = displaysProvider()
+        let rect = DisplayRect(nsRect: frame)
+        var movedToDisplay: DisplayDescriptor?
+        if let holder = BoardWindowGeometry.holdingDisplay(for: rect, in: displays) {
+            let target = resolveTargetDisplay(settings: settingsProvider(), displays: displays)
+            if target.map({ !BoardWindowGeometry.isSameDisplay($0, holder) }) ?? true {
+                movedToDisplay = holder
+            }
+        }
+        onBoardWindowFrameCommitted?(rect, movedToDisplay)
     }
 
     private func closeBoardPanel() {
@@ -367,7 +455,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
 
         closeBoardPanel()
 
-        if let existingPanel = activeBanners.first(where: { $0.notification.id == notification.id }) {
+        if let existingPanel = activeBanners.first(where: { $0.containsNotification(id: notification.id) }) {
             existingPanel.update(with: notification, settings: settings)
             relayoutIfNeeded()
             existingPanel.ensureAlwaysOnTop()
@@ -375,9 +463,17 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             return
         }
 
+        if let conversationPanel = activeBanners.first(where: { $0.isSameConversation(as: notification) }) {
+            conversationPanel.coalesce(notification, settings: settings)
+            relayoutIfNeeded()
+            conversationPanel.scheduleDismiss(after: settings.toastDuration)
+            return
+        }
+
         while activeBanners.count >= maxVisibleBanners {
             var victimIdx = 0
             for idx in activeBanners.indices {
+                // `notification.priority` already carries the coalesced group's highest priority.
                 if activeBanners[idx].notification.priority > activeBanners[victimIdx].notification.priority {
                     victimIdx = idx
                 }
@@ -441,7 +537,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         )
         guard let newFrame = frames.last else { return }
 
-        if MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
+        if !shouldAnimateBanners(to: frames) {
             for (idx, p) in activeBanners.enumerated() where idx < frames.count {
                 p.setFrame(frames[idx], display: true)
             }
@@ -485,7 +581,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             panel.close()
         }
 
-        if animated && !MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
+        if animated && shouldAnimateBanners(to: [panel.frame]) {
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.18
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
@@ -500,6 +596,13 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             finishClose()
             if relayout { relayoutIfNeeded() }
         }
+    }
+
+    /// Window animations only advance on a connected display, so frames off every screen (an unplugged monitor) are applied directly.
+    private func shouldAnimateBanners(to frames: [NSRect]) -> Bool {
+        guard !MotionPolicy.shouldReduceMotion(input: motionInputProvider()) else { return false }
+        let screens = NSScreen.screens.map(\.frame)
+        return frames.allSatisfy { frame in screens.contains { $0.intersects(frame) } }
     }
 
     private func computeBannerFrames(

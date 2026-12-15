@@ -155,6 +155,15 @@ public final class AppSessionCoordinator {
         overlayCoordinator.onPromptCustomDisplay = { [weak self] in
             self?.onPromptCustomDisplay?()
         }
+        overlayCoordinator.onBoardWindowFrameCommitted = { [weak self] frame, movedToDisplay in
+            self?.commitBoardWindowFrame(frame, movedToDisplay: movedToDisplay)
+        }
+        overlayCoordinator.onResetBoardWindowFrame = { [weak self] in
+            self?.resetBoardWindowFrame()
+        }
+        overlayCoordinator.onStepResizeBoardWindow = { [weak self] grow in
+            self?.stepResizeBoardWindow(grow: grow)
+        }
         overlayCoordinator.onOpenSettingsMenu = { [weak self] anchor in
             self?.onOpenSettingsMenu?(anchor)
         }
@@ -1034,10 +1043,12 @@ public final class AppSessionCoordinator {
         logger?.log("[app] keepHighPriorityOnAutoExpire = \(updated.keepHighPriorityOnAutoExpire)")
     }
 
-    public func selectFontScale(_ opt: FontScaleOption) {
-        settingsStore.update { $0.fontScale = opt }
+    public func selectFontScalePercent(_ percent: Int) {
+        let normalized = FontScale.normalized(percent)
+        guard settingsStore.load().fontScalePercent != normalized else { return }
+        settingsStore.update { $0.fontScalePercent = normalized }
         overlayCoordinator.refreshAppearance()
-        logger?.log("[app] fontScale = \(opt.rawValue)")
+        logger?.log("[app] fontScalePercent = \(normalized)")
     }
 
     public func selectBackdropOpacity(_ opt: BackdropOpacityOption) {
@@ -1166,6 +1177,47 @@ public final class AppSessionCoordinator {
         settingsStore.update { $0.bannerPosition = pos }
         overlayCoordinator.refreshAppearance()
         logger?.log("[app] toastPosition = \(pos.rawValue)")
+    }
+
+    public func selectBoardPlacement(_ placement: BoardPlacement) {
+        settingsStore.update { $0.boardPlacement = placement }
+        overlayCoordinator.relayoutIfNeeded()
+        logger?.log("[app] boardPlacement = \(placement.rawValue)")
+    }
+
+    public func toggleBoardWindowAlwaysOnTop() {
+        let updated = settingsStore.update { $0.boardWindowAlwaysOnTop.toggle() }
+        overlayCoordinator.relayoutIfNeeded()
+        logger?.log("[app] boardWindowAlwaysOnTop = \(updated.boardWindowAlwaysOnTop)")
+    }
+
+    /// Window-mode recovery: recenters the board at the default size on the target display and saves it.
+    public func resetBoardWindowFrame() {
+        overlayCoordinator.resetBoardWindowFrame()
+        logger?.log("[app] board window frame reset")
+    }
+
+    /// Accessible window-mode resize step («창 크게» / «창 작게»); the new frame is saved.
+    public func stepResizeBoardWindow(grow: Bool) {
+        overlayCoordinator.stepResizeBoardWindow(grow: grow)
+        logger?.log("[app] board window step resize (\(grow ? "grow" : "shrink"))")
+    }
+
+    /// Saves the window-mode frame; when the user dragged the board onto another monitor, that monitor
+    /// becomes the target display so banners and display menus follow the window.
+    public func commitBoardWindowFrame(_ frame: DisplayRect, movedToDisplay: DisplayDescriptor?) {
+        settingsStore.update { settings in
+            settings.boardWindowFrame = frame
+            if let movedToDisplay {
+                settings.targetDisplayName = movedToDisplay.name
+                settings.targetDisplayId = movedToDisplay.displayId
+                settings.cliDisplayOverride = nil
+            }
+        }
+        guard let movedToDisplay else { return }
+        overlayCoordinator.relayoutIfNeeded()
+        onStatusIconNeedsUpdate?()
+        logger?.log("[app] board window moved; targetDisplayName = \(movedToDisplay.name) (id=\(movedToDisplay.displayId))")
     }
 
     public func applyDisplaySelection(_ name: String, displayId: UInt32? = nil) {
