@@ -14,6 +14,7 @@ public struct DoorayChannelLogEntry: Equatable, Sendable {
     public let sentAt: Date
     public let text: String
     public let isBotMessage: Bool
+    public let mentionedMemberIds: Set<String>
     public let attachment: NotificationAttachment?
     public let fileName: String?
     public let isImageFile: Bool
@@ -44,9 +45,11 @@ public struct DoorayChannelLogEntry: Equatable, Sendable {
         attachment: NotificationAttachment?,
         fileName: String? = nil,
         isImageFile: Bool = false,
-        channelLogId: String? = nil
+        channelLogId: String? = nil,
+        mentionedMemberIds: Set<String> = []
     ) {
         self.id = id
+        self.mentionedMemberIds = mentionedMemberIds
         self.channelLogId = channelLogId
         self.channelId = channelId
         self.seq = seq
@@ -63,6 +66,8 @@ public struct DoorayChannelLogEntry: Equatable, Sendable {
 }
 
 public struct DoorayThreadChannelSummary: Equatable, Sendable {
+    public let isFollowing: Bool
+    public let viewerId: String?
     public let channelId: String
     public let parentChannelId: String?
     public let parentChannelTitle: String?
@@ -77,6 +82,8 @@ public struct DoorayThreadChannelSummary: Equatable, Sendable {
     public let recentEntries: [DoorayChannelLogEntry]
 
     public init(
+        isFollowing: Bool,
+        viewerId: String? = nil,
         channelId: String,
         parentChannelId: String?,
         parentChannelTitle: String?,
@@ -91,6 +98,8 @@ public struct DoorayThreadChannelSummary: Equatable, Sendable {
         recentEntries: [DoorayChannelLogEntry]
     ) {
         self.channelId = channelId
+        self.isFollowing = isFollowing
+        self.viewerId = viewerId
         self.parentChannelId = parentChannelId
         self.parentChannelTitle = parentChannelTitle
         self.parentChannelOpponentId = parentChannelOpponentId
@@ -1441,7 +1450,13 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let updatedAt = Self.parseTimestampMs(item["updatedAt"])
             .map { Date(timeIntervalSince1970: $0 / 1000.0) } ?? clock.now()
         let rawTitle = item["title"] as? String
+        let viewerId = (item["memberId"] as? String).flatMap {
+            DoorayDeepLinkResolver.isStrictAsciiDigits($0) ? $0 : nil
+        }
+        let members = item["members"] as? [String]
         return .thread(DoorayThreadChannelSummary(
+            isFollowing: viewerId.map { members?.contains($0) == true } ?? false,
+            viewerId: viewerId,
             channelId: channelId,
             parentChannelId: parentChannelId,
             parentChannelTitle: parentTitle,
@@ -1478,6 +1493,19 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             ?? cleanAttachmentText(bot?["name"] as? String)
             ?? cleanAttachmentText((sender?["bot"] as? [String: Any])?["name"] as? String)
             ?? cleanAttachmentText((sender?["member"] as? [String: Any])?["name"] as? String)
+    }
+
+    // Normalization replaces the link with a display name, which is not a unique identity.
+    private static let memberMention = try? NSRegularExpression(
+        pattern: #"\[@[^\]\r\n]+\]\(dooray://[0-9]+/members/([0-9]+)(?:\s+"[^"\r\n]*")?\)"#
+    )
+
+    private static func mentionedMembers(in text: String?) -> Set<String> {
+        guard let text, text.contains("](dooray://"), let regex = memberMention else { return [] }
+        let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        return Set(matches.compactMap { match in
+            Range(match.range(at: 1), in: text).map { String(text[$0]) }
+        })
     }
 
     private func parseChannelLogEntry(
@@ -1531,7 +1559,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             attachment: isEvent ? nil : extractAttachment(from: log),
             fileName: parsedFileName,
             isImageFile: isImageFile,
-            channelLogId: channelLogId
+            channelLogId: channelLogId,
+            mentionedMemberIds: isEvent ? [] : Self.mentionedMembers(in: rawText)
         )
     }
 

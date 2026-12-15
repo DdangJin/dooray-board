@@ -97,6 +97,7 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 - **보드 배치 (전체 화면 vs 창 모드)**: `보드 배치`가 `창 모드`면 보드가 일반 창처럼 열려 헤더·빈 곳을 끌어 옮기고 가장자리로 크기를 바꿉니다(최소 `720×480`, 위치·크기 기억, 포커스 비탈취). 다른 모니터로 끌어다 놓으면 그 모니터가 대상 모니터가 되며, `창 모드에서 항상 위에 표시`로 다른 창 위에 띄울 수 있습니다.
   - **보드 창 제어 (`전체 화면` / `창 모드` · `항상 위` · `보드 창 위치·크기 초기화`)**: 헤더 `🖥 <모니터명> ▾` 메뉴, 빠른 제어, `세부 설정… → 화면 · 보드` 어느 곳에서나 배치 전환·초기화가 가능하며 숨긴 보드는 자동 복귀합니다(VoiceOver: `창 크게`·`창 작게` 지원).
 - **글타래 답글**: 보드는 글타래 목록을 열거나 읽음 처리를 요청하지 않습니다. WebSocket으로 새 답글을 감지하고 해당 대화만 조회합니다.
+- **팔로우 범위**: 보드가 직접 수집한 답글은 팔로우 중인 글타래만 알립니다. 팔로우하지 않아도 본인을 직접 멘션한 답글은 포함하며, 본인이 쓴 답글은 제외합니다.
 - **글타래 확인 전**: `개발팀 | 운영`처럼 구분자가 있는 이름도 일반 대화방으로 표시합니다. 글타래로 확인되면 부모방 숨김·VIP 설정을 적용합니다.
 - **연결이 끊겼을 때**: 재연결하면 추적 중인 글타래를 다시 확인합니다. 연결이 끊긴 사이 생겨 메신저 알림이나 방문 기록에도 남지 않은 글타래는 놓칠 수 있습니다.
 - **여러 줄 글타래 주제는 한 줄로 표시**: 원문 여러 줄이 주제로 붙은 글타래도 카드·배너·빠른 제어·메뉴·VoiceOver에서는 한 줄로 보여 줍니다(숨김·VIP 설정은 원래 제목 그대로 유지).
@@ -221,9 +222,13 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 `connected`는 연결 성공, `pong`은 실제 서버 응답입니다. 첫 응답 이후 약 1분마다 누적 응답 수를 기록합니다.
 `disconnected`에는 끊긴 원인과 재시도 대기 시간이, `stopped`에는 앱 종료·화면 잠자기·저전력 모드 등으로 감시를 중지한 시각이 남습니다.
 
+`[thread-socket-rx] event=channelLogCreate`는 WebSocket으로 글타래 답글을 받은 기록입니다.
+`count`는 수신 건수이며 알림 건수가 아닙니다. `[thread-watcher]`에서 알림 제외(`filtered`)와 감지(`detected`)를 구분할 수 있습니다.
+
 ```bash
 tail -f ~/Library/Logs/dooray-board.log   # 실시간 로그 확인
 grep -F '[thread-socket]' ~/Library/Logs/dooray-board.log | tail -10
+grep -E '\[thread-(socket-rx|watcher)\]' ~/Library/Logs/dooray-board.log | tail -20
 pgrep -fl DoorayBoard                      # 실행 PID 확인
 codesign -dvvv /Applications/DoorayBoard.app
 ./test.sh                                  # 전체 테스트 & 불변식 점검

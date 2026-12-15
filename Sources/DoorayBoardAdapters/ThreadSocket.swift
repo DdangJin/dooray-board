@@ -11,6 +11,7 @@ public protocol ThreadEventStreaming: AnyObject, Sendable {
 public enum ThreadSocketEvent: Equatable, Sendable {
     case connected(memberId: String)
     case changed(channelId: String, seq: Int64? = nil)
+    case unfollowed(channelId: String)
     case read(channelId: String, through: Int64)
     case disconnected
 }
@@ -216,8 +217,8 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
         markConnected(token: token)
         guard token == generation else { return }
         let decoded = switch message {
-        case let .string(text): Self.decode(Data(text.utf8), memberId: connection.memberId)
-        case let .data(data): Self.decode(data, memberId: connection.memberId)
+        case let .string(text): Self.decode(Data(text.utf8), memberId: connection.memberId, logger: logger)
+        case let .data(data): Self.decode(data, memberId: connection.memberId, logger: logger)
         @unknown default: (pong: false, events: [ThreadSocketEvent]())
         }
         if decoded.pong, connection.awaitingPong {
@@ -254,7 +255,22 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
         authorize(after: delay)
     }
 
-    static func decode(_ data: Data, memberId: String) -> (pong: Bool, events: [ThreadSocketEvent]) {
+    private enum Inbound: String {
+        case channelLogCreate, channelCreate, threadChannelMemberJoin, threadChannelMemberLeave, channelMemberReadSeqUpdate
+
+        init?(normalized: String) {
+            switch normalized {
+            case "channellogcreate": self = .channelLogCreate
+            case "channelcreate": self = .channelCreate
+            case "threadchannelmemberjoin": self = .threadChannelMemberJoin
+            case "threadchannelmemberleave": self = .threadChannelMemberLeave
+            case "channelmemberreadsequpdate": self = .channelMemberReadSeqUpdate
+            default: return nil
+            }
+        }
+    }
+
+    static func decode(_ data: Data, memberId: String, logger: (any LoggerPort)? = nil) -> (pong: Bool, events: [ThreadSocketEvent]) {
         guard let frame = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let type = frame["type"] as? String else { return (false, []) }
         let action: String
@@ -266,39 +282,45 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
         }
         let kind = type.filter { !$0.isWhitespace }.lowercased() + action.filter { !$0.isWhitespace }.lowercased()
         if kind == "pong" { return (true, []) }
-        guard kind == "channellogcreate" || kind == "channelcreate"
-                || kind == "threadchannelmemberjoin" || kind == "channelmemberreadsequpdate" else {
+        guard let inbound = Inbound(normalized: kind) else { return (false, []) }
+        let payload = frame["content"] is NSNull ? frame["contents"] : frame["content"] ?? frame["contents"]
+        let events: [ThreadSocketEvent]
+        if let row = payload as? [String: Any] {
+            guard let event = decodeRow(row, kind: inbound, memberId: memberId) else { return (false, []) }
+            events = [event]
+        } else if let rows = payload as? [Any] {
+            events = rows.compactMap { raw in
+                guard let row = raw as? [String: Any] else { return nil }
+                return decodeRow(row, kind: inbound, memberId: memberId)
+            }
+        } else {
             return (false, [])
         }
-        let payload = frame["content"] is NSNull ? frame["contents"] : frame["content"] ?? frame["contents"]
-        if let row = payload as? [String: Any], let event = decodeRow(row, kind: kind, memberId: memberId) {
-            return (false, [event])
+        if !events.isEmpty {
+            logger?.log("[thread-socket-rx] event=\(inbound.rawValue) count=\(events.count)")
         }
-        guard let rows = payload as? [Any] else { return (false, []) }
-        return (false, rows.compactMap { raw in
-            guard let row = raw as? [String: Any] else { return nil }
-            return decodeRow(row, kind: kind, memberId: memberId)
-        })
+        return (false, events)
     }
 
-    private static func decodeRow(_ row: [String: Any], kind: String, memberId: String) -> ThreadSocketEvent? {
+    private static func decodeRow(_ row: [String: Any], kind: Inbound, memberId: String) -> ThreadSocketEvent? {
         guard let channelId = row["channelId"] as? String,
               DoorayDeepLinkResolver.isStrictAsciiDigits(channelId) else { return nil }
         switch kind {
-        case "channellogcreate":
+        case .channelLogCreate:
             guard DoorayDeepLinkResolver.isStrictAsciiDigits(row["parentChannelId"] as? String) else { return nil }
             let seq = readSequence(row["seq"])
             return .changed(channelId: channelId, seq: seq == 0 ? nil : seq)
-        case "channelcreate":
+        case .channelCreate:
             guard row["type"] as? String == "thread" else { return nil }
-        case "threadchannelmemberjoin":
+        case .threadChannelMemberJoin:
             guard let ids = row["memberIds"] as? [Any],
                   ids.contains(where: { $0 as? String == memberId }) else { return nil }
-        case "channelmemberreadsequpdate":
+        case .threadChannelMemberLeave:
+            guard row["memberId"] as? String == memberId else { return nil }
+            return .unfollowed(channelId: channelId)
+        case .channelMemberReadSeqUpdate:
             guard row["memberId"] as? String == memberId, let through = readSequence(row["readSeq"]) else { return nil }
             return .read(channelId: channelId, through: through)
-        default:
-            return nil
         }
         return .changed(channelId: channelId)
     }

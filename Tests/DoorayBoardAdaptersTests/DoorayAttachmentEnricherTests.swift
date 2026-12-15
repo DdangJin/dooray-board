@@ -1029,6 +1029,7 @@ struct DoorayAttachmentEnricherTests {
                     "type": "thread",
                     "channelId": "7001001",
                     "parentChannelId": "5001001",
+                    "memberId": "9001", "members": ["9001", "9002"],
                     "parentChannelLogId": "8001001",
                     "threadLogs": ["8001002", "8001003", "8001004", "8002002", "8001006"],
                     "title": "{\"type\":\"createChannel\",\"createChannel\":{\"host\":\"9001\"}}",
@@ -1043,6 +1044,7 @@ struct DoorayAttachmentEnricherTests {
                     "type": "thread",
                     "channelId": "7001002",
                     "parentChannelId": "5001002",
+                    "memberId": "9001", "members": ["90010", "9002"],
                     "parentChannelLogId": "8002001",
                     "threadLogs": ["8002002"],
                     "title": "{\"type\":\"joinMember\",\"example\":true}",
@@ -1084,7 +1086,7 @@ struct DoorayAttachmentEnricherTests {
             let logsPayload = #"""
             {"result":{"content":{"logs":[
               {"seq":1,"sentAt":\#(t1Ms),"text":"{\"type\":\"sampleChannel\",\"sampleChannel\":{\"host\":\"9001\"}}"},
-              {"id":"8001007","seq":2,"sentAt":\#(t2Ms),"text":"일반 답글"},
+              {"id":"8001007","seq":2,"sentAt":\#(t2Ms),"text":"[@예시](dooray://123/members/9001 \"member\") [@다른이](dooray://123/members/90010)"},
               {"id":"8001008","seq":3,"sentAt":\#(t2Ms),"text":"{잘못된 JSON"},
               {"id":"8001009","seq":4,"sentAt":\#(t2Ms),"text":"발신자가 대화방에 초대했습니다"}
             ]}}}
@@ -1141,6 +1143,9 @@ struct DoorayAttachmentEnricherTests {
             #expect(snap2.value?.failedChannelIds.isEmpty == true)
             #expect(snapshot.threads.count == 2)
             #expect(snapshot.threads[0].channelId == "7001001")
+            #expect(snapshot.threads[0].isFollowing)
+            #expect(snapshot.threads[0].viewerId == "9001")
+            #expect(!snapshot.threads[1].isFollowing)
             #expect(snapshot.threads[0].parentChannelTitle == "[팀] 서비스 배포")
             #expect(snapshot.threads[0].rootMessageText == "repo 서버에 잠깐 올려서 넘기기")
             #expect(snapshot.threads[0].title == nil)
@@ -1171,7 +1176,8 @@ struct DoorayAttachmentEnricherTests {
                 }
             }
             let logEntries = try #require(page?.entries)
-            #expect(logEntries.map(\.displayText) == ["", "일반 답글", "{잘못된 JSON", "발신자가 대화방에 초대했습니다"])
+            #expect(logEntries.map(\.displayText) == ["", "@예시 @다른이", "{잘못된 JSON", "발신자가 대화방에 초대했습니다"])
+            #expect(logEntries[1].mentionedMemberIds == ["9001", "90010"])
             #expect(logEntries.first?.id == "7001001:1")
             #expect(logEntries.first?.channelLogId == nil)
             #expect(logEntries.dropFirst().first?.channelLogId == "8001007")
@@ -1260,6 +1266,7 @@ struct DoorayAttachmentEnricherTests {
             #expect(await fetch(["../21"]) == nil)
             let partial = try #require(await fetch(["21", "22", "24", "25"]))
             #expect(partial.threads.map(\.channelId) == ["25"])
+            #expect(partial.threads.first?.isFollowing == false)
             #expect(partial.failedChannelIds == ["22", "24"])
             #expect(requests.elements.sorted() == ["21", "21", "21", "22", "22", "23", "24", "24", "25"])
         }
@@ -1396,6 +1403,7 @@ struct DoorayAttachmentEnricherTests {
                 try JSONSerialization.data(withJSONObject: ["result": [
                     "content": [
                         "type": "thread", "channelId": channelId, "parentChannelId": "7100", "parentChannelLogId": "0",
+                        "memberId": "9000", "members": ["9000"],
                         "title": event, "seq": seq, "readSeq": readSeq, "unreadCount": seq - readSeq,
                         "updatedAt": ms,
                     ],

@@ -199,6 +199,56 @@ struct ThreadAndAdapterResilienceTests {
         func send(_ event: ThreadSocketEvent) { sinks.elements.last?(event) }
     }
 
+    @Test("Unfollowed threads only admit exact direct mentions, never self, unrelated names, or history")
+    func nonFollowerMentionsOnly() {
+        let h = WatcherHarness()
+        defer { h.watcher.stop() }
+        func snapshot(_ seq: Int64, _ entries: [DoorayChannelLogEntry], following: Bool = false) {
+            h.fetcher.setThreadSnapshot(threadWatcherSnapshot("9101", seq: seq, readSeq: 0, at: h.clock.now(),
+                                                             entries: entries, following: following, viewerId: "42"))
+        }
+        snapshot(1, [h.entry(1)])
+        h.start()
+        #expect(h.watcher.recentNotifications.isEmpty)
+        func mention(_ seq: Int64, _ id: String, from sender: String = "12") -> DoorayChannelLogEntry {
+            DoorayChannelLogEntry(id: "m\(seq)", channelId: "9101", seq: seq, type: 0, senderId: sender,
+                                  senderName: "발신자", sentAt: h.clock.now(), text: "@동명이인", isBotMessage: false,
+                                  attachment: nil, mentionedMemberIds: [id])
+        }
+        snapshot(5, [h.entry(2, body: "@동명이인"), mention(3, "420"), mention(4, "42"), mention(5, "42", from: "42")])
+        h.poll()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [4])
+        snapshot(6, [h.entry(6)], following: true)
+        h.poll()
+        snapshot(7, [h.entry(7)])
+        h.poll()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [4, 6])
+        #expect(h.watcher.recentNotifications.compactMap(\.channelSeq).sorted() == [4, 6])
+    }
+
+    @Test("An unfollow while resolving a name or a missing page suppresses both late deliveries")
+    func unfollowDuringLookup() {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        h.setFeed(1, read: 1)
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+        h.fetcher.deferLookups(logs: true, members: true)
+        h.setFeed(3, read: 1, entries: [h.entry(3, sender: nil)])
+        stream.send(.changed(channelId: "9101", seq: 3))
+        h.watcher.flushForTesting()
+        #expect(h.fetcher.pendingPages().map(\.0) == ["9101"])
+        stream.send(.unfollowed(channelId: "9101"))
+        h.watcher.flushForTesting()
+        h.fetcher.resolveNames(["12": "발신자"])
+        h.fetcher.resolvePage(.init(entries: [h.entry(2)], hasPrev: false), for: "9101")
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.isEmpty)
+        #expect(h.watcher.recentNotifications.isEmpty)
+    }
+
     @Test("Socket discovery fetches only the changed ID and never replays duplicate or own messages")
     func liveDetails() {
         let stream = Events()
@@ -612,6 +662,7 @@ struct ThreadAndAdapterResilienceTests {
         fetcher.setThreadSnapshot(
             DoorayThreadChannelsSnapshot(threads: [
                 DoorayThreadChannelSummary(
+                    isFollowing: true,
                     channelId: threadId,
                     parentChannelId: "500",
                     parentChannelTitle: "[팀] 백엔드",
@@ -660,6 +711,7 @@ struct ThreadAndAdapterResilienceTests {
         fetcher.setThreadSnapshot(
             DoorayThreadChannelsSnapshot(threads: [
                 DoorayThreadChannelSummary(
+                    isFollowing: true,
                     channelId: threadId,
                     parentChannelId: "500",
                     parentChannelTitle: "[팀] 백엔드",
@@ -724,6 +776,7 @@ struct ThreadAndAdapterResilienceTests {
             fetcher.setThreadSnapshot(
                 DoorayThreadChannelsSnapshot(threads: [
                     DoorayThreadChannelSummary(
+                        isFollowing: true,
                         channelId: "9001", parentChannelId: "100", parentChannelTitle: "[팀] 코어",
                         parentChannelOpponentId: nil, parentChannelLogId: "101", rootMessageText: "스레드",
                         title: nil, seq: 1, readSeq: 0, unreadCount: 1, updatedAt: clock.now(),
@@ -751,6 +804,7 @@ struct ThreadAndAdapterResilienceTests {
             fetcher.setThreadSnapshot(
                 DoorayThreadChannelsSnapshot(threads: [
                     DoorayThreadChannelSummary(
+                        isFollowing: true,
                         channelId: "9001", parentChannelId: "100", parentChannelTitle: "[팀] 코어",
                         parentChannelOpponentId: nil, parentChannelLogId: "101", rootMessageText: "스레드",
                         title: nil, seq: 2, readSeq: 0, unreadCount: 2, updatedAt: t2,
@@ -779,6 +833,7 @@ struct ThreadAndAdapterResilienceTests {
             fetcher.setThreadSnapshot(
                 DoorayThreadChannelsSnapshot(threads: [
                     DoorayThreadChannelSummary(
+                        isFollowing: true,
                         channelId: "9002", parentChannelId: "100", parentChannelTitle: "[팀] 코어",
                         parentChannelOpponentId: nil, parentChannelLogId: "102", rootMessageText: "저전력",
                         title: nil, seq: 2, readSeq: 1, unreadCount: 1, updatedAt: t0,
@@ -817,6 +872,7 @@ struct ThreadAndAdapterResilienceTests {
             fetcher.setThreadSnapshot(
                 DoorayThreadChannelsSnapshot(threads: [
                     DoorayThreadChannelSummary(
+                        isFollowing: true,
                         channelId: "9002", parentChannelId: "100", parentChannelTitle: "[팀] 코어",
                         parentChannelOpponentId: nil, parentChannelLogId: "102", rootMessageText: "저전력",
                         title: nil, seq: 2, readSeq: 2, unreadCount: 0, updatedAt: t0,
@@ -861,6 +917,7 @@ struct ThreadAndAdapterResilienceTests {
             fetcher.setThreadSnapshot(
                 DoorayThreadChannelsSnapshot(threads: [
                     DoorayThreadChannelSummary(
+                        isFollowing: true,
                         channelId: "9003", parentChannelId: "100", parentChannelTitle: "[팀] 코어",
                         parentChannelOpponentId: nil, parentChannelLogId: "103", rootMessageText: "신규 스레드",
                         title: nil, seq: 1, readSeq: 0, unreadCount: 1, updatedAt: tNew,
@@ -895,6 +952,7 @@ struct ThreadAndAdapterResilienceTests {
         fetcher.setThreadSnapshot(
             DoorayThreadChannelsSnapshot(threads: [
                 DoorayThreadChannelSummary(
+                    isFollowing: true,
                     channelId: "9100", parentChannelId: "100", parentChannelTitle: "[팀] 개발",
                     parentChannelOpponentId: nil, parentChannelLogId: "110", rootMessageText: "배포 승인",
                     title: "명시적 스레드 제목", seq: 1, readSeq: 1, unreadCount: 0, updatedAt: t0, recentEntries: []
@@ -955,6 +1013,7 @@ struct ThreadAndAdapterResilienceTests {
         fetcher.setThreadSnapshot(
             DoorayThreadChannelsSnapshot(threads: [
                 DoorayThreadChannelSummary(
+                    isFollowing: true,
                     channelId: "9100", parentChannelId: "100", parentChannelTitle: "[팀] 개발",
                     parentChannelOpponentId: nil, parentChannelLogId: "110", rootMessageText: "배포 승인",
                     title: "명시적 스레드 제목", seq: 4, readSeq: 1, unreadCount: 3, updatedAt: t1.addingTimeInterval(1.0),
@@ -982,6 +1041,7 @@ struct ThreadAndAdapterResilienceTests {
         fetcher.setThreadSnapshot(
             DoorayThreadChannelsSnapshot(threads: [
                 DoorayThreadChannelSummary(
+                    isFollowing: true,
                     channelId: "9199", parentChannelId: nil, parentChannelTitle: nil,
                     parentChannelOpponentId: nil, parentChannelLogId: nil, rootMessageText: nil,
                     title: nil, seq: 1, readSeq: 0, unreadCount: 1, updatedAt: t2,

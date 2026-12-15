@@ -11,6 +11,21 @@ struct ThreadSocketTests {
         #expect(events(#"{"type":"channel member read seq update","contents":[{"channelId":"107","memberId":"7","readSeq":9223372036854775807},{"channelId":"108","memberId":"07","readSeq":30},{"channelId":"109","memberId":"7","readSeq":"25"}]}"#) == [.read(channelId: "107", through: .max), .read(channelId: "109", through: 25)])
     }
 
+    @Test func logsOnlyRecognizedThreadReceiptsWithoutPayloadOrIDs() {
+        let logger = StubLogger()
+        func receive(_ json: String) -> [ThreadSocketEvent] {
+            ThreadSocket.decode(Data(json.utf8), memberId: "7", logger: logger).events
+        }
+        #expect(receive(#"{"type":"channelLogCreate","content":{"channelId":"101","text":"private"}}"#).isEmpty)
+        #expect(receive(#"{"type":"channelLogCreate","contents":[{"channelId":"102","parentChannelId":"101","text":"private","seq":3},{"channelId":"103","parentChannelId":"101","seq":4}]}"#).count == 2)
+        #expect(receive(#"{"type":"threadChannelMemberLeave","content":{"channelId":"102","memberId":"8"}}"#).isEmpty)
+        #expect(receive(#"{"type":"threadChannelMemberLeave","content":{"channelId":"102","memberId":"7"}}"#) == [.unfollowed(channelId: "102")])
+        #expect(logger.messages == [
+            "[thread-socket-rx] event=channelLogCreate count=2",
+            "[thread-socket-rx] event=threadChannelMemberLeave count=1",
+        ])
+    }
+
     @Test func ignoresMalformedFramesAndRowsWithoutLosingValidNeighbors() {
         #expect(events("not JSON").isEmpty)
         #expect(events(#"{"type":"channelLogCreate","action":null,"content":null,"contents":{"channelId":"101","parentChannelId":"202","seq":4}}"#) == [.changed(channelId: "101", seq: 4)])

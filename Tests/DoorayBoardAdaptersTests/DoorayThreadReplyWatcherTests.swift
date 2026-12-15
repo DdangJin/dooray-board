@@ -5,10 +5,12 @@ import Testing
 
 func threadWatcherSnapshot(
     _ channelId: String, seq: Int64, readSeq: Int64, at date: Date,
-    parent: String? = "개발팀", topic: String? = "첫 댓글", entries: [DoorayChannelLogEntry] = []
+    parent: String? = "개발팀", topic: String? = "첫 댓글", entries: [DoorayChannelLogEntry] = [],
+    following: Bool = true, viewerId: String? = nil
 ) -> DoorayThreadChannelsSnapshot {
     DoorayThreadChannelsSnapshot(threads: [
         DoorayThreadChannelSummary(
+            isFollowing: following, viewerId: viewerId,
             channelId: channelId, parentChannelId: nil, parentChannelTitle: parent,
             parentChannelOpponentId: nil, parentChannelLogId: nil, rootMessageText: nil,
             title: topic, seq: seq, readSeq: readSeq, unreadCount: Int(max(0, seq - readSeq)),
@@ -496,6 +498,7 @@ struct DoorayThreadReplyWatcherTests {
                         "result": [
                             "content": [
                                 "type": "thread", "channelId": threadId, "parentChannelId": "32520001", "parentChannelLogId": "9",
+                                "memberId": "3507001", "members": ["3507001", "999888"],
                                 "title": isBaseline ? "장애 확인 스레드" : #"{"type":"joinMember","joinMember":{"host":"1","members":["2"]}}"#,
                                 "seq": isBaseline ? 1 : 5, "readSeq": 1, "updatedAt": isBaseline ? sent1Ms : sent2Ms,
                             ],
@@ -766,6 +769,7 @@ struct DoorayThreadReplyWatcherTests {
         logsFetcher.setThreadSnapshot(
             DoorayThreadChannelsSnapshot(threads: [
                 DoorayThreadChannelSummary(
+                    isFollowing: true,
                     channelId: threadA,
                     parentChannelId: "5001",
                     parentChannelTitle: "[팀] 서비스 배포",
@@ -832,6 +836,7 @@ struct DoorayThreadReplyWatcherTests {
         logsFetcher.setThreadSnapshot(
             DoorayThreadChannelsSnapshot(threads: [
                 DoorayThreadChannelSummary(
+                    isFollowing: true,
                     channelId: threadA,
                     parentChannelId: "5001",
                     parentChannelTitle: "[팀] 서비스 배포",
@@ -848,6 +853,7 @@ struct DoorayThreadReplyWatcherTests {
                     ]
                 ),
                 DoorayThreadChannelSummary(
+                    isFollowing: true,
                     channelId: threadB,
                     parentChannelId: "5002",
                     parentChannelTitle: nil,
@@ -901,6 +907,7 @@ struct DoorayThreadReplyWatcherTests {
         logsFetcher.setThreadSnapshot(
             DoorayThreadChannelsSnapshot(threads: [
                 DoorayThreadChannelSummary(
+                    isFollowing: true,
                     channelId: threadA,
                     parentChannelId: "5001",
                     parentChannelTitle: "[팀] 서비스 배포",
@@ -915,6 +922,7 @@ struct DoorayThreadReplyWatcherTests {
                     recentEntries: []
                 ),
                 DoorayThreadChannelSummary(
+                    isFollowing: true,
                     channelId: threadC,
                     parentChannelId: "5001",
                     parentChannelTitle: "[팀] 서비스 배포",
@@ -946,6 +954,7 @@ struct DoorayThreadReplyWatcherTests {
         logsFetcher.setThreadSnapshot(
             DoorayThreadChannelsSnapshot(threads: [
                 DoorayThreadChannelSummary(
+                    isFollowing: true,
                     channelId: threadC,
                     parentChannelId: "5001",
                     parentChannelTitle: "[팀] 서비스 배포",
