@@ -115,17 +115,22 @@ extension BoardEngine {
             if updateCard(&_snapshot.snoozedCards[i].card, enrich: true) { _snapshot.snoozedCards.remove(at: i) }
         }
         if before != _snapshot.snoozedCards.count { effects.append(.scheduleNextSnoozeWake(at: rescheduleSnoozeWakeLocked())) }
-        for i in bannerNotifications.indices.reversed() where update(&bannerNotifications[i], enrich: true) {
+        for i in bannerNotifications.indices.reversed() {
+            guard update(&bannerNotifications[i], enrich: true) else { continue }
             if muted(bannerNotifications[i]) { effects.append(.dismissBanner(bannerNotifications.remove(at: i).id)) }
             else { changedBanners.insert(bannerNotifications[i].id) }
         }
-        for i in _snapshot.recentNotifications.indices.reversed() where update(&_snapshot.recentNotifications[i]) {
+        for i in _snapshot.recentNotifications.indices.reversed() {
+            guard update(&_snapshot.recentNotifications[i]) else { continue }
             if muted(_snapshot.recentNotifications[i]) { _snapshot.recentNotifications.remove(at: i) }
         }
-        for i in pausedArrivals.indices.reversed() where update(&pausedArrivals[i]) {
+        for i in pausedArrivals.indices.reversed() {
+            guard update(&pausedArrivals[i]) else { continue }
             if muted(pausedArrivals[i]) { pausedArrivals.remove(at: i) }
         }
-        for (id, var item) in pendingFilteredForEnrichment where update(&item) {
+        for (id, original) in pendingFilteredForEnrichment {
+            var item = original
+            guard update(&item) else { continue }
             if muted(item) {
                 pendingFilteredForEnrichment.removeValue(forKey: id)
                 pendingFilteredOrder.removeAll { $0 == id }
