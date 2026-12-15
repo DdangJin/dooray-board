@@ -256,10 +256,8 @@ final class StubLogger: @unchecked Sendable, LoggerPort {
     private let lock = NSLock()
     private var entries: [String] = []
 
-    func log(_ message: String) {
-        lock.lock()
-        entries.append(message)
-        lock.unlock()
+    func log(_ event: LogEvent) {
+        lock.withLock { entries.append(event.message) }
     }
 
     var messages: [String] {

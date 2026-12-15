@@ -342,7 +342,10 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         case .changed(let id, let seq):
             guard socketConnected else { return }
             if let seq {
-                if let thread = feedThreads[id], seq <= thread.lastSeenSeq { return }
+                if let thread = feedThreads[id], seq <= thread.lastSeenSeq {
+                    logger?.log("thread-watcher", "duplicate", fields: ["threadId": .id(id), "seq": .number(seq)])
+                    return
+                }
                 expectedSequences[id] = max(expectedSequences[id] ?? 0, seq)
             }
             enqueueDetailLocked(id)
@@ -361,6 +364,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 return
             }
             guard seq > thread.lastReadSeq else { return }
+            logger?.log("thread-watcher", "read", fields: [
+                "threadId": .id(id), "readSeq": .number(seq), "source": "socket",
+            ])
             thread.lastReadSeq = seq
             thread.needsReadConfirmation = seq >= thread.targetSeq
             thread.advanceCursor()
@@ -667,6 +673,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 let failed = snapshot?.failedChannelIds ?? attempted
                 for id in attempted {
                     if failed.contains(id) {
+                        self.logger?.log("thread-watcher", "detailFailed", level: .warning, fields: ["threadId": .id(id)])
                         self.feedThreads[id]?.isFollowing = false
                         if self.retryDetails[id] == nil { self.retryDetails[id] = self.clock.now() }
                     } else {
@@ -741,6 +748,12 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 thread.lastActivityAt = now
             }
 
+            if previous == nil || previous?.targetSeq != thread.targetSeq || previous?.isFollowing != thread.isFollowing {
+                logger?.log("thread-watcher", "detail", fields: [
+                    "threadId": .id(id), "seq": .number(summary.seq), "readSeq": .number(summary.readSeq),
+                    "following": .bool(thread.isFollowing), "initial": .bool(seed),
+                ])
+            }
             let pendingRead = pendingReads.removeValue(forKey: id) ?? 0
             let readSeq = max(summary.readSeq, pendingRead)
             let advanced = readSeq > thread.lastReadSeq
@@ -769,6 +782,10 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         pruneThreadsLocked(now: now, keepActiveId: activeChannel)
         emitThreadsConfirmed(confirmed)
         for event in readEvents {
+            logger?.log("thread-watcher", "read", fields: [
+                "threadId": .id(event.id), "readSeq": .number(event.seq), "source": "detail",
+                "complete": .bool(event.title != nil),
+            ])
             if let title = event.title {
                 emitThreadRead(channelId: event.id, knownTitles: [title])
             } else if let handler = stateLock.withLock({ _onThreadReadThrough }) {
@@ -778,7 +795,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
 
         if baseline {
             feedBaselined = true
-            logger?.log("[thread-watcher] initialized \(baselineIds.count) thread(s)")
+            logger?.log("thread-watcher", "initialized", fields: ["count": .number(baselineIds.count)])
         }
         if !readSyncOnly {
             let seedEntries = baseline || !baselineIds.isEmpty
@@ -867,7 +884,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         guard let logger, upper > thread.lastSeenSeq else { return }
         let known = thread.processedAhead.lazy.filter { $0 <= upper }.count
         let missing = upper - thread.lastSeenSeq - Int64(known)
-        logger.log("[thread-watcher] \(missing) reply sequence(s) pending")
+        logger.log("thread-watcher", "gap", level: .warning, fields: [
+            "threadId": .id(thread.channelId), "seq": .number(upper), "missing": .number(missing),
+        ])
     }
 
     private func logLimit(for thread: TrackedFeedThread) -> Int {
@@ -924,15 +943,26 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         resolveAndEmitRepliesLocked(replies)
     }
 
-    private func isUnreadLocked(_ candidate: PendingReplyCandidate, activeChannel: String?) -> Bool {
+    private func shouldDeliverLocked(
+        _ candidate: PendingReplyCandidate, activeChannel: String?, rule: MentionRule
+    ) -> Bool {
         let entry = candidate.entry
-        guard entry.channelId != activeChannel, let thread = feedThreads[entry.channelId],
-              entry.seq > thread.lastReadSeq else { return false }
-        if let readAt = lastReadAtByChannel[entry.channelId] {
-            let cutoff = candidate.fromFeed ? readAt : readAt.addingTimeInterval(AppConstants.readSuppressionWindowSeconds)
-            return entry.sentAt > cutoff
+        let reason: LogValue?
+        if entry.channelId == activeChannel {
+            reason = "active"
+        } else if let thread = feedThreads[entry.channelId], entry.seq <= thread.lastReadSeq {
+            reason = "read"
+        } else if let readAt = lastReadAtByChannel[entry.channelId],
+                  entry.sentAt <= (candidate.fromFeed ? readAt : readAt.addingTimeInterval(AppConstants.readSuppressionWindowSeconds)) {
+            reason = "localRead"
+        } else {
+            reason = exclusionLocked(entry, rule: rule)
         }
-        return true
+        guard let reason else { return true }
+        logger?.log("thread-watcher", "filtered", fields: [
+            "threadId": .id(entry.channelId), "seq": .number(entry.seq), "reason": reason,
+        ])
+        return false
     }
 
     private func resolveAndEmitRepliesLocked(
@@ -943,18 +973,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         guard !candidates.isEmpty || !seedEntries.isEmpty || !parentChannels.isEmpty else { return }
         let activeChannel = activeChannelIdProvider()
         let mentionRule = settingsStore.load().mentionRule
-        var excluded = 0
-        let filtered = candidates.filter {
-            guard isUnreadLocked($0, activeChannel: activeChannel) else { return false }
-            guard isEligibleLocked($0.entry, rule: mentionRule) else {
-                excluded += 1
-                return false
-            }
-            return true
-        }
-        if excluded > 0 {
-            logger?.log("[thread-watcher] filtered \(excluded) reply(ies) by membership or sender policy")
-        }
+        let filtered = candidates.filter { shouldDeliverLocked($0, activeChannel: activeChannel, rule: mentionRule) }
         var idsToResolve: Set<String> = []
         var channels = parentChannels
         func collectNameIds(for entry: DoorayChannelLogEntry) {
@@ -980,7 +999,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 guard let self, self.generation == generation, self.isRunning else { return }
                 self.updateResolvedParentNamesLocked(resolvingChannels, nameMap: nameMap)
                 let seeded = seedEntries.compactMap { entry -> DoorayNotification? in
-                    guard self.isEligibleLocked(entry, rule: mentionRule) else { return nil }
+                    guard self.exclusionLocked(entry, rule: mentionRule) == nil else { return nil }
                     return self.makeNotification(for: entry, nameMap: nameMap, mentionRule: mentionRule)
                 }
                 self.recordRecentNotifications(seeded)
@@ -1016,35 +1035,37 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         let activeChannel = activeChannelIdProvider()
         var notifications: [DoorayNotification] = []
         for candidate in candidates {
-            guard isUnreadLocked(candidate, activeChannel: activeChannel),
-                  isEligibleLocked(candidate.entry, rule: mentionRule),
+            guard shouldDeliverLocked(candidate, activeChannel: activeChannel, rule: mentionRule),
                   let item = makeNotification(for: candidate.entry, nameMap: nameMap, mentionRule: mentionRule) else { continue }
             if let osId = consumeMatchingOSDeliveryLocked(item) {
+                logger?.log("thread-watcher", "matchedOS", fields: item.logFields)
                 if let handler = stateLock.withLock({ _onDeliveryMatched }) {
                     dispatchCallback { handler(item, osId) }
                 }
             } else {
+                logger?.log("thread-watcher", "detected", fields: item.logFields)
                 notifications.append(item)
             }
         }
         guard !notifications.isEmpty else { return }
         recordRecentNotifications(notifications)
-        logger?.log("[thread-watcher] detected \(notifications.count) new thread reply(ies)")
         if let handler = stateLock.withLock({ _onNotifications }) {
             let emitted = notifications
             dispatchCallback { handler(emitted) }
         }
     }
 
-    private func isEligibleLocked(_ entry: DoorayChannelLogEntry, rule: MentionRule) -> Bool {
-        guard let thread = feedThreads[entry.channelId],
-              !entry.displayText.isEmpty || entry.attachment != nil else { return false }
-        if let viewer = thread.viewerId, let authenticatedMemberId, viewer != authenticatedMemberId { return false }
+    private func exclusionLocked(_ entry: DoorayChannelLogEntry, rule: MentionRule) -> LogValue? {
+        guard let thread = feedThreads[entry.channelId] else { return "untracked" }
+        guard !entry.displayText.isEmpty || entry.attachment != nil else { return "empty" }
+        if let viewer = thread.viewerId, let authenticatedMemberId, viewer != authenticatedMemberId { return "accountChanged" }
         if let me = thread.viewerId ?? authenticatedMemberId ?? memberIdProvider(), !me.isEmpty {
-            if entry.senderId == me { return false }
-            if entry.mentionedMemberIds.contains(me) { return true }
+            if entry.senderId == me { return "self" }
+            if entry.mentionedMemberIds.contains(me) { return nil }
         }
-        return thread.isFollowing && (!entry.isBotMessage || Self.botEntryMentionsUser(entry, rule: rule))
+        guard thread.isFollowing else { return "notFollowing" }
+        if entry.isBotMessage && !Self.botEntryMentionsUser(entry, rule: rule) { return "bot" }
+        return nil
     }
 
     private static func botEntryMentionsUser(_ entry: DoorayChannelLogEntry, rule: MentionRule) -> Bool {
@@ -1101,7 +1122,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             let isInitial = baselineIds.contains(summary.channelId)
             return summary.recentEntries.lazy.filter {
                 $0.channelId == summary.channelId && (isInitial || $0.sentAt < startedAt)
-                    && self.isEligibleLocked($0, rule: mentionRule)
+                    && self.exclusionLocked($0, rule: mentionRule) == nil
             }.max { $0.seq < $1.seq }
         }
     }

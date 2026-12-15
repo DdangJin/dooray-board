@@ -292,6 +292,73 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
+    @Test("WAPI failures log request IDs, not private errors or response contents")
+    func wapiFailureLogging() async throws {
+        try await withTempDirectoryAsync { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('.dooray.com', 'SESSION', 'private-session', 100, 100);")
+            }
+            let host = "mock-logging-\(UUID().uuidString.lowercased()).dooray.com"
+            let logger = StubLogger()
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            defer {
+                session.invalidateAndCancel()
+                StubURLProtocol.unregister(host: host)
+            }
+
+            StubURLProtocol.register(host: host) { request in
+                let url = try #require(request.url)
+                switch url.path {
+                case "/messenger/v1/api/channel/701":
+                    throw NSError(
+                        domain: NSURLErrorDomain,
+                        code: NSURLErrorCannotConnectToHost,
+                        userInfo: [NSLocalizedDescriptionKey: "private name and URL: \(url.absoluteString)"]
+                    )
+                case "/messenger/v1/api/channel/702":
+                    return (
+                        try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)),
+                        Data(#"{"result":{"content":{"channelId":"999999999","type":"thread","parentChannelId":"700","title":"private title","memberId":"888888888"}}}"#.utf8)
+                    )
+                default:
+                    return (
+                        try #require(HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: nil)),
+                        Data("private body".utf8)
+                    )
+                }
+            }
+
+            let clock = FakeClock()
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB,
+                deepLinkResolver: StubDeepLinkResolver(apiHost: host),
+                session: session,
+                clock: clock,
+                scheduler: FakeScheduler(clock: clock),
+                logger: logger,
+                callbackQueue: nil
+            )
+            let threads: DoorayThreadChannelsSnapshot? = await withCheckedContinuation { continuation in
+                enricher.fetchThreadChannels(channelIds: ["701", "702"]) { continuation.resume(returning: $0) }
+            }
+            #expect(threads == nil)
+
+            let logs: DoorayChannelLogsPage? = await withCheckedContinuation { continuation in
+                enricher.fetchRecentChannelLogs(channelId: "703") { continuation.resume(returning: $0) }
+            }
+            #expect(logs == nil)
+            #expect(logger.messages.sorted() == [
+                "[enrich] level=warning event=wapiRequestFailed channelId=703 operation=channelLogs reason=httpStatus statusCode=503",
+                "[enrich] level=warning event=wapiRequestFailed errorCode=\(NSURLErrorCannotConnectToHost) operation=threadDetail reason=transport threadId=701",
+                "[enrich] level=warning event=wapiRequestFailed operation=threadDetail reason=invalidResponse threadId=702",
+            ])
+        }
+    }
+
     @Test("Offline HTTP 200, 302 redirect cache invalidation, 401/403 cache invalidation, and 1.0s retry via StubURLProtocol")
     func offlineHTTPFlowsAndRetry() async throws {
         try await withTempDirectoryAsync { dir in

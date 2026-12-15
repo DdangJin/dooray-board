@@ -41,36 +41,12 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     }
 
     let appLogPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.appLogFileRelativePath)
-    let logTailLines: [String] = {
-        guard let fh = FileHandle(forReadingAtPath: appLogPath) else {
-            return []
-        }
-        defer { try? fh.close() }
-        let fileSize = (try? fh.seekToEnd()) ?? 0
-        let tailBytes: UInt64 = 64 * 1024
-        if fileSize > tailBytes {
-            try? fh.seek(toOffset: fileSize - tailBytes)
-        } else {
-            try? fh.seek(toOffset: 0)
-        }
-        guard let data = try? fh.readToEnd(), !data.isEmpty else {
-            return []
-        }
-        return String(decoding: data, as: UTF8.self)
-            .split(separator: "\n", omittingEmptySubsequences: true)
-            .map(String.init)
-    }()
-    let lastWatcherLine = logTailLines
-        .filter { $0.contains("[watcher] status ->") || $0.contains("[watcher] DB access OK") }
-        .last ?? "(no watcher status logged yet)"
-    let lastThreadWatcherLine = logTailLines
-        .filter { $0.contains("[thread-watcher] baselined") || $0.contains("[thread-watcher] detected") || $0.contains("[thread-watcher] remote read") }
-        .last ?? "(no thread-watcher activity logged yet)"
-    let lastThreadSocketLine = logTailLines.last { $0.contains("] [thread-socket] ") }
-        ?? "(no thread socket status logged yet)"
-    let lastDoorayLogLine = logTailLines
-        .filter { $0.contains("[dooray-log]") }
-        .last ?? "(no dooray-log activity logged yet)"
+    let latest = ConsoleLogger.latestEvents(at: appLogPath)
+    let lastWatcherLine = latest["watcher"] ?? "(no watcher status logged yet)"
+    let lastThreadWatcherLine = latest["thread-watcher"] ?? "(no thread-watcher activity logged yet)"
+    let lastThreadSocketLine = latest["thread-socket"] ?? "(no thread socket status logged yet)"
+    let lastThreadSocketReceive = latest["thread-socket-rx"] ?? "(no socket event logged yet)"
+    let lastDoorayLogLine = latest["dooray-log"] ?? "(no dooray-log activity logged yet)"
 
     let userNotedPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.userNotedDBRelativePath)
     let userNotedProbe = ReadOnlySQLiteProbe.canOpenReadOnly(at: userNotedPath)
@@ -150,6 +126,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
             "lastWatcherStatus": lastWatcherLine,
             "lastThreadWatcherStatus": lastThreadWatcherLine,
             "lastThreadSocketStatus": lastThreadSocketLine,
+            "lastThreadSocketReceive": lastThreadSocketReceive,
             "lastDoorayLogStatus": lastDoorayLogLine,
         ]
         if let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
@@ -193,6 +170,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     print("lastWatcherStatus: \(lastWatcherLine)")
     print("lastThreadWatcherStatus: \(lastThreadWatcherLine)")
     print("lastThreadSocketStatus: \(lastThreadSocketLine)")
+    print("lastThreadSocketReceive: \(lastThreadSocketReceive)")
     print("lastDoorayLogStatus: \(lastDoorayLogLine)")
 }
 
@@ -323,17 +301,18 @@ struct DoorayBoardMain {
             }
         }
 
-        let logger = ConsoleLogger()
         let lock = SingleInstanceLock()
         switch lock.acquire() {
         case .acquired:
             instanceLock = lock
         case .alreadyRunning:
-            logger.log("[app] another instance is already running; exiting")
+            let logger = ConsoleLogger()
+            logger.log("app", "alreadyRunning")
             logger.flush()
             exit(0)
         case .failed(let code):
-            logger.log("[app] failed to acquire single-instance lock at \(SingleInstanceLock.defaultLockFilePath) (errno=\(code))")
+            let logger = ConsoleLogger()
+            logger.log("app", "lockFailed", level: .error, fields: ["errno": .number(code)])
             logger.flush()
             exit(1)
         }
@@ -343,15 +322,14 @@ struct DoorayBoardMain {
         }
 
         let appLogPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.appLogFileRelativePath)
-        DispatchQueue.global(qos: .utility).async {
-            AppLogRotator.rotateIfNeeded(path: appLogPath, logger: logger)
-        }
+        let logger = ConsoleLogger(filePath: appLogPath)
+        logger.log("app", "started", fields: ["version": .code(AppConstants.appVersion), "pid": .number(getpid())])
 
         for sig in [SIGTERM, SIGINT] {
             signal(sig, SIG_IGN)
             let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             src.setEventHandler {
-                logger.log("[app] received termination signal (\(sig)); shutting down cleanly")
+                logger.log("app", "terminating", fields: ["signal": .number(sig)])
                 NSApp.terminate(nil)
             }
             src.resume()

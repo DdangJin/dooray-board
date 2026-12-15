@@ -247,6 +247,35 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         case failed
     }
 
+    private enum WAPIOperation: Sendable {
+        case mediaPreview
+        case threadDetail(String)
+        case socketAuthorization
+        case members
+        case channelLogs(String)
+
+        func failureFields(reason: LogValue, statusCode: Int?, errorCode: Int?) -> [String: LogValue] {
+            var fields: [String: LogValue] = ["reason": reason]
+            if let statusCode { fields["statusCode"] = .number(statusCode) }
+            if let errorCode { fields["errorCode"] = .number(errorCode) }
+            switch self {
+            case .mediaPreview:
+                fields["operation"] = "mediaPreview"
+            case .threadDetail(let id):
+                fields["operation"] = "threadDetail"
+                fields["threadId"] = .id(id)
+            case .socketAuthorization:
+                fields["operation"] = "socketAuthorization"
+            case .members:
+                fields["operation"] = "members"
+            case .channelLogs(let id):
+                fields["operation"] = "channelLogs"
+                fields["channelId"] = .id(id)
+            }
+            return fields
+        }
+    }
+
     // The batch and per-channel waiters are owned by enrichQueue until deinit.
     private final class ThreadDetailBatch {
         var remaining: Int
@@ -475,7 +504,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                     return
                 }
                 if let logs, let path = MediaPreview.path(in: logs, for: notification, channelId: channelId) {
-                    self.fetchAuthenticatedWAPIAsync(path: path, logTag: "media preview") { [weak self] data, success in
+                    self.fetchAuthenticatedWAPIAsync(path: path, operation: .mediaPreview) { [weak self] data, success in
                         guard let self else { return }
                         let preview = success ? data.flatMap(MediaPreview.validatedImage) : nil
                         self.enrichQueue.async {
@@ -967,7 +996,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             }
             cookieLock.unlock()
             if shouldLog {
-                logger?.log("[enrich] no matching SESSION cookie found (host=\(normalizedHost), candidates=\(hosts.count))")
+                logger?.log("enrich", "sessionCookieNotFound", level: .warning, fields: ["candidateCount": .number(hosts.count)])
             }
             return nil
         }
@@ -1142,10 +1171,13 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private func startPendingThreadDetails() {
         while activeThreadDetailCount < 4, let id = pendingThreadDetails.popFirst() {
             activeThreadDetailCount += 1
-            fetchAuthenticatedWAPIAsync(path: "/messenger/v1/api/channel/\(id)", logTag: "thread detail") { [weak self] data, didSucceed in
+            fetchAuthenticatedWAPIAsync(path: "/messenger/v1/api/channel/\(id)", operation: .threadDetail(id)) { [weak self] data, didSucceed in
                 self?.enrichQueue.async { [weak self] in
                     guard let self else { return }
                     let result = didSucceed ? self.decodeThreadDetail(from: data, channelId: id) : .failed
+                    if didSucceed, case .failed = result {
+                        self.logWAPIFailure(.threadDetail(id), reason: "invalidResponse")
+                    }
                     let waiters = self.threadDetailWaiters.removeValue(forKey: id)
                     self.activeThreadDetailCount -= 1
                     waiters?.forEach { $0(id, result) }
@@ -1169,7 +1201,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 }
                 self.fetchAuthenticatedWAPIAsync(
                     path: "/messenger/v1/api/members/me?v=0.2.0",
-                    logTag: "socket authorization",
+                    operation: .socketAuthorization,
                     expectedHost: host
                 ) { [weak self] data, didSucceed in
                     guard let queue = self?.enrichQueue, didSucceed else {
@@ -1283,7 +1315,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 let queryIds = chunk.joined(separator: ",")
                 self.fetchAuthenticatedWAPIAsync(
                     path: "/v2/wapi/members?ids=\(queryIds)",
-                    logTag: "members(\(chunk.count))"
+                    operation: .members
                 ) { [weak self] data, didSucceed in
                     guard let self else { return }
                     self.enrichQueue.async { [weak self] in
@@ -1626,7 +1658,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                     }
                     self.channelLogsCache[channelId] = (logs: parsedLogs, hasPrev: hasPrev, limit: limit, fetchedAt: self.clock.now())
                 } else if didSucceed && data != nil && parsedLogs == nil {
-                    self.logger?.log("[enrich] WAPI JSON missing result.content.logs for channel \(channelId)")
+                    self.logWAPIFailure(.channelLogs(channelId), reason: "invalidResponse")
                 }
                 for waiter in waiters {
                     waiter(parsedLogs, hasPrev, resolvedSuccess)
@@ -1642,14 +1674,25 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     ) {
         fetchAuthenticatedWAPIAsync(
             path: "/messenger/v1/api/channel/\(channelId)/logs?limit=\(limit)",
-            logTag: "channel \(channelId)",
+            operation: .channelLogs(channelId),
             completion: completion
         )
     }
 
+    private func logWAPIFailure(
+        _ operation: WAPIOperation,
+        reason: LogValue,
+        statusCode: Int? = nil,
+        errorCode: Int? = nil
+    ) {
+        logger?.log("enrich", "wapiRequestFailed", level: .warning, fields: operation.failureFields(
+            reason: reason, statusCode: statusCode, errorCode: errorCode
+        ))
+    }
+
     private func fetchAuthenticatedWAPIAsync(
         path: String,
-        logTag: String,
+        operation: WAPIOperation,
         expectedHost: String? = nil,
         completion: @escaping @Sendable (_ data: Data?, _ didSucceed: Bool) -> Void
     ) {
@@ -1674,7 +1717,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             return
         }
 
-        performAuthenticatedWAPIRequestAsync(host: host, path: path, logTag: logTag, cookie: initialCookie, expectedHost: expectedHost) { [weak self] data, statusCode, didSucceed in
+        performAuthenticatedWAPIRequestAsync(host: host, path: path, operation: operation, cookie: initialCookie, expectedHost: expectedHost) { [weak self] data, statusCode, didSucceed in
             guard let self else {
                 completion(nil, false)
                 return
@@ -1695,16 +1738,22 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                     if currentSig != initialSig,
                        let freshCookie = self.readSessionCookie(forHost: retryHost),
                        freshCookie != initialCookie {
-                        self.performAuthenticatedWAPIRequestAsync(host: retryHost, path: path, logTag: logTag, cookie: freshCookie, expectedHost: expectedHost) { [weak self] retryData, retryCode, retrySucceed in
+                        self.performAuthenticatedWAPIRequestAsync(host: retryHost, path: path, operation: operation, cookie: freshCookie, expectedHost: expectedHost) { [weak self] retryData, retryCode, retrySucceed in
                             if Self.authFailureStatusCodes.contains(retryCode) {
                                 self?.invalidateCachedCookie(matching: freshCookie)
                                 self?.recordRejectedCookie(host: retryHost, cookie: freshCookie, now: self?.clock.now() ?? Date())
+                                if case .threadDetail = operation {
+                                    self?.logWAPIFailure(operation, reason: "authorizationRejected", statusCode: retryCode)
+                                }
                             }
                             completion(retryData, retrySucceed)
                         }
                     } else {
                         self.invalidateCachedCookie(matching: initialCookie)
                         self.recordRejectedCookie(host: retryHost, cookie: initialCookie, now: self.clock.now())
+                        if case .threadDetail = operation {
+                            self.logWAPIFailure(operation, reason: "authorizationRejected", statusCode: statusCode)
+                        }
                         completion(nil, false)
                     }
                 }
@@ -1717,7 +1766,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private func performAuthenticatedWAPIRequestAsync(
         host: String?,
         path: String,
-        logTag: String,
+        operation: WAPIOperation,
         cookie: String,
         expectedHost: String?,
         completion: @escaping @Sendable (_ data: Data?, _ statusCode: Int, _ didSucceed: Bool) -> Void
@@ -1764,11 +1813,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             if let error {
                 let nsErr = error as NSError
                 if !(nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled) {
-                    if expectedHost != nil {
-                        self?.logger?.log("[enrich] WAPI request error for \(logTag)")
-                    } else {
-                        self?.logger?.log("[enrich] WAPI request error for \(logTag): \(error.localizedDescription)")
-                    }
+                    self?.logWAPIFailure(operation, reason: "transport", errorCode: nsErr.domain == NSURLErrorDomain ? nsErr.code : nil)
                 }
                 finishOnce(nil, statusCode, false)
                 return
@@ -1782,7 +1827,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             }
             guard statusCode == 200, let data else {
                 if !Self.authFailureStatusCodes.contains(statusCode) {
-                    self?.logger?.log("[enrich] WAPI HTTP \(statusCode) for \(logTag)")
+                    self?.logWAPIFailure(operation, reason: "httpStatus", statusCode: statusCode)
                 }
                 finishOnce(nil, statusCode, false)
                 return
@@ -1805,7 +1850,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             state.timeoutToken = nil
             state.lock.unlock()
             activeTask?.cancel()
-            self?.logger?.log("[enrich] WAPI request timed out for \(logTag)")
+            self?.logWAPIFailure(operation, reason: "timeout")
             completion(nil, 0, false)
         }
 

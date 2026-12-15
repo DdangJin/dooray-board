@@ -349,7 +349,7 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
         stateLock.unlock()
 
         if changed {
-            logger?.log("[focus] macOS Focus state -> \(active ? "ON" : "OFF")")
+            logger?.log("focus", "stateChanged", fields: ["active": .bool(active)])
         }
         if changed || isFirstConfirmedInactive, let handler {
             if let callbackQueue {

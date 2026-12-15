@@ -205,8 +205,8 @@ struct DeepLinkAndFocusTests {
         }
     }
 
-    @Test("StatSnapshot.capture and AppLogRotator trim oversized logs at newline boundary")
-    func statSnapshotAndAppLogRotator() throws {
+    @Test("StatSnapshot and the serial writer trim oversized logs at a complete line boundary")
+    func statSnapshotAndLogRotation() throws {
         try withTempDirectory { dir in
             let logURL = dir.appendingPathComponent("dooray-board.log")
             let line = "[2026-12-03] 멀티바이트 로그 라인 테스트 ABCDEFGHIJKLMNOPQRSTUVWXYZ\n"
@@ -218,29 +218,32 @@ struct DeepLinkAndFocusTests {
             #expect(snapBefore.size > 500)
             #expect(snapBefore.inode != 0)
 
-            let logger = StubLogger()
-            AppLogRotator.rotateIfNeeded(path: logURL.path, maxBytes: 500, keepBytes: 200, logger: logger)
+            let logger = ConsoleLogger(filePath: logURL.path, maxBytes: 500, keepBytes: 200)
+            logger.flush()
 
             let snapAfter = StatSnapshot.capture(path: logURL.path)
             #expect(snapAfter.exists)
-            #expect(snapAfter.size <= 200)
+            #expect(snapAfter.size <= 500)
             let trimmed = try String(contentsOf: logURL, encoding: .utf8)
             #expect(trimmed.hasPrefix("[2026-12-03]"))
-            #expect(logger.messages.contains { $0.contains("trimmed app log") })
+            #expect(trimmed.contains("event=rotated"))
+            #expect(!trimmed.contains("\u{fffd}"))
 
             // offset == 0 must preserve first line
             let zeroOffsetURL = dir.appendingPathComponent("zero-offset.log")
             try "first-line\nsecond-line\n".write(to: zeroOffsetURL, atomically: true, encoding: .utf8)
-            AppLogRotator.rotateIfNeeded(path: zeroOffsetURL.path, maxBytes: 10, keepBytes: 1024, logger: logger)
+            ConsoleLogger(filePath: zeroOffsetURL.path, maxBytes: 10, keepBytes: 1024).flush()
             let zeroContent = try String(contentsOf: zeroOffsetURL, encoding: .utf8)
             #expect(zeroContent == "first-line\nsecond-line\n")
 
             // offset > 0 with trailing newline only (newlineIndex + 1 == tailData.count) trims to empty
             let trailingOnlyURL = dir.appendingPathComponent("trailing-nl.log")
             try "01234567890123456789\n".write(to: trailingOnlyURL, atomically: true, encoding: .utf8)
-            AppLogRotator.rotateIfNeeded(path: trailingOnlyURL.path, maxBytes: 10, keepBytes: 8, logger: logger)
-            let trailingContent = try Data(contentsOf: trailingOnlyURL)
-            #expect(trailingContent.isEmpty)
+            ConsoleLogger(filePath: trailingOnlyURL.path, maxBytes: 10, keepBytes: 8).flush()
+            let trailingContent = try String(contentsOf: trailingOnlyURL, encoding: .utf8)
+            #expect(trailingContent.split(separator: "\n").count == 1)
+            #expect(trailingContent.contains("event=rotated"))
+            #expect(!trailingContent.contains("6789"))
         }
     }
 
@@ -290,16 +293,81 @@ struct DeepLinkAndFocusTests {
         _ = adapter.isDoorayMessengerRunning()
     }
 
-    @Test("ConsoleLogger extracts bracketed OSLog categories and redacts SESSION tokens")
-    func consoleLoggerCategoryAndRedaction() {
-        #expect(ConsoleLogger.extractCategory(from: "[watcher] DB access OK") == "watcher")
-        #expect(ConsoleLogger.extractCategory(from: "  [Dooray-Log] line read") == "dooray-log")
-        #expect(ConsoleLogger.extractCategory(from: "untagged message") == "general")
+    @Test("Structured diagnostics keep correlation IDs in the local sink only and reject unsafe fields")
+    func safeEventFields() {
+        let event = LogEvent("thread-watcher", "filtered", level: .warning, fields: [
+            "threadId": .id("1234567890123456789"), "seq": .number(21), "reason": "notFollowing",
+            "title": .code("sensitive"), "memberId": .id("321"), "channelId": .id("45\nforged"),
+            "request": .code("wss://example.invalid/?token=secret"), "token": "sensitive",
+            "cookie": .code("SESSION=secret"), "state": .code("wrong\n[app] event=fake"),
+            "bad key": "forged", "event": "overwritten", "level": "debug",
+            "Authorization": "sensitive", "accessToken": "sensitive", "memberID": .number(4321),
+            "operation": .code("private.example.invalid"), "other": .id("54321"),
+        ])
+        #expect(event.message == "[thread-watcher] level=warning event=filtered reason=notFollowing seq=21 threadId=1234567890123456789")
+        #expect(event.publicMessage == "[thread-watcher] level=warning event=filtered reason=notFollowing seq=21")
+    }
 
-        let redacted = ConsoleLogger.redactSensitiveTokens("Cookie: SESSION=super-secret-value; Path=/")
-        #expect(!redacted.contains("super-secret-value"))
-        #expect(redacted.contains("SESSION=[REDACTED]"))
-        #expect(ConsoleLogger.redactSensitiveTokens("normal log line") == "normal log line")
+    @Test("Status separates server heartbeats from replies, ignores legacy lines, and does not cross launches")
+    func latestLogEvents() throws {
+        try withTempDirectory { dir in
+            let file = dir.appendingPathComponent("history.log")
+            try "[2026-01-01 12:00:00.000] [thread-socket] connected\n".write(to: file, atomically: false, encoding: .utf8)
+            #expect(ConsoleLogger.latestEvents(at: file.path).isEmpty)
+            let logger = ConsoleLogger(filePath: file.path)
+            logger.log("thread-watcher", "detected", fields: ["threadId": .id("123")])
+            logger.log("app", "started")
+            logger.log("watcher", "status", fields: ["state": "watching"])
+            logger.log("watcher", "notificationsDetected")
+            logger.log("thread-socket", "connected")
+            logger.log("thread-socket-rx", "channelLogCreate", fields: ["threadId": .id("456"), "seq": .number(10)])
+            logger.log("thread-socket", "pong", fields: ["count": .number(1)])
+            logger.flush()
+            let latest = ConsoleLogger.latestEvents(at: file.path)
+            #expect(latest["thread-watcher"] == nil)
+            #expect(latest["watcher"]?.hasSuffix("event=status state=watching") == true)
+            #expect(latest["thread-socket-rx"]?.hasSuffix("event=channelLogCreate seq=10 threadId=456") == true)
+            #expect(latest["thread-socket"]?.hasSuffix("event=pong count=1") == true)
+        }
+    }
+
+    @Test("Log rotation under load keeps the latest complete record and limits file growth")
+    func activeLogRotation() throws {
+        try withTempDirectory { dir in
+            let url = dir.appendingPathComponent("active.log")
+            let logger = ConsoleLogger(filePath: url.path, maxBytes: 1024, keepBytes: 256)
+            for i in 1...100 { logger.log("watcher", "status", fields: ["count": .number(i)]) }
+            logger.flush()
+            let contents = try String(contentsOf: url, encoding: .utf8)
+            #expect(contents.utf8.count <= 1024)
+            #expect(contents.contains("event=rotated"))
+            #expect(ConsoleLogger.latestEvents(at: url.path)["watcher"]?.hasSuffix("count=100") == true)
+        }
+    }
+
+    @Test("File logging is private, serial, flushed, and never follows a symbolic link")
+    func privateLogFile() throws {
+        try withTempDirectory { dir in
+            let file = dir.appendingPathComponent("board.log")
+            try "older\n".write(to: file, atomically: false, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+            let logger = ConsoleLogger(filePath: file.path)
+            logger.log("app", "started")
+            logger.log("thread-socket-rx", "channelLogCreate", fields: ["threadId": .id("007"), "seq": .number(3)])
+            logger.flush()
+            let text = try String(contentsOf: file, encoding: .utf8)
+            #expect(text.hasPrefix("older\n"))
+            #expect(text.split(separator: "\n").count == 3)
+            #expect(text.hasSuffix("[thread-socket-rx] level=info event=channelLogCreate seq=3 threadId=007\n"))
+            let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+            #expect(attributes[.posixPermissions] as? Int == 0o600)
+            let link = dir.appendingPathComponent("link.log")
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+            let other = ConsoleLogger(filePath: link.path)
+            other.log("app", "blocked")
+            other.flush()
+            #expect(try String(contentsOf: file, encoding: .utf8) == text)
+        }
     }
 
     @Test("AppleIntelligenceSummarizer.buildPrompt formats room title, chronological messages, and attachments")
@@ -604,7 +672,7 @@ struct DeepLinkAndFocusTests {
     @Test("Milestone 8: ConsoleLogger.flush and FocusModeWatcher FileEventMonitor detect in-place assertions update")
     func loggerFlushAndFocusFileMonitor() throws {
         let logger = ConsoleLogger()
-        logger.log("[test] buffered message")
+        logger.log("test", "buffered")
         logger.flush()
 
         try withTempDirectory { dir in

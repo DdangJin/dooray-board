@@ -47,7 +47,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             self?.handleDirectoryEvent()
         },
         onOpenFailure: { [weak self] err in
-            self?.logger?.log("[watcher] unable to open db2 dir for kqueue watch (errno=\(err)); relying on timer polling")
+            self?.logger?.log("watcher", "directoryWatchFailed", level: .warning, fields: ["errno": .number(err)])
         }
     )
     private lazy var walMonitor = FileEventMonitor(
@@ -237,7 +237,18 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
            oldAppId == newAppId {
             return
         }
-        logger?.log("[watcher] status -> \(newValue)")
+        switch newValue {
+        case .initializing:
+            logger?.log("watcher", "status", fields: ["state": "initializing"])
+        case .watching:
+            logger?.log("watcher", "status", fields: ["state": "watching"])
+        case .appNotFound:
+            logger?.log("watcher", "status", fields: ["state": "appNotFound"])
+        case .permissionDenied(let rc):
+            logger?.log("watcher", "status", level: .warning, fields: ["state": "permissionDenied", "rc": .number(rc)])
+        case .error:
+            logger?.log("watcher", "status", level: .error, fields: ["state": "error"])
+        }
         if isRunning && oldValue.isHealthy != newValue.isHealthy {
             schedulePollTimerLocked()
         }
@@ -363,7 +374,9 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             if rc == SQLITE_CANTOPEN || rc == SQLITE_PERM || rc == SQLITE_AUTH {
                 setStatus(.permissionDenied(rc: rc))
             } else if rc == SQLITE_BUSY || rc == SQLITE_LOCKED {
-                logger?.log("[watcher] SQLite open busy/locked (rc=\(rc)), scheduling short retry")
+                if busyRetryCount == 0 {
+                    logger?.log("watcher", "databaseBusy", level: .debug, fields: ["operation": "open", "rc": .number(rc)])
+                }
                 scheduleBusyRetryLocked()
             } else {
                 setStatus(.error("SQLite open rc=\(rc)"))
@@ -385,7 +398,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         let inodeChanged = lastDbInode != 0 && sig.db.inode != lastDbInode
         if inodeChanged {
             walMonitor.reset()
-            logger?.log("[watcher] DB inode changed (\(lastDbInode) -> \(sig.db.inode))")
+            logger?.log("watcher", "databaseReplaced")
         }
         lastDbInode = sig.db.inode
         if inodeChanged || (appId != nil && appId != resolvedAppId) {
@@ -423,7 +436,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
                     _latestNotification = recent.first
                     statusLock.unlock()
                     lastSeenRecId = maxId
-                    logger?.log("[watcher] DB access OK: app_id=\(resolvedAppId), initial lastSeenRecId=\(maxId)")
+                    logger?.log("watcher", "databaseSeeded", fields: ["lastRecId": .number(maxId)])
                 case .failure(let err):
                     handleSQLiteError(err)
                     return
@@ -437,7 +450,9 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         }
 
         if maxId < lastSeenRecId {
-            logger?.log("[watcher] DB rec_id decreased (\(maxId) < \(lastSeenRecId)), resetting cursor")
+            logger?.log("watcher", "cursorReset", level: .warning, fields: [
+                "previousRecId": .number(lastSeenRecId), "lastRecId": .number(maxId),
+            ])
             lastSeenRecId = maxId
         }
 
@@ -449,7 +464,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
                 lastSeenRecId = result.highestRecId
                 setStatus(.watching(appId: resolvedAppId, lastRecId: lastSeenRecId))
                 if !result.items.isEmpty {
-                    logger?.log("[watcher] detected \(result.items.count) new Dooray notification(s)")
+                    logger?.log("watcher", "notificationsDetected", level: .debug, fields: ["count": .number(result.items.count)])
                     recordRecentNotifications(result.items)
                     emit(.notifications(result.items))
                 }
@@ -476,7 +491,9 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             if rc == SQLITE_CANTOPEN || rc == SQLITE_PERM || rc == SQLITE_AUTH {
                 setStatus(.permissionDenied(rc: rc))
             } else if rc == SQLITE_BUSY || rc == SQLITE_LOCKED {
-                logger?.log("[watcher] SQLite busy/locked (rc=\(rc)), scheduling short retry")
+                if busyRetryCount == 0 {
+                    logger?.log("watcher", "databaseBusy", level: .debug, fields: ["operation": "query", "rc": .number(rc)])
+                }
                 scheduleBusyRetryLocked()
             } else {
                 setStatus(.error("SQLite rc=\(rc): \(msg)"))
@@ -654,7 +671,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             }
             return notificationFactory(recId, title, subtitle, body, deliveredDate)
         } catch {
-            logger?.log("[watcher] plist parse failed for rec_id=\(recId): \(error)")
+            logger?.log("watcher", "notificationParseFailed", level: .warning, fields: ["recId": .number(recId)])
             return nil
         }
     }

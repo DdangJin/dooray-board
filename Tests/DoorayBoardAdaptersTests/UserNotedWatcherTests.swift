@@ -431,7 +431,10 @@ struct UserNotedWatcherTests {
                 insertTestRecord(db, recId: 1, appId: 1, deliveredDate: now, data: makeNotifPlist(title: "방1", subtitle: "", body: "김개발: 첫 알림"))
             }
 
-            let watcher = UserNotedWatcher(dbDirPath: dir.path, clock: clock, scheduler: scheduler, callbackQueue: nil)
+            let logger = StubLogger()
+            let watcher = UserNotedWatcher(
+                dbDirPath: dir.path, clock: clock, scheduler: scheduler, logger: logger, callbackQueue: nil
+            )
             let statuses = LockedArray<WatcherStatus>()
             watcher.onEvent = { event in
                 if case .statusChanged(let s) = event {
@@ -448,6 +451,9 @@ struct UserNotedWatcherTests {
             watcher.pollOnceForTesting(force: true)
             #expect(statuses.count == 1)
             #expect(watcher.currentStatus == .watching(appId: 1, lastRecId: 2))
+            #expect(logger.messages.filter { $0.contains("event=status ") } == [
+                "[watcher] level=info event=status state=watching",
+            ])
         }
     }
 

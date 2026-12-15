@@ -108,7 +108,7 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
             guard receiver == nil else { return }
             receiver = receive
             retrySeconds = 1
-            logger?.log("[thread-socket] connecting")
+            logger?.log("thread-socket", "connecting")
             authorize(after: .zero)
         }
     }
@@ -116,7 +116,7 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
     func stop() {
         onQueue {
             guard receiver != nil else { return }
-            logger?.log("[thread-socket] stopped")
+            logger?.log("thread-socket", "stopped")
             receiver = nil
             generation &+= 1
             pendingAuthorization?.cancel()
@@ -184,7 +184,7 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
     private func markConnected(token: UInt64) {
         guard token == generation, let connection, !connection.opened else { return }
         connection.opened = true
-        logger?.log("[thread-socket] connected")
+        logger?.log("thread-socket", "connected")
         connection.heartbeat.schedule(deadline: .now() + .seconds(10), repeating: .seconds(10))
         receiver?(.connected(memberId: connection.memberId))
     }
@@ -225,7 +225,7 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
             connection.awaitingPong = false
             connection.pongCount += 1
             if connection.pongCount % 6 == 1 {
-                logger?.log("[thread-socket] pong count=\(connection.pongCount)")
+                logger?.log("thread-socket", "pong", fields: ["count": .number(connection.pongCount)])
             }
             // Reset only after the server has shown the connection is healthy.
             retrySeconds = 1
@@ -248,14 +248,15 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
     }
 
     private func retry(reason: Failure, status: Int? = nil) {
-        let http = status.map { " http=\($0)" } ?? ""
-        logger?.log("[thread-socket] disconnected reason=\(reason.rawValue)\(http) retry=\(retrySeconds)s")
+        logger?.log("thread-socket", "disconnected", level: .warning, fields: [
+            "reason": .code(reason.rawValue), "http": .number(status), "retrySeconds": .number(retrySeconds),
+        ])
         let delay = Duration.seconds(retrySeconds)
         retrySeconds = min(retrySeconds * 2, 60)
         authorize(after: delay)
     }
 
-    private enum Inbound: String {
+    private enum Inbound {
         case channelLogCreate, channelCreate, threadChannelMemberJoin, threadChannelMemberLeave, channelMemberReadSeqUpdate
 
         init?(normalized: String) {
@@ -296,8 +297,27 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
         } else {
             return (false, [])
         }
-        if !events.isEmpty {
-            logger?.log("[thread-socket-rx] event=\(inbound.rawValue) count=\(events.count)")
+        if let logger {
+            for event in events {
+                switch event {
+                case .changed(let id, let seq):
+                    let name: StaticString
+                    switch inbound {
+                    case .channelCreate: name = "channelCreate"
+                    case .threadChannelMemberJoin: name = "threadChannelMemberJoin"
+                    default: name = "channelLogCreate"
+                    }
+                    logger.log("thread-socket-rx", name, fields: ["threadId": .id(id), "seq": .number(seq)])
+                case .unfollowed(let id):
+                    logger.log("thread-socket-rx", "threadChannelMemberLeave", fields: ["threadId": .id(id)])
+                case .read(let id, let seq):
+                    // Read receipts also arrive for ordinary rooms. Only the watcher knows confirmed thread IDs.
+                    logger.log("thread-socket-rx", "channelMemberReadSeqUpdate", fields: [
+                        "channelId": .id(id), "readSeq": .number(seq),
+                    ])
+                case .connected, .disconnected: break
+                }
+            }
         }
         return (false, events)
     }

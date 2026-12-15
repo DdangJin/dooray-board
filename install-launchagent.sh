@@ -9,7 +9,6 @@ fi
 LABEL="io.github.ddangjin.dooray-board"
 PLIST_PATH="$HOME/Library/LaunchAgents/${LABEL}.plist"
 APP_BIN="/Applications/DoorayBoard.app/Contents/MacOS/DoorayBoard"
-LOG_PATH="$HOME/Library/Logs/dooray-board.log"
 UID_NUM="$(id -u)"
 
 if [[ ! -x "$APP_BIN" ]]; then
@@ -40,10 +39,6 @@ cat > "$PLIST_PATH" <<EOF
     <string>Interactive</string>
     <key>LimitLoadToSessionType</key>
     <string>Aqua</string>
-    <key>StandardOutPath</key>
-    <string>${LOG_PATH}</string>
-    <key>StandardErrorPath</key>
-    <string>${LOG_PATH}</string>
 </dict>
 </plist>
 EOF

@@ -105,7 +105,7 @@ public final class GlobalHotKeyManager: @unchecked Sendable, HotKeyPort {
         )
         guard installStatus == noErr else {
             Unmanaged.passUnretained(box).release()
-            logger?.log("[hotkey] failed to install Carbon event handler: \(installStatus)")
+            logger?.log("hotkey", "handlerInstallFailed", level: .error, fields: ["status": .number(installStatus)])
             return
         }
 
@@ -137,19 +137,23 @@ public final class GlobalHotKeyManager: @unchecked Sendable, HotKeyPort {
             if status == noErr, let ref {
                 registeredRefs.append(ref)
             } else {
-                logger?.log("[hotkey] could not register hotkey id=\(entry.id) (status=\(status))")
+                logger?.log("hotkey", "registrationFailed", level: .warning, fields: [
+                    "hotkeyId": .number(entry.id), "status": .number(status),
+                ])
             }
         }
         if registeredRefs.isEmpty {
             unregisterAll()
-            logger?.log("[hotkey] no global hotkeys could be registered; removed handler")
+            logger?.log("hotkey", "noHotkeysRegistered", level: .warning)
             return
         }
 
         lock.lock()
         hotKeyRefs = registeredRefs
         lock.unlock()
-        logger?.log("[hotkey] registered \(registeredRefs.count)/\(mappings.count) global hotkeys (Ctrl+Opt+Cmd+B/P/C/Z/O)")
+        logger?.log("hotkey", "registered", fields: [
+            "count": .number(registeredRefs.count), "requestedCount": .number(mappings.count),
+        ])
     }
 
     public func unregisterAll() {

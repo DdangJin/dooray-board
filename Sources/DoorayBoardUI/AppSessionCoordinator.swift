@@ -67,6 +67,7 @@ public final class AppSessionCoordinator {
         self.hotKeyManager = hotKeyManager
         self.engine = engine
         self.overlayCoordinator = overlayCoordinator
+        overlayCoordinator.logger = logger
         self.lastEffectivePauseState = settingsStore.load().isEffectivelyPaused(at: clock.now(), calendar: calendar.calendar)
     }
 
@@ -433,7 +434,7 @@ public final class AppSessionCoordinator {
         if lastFocusActiveLogState != isActive {
             lastFocusActiveLogState = isActive
             let syncEnabled = settingsStore.load().syncWithMacOSFocus
-            logger?.log("[app] macOS Focus active=\(isActive) (sync=\(syncEnabled))")
+            logger?.log("app", "focusChanged", fields: ["active": .bool(isActive), "syncEnabled": .bool(syncEnabled)])
         }
         handlePauseStateTransition()
     }
@@ -538,7 +539,7 @@ public final class AppSessionCoordinator {
                 applyEffects(engine.refreshSummariesForSettingsChange())
             }
         }
-        logger?.log("[app] low power mode = \(isLowPower)")
+        logger?.log("app", "lowPowerModeChanged", fields: ["enabled": .bool(isLowPower)])
     }
 
     public func handleThermalStateChanged() {
@@ -548,10 +549,13 @@ public final class AppSessionCoordinator {
         guard thermal == .nominal || thermal == .fair else { return }
         prewarmSummarizerIfEligible()
         let settings = settingsStore.load()
-        if settings.enableOnDeviceSummary && settings.displayMode == .dedicatedBoard {
+        let shouldRefreshSummaries = settings.enableOnDeviceSummary && settings.displayMode == .dedicatedBoard
+        if shouldRefreshSummaries {
             applyEffects(engine.refreshSummariesForSettingsChange())
         }
-        logger?.log("[app] thermal state cooled to \(thermal.rawValue); refreshed summaries")
+        logger?.log("app", "thermalStateRecovered", fields: [
+            "state": .number(thermal.rawValue), "summariesRefreshed": .bool(shouldRefreshSummaries),
+        ])
     }
 
     public func nextMaintenanceWakeDelay(now: Date? = nil) -> TimeInterval {
@@ -580,7 +584,7 @@ public final class AppSessionCoordinator {
         threadReplyWatcher?.purgeCachesOnMemoryPressure(critical: critical)
         summarizer?.purgeCachesOnMemoryPressure(critical: critical)
         engine.purgeCachesOnMemoryPressure(critical: critical)
-        logger?.log("[app] memory pressure handled (critical=\(critical))")
+        logger?.log("app", "memoryPressureHandled", level: .warning, fields: ["critical": .bool(critical)])
     }
 
     public func handleAutoExpireTick() {
@@ -632,7 +636,7 @@ public final class AppSessionCoordinator {
         onStatusIconNeedsUpdate?()
         overlayCoordinator.refreshPauseState()
         if expiredAny {
-            logger?.log("[app] pause/snooze timer transitioned (paused=\(effectivePaused))")
+            logger?.log("app", "pauseTimerExpired", fields: ["paused": .bool(effectivePaused)])
         }
     }
 
@@ -729,28 +733,28 @@ public final class AppSessionCoordinator {
         let nextHidden = !current.isBoardHidden
         applyEffects(engine.setBoardHidden(nextHidden))
         onStatusIconNeedsUpdate?()
-        logger?.log("[app] isBoardHidden = \(nextHidden)")
+        logger?.log("app", "boardHiddenChanged", fields: ["hidden": .bool(nextHidden)])
     }
 
     public func togglePrivacyMode() {
         let updated = settingsStore.update { $0.privacyModeEnabled.toggle() }
         overlayCoordinator.refreshAppearance()
         onStatusIconNeedsUpdate?()
-        logger?.log("[app] privacyModeEnabled = \(updated.privacyModeEnabled)")
+        logger?.log("app", "privacyModeChanged", fields: ["enabled": .bool(updated.privacyModeEnabled)])
     }
 
     public func toggleVIPRoom(title: String) {
         applyEffects(engine.toggleVIPChannel(title: title))
         overlayCoordinator.refreshAppearance()
         onStatusIconNeedsUpdate?()
-        logger?.log("[app] toggled VIP channel: \(title)")
+        logger?.log("app", "vipRoomToggled")
     }
 
     public func toggleDimStandbyMode() {
         let updated = settingsStore.update { $0.dimStandbyMode.toggle() }
         overlayCoordinator.refreshAppearance()
         onStatusIconNeedsUpdate?()
-        logger?.log("[app] dimStandbyMode = \(updated.dimStandbyMode)")
+        logger?.log("app", "dimStandbyModeChanged", fields: ["enabled": .bool(updated.dimStandbyMode)])
     }
 
     public func toggleSyncWithMacOSFocus() {
@@ -765,14 +769,14 @@ public final class AppSessionCoordinator {
             focusWatcher.checkNow()
         }
         handlePauseStateTransition()
-        logger?.log("[app] syncWithMacOSFocus = \(updated.syncWithMacOSFocus)")
+        logger?.log("app", "focusSyncChanged", fields: ["enabled": .bool(updated.syncWithMacOSFocus)])
     }
 
     public func toggleHideFromScreenSharing() {
         let updated = settingsStore.update { $0.hideFromScreenSharing.toggle() }
         overlayCoordinator.refreshSharingType()
         onStatusIconNeedsUpdate?()
-        logger?.log("[app] hideFromScreenSharing = \(updated.hideFromScreenSharing)")
+        logger?.log("app", "hideFromScreenSharingChanged", fields: ["enabled": .bool(updated.hideFromScreenSharing)])
     }
 
     public func toggleEnableGlobalHotKeys() {
@@ -783,14 +787,14 @@ public final class AppSessionCoordinator {
             hotKeyManager.unregisterAll()
         }
         onStatusIconNeedsUpdate?()
-        logger?.log("[app] enableGlobalHotKeys = \(updated.enableGlobalHotKeys)")
+        logger?.log("app", "globalHotKeysChanged", fields: ["enabled": .bool(updated.enableGlobalHotKeys)])
     }
 
     public func toggleUseDeepLinkOnCardClick() {
         let updated = settingsStore.update { $0.useDeepLinkOnCardClick.toggle() }
         overlayCoordinator.refreshAppearance()
         onStatusIconNeedsUpdate?()
-        logger?.log("[app] useDeepLinkOnCardClick = \(updated.useDeepLinkOnCardClick)")
+        logger?.log("app", "deepLinkOnCardClickChanged", fields: ["enabled": .bool(updated.useDeepLinkOnCardClick)])
     }
 
     public func prewarmSummarizerIfEligible() {
@@ -811,7 +815,7 @@ public final class AppSessionCoordinator {
         }
         applyEffects(engine.refreshSummariesForSettingsChange())
         onStatusIconNeedsUpdate?()
-        logger?.log("[app] enableOnDeviceSummary = \(updated.enableOnDeviceSummary)")
+        logger?.log("app", "onDeviceSummaryChanged", fields: ["enabled": .bool(updated.enableOnDeviceSummary)])
     }
 
     public func loginItemMenuState() -> LoginItemMenuState? {
@@ -826,6 +830,7 @@ public final class AppSessionCoordinator {
     @discardableResult
     public func toggleLaunchAtLogin() -> LoginItemToggleResult {
         guard let mgr = loginItemManager else {
+            logger?.log("app", "launchAtLoginFailed", level: .error, fields: ["reason": "managerUnavailable"])
             return .failed("로그인 항목 관리자를 사용할 수 없습니다.")
         }
         switch mgr.status {
@@ -833,39 +838,51 @@ public final class AppSessionCoordinator {
             do {
                 try mgr.unregister()
                 let next = mgr.status
-                logger?.log("[app] launchAtLogin unregistered -> \(next.rawValue)")
+                logger?.log("app", "launchAtLoginUnregistered", fields: ["status": .code(next.rawValue)])
                 return .updated(next)
             } catch {
-                logger?.log("[app] launchAtLogin unregister failed: \(error.localizedDescription)")
+                logger?.log("app", "launchAtLoginUnregisterFailed", level: .error, fields: ["code": .number((error as NSError).code)])
                 return .failed(error.localizedDescription)
             }
         case .requiresApproval:
             mgr.openSystemSettingsLoginItems()
-            logger?.log("[app] launchAtLogin requires approval; opened System Settings")
+            logger?.log("app", "launchAtLoginApprovalRequested")
             return .requiresApproval
         case .notRegistered, .notFound:
             let location = mgr.locationState
             guard location.isEligible else {
-                logger?.log("[app] launchAtLogin blocked by bundle location: \(location)")
+                logger?.log("app", "launchAtLoginBlocked", level: .warning, fields: [
+                    "reason": Self.loginItemLocationCode(location),
+                ])
                 return .blockedByLocation(location)
             }
             if let legacyPath = mgr.legacyLaunchAgentPath {
-                logger?.log("[app] launchAtLogin skipped; legacy LaunchAgent active at \(legacyPath)")
+                logger?.log("app", "launchAtLoginBlocked", level: .warning, fields: ["reason": "legacyLaunchAgent"])
                 return .legacyLaunchAgentActive(plistPath: legacyPath)
             }
             do {
                 try mgr.register()
                 let next = mgr.status
-                logger?.log("[app] launchAtLogin registered -> \(next.rawValue)")
+                logger?.log("app", "launchAtLoginRegistered", fields: ["status": .code(next.rawValue)])
                 if next == .requiresApproval {
                     mgr.openSystemSettingsLoginItems()
                     return .requiresApproval
                 }
                 return .updated(next)
             } catch {
-                logger?.log("[app] launchAtLogin register failed: \(error.localizedDescription)")
+                logger?.log("app", "launchAtLoginRegisterFailed", level: .error, fields: ["code": .number((error as NSError).code)])
                 return .failed(error.localizedDescription)
             }
+        }
+    }
+
+    private static func loginItemLocationCode(_ location: LoginItemLocationState) -> LogValue {
+        switch location {
+        case .eligible: "eligible"
+        case .translocated: "translocated"
+        case .mountedVolume: "mountedVolume"
+        case .outsideApplications: "outsideApplications"
+        case .notAppBundle: "notAppBundle"
         }
     }
 
@@ -874,9 +891,9 @@ public final class AppSessionCoordinator {
         unhideBoardIfNeeded()
         let (title, effects) = engine.restoreLastDismissed()
         applyEffects(effects)
-        if let title {
+        if title != nil {
             onStatusIconNeedsUpdate?()
-            logger?.log("[app] restored last dismissed card '\(title)'")
+            logger?.log("app", "dismissedCardRestored", fields: ["source": "lastDismissed"])
         }
     }
 
@@ -884,9 +901,9 @@ public final class AppSessionCoordinator {
         unhideBoardIfNeeded()
         let (title, effects) = engine.restoreDismissed(cardId: cardId)
         applyEffects(effects)
-        if let title {
+        if title != nil {
             onStatusIconNeedsUpdate?()
-            logger?.log("[app] restored dismissed card '\(title)'")
+            logger?.log("app", "dismissedCardRestored", fields: ["source": "selection"])
         }
     }
 
@@ -911,7 +928,7 @@ public final class AppSessionCoordinator {
         }
         onStatusIconNeedsUpdate?()
         if count > 0 {
-            logger?.log("[app] opened paused catch-up arrivals (\(count))")
+            logger?.log("app", "pausedArrivalsOpened", fields: ["count": .number(count)])
         }
     }
 
@@ -931,7 +948,7 @@ public final class AppSessionCoordinator {
             settings.quietHoursOverrideUntil = nil
         }
         handlePauseStateTransition()
-        logger?.log("[app] quietHours = \(opt.rawValue)")
+        logger?.log("app", "quietHoursChanged", fields: ["mode": .code(opt.rawValue)])
     }
 
     public func updateCustomQuietHours(startMinute: Int, endMinute: Int, weekdaysOnly: Bool) {
@@ -946,7 +963,9 @@ public final class AppSessionCoordinator {
             }
         }
         handlePauseStateTransition()
-        logger?.log("[app] customQuietHours = \(clampedStart)-\(clampedEnd) weekdaysOnly=\(weekdaysOnly)")
+        logger?.log("app", "customQuietHoursChanged", fields: [
+            "startMinute": .number(clampedStart), "endMinute": .number(clampedEnd), "weekdaysOnly": .bool(weekdaysOnly),
+        ])
     }
 
     public func togglePause() {
@@ -961,7 +980,7 @@ public final class AppSessionCoordinator {
             }
         }
         handlePauseStateTransition()
-        logger?.log("[app] isPaused = \(updated.isEffectivelyPaused(at: now, calendar: cal))")
+        logger?.log("app", "pauseChanged", fields: ["paused": .bool(updated.isEffectivelyPaused(at: now, calendar: cal))])
     }
 
     public func resumePause() {
@@ -971,7 +990,7 @@ public final class AppSessionCoordinator {
             settings.resumeFromPause(at: now, calendar: cal)
         }
         handlePauseStateTransition()
-        logger?.log("[app] resumed from pause")
+        logger?.log("app", "pauseResumed")
     }
 
     public func toggleManualPause() {
@@ -984,7 +1003,7 @@ public final class AppSessionCoordinator {
             }
         }
         handlePauseStateTransition()
-        logger?.log("[app] manual pause toggled (isPaused=\(updated.isPaused))")
+        logger?.log("app", "manualPauseChanged", fields: ["paused": .bool(updated.isPaused)])
     }
 
     public func snooze(minutes: Int) {
@@ -995,7 +1014,7 @@ public final class AppSessionCoordinator {
             settings.pausedUntil = now.addingTimeInterval(TimeInterval(minutes * 60))
         }
         handlePauseStateTransition()
-        logger?.log("[app] snoozed for \(minutes) minute(s)")
+        logger?.log("app", "pauseSnoozed", fields: ["minutes": .number(minutes)])
     }
 
     public func pause(minutes: Int) {
@@ -1005,7 +1024,7 @@ public final class AppSessionCoordinator {
                 settings.pausedUntil = nil
             }
             handlePauseStateTransition()
-            logger?.log("[app] manual pause enabled via header pause menu")
+            logger?.log("app", "manualPauseChanged", fields: ["paused": .bool(true)])
             return
         }
         if minutes == 1440 {
@@ -1018,7 +1037,7 @@ public final class AppSessionCoordinator {
                 settings.pausedUntil = midnight
             }
             handlePauseStateTransition()
-            logger?.log("[app] paused for today until \(midnight)")
+            logger?.log("app", "pausedUntilTomorrow")
             return
         }
         snooze(minutes: minutes)
@@ -1026,21 +1045,21 @@ public final class AppSessionCoordinator {
 
     public func togglePlaySoundOnHighPriority() {
         let updated = settingsStore.update { $0.playSoundOnHighPriority.toggle() }
-        logger?.log("[app] playSoundOnHighPriority = \(updated.playSoundOnHighPriority)")
+        logger?.log("app", "highPrioritySoundChanged", fields: ["enabled": .bool(updated.playSoundOnHighPriority)])
     }
 
     public func selectAutoExpire(_ opt: AutoExpireOption) {
         settingsStore.update { $0.autoExpireOption = opt }
         applyEffects(engine.pruneExpiredNotifications())
         onMaintenanceScheduleNeedsUpdate?()
-        logger?.log("[app] autoExpireMinutes = \(opt.rawValue)")
+        logger?.log("app", "autoExpireChanged", fields: ["minutes": .number(opt.rawValue)])
     }
 
     public func toggleKeepHighPriorityOnAutoExpire() {
         let updated = settingsStore.update { $0.keepHighPriorityOnAutoExpire.toggle() }
         applyEffects(engine.pruneExpiredNotifications())
         onMaintenanceScheduleNeedsUpdate?()
-        logger?.log("[app] keepHighPriorityOnAutoExpire = \(updated.keepHighPriorityOnAutoExpire)")
+        logger?.log("app", "keepHighPriorityOnAutoExpireChanged", fields: ["enabled": .bool(updated.keepHighPriorityOnAutoExpire)])
     }
 
     public func selectFontScalePercent(_ percent: Int) {
@@ -1049,25 +1068,25 @@ public final class AppSessionCoordinator {
         settingsStore.update { $0.fontScalePercent = normalized }
         overlayCoordinator.refreshAppearance()
         onStatusIconNeedsUpdate?()
-        logger?.log("[app] fontScalePercent = \(normalized)")
+        logger?.log("app", "fontScaleChanged", fields: ["percent": .number(normalized)])
     }
 
     public func selectBackdropOpacity(_ opt: BackdropOpacityOption) {
         settingsStore.update { $0.backdropOpacity = opt }
         overlayCoordinator.refreshAppearance()
-        logger?.log("[app] backdropOpacity = \(opt.rawValue)")
+        logger?.log("app", "backdropOpacityChanged", fields: ["mode": .code(opt.rawValue)])
     }
 
     public func selectFilterMode(_ mode: FilterMode) {
         settingsStore.update { $0.filterMode = mode }
         applyEffects(engine.applyFilterChanges())
-        logger?.log("[app] filterMode = \(mode.rawValue)")
+        logger?.log("app", "filterModeChanged", fields: ["mode": .code(mode.rawValue)])
     }
 
     public func resetFilterToAll() {
         settingsStore.update { $0.filterMode = .priorityAll }
         applyEffects(engine.applyFilterChanges())
-        logger?.log("[app] filterMode = priorityAll (via board pill)")
+        logger?.log("app", "filterModeChanged", fields: ["mode": "priorityAll", "source": "boardPill"])
     }
 
     public func cycleFilterMode() {
@@ -1086,21 +1105,21 @@ public final class AppSessionCoordinator {
         let updated = settingsStore.update { $0.includeChannelMention.toggle() }
         applyEffects(engine.reclassifyAll())
         overlayCoordinator.refreshAppearance()
-        logger?.log("[app] includeChannelMention = \(updated.includeChannelMention)")
+        logger?.log("app", "channelMentionChanged", fields: ["enabled": .bool(updated.includeChannelMention)])
     }
 
     public func updateMentionKeywords(_ keywords: [String]) {
         settingsStore.update { $0.mentionKeywords = keywords }
         applyEffects(engine.reclassifyAll())
         overlayCoordinator.refreshAppearance()
-        logger?.log("[app] updated mentionKeywords count=\(keywords.count)")
+        logger?.log("app", "mentionKeywordsUpdated", fields: ["count": .number(keywords.count)])
     }
 
     public func updateMutedKeywords(_ keywords: [String]) {
         settingsStore.update { $0.mutedKeywords = keywords }
         applyEffects(engine.applyFilterChanges())
         onStatusIconNeedsUpdate?()
-        logger?.log("[app] updated mutedKeywords count=\(keywords.count)")
+        logger?.log("app", "mutedKeywordsUpdated", fields: ["count": .number(keywords.count)])
     }
 
     public func selectAlertSound(_ soundName: String) {
@@ -1108,7 +1127,7 @@ public final class AppSessionCoordinator {
         let resolved = trimmed.isEmpty ? "Glass" : trimmed
         settingsStore.update { $0.alertSoundName = resolved }
         workspace.playHighPrioritySound(named: resolved)
-        logger?.log("[app] alertSoundName = \(resolved)")
+        logger?.log("app", "alertSoundChanged", fields: ["usesDefault": .bool(resolved == "Glass")])
     }
 
     public func muteRoom(title: String) {
@@ -1139,45 +1158,45 @@ public final class AppSessionCoordinator {
         settingsStore.update { _ = $0.hiddenChannelTitles.remove(title) }
         overlayCoordinator.relayoutIfNeeded()
         onStatusIconNeedsUpdate?()
-        logger?.log("[app] unmuted room '\(title)'")
+        logger?.log("app", "roomUnmuted")
     }
 
     public func undoMuteRoom(title: String) {
         applyEffects(engine.undoMuteChannel(title: title))
         overlayCoordinator.relayoutIfNeeded()
         onStatusIconNeedsUpdate?()
-        logger?.log("[app] undid mute for room '\(title)'")
+        logger?.log("app", "roomMuteUndone", fields: ["temporary": .bool(false)])
     }
 
     public func undoTemporaryMuteRoom(title: String) {
         applyEffects(engine.undoTemporaryMuteChannel(title: title))
         overlayCoordinator.relayoutIfNeeded()
         onStatusIconNeedsUpdate?()
-        logger?.log("[app] undid temporary mute for room '\(title)'")
+        logger?.log("app", "roomMuteUndone", fields: ["temporary": .bool(true)])
     }
 
     public func selectDisplayMode(_ mode: DisplayMode) {
         applyEffects(engine.setDisplayMode(mode))
         onStatusIconNeedsUpdate?()
-        logger?.log("[app] displayStyle = \(mode.rawValue)")
+        logger?.log("app", "displayModeChanged", fields: ["mode": .code(mode.rawValue)])
     }
 
     public func switchDisplayMode() {
         applyEffects(engine.switchDisplayMode())
         onStatusIconNeedsUpdate?()
-        logger?.log("[app] switched displayStyle = \(settingsStore.load().displayMode.rawValue)")
+        logger?.log("app", "displayModeChanged", fields: ["mode": .code(settingsStore.load().displayMode.rawValue)])
     }
 
     public func selectDuration(_ sec: Double) {
         settingsStore.update { $0.toastDuration = sec }
         overlayCoordinator.refreshAppearance()
-        logger?.log("[app] toastDuration = \(sec)s")
+        logger?.log("app", "bannerDurationChanged", fields: ["milliseconds": .number(Int64(exactly: (sec * 1000).rounded()))])
     }
 
     public func selectPosition(_ pos: BannerPosition) {
         settingsStore.update { $0.bannerPosition = pos }
         overlayCoordinator.refreshAppearance()
-        logger?.log("[app] toastPosition = \(pos.rawValue)")
+        logger?.log("app", "bannerPositionChanged", fields: ["position": .code(pos.rawValue)])
     }
 
     public func selectBoardPlacement(_ placement: BoardPlacement) {
@@ -1185,14 +1204,14 @@ public final class AppSessionCoordinator {
         unhideBoardIfNeeded()
         overlayCoordinator.relayoutIfNeeded()
         onStatusIconNeedsUpdate?()
-        logger?.log("[app] boardPlacement = \(placement.rawValue)")
+        logger?.log("app", "boardPlacementChanged", fields: ["placement": .code(placement.rawValue)])
     }
 
     public func toggleBoardWindowAlwaysOnTop() {
         let updated = settingsStore.update { $0.boardWindowAlwaysOnTop.toggle() }
         overlayCoordinator.relayoutIfNeeded()
         onStatusIconNeedsUpdate?()
-        logger?.log("[app] boardWindowAlwaysOnTop = \(updated.boardWindowAlwaysOnTop)")
+        logger?.log("app", "boardWindowAlwaysOnTopChanged", fields: ["enabled": .bool(updated.boardWindowAlwaysOnTop)])
     }
 
     /// Window-mode recovery: recenters the board at the default size on the target display and saves it.
@@ -1202,13 +1221,13 @@ public final class AppSessionCoordinator {
         }
         overlayCoordinator.resetBoardWindowFrame()
         onStatusIconNeedsUpdate?()
-        logger?.log("[app] board window frame reset")
+        logger?.log("app", "boardWindowFrameReset")
     }
 
     /// Accessible window-mode resize step («창 크게» / «창 작게»); the new frame is saved.
     public func stepResizeBoardWindow(grow: Bool) {
         overlayCoordinator.stepResizeBoardWindow(grow: grow)
-        logger?.log("[app] board window step resize (\(grow ? "grow" : "shrink"))")
+        logger?.log("app", "boardWindowResized", fields: ["direction": grow ? "grow" : "shrink"])
     }
 
     /// Saves the window-mode frame; when the user dragged the board onto another monitor, that monitor
@@ -1225,7 +1244,7 @@ public final class AppSessionCoordinator {
         guard let movedToDisplay else { return }
         overlayCoordinator.relayoutIfNeeded()
         onStatusIconNeedsUpdate?()
-        logger?.log("[app] board window moved; targetDisplayName = \(movedToDisplay.name) (id=\(movedToDisplay.displayId))")
+        logger?.log("app", "boardWindowMoved", fields: ["displayId": .number(movedToDisplay.displayId)])
     }
 
     public func applyDisplaySelection(_ name: String, displayId: UInt32? = nil) {
@@ -1238,10 +1257,22 @@ public final class AppSessionCoordinator {
         }
         overlayCoordinator.relayoutIfNeeded()
         onStatusIconNeedsUpdate?()
-        logger?.log("[app] targetDisplayName = \(trimmed) (id=\(displayId.map(String.init) ?? "none"))")
+        logger?.log("app", "targetDisplayChanged", fields: ["displayId": .number(displayId)])
     }
 
     // MARK: - Hybrid Updater (Default A: Notification + Link / Optional B: In-App Replace)
+
+    private static func updateErrorCode(_ error: AppUpdateError) -> LogValue {
+        switch error {
+        case .network: "network"
+        case .invalidResponse: "invalidResponse"
+        case .missingAsset: "missingAsset"
+        case .checksumMismatch: "checksumMismatch"
+        case .invalidSignature: "invalidSignature"
+        case .notEligibleBundlePath: "notEligibleBundlePath"
+        case .installFailed: "installFailed"
+        }
+    }
 
     private func setUpdateStatus(_ status: AppUpdateStatus) {
         updateStatus = status
@@ -1254,6 +1285,9 @@ public final class AppSessionCoordinator {
     ) {
         guard let updater else {
             let status = AppUpdateStatus.failed("업데이트 확인기를 사용할 수 없습니다.")
+            if userInitiated {
+                logger?.log("updater", "checkFailed", level: .warning, fields: ["reason": "updaterUnavailable"])
+            }
             setUpdateStatus(status)
             completion?(status)
             return
@@ -1278,16 +1312,16 @@ public final class AppSessionCoordinator {
                     switch result {
                     case .success(let release?):
                         nextStatus = .updateAvailable(release)
-                        self.logger?.log("[updater] new release available: v\(release.version)")
+                        self.logger?.log("updater", "releaseAvailable")
                     case .success(nil):
                         nextStatus = .upToDate(checkedVersion: currentVer)
                         if userInitiated {
-                            self.logger?.log("[updater] already up to date (v\(currentVer))")
+                            self.logger?.log("updater", "upToDate")
                         }
                     case .failure(let error):
                         nextStatus = .failed(error.userMessage)
                         if userInitiated {
-                            self.logger?.log("[updater] check error: \(error.userMessage)")
+                            self.logger?.log("updater", "checkFailed", level: .warning, fields: ["reason": Self.updateErrorCode(error)])
                         }
                     }
                     self.setUpdateStatus(nextStatus)
@@ -1299,8 +1333,9 @@ public final class AppSessionCoordinator {
 
     @discardableResult
     public func openReleasePage(for release: AppReleaseInfo) -> Bool {
-        logger?.log("[updater] opening release page (Mode A) for v\(release.version)")
-        return workspace.openURL(release.releasePageURL)
+        let opened = workspace.openURL(release.releasePageURL)
+        logger?.log("updater", "releasePageOpenCompleted", level: opened ? .info : .warning, fields: ["opened": .bool(opened)])
+        return opened
     }
 
     public func installUpdateInApp(
@@ -1309,19 +1344,25 @@ public final class AppSessionCoordinator {
     ) {
         guard let updater else {
             let err = AppUpdateError.installFailed("업데이트 설치기를 사용할 수 없습니다.")
+            logger?.log("updater", "installFailed", level: .error, fields: ["reason": "updaterUnavailable"])
             completion(.failure(err))
             return
         }
         setUpdateStatus(.installing(version: release.version))
-        logger?.log("[updater] starting verified in-app install (Mode B) for v\(release.version)")
+        logger?.log("updater", "installStarted")
         updater.installUpdate(release: release) { [weak self] result in
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     switch result {
                     case .success(let installed):
+                        self.logger?.log("updater", "installSucceeded", fields: [
+                            "requiresRelaunch": .bool(installed.requiresRelaunch),
+                            "mayNeedTCCRegrant": .bool(installed.mayNeedTCCRegrant),
+                        ])
                         self.setUpdateStatus(.upToDate(checkedVersion: installed.installedVersion))
-                    case .failure:
+                    case .failure(let error):
+                        self.logger?.log("updater", "installFailed", level: .error, fields: ["reason": Self.updateErrorCode(error)])
                         // Restore .updateAvailable so user can still use Mode A (release page)
                         self.setUpdateStatus(.updateAvailable(release))
                     }
@@ -1351,23 +1392,23 @@ public final class AppSessionCoordinator {
             attachment: attachment,
             rule: settings.mentionRule
         )
-        logger?.log("[cli] received test notification title='\(title)' channelId=\(channelId ?? "nil") prio=\(testItem.priority.logLabel)")
+        logger?.log("cli", "testNotificationReceived", fields: ["priority": .code(testItem.priority.logLabel)])
         applyEffects(engine.show(testItem, bypassFilter: true))
     }
 
     public func handleClearCommand() {
-        logger?.log("[cli] received clear command; dismissing all cards")
+        logger?.log("cli", "clearReceived")
         applyEffects(engine.dismissAll())
     }
 
     public func handleSimulateRead(all: Bool, channelId: String?) {
         if all {
-            logger?.log("[cli] simulate-read-all received")
+            logger?.log("cli", "simulateReadReceived", fields: ["scope": "all"])
             doorayLogWatcher.recordSimulatedRead(channelId: nil)
             threadReplyWatcher?.recordAllRead()
             applyEffects(engine.markAllRead(includeTest: true))
         } else if let channelId, !channelId.isEmpty {
-            logger?.log("[cli] simulate-read-channel received channelId=\(channelId)")
+            logger?.log("cli", "simulateReadReceived", fields: ["scope": "channel"])
             doorayLogWatcher.recordSimulatedRead(channelId: channelId)
             threadReplyWatcher?.recordChannelRead(channelId: channelId)
             applyEffects(engine.markChannelRead(channelId: channelId, knownTitles: []))
@@ -1384,28 +1425,28 @@ public final class AppSessionCoordinator {
             if settingsStore.load().displayMode == .dedicatedBoard {
                 applyEffects(engine.setBoardHidden(true))
                 onStatusIconNeedsUpdate?()
-                logger?.log("[remote] board hidden")
+                logger?.log("remote", "boardHiddenChanged", fields: ["hidden": .bool(true)])
             }
         case "show":
             if settingsStore.load().displayMode == .dedicatedBoard {
                 applyEffects(engine.setBoardHidden(false))
                 onStatusIconNeedsUpdate?()
-                logger?.log("[remote] board shown")
+                logger?.log("remote", "boardHiddenChanged", fields: ["hidden": .bool(false)])
             }
         case "privacy:on":
             settingsStore.update { $0.privacyModeEnabled = true }
             overlayCoordinator.refreshAppearance()
             onStatusIconNeedsUpdate?()
-            logger?.log("[remote] privacyModeEnabled = true")
+            logger?.log("remote", "privacyModeChanged", fields: ["enabled": .bool(true)])
         case "privacy:off":
             settingsStore.update { $0.privacyModeEnabled = false }
             overlayCoordinator.refreshAppearance()
             onStatusIconNeedsUpdate?()
-            logger?.log("[remote] privacyModeEnabled = false")
+            logger?.log("remote", "privacyModeChanged", fields: ["enabled": .bool(false)])
         case "privacy:toggle":
             togglePrivacyMode()
         default:
-            logger?.log("[remote] unknown command ignored: \(command)")
+            logger?.log("remote", "commandIgnored", level: .warning, fields: ["reason": "unknownCommand"])
         }
     }
 }

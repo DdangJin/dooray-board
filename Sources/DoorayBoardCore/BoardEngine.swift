@@ -114,10 +114,6 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var lastSoundDate: Date = .distantPast
     var snoozeWakeToken: (any SchedulerToken)?
 
-    var latestNotification: DoorayNotification? {
-        _snapshot.recentNotifications.first
-    }
-
     private var _onScheduledEffects: (@Sendable ([BoardEffect]) -> Void)?
     public var onScheduledEffects: (@Sendable ([BoardEffect]) -> Void)? {
         get {
@@ -306,10 +302,12 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     cacheAttachmentLocked(att, for: item.id)
                 }
                 if isChannelMutedLocked(item.title, settings: settings, now: now, thread: item.thread) {
+                    logDecisionLocked("app", "filtered", item: item, reason: "mutedChannel")
                     continue
                 }
                 let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
                 if isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP) {
+                    logDecisionLocked("app", "filtered", item: item, reason: "mutedKeyword")
                     continue
                 }
                 if !isVIP && !settings.filterMode.allows(item.priority) {
@@ -317,6 +315,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                        let chId = item.channelId {
                         enqueuePendingEnrichmentLocked(item)
                         pausedEnrichmentRequests.append((item, chId))
+                        logDecisionLocked("app", "filterDeferred", item: item, reason: "pendingMentionEnrichment")
+                    } else {
+                        logDecisionLocked("app", "filtered", item: item, reason: "priority")
                     }
                     continue
                 }
@@ -325,6 +326,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     if recordInRecentHistory {
                         recordRecentNotificationLocked(item, insertAtFront: true)
                     }
+                    logDecisionLocked("app", "filtered", item: item, reason: "alreadyRead")
                     continue
                 }
                 if recordInRecentHistory {
@@ -335,11 +337,12 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                             pausedArrivals.removeFirst()
                         }
                         recordedCount += 1
+                        logger?.log("app", "pausedArrivalQueued", fields: item.logFields)
                     }
                 }
             }
             updatePausedCatchUpSnapshotLocked()
-            logger?.log("[app] paused; archived \(recordedCount)/\(notifications.count) notification(s) for catch-up")
+            logger?.log("app", "pausedBatch", fields: ["queuedCount": .number(recordedCount), "count": .number(notifications.count)])
             for (reqItem, chId) in pausedEnrichmentRequests {
                 pausedEffects.append(.requestAttachmentEnrichment(notification: reqItem, channelId: chId))
             }
@@ -394,11 +397,11 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
             if !bypassFilter {
                 if isChannelMutedLocked(item.title, settings: settings, now: now, thread: item.thread) {
-                    logger?.log("[board] muted title='\(item.title)'; skipping")
+                    logDecisionLocked("board", "filtered", item: item, reason: "mutedChannel")
                     continue
                 }
                 if isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP) {
-                    logger?.log("[board] muted keyword in title='\(item.title)'; skipping")
+                    logDecisionLocked("board", "filtered", item: item, reason: "mutedKeyword")
                     continue
                 }
                 if !isVIP && !settings.filterMode.allows(item.priority) {
@@ -406,8 +409,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                        let chId = item.channelId {
                         enqueuePendingEnrichmentLocked(item)
                         enrichmentRequests.append((item, chId))
+                        logDecisionLocked("board", "filterDeferred", item: item, reason: "pendingMentionEnrichment")
                     } else {
-                        logger?.log("[board] filtered out (\(item.priority.logLabel)) title='\(item.title)'")
+                        logDecisionLocked("board", "filtered", item: item, reason: "priority")
                     }
                     continue
                 }
@@ -416,7 +420,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     if recordInRecentHistory {
                         recordRecentNotificationLocked(item, insertAtFront: true)
                     }
-                    logger?.log("[app] skipped already-read delayed alert title='\(item.title)'")
+                    logDecisionLocked("board", "filtered", item: item, reason: "alreadyRead")
                     continue
                 }
             }
@@ -430,6 +434,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             }
 
             let (cardId, _, wasCoalesced) = upsertBoardNotificationLocked(item, rule: settings.mentionRule, isVIP: isVIP, effects: &effects)
+            logger?.log("board", "accepted", fields: item.logFields.merging(["coalesced": .bool(wasCoalesced)], uniquingKeysWith: { _, value in value }))
             acceptedCount += 1
             lastTargetCardId = cardId
             if item.priority.isHighPriority {
@@ -482,7 +487,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         }
         if !_snapshot.isScreenLocked && !settings.isBoardHidden {
             syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
-            logger?.log("[board] groups=\(_snapshot.cards.count) msgs=\(acceptedCount) prio=\(latestNotification?.priority.logLabel ?? "unknown") title='\(latestNotification?.title ?? "")'")
+            logger?.log("board", "renderRequested", level: .debug, fields: ["cardCount": .number(_snapshot.cards.count), "acceptedCount": .number(acceptedCount)])
             effects.append(.renderBoard(_snapshot))
         }
         return effects
@@ -528,11 +533,11 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
             if !bypassFilter {
                 if isChannelMutedLocked(item.title, settings: settings, now: now, thread: item.thread) {
-                    logger?.log("[toast] muted title='\(item.title)'; skipping")
+                    logDecisionLocked("toast", "filtered", item: item, reason: "mutedChannel")
                     continue
                 }
                 if isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP) {
-                    logger?.log("[toast] muted keyword in title='\(item.title)'; skipping")
+                    logDecisionLocked("toast", "filtered", item: item, reason: "mutedKeyword")
                     continue
                 }
                 if !isVIP && !settings.filterMode.allows(item.priority) {
@@ -541,8 +546,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                        let chId = item.channelId {
                         enqueuePendingEnrichmentLocked(item)
                         enrichmentRequests.append((item, chId))
+                        logDecisionLocked("toast", "filterDeferred", item: item, reason: "pendingMentionEnrichment")
                     } else {
-                        logger?.log("[toast] filtered out (\(item.priority.logLabel)) title='\(item.title)'")
+                        logDecisionLocked("toast", "filtered", item: item, reason: "priority")
                     }
                     continue
                 }
@@ -551,6 +557,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     if recordInRecentHistory {
                         recordRecentNotificationLocked(item, insertAtFront: true)
                     }
+                    logDecisionLocked("toast", "filtered", item: item, reason: "alreadyRead")
                     continue
                 }
             }
@@ -559,7 +566,10 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 recordRecentNotificationLocked(item, insertAtFront: true)
             }
 
-            guard !_snapshot.isScreenLocked else { continue }
+            guard !_snapshot.isScreenLocked else {
+                logDecisionLocked("toast", "filtered", item: item, reason: "screenLocked")
+                continue
+            }
 
             if wakeMatchingSnoozedCardIfNeededLocked(item, mergeIntoBoard: false, to: &effects) {
                 wokeSnoozed = true
@@ -575,6 +585,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             }
 
             upsertBannerLocked(item)
+            logger?.log("toast", "accepted", fields: item.logFields)
             bannerItems.append(item)
         }
 
@@ -604,6 +615,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                         && !$0.isTest
                 }
                 for r in removed {
+                    logDecisionLocked("toast", "filterRemoved", item: r, reason: "priority")
                     effects.append(.dismissBanner(r.id))
                 }
                 if !removed.isEmpty {
@@ -651,6 +663,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         let removed = _snapshot.cards.remove(at: idx)
         autoExpireGraceByCardId.removeValue(forKey: cardId)
         recordHandledMessagesLocked(removed.messages)
+        logMessagesLocked(removed.messages, category: "board", event: "dismissed", reason: "user")
         archiveDismissedLocked(removed)
         _snapshot.highlightedCardId = nil
         _snapshot.pulseHighPriority = false
@@ -669,6 +682,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         let removed = removeBannerGroupLocked(containing: notificationId)
         guard !removed.isEmpty else { return [] }
         recordHandledMessagesLocked(removed)
+        logMessagesLocked(removed, category: "toast", event: "dismissed", reason: "user")
         removeBoardCopiesLocked(removed)
         var effects: [BoardEffect] = removed.filter { $0.id != notificationId }.map { .dismissBanner($0.id) }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
@@ -702,6 +716,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             return clearBoardLocked(includePinned: false)
         }
         recordHandledMessagesLocked(bannerNotifications)
+        logMessagesLocked(bannerNotifications, category: "toast", event: "dismissed", reason: "clearVisible")
         removeBoardCopiesLocked(bannerNotifications)
         bannerNotifications.removeAll()
         return [.dismissAllBanners, .notifyActiveCountChanged(0)]
@@ -722,6 +737,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 autoExpireGraceByCardId.removeValue(forKey: card.id)
                 cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
                 recordHandledMessagesLocked(card.messages)
+                logMessagesLocked(card.messages, category: "board", event: "dismissed", reason: "clearBoard")
             }
             for card in _snapshot.cards.reversed() where !card.isPinned {
                 archiveDismissedLocked(card)
@@ -732,6 +748,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 autoExpireGraceByCardId.removeValue(forKey: card.id)
                 cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
                 recordHandledMessagesLocked(card.messages)
+                logMessagesLocked(card.messages, category: "board", event: "dismissed", reason: "clearBoard")
             }
             for card in _snapshot.cards.reversed() {
                 archiveDismissedLocked(card)
@@ -751,6 +768,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         defer { lock.unlock() }
 
         if !_snapshot.snoozedCards.isEmpty {
+            for entry in _snapshot.snoozedCards {
+                logMessagesLocked(entry.card.messages, category: "board", event: "dismissed", reason: "clearSnoozed")
+            }
             _snapshot.snoozedCards.removeAll()
             _ = rescheduleSnoozeWakeLocked()
         }
@@ -760,6 +780,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         }
         if !bannerNotifications.isEmpty {
             recordHandledMessagesLocked(bannerNotifications)
+            logMessagesLocked(bannerNotifications, category: "toast", event: "dismissed", reason: "clearAll")
             bannerNotifications.removeAll()
         }
         pendingFilteredForEnrichment.removeAll()
@@ -787,6 +808,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             autoExpireGraceByCardId.removeValue(forKey: card.id)
             cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
             recordHandledMessagesLocked(card.messages)
+            logMessagesLocked(card.messages, category: "board", event: "dismissed", reason: "clearBots")
         }
         for card in targets.reversed() {
             archiveDismissedLocked(card)
@@ -820,6 +842,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             return (nil, [])
         }
         let restored = _snapshot.dismissedHistory.remove(at: idx)
+        logMessagesLocked(restored.messages, category: "board", event: "dismissRestored", reason: "user")
         var effects: [BoardEffect] = []
         let targetId = mergeRestoredOrWokenCardLocked(restored, to: &effects)
         sortAndCapCardsLocked(effects: &effects)

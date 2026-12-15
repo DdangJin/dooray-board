@@ -481,10 +481,10 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             } catch is CancellationError {
                 outcome = .transientSkip
             } catch is SummaryTimeoutError {
-                self?.logger?.log("[ai] summary timed out")
+                self?.logger?.log("ai", "summaryFailed", level: .warning, fields: ["reason": "timeout"])
                 outcome = .failed
             } catch {
-                self?.logger?.log("[ai] summary failed: \(error.localizedDescription)")
+                self?.logger?.log("ai", "summaryFailed", level: .warning, fields: ["reason": "inference"])
                 outcome = .failed
             }
 

@@ -122,6 +122,78 @@ struct BoardEngineTests {
         )
     }
 
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
+    func lifecycleLogsCorrelateThreadWithoutNotificationContent(mode: DisplayMode) {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, mutedKeywords: ["private-muted-keyword"]))
+        let thread = ThreadIdentity(channelId: "900123", parentRoom: "private-room", topic: "private-topic")
+        let now = h.clock.now()
+        let server = DoorayNotification(
+            recId: 0, title: "private-title", subtitle: "private-subtitle", body: "private-body",
+            sender: "private-sender", deliveredDate: now, isTest: false, channelId: "900999",
+            thread: thread, channelSeq: 42
+        )
+        let os = DoorayNotification(
+            recId: 123, title: server.title, subtitle: server.subtitle, body: server.body,
+            sender: server.sender, deliveredDate: now, isTest: false
+        )
+        let muted = DoorayNotification(
+            recId: 0, title: server.title, subtitle: nil, body: "private-muted-keyword",
+            deliveredDate: now, isTest: false, thread: thread, channelSeq: 43
+        )
+        let newer = DoorayNotification(
+            recId: 0, title: server.title, subtitle: nil, body: "private-newer-body",
+            deliveredDate: now, isTest: false, thread: thread, channelSeq: 44
+        )
+
+        h.engine.showBatch([server, os, muted, newer])
+        h.engine.markThreadRead(channelId: thread.channelId, through: 42)
+        let messages = h.logger.messages
+        let surface = mode == .dedicatedBoard ? "board" : "toast"
+        let accepted = messages.filter { $0.hasPrefix("[\(surface)] level=info event=accepted ") }
+        #expect(accepted.count == 2)
+        #expect(accepted.contains { $0.contains("seq=42 source=server threadId=900123") })
+        #expect(messages.contains("[app] level=info event=deliveryMerged reason=duplicateDelivery seq=42 source=os threadId=900123"))
+        #expect(messages.contains("[\(surface)] level=info event=filtered reason=mutedKeyword seq=43 source=server threadId=900123"))
+        let readRemovals = messages.filter { $0.contains(" event=readRemoved ") }
+        #expect(readRemovals == ["[\(surface)] level=info event=readRemoved reason=threadRead seq=42 source=os threadId=900123"])
+        for marker in [
+            "private-title", "private-subtitle", "private-body", "private-sender",
+            "private-room", "private-topic", "private-muted-keyword", "private-newer-body", "channelId=900999",
+        ] {
+            #expect(!messages.contains { $0.contains(marker) })
+        }
+    }
+
+    @Test
+    func snoozeAndDismissLogsKeepCorrelatedThreadIdentity() throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let now = h.clock.now()
+        let os = DoorayNotification(
+            recId: 321, title: "private-room", subtitle: nil, body: "private-body",
+            deliveredDate: now, isTest: false
+        )
+        let reply = DoorayNotification(
+            recId: 0, title: os.title, subtitle: nil, body: os.body,
+            deliveredDate: now, isTest: false,
+            thread: ThreadIdentity(channelId: "900123", parentRoom: "private-room", topic: "private-topic"),
+            channelLogId: "900888", channelSeq: 77
+        )
+        h.engine.show(os)
+        _ = h.engine.correlateReply(reply, with: os.id)
+        let cardID = try #require(h.engine.snapshot.cards.first?.id)
+        h.engine.snoozeCard(cardId: cardID, duration: 60)
+        h.engine.wakeSnoozedCard(cardId: cardID)
+        let wokenID = try #require(h.engine.snapshot.cards.first?.id)
+        h.engine.dismissCard(cardId: wokenID)
+
+        let messages = h.logger.messages
+        #expect(messages.contains("[app] level=info event=deliveryMerged reason=explicitCorrelation seq=77 source=os threadId=900123"))
+        #expect(messages.contains("[board] level=info event=snoozed reason=user seq=77 source=os threadId=900123"))
+        #expect(messages.contains("[board] level=info event=snoozeWoke reason=user seq=77 source=os threadId=900123"))
+        #expect(messages.contains("[board] level=info event=dismissed reason=user seq=77 source=os threadId=900123"))
+        #expect(!messages.contains { $0.contains("private-") || $0.contains("900888") })
+    }
+
     @Test("showBatch coalesces, sorts by priority, and supports pin/clear/undo order")
     func batchingPinClearAndUndoOrder() {
         let h = makeHarness()

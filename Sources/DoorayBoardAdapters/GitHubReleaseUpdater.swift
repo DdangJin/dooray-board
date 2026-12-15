@@ -248,8 +248,8 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
             case .success(let payload):
                 (http, data) = payload
             case .failure(let error):
-                if case .network(let message) = error {
-                    logger?.log("[updater] check failed: \(message)")
+                if case .network = error {
+                    logger?.log("updater", "checkFailed", level: .warning, fields: ["reason": "network"])
                 }
                 completion(.failure(error))
                 return
@@ -261,12 +261,16 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
             }
             if http.statusCode == 403,
                http.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0" {
-                logger?.log("[updater] rate limit exceeded (HTTP 403)")
+                logger?.log("updater", "checkFailed", level: .warning, fields: [
+                    "reason": "rateLimited", "statusCode": .number(http.statusCode),
+                ])
                 completion(.failure(.network("GitHub API 요청 한도 초과 — 잠시 후 다시 시도해 주세요.")))
                 return
             }
             guard http.statusCode == 200 else {
-                logger?.log("[updater] check HTTP \(http.statusCode)")
+                logger?.log("updater", "checkFailed", level: .warning, fields: [
+                    "reason": "httpStatus", "statusCode": .number(http.statusCode),
+                ])
                 completion(.failure(.network("HTTP \(http.statusCode)")))
                 return
             }
@@ -282,7 +286,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
             case .upToDate:
                 release = nil
             case .invalidResponse:
-                logger?.log("[updater] malformed release JSON or untrusted release URL")
+                logger?.log("updater", "checkFailed", level: .warning, fields: ["reason": "invalidResponse"])
                 completion(.failure(.invalidResponse))
                 return
             }
@@ -367,7 +371,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         switch downloadFileSync(url: dmgURL, destinationURL: localDMG, timeout: 180, maxBytes: Self.maxDMGBytes) {
         case .success(let actualDigest):
             guard actualDigest == expectedHash else {
-                logger?.log("[updater] SHA-256 mismatch for \(dmgFilename)")
+                logger?.log("updater", "installFailed", level: .error, fields: ["reason": "checksumMismatch"])
                 return .failure(.checksumMismatch)
             }
         case .failure(let err):
@@ -429,7 +433,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
             return .failure(.installFailed(error.localizedDescription))
         }
 
-        logger?.log("[updater] installed v\(release.version) to \(bundlePath) (adhoc=\(mayNeedTCCRegrant))")
+        logger?.log("updater", "installed", fields: ["mayNeedTCCRegrant": .bool(mayNeedTCCRegrant)])
         return .success(AppUpdateInstallResult(
             installedVersion: release.version,
             bundlePath: bundlePath,

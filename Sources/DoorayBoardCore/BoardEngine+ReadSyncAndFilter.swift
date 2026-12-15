@@ -8,7 +8,7 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
 
-        return markReadLocked { item in
+        return markReadLocked(reason: "channelRead") { item in
             if let itemChannel = item.thread?.channelId ?? item.channelId {
                 return itemChannel == channelId
             }
@@ -23,7 +23,7 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
 
-        return markReadLocked(preserveOverflow: true) { item in
+        return markReadLocked(reason: "threadRead", preserveOverflow: true) { item in
             guard !item.isTest, (item.thread?.channelId ?? item.channelId) == channelId,
                   let itemSeq = item.channelSeq else { return false }
             return itemSeq <= seq
@@ -40,13 +40,14 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
 
-        return markReadLocked(dismissAllBannersWhenEmpty: true) { item in
+        return markReadLocked(reason: "allRead", dismissAllBannersWhenEmpty: true) { item in
             guard includeTest || !item.isTest else { return false }
             return cutoffDate.map { item.deliveredDate <= $0 } ?? true
         }
     }
 
     private func markReadLocked(
+        reason: LogValue,
         dismissAllBannersWhenEmpty: Bool = false,
         preserveOverflow: Bool = false,
         where shouldRemove: (DoorayNotification) -> Bool
@@ -59,6 +60,7 @@ extension BoardEngine {
             boardChanged = true
             let beforeCard = _snapshot.cards[idx]
             recordHandledMessagesLocked(removed)
+            logMessagesLocked(removed, category: "board", event: "readRemoved", reason: reason)
             cancelInFlightSummaryIfNeededLocked(for: beforeCard, to: &effects)
             _snapshot.cards[idx].messages.removeAll(where: shouldRemove)
             clearCardSummary(&_snapshot.cards[idx])
@@ -78,6 +80,7 @@ extension BoardEngine {
             guard !removed.isEmpty else { continue }
             snoozedChanged = true
             recordHandledMessagesLocked(removed)
+            logMessagesLocked(removed, category: "board", event: "readRemoved", reason: reason)
             _snapshot.snoozedCards[idx].card.messages.removeAll(where: shouldRemove)
             clearCardSummary(&_snapshot.snoozedCards[idx].card)
             if !preserveOverflow { _snapshot.snoozedCards[idx].card.overflowMessageCount = 0 }
@@ -92,12 +95,21 @@ extension BoardEngine {
         let matchingBanners = bannerNotifications.filter(shouldRemove)
         if !matchingBanners.isEmpty {
             recordHandledMessagesLocked(matchingBanners)
+            logMessagesLocked(matchingBanners, category: "toast", event: "readRemoved", reason: reason)
             bannerNotifications.removeAll(where: shouldRemove)
         }
-        pendingFilteredForEnrichment = pendingFilteredForEnrichment.filter { !shouldRemove($0.value) }
+        pendingFilteredForEnrichment = pendingFilteredForEnrichment.filter { _, item in
+            guard shouldRemove(item) else { return true }
+            logDecisionLocked("app", "pendingReadRemoved", item: item, reason: reason)
+            return false
+        }
         pendingFilteredOrder.removeAll { pendingFilteredForEnrichment[$0] == nil }
         let prevPausedCount = _snapshot.pausedArrivalCount
-        prunePausedArrivalsLocked(where: shouldRemove)
+        prunePausedArrivalsLocked { item in
+            guard shouldRemove(item) else { return false }
+            logDecisionLocked("app", "pausedReadRemoved", item: item, reason: reason)
+            return true
+        }
         let pausedPruned = _snapshot.pausedArrivalCount != prevPausedCount
 
         let visibleChanged = boardChanged || snoozedChanged || !matchingBanners.isEmpty
@@ -292,6 +304,7 @@ extension BoardEngine {
             )
         }
         for card in _snapshot.cards where matchesMutedCard(card) {
+            logMessagesLocked(card.messages, category: "board", event: "filterRemoved", reason: "mutedChannel")
             rememberMutedTitleAliasLocked(card.title, item: card.messages.first)
             recordMutedCardForUndoLocked(card)
             cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
@@ -303,6 +316,7 @@ extension BoardEngine {
         let beforeSnoozed = _snapshot.snoozedCards.count
         _snapshot.snoozedCards.removeAll { entry in
             guard matchesMutedCard(entry.card) else { return false }
+            logMessagesLocked(entry.card.messages, category: "board", event: "filterRemoved", reason: "mutedChannel")
             rememberMutedTitleAliasLocked(entry.card.title, item: entry.card.messages.first)
             return true
         }
@@ -321,6 +335,7 @@ extension BoardEngine {
             return true
         }
         for banner in removedBanners {
+            logDecisionLocked("toast", "filterRemoved", item: banner, reason: "mutedChannel")
             rememberMutedTitleAliasLocked(banner.title, item: banner)
         }
         prunePausedArrivalsLocked(where: rememberIfMuted)
@@ -355,10 +370,15 @@ extension BoardEngine {
         return applyFilterChangesLocked()
     }
 
-    func shouldRemoveMessageLocked(_ item: DoorayNotification, settings: SettingsSnapshot, isVIP: Bool) -> Bool {
+    func shouldRemoveMessageLocked(_ item: DoorayNotification, settings: SettingsSnapshot, isVIP: Bool, category: StaticString) -> Bool {
         guard !item.isTest, !isVIP else { return false }
-        return !settings.filterMode.allows(item.priority)
-            || isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP)
+        if !settings.filterMode.allows(item.priority) {
+            logDecisionLocked(category, "filterRemoved", item: item, reason: "priority")
+            return true
+        }
+        guard isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP) else { return false }
+        logDecisionLocked(category, "filterRemoved", item: item, reason: "mutedKeyword")
+        return true
     }
 
     func pruneStateForFilterLocked() -> [BoardEffect] {
@@ -374,7 +394,7 @@ extension BoardEngine {
 
             let original = _snapshot.cards[i]
             _snapshot.cards[i].messages.removeAll {
-                shouldRemoveMessageLocked($0, settings: settings, isVIP: cardVIP)
+                shouldRemoveMessageLocked($0, settings: settings, isVIP: cardVIP, category: "board")
             }
             guard _snapshot.cards[i].messages.count != original.messages.count else { continue }
             cancelInFlightSummaryIfNeededLocked(for: original, to: &effects)
@@ -395,7 +415,7 @@ extension BoardEngine {
             if card.isVIP != cardVIP { _snapshot.snoozedCards[i].card.isVIP = cardVIP }
             guard filtersMessages, !card.isPinned, !cardVIP else { continue }
             _snapshot.snoozedCards[i].card.messages.removeAll {
-                shouldRemoveMessageLocked($0, settings: settings, isVIP: cardVIP)
+                shouldRemoveMessageLocked($0, settings: settings, isVIP: cardVIP, category: "board")
             }
             if _snapshot.snoozedCards[i].card.messages.isEmpty {
                 _snapshot.snoozedCards.remove(at: i)
@@ -410,7 +430,7 @@ extension BoardEngine {
         if filtersMessages {
             bannerNotifications.removeAll { banner in
                 let isVIP = settings.isVIPChannel(title: banner.title, thread: banner.thread)
-                guard shouldRemoveMessageLocked(banner, settings: settings, isVIP: isVIP) else { return false }
+                guard shouldRemoveMessageLocked(banner, settings: settings, isVIP: isVIP, category: "toast") else { return false }
                 effects.append(.dismissBanner(banner.id))
                 return true
             }
@@ -419,7 +439,9 @@ extension BoardEngine {
         if hasMutedKeywords {
             prunePausedArrivalsLocked { item in
                 let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
-                return isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP)
+                guard isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP) else { return false }
+                logDecisionLocked("app", "filterRemoved", item: item, reason: "mutedKeyword")
+                return true
             }
         }
         return effects
@@ -563,7 +585,9 @@ extension BoardEngine {
             _snapshot.cards[idx].messages.removeAll { msg in
                 if msg.isTest { return false }
                 if keepP1 && msg.priority.isHighPriority { return false }
-                return max(msg.deliveredDate, grace) < cutoff
+                guard max(msg.deliveredDate, grace) < cutoff else { return false }
+                logDecisionLocked("board", "dismissed", item: msg, reason: "expired")
+                return true
             }
             let delta = beforeCount - _snapshot.cards[idx].messages.count
             removedMessages += delta

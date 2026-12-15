@@ -4,6 +4,7 @@ import Foundation
 
 @MainActor
 public final class OverlayCoordinator: OverlayCoordinatorProtocol {
+    var logger: (any LoggerPort)?
     private let maxVisibleBanners = 4
     private let margin: CGFloat = 16
     private let gap: CGFloat = 10
@@ -325,6 +326,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             }
         }
 
+        let wasVisible = boardPanel?.isVisible == true
         if let existing = boardPanel {
             existing.applyPlacement(placement, alwaysOnTop: settings.boardWindowAlwaysOnTop)
             existing.updateSharingType(hideFromScreenSharing: settings.hideFromScreenSharing)
@@ -345,6 +347,9 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             showNewBoardPanel(frame: boardRect, snapshot: snapshot, settings: settings)
         }
 
+        if !wasVisible, boardPanel?.isVisible == true {
+            logger?.log("board", "presented")
+        }
         if let placedFrameToPersist {
             onBoardWindowFrameCommitted?(DisplayRect(nsRect: placedFrameToPersist), nil)
         }
@@ -478,6 +483,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
 
         if let conversationPanel = activeBanners.first(where: { $0.isSameConversation(as: notification) }) {
             conversationPanel.coalesce(notification, settings: settings)
+            logger?.log("toast", "coalesced", fields: notification.logFields)
             relayoutIfNeeded()
             conversationPanel.scheduleDismiss(after: settings.toastDuration)
             return
@@ -574,6 +580,13 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             }
         }
 
+        if panel.isVisible {
+            logger?.log("toast", "presented", fields: [
+                "priority": .code(notification.priority.logLabel),
+                "threadId": .id(notification.thread?.channelId),
+                "seq": .number(notification.channelSeq),
+            ])
+        }
         panel.scheduleDismiss(after: settings.toastDuration)
     }
 

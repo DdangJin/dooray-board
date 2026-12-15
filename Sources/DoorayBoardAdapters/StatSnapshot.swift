@@ -44,43 +44,6 @@ public struct StatSnapshot: Equatable, Sendable {
     }
 }
 
-public enum AppLogRotator {
-    public static func rotateIfNeeded(
-        path: String = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.appLogFileRelativePath),
-        maxBytes: UInt64 = 5 * 1024 * 1024,
-        keepBytes: Int = 256 * 1024,
-        logger: (any LoggerPort)? = nil
-    ) {
-        let snap = StatSnapshot.capture(path: path)
-        guard snap.exists else { return }
-        let size = UInt64(max(0, snap.size))
-        guard size > maxBytes else { return }
-
-        guard let fh = FileHandle(forUpdatingAtPath: path) else { return }
-        defer { try? fh.close() }
-        do {
-            let clampedKeep = UInt64(max(0, keepBytes))
-            let offset = size > clampedKeep ? size - clampedKeep : 0
-            try fh.seek(toOffset: offset)
-            var tailData = try fh.readToEnd() ?? Data()
-            // Advance past the first newline when seeking mid-file so UTF-8 lines stay intact.
-            if offset > 0 {
-                if let newlineIndex = tailData.firstIndex(of: 0x0A), newlineIndex + 1 < tailData.count {
-                    tailData = Data(tailData[(newlineIndex + 1)...])
-                } else {
-                    tailData = Data()
-                }
-            }
-            try fh.truncate(atOffset: 0)
-            try fh.seek(toOffset: 0)
-            try fh.write(contentsOf: tailData)
-            logger?.log("[app] trimmed app log from \(size) bytes to \(tailData.count) bytes")
-        } catch {
-            logger?.log("[app] failed to rotate app log: \(error)")
-        }
-    }
-}
-
 /// Shared read-only kqueue directory monitor used by OS watchers.
 /// All methods must be invoked on the owning serial `queue`.
 final class DirectoryEventMonitor {

@@ -24,6 +24,7 @@ extension BoardEngine {
 
         if let banner = bannerNotifications.first(where: { $0.id == cardId }) {
             let group = removeBannerGroupLocked(containing: cardId)
+            logMessagesLocked(group, category: "toast", event: "snoozed", reason: "user")
             removeBoardCopiesLocked(group)
             let isVIP = settingsStore.load().isVIPChannel(title: banner.title, thread: banner.thread)
             // Card messages are newest-first; the snoozed card keeps every message coalesced into the banner.
@@ -41,6 +42,7 @@ extension BoardEngine {
 
         guard let idx = _snapshot.cards.firstIndex(where: { $0.id == cardId }) else { return [] }
         var card = _snapshot.cards.remove(at: idx)
+        logMessagesLocked(card.messages, category: "board", event: "snoozed", reason: "user")
         var effects: [BoardEffect] = []
         cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
         card.isSummarizing = false
@@ -81,6 +83,7 @@ extension BoardEngine {
             return []
         }
         let entry = _snapshot.snoozedCards.remove(at: idx)
+        logMessagesLocked(entry.card.messages, category: "board", event: "snoozeWoke", reason: "user")
         var effects: [BoardEffect] = []
         let targetId = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
         let nextWake = rescheduleSnoozeWakeLocked()
@@ -116,6 +119,7 @@ extension BoardEngine {
         let nextWake = rescheduleSnoozeWakeLocked()
         var effects: [BoardEffect] = []
         for entry in all {
+            logMessagesLocked(entry.card.messages, category: "board", event: "snoozeWoke", reason: "wakeAll")
             _ = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
         }
         sortAndCapCardsLocked(effects: &effects)
@@ -169,6 +173,7 @@ extension BoardEngine {
         var anyHighPriority = false
         var effects: [BoardEffect] = []
         for entry in due {
+            logMessagesLocked(entry.card.messages, category: "board", event: "snoozeWoke", reason: "due")
             lastId = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
             if entry.card.highestPriority.isHighPriority {
                 anyHighPriority = true

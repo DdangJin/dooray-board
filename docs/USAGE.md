@@ -218,17 +218,28 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 
 ## 6. 로그 확인 & 문제 해결
 
-`--status`와 `--status --json`의 `lastThreadSocketStatus`는 마지막 연결 로그와 시각입니다.
-`connected`는 연결 성공, `pong`은 실제 서버 응답입니다. 첫 응답 이후 약 1분마다 누적 응답 수를 기록합니다.
-`disconnected`에는 끊긴 원인과 재시도 대기 시간이, `stopped`에는 앱 종료·화면 잠자기·저전력 모드 등으로 감시를 중지한 시각이 남습니다.
+`--status`와 `--status --json`은 최근 로그 64 KiB에서 이번 실행의 마지막 기록을 찾습니다. 실시간 상태가 아니므로 시각도 확인하세요.
 
-`[thread-socket-rx] event=channelLogCreate`는 WebSocket으로 글타래 답글을 받은 기록입니다.
-`count`는 수신 건수이며 알림 건수가 아닙니다. `[thread-watcher]`에서 알림 제외(`filtered`)와 감지(`detected`)를 구분할 수 있습니다.
+| 항목 | 확인할 내용 |
+|---|---|
+| `lastThreadSocketStatus` | 연결(`connected`), 첫 서버 응답과 이후 약 1분 간격의 `pong`, 끊긴 원인과 재시도 시간(`disconnected`), 중지(`stopped`) |
+| `lastThreadSocketReceive` | WebSocket 수신. `channelCreate`는 글타래 생성, `channelLogCreate`는 답글, `channelMemberReadSeqUpdate`는 본인의 채널 읽음 순번 변경 |
+| `lastThreadWatcherStatus` | 글타래 조회·읽음·중복·알림 판정. `filtered reason=notFollowing`은 팔로우하지 않고 직접 멘션도 받지 않은 경우 |
+| `lastWatcherStatus` / `lastDoorayLogStatus` | macOS 알림 감시 상태 / 메신저 로그에서 관찰한 최근 동작 |
+
+**한 답글 추적:** `threadId`와 `seq`가 같은 줄을 비교합니다. `detected`는 보드에 전달, `matchedOS`는 macOS 알림과 일치, `accepted`는 보드 또는 배너에서 수락했다는 뜻입니다.
+일반 대화도 포함하는 읽음 이벤트에는 `channelId`와 `readSeq`를 씁니다.
+
+> [!IMPORTANT]
+> 로컬 파일에는 숫자 ID가 기록됩니다. 다른 사람에게 공유할 때는 ID를 가리세요. 이전 버전의 기록은 자동으로 지우지 않으므로 대화방 제목 등이 남아 있을 수 있습니다.
 
 ```bash
 tail -f ~/Library/Logs/dooray-board.log   # 실시간 로그 확인
 grep -F '[thread-socket]' ~/Library/Logs/dooray-board.log | tail -10
 grep -E '\[thread-(socket-rx|watcher)\]' ~/Library/Logs/dooray-board.log | tail -20
+# 12345를 실제 글타래 ID로 교체
+grep -E ' (threadId|channelId)=12345( |$)' ~/Library/Logs/dooray-board.log
+grep -E ' level=(warning|error) ' ~/Library/Logs/dooray-board.log | tail -20
 pgrep -fl DoorayBoard                      # 실행 PID 확인
 codesign -dvvv /Applications/DoorayBoard.app
 ./test.sh                                  # 전체 테스트 & 불변식 점검
@@ -242,7 +253,7 @@ codesign -dvvv /Applications/DoorayBoard.app
 - **첨부 미리보기(WAPI)가 안 붙는 경우**: Dooray Messenger 앱에 로그인되어 있는지, `~/Library/Logs/Dooray Messenger/log.log`에 해당 대화방의 `channelId`가 기록되었는지 확인한 뒤 `--probe-enrich <channelId>`로 점검하세요.
 - **스티커나 사진 대신 문구만 보이는 경우**: 프라이버시 모드와 메신저 로그인 상태를 먼저 확인하세요.
   해당 메시지를 찾지 못하거나 원본을 읽을 수 없는 경우, 파일이 16 MiB 또는 5,000만 화소를 초과하는 경우에는 알림 문구를 유지합니다.
-- **이미 읽은 알림이 늦게 다시 뜨는 경우**: Dooray Messenger에서 읽은 직후 macOS 경로로 뒤늦게 도착한 알림은 `DoorayLogWatcher`가 `lastReadAt` 기준 `1.5초` 창 안에서 자동 차단합니다(`skipped already-read delayed alert` 로그 확인).
+- **이미 읽은 알림이 늦게 다시 뜨는 경우**: 메신저에서 읽은 직후 1.5초 이내에 늦게 도착한 macOS 알림은 `event=filtered reason=alreadyRead`로 구분합니다.
 
 </details>
 

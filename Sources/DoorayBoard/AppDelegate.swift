@@ -55,7 +55,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var autoExpireTimer: Timer?
     private var updateCheckTimer: Timer?
     private var initialUpdateCheckWorkItem: DispatchWorkItem?
-    private var lastLogRotationAt: Date = Date()
 
     public init(
         settingsStore: UserDefaultsSettingsStore = UserDefaultsSettingsStore(),
@@ -241,7 +240,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 settings.targetDisplayName = defDisplay.name
                 settings.targetDisplayId = defDisplay.displayId
             }
-            logger.log("[app] startup: initialized default secondary display '\(defDisplay.name)'")
+            logger.log("screen", "defaultSelected", fields: ["displayId": .number(defDisplay.displayId)])
         }
 
         let updatedSettings = settingsStore.load()
@@ -253,12 +252,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             preferredDisplayId: updatedSettings.effectiveTargetDisplayId,
             in: displays
         ) {
-            let rect = NSRect(x: resolved.frame.x, y: resolved.frame.y, width: resolved.frame.width, height: resolved.frame.height)
-            let vis = NSRect(x: resolved.visibleFrame.x, y: resolved.visibleFrame.y, width: resolved.visibleFrame.width, height: resolved.visibleFrame.height)
-            logger.log("[app] startup: target display '\(resolved.name)' found, frame=\(NSStringFromRect(rect)), visible=\(NSStringFromRect(vis))")
+            logger.log("screen", "resolved", fields: [
+                "displayId": .number(resolved.displayId), "width": .number(Int(resolved.frame.width)),
+                "height": .number(Int(resolved.frame.height)),
+            ])
         } else {
-            let names = displays.map(\.name).joined(separator: ", ")
-            logger.log("[app] startup: target display '\(targetName)' NOT connected. Available: [\(names)]")
+            logger.log("screen", "unavailable", level: .warning, fields: ["displayCount": .number(displays.count)])
         }
 
         sessionCoordinator.onStatusIconNeedsUpdate = { [weak self] in
@@ -351,6 +350,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         focusWatcher.stop()
         overlayCoordinator.stop()
         hotKeyManager.unregisterAll()
+        logger.log("app", "stopped")
+        logger.flush()
     }
 
     // MARK: - System Observers
@@ -373,10 +374,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     preferredDisplayId: settings.effectiveTargetDisplayId,
                     in: displays
                 ) {
-                    let rect = NSRect(x: resolved.frame.x, y: resolved.frame.y, width: resolved.frame.width, height: resolved.frame.height)
-                    self.logger.log("[screen] parameters changed: target '\(resolved.name)' frame=\(NSStringFromRect(rect))")
+                    self.logger.log("screen", "changed", fields: [
+                        "displayId": .number(resolved.displayId), "width": .number(Int(resolved.frame.width)),
+                        "height": .number(Int(resolved.frame.height)),
+                    ])
                 } else {
-                    self.logger.log("[screen] parameters changed: target '\(target)' disconnected")
+                    self.logger.log("screen", "disconnected", level: .warning)
                 }
                 self.overlayCoordinator.relayoutIfNeeded()
                 self.refreshControlSurfacesIfVisible()
@@ -390,7 +393,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.logger.log("[app] system woke from sleep; refreshing board and clock")
+                self.logger.log("app", "woke")
                 self.startAutoExpireTimer()
                 self.sessionCoordinator.handleDisplayOrSystemWake()
             }
@@ -508,7 +511,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.logger.log("[app] accessibility display options changed; refreshing appearance")
+                self.logger.log("screen", "accessibilityChanged")
                 self.overlayCoordinator.refreshAppearance()
                 self.refreshControlSurfacesIfVisible()
             }
@@ -621,14 +624,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         autoExpireTimer?.invalidate()
         autoExpireTimer = nil
         let now = clock.now()
-        if now.timeIntervalSince(lastLogRotationAt) >= 3600.0 {
-            lastLogRotationAt = now
-            let logPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.appLogFileRelativePath)
-            let logger = self.logger
-            DispatchQueue.global(qos: .utility).async {
-                AppLogRotator.rotateIfNeeded(path: logPath, logger: logger)
-            }
-        }
         let nextDelay = max(5.0, sessionCoordinator.nextMaintenanceWakeDelay(now: now))
         let timer = Timer(timeInterval: nextDelay, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {

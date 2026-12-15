@@ -88,6 +88,9 @@ flowchart LR
 
 ## 4. 개인정보 보호 및 보안 보장
 
+앱의 진단 로그는 `LoggerPort` → `LogEvent` → `ConsoleLogger`를 거칩니다. 시각·모듈·심각도·이벤트명을 고정하고, 글타래는 `threadId`와 `seq`로 연결합니다.
+로컬 파일은 소유자만 읽고 쓸 수 있게 열며(`0600`), macOS 통합 로그에는 글타래·채널 ID를 보내지 않습니다. 사용자 입력, 대화 제목과 본문, 오류 원문은 진단 필드로 받지 않습니다.
+
 > [!IMPORTANT]
 > 1. **임시 파일 미생성 & 쿠키 비노출**: Dooray `Cookies` DB는 `sqlite3_backup_init`으로 `:memory:`에 복제해 읽기 전용으로만 조회하며, `SESSION` 값은 디스크·로그·`UserDefaults` 어디에도 남기지 않습니다.
 > 2. **안전한 딥링크 & 첨부 URL 검증**: `DoorayDeepLinkResolver` / `DeepLinkValidator`는 `config.json`에서 테넌트 도메인을 동적으로 읽고 `channelId`·`memberId`가 엄격한 ASCII 숫자일 때만 `dooray-messenger-pubo://` 링크를 생성하며, 첨부 링크는 `http`/`https`와 유효 호스트만 허용합니다.

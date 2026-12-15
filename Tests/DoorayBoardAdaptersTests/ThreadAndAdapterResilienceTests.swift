@@ -151,13 +151,14 @@ struct ThreadAndAdapterResilienceTests {
         let emitted = LockedArray<DoorayNotification>()
         let reads = LockedArray<String>()
         let partialReads = LockedArray<Int64>()
+        let logger = StubLogger()
 
         init(lowPower: Bool = false, stream: (any ThreadEventStreaming)? = nil) {
             scheduler = FakeScheduler(clock: clock)
             watcher = DoorayThreadReplyWatcher(
                 logsFetcher: fetcher, settingsStore: MemSettings(), memberIdProvider: { nil },
                 activeChannelIdProvider: { nil }, clock: clock, calendar: StubCal(), scheduler: scheduler,
-                callbackQueue: nil, minPollCooldown: 0, initialLowPowerMode: lowPower, eventStream: stream
+                logger: logger, callbackQueue: nil, minPollCooldown: 0, initialLowPowerMode: lowPower, eventStream: stream
             )
             let emitted = self.emitted
             let reads = self.reads
@@ -224,6 +225,11 @@ struct ThreadAndAdapterResilienceTests {
         h.poll()
         #expect(h.emitted.elements.compactMap(\.channelSeq) == [4, 6])
         #expect(h.watcher.recentNotifications.compactMap(\.channelSeq).sorted() == [4, 6])
+        let decisions = h.logger.messages.filter { $0.contains("event=filtered") || $0.contains("event=detected") }
+        #expect(decisions.contains { $0.contains("reason=notFollowing") && $0.contains("seq=3 threadId=9101") })
+        #expect(decisions.contains { $0.contains("reason=self") && $0.contains("seq=5 threadId=9101") })
+        #expect(decisions.contains { $0.contains("event=detected") && $0.contains("seq=4 ") && $0.contains("threadId=9101") })
+        #expect(!decisions.contains { $0.contains("동명이인") || $0.contains("발신자") || $0.contains("memberId") })
     }
 
     @Test("An unfollow while resolving a name or a missing page suppresses both late deliveries")
@@ -1283,6 +1289,7 @@ struct ThreadAndAdapterResilienceTests {
         #expect(obj?["customQuietWeekdaysOnly"] != nil)
         #expect(obj?["lastThreadWatcherStatus"] != nil)
         #expect(obj?["lastThreadSocketStatus"] is String)
+        #expect(obj?["lastThreadSocketReceive"] is String)
         #expect(!statusJSON.out.contains("SESSION="))
     }
 }

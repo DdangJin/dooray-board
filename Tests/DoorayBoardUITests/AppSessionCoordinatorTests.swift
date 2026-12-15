@@ -11,6 +11,23 @@ final class AppSessionCoordinatorTests: XCTestCase {
         func now() -> Date { current }
     }
 
+    private final class RecordingLogger: @unchecked Sendable, LoggerPort {
+        private let lock = NSLock()
+        private var entries: [String] = []
+
+        var messages: [String] {
+            lock.lock()
+            defer { lock.unlock() }
+            return entries
+        }
+
+        func log(_ event: LogEvent) {
+            lock.lock()
+            defer { lock.unlock() }
+            entries.append(event.message)
+        }
+    }
+
     private struct FixedCalendar: CalendarPort {
         let calendar: Calendar = {
             var cal = Calendar(identifier: .gregorian)
@@ -293,7 +310,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
     private func makeHarness(
         now: Date = Date(timeIntervalSince1970: 1_796_173_200),
         initialSettings: SettingsSnapshot? = nil,
-        extraDisplays: [DisplayDescriptor] = []
+        extraDisplays: [DisplayDescriptor] = [],
+        logger: (any LoggerPort)? = nil
     ) -> Harness {
         let clock = FixedClock(now)
         let cal = FixedCalendar()
@@ -357,7 +375,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             settingsStore: settings,
             clock: clock,
             calendar: cal,
-            logger: nil,
+            logger: logger,
             workspace: workspace,
             watcher: watcher,
             doorayLogWatcher: readSync,
@@ -394,6 +412,88 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
     override func setUp() async throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
+    }
+
+    func testOperationalLogsDoNotExposeInputStrings() {
+        let logger = RecordingLogger()
+        let h = makeHarness(logger: logger)
+        defer { h.overlay.stop() }
+
+        let title = "ConfidentialRoom"
+        let body = "ConfidentialMessage"
+        let channelId = "ConfidentialChannel"
+        let displayName = "ConfidentialDisplay"
+        let soundName = "ConfidentialSound"
+        let command = "ConfidentialCommand"
+        let path = "/tmp/ConfidentialLaunchAgent.plist"
+        let detail = "https://example.invalid/ConfidentialUpdate"
+
+        h.coordinator.handleTestNotification(title: title, body: body, subtitle: nil, channelId: channelId, attachment: nil)
+        h.coordinator.handleSimulateRead(all: false, channelId: channelId)
+        h.coordinator.toggleVIPRoom(title: title)
+        h.coordinator.applyDisplaySelection(displayName, displayId: 1)
+        h.coordinator.selectAlertSound(soundName)
+        h.coordinator.handleRemoteCommand(command)
+        h.coordinator.handleRemoteCommand("privacy:on")
+        h.coordinator.selectDuration(7.5)
+
+        h.loginItem.legacyLaunchAgentPath = path
+        XCTAssertEqual(h.coordinator.toggleLaunchAtLogin(), .legacyLaunchAgentActive(plistPath: path))
+
+        let checked = expectation(description: "update check finishes")
+        let error = AppUpdateError.network(detail)
+        h.updater.checkResult = .failure(error)
+        h.coordinator.checkForUpdates(userInitiated: true) { status in
+            XCTAssertEqual(status, .failed(error.userMessage))
+            checked.fulfill()
+        }
+        wait(for: [checked], timeout: 2)
+
+        let messages = logger.messages
+        for secret in [title, body, channelId, displayName, soundName, command, path, detail] {
+            XCTAssertFalse(messages.contains { $0.contains(secret) })
+        }
+        XCTAssertTrue(messages.contains { $0.contains("event=testNotificationReceived") && $0.contains("priority=") })
+        XCTAssertTrue(messages.contains("[cli] level=info event=simulateReadReceived scope=channel"))
+        XCTAssertTrue(messages.contains("[remote] level=warning event=commandIgnored reason=unknownCommand"))
+        XCTAssertTrue(messages.contains("[remote] level=info event=privacyModeChanged enabled=true"))
+        XCTAssertTrue(messages.contains("[app] level=info event=targetDisplayChanged displayId=1"))
+        XCTAssertTrue(messages.contains("[app] level=info event=bannerDurationChanged milliseconds=7500"))
+        XCTAssertTrue(messages.contains("[app] level=warning event=launchAtLoginBlocked reason=legacyLaunchAgent"))
+        XCTAssertTrue(messages.contains("[updater] level=warning event=checkFailed reason=network"))
+    }
+
+    func testPresentationLogsTrackNewlyVisiblePanelsNotRendersOrBlockedBanners() {
+        let logger = RecordingLogger()
+        let h = makeHarness(logger: logger)
+        defer { h.overlay.stop() }
+
+        let item = NotificationClassifier.makeNotification(
+            recId: 1, title: "ConfidentialRoom", subtitle: nil, body: "ConfidentialMessage",
+            deliveredDate: h.clock.now(), isTest: false, rule: h.settings.load().mentionRule
+        )
+        h.coordinator.handleWatcherEvent(.notifications([item]))
+        h.coordinator.applyEffects([.renderBoard(h.engine.snapshot)])
+        XCTAssertEqual(logger.messages.filter { $0.hasPrefix("[board] level=info event=presented") }.count, 1)
+
+        h.coordinator.selectDisplayMode(.banner)
+        var reply = NotificationClassifier.makeNotification(
+            recId: 2, title: "ConfidentialThread", subtitle: nil, body: "ConfidentialReply",
+            deliveredDate: h.clock.now(), isTest: false, channelId: "1234", rule: h.settings.load().mentionRule
+        )
+        reply.thread = ThreadIdentity(channelId: "1234", parentRoom: item.title, topic: reply.title)
+        reply.channelSeq = 42
+        h.coordinator.handleScreenLocked()
+        h.coordinator.applyEffects([.showBanner(reply)])
+        XCTAssertFalse(logger.messages.contains { $0.hasPrefix("[toast] level=info event=presented") })
+
+        h.coordinator.handleScreenUnlocked()
+        h.coordinator.handleWatcherEvent(.notifications([reply]))
+        h.coordinator.applyEffects([.showBanner(reply)])
+        let presentations = logger.messages.filter { $0.hasPrefix("[toast] level=info event=presented") }
+        XCTAssertEqual(presentations.count, 1)
+        XCTAssertTrue(presentations.first?.contains("seq=42 threadId=1234") == true)
+        XCTAssertFalse(logger.messages.contains { $0.contains(item.title) || $0.contains(reply.title) || $0.contains(reply.body) })
     }
 
     func testStatusIconPresenterMatrix() {

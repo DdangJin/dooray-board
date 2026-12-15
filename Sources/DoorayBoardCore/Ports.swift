@@ -38,7 +38,7 @@ public protocol SettingsStorePort: Sendable {
 }
 
 public protocol LoggerPort: Sendable {
-    func log(_ message: String)
+    func log(_ event: LogEvent)
 }
 
 // MARK: - OS Watcher & Integration Ports

@@ -186,6 +186,7 @@ extension BoardEngine {
                 let cardIsVIP = _snapshot.cards[cIdx].isVIP || settings.isVIPChannel(title: _snapshot.cards[cIdx].title, thread: _snapshot.cards[cIdx].thread)
                 if !_snapshot.cards[cIdx].isPinned
                     && isNotificationMutedByKeywordLocked(updatedMsg, settings: settings, isVIP: cardIsVIP) {
+                    logDecisionLocked("board", "filterRemoved", item: updatedMsg, reason: "mutedKeyword")
                     let beforeCard = _snapshot.cards[cIdx]
                     cancelInFlightSummaryIfNeededLocked(for: beforeCard, to: &effects)
                     _snapshot.cards[cIdx].messages.remove(at: mIdx)
@@ -255,7 +256,7 @@ extension BoardEngine {
                 var effects: [BoardEffect] = []
                 let cardIsVIP = _snapshot.snoozedCards[sIdx].card.isVIP || settings.isVIPChannel(title: _snapshot.snoozedCards[sIdx].card.title, thread: _snapshot.snoozedCards[sIdx].card.thread)
                 if !_snapshot.snoozedCards[sIdx].card.isPinned
-                    && shouldRemoveMessageLocked(promotedMsg, settings: settings, isVIP: cardIsVIP) {
+                    && shouldRemoveMessageLocked(promotedMsg, settings: settings, isVIP: cardIsVIP, category: "board") {
                     _snapshot.snoozedCards[sIdx].card.messages.remove(at: mIdx)
                     if _snapshot.snoozedCards[sIdx].card.messages.isEmpty {
                         _snapshot.snoozedCards.remove(at: sIdx)
@@ -269,6 +270,7 @@ extension BoardEngine {
                 }
                 if upgradedToMention {
                     let entry = _snapshot.snoozedCards.remove(at: sIdx)
+                    logMessagesLocked(entry.card.messages, category: "board", event: "snoozeWoke", reason: "mentionPromotion")
                     let nextWake = rescheduleSnoozeWakeLocked()
                     let wokenId = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
                     sortAndCapCardsLocked(effects: &effects)
@@ -303,8 +305,9 @@ extension BoardEngine {
             let updated = bannerNotifications[bIdx]
             var effects: [BoardEffect] = []
             let isVIP = settings.isVIPChannel(title: updated.title, thread: updated.thread)
-            if isNotificationMutedByKeywordLocked(updated, settings: settings, isVIP: isVIP)
-                || (!isVIP && !settings.filterMode.allows(updated.priority) && !updated.isTest) {
+            let mutedByKeyword = isNotificationMutedByKeywordLocked(updated, settings: settings, isVIP: isVIP)
+            if mutedByKeyword || (!isVIP && !settings.filterMode.allows(updated.priority) && !updated.isTest) {
+                logDecisionLocked("toast", "filterRemoved", item: updated, reason: mutedByKeyword ? "mutedKeyword" : "priority")
                 bannerNotifications.remove(at: bIdx)
                 effects.append(.dismissBanner(updated.id))
                 effects.append(.notifyActiveCountChanged(visibleCountLocked))

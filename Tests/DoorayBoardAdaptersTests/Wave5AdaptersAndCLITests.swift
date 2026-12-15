@@ -409,11 +409,20 @@ struct Wave5AdaptersAndCLITests {
         #expect(badPrivacy.status == 2)
     }
 
-    @Test("ConsoleLogger async logging completes flush without leaking raw SESSION cookies")
-    func consoleLoggerAsyncRedaction() {
-        let logger = ConsoleLogger()
-        logger.log("[test] Cookie: SESSION=supersecret12345; Path=/")
-        logger.flush()
-        #expect(ConsoleLogger.redactSensitiveTokens("SESSION=abc123; foo=bar") == "SESSION=[REDACTED]; foo=bar")
+    @Test("ConsoleLogger drops credential assignments, injected lines and untrusted endpoint values")
+    func consoleLoggerAsyncRedaction() throws {
+        try withTempDirectory { dir in
+            let file = dir.appendingPathComponent("test.log")
+            let logger = ConsoleLogger(filePath: file.path)
+            logger.log("test", "failed", level: .error, fields: [
+                "reason": .code("SESSION=supersecret12345; Path=/"),
+                "operation": .code("https://example.invalid/?token=value"),
+                "state": .code("bad\nforged"), "code": .number(-1011),
+            ])
+            logger.flush()
+            let line = try String(contentsOf: file, encoding: .utf8)
+            #expect(line.hasSuffix("[test] level=error event=failed code=-1011\n"))
+            #expect(!line.contains("supersecret12345"))
+        }
     }
 }

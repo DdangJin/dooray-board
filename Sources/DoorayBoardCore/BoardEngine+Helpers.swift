@@ -168,6 +168,17 @@ extension BoardEngine {
         }
     }
 
+    func logDecisionLocked(_ category: StaticString, _ event: StaticString, item: DoorayNotification, reason: LogValue) {
+        logger?.log(category, event, fields: item.logFields.merging(["reason": reason], uniquingKeysWith: { _, value in value }))
+    }
+
+    func logMessagesLocked(_ messages: [DoorayNotification], category: StaticString, event: StaticString, reason: LogValue) {
+        guard let logger else { return }
+        for item in messages {
+            logger.log(category, event, fields: item.logFields.merging(["reason": reason], uniquingKeysWith: { _, value in value }))
+        }
+    }
+
     private func deliveryIndex(_ item: DoorayNotification, in messages: [DoorayNotification]) -> Int? {
         var closest: Int?
         var distance = TimeInterval.infinity
@@ -211,13 +222,18 @@ extension BoardEngine {
         }
         let identity = matchedID ?? recent.map { _snapshot.recentNotifications[$0].id }
         var matched = false
+        var mergedForLog: DoorayNotification?
         func merge(_ messages: inout [DoorayNotification]) -> Int? {
             let index: Int?
             if let identity { index = messages.firstIndex { $0.id == identity } }
             else { index = deliveryIndex(item, in: messages) }
             guard let index else { return nil }
             matched = true
-            messages[index] = mergedDelivery(messages[index], item)
+            let merged = mergedDelivery(messages[index], item)
+            messages[index] = merged
+            if logger != nil, mergedForLog == nil || (mergedForLog?.channelSeq == nil && merged.channelSeq != nil) {
+                mergedForLog = merged
+            }
             return index
         }
         if let recent {
@@ -252,6 +268,14 @@ extension BoardEngine {
                 }
                 break
             }
+        }
+        if let mergedForLog {
+            logDecisionLocked(
+                "app", "deliveryMerged", item: mergedForLog,
+                reason: matchedID == nil ? "duplicateDelivery" : "explicitCorrelation"
+            )
+        } else if matchedID != nil, let recent {
+            logDecisionLocked("app", "deliveryHistoryMerged", item: _snapshot.recentNotifications[recent], reason: "explicitCorrelation")
         }
         return matched
     }
@@ -692,7 +716,7 @@ extension BoardEngine {
                 restoreBannerGroupLocked(entry.card, preferredID: nil, to: &effects)
             }
             wokeAny = true
-            logger?.log("[board] auto-woke snoozed room '\(entry.card.title)' on new message")
+            logMessagesLocked(entry.card.messages, category: "board", event: "snoozeWoke", reason: "newMessage")
         }
         return wokeAny
     }

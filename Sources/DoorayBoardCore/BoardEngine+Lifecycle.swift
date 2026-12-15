@@ -33,6 +33,8 @@ extension BoardEngine {
         let cardTitle: String
         let navChannelId: String?
         let directChannelId: String?
+        let threadId: String?
+        let channelSeq: Int64?
         let memberId: String?
         let settings: SettingsSnapshot
         let dismissedBannerIds: [UUID]
@@ -50,12 +52,14 @@ extension BoardEngine {
         var channelId: String?
         let cardTitle: String
         let thread: ThreadIdentity?
+        let channelSeq: Int64?
         var dismissedBannerIds: [UUID] = []
         var boardCardsMutated = false
         var preEffects: [BoardEffect] = []
 
         if let cardIdx = _snapshot.cards.firstIndex(where: { $0.id == cardId }) {
             thread = _snapshot.cards[cardIdx].thread
+            channelSeq = _snapshot.cards[cardIdx].messages.first?.channelSeq
             cardTitle = _snapshot.cards[cardIdx].title
             channelId = _snapshot.cards[cardIdx].channelId
             if channelId == nil,
@@ -77,6 +81,7 @@ extension BoardEngine {
             // Opening the conversation handles every message coalesced into its banner.
             let group = removeBannerGroupLocked(containing: cardId)
             thread = banner.thread
+            channelSeq = banner.channelSeq
             cardTitle = banner.title
             channelId = banner.channelId ?? lookupChannelIdForTitleLocked(cardTitle, settings: settings)
             recordHandledMessagesLocked(group)
@@ -109,6 +114,8 @@ extension BoardEngine {
             cardTitle: cardTitle,
             navChannelId: navChannelId,
             directChannelId: channelId,
+            threadId: thread?.channelId,
+            channelSeq: channelSeq,
             memberId: memberId,
             settings: settings,
             dismissedBannerIds: dismissedBannerIds,
@@ -133,10 +140,20 @@ extension BoardEngine {
             optionPressed: optionPressed
         ), let url = deepLinkResolver?.buildChannelURL(channelId: context.navChannelId, memberId: context.memberId) {
             action = .openDeepLink(url)
-            logger?.log("[activate] action=deepLink hasChannelId=\(context.navChannelId != nil) parentFallback=\(context.directChannelId == nil && context.navChannelId != nil)")
+            logger?.log("activate", "deepLink", fields: [
+                "hasChannelId": .bool(context.navChannelId != nil),
+                "parentFallback": .bool(context.directChannelId == nil && context.navChannelId != nil),
+                "threadId": .id(context.threadId),
+                "seq": .number(context.channelSeq),
+            ])
         } else {
             action = .activateMessenger
-            logger?.log("[activate] action=activateMessenger hasChannelId=\(context.navChannelId != nil) activeMatch=\(activeCh != nil && activeCh == context.navChannelId)")
+            logger?.log("activate", "activateMessenger", fields: [
+                "hasChannelId": .bool(context.navChannelId != nil),
+                "activeMatch": .bool(activeCh != nil && activeCh == context.navChannelId),
+                "threadId": .id(context.threadId),
+                "seq": .number(context.channelSeq),
+            ])
         }
 
         var effects = context.cancelledEffects
@@ -205,6 +222,8 @@ extension BoardEngine {
                 cardTitle: recent.title,
                 navChannelId: navChannelId,
                 directChannelId: directChannelId,
+                threadId: recent.thread?.channelId,
+                channelSeq: recent.channelSeq,
                 memberId: memberId,
                 settings: settings,
                 dismissedBannerIds: [],

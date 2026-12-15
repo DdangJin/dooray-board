@@ -93,7 +93,8 @@ struct DoorayLogWatcherTests {
     func completesSeededTenantDataBlock() throws {
         try withTempDirectory { dir in
             let file = dir.appendingPathComponent("log.log")
-            let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: file.path, callbackQueue: nil)
+            let logger = StubLogger()
+            let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: file.path, logger: logger, callbackQueue: nil)
             let readChannels = LockedArray<String>()
             watcher.onEvent = { event in
                 if case .channelRead(let channelId, _) = event {
@@ -110,6 +111,9 @@ struct DoorayLogWatcherTests {
             watcher.readIncrementalForTesting()
             #expect(watcher.activeChannelId == "55501")
             #expect(readChannels.elements == ["55501"])
+            #expect(logger.messages.filter { $0.contains("event=channelOpened") } == [
+                "[dooray-log] level=debug event=channelOpened",
+            ])
         }
     }
 

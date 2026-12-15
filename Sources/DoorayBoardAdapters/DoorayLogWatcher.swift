@@ -38,7 +38,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             self?.handleFileSystemEvent()
         },
         onOpenFailure: { [weak self] err in
-            self?.logger?.log("[dooray-log] unable to open Dooray log dir (errno=\(err)); relying on timer polling")
+            self?.logger?.log("dooray-log", "directoryWatchFailed", level: .warning, fields: ["errno": .number(err)])
         }
     )
     private lazy var fileMonitor = FileEventMonitor(
@@ -495,7 +495,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             self.mapLock.unlock()
 
             guard isZero else { return }
-            self.logger?.log("[dooray-log] unread count 0 confirmed -> allRead")
+            self.logger?.log("dooray-log", "allReadConfirmed")
             self.emit(.allReadBefore(beforeDate))
         }
 
@@ -568,7 +568,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         if FileManager.default.fileExists(atPath: logFilePath) {
             seedCurrentLogStreaming()
         } else {
-            logger?.log("[dooray-log] log.log not present yet; waiting")
+            logger?.log("dooray-log", "logFileMissing")
         }
 
         mapLock.lock()
@@ -576,8 +576,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         let snapshot = titleToChannelId
         let titleCount = snapshot.count
         let activeSnapshot = currentActiveChannelId
-        let activeStr = activeSnapshot ?? "nil"
-        let unreadStr = currentUnreadCount.map(String.init) ?? "nil"
+        let unreadCount = currentUnreadCount
         let seededTransitions = recentSeedTransitions
         let seededHandler = _onSeededTransitions
         mapLock.unlock()
@@ -595,7 +594,12 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 seededHandler(seededTransitions, activeSnapshot)
             }
         }
-        logger?.log("[dooray-log] seeded: titles=\(titleCount) (incl. cache+rotated), activeChannel=\(activeStr), unread=\(unreadStr), offset=\(currentOffset)")
+        logger?.log("dooray-log", "seeded", fields: [
+            "titleCount": .number(titleCount),
+            "hasActiveChannel": .bool(activeSnapshot != nil),
+            "unreadCount": .number(unreadCount),
+            "offset": .number(currentOffset),
+        ])
     }
 
     private func seedCurrentLogStreaming() {
@@ -809,7 +813,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             cancelPendingAllRead()
             if emitEvents {
                 fileMonitor.reset()
-                logger?.log("[dooray-log] rotation detected, resetting offset to 0")
+                logger?.log("dooray-log", "logRotated")
             }
         } else if currentInode == 0 {
             currentInode = fdStat.inode
@@ -879,7 +883,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             }
         } catch {
             if emitEvents {
-                logger?.log("[dooray-log] read error: \(error)")
+                logger?.log("dooray-log", "readFailed", level: .warning, fields: ["errorCode": .number((error as NSError).code)])
             }
         }
     }
@@ -995,10 +999,10 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                             mapLock.unlock()
 
                             if awaitingHydration {
-                                logger?.log("[dooray-log] channel hydrated after reload -> \(unquoted) (awaiting unread decrease)")
+                                logger?.log("dooray-log", "channelHydrated", level: .debug)
                             } else {
                                 recordChannelReadTime(unquoted)
-                                logger?.log("[dooray-log] channel opened -> \(unquoted)")
+                                logger?.log("dooray-log", "channelOpened", level: .debug)
                                 emit(.channelRead(channelId: unquoted, knownTitles: toKnownTitles))
                             }
                         }
@@ -1029,12 +1033,16 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 if emitEvents && newCount < oldCount,
                    let active = activeChannelId {
                     if active == AppConstants.doorayThreadsOverviewChannelId {
-                        logger?.log("[dooray-log] unread decreased (\(oldCount)->\(newCount)) on threads overview")
+                        logger?.log("dooray-log", "unreadDecreased", level: .debug, fields: [
+                            "previousCount": .number(oldCount), "count": .number(newCount), "view": "threadsOverview",
+                        ])
                         emit(.threadsOverviewUnreadDecreased)
                     } else {
                         recordChannelReadTime(active)
                         let titles = titlesForChannel(active)
-                        logger?.log("[dooray-log] unread decreased (\(oldCount)->\(newCount)) on active channel \(active)")
+                        logger?.log("dooray-log", "unreadDecreased", level: .debug, fields: [
+                            "previousCount": .number(oldCount), "count": .number(newCount), "view": "channel",
+                        ])
                         emit(.channelRead(channelId: active, knownTitles: titles))
                     }
                 } else if emitEvents && newCount > oldCount {
