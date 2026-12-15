@@ -415,6 +415,27 @@ struct DoorayLogWatcherTests {
         }
     }
 
+    @Test("Thread candidates from startup and new notifications retain distinct IDs even for identical titles")
+    func threadCandidatesFromLog() throws {
+        try withTempDirectory { dir in
+            let path = dir.appendingPathComponent("log.log").path
+            try """
+            [info] 노티 :: {"channelId":"201","title":"개발 | 동일 주제"}
+            [info] 노티 :: {"channelId":"202","title":"개발 | 동일 주제"}
+            [info] 노티 :: {"channelId":"203","title":"개발"}
+
+            """.write(toFile: path, atomically: true, encoding: .utf8)
+            let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: path, callbackQueue: nil)
+            let candidates = LockedArray<String>()
+            watcher.onThreadCandidates = { ids in for id in ids { candidates.append(id) } }
+            watcher.seedForTesting()
+            #expect(Set(candidates.elements) == ["201", "202"])
+            try append("[info] 노티 :: {\"channelId\":\"204\",\"title\":\"개발 | 새 글\"}\n", to: path)
+            watcher.readIncrementalForTesting()
+            #expect(candidates.last == "204")
+        }
+    }
+
     @Test("Truncated 128-char thread title resolves thread channelId and read-suppression instead of parent room")
     func truncatedThreadTitleLookupAndReadSuppression() throws {
         try withTempDirectory { dir in

@@ -21,7 +21,8 @@ flowchart LR
     UN["macOS usernoted DB<br/>(db2/db · 읽기 전용)"] -->|"kqueue + 완화 폴링"| UNW["UserNotedWatcher<br/>(DoorayBoardAdapters)"]
     DL["Dooray Messenger<br/>log.log + YYYY-MM-DD.log"] -->|"inode/offset tail 감시"| DLW["DoorayLogWatcher<br/>(DoorayBoardAdapters)"]
     DND["macOS DoNotDisturb<br/>Assertions.json (읽기 전용)"] -->|"kqueue 감시"| FMW["FocusModeWatcher<br/>(DoorayBoardAdapters)"]
-    DC["Dooray Cookies + config.json<br/>(인메모리 SQLite :memory:)"] -->|"WAPI /channel & /thread-channels"| ENR["DoorayAttachmentEnricher<br/>+ ThreadReplyWatcher"]
+    DC["Dooray Cookies + config.json<br/>(인메모리 SQLite :memory:)"] -->|"WAPI /channel · WebSocket 인증"| ENR["DoorayAttachmentEnricher<br/>+ ThreadReplyWatcher"]
+    WS["ThreadSocket"] -->|"글타래 생성·답글·본인 읽음 순번"| ENR
 
     UNW -->|"NotificationFeedEvent"| COORD["AppSessionCoordinator<br/>(DoorayBoardUI)"]
     DLW -->|"ReadSyncEvent"| COORD
@@ -55,8 +56,10 @@ flowchart LR
 - **원본 요청**: 메시지에 적힌 URL을 따라가지 않고 숫자로 검증한 스티커 팩과 스티커 ID 또는 대화방과 파일 ID로 메신저 API 경로를 구성합니다.
   응답을 받은 뒤 크기와 이미지 형식을 검사하고 GIF 프레임을 변환하지 않은 채 보드와 배너에 전달합니다.
 - **`:memory:` 쿠키 + WAPI 첨부 보강**: `config.json` 기반 `apiHost`로 `Cookies`(+`-wal`) 변경을 감지할 때만 `sqlite3_backup_init`으로 `:memory:` 복제(900s 적중/30s 미적중/60s 거부 쿨다운 및 401/403 동일 시그니처 재클론 단락)해 `/messenger/v1/api/channel/<id>/logs`를 비동기 조회합니다. 인플라이트 병합, `purgeGeneration` 스테일 차단, `±120s` + 정규화 본문/발신자 매칭, `1.0s` 1회 재시도로 첨부 제목·본문·링크·색상·멘션 승격을 반영합니다.
-- **글타래 답글 감시 (`DoorayThreadReplyWatcher`)**: 시작 시 `/messenger/v1/api/thread-channels`(참여 최신 20개)를 베이스라인으로 삼고 오프라인·저전력 시작·초기 0스레드 정지를 자동 복구합니다. 기읽음(`seq <= readSeq`)을 차단하고, `recentEntries`·`/logs`·배치 멤버 이름(`/v2/wapi/members?ids=...`, 50건 청크) 및 사진/파일 답글(`[사진]`/`[파일]`)을 해석하며, 단문 한국어·미디어 OS 알림 중복을 제거하고 일부만 읽은 경우 읽은 순번까지 정리합니다. 누락된 순번은 최대 5개 대화방씩 재조회하며, 최근 100건 밖의 누락분은 복구되지 않을 수 있습니다.
-- **글타래 판정**: 참여 목록에서 채널 ID를 확인한 뒤에만 글타래로 표시합니다. 그 전에는 `대화방 | 주제`도 일반 대화방이며 부모방 규칙을 상속하지 않습니다. 대화방 생성·멤버 초대 기록은 주제와 답글에서 제외합니다.
+- **글타래 감지**: `ThreadSocket`은 글타래 생성·참여와 답글 이벤트에서 채널 ID를 얻습니다. 서버에 연결 유지용 `ping`만 보내고 읽음·접속 상태 변경을 요청하지 않습니다.
+- **글타래 판정**: 알림 제목과 방문 기록은 후보를 찾는 데만 씁니다. 개별 채널에서 ID, `type: thread`, 부모 ID를 확인한 뒤 부모방 규칙을 적용합니다.
+- **읽음과 복구**: 메뉴의 레드닷을 개별 답글 읽음으로 해석하지 않습니다. 본인 읽음 이벤트와 개별 채널의 `readSeq`를 사용합니다. 누락된 순번은 `/logs`로 최대 5개 대화방씩 보충합니다.
+- **한계**: 최근 100건 밖의 답글이나 연결 단절 중에 생성돼 로컬 기록에 남지 않은 글타래는 복구되지 않을 수 있습니다.
 - **이중 소스 병합 & 부모방 상속**: `BoardEngine`은 `usernoted`(`recId > 0`)와 `DoorayThreadReplyWatcher`(`recId == 0`)의 동일 글타래 알림을 자동 병합하고, `ChannelTitleMatcher.matchesRoomOrParent`로 부모 대화방의 숨김·일시숨김·VIP 규칙을 하위 글타래에 상속합니다.
 
 ### ④ `NotificationClassifier`, `FocusModeWatcher`, `GlobalHotKeyManager` & `BoardEngine`

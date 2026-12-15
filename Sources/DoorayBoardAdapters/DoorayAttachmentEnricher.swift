@@ -107,9 +107,11 @@ public struct DoorayThreadChannelSummary: Equatable, Sendable {
 
 public struct DoorayThreadChannelsSnapshot: Equatable, Sendable {
     public let threads: [DoorayThreadChannelSummary]
+    public let failedChannelIds: Set<String>
 
-    public init(threads: [DoorayThreadChannelSummary]) {
+    public init(threads: [DoorayThreadChannelSummary], failedChannelIds: Set<String> = []) {
         self.threads = threads
+        self.failedChannelIds = failedChannelIds
     }
 }
 
@@ -132,6 +134,7 @@ public protocol ChannelLogsFetching: AnyObject, Sendable {
     )
 
     func fetchThreadChannels(
+        channelIds: [String],
         completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void
     )
 
@@ -143,9 +146,10 @@ public protocol ChannelLogsFetching: AnyObject, Sendable {
 
 public extension ChannelLogsFetching {
     func fetchThreadChannels(
+        channelIds: [String],
         completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void
     ) {
-        completion(nil)
+        completion(channelIds.isEmpty ? DoorayThreadChannelsSnapshot(threads: []) : nil)
     }
 
     func resolveMemberNames(
@@ -228,7 +232,27 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private let maxMemberNameCacheEntries = 500
     private var inFlightIds: Set<UUID> = []
     private var inFlightByChannel: [String: [(_ logs: [[String: Any]]?, _ hasPrev: Bool, _ didSucceed: Bool) -> Void]] = [:]
-    private var inFlightThreadChannelsWaiters: [@Sendable (DoorayThreadChannelsSnapshot?) -> Void] = []
+    private enum ThreadDetail {
+        case thread(DoorayThreadChannelSummary)
+        case notThread
+        case failed
+    }
+
+    // The batch and per-channel waiters are owned by enrichQueue until deinit.
+    private final class ThreadDetailBatch {
+        var remaining: Int
+        var summaries: [DoorayThreadChannelSummary] = []
+        var failedChannelIds: Set<String>
+
+        init(remaining: Int, failedChannelIds: Set<String>) {
+            self.remaining = remaining
+            self.failedChannelIds = failedChannelIds
+        }
+    }
+
+    private var threadDetailWaiters: [String: [(String, ThreadDetail) -> Void]] = [:]
+    private var pendingThreadDetails: Set<String> = []
+    private var activeThreadDetailCount = 0
     private var inFlightMemberWaiters: [String: [@Sendable () -> Void]] = [:]
     private var channelLogsCache: [String: (logs: [[String: Any]], hasPrev: Bool, limit: Int, fetchedAt: Date)] = [:]
     private var memberNameCache: [String: (name: String?, fetchedAt: Date)] = [:]
@@ -326,10 +350,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         for waiter in leftoverChannelWaiters {
             waiter(nil, false, false)
         }
-        let leftoverThreadWaiters = inFlightThreadChannelsWaiters
-        inFlightThreadChannelsWaiters.removeAll()
-        for waiter in leftoverThreadWaiters {
-            Self.deliverOnQueue(callbackQueue) { waiter(nil) }
+        for (id, waiters) in threadDetailWaiters {
+            for waiter in waiters {
+                waiter(id, .failed)
+            }
         }
         let leftoverMemberWaiters = Array(inFlightMemberWaiters.values.joined())
         inFlightMemberWaiters.removeAll()
@@ -1046,37 +1070,134 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     }
 
     public func fetchThreadChannels(
+        channelIds: [String],
         completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void
     ) {
         let cbQueue = callbackQueue
-        enrichQueue.async { [weak self] in
+        guard !channelIds.isEmpty else {
+            Self.deliverOnQueue(cbQueue) { completion(DoorayThreadChannelsSnapshot(threads: [])) }
+            return
+        }
+        var validIds: Set<String> = []
+        var invalidIds: Set<String> = []
+        for id in channelIds {
+            if DoorayDeepLinkResolver.isStrictAsciiDigits(id) {
+                validIds.insert(id)
+            } else {
+                invalidIds.insert(id)
+            }
+        }
+        guard !validIds.isEmpty else {
+            Self.deliverOnQueue(cbQueue) { completion(nil) }
+            return
+        }
+
+        enrichQueue.async { [weak self, validIds, invalidIds] in
             guard let self else {
                 Self.deliverOnQueue(cbQueue) { completion(nil) }
                 return
             }
-            self.inFlightThreadChannelsWaiters.append(completion)
-            guard self.inFlightThreadChannelsWaiters.count == 1 else {
-                return
-            }
-            self.fetchAuthenticatedWAPIAsync(
-                path: "/messenger/v1/api/thread-channels",
-                logTag: "thread-channels"
-            ) { [weak self] data, didSucceed in
-                guard let self else { return }
-                self.enrichQueue.async { [weak self] in
-                    guard let self else { return }
-                    let waiters = self.inFlightThreadChannelsWaiters
-                    self.inFlightThreadChannelsWaiters.removeAll()
-                    let snapshot = didSucceed ? self.decodeThreadChannelsSnapshot(from: data) : nil
-                    if didSucceed && data != nil && snapshot == nil {
-                        self.logger?.log("[enrich] WAPI JSON invalid for thread-channels")
+            let batch = ThreadDetailBatch(remaining: validIds.count, failedChannelIds: invalidIds)
+            let collect: (String, ThreadDetail) -> Void = { id, result in
+                switch result {
+                case .thread(let summary): batch.summaries.append(summary)
+                case .notThread: break
+                case .failed: batch.failedChannelIds.insert(id)
+                }
+                batch.remaining -= 1
+                guard batch.remaining == 0 else { return }
+
+                // A failed read must not turn into a successful empty baseline.
+                let snapshot: DoorayThreadChannelsSnapshot?
+                if !batch.failedChannelIds.isEmpty && batch.summaries.isEmpty {
+                    snapshot = nil
+                } else {
+                    batch.summaries.sort { lhs, rhs in
+                        if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+                        return lhs.channelId > rhs.channelId
                     }
-                    for waiter in waiters {
-                        Self.deliverOnQueue(self.callbackQueue) { waiter(snapshot) }
+                    snapshot = DoorayThreadChannelsSnapshot(threads: batch.summaries, failedChannelIds: batch.failedChannelIds)
+                }
+                Self.deliverOnQueue(cbQueue) { completion(snapshot) }
+            }
+            for id in validIds {
+                if self.threadDetailWaiters[id] == nil {
+                    self.pendingThreadDetails.insert(id)
+                }
+                self.threadDetailWaiters[id, default: []].append(collect)
+            }
+            self.startPendingThreadDetails()
+        }
+    }
+
+    private func startPendingThreadDetails() {
+        while activeThreadDetailCount < 4, let id = pendingThreadDetails.popFirst() {
+            activeThreadDetailCount += 1
+            fetchAuthenticatedWAPIAsync(path: "/messenger/v1/api/channel/\(id)", logTag: "thread detail") { [weak self] data, didSucceed in
+                self?.enrichQueue.async { [weak self] in
+                    guard let self else { return }
+                    let result = didSucceed ? self.decodeThreadDetail(from: data, channelId: id) : .failed
+                    let waiters = self.threadDetailWaiters.removeValue(forKey: id)
+                    self.activeThreadDetailCount -= 1
+                    waiters?.forEach { $0(id, result) }
+                    self.startPendingThreadDetails()
+                }
+            }
+        }
+    }
+
+    func authorizeThreadSocket() async -> (request: URLRequest, memberId: String)? {
+        await withCheckedContinuation { continuation in
+            enrichQueue.async { [weak self] in
+                guard let self,
+                      let host = DoorayDeepLinkResolver.sanitizeDomain(self.deepLinkResolver.apiHost)?.lowercased() else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                self.fetchAuthenticatedWAPIAsync(
+                    path: "/messenger/v1/api/members/me?v=0.2.0",
+                    logTag: "socket authorization",
+                    expectedHost: host
+                ) { [weak self] data, didSucceed in
+                    guard let queue = self?.enrichQueue, didSucceed else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    queue.async { [weak self] in
+                        continuation.resume(returning: self?.makeThreadSocketAuthorization(from: data, host: host))
                     }
                 }
             }
         }
+    }
+
+    private func makeThreadSocketAuthorization(from data: Data?, host: String) -> (request: URLRequest, memberId: String)? {
+        guard deepLinkResolver.apiHost?.lowercased() == host,
+              let content = Self.decodeWAPIResult(from: data)?["content"] as? [String: Any],
+              let memberId = content["id"] as? String,
+              DoorayDeepLinkResolver.isStrictAsciiDigits(memberId),
+              let token = content["accessToken"] as? String, !token.isEmpty,
+              let path = content["websocketUrl"] as? String, path.hasPrefix("/"), !path.hasPrefix("//"),
+              var components = URLComponents(string: path), components.scheme == nil, components.host == nil,
+              components.query == nil, components.fragment == nil,
+              !components.path.hasPrefix("//"), !components.path.contains("\\"),
+              let cookie = readSessionCookie(forHost: host),
+              deepLinkResolver.apiHost?.lowercased() == host else {
+            return nil
+        }
+
+        components.scheme = "wss"
+        components.host = host
+        components.queryItems = [URLQueryItem(name: "token", value: token)]
+        // Preserve a literal plus even when the server decodes form-style query values.
+        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        guard let url = components.url, url.host == host else { return nil }
+
+        var request = URLRequest(url: url)
+        request.httpShouldHandleCookies = false
+        request.setValue("https://\(host)", forHTTPHeaderField: "Origin")
+        request.setValue("SESSION=\(cookie)", forHTTPHeaderField: "Cookie")
+        return (request, memberId)
     }
 
     public func resolveMemberNames(
@@ -1222,16 +1343,20 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private static func parseInt64(_ raw: Any?) -> Int64? {
         if let s = raw as? Int64 { return s }
         if let s = raw as? Int { return Int64(s) }
-        if let d = raw as? Double { return Int64(d) }
+        if let d = raw as? Double { return Int64(exactly: d.rounded(.towardZero)) }
         return nil
     }
 
-    private func decodeMemberNamesPayload(from data: Data?) -> [String: String]? {
+    private static func decodeWAPIResult(from data: Data?) -> [String: Any]? {
         guard let data,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let result = json["result"] as? [String: Any] else {
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
+        return json["result"] as? [String: Any]
+    }
+
+    private func decodeMemberNamesPayload(from data: Data?) -> [String: String]? {
+        guard let result = Self.decodeWAPIResult(from: data) else { return nil }
         var mapped: [String: String] = [:]
         if let contents = result["contents"] as? [[String: Any]] {
             for item in contents {
@@ -1253,117 +1378,79 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         return nil
     }
 
-    private func decodeThreadChannelsSnapshot(from data: Data?) -> DoorayThreadChannelsSnapshot? {
-        guard let data,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let result = json["result"] as? [String: Any],
-              let contents = result["contents"] as? [[String: Any]] else {
-            return nil
+    private func decodeThreadDetail(from data: Data?, channelId: String) -> ThreadDetail {
+        guard let result = Self.decodeWAPIResult(from: data),
+              let item = result["content"] as? [String: Any],
+              item["channelId"] as? String == channelId,
+              let type = item["type"] as? String, !type.isEmpty else {
+            return .failed
+        }
+        guard type == "thread" else { return .notThread }
+        guard let parentChannelId = item["parentChannelId"] as? String,
+              DoorayDeepLinkResolver.isStrictAsciiDigits(parentChannelId),
+              parentChannelId != channelId else {
+            return .failed
         }
         let references = result["references"] as? [String: Any]
         let channelMap = references?["channelMap"] as? [String: [String: Any]] ?? [:]
         let channelLogMap = references?["channelLogMap"] as? [String: [String: Any]] ?? [:]
 
-        var entriesByChannel: [String: [DoorayChannelLogEntry]] = [:]
-        for (logId, rawLog) in channelLogMap {
-            guard let logChannelId = rawLog["channelId"] as? String,
-                  DoorayDeepLinkResolver.isStrictAsciiDigits(logChannelId),
-                  let parsed = parseChannelLogEntry(rawLog, fallbackChannelId: logChannelId, referencedLogId: logId) else {
-                continue
-            }
-            entriesByChannel[logChannelId, default: []].append(parsed)
-        }
-
-        var summaries: [DoorayThreadChannelSummary] = []
-        summaries.reserveCapacity(contents.count)
-        for item in contents {
-            guard let channelId = (item["channelId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  DoorayDeepLinkResolver.isStrictAsciiDigits(channelId) else {
-                continue
-            }
-            let parentChannelId = (item["parentChannelId"] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedParentId = parentChannelId?.isEmpty == false ? parentChannelId : nil
-            let parentInfo = resolvedParentId.flatMap { channelMap[$0] }
-            let parentTitle = cleanAttachmentText(parentInfo?["title"] as? String)
-            let parentOpponentRaw = (parentInfo?["opponentId"] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let parentOpponentId = parentOpponentRaw?.isEmpty == false ? parentOpponentRaw : nil
-
-            let parentLogRaw = (item["parentChannelLogId"] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedParentLogId = parentLogRaw?.isEmpty == false ? parentLogRaw : nil
-            let rootMessageText: String? = resolvedParentLogId.flatMap { logId in
-                guard let rootRaw = channelLogMap[logId],
-                      let parsedRoot = parseChannelLogEntry(
-                        rootRaw,
-                        fallbackChannelId: resolvedParentId ?? (rootRaw["channelId"] as? String) ?? channelId,
-                        referencedLogId: logId
-                      ) else {
-                    return nil
-                }
-                if !parsedRoot.displayText.isEmpty {
-                    return parsedRoot.displayText
-                }
-                if let attTitle = parsedRoot.attachment?.title, !attTitle.isEmpty {
-                    return attTitle
-                }
-                if let attText = parsedRoot.attachment?.text, !attText.isEmpty {
-                    return attText
-                }
+        let parentInfo = channelMap[parentChannelId]
+        let parentTitle = cleanAttachmentText(parentInfo?["title"] as? String)
+        let parentOpponentRaw = (parentInfo?["opponentId"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let parentOpponentId = parentOpponentRaw?.isEmpty == false ? parentOpponentRaw : nil
+        let parentLogRaw = (item["parentChannelLogId"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let parentLogId = parentLogRaw?.isEmpty == false ? parentLogRaw : nil
+        let rootMessageText: String? = parentLogId.flatMap { logId in
+            guard let root = channelLogMap[logId],
+                  let entry = parseChannelLogEntry(root, fallbackChannelId: parentChannelId, referencedLogId: logId) else {
                 return nil
             }
-
-            let threadLogIds = (item["threadLogs"] as? [String]) ?? []
-            var mergedById: [String: DoorayChannelLogEntry] = [:]
-            for parsed in entriesByChannel[channelId] ?? [] {
-                mergedById[parsed.id] = parsed
-            }
-            for logId in threadLogIds {
-                // Entries with an explicit channel are already indexed under that channel.
-                if let rawLog = channelLogMap[logId], rawLog["channelId"] as? String == nil,
-                   let parsed = parseChannelLogEntry(rawLog, fallbackChannelId: channelId, referencedLogId: logId),
-                   mergedById[parsed.id] == nil {
-                    mergedById[parsed.id] = parsed
-                }
-            }
-            let recentEntries = mergedById.values.sorted { lhs, rhs in
-                if lhs.seq != rhs.seq { return lhs.seq < rhs.seq }
-                return lhs.sentAt < rhs.sentAt
-            }
-
-            let seq = Self.parseInt64(item["seq"]) ?? 0
-            let readSeq = Self.parseInt64(item["readSeq"]) ?? 0
-            let unreadCount = Int(Self.parseInt64(item["unreadCount"]) ?? 0)
-            let updatedAt = Self.parseTimestampMs(item["updatedAt"])
-                .map { Date(timeIntervalSince1970: $0 / 1000.0) } ?? clock.now()
-
-            let rawTitle = item["title"] as? String
-            summaries.append(
-                DoorayThreadChannelSummary(
-                    channelId: channelId,
-                    parentChannelId: resolvedParentId,
-                    parentChannelTitle: parentTitle,
-                    parentChannelOpponentId: parentOpponentId,
-                    parentChannelLogId: resolvedParentLogId,
-                    rootMessageText: rootMessageText,
-                    title: Self.isChannelEvent(rawTitle) ? nil : cleanAttachmentText(rawTitle),
-                    seq: seq,
-                    readSeq: readSeq,
-                    unreadCount: unreadCount,
-                    updatedAt: updatedAt,
-                    recentEntries: recentEntries
-                )
-            )
+            let text = entry.displayText
+            if !text.isEmpty { return text }
+            if let title = entry.attachment?.title, !title.isEmpty { return title }
+            if let body = entry.attachment?.text, !body.isEmpty { return body }
+            return nil
         }
 
-        summaries.sort { lhs, rhs in
-            if lhs.updatedAt != rhs.updatedAt {
-                return lhs.updatedAt > rhs.updatedAt
+        var mergedById: [String: DoorayChannelLogEntry] = [:]
+        for (logId, rawLog) in channelLogMap where rawLog["channelId"] as? String == channelId {
+            if let entry = parseChannelLogEntry(rawLog, fallbackChannelId: channelId, referencedLogId: logId) {
+                mergedById[entry.id] = entry
             }
-            return lhs.channelId > rhs.channelId
         }
-        return DoorayThreadChannelsSnapshot(threads: summaries)
+        for logId in item["threadLogs"] as? [String] ?? [] {
+            // Only listed entries may fall back to the thread ID when no channel was supplied.
+            if let rawLog = channelLogMap[logId], rawLog["channelId"] as? String == nil,
+               let entry = parseChannelLogEntry(rawLog, fallbackChannelId: channelId, referencedLogId: logId),
+               mergedById[entry.id] == nil {
+                mergedById[entry.id] = entry
+            }
+        }
+        let recentEntries = mergedById.values.sorted { lhs, rhs in
+            if lhs.seq != rhs.seq { return lhs.seq < rhs.seq }
+            return lhs.sentAt < rhs.sentAt
+        }
+
+        let updatedAt = Self.parseTimestampMs(item["updatedAt"])
+            .map { Date(timeIntervalSince1970: $0 / 1000.0) } ?? clock.now()
+        let rawTitle = item["title"] as? String
+        return .thread(DoorayThreadChannelSummary(
+            channelId: channelId,
+            parentChannelId: parentChannelId,
+            parentChannelTitle: parentTitle,
+            parentChannelOpponentId: parentOpponentId,
+            parentChannelLogId: parentLogId,
+            rootMessageText: rootMessageText,
+            title: Self.isChannelEvent(rawTitle) ? nil : cleanAttachmentText(rawTitle),
+            seq: Self.parseInt64(item["seq"]) ?? 0,
+            readSeq: Self.parseInt64(item["readSeq"]) ?? 0,
+            unreadCount: Int(Self.parseInt64(item["unreadCount"]) ?? 0),
+            updatedAt: updatedAt,
+            recentEntries: recentEntries
+        ))
     }
 
     private static func isChannelEvent(_ text: String?) -> Bool {
@@ -1530,9 +1617,14 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private func fetchAuthenticatedWAPIAsync(
         path: String,
         logTag: String,
+        expectedHost: String? = nil,
         completion: @escaping @Sendable (_ data: Data?, _ didSucceed: Bool) -> Void
     ) {
         let host = deepLinkResolver.apiHost
+        if let expectedHost, host?.lowercased() != expectedHost {
+            completion(nil, false)
+            return
+        }
         let now = clock.now()
         if isRejectedSignatureActive(host: host, now: now) {
             completion(nil, false)
@@ -1549,7 +1641,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             return
         }
 
-        performAuthenticatedWAPIRequestAsync(host: host, path: path, logTag: logTag, cookie: initialCookie) { [weak self] data, statusCode, didSucceed in
+        performAuthenticatedWAPIRequestAsync(host: host, path: path, logTag: logTag, cookie: initialCookie, expectedHost: expectedHost) { [weak self] data, statusCode, didSucceed in
             guard let self else {
                 completion(nil, false)
                 return
@@ -1562,11 +1654,15 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                         return
                     }
                     let retryHost = self.deepLinkResolver.apiHost
+                    if let expectedHost, retryHost?.lowercased() != expectedHost {
+                        completion(nil, false)
+                        return
+                    }
                     let currentSig = CookieFileSignature.capture(dbPath: self.cookieDBPath)
                     if currentSig != initialSig,
                        let freshCookie = self.readSessionCookie(forHost: retryHost),
                        freshCookie != initialCookie {
-                        self.performAuthenticatedWAPIRequestAsync(host: retryHost, path: path, logTag: logTag, cookie: freshCookie) { [weak self] retryData, retryCode, retrySucceed in
+                        self.performAuthenticatedWAPIRequestAsync(host: retryHost, path: path, logTag: logTag, cookie: freshCookie, expectedHost: expectedHost) { [weak self] retryData, retryCode, retrySucceed in
                             if Self.authFailureStatusCodes.contains(retryCode) {
                                 self?.invalidateCachedCookie(matching: freshCookie)
                                 self?.recordRejectedCookie(host: retryHost, cookie: freshCookie, now: self?.clock.now() ?? Date())
@@ -1590,6 +1686,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         path: String,
         logTag: String,
         cookie: String,
+        expectedHost: String?,
         completion: @escaping @Sendable (_ data: Data?, _ statusCode: Int, _ didSucceed: Bool) -> Void
     ) {
         guard let host, !host.isEmpty,
@@ -1634,10 +1731,21 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             if let error {
                 let nsErr = error as NSError
                 if !(nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled) {
-                    self?.logger?.log("[enrich] WAPI request error for \(logTag): \(error.localizedDescription)")
+                    if expectedHost != nil {
+                        self?.logger?.log("[enrich] WAPI request error for \(logTag)")
+                    } else {
+                        self?.logger?.log("[enrich] WAPI request error for \(logTag): \(error.localizedDescription)")
+                    }
                 }
                 finishOnce(nil, statusCode, false)
                 return
+            }
+            if let expectedHost {
+                guard let url = response?.url, url.host?.lowercased() == expectedHost,
+                      url.scheme == "https", url.port == nil || url.port == 443 else {
+                    finishOnce(nil, 0, false)
+                    return
+                }
             }
             guard statusCode == 200, let data else {
                 if !Self.authFailureStatusCodes.contains(statusCode) {

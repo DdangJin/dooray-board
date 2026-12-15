@@ -120,7 +120,9 @@ struct ThreadAndAdapterResilienceTests {
             }
         }
 
-        func fetchThreadChannels(completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void) {
+        let requestedChannels = LockedArray<[String]>()
+        func fetchThreadChannels(channelIds: [String], completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void) {
+            requestedChannels.append(channelIds)
             let (deferred, result) = lock.withLock {
                 threadFeedCount += 1
                 if holdFeed { feeds.append(completion) }
@@ -150,12 +152,12 @@ struct ThreadAndAdapterResilienceTests {
         let reads = LockedArray<String>()
         let partialReads = LockedArray<Int64>()
 
-        init(lowPower: Bool = false) {
+        init(lowPower: Bool = false, stream: (any ThreadEventStreaming)? = nil) {
             scheduler = FakeScheduler(clock: clock)
             watcher = DoorayThreadReplyWatcher(
                 logsFetcher: fetcher, settingsStore: MemSettings(), memberIdProvider: { nil },
                 activeChannelIdProvider: { nil }, clock: clock, calendar: StubCal(), scheduler: scheduler,
-                callbackQueue: nil, minPollCooldown: 0, initialLowPowerMode: lowPower
+                callbackQueue: nil, minPollCooldown: 0, initialLowPowerMode: lowPower, eventStream: stream
             )
             let emitted = self.emitted
             let reads = self.reads
@@ -187,6 +189,153 @@ struct ThreadAndAdapterResilienceTests {
             scheduler.advance(by: 1.5)
             watcher.flushForTesting()
         }
+    }
+
+    private final class Events: ThreadEventStreaming, @unchecked Sendable {
+        let sinks = LockedArray<@Sendable (ThreadSocketEvent) -> Void>()
+        let stops = LockedArray<Bool>()
+        func start(_ receive: @escaping @Sendable (ThreadSocketEvent) -> Void) { sinks.append(receive) }
+        func stop() { stops.append(true) }
+        func send(_ event: ThreadSocketEvent) { sinks.elements.last?(event) }
+    }
+
+    @Test("Socket discovery fetches only the changed ID and never replays duplicate or own messages")
+    func liveDetails() {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        h.fetcher.setThreadSnapshot(.init(threads: []))
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+        let own = DoorayChannelLogEntry(id: "9", channelId: "9101", seq: 2, type: 0, senderId: "42",
+                                       senderName: "본인", sentAt: h.clock.now(), text: "내 답글", isBotMessage: false, attachment: nil)
+        h.setFeed(2, read: 0, entries: [h.entry(1), own])
+        stream.send(.changed(channelId: "9101"))
+        stream.send(.changed(channelId: "9101"))
+        h.watcher.flushForTesting()
+        #expect(h.fetcher.requestedChannels.elements.last == ["9101"])
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [1])
+        stream.send(.read(channelId: "9101", through: 1))
+        stream.send(.read(channelId: "9101", through: 1))
+        stream.send(.read(channelId: "500", through: 5))
+        h.watcher.flushForTesting()
+        #expect(h.partialReads.elements == [1])
+        #expect(h.reads.elements.isEmpty)
+    }
+
+    @Test("New events during detail lookup stay queued and a read raced ahead of the response wins")
+    func eventWhileFetching() {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        h.fetcher.setThreadSnapshot(.init(threads: []))
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+        h.fetcher.deferFeed(true)
+        stream.send(.changed(channelId: "9101"))
+        stream.send(.read(channelId: "9101", through: 1))
+        stream.send(.changed(channelId: "9102"))
+        h.watcher.flushForTesting()
+        h.setFeed(1, read: 0, entries: [h.entry(1)])
+        h.fetcher.resolveFeed()
+        h.watcher.flushForTesting()
+        #expect(h.fetcher.requestedChannels.elements.last == ["9102"])
+        h.fetcher.setThreadSnapshot(threadWatcherSnapshot("9102", seq: 1, readSeq: 0, at: h.clock.now(), entries: [h.entry(1, channel: "9102")]))
+        h.fetcher.resolveFeed()
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.compactMap(\.channelId) == ["9102"])
+    }
+
+    @Test("Delayed local discovery seeds old history without notifying and delivers the first live reply")
+    func lateLogSeed() {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        let old = h.clock.now().addingTimeInterval(-3)
+        h.fetcher.setThreadSnapshot(.init(threads: []))
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+        h.fetcher.setThreadSnapshot(threadWatcherSnapshot("9101", seq: 7, readSeq: 0, at: old, entries: [h.entry(7, at: old)]))
+        h.watcher.seedThreadCandidates(["9101"])
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.isEmpty)
+        #expect(h.watcher.recentNotifications.compactMap(\.channelSeq) == [7])
+        h.setFeed(8, read: 0, entries: [h.entry(8)])
+        stream.send(.changed(channelId: "9101", seq: 8))
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [8])
+    }
+
+    @Test("A socket sequence ahead of channel detail recovers through logs and is emitted once")
+    func laggingDetail() {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        h.fetcher.setThreadSnapshot(.init(threads: []))
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+        h.setFeed(1, read: 1)
+        h.fetcher.setPage(.init(entries: [h.entry(2)], hasPrev: false), for: "9101")
+        stream.send(.changed(channelId: "9101", seq: 2))
+        h.watcher.flushForTesting()
+        stream.send(.changed(channelId: "9101", seq: 2))
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [2])
+    }
+
+    @Test("Partial detail failures retry only missing IDs without another socket event")
+    func partialDetails() {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        h.fetcher.setThreadSnapshot(.init(threads: []))
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+        let first = threadWatcherSnapshot("9101", seq: 1, readSeq: 0, at: h.clock.now(), entries: [h.entry(1)])
+        h.fetcher.setThreadSnapshot(.init(threads: first.threads, failedChannelIds: ["9102"]))
+        h.watcher.seedThreadCandidates(["9101", "9102"])
+        h.watcher.flushForTesting()
+        h.fetcher.setThreadSnapshot(threadWatcherSnapshot("9102", seq: 1, readSeq: 0, at: h.clock.now(), entries: [h.entry(1, channel: "9102")]))
+        h.scheduler.advance(by: 61, drain: h.watcher.flushForTesting)
+        #expect(h.fetcher.requestedChannels.elements.last == ["9102"])
+        #expect(h.emitted.elements.compactMap(\.channelId) == ["9101", "9102"])
+    }
+
+    @Test("Reconnection reconciles known threads; sleeping and stopped sockets cannot deliver stale events")
+    func socketResume() throws {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        h.fetcher.setThreadSnapshot(.init(threads: []))
+        h.start()
+        let oldSink = try #require(stream.sinks.elements.first)
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+        h.setFeed(1, read: 1)
+        stream.send(.changed(channelId: "9101"))
+        h.watcher.flushForTesting()
+        stream.send(.disconnected)
+        h.setFeed(2, read: 1, entries: [h.entry(2)])
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+        #expect(h.fetcher.requestedChannels.elements.last == ["9101"])
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [2])
+        h.watcher.setDisplaySleeping(true)
+        h.watcher.flushForTesting()
+        #expect(stream.stops.elements.count == 1)
+        h.watcher.setDisplaySleeping(false)
+        h.watcher.flushForTesting()
+        #expect(stream.sinks.elements.count == 2)
+        oldSink(.changed(channelId: "1234"))
+        h.watcher.flushForTesting()
+        h.watcher.stop()
+        stream.send(.changed(channelId: "9999"))
+        h.watcher.flushForTesting()
+        #expect(!h.fetcher.requestedChannels.elements.flatMap { $0 }.contains { ["1234", "9999"].contains($0) })
     }
 
     @Test("Partial remote read preserves new unread replies and rechecks after author lookup")
@@ -845,7 +994,7 @@ struct ThreadAndAdapterResilienceTests {
 
         // 1st WAPI call reads SQLite once -> HTTP 401 records rejectedCookieCache + sig without redundant re-clone
         await withCheckedContinuation { cont in
-            enricher.fetchThreadChannels { _ in cont.resume() }
+            enricher.fetchThreadChannels(channelIds: ["700"]) { _ in cont.resume() }
         }
         _ = enricher.hasPendingRetryForTesting
         let countAfterFirst = enricher.cookieSQLiteReadCountForTesting
@@ -854,7 +1003,7 @@ struct ThreadAndAdapterResilienceTests {
         // Subsequent WAPI calls within 60s with unchanged Cookies signature MUST short-circuit with 0 SQLite clones
         clock.advance(by: 5.0)
         await withCheckedContinuation { cont in
-            enricher.fetchThreadChannels { _ in cont.resume() }
+            enricher.fetchThreadChannels(channelIds: ["700"]) { _ in cont.resume() }
         }
         await withCheckedContinuation { cont in
             enricher.resolveMemberNames(memberIds: ["1001"]) { _ in cont.resume() }

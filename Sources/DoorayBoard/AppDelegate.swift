@@ -102,8 +102,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             activeChannelIdProvider: { doorayLogWatcher.activeChannelId },
             clock: clock,
             calendar: calendar,
-            logger: logger
+            logger: logger,
+            eventStream: attachmentEnricher.makeThreadEventStream()
         )
+        doorayLogWatcher.onThreadCandidates = { [weak threadReplyWatcher] ids in
+            threadReplyWatcher?.seedThreadCandidates(ids)
+        }
         doorayLogWatcher.onSeededTransitions = { [weak threadReplyWatcher] transitions, activeChannelId in
             threadReplyWatcher?.seedRecentTransitions(transitions, activeChannelId: activeChannelId)
         }

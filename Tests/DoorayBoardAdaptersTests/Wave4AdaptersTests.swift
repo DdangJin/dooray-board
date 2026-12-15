@@ -26,7 +26,7 @@ struct Wave4AdaptersTests {
         private var fetchCountByChannel: [String: Int] = [:]
         let snapshot = LockedBox<DoorayThreadChannelsSnapshot?>(nil)
 
-        func fetchThreadChannels(completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void) {
+        func fetchThreadChannels(channelIds: [String], completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void) {
             completion(snapshot.value)
         }
 

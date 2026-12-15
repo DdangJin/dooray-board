@@ -1,0 +1,301 @@
+import CoreFoundation
+import Foundation
+
+public protocol ThreadEventStreaming: AnyObject, Sendable {
+    // Deliver on the transport's queue; consumers should enqueue work on their own queue.
+    func start(_ receive: @escaping @Sendable (ThreadSocketEvent) -> Void)
+    func stop()
+}
+
+public enum ThreadSocketEvent: Equatable, Sendable {
+    case connected(memberId: String)
+    case changed(channelId: String, seq: Int64? = nil)
+    case read(channelId: String, through: Int64)
+    case disconnected
+}
+
+final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
+    private final class Delegate: NSObject, URLSessionWebSocketDelegate {
+        let opened: @Sendable () -> Void
+        let closed: @Sendable () -> Void
+
+        init(opened: @escaping @Sendable () -> Void, closed: @escaping @Sendable () -> Void) {
+            self.opened = opened
+            self.closed = closed
+        }
+
+        func urlSession(
+            _ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol _: String?
+        ) {
+            opened()
+        }
+
+        func urlSession(
+            _ session: URLSession, webSocketTask: URLSessionWebSocketTask,
+            didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?
+        ) {
+            closed()
+        }
+
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
+    // The session, socket and its heartbeat belong to a single authorization attempt.
+    private final class Connection {
+        let memberId: String
+        let session: URLSession
+        let socket: URLSessionWebSocketTask
+        let heartbeat: DispatchSourceTimer
+        var opened = false
+        var awaitingPong = false
+
+        init(memberId: String, session: URLSession, socket: URLSessionWebSocketTask, heartbeat: DispatchSourceTimer) {
+            self.memberId = memberId
+            self.session = session
+            self.socket = socket
+            self.heartbeat = heartbeat
+        }
+
+        func cancel() {
+            heartbeat.cancel()
+            // Cancels the socket and all outstanding receive/send calls.
+            session.invalidateAndCancel()
+        }
+    }
+
+    private let authorize: @Sendable () async -> (request: URLRequest, memberId: String)?
+    private let sleep: @Sendable (Duration) async -> Void
+    private let queue = DispatchQueue(label: "io.github.ddangjin.dooray-board.thread-socket", qos: .utility)
+    private let queueKey = DispatchSpecificKey<Bool>()
+    private var receiver: (@Sendable (ThreadSocketEvent) -> Void)?
+    private var pendingAuthorization: Task<Void, Never>?
+    private var connection: Connection?
+    private var generation: UInt64 = 0
+    private var retrySeconds = 1
+
+    convenience init(authorize: @escaping @Sendable () async -> (request: URLRequest, memberId: String)?) {
+        self.init(authorize: authorize, sleep: { try? await Task.sleep(for: $0) })
+    }
+
+    init(
+        authorize: @escaping @Sendable () async -> (request: URLRequest, memberId: String)?,
+        sleep: @escaping @Sendable (Duration) async -> Void
+    ) {
+        self.authorize = authorize
+        self.sleep = sleep
+        queue.setSpecific(key: queueKey, value: true)
+    }
+
+    deinit {
+        pendingAuthorization?.cancel()
+        connection?.cancel()
+    }
+
+    func start(_ receive: @escaping @Sendable (ThreadSocketEvent) -> Void) {
+        onQueue {
+            guard receiver == nil else { return }
+            receiver = receive
+            retrySeconds = 1
+            authorize(after: .zero)
+        }
+    }
+
+    func stop() {
+        onQueue {
+            receiver = nil
+            generation &+= 1
+            pendingAuthorization?.cancel()
+            pendingAuthorization = nil
+            connection?.cancel()
+            connection = nil
+        }
+    }
+
+    private func onQueue(_ body: () -> Void) {
+        if DispatchQueue.getSpecific(key: queueKey) == true { body() }
+        else { queue.sync(execute: body) }
+    }
+
+    private func authorize(after delay: Duration) {
+        generation &+= 1
+        let token = generation
+        pendingAuthorization = Task { [weak self, authorize, sleep] in
+            if delay != .zero { await sleep(delay) }
+            guard !Task.isCancelled else { return }
+            let authorization = await authorize()
+            guard !Task.isCancelled else { return }
+            self?.queue.async { [weak self] in
+                self?.connect(authorization, token: token)
+            }
+        }
+    }
+
+    private func connect(_ authorization: (request: URLRequest, memberId: String)?, token: UInt64) {
+        guard token == generation, receiver != nil else { return }
+        pendingAuthorization = nil
+        guard let (request, memberId) = authorization,
+              request.url?.scheme?.lowercased() == "wss", request.url?.host?.isEmpty == false,
+              DoorayDeepLinkResolver.isStrictAsciiDigits(memberId) else {
+            retry()
+            return
+        }
+
+        let delegate = Delegate(
+            opened: { [weak self] in
+                self?.queue.async { [weak self] in self?.markConnected(token: token) }
+            },
+            closed: { [weak self] in
+                self?.queue.async { [weak self] in self?.disconnect(token: token) }
+            }
+        )
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
+        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+        let socket = session.webSocketTask(with: request)
+        socket.maximumMessageSize = 1_048_576
+        let heartbeat = DispatchSource.makeTimerSource(queue: queue)
+        connection = Connection(memberId: memberId, session: session, socket: socket, heartbeat: heartbeat)
+        heartbeat.setEventHandler { [weak self] in self?.heartbeat(token: token) }
+        // The first tick also bounds a handshake that never completes.
+        heartbeat.schedule(deadline: .now() + .seconds(10))
+        heartbeat.resume()
+        socket.resume()
+        receive(from: socket, token: token)
+    }
+
+    private func markConnected(token: UInt64) {
+        guard token == generation, let connection, !connection.opened else { return }
+        connection.opened = true
+        connection.heartbeat.schedule(deadline: .now() + .seconds(10), repeating: .seconds(10))
+        receiver?(.connected(memberId: connection.memberId))
+    }
+
+    private func heartbeat(token: UInt64) {
+        guard token == generation, let connection else { return }
+        guard connection.opened, !connection.awaitingPong else {
+            disconnect(token: token)
+            return
+        }
+        connection.awaitingPong = true
+        connection.socket.send(.string(#"{"type":"ping"}"#)) { [weak self] error in
+            guard error != nil else { return }
+            self?.queue.async { [weak self] in self?.disconnect(token: token) }
+        }
+    }
+
+    private func receive(from socket: URLSessionWebSocketTask, token: UInt64) {
+        socket.receive { [weak self] result in
+            self?.queue.async { [weak self] in self?.handle(result, token: token) }
+        }
+    }
+
+    private func handle(_ result: Result<URLSessionWebSocketTask.Message, any Error>, token: UInt64) {
+        guard token == generation, let connection else { return }
+        guard case let .success(message) = result else {
+            disconnect(token: token)
+            return
+        }
+        markConnected(token: token)
+        guard token == generation else { return }
+        let decoded = switch message {
+        case let .string(text): Self.decode(Data(text.utf8), memberId: connection.memberId)
+        case let .data(data): Self.decode(data, memberId: connection.memberId)
+        @unknown default: (pong: false, events: [ThreadSocketEvent]())
+        }
+        if decoded.pong, connection.awaitingPong {
+            connection.awaitingPong = false
+            // Reset only after the server has shown the connection is healthy.
+            retrySeconds = 1
+        }
+        for event in decoded.events {
+            guard token == generation else { return }
+            receiver?(event)
+        }
+        guard token == generation else { return }
+        receive(from: connection.socket, token: token)
+    }
+
+    private func disconnect(token: UInt64) {
+        guard token == generation, let connection else { return }
+        self.connection = nil
+        connection.cancel()
+        retry()
+        if connection.opened { receiver?(.disconnected) }
+    }
+
+    private func retry() {
+        let delay = Duration.seconds(retrySeconds)
+        retrySeconds = min(retrySeconds * 2, 60)
+        authorize(after: delay)
+    }
+
+    static func decode(_ data: Data, memberId: String) -> (pong: Bool, events: [ThreadSocketEvent]) {
+        guard let frame = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let type = frame["type"] as? String else { return (false, []) }
+        let action: String
+        if let rawAction = frame["action"], !(rawAction is NSNull) {
+            guard let text = rawAction as? String else { return (false, []) }
+            action = text
+        } else {
+            action = ""
+        }
+        let kind = type.filter { !$0.isWhitespace }.lowercased() + action.filter { !$0.isWhitespace }.lowercased()
+        if kind == "pong" { return (true, []) }
+        guard kind == "channellogcreate" || kind == "channelcreate"
+                || kind == "threadchannelmemberjoin" || kind == "channelmemberreadsequpdate" else {
+            return (false, [])
+        }
+        let payload = frame["content"] is NSNull ? frame["contents"] : frame["content"] ?? frame["contents"]
+        if let row = payload as? [String: Any], let event = decodeRow(row, kind: kind, memberId: memberId) {
+            return (false, [event])
+        }
+        guard let rows = payload as? [Any] else { return (false, []) }
+        return (false, rows.compactMap { raw in
+            guard let row = raw as? [String: Any] else { return nil }
+            return decodeRow(row, kind: kind, memberId: memberId)
+        })
+    }
+
+    private static func decodeRow(_ row: [String: Any], kind: String, memberId: String) -> ThreadSocketEvent? {
+        guard let channelId = row["channelId"] as? String,
+              DoorayDeepLinkResolver.isStrictAsciiDigits(channelId) else { return nil }
+        switch kind {
+        case "channellogcreate":
+            guard DoorayDeepLinkResolver.isStrictAsciiDigits(row["parentChannelId"] as? String) else { return nil }
+            let seq = readSequence(row["seq"])
+            return .changed(channelId: channelId, seq: seq == 0 ? nil : seq)
+        case "channelcreate":
+            guard row["type"] as? String == "thread" else { return nil }
+        case "threadchannelmemberjoin":
+            guard let ids = row["memberIds"] as? [Any],
+                  ids.contains(where: { $0 as? String == memberId }) else { return nil }
+        case "channelmemberreadsequpdate":
+            guard row["memberId"] as? String == memberId, let through = readSequence(row["readSeq"]) else { return nil }
+            return .read(channelId: channelId, through: through)
+        default:
+            return nil
+        }
+        return .changed(channelId: channelId)
+    }
+
+    private static func readSequence(_ value: Any?) -> Int64? {
+        let text: String
+        if let string = value as? String {
+            text = string
+        } else if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
+            text = number.stringValue
+        } else {
+            return nil
+        }
+        guard DoorayDeepLinkResolver.isStrictAsciiDigits(text) else { return nil }
+        return Int64(text)
+    }
+}

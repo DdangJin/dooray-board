@@ -89,6 +89,13 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private var lastViewReloadAt: Date?
     private var isAwaitingPostReloadChannelSync = false
     private var recentSeedTransitions: [ChannelTransitionRecord] = []
+    private var recentThreadCandidates: [String] = []
+    private var _onThreadCandidates: (@Sendable ([String]) -> Void)?
+
+    public var onThreadCandidates: (@Sendable ([String]) -> Void)? {
+        get { mapLock.withLock { _onThreadCandidates } }
+        set { mapLock.withLock { _onThreadCandidates = newValue } }
+    }
     private var _onEvent: (@Sendable (ReadSyncEvent) -> Void)?
     private var _onSeededTransitions: (@Sendable ([ChannelTransitionRecord], String?) -> Void)?
 
@@ -530,6 +537,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         resetLineParser()
         mapLock.lock()
         recentSeedTransitions.removeAll()
+        recentThreadCandidates.removeAll(keepingCapacity: true)
         mapLock.unlock()
 
         // 1. Seed from persisted SettingsStore cache
@@ -573,6 +581,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         let seededTransitions = recentSeedTransitions
         let seededHandler = _onSeededTransitions
         mapLock.unlock()
+        if !recentThreadCandidates.isEmpty { onThreadCandidates?(recentThreadCandidates) }
 
         if !snapshot.isEmpty {
             settingsStore?.update { $0.cachedTitleToChannelId = snapshot }
@@ -928,6 +937,16 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             guard !title.isEmpty else { return }
 
             recordMapping(title: title, channelId: channelId, persist: emitEvents, pruneNow: false)
+            // The title is only a discovery hint. A detail response must confirm the channel type.
+            if title.contains(" | "), DoorayDeepLinkResolver.isStrictAsciiDigits(channelId) {
+                if emitEvents {
+                    onThreadCandidates?([channelId])
+                } else {
+                    recentThreadCandidates.removeAll { $0 == channelId }
+                    recentThreadCandidates.append(channelId)
+                    if recentThreadCandidates.count > 20 { recentThreadCandidates.removeFirst() }
+                }
+            }
             if emitEvents {
                 emit(.channelMappingDiscovered(title: title, channelId: channelId))
             }

@@ -996,7 +996,7 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
-    @Test("fetchThreadChannels parses feed/references/files and resolveMemberNames batches, caches, and coalesces")
+    @Test("Thread details parse references and files; member resolution batches and caches")
     func threadChannelsAndMemberResolutionWAPI() async throws {
         try await withTempDirectoryAsync { dir in
             let cookieDB = dir.appendingPathComponent("Cookies").path
@@ -1024,11 +1024,9 @@ struct DoorayAttachmentEnricherTests {
             let requestsSeen = LockedArray<String>()
             let t1Ms = Int64(baseTime.addingTimeInterval(-60).timeIntervalSince1970 * 1000)
             let t2Ms = Int64(baseTime.timeIntervalSince1970 * 1000)
-            let threadPayload = #"""
-            {
-              "result": {
-                "contents": [
+            let firstThread = #"""
                   {
+                    "type": "thread",
                     "channelId": "7001001",
                     "parentChannelId": "5001001",
                     "parentChannelLogId": "8001001",
@@ -1038,8 +1036,11 @@ struct DoorayAttachmentEnricherTests {
                     "readSeq": 3,
                     "unreadCount": 5,
                     "updatedAt": \#(t2Ms)
-                  },
+                  }
+            """#
+            let secondThread = #"""
                   {
+                    "type": "thread",
                     "channelId": "7001002",
                     "parentChannelId": "5001002",
                     "parentChannelLogId": "8002001",
@@ -1050,7 +1051,12 @@ struct DoorayAttachmentEnricherTests {
                     "unreadCount": 0,
                     "updatedAt": \#(t1Ms)
                   }
-                ],
+            """#
+            func threadPayload(_ content: String) -> Data {
+                Data(#"""
+            {
+              "result": {
+                "content": \#(content),
                 "references": {
                   "channelMap": {
                     "5001001": {"channelId": "5001001", "title": "[팀] 서비스 배포", "type": "private"},
@@ -1069,7 +1075,12 @@ struct DoorayAttachmentEnricherTests {
                 }
               }
             }
-            """#
+            """#.utf8)
+            }
+            let detailPayloads = [
+                "/messenger/v1/api/channel/7001001": threadPayload(firstThread),
+                "/messenger/v1/api/channel/7001002": threadPayload(secondThread),
+            ]
             let logsPayload = #"""
             {"result":{"content":{"logs":[
               {"seq":1,"sentAt":\#(t1Ms),"text":"{\"type\":\"sampleChannel\",\"sampleChannel\":{\"host\":\"9001\"}}"},
@@ -1090,30 +1101,44 @@ struct DoorayAttachmentEnricherTests {
             }
             """
 
+            let releaseDetails = DispatchSemaphore(value: 0)
             StubURLProtocol.register(host: host) { request in
                 let pathAndQuery = (request.url?.path ?? "") + (request.url?.query.map { "?\($0)" } ?? "")
                 requestsSeen.append(pathAndQuery)
-                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
-                if pathAndQuery.hasPrefix("/messenger/v1/api/thread-channels") {
-                    return (resp, Data(threadPayload.utf8))
-                } else if pathAndQuery.hasPrefix("/messenger/v1/api/channel/7001001/logs") {
-                    return (resp, Data(logsPayload.utf8))
+                let data: Data?
+                if pathAndQuery.hasPrefix("/messenger/v1/api/channel/7001001/logs") {
+                    data = Data(logsPayload.utf8)
+                } else if pathAndQuery.hasPrefix("/v2/wapi/members?") {
+                    data = Data(memberPayload.utf8)
                 } else {
-                    return (resp, Data(memberPayload.utf8))
+                    data = detailPayloads[pathAndQuery]
+                    if data != nil, releaseDetails.wait(timeout: .now() + 2) == .timedOut {
+                        throw URLError(.timedOut)
+                    }
                 }
+                let resp = HTTPURLResponse(url: request.url!, statusCode: data != nil ? 200 : 404, httpVersion: nil, headerFields: nil)!
+                return (resp, data ?? Data())
             }
             defer { StubURLProtocol.unregister(host: host) }
 
             let snap1 = LockedBox<DoorayThreadChannelsSnapshot?>(nil)
             let snap2 = LockedBox<DoorayThreadChannelsSnapshot?>(nil)
-            enricher.fetchThreadChannels { snap in snap1.withLock { $0 = snap } }
-            enricher.fetchThreadChannels { snap in snap2.withLock { $0 = snap } }
+            enricher.fetchThreadChannels(channelIds: ["7001001", "7001001", "7001002", "7001003"]) { snap in
+                snap1.withLock { $0 = snap }
+            }
+            enricher.fetchThreadChannels(channelIds: ["7001002", "7001001"]) { snap in
+                snap2.withLock { $0 = snap }
+            }
+            _ = enricher.attemptedCountForTesting // Drain both registrations before replying.
+            for _ in 0..<2 { releaseDetails.signal() }
 
             for _ in 0..<80 where snap1.value == nil || snap2.value == nil {
                 try await Task.sleep(nanoseconds: 10_000_000)
             }
             let snapshot = try #require(snap1.value)
-            #expect(snap2.value == snapshot)
+            #expect(snapshot.failedChannelIds == ["7001003"])
+            #expect(snap2.value?.threads == snapshot.threads)
+            #expect(snap2.value?.failedChannelIds.isEmpty == true)
             #expect(snapshot.threads.count == 2)
             #expect(snapshot.threads[0].channelId == "7001001")
             #expect(snapshot.threads[0].parentChannelTitle == "[팀] 서비스 배포")
@@ -1134,7 +1159,11 @@ struct DoorayAttachmentEnricherTests {
             #expect(snapshot.threads[1].rootMessageText == nil)
             #expect(snapshot.threads[1].title == #"{"type":"joinMember","example":true}"#)
             #expect(snapshot.threads[1].recentEntries.map(\.displayText) == ["[파일] report.pdf"])
-            #expect(requestsSeen.elements.filter { $0 == "/messenger/v1/api/thread-channels" }.count == 1)
+            #expect(requestsSeen.elements.sorted() == [
+                "/messenger/v1/api/channel/7001001",
+                "/messenger/v1/api/channel/7001002",
+                "/messenger/v1/api/channel/7001003",
+            ])
 
             let page: DoorayChannelLogsPage? = await withCheckedContinuation { continuation in
                 enricher.fetchRecentChannelLogs(channelId: "7001001", limit: 5, bypassLogCache: true) {
@@ -1184,6 +1213,155 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
+    @Test("Ordinary channels are not threads; invalid or failed detail responses do not produce an empty baseline")
+    func threadDetailValidation() async throws {
+        try await withTempDirectoryAsync { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('.dooray.com', 'SESSION', 'detail-test-cookie', 100, 100);")
+            }
+            let host = "detail-validation.dooray.com"
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            let requests = LockedArray<String>()
+            let payloads = [
+                "21": #"{"type":"direct","channelId":"21"}"#,
+                "22": #"{"type":"thread","channelId":"21","parentChannelId":"90"}"#,
+                "23": #"{"type":"thread","channelId":"23","parentChannelId":" 90"}"#,
+                "25": #"{"type":"thread","channelId":"25","parentChannelId":"90"}"#,
+            ]
+            StubURLProtocol.register(host: host) { request in
+                let id = request.url!.lastPathComponent
+                requests.append(id)
+                let content = payloads[id]
+                let response = HTTPURLResponse(url: request.url!, statusCode: content != nil ? 200 : 500, httpVersion: nil, headerFields: nil)!
+                return (response, content.map { Data("{\"result\":{\"content\":\($0)}}".utf8) } ?? Data())
+            }
+            defer { StubURLProtocol.unregister(host: host) }
+
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host),
+                session: session, callbackQueue: nil
+            )
+            func fetch(_ ids: [String]) async -> DoorayThreadChannelsSnapshot? {
+                await withCheckedContinuation { continuation in
+                    enricher.fetchThreadChannels(channelIds: ids) { continuation.resume(returning: $0) }
+                }
+            }
+
+            #expect(await fetch([])?.threads == [])
+            #expect(requests.elements.isEmpty)
+            #expect(await fetch(["21"])?.threads == [])
+            #expect(await fetch(["22"]) == nil)
+            #expect(await fetch(["23"]) == nil)
+            #expect(await fetch(["21", "24"]) == nil)
+            #expect(await fetch(["../21"]) == nil)
+            let partial = try #require(await fetch(["21", "22", "24", "25"]))
+            #expect(partial.threads.map(\.channelId) == ["25"])
+            #expect(partial.failedChannelIds == ["22", "24"])
+            #expect(requests.elements.sorted() == ["21", "21", "21", "22", "22", "23", "24", "24", "25"])
+        }
+    }
+
+    @Test("Thread details cap active requests and complete pending batches on deinit")
+    func threadDetailsBoundedAndCompleteOnDeinit() async throws {
+        try await withTempDirectoryAsync { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('.dooray.com', 'SESSION', 'pending-detail-cookie', 100, 100);")
+            }
+            let host = "pending-details.dooray.com"
+            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+            let scheduler = FakeScheduler(clock: clock)
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            let releaseDetails = DispatchSemaphore(value: 0)
+            StubURLProtocol.register(host: host) { _ in
+                _ = releaseDetails.wait(timeout: .now() + 2)
+                throw URLError(.cancelled)
+            }
+            defer {
+                for _ in 0..<6 { releaseDetails.signal() }
+                session.invalidateAndCancel()
+                StubURLProtocol.unregister(host: host)
+            }
+            var enricher: DoorayAttachmentEnricher? = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host),
+                session: session, clock: clock, scheduler: scheduler, callbackQueue: nil
+            )
+            let snapshots = LockedArray<DoorayThreadChannelsSnapshot?>()
+            enricher?.fetchThreadChannels(channelIds: ["31", "32", "33", "34", "35", "36"]) {
+                snapshots.append($0)
+            }
+            _ = enricher?.attemptedCountForTesting
+            #expect(scheduler.pendingCount == 4)
+            enricher = nil
+            #expect(snapshots.elements == [nil])
+        }
+    }
+
+    @Test("Socket authorization uses the approved host and rejects unsafe URLs and host changes")
+    func authorizeThreadSocket() async throws {
+        try await withTempDirectoryAsync { dir in
+            struct Resolver: DeepLinkResolverPort {
+                let host: LockedBox<String>
+                var apiHost: String? { host.value }
+                func buildChannelURL(channelId: String?, memberId: String?) -> URL? { nil }
+            }
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('.dooray.com', 'SESSION', 'socket-test-cookie', 100, 100);")
+            }
+            let host = "socket-authorization.dooray.com"
+            let resolver = Resolver(host: LockedBox(host))
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            let path = LockedBox("/socket%20path")
+            let changeHost = LockedBox(false)
+            StubURLProtocol.register(host: host) { request in
+                #expect(request.httpMethod == "GET")
+                #expect(request.url?.path == "/messenger/v1/api/members/me")
+                #expect(request.url?.query == "v=0.2.0")
+                #expect(request.value(forHTTPHeaderField: "Cookie") == "SESSION=socket-test-cookie")
+                if changeHost.value { resolver.host.value = "changed.dooray.com" }
+                let data = try JSONSerialization.data(withJSONObject: [
+                    "result": ["content": ["id": "90", "accessToken": "a+&=#%", "websocketUrl": path.value]],
+                ])
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (response, data)
+            }
+            defer { StubURLProtocol.unregister(host: host) }
+
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: resolver, session: session, callbackQueue: nil
+            )
+            let authorization = try #require(await enricher.authorizeThreadSocket())
+            let request = authorization.request
+            let components = try #require(request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) })
+            #expect(authorization.memberId == "90")
+            #expect(components.scheme == "wss")
+            #expect(components.host == host)
+            #expect(components.percentEncodedPath == "/socket%20path")
+            #expect(components.percentEncodedQuery?.contains("%2B") == true)
+            #expect(components.queryItems == [URLQueryItem(name: "token", value: "a+&=#%")])
+            #expect(request.value(forHTTPHeaderField: "Origin") == "https://\(host)")
+            #expect(request.value(forHTTPHeaderField: "Cookie") == "SESSION=socket-test-cookie")
+            for rejectedPath in ["socket", "wss://\(host)/socket", "//outside.example/socket", "/\\outside.example", "/socket?", "/socket#"] {
+                path.value = rejectedPath
+                #expect(await enricher.authorizeThreadSocket() == nil)
+            }
+            path.value = "/socket"
+            changeHost.value = true
+            #expect(await enricher.authorizeThreadSocket() == nil)
+        }
+    }
+
     @Test("System records stay out of watcher output, recent history, and board summaries")
     func systemRecordsDoNotBecomeReplies() async throws {
         try await withTempDirectoryAsync { dir in
@@ -1216,11 +1394,11 @@ struct DoorayAttachmentEnricherTests {
             liveLogs["4"] = log("4", seq: 4, text: reply, at: ms + 1_000)
             func payload(seq: Int, readSeq: Int, logs: [String: [String: Any]]) throws -> Data {
                 try JSONSerialization.data(withJSONObject: ["result": [
-                    "contents": [[
-                        "channelId": channelId, "parentChannelId": "7100", "parentChannelLogId": "0",
+                    "content": [
+                        "type": "thread", "channelId": channelId, "parentChannelId": "7100", "parentChannelLogId": "0",
                         "title": event, "seq": seq, "readSeq": readSeq, "unreadCount": seq - readSeq,
                         "updatedAt": ms,
-                    ]],
+                    ],
                     "references": [
                         "channelMap": ["7100": ["title": "테스트 대화방"]],
                         "channelLogMap": logs.merging(["0": ["channelId": "7100", "sentAt": ms, "text": event]]) { old, _ in old },
@@ -1237,9 +1415,9 @@ struct DoorayAttachmentEnricherTests {
             config.protocolClasses = [StubURLProtocol.self]
             let session = URLSession(configuration: config)
             StubURLProtocol.register(host: host) { request in
-                let isFeed = request.url?.path == "/messenger/v1/api/thread-channels"
-                let response = HTTPURLResponse(url: request.url!, statusCode: isFeed ? 200 : 404, httpVersion: nil, headerFields: nil)!
-                return (response, isFeed ? payloads[phase.value] : Data())
+                let isDetail = request.url?.path == "/messenger/v1/api/channel/\(channelId)"
+                let response = HTTPURLResponse(url: request.url!, statusCode: isDetail ? 200 : 404, httpVersion: nil, headerFields: nil)!
+                return (response, isDetail ? payloads[phase.value] : Data())
             }
             defer { StubURLProtocol.unregister(host: host) }
 
@@ -1256,6 +1434,7 @@ struct DoorayAttachmentEnricherTests {
             let reads = LockedArray<String>()
             watcher.onNotifications = { $0.forEach { emitted.append($0) } }
             watcher.onThreadRead = { id, _ in reads.append(id) }
+            watcher.seedThreadCandidates([channelId])
             watcher.start()
             defer { watcher.stop() }
 

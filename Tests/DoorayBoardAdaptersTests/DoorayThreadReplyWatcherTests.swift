@@ -1,4 +1,4 @@
-import DoorayBoardAdapters
+@testable import DoorayBoardAdapters
 import DoorayBoardCore
 import Foundation
 import Testing
@@ -92,6 +92,7 @@ struct DoorayThreadReplyWatcherTests {
         }
 
         func fetchThreadChannels(
+            channelIds: [String],
             completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void
         ) {
             lock.lock()
@@ -488,15 +489,15 @@ struct DoorayThreadReplyWatcherTests {
 
             StubURLProtocol.register(host: host) { req in
                 let payload: [String: Any]
-                if req.url?.path.hasSuffix("/thread-channels") == true {
+                if req.url?.path == "/messenger/v1/api/channel/\(threadId)" {
                     let isBaseline = phase.value == 1
                     payload = [
                         "header": ["isSuccessful": true],
                         "result": [
-                            "contents": [
-                                ["channelId": threadId, "parentChannelId": "32520001", "parentChannelLogId": "9",
-                                 "title": isBaseline ? "장애 확인 스레드" : #"{"type":"joinMember","joinMember":{"host":"1","members":["2"]}}"#,
-                                 "seq": isBaseline ? 1 : 5, "readSeq": 1, "updatedAt": isBaseline ? sent1Ms : sent2Ms],
+                            "content": [
+                                "type": "thread", "channelId": threadId, "parentChannelId": "32520001", "parentChannelLogId": "9",
+                                "title": isBaseline ? "장애 확인 스레드" : #"{"type":"joinMember","joinMember":{"host":"1","members":["2"]}}"#,
+                                "seq": isBaseline ? 1 : 5, "readSeq": 1, "updatedAt": isBaseline ? sent1Ms : sent2Ms,
                             ],
                             "references": [
                                 "channelMap": ["32520001": ["title": "Monitor Alerts"]],
@@ -554,6 +555,7 @@ struct DoorayThreadReplyWatcherTests {
             watcher.onNotifications = { items in
                 for item in items { emitted.append(item) }
             }
+            watcher.seedThreadCandidates([threadId])
             watcher.start()
             defer { watcher.stop() }
 
