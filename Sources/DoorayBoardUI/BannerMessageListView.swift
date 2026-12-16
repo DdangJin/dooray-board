@@ -5,6 +5,7 @@ import DoorayBoardCore
 final class BannerMessageListView: NSScrollView {
     private enum ScrollAnchor {
         case bottom
+        case summary(CGFloat)
         case row(index: Int, offset: CGFloat)
     }
 
@@ -14,6 +15,7 @@ final class BannerMessageListView: NSScrollView {
     private var rows: [UUID: BannerMessageRowView] = [:]
     private var needsInitialScroll = true
     private let messageDocument = BannerMessageDocumentView()
+    private var summaryLabel: NSTextField?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -32,7 +34,7 @@ final class BannerMessageListView: NSScrollView {
 
     func update(
         messages: [DoorayNotification], width: CGFloat, fontScale: CGFloat, calendar: Calendar,
-        mentionBuilder: MentionAttributedTextBuilder, reduceMotion: Bool
+        mentionBuilder: MentionAttributedTextBuilder, reduceMotion: Bool, summary: CardSummaryResult? = nil
     ) {
         let anchor = scrollAnchor()
         let nextIDs = messages.map(\.id)
@@ -47,6 +49,20 @@ final class BannerMessageListView: NSScrollView {
         }
 
         var y: CGFloat = 0
+        if let summary {
+            let label = summaryLabel ?? NSTextField(wrappingLabelWithString: "")
+            if summaryLabel == nil { messageDocument.addSubview(label) }
+            summaryLabel = label
+            label.stringValue = "AI 요약\n\(summary.text)"
+            label.setAccessibilityLabel(label.stringValue)
+            label.textColor = BoardColors.textPrimary
+            label.font = .systemFont(ofSize: round(13 * fontScale), weight: .medium)
+            label.preferredMaxLayoutWidth = width - 14
+            label.frame = NSRect(x: 0, y: 5, width: width - 14, height: ceil(label.intrinsicContentSize.height))
+            y = label.frame.maxY + 8
+        } else {
+            removeSummary()
+        }
         for message in messages {
             let row: BannerMessageRowView
             if let existing = rows[message.id] {
@@ -68,6 +84,8 @@ final class BannerMessageListView: NSScrollView {
         switch anchor {
         case .bottom:
             target = nil
+        case let .summary(offset):
+            target = summaryLabel == nil ? 0 : offset
         case let .row(index, offset):
             if let row = rows[rowIDs[index]] {
                 target = row.frame.minY + min(offset, max(0, row.frame.height - 1))
@@ -83,7 +101,15 @@ final class BannerMessageListView: NSScrollView {
         restoreOffset(target ?? maximumOffset)
     }
 
+    private func removeSummary() {
+        summaryLabel?.stringValue = ""
+        summaryLabel?.setAccessibilityLabel(nil)
+        summaryLabel?.removeFromSuperview()
+        summaryLabel = nil
+    }
+
     func clear() {
+        removeSummary()
         guard !rowIDs.isEmpty else { return }
         for row in rows.values {
             row.clear()
@@ -141,6 +167,7 @@ final class BannerMessageListView: NSScrollView {
     private func scrollAnchor() -> ScrollAnchor {
         let top = contentView.bounds.minY
         if !needsInitialScroll, maximumOffset - top > 2 {
+            if let summaryLabel, top < summaryLabel.frame.maxY { return .summary(top) }
             for (index, id) in rowIDs.enumerated() {
                 if let row = rows[id], row.frame.maxY > top {
                     return .row(index: index, offset: max(0, top - row.frame.minY))

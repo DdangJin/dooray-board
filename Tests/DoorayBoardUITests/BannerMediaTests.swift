@@ -74,9 +74,55 @@ final class BannerMediaTests: XCTestCase {
         XCTAssertEqual(panel.bodyTextForTesting, "테스트 사용자: 스티커를 보냈습니다")
     }
 
+    func testContextAndSummarySurviveStickerWithoutChangingTimer() throws {
+        let text = makeNotification(body: "일정 변경", sender: "기획")
+        var sticker = makeNotification(body: "[스티커]", sender: "개발", rec: 2)
+        let panel = BannerPanel(notification: text)
+        defer { panel.close() }
+        panel.coalesce(sticker)
+        panel.scheduleDismiss(after: 10)
+        XCTAssertEqual(panel.contextText, "기획: 일정 변경")
+        XCTAssertEqual(panel.bodyTextForTesting, "개발: [스티커]")
+        sticker.attachment = mediaAttachment(try XCTUnwrap(Data(base64Encoded: Self.sticker)))
+        panel.update(with: sticker)
+        let root = try XCTUnwrap(panel.contentView)
+        root.layoutSubtreeIfNeeded()
+        XCTAssertEqual(panel.contextText, "기획: 일정 변경")
+        XCTAssertNotNil(findPreview(in: root)?.image)
+        let height = panel.cardSize.height
+        panel.displaySummary(CardSummaryResult(text: "회의 시간이 바뀌었습니다."))
+        XCTAssertEqual(panel.contextText, "AI 요약 · 회의 시간이 바뀌었습니다.")
+        XCTAssertEqual(height, panel.cardSize.height)
+        XCTAssertTrue(panel.hasDismissTimerForTesting)
+        panel.setExpanded(true, maxHeight: 480)
+        let card = try XCTUnwrap(root as? BannerCardView)
+        XCTAssertTrue(card.messageList?.documentView?.subviews.contains { $0.accessibilityLabel()?.contains("AI 요약") == true } == true)
+        panel.updateSettings(SettingsSnapshot(privacyModeEnabled: true))
+        XCTAssertNil(panel.contextText)
+        XCTAssertNil(panel.summaryResult)
+        XCTAssertFalse(card.accessibilitySummary.contains("시간이"))
+    }
+
+    func testGroupedPhotoResizesDecodedPreviewWithoutDuplicatingMediaText() throws {
+        var photo = makeNotification(body: "[사진]", rec: 2)
+        photo.attachment = mediaAttachment(try XCTUnwrap(Data(base64Encoded: Self.photo)))
+        let panel = BannerPanel(notification: photo)
+        defer { panel.close() }
+        let preview = try XCTUnwrap(findPreview(in: try XCTUnwrap(panel.contentView)))
+        let image = try XCTUnwrap(preview.image)
+        let older = makeNotification(body: "[스티커]")
+        panel.coalesce(older)
+        XCTAssertNil(panel.contextText)
+        XCTAssertTrue(preview.image === image)
+        XCTAssertEqual(preview.intrinsicContentSize.height, 72)
+        XCTAssertTrue(panel.removeNotification(id: older.id))
+        XCTAssertTrue(preview.image === image)
+        XCTAssertEqual(preview.intrinsicContentSize.height, 112)
+    }
+
     func testOlderPreviewDoesNotReplaceNewerCoalescedMessage() throws {
         var older = makeNotification(body: "[사진]")
-        var newer = makeNotification(body: "[스티커]")
+        var newer = makeNotification(body: "[스티커]", rec: 2)
         newer.attachment = mediaAttachment(try XCTUnwrap(Data(base64Encoded: Self.sticker)))
         let panel = BannerPanel(notification: older, motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) })
         defer { panel.close() }
@@ -119,14 +165,14 @@ final class BannerMediaTests: XCTestCase {
         NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: data)
     }
 
-    private func makeNotification(body: String, sender: String? = nil) -> DoorayNotification {
+    private func makeNotification(body: String, sender: String? = nil, rec: Int64 = 1) -> DoorayNotification {
         DoorayNotification(
-            recId: 1,
+            recId: rec,
             title: "예제 대화방",
             subtitle: nil,
             body: body,
             sender: sender,
-            deliveredDate: Date(timeIntervalSince1970: 1_800_000_000),
+            deliveredDate: Date(timeIntervalSince1970: 1_800_000_000 + Double(rec)),
             isTest: false,
             channelId: "demo-media"
         )

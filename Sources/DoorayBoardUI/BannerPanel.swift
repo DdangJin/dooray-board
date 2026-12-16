@@ -75,6 +75,15 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var persistentCloseButton: PillActionButton?
     private var persistentSubtitleLabel: NSTextField?
     private var persistentBodyLabel: NSTextField?
+    private var contextLabel: NSTextField?
+    private(set) var summaryResult: CardSummaryResult?
+    var contextText: String? { contextLabel?.isHidden == false ? contextLabel?.stringValue : nil }
+
+    func displaySummary(_ result: CardSummaryResult?) {
+        guard !isClosing, summaryResult != result else { return }
+        summaryResult = result
+        render(applyFrame: onToggleExpansionRequested == nil)
+    }
     private var persistentMediaPreview: BannerMediaPreviewView?
     private var persistentAttBox: ClickableAttachmentBox?
     private var persistentAttBar: NSView?
@@ -194,6 +203,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         guard let button = persistentCloseButton, let card = persistentCardView else { return }
         // Reparenting the button invalidates the VoiceOver cursor even in the same panel.
         let wasExpanded = isExpanded
+        summaryResult = nil
+        contextLabel?.stringValue = ""
+        contextLabel?.isHidden = true
         groupedNotifications.removeAll()
         displayMessages.removeAll()
         clearExpansion()
@@ -693,6 +705,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     private func buildUI() {
+        if !canExpand { summaryResult = nil }
+        var notification = displayMessages.last ?? self.notification
+        notification.priority = self.notification.priority
         let rootRect = NSRect(origin: .zero, size: cardSize)
         let viewState = presenter.buildViewState(notification: notification, settings: settings)
         let motionInput = motionInputProvider()
@@ -1012,7 +1027,12 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             mediaPreview.setContentCompressionResistancePriority(.required, for: .horizontal)
             mediaPreview.setContentCompressionResistancePriority(.required, for: .vertical)
 
-            let textStack = NSStackView(views: [headerRow, subtitleLabel, bodyLabel, mediaPreview, attBox])
+            let context = NSTextField(labelWithString: "")
+            context.maximumNumberOfLines = 1
+            context.lineBreakMode = .byTruncatingTail
+            context.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            contextLabel = context
+            let textStack = NSStackView(views: [headerRow, subtitleLabel, context, bodyLabel, mediaPreview, attBox])
             textColumn = textStack
             textStack.translatesAutoresizingMaskIntoConstraints = false
             textStack.orientation = .vertical
@@ -1040,6 +1060,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 textStack.bottomAnchor.constraint(lessThanOrEqualTo: contentHost.bottomAnchor, constant: -Self.textBottomInset),
                 headerRow.widthAnchor.constraint(equalTo: textStack.widthAnchor),
                 subtitleLabel.widthAnchor.constraint(equalTo: textStack.widthAnchor),
+                context.widthAnchor.constraint(equalTo: textStack.widthAnchor),
                 bodyLabel.widthAnchor.constraint(equalTo: textStack.widthAnchor),
                 attBox.widthAnchor.constraint(equalTo: textStack.widthAnchor),
 
@@ -1203,15 +1224,38 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             }
         }
 
+        let grouped = messageCount > 1
+        let mediaSize = grouped ? NSSize(width: Self.textColumnWidth, height: 72) : Self.mediaMaxSize
         persistentMediaPreview?.update(
             data: privacyMasked || isExpanded || compact ? nil : notification.attachment?.previewData,
-            maxSize: Self.mediaMaxSize
+            maxSize: mediaSize
         )
+        if let context = contextLabel {
+            var line = ""
+            if canExpand && !isExpanded && !compact {
+                if let summaryResult {
+                    line = "AI 요약 · \(summaryResult.text)"
+                } else {
+                    let previous = displayMessages.dropLast()
+                    let media = notification.mediaKind != nil || notification.attachment?.previewData != nil
+                    let item = media ? previous.last { $0.mediaKind == nil && $0.attachment?.previewData == nil } : previous.last
+                    if let item {
+                        let text = item.cleanBody.isEmpty ? (item.attachment?.title ?? item.attachment?.text ?? "") : item.cleanBody
+                        line = (item.sender?.isEmpty == false ? "\(item.sender!): " : "") + Self.singleLine(text)
+                    }
+                }
+            }
+            context.font = .systemFont(ofSize: round(13 * mult), weight: .medium)
+            context.textColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 1 : 0.82)
+            context.stringValue = line
+            context.isHidden = line.isEmpty
+            if !line.isEmpty { cardView.accessibilitySummary = "\(line), \(cardView.accessibilitySummary)" }
+        }
         persistentMediaPreview?.animates = persistentMediaPreview?.image != nil && !MotionPolicy.shouldReduceMotion(input: motionInput)
         let visibleBody = persistentMediaPreview?.image == nil ? notification.cleanBody : ""
-        let hasBannerBody = !visibleBody.isEmpty || !(notification.sender ?? "").isEmpty
+        let hasBannerBody = !visibleBody.isEmpty || ((!grouped || persistentMediaPreview?.image == nil) && !(notification.sender ?? "").isEmpty)
         if let bodyLabel = persistentBodyLabel {
-            bodyLabel.maximumNumberOfLines = compact ? 1 : 3
+            bodyLabel.maximumNumberOfLines = compact || grouped ? 1 : 3
             if privacyMasked {
                 bodyLabel.isHidden = false
                 bodyLabel.attributedStringValue = NSAttributedString(
@@ -1269,6 +1313,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 }
                 if let attText = att.text, !attText.isEmpty {
                     attTextLbl.isHidden = false
+                    attTextLbl.maximumNumberOfLines = 2
                     let textFont = NSFont.systemFont(ofSize: round(11.5 * mult), weight: .regular)
                     attTextLbl.attributedStringValue = Self.limitingParagraphs(
                         mentionBuilder.attributedString(
@@ -1324,7 +1369,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             cardView.messageList = list
             list.update(messages: displayMessages, width: Self.textColumnWidth, fontScale: mult,
                         calendar: calendar, mentionBuilder: mentionBuilder,
-                        reduceMotion: MotionPolicy.shouldReduceMotion(input: motionInput))
+                        reduceMotion: MotionPolicy.shouldReduceMotion(input: motionInput), summary: summaryResult)
             listHeight?.isActive = true
             list.isHidden = false
             linkButton?.isHidden = notification.attachment?.validLinkURL == nil
@@ -1454,13 +1499,15 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         if let subtitle = persistentSubtitleLabel, !subtitle.isHidden {
             rows.append(subtitle.intrinsicContentSize.height)
         }
+        if let contextLabel, !contextLabel.isHidden {
+            rows.append(contextLabel.intrinsicContentSize.height)
+        }
         if let body = persistentBodyLabel, !body.isHidden {
             body.preferredMaxLayoutWidth = Self.textColumnWidth
             rows.append(body.intrinsicContentSize.height)
         }
-        if let preview = persistentMediaPreview, !preview.isHidden {
-            rows.append(preview.intrinsicContentSize.height)
-        }
+        let preview = persistentMediaPreview.flatMap { $0.isHidden ? nil : $0 }
+        if let preview { rows.append(preview.intrinsicContentSize.height) }
         if let attBox = persistentAttBox, !attBox.isHidden {
             // attStack sits 3pt bar + 8pt + 8pt inside the column.
             persistentAttTextLabel?.preferredMaxLayoutWidth = Self.textColumnWidth - 19
@@ -1468,9 +1515,24 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             rows.append(attBox.fittingSize.height)
         }
         let stackHeight = rows.reduce(0) { $0 + ceil($1) } + Self.textStackSpacing * CGFloat(max(0, rows.count - 1))
-        let contentHeight = Self.textTopInset + stackHeight + Self.textBottomInset
+        var contentHeight = Self.textTopInset + stackHeight + Self.textBottomInset
         let scaledMax = ceil(Self.maxCardHeight * max(1.0, CGFloat(settings.fontScaleMultiplier)))
-        return min(max(contentHeight, Self.minCardHeight), scaledMax) + stackInset
+        let limit = scaledMax - stackInset
+        if contentHeight > limit, let box = persistentAttBox, !box.isHidden,
+           let detail = persistentAttTextLabel, !detail.isHidden {
+            let before = ceil(box.fittingSize.height)
+            detail.maximumNumberOfLines = 1
+            detail.attributedStringValue = Self.limitingParagraphs(detail.attributedStringValue, to: 1)
+            contentHeight -= before - ceil(box.fittingSize.height)
+        }
+        if contentHeight > limit, let preview {
+            let height = ceil(preview.intrinsicContentSize.height)
+            let reduced = max(1, height - (contentHeight - limit))
+            preview.update(data: displayMessages.last?.attachment?.previewData,
+                           maxSize: NSSize(width: Self.textColumnWidth, height: reduced))
+            contentHeight -= height - ceil(preview.intrinsicContentSize.height)
+        }
+        return min(max(contentHeight, Self.minCardHeight), limit) + stackInset
     }
 
     private func copyNotificationPayload() {

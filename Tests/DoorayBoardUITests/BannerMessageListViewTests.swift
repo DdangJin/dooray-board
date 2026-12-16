@@ -54,6 +54,18 @@ final class BannerMessageListViewTests: XCTestCase {
         XCTAssertEqual(offset(in: list), bottom(of: list), accuracy: 0.5)
     }
 
+    func testLateSummaryKeepsVisibleMessageOffset() throws {
+        let list = makeList()
+        let messages = makeMessages(count: 20)
+        update(list, messages)
+        let anchor = try row(at: 8, in: list)
+        scroll(list, to: anchor.frame.minY + 4)
+        let builder = MentionAttributedTextBuilder(matcher: DefaultMentionRangeMatcher(), rule: SettingsSnapshot().mentionRule)
+        list.update(messages: messages, width: 300, fontScale: 1, calendar: calendar, mentionBuilder: builder,
+                    reduceMotion: true, summary: CardSummaryResult(text: String(repeating: "긴 요약 ", count: 12)))
+        XCTAssertEqual(offset(in: list), anchor.frame.minY + 4, accuracy: 0.5)
+    }
+
     func testResizePreservesBottomOrReadingPosition() throws {
         let list = makeList()
         update(list, makeMessages(count: 20))

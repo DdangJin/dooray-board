@@ -6,6 +6,7 @@ import Foundation
 final class BannerMediaPreviewView: NSImageView {
     private var previewData: Data?
     private var previewSize: NSSize = .zero
+    private var sizeLimit: NSSize = .zero
 
     override var intrinsicContentSize: NSSize { previewSize }
 
@@ -13,9 +14,11 @@ final class BannerMediaPreviewView: NSImageView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     func update(data: Data?, maxSize: NSSize) {
-        guard data != previewData else { return }
+        guard data != previewData || sizeLimit != maxSize else { return }
+        sizeLimit = maxSize
+        let decoded = data == previewData ? image : data.flatMap { NSImage(data: $0) }
         previewData = data
-        if let data, let decoded = NSImage(data: data), decoded.size.width > 0, decoded.size.height > 0 {
+        if let decoded, decoded.size.width > 0, decoded.size.height > 0 {
             let size = decoded.size
             let scale = min(1, maxSize.width / size.width, maxSize.height / size.height)
             previewSize = NSSize(width: size.width * scale, height: size.height * scale)
