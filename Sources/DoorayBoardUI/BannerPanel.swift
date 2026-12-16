@@ -89,7 +89,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var isContextMenuOpen = false
     private var isClosing = false
     var awaitingPresentation = false
-    private var navigating = false
+    private(set) var navigating = false
 
     func beginNavigation() -> PillActionButton? {
         guard isVisible, let button = persistentCloseButton, button.isEnabled else { return nil }
@@ -114,6 +114,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     func showNavigationEnd(onFinish: @escaping () -> Void) {
         guard let button = persistentCloseButton, let card = persistentCardView else { return }
         // Reparenting the button invalidates the VoiceOver cursor even in the same panel.
+        groupedNotifications.removeAll()
         isClosing = true
         cancelTimer()
         persistentContentHost?.layer?.removeAllAnimations()

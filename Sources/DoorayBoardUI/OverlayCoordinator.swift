@@ -10,7 +10,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     private let gap: CGFloat = 10
 
     private var activeBanners: [BannerPanel] = []
-    private var navigationAnchor: BannerPanel?
+    // VO-Shift-F5 can target any visible banner, not just the one announced by the menu.
+    private var navigationPanels: [BannerPanel] = []
     private var boardPanel: DedicatedBoardPanel?
     private var latestSnapshot: BoardSnapshot = BoardSnapshot()
     private var isScreenLocked = false
@@ -70,17 +71,33 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
 
     public var activeBannerCount: Int { activeBanners.count }
     public func beginBannerNavigation() -> PillActionButton? {
-        let panel = navigationAnchor ?? activeBanners.last(where: { $0.isVisible })
-        guard let button = panel?.beginNavigation() else { return nil }
-        navigationAnchor = panel
-        return button
+        if navigationPanels.isEmpty {
+            navigationPanels = activeBanners.filter(\.isVisible)
+            for panel in navigationPanels.dropLast() {
+                _ = panel.beginNavigation()
+            }
+        }
+        return navigationPanels.last?.beginNavigation()
     }
 
     public func endBannerNavigation() {
-        guard let anchor = navigationAnchor else { return }
-        navigationAnchor = nil
-        anchor.endNavigation()
+        guard !navigationPanels.isEmpty else { return }
+        finishNavigation()
         relayoutIfNeeded()
+    }
+
+    private func finishNavigation() {
+        let panels = navigationPanels
+        navigationPanels = []
+        for panel in panels { panel.endNavigation() }
+    }
+
+    private func retireBanner(_ panel: BannerPanel) {
+        activeBanners.removeAll { $0 === panel }
+        panel.showNavigationEnd { [weak self, weak panel] in
+            guard panel?.navigating == true else { return }
+            self?.endBannerNavigation()
+        }
     }
 
     public var boardPanelForTesting: DedicatedBoardPanel? { boardPanel }
@@ -142,12 +159,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                 if let panel = activeBanners.first(where: { $0.containsNotification(id: id) }) {
                     if panel.removeNotification(id: id) {
                         relayoutIfNeeded()
-                    } else if panel === navigationAnchor {
-                        activeBanners.removeAll { $0 === panel }
-                        panel.showNavigationEnd { [weak self, weak panel] in
-                            guard let self, let panel, self.navigationAnchor === panel else { return }
-                            self.endBannerNavigation()
-                        }
+                    } else if panel.navigating {
+                        retireBanner(panel)
                     } else {
                         dismiss(panel, animated: true)
                     }
@@ -256,7 +269,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             renderBoardIfEligible(latestSnapshot)
         }
 
-        guard !activeBanners.isEmpty else { return }
+        let panels = navigationPanels.isEmpty ? activeBanners : navigationPanels
+        guard !panels.isEmpty else { return }
         let settings = settingsProvider()
         guard let display = resolveTargetDisplay(settings: settings) else {
             dismissAllBanners(animated: false)
@@ -264,19 +278,19 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         }
 
         let frames = computeBannerFrames(
-            for: activeBanners,
+            for: panels,
             in: display.visibleFrame,
             position: settings.bannerPosition
         )
         if !shouldAnimateBanners(to: frames) {
-            for (idx, panel) in activeBanners.enumerated() where idx < frames.count {
+            for (idx, panel) in panels.enumerated() {
                 panel.setFrame(frames[idx], display: true)
             }
         } else {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.18
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                for (idx, panel) in activeBanners.enumerated() where idx < frames.count {
+                for (idx, panel) in panels.enumerated() {
                     if panel.awaitingPresentation {
                         panel.setFrame(frames[idx], display: false)
                     } else {
@@ -285,9 +299,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                 }
             }
         }
-        for panel in activeBanners {
+        for panel in panels {
             if panel.awaitingPresentation {
-                guard navigationAnchor == nil else { continue }
                 panel.awaitingPresentation = false
                 panel.showWithoutActivating()
                 didPresent(panel, duration: settings.toastDuration)
@@ -522,14 +535,19 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         }
 
         while activeBanners.count >= maxVisibleBanners {
-            var victimIdx = activeBanners[0] === navigationAnchor ? 1 : 0
-            for idx in activeBanners.indices where activeBanners[idx] !== navigationAnchor {
-                // `notification.priority` already carries the coalesced group's highest priority.
-                if activeBanners[idx].notification.priority > activeBanners[victimIdx].notification.priority {
-                    victimIdx = idx
+            var victim = activeBanners[0]
+            for candidate in activeBanners.dropFirst() {
+                if candidate.navigating != victim.navigating {
+                    if !candidate.navigating { victim = candidate }
+                } else if candidate.notification.priority > victim.notification.priority {
+                    victim = candidate
                 }
             }
-            dismiss(activeBanners[victimIdx], animated: false, relayout: false)
+            if victim.navigating {
+                retireBanner(victim)
+            } else {
+                dismiss(victim, animated: false, relayout: false)
+            }
         }
 
         // A user action can synchronously emit dismissBanner. Detach the panel first
@@ -563,11 +581,11 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             self?.onCardSnooze?(p.notification.id, duration)
         } : nil
         panel.onMuteChannelRequested = onChannelMute != nil ? { [weak self] p in
-            if self?.navigationAnchor === p { self?.endBannerNavigation() }
+            if p.navigating { self?.endBannerNavigation() }
             self?.onChannelMute?(p.notification.title)
         } : nil
         panel.onMuteChannelTemporarilyRequested = onChannelMuteTemporarily != nil ? { [weak self] p, duration in
-            if self?.navigationAnchor === p { self?.endBannerNavigation() }
+            if p.navigating { self?.endBannerNavigation() }
             self?.onChannelMuteTemporarily?(p.notification.title, duration)
         } : nil
         panel.onToggleVIPRequested = onToggleVIPChannel != nil ? { [weak self] p in
@@ -586,7 +604,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         activeBanners.append(panel)
         // Ordering a new panel on screen redirects VoiceOver's default action even
         // when the original button has not moved. Keep it off screen until navigation ends.
-        if navigationAnchor != nil {
+        if !navigationPanels.isEmpty {
             panel.awaitingPresentation = true
             return
         }
@@ -638,10 +656,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     }
 
     private func dismissAllBanners(animated: Bool) {
-        if let anchor = navigationAnchor, anchor.groupedNotifications.isEmpty {
-            navigationAnchor = nil
-            anchor.endNavigation()
-        }
+        finishNavigation()
         let copy = activeBanners
         for panel in copy {
             dismiss(panel, animated: animated, relayout: false)
@@ -650,7 +665,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
 
     private func dismiss(_ panel: BannerPanel, animated: Bool, relayout: Bool = true) {
         guard let idx = activeBanners.firstIndex(where: { $0 === panel }) else { return }
-        if navigationAnchor === panel { navigationAnchor = nil }
+        if panel.navigating { finishNavigation() }
         panel.markClosing()
         activeBanners.remove(at: idx)
 
@@ -697,14 +712,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         var result = Array(repeating: NSRect.zero, count: panels.count)
         let bottom = position == .bottomRight
         var cursorY = bottom ? vf.minY + margin : vf.maxY - margin
-        if let anchor = navigationAnchor, anchor.groupedNotifications.isEmpty {
-            cursorY += (bottom ? 1 : -1) * (anchor.cardSize.height + gap)
-        }
         for i in panels.indices.reversed() {
-            if navigationAnchor != nil && panels[i].awaitingPresentation {
-                result[i] = panels[i].frame
-                continue
-            }
             let size = panels[i].cardSize
             let x: CGFloat
             switch position {

@@ -189,6 +189,32 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertEqual(coordinator.activeBannerPanelsForTesting.filter(\.isVisible).map(\.notification.recId), [1, 3])
     }
 
+    func testOlderBannerRetainsItsOwnVoiceOverActionWhenRead() throws {
+        let coordinator = makeBannerCoordinator(settings: SettingsSnapshot(displayMode: .banner, toastDuration: 10))
+        defer { coordinator.stop() }
+        let notes = (1...3).map { id in
+            DoorayNotification(recId: Int64(id), title: "Room \(id)", subtitle: nil, body: "Message",
+                               deliveredDate: Date(), isTest: false, channelId: String(id))
+        }
+        coordinator.apply([.showBanner(notes[0]), .showBanner(notes[1])])
+        let latest = try XCTUnwrap(coordinator.beginBannerNavigation())
+        let older = try XCTUnwrap(coordinator.activeBannerPanelsForTesting.first)
+        let card = try XCTUnwrap(older.contentView as? BannerCardView)
+        let button = try XCTUnwrap(card.actionButtons.last as? PillActionButton)
+        let origin = older.frame
+        XCTAssertFalse(older.hasDismissTimerForTesting)
+        coordinator.apply([.showBanner(notes[2]), .dismissBanner(notes[0].id)])
+        coordinator.relayoutIfNeeded()
+        XCTAssertEqual(older.frame, origin)
+        XCTAssertTrue(older.isVisible)
+        XCTAssertEqual(older.accessibilityActionsForTesting, ["탐색 끝내기"])
+        XCTAssertTrue(button.accessibilityPerformPress())
+        XCTAssertFalse(older.isVisible)
+        XCTAssertTrue(latest.isEnabled)
+        XCTAssertEqual(coordinator.activeBannerPanelsForTesting.filter(\.isVisible).map(\.notification.recId), [2, 3])
+        XCTAssertTrue(coordinator.activeBannerPanelsForTesting.allSatisfy(\.hasDismissTimerForTesting))
+    }
+
     func testNavigationRemovalHandlesPartialReadsResignationAndTeardown() throws {
         for teardown in ["resign", "lock", "stop", "clear"] {
             let coordinator = makeBannerCoordinator(settings: SettingsSnapshot(displayMode: .banner, toastDuration: 10))
