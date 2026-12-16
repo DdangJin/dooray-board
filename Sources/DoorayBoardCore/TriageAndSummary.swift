@@ -196,6 +196,14 @@ public enum CardSummaryPolicy {
         return trimmed
     }
 
+    public static func bannerActionTag(_ raw: String?) -> String? {
+        guard let tag = sanitizeActionTag(raw) else { return nil }
+        switch tag {
+        case "답장 필요", "확인 요청", "승인 요청", "장애 대응", "일정 변경", "완료": return tag
+        default: return nil
+        }
+    }
+
     public static func sanitizeActionTag(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let cleaned = sanitizeForPrompt(raw)

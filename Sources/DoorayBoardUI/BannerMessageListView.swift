@@ -16,6 +16,7 @@ final class BannerMessageListView: NSScrollView {
     private var needsInitialScroll = true
     private let messageDocument = BannerMessageDocumentView()
     private var summaryLabel: NSTextField?
+    private var summaryTag: BannerActionTagView?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -34,7 +35,8 @@ final class BannerMessageListView: NSScrollView {
 
     func update(
         messages: [DoorayNotification], width: CGFloat, fontScale: CGFloat, calendar: Calendar,
-        mentionBuilder: MentionAttributedTextBuilder, reduceMotion: Bool, summary: CardSummaryResult? = nil
+        mentionBuilder: MentionAttributedTextBuilder, reduceMotion: Bool, summary: CardSummaryResult? = nil,
+        highContrast: Bool = false
     ) {
         let anchor = scrollAnchor()
         let nextIDs = messages.map(\.id)
@@ -54,11 +56,23 @@ final class BannerMessageListView: NSScrollView {
             if summaryLabel == nil { messageDocument.addSubview(label) }
             summaryLabel = label
             label.stringValue = "AI 요약\n\(summary.text)"
-            label.setAccessibilityLabel(label.stringValue)
+            let spoken = summary.actionTag.map { "\($0), " } ?? ""
+            label.setAccessibilityLabel("AI 요약, \(spoken)\(summary.text)")
             label.textColor = BoardColors.textPrimary
             label.font = .systemFont(ofSize: round(13 * fontScale), weight: .medium)
             label.preferredMaxLayoutWidth = width - 14
             label.frame = NSRect(x: 0, y: 5, width: width - 14, height: ceil(label.intrinsicContentSize.height))
+            if let action = summary.actionTag {
+                let tag = summaryTag ?? BannerActionTagView()
+                if summaryTag == nil { messageDocument.addSubview(tag) }
+                summaryTag = tag
+                tag.configure(action, scale: fontScale, highContrast: highContrast)
+                let size = tag.intrinsicContentSize
+                tag.frame = NSRect(x: width - 14 - size.width, y: 5, width: size.width, height: size.height)
+            } else {
+                summaryTag?.removeFromSuperview()
+                summaryTag = nil
+            }
             y = label.frame.maxY + 8
         } else {
             removeSummary()
@@ -102,6 +116,8 @@ final class BannerMessageListView: NSScrollView {
     }
 
     private func removeSummary() {
+        summaryTag?.removeFromSuperview()
+        summaryTag = nil
         summaryLabel?.stringValue = ""
         summaryLabel?.setAccessibilityLabel(nil)
         summaryLabel?.removeFromSuperview()
@@ -183,7 +199,7 @@ private final class BannerMessageDocumentView: NSView {
     override var isFlipped: Bool { true }
 
     override func accessibilityChildren() -> [Any]? {
-        subviews.sorted { $0.frame.minY < $1.frame.minY }
+        subviews.filter { $0.isAccessibilityElement() }.sorted { $0.frame.minY < $1.frame.minY }
     }
 }
 

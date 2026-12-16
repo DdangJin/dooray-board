@@ -573,15 +573,16 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             return
         }
         for panel in activeBanners {
-            guard let card = panel.makeSummaryInput() else {
+            guard panel.isVisible, !panel.isSpaceHidden, !panel.awaitingPresentation, panel.canExpand else {
                 panel.discardSummary(using: port)
                 continue
             }
-            let latest = panel.displayMessages.last?.id
-            guard panel.summaryInput != card || panel.summaryLatestID != latest else { continue }
-            panel.discardSummary(using: port)
-            panel.summaryInput = card
-            panel.summaryLatestID = latest
+            guard panel.summaryNeedsRefresh else { continue }
+            let input = panel.makeSummaryInput()
+            let changed = panel.summaryInput != input || panel.summaryLatestID != panel.displayMessages.last?.id
+            if changed { panel.discardSummary(using: port) }
+            panel.acceptSummaryInput(input)
+            guard changed, let card = input else { continue }
             let generation = UUID().uuidString
             panel.summaryGeneration = generation
             port.summarizeWithOutcome(card: card, fingerprint: generation) { [weak self, weak panel] id, fingerprint, outcome in
@@ -599,7 +600,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                     guard case let .success(result) = outcome,
                           let text = CardSummaryPolicy.sanitizeSummary(result.text) else { return }
                     let size = panel.cardSize
-                    panel.displaySummary(CardSummaryResult(text: text, actionTag: result.actionTag))
+                    panel.displaySummary(CardSummaryResult(text: text, actionTag: CardSummaryPolicy.bannerActionTag(result.actionTag)))
                     if size != panel.cardSize { self.relayoutIfNeeded() }
                 }
             }

@@ -76,16 +76,27 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var persistentSubtitleLabel: NSTextField?
     private var persistentBodyLabel: NSTextField?
     private var contextLabel: NSTextField?
+    private var contextRow: NSStackView?
+    private var contextTag: BannerActionTagView?
+    var visibleActionTag: String? { contextTag?.isHidden == false ? summaryResult?.actionTag : nil }
     private(set) var summaryResult: CardSummaryResult?
     let summaryCardID = UUID()
-    var summaryInput: ChannelCard?
-    var summaryLatestID: UUID?
+    private(set) var summaryInput: ChannelCard?
+    private(set) var summaryLatestID: UUID?
     var summaryGeneration: String?
+    private(set) var summaryNeedsRefresh = true
+
+    func acceptSummaryInput(_ input: ChannelCard?) {
+        summaryNeedsRefresh = false
+        summaryInput = input
+        summaryLatestID = displayMessages.last?.id
+    }
     var contextText: String? { contextLabel?.isHidden == false ? contextLabel?.stringValue : nil }
 
     func discardSummary(using port: (any MessageSummarizerPort)?, repaint: Bool = true) {
         let pending = summaryGeneration != nil
         summaryGeneration = nil
+        summaryNeedsRefresh = true
         summaryInput = nil
         summaryLatestID = nil
         if pending { port?.cancelSummary(forCardId: summaryCardID) }
@@ -221,6 +232,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         summaryResult = nil
         contextLabel?.stringValue = ""
         contextLabel?.isHidden = true
+        contextRow?.isHidden = true
+        contextTag?.configure(nil, scale: 1, highContrast: false)
         groupedNotifications.removeAll()
         displayMessages.removeAll()
         clearExpansion()
@@ -490,6 +503,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             displayMessages.append(message)
         }
         displayMessages.sort { $0.deliveredDate < $1.deliveredDate }
+        summaryNeedsRefresh = true
+        if summaryResult != nil && (summaryLatestID != displayMessages.last?.id || summaryInput != makeSummaryInput()) {
+            summaryResult = nil
+        }
     }
 
     /// Adds a newer message of the same conversation and shows it in place of the previous one.
@@ -1047,7 +1064,14 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             context.lineBreakMode = .byTruncatingTail
             context.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             contextLabel = context
-            let textStack = NSStackView(views: [headerRow, subtitleLabel, context, bodyLabel, mediaPreview, attBox])
+            let tag = BannerActionTagView()
+            let row = NSStackView(views: [tag, context])
+            row.spacing = 5
+            row.alignment = .centerY
+            row.detachesHiddenViews = true
+            contextRow = row
+            contextTag = tag
+            let textStack = NSStackView(views: [headerRow, subtitleLabel, row, bodyLabel, mediaPreview, attBox])
             textColumn = textStack
             textStack.translatesAutoresizingMaskIntoConstraints = false
             textStack.orientation = .vertical
@@ -1075,7 +1099,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 textStack.bottomAnchor.constraint(lessThanOrEqualTo: contentHost.bottomAnchor, constant: -Self.textBottomInset),
                 headerRow.widthAnchor.constraint(equalTo: textStack.widthAnchor),
                 subtitleLabel.widthAnchor.constraint(equalTo: textStack.widthAnchor),
-                context.widthAnchor.constraint(equalTo: textStack.widthAnchor),
+                row.widthAnchor.constraint(equalTo: textStack.widthAnchor),
                 bodyLabel.widthAnchor.constraint(equalTo: textStack.widthAnchor),
                 attBox.widthAnchor.constraint(equalTo: textStack.widthAnchor),
 
@@ -1264,7 +1288,16 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             context.textColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 1 : 0.82)
             context.stringValue = line
             context.isHidden = line.isEmpty
-            if !line.isEmpty { cardView.accessibilitySummary = "\(line), \(cardView.accessibilitySummary)" }
+            contextRow?.isHidden = line.isEmpty
+            contextTag?.configure(line.isEmpty ? nil : summaryResult?.actionTag, scale: mult, highContrast: motionInput.increaseContrast)
+            if let tag = contextTag, !tag.isHidden,
+               tag.intrinsicContentSize.width + context.intrinsicContentSize.width + 5 > Self.textColumnWidth {
+                tag.isHidden = true
+            }
+            if !line.isEmpty {
+                let spoken = visibleActionTag.map { "\($0), " } ?? ""
+                cardView.accessibilitySummary = "\(spoken)\(line), \(cardView.accessibilitySummary)"
+            }
         }
         persistentMediaPreview?.animates = persistentMediaPreview?.image != nil && !MotionPolicy.shouldReduceMotion(input: motionInput)
         let visibleBody = persistentMediaPreview?.image == nil ? notification.cleanBody : ""
@@ -1384,7 +1417,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             cardView.messageList = list
             list.update(messages: displayMessages, width: Self.textColumnWidth, fontScale: mult,
                         calendar: calendar, mentionBuilder: mentionBuilder,
-                        reduceMotion: MotionPolicy.shouldReduceMotion(input: motionInput), summary: summaryResult)
+                        reduceMotion: MotionPolicy.shouldReduceMotion(input: motionInput), summary: summaryResult,
+                        highContrast: motionInput.increaseContrast)
             listHeight?.isActive = true
             list.isHidden = false
             linkButton?.isHidden = notification.attachment?.validLinkURL == nil

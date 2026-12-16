@@ -1079,6 +1079,38 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    func testGeneratedTagsOnlyDecorateSuccessfulBannerSummaries() async throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0, enableOnDeviceSummary: true))
+        defer { h.overlay.stop() }
+        let ai = h.summarizer
+        ai.deferred = true
+        h.overlay.apply([.showBanner(bannerNote(1, "공유 자료")), .showBanner(bannerNote(2, "회의 장소"))])
+        let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        let accepted = ["답장 필요", "확인 요청", "승인 요청", "장애 대응", "일정 변경", "완료"]
+        for (i, tag) in (accepted + ["참고", "일정 공유", "임의", ""]).enumerated() {
+            h.overlay.apply([.showBanner(bannerNote(Int64(i + 3), "업데이트 \(i)"))])
+            XCTAssertNil(panel.visibleActionTag)
+            let reply = try XCTUnwrap(ai.replies.last)
+            reply(.success(CardSummaryResult(text: "회의 안내", actionTag: tag)))
+            await drainSummaryCallbacks()
+            XCTAssertEqual(panel.visibleActionTag, accepted.contains(tag) ? tag : nil)
+            XCTAssertEqual(panel.notification.priority, .group)
+            XCTAssertFalse(panel.hasDismissTimerForTesting)
+        }
+        XCTAssertEqual(h.workspace.soundCount, 0)
+        h.overlay.apply([.showBanner(bannerNote(20, "긴 내용"))])
+        ai.replies.last?(.success(CardSummaryResult(text: String(repeating: "일정이 변경되었습니다. ", count: 7), actionTag: "일정 변경")))
+        await drainSummaryCallbacks()
+        XCTAssertNil(panel.visibleActionTag)
+        let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+        card.onToggleExpansion?()
+        XCTAssertTrue(card.messageList?.documentView?.subviews.contains { $0.accessibilityLabel()?.contains("일정 변경") == true } == true)
+        h.overlay.apply([.showBanner(bannerNote(21, "새 내용"))])
+        ai.replies.last?(.success(CardSummaryResult(text: "  ", actionTag: "완료")))
+        await drainSummaryCallbacks()
+        XCTAssertNil(panel.summaryResult)
+    }
+
     func testImmediateBannerSummaryUsesOnlyTextAndLeavesPriorityAndSoundAlone() async throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, enableOnDeviceSummary: true))
         defer { h.overlay.stop() }

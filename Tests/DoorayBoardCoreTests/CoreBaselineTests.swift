@@ -4,6 +4,16 @@ import Testing
 
 @Suite("DoorayBoardCore Baseline")
 struct CoreBaselineTests {
+    @Test func bannerTagsRequireAnExplicitActionOrStatus() {
+        for tag in ["답장 필요", "확인 요청", "승인 요청", "장애 대응", "일정 변경", "완료"] {
+            #expect(CardSummaryPolicy.bannerActionTag(" [\(tag)] ") == tag)
+        }
+        for tag: String? in [nil, "", "빈 문자열", "참고", "일정 공유", "완료 예정", "미정의"] {
+            #expect(CardSummaryPolicy.bannerActionTag(tag) == nil)
+        }
+        #expect(CardSummaryPolicy.sanitizeActionTag("일정 공유") == "일정 공유")
+    }
+
     @Test("All 39 persisted UserDefaults keys are enumerated")
     func settingsKeyCount() {
         #expect(SettingsKey.allCases.count == 39)

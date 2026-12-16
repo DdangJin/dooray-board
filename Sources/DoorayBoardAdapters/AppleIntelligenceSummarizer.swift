@@ -11,7 +11,11 @@ private struct GeneratedCardSummary {
     @Guide(description: "핵심 업무 내용이나 이슈를 한국어 한 문장(최대 75자)으로 객관적이고 간결하게 요약")
     var summary: String
 
-    @Guide(description: "가장 적절한 행동 태그 1개(답장 필요, 확인 요청, 승인 요청, 장애 대응, 일정 공유, 참고 중 택 1, 해당 없으면 빈 문자열)")
+    @Guide(description: """
+        아직 남은 명시적 요청 중 가장 최근 행동 하나(답장 필요, 확인 요청, 승인 요청, 장애 대응)를 선택하세요.
+        단순 공지는 일정 공유 또는 참고입니다. 확정한 기존 일정의 변경만 일정 변경, 조치가 끝났다는 명시적 보고만 완료입니다.
+        미확정 질문·제안·예정 또는 불분명한 경우 반드시 빈 문자열을 반환하세요.
+        """)
     var actionTag: String
 }
 #endif
@@ -100,10 +104,18 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         var cancelled: Bool = false
     }
 
+    private static let tagInstructions = """
+
+        actionTag는 대화 주제가 아니라 마지막 메시지의 근거로 판단하세요.
+        - 변경 또는 완료를 묻거나 제안하는 경우("옮길까요?", "끝났나요?"), 예정·검토 중인 경우: 빈 문자열.
+        - 기존 일정의 변경을 확정한 경우("내일로 변경했습니다"): 일정 변경.
+        - 작업이나 후속 조치를 이미 마친 경우("처리 완료", "조치를 완료했습니다"): 완료.
+        - 명시적 행동 요청이 남아 있으면 가장 최근 요청에 맞는 태그 하나를 선택하세요.
+        """
     private static let humanInstructions =
-        "사내 업무 메신저 대화의 핵심 업무 내용과 필요한 행동을 한국어로 객관적이고 간결하게 요약하세요. 마크다운이나 머리말 없이 요약만 작성하세요."
+        "사내 업무 메신저 대화의 핵심 업무 내용과 필요한 행동을 한국어로 객관적이고 간결하게 요약하세요. 마크다운이나 머리말 없이 요약만 작성하세요." + tagInstructions
     private static let botInstructions =
-        "사내 업무 알림·봇·모니터링 메시지의 핵심 상태, 대상, 오류/작업 결과를 한국어로 객관적이고 간결하게 요약하세요. 마크다운이나 머리말 없이 요약만 작성하세요."
+        "사내 업무 알림·봇·모니터링 메시지의 핵심 상태, 대상, 오류/작업 결과를 한국어로 객관적이고 간결하게 요약하세요. 마크다운이나 머리말 없이 요약만 작성하세요." + tagInstructions
 
     private let logger: (any LoggerPort)?
     private let lock = NSLock()

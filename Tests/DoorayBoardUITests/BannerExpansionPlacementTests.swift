@@ -31,6 +31,41 @@ final class BannerExpansionPlacementTests: XCTestCase {
         }
     }
 
+    func testFourGroupedBannersKeepHeaderAndActionsOutsideViewport() throws {
+        for position in BannerPosition.allCases {
+            for scale in [70, 100, 160] {
+                let fixture = Fixture(position: position, scale: scale)
+                let overlay = fixture.coordinator
+                defer { overlay.stop() }
+                fixture.height = 600
+                for i in 0..<4 {
+                    let notes = (1...3).map { fixture.message(i * 10 + $0, room: "Group \(i)") }
+                    overlay.apply(notes.map(BoardEffect.showBanner))
+                }
+                let panels = overlay.activeBannerPanelsForTesting
+                let panel = try XCTUnwrap(panels.last)
+                panel.onToggleExpansionRequested?(panel)
+                for height: CGFloat in [600, 875] {
+                    fixture.height = height
+                    overlay.relayoutIfNeeded()
+                    assertFrames(panels.filter(\.isVisible), fit: fixture.rect)
+                    let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+                    let list = try XCTUnwrap(card.messageList)
+                    let viewport = list.convert(list.bounds, to: card)
+                    let header = try XCTUnwrap(card.expansionHeader)
+                    let open = try XCTUnwrap(card.actionButtons.first { $0.toolTip == "대화방 열기" })
+                    XCTAssertGreaterThanOrEqual(viewport.height, 95.5)
+                    XCTAssertLessThanOrEqual(viewport.maxY, header.convert(header.bounds, to: card).minY)
+                    XCTAssertGreaterThanOrEqual(viewport.minY, open.convert(open.bounds, to: card).maxY)
+                    XCTAssertTrue(card.bounds.contains(open.convert(open.bounds, to: card)))
+                    XCTAssertFalse(list.hasHorizontalScroller)
+                }
+                panel.onToggleExpansionRequested?(panel)
+                XCTAssertTrue(panels.allSatisfy(\.isVisible))
+            }
+        }
+    }
+
     func testSpaceHiddenSiblingsRestoreInOrderWithoutResettingLifetime() throws {
         let fixture = Fixture(scale: 160, duration: 30)
         let coordinator = fixture.coordinator
