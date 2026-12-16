@@ -56,6 +56,36 @@ final class BannerAndBoardUITests: XCTestCase {
         view.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, in: window, at: viewPoint, from: view, optionPressed: optionPressed))
     }
 
+    func testVoiceOverFallbackClickCannotOpenBannerButExplicitActionsStillWork() throws {
+        let panel = BannerPanel(notification: DoorayNotification(
+            recId: 1, title: "Example", subtitle: nil, body: "Message", deliveredDate: Date(), isTest: true
+        ))
+        defer { panel.close() }
+        panel.setFrameOrigin(NSPoint(x: -5000, y: -5000))
+        panel.showWithoutActivating()
+        let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+        card.layoutSubtreeIfNeeded()
+        var opened: [Bool] = []
+        var closed = 0
+        panel.onActivateRequested = { _, option in opened.append(option) }
+        panel.onDismissRequested = { _ in closed += 1 }
+        let icon = NSPoint(x: 33, y: card.bounds.height - 33)
+        let body = NSPoint(x: card.bounds.midX, y: card.bounds.midY)
+        card.pointerSource = { _ in "com.apple.VoiceOver" }
+        try performClick(on: card, in: panel, at: icon)
+        try performClick(on: card, in: panel, at: body, optionPressed: true)
+        XCTAssertTrue(opened.isEmpty)
+        XCTAssertEqual(closed, 0)
+        let open = try XCTUnwrap(card.accessibilityCustomActions()?.first { $0.name == "대화방 열기" })
+        XCTAssertTrue(open.handler?() == true)
+        XCTAssertEqual(opened, [false])
+        card.pointerSource = { _ in nil }
+        try performClick(on: card, in: panel, at: icon, optionPressed: true)
+        try performClick(on: card, in: panel, at: body)
+        XCTAssertEqual(opened, [false, true, false])
+        XCTAssertEqual(closed, 0)
+    }
+
     func testBannerDragNeverOpensRoomEvenWhenReturningToOrigin() throws {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 100),
                               styleMask: .borderless, backing: .buffered, defer: false)
@@ -296,7 +326,8 @@ final class BannerAndBoardUITests: XCTestCase {
         let point = panel.convertPoint(toScreen: button.convert(center, to: nil))
         let hit = try XCTUnwrap(panel.accessibilityHitTest(point))
         XCTAssertTrue(hit as? PillActionButton === button, "Hit \(type(of: hit)) at \(point), button \(button.frame)")
-        XCTAssertEqual(panel.accessibilitySubrole(), .floatingWindow)
+        XCTAssertEqual(panel.accessibilitySubrole(), .standardWindow)
+        XCTAssertTrue(panel.isFloatingPanel)
         XCTAssertFalse(panel.canBecomeKey)
         var dismissed = false
         panel.onDismissRequested = { _ in dismissed = true }

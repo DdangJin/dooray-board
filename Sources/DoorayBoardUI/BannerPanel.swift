@@ -54,6 +54,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private let dismissTimer = MainActorTimerBox()
     private weak var copyButton: PillActionButton?
     private weak var persistentCardView: BannerCardView?
+    var logger: (any LoggerPort)? {
+        didSet { persistentCardView?.logger = logger }
+    }
     private var persistentCountBox: NSView?
     private var persistentCountLabel: NSTextField?
     private var persistentSurfaceContainer: NSView?
@@ -278,7 +281,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
         self.sharingType = settings.hideFromScreenSharing ? .none : .readOnly
         self.level = Self.alwaysOnTopLevel
-        setAccessibilitySubrole(.floatingWindow)
+        // AXFloatingWindow moves the VoiceOver cursor here on arrival, even from
+        // another app. The panel still floats visually and never becomes key.
+        setAccessibilitySubrole(.standardWindow)
         setAccessibilityTitle("DoorayBoard 알림")
         self.hasShadow = true
         self.isMovable = false
@@ -693,6 +698,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             iconView.layer?.cornerRadius = 9
             iconView.layer?.masksToBounds = true
             iconView.setAccessibilityElement(false)
+            iconView.cell?.setAccessibilityElement(false)
             contentHost.addSubview(iconView)
 
             let threadBadgeBox = NSView()
@@ -1442,6 +1448,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
     @objc private func contextOpenBanner(_ sender: NSMenuItem) {
         guard !isClosing else { return }
+        logger?.log("activate", "bannerOpenRequested", fields: ["input": "contextMenu"])
         let optionPressed = NSApp.currentEvent?.modifierFlags.contains(.option) == true
         onActivateRequested?(self, optionPressed)
     }

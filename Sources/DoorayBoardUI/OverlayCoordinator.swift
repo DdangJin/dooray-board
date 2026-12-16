@@ -595,6 +595,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             calendar: calendar,
             onSnoozeRequested: snoozeHandler
         )
+        panel.logger = logger
         panel.onDismissRequested = { [weak self] p in
             self?.dismiss(p, animated: true)
             self?.onBannerDismissed?(p.notification)

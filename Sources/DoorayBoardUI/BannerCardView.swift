@@ -40,6 +40,13 @@ public final class BannerCardView: AccessibleCardContainerView {
     public var actionButtons: [NSView] = []
     public var attachmentBoxes: [NSView] = []
 
+    var logger: (any LoggerPort)?
+    var pointerSource: (NSEvent) -> String? = { event in
+        guard let source = event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID),
+              let pid = pid_t(exactly: source), pid > 0 else { return nil }
+        return NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+    }
+
     private var trackingArea: NSTrackingArea?
     private var isCursorInside = false
     private var pressOrigin: NSPoint?
@@ -103,7 +110,8 @@ public final class BannerCardView: AccessibleCardContainerView {
         var actions: [NSAccessibilityCustomAction] = []
         if onActivate != nil {
             actions.append(NSAccessibilityCustomAction(name: "대화방 열기") { [weak self] in
-                guard let activate = self?.onActivate else { return false }
+                guard let self, let activate = self.onActivate else { return false }
+                self.logger?.log("activate", "bannerOpenRequested", fields: ["input": "accessibilityAction"])
                 activate(false)
                 return true
             })
@@ -148,6 +156,14 @@ public final class BannerCardView: AccessibleCardContainerView {
     override public func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         guard bounds.contains(pt), !isEventInSubview(pt) else { return }
+        // VO-Space on a non-actionable child can synthesize a click in a new
+        // background banner. Only the explicit AX action may open a room for VoiceOver.
+        guard pointerSource(event) != "com.apple.VoiceOver" else {
+            pressOrigin = nil
+            resetDragVisual(animated: false)
+            logger?.log("activate", "bannerClickIgnored", fields: ["input": "voiceOverPointer"])
+            return
+        }
         scrollOffset = nil
         resetDragVisual(animated: false)
         pressOrigin = event.locationInWindow
@@ -183,8 +199,9 @@ public final class BannerCardView: AccessibleCardContainerView {
         }
         resetDragVisual(animated: false)
         let pt = convert(point, from: nil)
-        if bounds.contains(pt), !isEventInSubview(pt) {
-            onActivate?(event.modifierFlags.contains(.option))
+        if bounds.contains(pt), !isEventInSubview(pt), let onActivate {
+            logger?.log("activate", "bannerOpenRequested", fields: ["input": "pointer"])
+            onActivate(event.modifierFlags.contains(.option))
         }
     }
 
