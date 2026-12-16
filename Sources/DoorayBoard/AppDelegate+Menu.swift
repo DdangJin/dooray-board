@@ -89,6 +89,12 @@ extension AppDelegate {
             quickControlPanel?.dismiss()
             let menu = NSMenu()
             populateRightClickMenu(menu)
+            if NSWorkspace.shared.isVoiceOverEnabled, let window = sender.window {
+                // End menu tracking before VoiceOver routes back into the app's floating panels.
+                let rect = window.convertToScreen(sender.convert(sender.bounds, to: nil))
+                menu.popUp(positioning: nil, at: NSPoint(x: rect.minX, y: rect.minY), in: nil)
+                return
+            }
             statusItem?.menu = menu
             sender.performClick(nil)
             statusItem?.menu = nil
