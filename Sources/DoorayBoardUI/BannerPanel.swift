@@ -41,6 +41,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     public private(set) var notification: DoorayNotification
     /// Every notification coalesced into this banner, in arrival order.
     public private(set) var groupedNotifications: [DoorayNotification]
+    private(set) var displayMessages: [DoorayNotification]
     public private(set) var cardSize: NSSize
 
     private var settings: SettingsSnapshot
@@ -123,6 +124,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         guard let button = persistentCloseButton, let card = persistentCardView else { return }
         // Reparenting the button invalidates the VoiceOver cursor even in the same panel.
         groupedNotifications.removeAll()
+        displayMessages.removeAll()
         isClosing = true
         cancelTimer()
         persistentContentHost?.layer?.removeAllAnimations()
@@ -267,6 +269,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     ) {
         self.notification = notification
         self.groupedNotifications = [notification]
+        self.displayMessages = [notification]
         self.settings = settings
         self.mentionMatcher = mentionMatcher
         self.motionInputProvider = motionInputProvider ?? { SystemAccessibilityMotionReader.current() }
@@ -345,6 +348,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         } else {
             groupedNotifications = [notification]
         }
+        rebuildDisplayMessages()
         render(applyFrame: applyFrame)
     }
 
@@ -359,7 +363,26 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
     /// Distinct messages coalesced into this banner; identical re-deliveries count once.
     public var coalescedMessageCount: Int {
-        Set(groupedNotifications.map(\.bannerContentKey)).count
+        displayMessages.count
+    }
+
+    private func rebuildDisplayMessages() {
+        enum Key: Hashable { case record(Int64), sequence(Int64), log(String) }
+        var candidates: [Key: [Int]] = [:]
+        displayMessages.removeAll(keepingCapacity: true)
+        // UUID is already unique in groupedNotifications. Only surviving representatives own keys.
+        for message in groupedNotifications {
+            var keys: [Key] = []
+            if message.recId > 0 { keys.append(.record(message.recId)) }
+            if let seq = message.channelSeq, seq > 0 { keys.append(.sequence(seq)) }
+            if let log = message.channelLogId, !log.isEmpty { keys.append(.log(log)) }
+            if keys.contains(where: { key in
+                candidates[key]?.contains { displayMessages[$0].hasSameDeliveryIdentity(as: message) } == true
+            }) { continue }
+            for key in keys { candidates[key, default: []].append(displayMessages.count) }
+            displayMessages.append(message)
+        }
+        displayMessages.sort { $0.deliveredDate < $1.deliveredDate }
     }
 
     /// Adds a newer message of the same conversation and shows it in place of the previous one.
@@ -374,6 +397,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         } else {
             groupedNotifications.append(notification)
         }
+        rebuildDisplayMessages()
         render(applyFrame: true)
         if coalescedMessageCount != previousCount {
             animateInPlaceUpdate()
@@ -384,6 +408,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     public func removeNotification(id: UUID) -> Bool {
         guard let idx = groupedNotifications.firstIndex(where: { $0.id == id }) else { return true }
         groupedNotifications.remove(at: idx)
+        rebuildDisplayMessages()
         guard !groupedNotifications.isEmpty else { return false }
         render(applyFrame: true)
         return true
@@ -1461,9 +1486,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     @objc private func contextCopyCoalescedConversation() {
         guard !isClosing else { return }
         var lines: [String] = ["[\(ChannelTitleMatcher.displayTitle(notification.title))]"]
-        var seenContentKeys: Set<String> = []
-        for msg in groupedNotifications {
-            guard seenContentKeys.insert(msg.bannerContentKey).inserted else { continue }
+        for msg in displayMessages {
             let timeText = msg.isTest ? "테스트" : BoardFormatters.formatTime(msg.deliveredDate, calendar: calendar)
             let senderPart = (msg.sender?.isEmpty == false) ? "\(msg.sender!): " : ""
             let bodyPart = msg.cleanBody.isEmpty ? (msg.attachment?.title ?? "") : msg.cleanBody

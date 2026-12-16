@@ -185,7 +185,7 @@ struct BoardEngineTests {
         }
         h.engine.showBatch(replies)
         #expect(Set(h.engine.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq)) == [1, 2])
-        #expect(Set(replies.map(\.bannerContentKey)).count == 2)
+        #expect(!replies[0].hasSameDeliveryIdentity(as: replies[1]))
     }
 
     @Test(arguments: [DisplayMode.dedicatedBoard, .banner])

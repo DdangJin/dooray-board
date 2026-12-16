@@ -135,6 +135,31 @@ final class IntegrationWiringTests: XCTestCase {
         XCTAssertTrue(engine.snapshot.dismissedHistory.isEmpty)
     }
 
+    func testThreadRepeatedTextSurvivesOSMergeAndPartialRead() throws {
+        let now = Date(timeIntervalSince1970: 1_796_173_200)
+        let settings = MemorySettings(SettingsSnapshot(displayMode: .banner))
+        let engine = BoardEngine(clock: FixedClock(now), calendar: FixedCalendar(),
+                                 settingsStore: settings, scheduler: InlineScheduler())
+        let frame = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let display = DisplayDescriptor(displayId: 1, name: "Test", frame: frame, visibleFrame: frame, isPrimary: true)
+        let overlay = OverlayCoordinator(displaysProvider: { [display] }, settingsProvider: { settings.load() },
+                                         motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) })
+        defer { overlay.stop() }
+        let thread = ThreadIdentity(channelId: "123", parentRoom: "개발", topic: "공유")
+        for seq: Int64? in [nil, 1, 2] {
+            let note = DoorayNotification(recId: seq == nil ? 42 : 0, title: "개발 | 공유", subtitle: nil,
+                                          body: "같은 내용", deliveredDate: now, isTest: false, channelId: "123",
+                                          thread: thread, channelSeq: seq)
+            overlay.apply(engine.show(note))
+        }
+        let panel = try XCTUnwrap(overlay.activeBannerPanelsForTesting.first)
+        XCTAssertEqual(panel.countBadgeTextForTesting, "2건")
+        overlay.apply(engine.markThreadRead(channelId: "123", through: 1))
+        XCTAssertEqual(panel.coalescedMessageCount, 1)
+        overlay.apply(engine.markThreadRead(channelId: "123", through: 2))
+        XCTAssertEqual(overlay.activeBannerCount, 0)
+    }
+
     func testVoiceOverReadRemovalCannotActOnAnotherConversation() throws {
         for allRead in [false, true] {
             let now = Date(timeIntervalSince1970: 1_796_173_200)

@@ -2507,7 +2507,7 @@ final class BannerAndBoardUITests: XCTestCase {
 
         // An identical re-delivery under a new id is tracked but does not inflate the count.
         let latest = replies[2]
-        let duplicate = DoorayNotification(recId: 30, title: latest.title, subtitle: nil, body: latest.body, sender: latest.sender, cleanBody: latest.cleanBody, deliveredDate: latest.deliveredDate, isTest: false, channelId: latest.channelId, thread: latest.thread)
+        let duplicate = DoorayNotification(recId: latest.recId, title: latest.title, subtitle: nil, body: latest.body, sender: latest.sender, cleanBody: latest.cleanBody, deliveredDate: latest.deliveredDate, isTest: false, channelId: latest.channelId, thread: latest.thread)
         coordinator.apply([.showBanner(duplicate)])
         XCTAssertEqual(threadPanel.coalescedMessageCount, 3)
         XCTAssertTrue(threadPanel.containsNotification(id: duplicate.id))
@@ -2708,7 +2708,7 @@ final class BannerAndBoardUITests: XCTestCase {
             channelId: "8801"
         )
         let duplicate = DoorayNotification(
-            recId: 502,
+            recId: first.recId,
             title: "플랫폼개발팀",
             subtitle: nil,
             body: "김개발: 배포 준비 완료",
@@ -2755,5 +2755,15 @@ final class BannerAndBoardUITests: XCTestCase {
         let t1 = BoardFormatters.formatTime(first.deliveredDate, calendar: cal)
         let t2 = BoardFormatters.formatTime(second.deliveredDate, calendar: cal)
         XCTAssertEqual(copied, "[플랫폼개발팀]\n(\(t1)) 김개발: 배포 준비 완료\n(\(t2)) 박리드: @김개발 지금 배포하세요")
+
+        XCTAssertTrue(banner.removeNotification(id: second.id))
+        let repeated = DoorayNotification(recId: 502, title: first.title, subtitle: nil, body: first.body,
+                                          sender: first.sender, cleanBody: first.cleanBody, deliveredDate: now,
+                                          isTest: false, channelId: first.channelId)
+        banner.coalesce(repeated)
+        XCTAssertEqual(banner.displayMessages.map(\.id), [first.id, repeated.id])
+        let menu = banner.contextMenuForTesting()
+        menu.performActionForItem(at: try XCTUnwrap(menu.items.firstIndex { $0.title.contains("모두 복사 (2건)") }))
+        XCTAssertEqual(NSPasteboard.general.string(forType: .string)?.components(separatedBy: first.cleanBody).count, 3)
     }
 }

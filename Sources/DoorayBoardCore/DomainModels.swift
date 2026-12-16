@@ -273,9 +273,12 @@ extension DoorayNotification {
         return ChannelTitleMatcher.titlesMatch(self.title, title)
     }
 
-    /// Strong IDs identify a delivery; content and time are only a fallback for OS-to-server pairs.
-    /// Use matchingDeliveryIndex when choosing among multiple possible deliveries.
-    public func matchesDelivery(of other: DoorayNotification, within seconds: TimeInterval = 5) -> Bool {
+    public func hasSameDeliveryIdentity(as other: DoorayNotification) -> Bool {
+        deliveryIdentity(as: other) == true
+    }
+
+    /// Only missing evidence (nil), never a conflict, permits OS-to-server fallback.
+    private func deliveryIdentity(as other: DoorayNotification) -> Bool? {
         guard isTest == other.isTest else { return false }
         if id == other.id || (recId > 0 && recId == other.recId) { return true }
         let isOS = recId > 0
@@ -302,10 +305,14 @@ extension DoorayNotification {
         }
 
         guard isOS != otherIsOS,
-              // An OS record that already represents a server delivery cannot claim another one.
-              (isOS ? log == nil && seq == nil : otherLog == nil && otherSeq == nil),
-              abs(deliveredDate.timeIntervalSince(other.deliveredDate)) <= seconds else { return false }
-        if !sameKnownChannel {
+              (isOS ? log == nil && seq == nil : otherLog == nil && otherSeq == nil) else { return false }
+        return nil
+    }
+
+    public func matchesDelivery(of other: DoorayNotification, within seconds: TimeInterval = 5) -> Bool {
+        if let match = deliveryIdentity(as: other) { return match }
+        guard abs(deliveredDate.timeIntervalSince(other.deliveredDate)) <= seconds else { return false }
+        if conversationChannelId == nil || other.conversationChannelId == nil {
             guard ChannelTitleMatcher.completeTitlesMatch(title, other.title)
                 || (thread.map {
                     ChannelTitleMatcher.matchesThreadTitleVariant(candidateTitle: title, targetTitle: other.title, thread: $0)
@@ -406,14 +413,6 @@ extension DoorayNotification {
         return isFile(lhs) && isFile(rhs) && filenamesMatch(prefix: "[파일] ")
     }
 
-    /// Repeated uploads can have identical filenames but distinct server deliveries.
-    public var bannerContentKey: String {
-        if isUpload {
-            if let seq = channelSeq, seq > 0 { return "upload:seq:\(seq)" }
-            if let log = channelLogId, !log.isEmpty { return "upload:log:\(log)" }
-        }
-        return [sender ?? "", cleanBody, attachment?.title ?? "", attachment?.text ?? ""].joined(separator: "\u{1F}")
-    }
 }
 
 public struct ChannelCard: Equatable, Sendable, Identifiable {
