@@ -21,6 +21,10 @@ extension AppDelegate {
         settingsWindowController?.window?.orderFrontRegardless()
     }
 
+    @objc func exploreBannerWithVoiceOver() {
+        BannerVoiceOverNavigation.explore(overlayCoordinator)
+    }
+
     @objc func sendTestToast() {
         sessionCoordinator.sendTestToast()
     }

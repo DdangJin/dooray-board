@@ -10,6 +10,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     private let gap: CGFloat = 10
 
     private var activeBanners: [BannerPanel] = []
+    private weak var navigationAnchor: BannerPanel?
     private var boardPanel: DedicatedBoardPanel?
     private var latestSnapshot: BoardSnapshot = BoardSnapshot()
     private var isScreenLocked = false
@@ -68,6 +69,19 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public var onStepResizeBoardWindow: ((_ grow: Bool) -> Void)?
 
     public var activeBannerCount: Int { activeBanners.count }
+    public func beginBannerNavigation() -> PillActionButton? {
+        let panel = navigationAnchor ?? activeBanners.last(where: { $0.isVisible })
+        guard let button = panel?.accessibleCloseButton else { return nil }
+        navigationAnchor = panel
+        return button
+    }
+
+    public func endBannerNavigation() {
+        guard navigationAnchor != nil else { return }
+        navigationAnchor = nil
+        relayoutIfNeeded()
+    }
+
     public var boardPanelForTesting: DedicatedBoardPanel? { boardPanel }
     public var activeBannerPanelsForTesting: [BannerPanel] { activeBanners }
     public private(set) var bannerReassertCountForTesting: Int = 0
@@ -256,13 +270,24 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                 ctx.duration = 0.18
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 for (idx, panel) in activeBanners.enumerated() where idx < frames.count {
-                    panel.animator().setFrame(frames[idx], display: true)
+                    if panel.awaitingPresentation {
+                        panel.setFrame(frames[idx], display: false)
+                    } else {
+                        panel.animator().setFrame(frames[idx], display: true)
+                    }
                 }
             }
         }
         for panel in activeBanners {
+            if panel.awaitingPresentation {
+                guard navigationAnchor == nil else { continue }
+                panel.awaitingPresentation = false
+                panel.showWithoutActivating()
+                didPresent(panel, duration: settings.toastDuration)
+            } else {
+                panel.ensureAlwaysOnTop()
+            }
             panel.syncHoverFromCursor()
-            panel.ensureAlwaysOnTop()
         }
     }
 
@@ -490,8 +515,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         }
 
         while activeBanners.count >= maxVisibleBanners {
-            var victimIdx = 0
-            for idx in activeBanners.indices {
+            var victimIdx = activeBanners[0] === navigationAnchor ? 1 : 0
+            for idx in activeBanners.indices where activeBanners[idx] !== navigationAnchor {
                 // `notification.priority` already carries the coalesced group's highest priority.
                 if activeBanners[idx].notification.priority > activeBanners[victimIdx].notification.priority {
                     victimIdx = idx
@@ -548,6 +573,12 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         }
 
         activeBanners.append(panel)
+        // Ordering a new panel on screen redirects VoiceOver's default action even
+        // when the original button has not moved. Keep it off screen until navigation ends.
+        if navigationAnchor != nil {
+            panel.awaitingPresentation = true
+            return
+        }
 
         let frames = computeBannerFrames(
             for: activeBanners,
@@ -580,14 +611,19 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             }
         }
 
+        didPresent(panel, duration: settings.toastDuration)
+    }
+
+    private func didPresent(_ panel: BannerPanel, duration: Double) {
         if panel.isVisible {
+            let notification = panel.notification
             logger?.log("toast", "presented", fields: [
                 "priority": .code(notification.priority.logLabel),
                 "threadId": .id(notification.thread?.channelId),
                 "seq": .number(notification.channelSeq),
             ])
         }
-        panel.scheduleDismiss(after: settings.toastDuration)
+        panel.scheduleDismiss(after: duration)
     }
 
     private func dismissAllBanners(animated: Bool) {
@@ -599,6 +635,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
 
     private func dismiss(_ panel: BannerPanel, animated: Bool, relayout: Bool = true) {
         guard let idx = activeBanners.firstIndex(where: { $0 === panel }) else { return }
+        if navigationAnchor === panel { navigationAnchor = nil }
         panel.markClosing()
         activeBanners.remove(at: idx)
 
@@ -607,7 +644,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             panel.close()
         }
 
-        if animated && shouldAnimateBanners(to: [panel.frame]) {
+        if animated && !panel.awaitingPresentation && shouldAnimateBanners(to: [panel.frame]) {
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.18
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
@@ -643,38 +680,24 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             height: visibleFrame.height
         )
         var result = Array(repeating: NSRect.zero, count: panels.count)
-
-        switch position {
-        case .topRight, .topLeft, .topCenter:
-            var cursorY = vf.maxY - margin
-            for i in stride(from: panels.count - 1, through: 0, by: -1) {
-                let size = panels[i].cardSize
-                let x: CGFloat
-                switch position {
-                case .topRight:
-                    x = vf.maxX - size.width - margin
-                case .topLeft:
-                    x = vf.minX + margin
-                case .topCenter:
-                    x = vf.midX - size.width / 2.0
-                case .bottomRight:
-                    x = vf.maxX - size.width - margin
-                }
-                let y = cursorY - size.height
-                result[i] = NSRect(x: x, y: y, width: size.width, height: size.height)
-                cursorY = y - gap
+        let bottom = position == .bottomRight
+        var cursorY = bottom ? vf.minY + margin : vf.maxY - margin
+        for i in panels.indices.reversed() {
+            if navigationAnchor != nil && panels[i].awaitingPresentation {
+                result[i] = panels[i].frame
+                continue
             }
-        case .bottomRight:
-            var cursorY = vf.minY + margin
-            for i in stride(from: panels.count - 1, through: 0, by: -1) {
-                let size = panels[i].cardSize
-                let x = vf.maxX - size.width - margin
-                let y = cursorY
-                result[i] = NSRect(x: x, y: y, width: size.width, height: size.height)
-                cursorY = y + size.height + gap
+            let size = panels[i].cardSize
+            let x: CGFloat
+            switch position {
+            case .topRight, .bottomRight: x = vf.maxX - size.width - margin
+            case .topLeft: x = vf.minX + margin
+            case .topCenter: x = vf.midX - size.width / 2
             }
+            let y = bottom ? cursorY : cursorY - size.height
+            result[i] = NSRect(origin: NSPoint(x: x, y: y), size: size)
+            cursorY += (bottom ? 1 : -1) * (size.height + gap)
         }
-
         return result
     }
 }

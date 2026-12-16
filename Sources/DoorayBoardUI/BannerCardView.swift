@@ -51,7 +51,7 @@ public final class BannerCardView: AccessibleCardContainerView {
     override public func isAccessibilityElement() -> Bool { true }
 
     override public func accessibilityHelp() -> String? {
-        "클릭하면 대화방을 엽니다. 좌우로 쓸거나 드래그하면 배너만 닫습니다."
+        "동작 메뉴에서 대화방 열기 또는 닫기를 선택하세요."
     }
 
     public func applyDragVisualForTesting(deltaX: CGFloat) {
@@ -132,12 +132,6 @@ public final class BannerCardView: AccessibleCardContainerView {
             return accessibilitySummary
         }
         return toolTip ?? "두레이 알림 배너"
-    }
-
-    override public func accessibilityPerformPress() -> Bool {
-        guard let onActivate else { return false }
-        onActivate(false)
-        return true
     }
 
     override public func hitTest(_ point: NSPoint) -> NSView? {

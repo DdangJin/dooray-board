@@ -202,6 +202,13 @@ extension AppDelegate {
 
         menu.addItem(.separator())
         menu.addItem(.sectionHeader(title: "알림 관리"))
+        if NSWorkspace.shared.isVoiceOverEnabled, overlayCoordinator.activeBannerCount > 0 {
+            menu.addItem(makeSymbolMenuItem(
+                title: "VoiceOver로 배너 탐색",
+                symbolName: "speaker.wave.2",
+                action: #selector(exploreBannerWithVoiceOver)
+            ))
+        }
         let replayBadge = disappearedCount > 0 ? NSMenuItemBadge(count: disappearedCount) : nil
         let replayItem = makeSymbolMenuItem(
             title: "최근 알림 다시 보기",

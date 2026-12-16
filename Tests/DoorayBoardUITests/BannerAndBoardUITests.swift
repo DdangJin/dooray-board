@@ -104,7 +104,115 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertTrue(card.isAccessibilityElement())
     }
 
-    // PARITY_MATRIX §1.7 L477-502: BannerPanel & BannerCardView + Light Mode luminance
+    func testVoiceOverCloseTargetSurvivesNewBannerAndNeverOpensRoom() throws {
+        let coordinator = makeBannerCoordinator(settings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
+        defer { coordinator.stop() }
+        var opened = 0
+        var dismissed: [Int64] = []
+        coordinator.onBannerActivated = { _, _ in opened += 1 }
+        coordinator.onBannerDismissed = { dismissed.append($0.recId) }
+        for id in 1...2 {
+            let message = DoorayNotification(
+                recId: Int64(id), title: "Example \(id)", subtitle: nil, body: "Message",
+                sender: nil, cleanBody: "Message", deliveredDate: Date(), isTest: true
+            )
+            coordinator.apply([.showBanner(message)])
+        }
+        let target = try XCTUnwrap(coordinator.beginBannerNavigation())
+        let panel = try XCTUnwrap(target.window as? BannerPanel)
+        let initialFrame = panel.frame
+        let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+        XCTAssertFalse(card.accessibilityPerformPress())
+        XCTAssertTrue(card.accessibilityCustomActions()?.contains { $0.name == "대화방 열기" } == true)
+        coordinator.apply([.showBanner(DoorayNotification(
+            recId: 3, title: "Another", subtitle: nil, body: "New",
+            sender: nil, cleanBody: "New", deliveredDate: Date(), isTest: true
+        ))])
+        let pending = try XCTUnwrap(coordinator.activeBannerPanelsForTesting.last)
+        coordinator.bringBannersToFrontIfNeeded()
+        coordinator.relayoutIfNeeded()
+        XCTAssertEqual(panel.frame, initialFrame)
+        XCTAssertFalse(pending.isVisible)
+        XCTAssertTrue(target.accessibilityPerformPress())
+        XCTAssertTrue(pending.isVisible)
+        XCTAssertEqual(dismissed, [2])
+        XCTAssertEqual(opened, 0)
+        XCTAssertEqual(coordinator.activeBannerPanelsForTesting.map(\.notification.recId), [1, 3])
+        XCTAssertFalse(target.isEnabled)
+    }
+
+    func testVoiceOverPreservesSelectedBannerAtCapacityInEveryCorner() throws {
+        for position in BannerPosition.allCases {
+            let settings = SettingsSnapshot(displayMode: .banner, toastDuration: 0, bannerPosition: position)
+            let coordinator = makeBannerCoordinator(settings: settings)
+            defer { coordinator.stop() }
+            XCTAssertNil(coordinator.beginBannerNavigation())
+            func show(_ index: Int) {
+                coordinator.apply([.showBanner(DoorayNotification(
+                    recId: Int64(index), title: "Room \(index)", subtitle: nil, body: "Message",
+                    priority: index == 2 ? .bot : .mention, deliveredDate: Date(), isTest: true
+                ))])
+            }
+            show(1)
+            show(2)
+            let target = try XCTUnwrap(coordinator.beginBannerNavigation())
+            let window = try XCTUnwrap(target.window)
+            let initialFrame = window.frame
+            for index in 3...6 {
+                show(index)
+                XCTAssertEqual(window.frame, initialFrame)
+                XCTAssertTrue(target.isEnabled)
+                XCTAssertFalse(try XCTUnwrap(coordinator.activeBannerPanelsForTesting.last).isVisible)
+            }
+            XCTAssertTrue(target.accessibilityPerformPress())
+            assertStackedWithoutOverlap(coordinator.activeBannerPanelsForTesting)
+            XCTAssertFalse(target.accessibilityPerformPress())
+            XCTAssertEqual(coordinator.activeBannerCount, 3)
+        }
+    }
+
+    func testLeavingBannerNavigationShowsOnlyPendingUnreadBanners() throws {
+        let coordinator = makeBannerCoordinator(settings: SettingsSnapshot(displayMode: .banner, toastDuration: 10))
+        defer { coordinator.stop() }
+        let notes = (1...3).map { id in
+            DoorayNotification(recId: Int64(id), title: "Room \(id)", subtitle: nil,
+                               body: "Message", deliveredDate: Date(), isTest: true)
+        }
+        coordinator.apply([.showBanner(notes[0])])
+        _ = try XCTUnwrap(coordinator.beginBannerNavigation())
+        coordinator.apply([.showBanner(notes[1]), .showBanner(notes[2]), .dismissBanner(notes[1].id)])
+        let pending = try XCTUnwrap(coordinator.activeBannerPanelsForTesting.last)
+        XCTAssertFalse(pending.isVisible)
+        XCTAssertFalse(pending.hasDismissTimerForTesting)
+        coordinator.endBannerNavigation()
+        XCTAssertTrue(pending.hasDismissTimerForTesting)
+        XCTAssertEqual(coordinator.activeBannerPanelsForTesting.filter(\.isVisible).map(\.notification.recId), [1, 3])
+    }
+
+    func testVoiceOverHitsBannerButtonInsteadOfItsSymbol() throws {
+        let panel = BannerPanel(notification: DoorayNotification(
+            recId: 1, title: "Example", subtitle: nil, body: "Message",
+            sender: nil, cleanBody: "Message", deliveredDate: Date(), isTest: true
+        ))
+        defer { panel.close() }
+        panel.setFrameOrigin(NSPoint(x: -5000, y: -5000))
+        panel.showWithoutActivating()
+        let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+        card.layoutSubtreeIfNeeded()
+        let button = try XCTUnwrap(card.actionButtons.compactMap { $0 as? PillActionButton }
+            .first { $0.leadingSymbolNameForTesting == "xmark" })
+        let center = NSPoint(x: button.bounds.midX, y: button.bounds.midY)
+        let point = panel.convertPoint(toScreen: button.convert(center, to: nil))
+        let hit = try XCTUnwrap(panel.accessibilityHitTest(point))
+        XCTAssertTrue(hit as? PillActionButton === button, "Hit \(type(of: hit)) at \(point), button \(button.frame)")
+        XCTAssertEqual(panel.accessibilitySubrole(), .floatingWindow)
+        XCTAssertFalse(panel.canBecomeKey)
+        var dismissed = false
+        panel.onDismissRequested = { _ in dismissed = true }
+        XCTAssertTrue(button.accessibilityPerformPress())
+        XCTAssertTrue(dismissed)
+    }
+
     func testBannerPanelNonActivatingAccessibilityAndLightModeLuminance() throws {
         let httpAtt = NotificationAttachment(
             title: "플랫폼개발팀/412: 릴리즈 체크리스트",

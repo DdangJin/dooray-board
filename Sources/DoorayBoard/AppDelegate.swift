@@ -217,6 +217,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         NSApp.mainMenu = mainMenu
     }
 
+    public func applicationDidResignActive(_ notification: Notification) {
+        overlayCoordinator.endBannerNavigation()
+    }
+
     public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         installMainMenu()
@@ -512,6 +516,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.logger.log("screen", "accessibilityChanged")
+                if !NSWorkspace.shared.isVoiceOverEnabled {
+                    self.overlayCoordinator.endBannerNavigation()
+                }
                 self.overlayCoordinator.refreshAppearance()
                 self.refreshControlSurfacesIfVisible()
             }

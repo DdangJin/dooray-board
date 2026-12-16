@@ -88,6 +88,11 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var hoverPinnedForTesting = false
     private var isContextMenuOpen = false
     private var isClosing = false
+    var awaitingPresentation = false
+    var accessibleCloseButton: PillActionButton? {
+        guard isVisible, !isClosing else { return nil }
+        return persistentCloseButton
+    }
 
     public var isContextMenuOpenForTesting: Bool { isContextMenuOpen }
     public func setContextMenuOpenForTesting(_ open: Bool) {
@@ -212,6 +217,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
         self.sharingType = settings.hideFromScreenSharing ? .none : .readOnly
         self.level = Self.alwaysOnTopLevel
+        setAccessibilitySubrole(.floatingWindow)
+        setAccessibilityTitle("DoorayBoard 알림")
         self.hasShadow = true
         self.isMovable = false
         self.acceptsMouseMovedEvents = true
@@ -232,7 +239,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     public func ensureAlwaysOnTop() {
-        guard !isClosing else { return }
+        guard !isClosing, !awaitingPresentation else { return }
         let targetLevel = Self.alwaysOnTopLevel
         if level != targetLevel {
             level = targetLevel
@@ -359,6 +366,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     public func scheduleDismiss(after duration: Double) {
+        guard !awaitingPresentation else { return }
         dismissTimer.invalidate()
         currentDuration = duration
         totalDismissDuration = max(0, duration)
@@ -456,8 +464,20 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         copyFeedbackWorkItem.cancel()
     }
 
+    override public func accessibilityHitTest(_ point: NSPoint) -> Any? {
+        // AppKit can return the underlying NSImageCell even when its view is ignored.
+        if let card = persistentCardView {
+            let local = convertPoint(fromScreen: point)
+            for button in card.actionButtons where !button.isHiddenOrHasHiddenAncestor {
+                if button.bounds.contains(button.convert(local, from: nil)) { return button }
+            }
+        }
+        return super.accessibilityHitTest(point)
+    }
+
     public func markClosing() {
         isClosing = true
+        persistentCloseButton?.isEnabled = false
         ignoresMouseEvents = true
         cancelTimer()
     }

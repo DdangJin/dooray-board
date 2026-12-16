@@ -112,6 +112,11 @@ public final class PillActionButton: NSView {
         layer?.masksToBounds = true
         self.toolTip = toolTip
 
+        // VoiceOver must land on the pressable button, not its decorative symbol or title.
+        leadingImageView.setAccessibilityElement(false)
+        trailingImageView.setAccessibilityElement(false)
+        titleLabel.setAccessibilityElement(false)
+
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .horizontal
         stack.alignment = .centerY
