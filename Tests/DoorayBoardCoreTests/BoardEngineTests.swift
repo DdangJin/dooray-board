@@ -150,6 +150,30 @@ struct BoardEngineTests {
         }
     }
 
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [true, false])
+    func ambiguousBatchPreservesServerIdentities(mode: DisplayMode, osFirst: Bool) {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
+        let now = h.clock.now()
+        let thread = ThreadIdentity(channelId: "123", parentRoom: "개발", topic: "공유")
+        let os = makeNotif(recId: 47, title: "개발 | 공유", body: "김개발: 사진을 보냈습니다.",
+                           deliveredDate: now, channelId: "123")
+        let replies = [1, 2].map { seq in
+            DoorayNotification(recId: 0, title: os.title, subtitle: nil, body: "[사진] \(seq).png", sender: "김개발",
+                               deliveredDate: now.addingTimeInterval(Double(seq)), isTest: false,
+                               channelId: "123", thread: thread, channelSeq: Int64(seq))
+        }
+        if osFirst { h.engine.show(os) }
+        h.engine.showBatch(replies)
+        if !osFirst { h.engine.show(os) }
+        let recent = h.engine.snapshot.recentNotifications
+        #expect(recent.first { $0.id == os.id }?.channelSeq == nil)
+        #expect(Set(recent.filter { $0.recId == 0 }.map(\.id)) == Set(replies.map(\.id)))
+        #expect(!h.logger.messages.contains { $0.contains("event=deliveryMerged") })
+        if mode == .dedicatedBoard {
+            #expect(Set(h.engine.snapshot.cards.flatMap(\.messages).filter { $0.recId == 0 }.map(\.id)) == Set(replies.map(\.id)))
+        }
+    }
+
     @Test(arguments: ["[사진] a.png", "[파일] a.csv"])
     func consecutiveUploadsKeepBothSequencesEvenWhenNamesRepeat(_ label: String) {
         let h = makeHarness()

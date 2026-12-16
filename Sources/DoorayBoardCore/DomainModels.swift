@@ -329,12 +329,29 @@ extension DoorayNotification {
     }
 
     /// A generic OS upload notice does not identify which of several files it belongs to.
-    public func matchingDeliveryIndex(in candidates: [DoorayNotification], within seconds: TimeInterval = 5) -> Int? {
+    public func matchingDeliveryIndex(
+        in candidates: [DoorayNotification], batch: [DoorayNotification] = [], within seconds: TimeInterval = 5
+    ) -> Int? {
+        guard let best = deliveryCandidate(in: candidates, within: seconds) else { return nil }
+        let match = candidates[best]
+        if batch.count > 1, isUpload, (recId > 0) != (match.recId > 0) {
+            // History can contain both sources, including the candidate itself.
+            guard let reverse = match.deliveryCandidate(in: batch, within: seconds, oppositeSourceOnly: true),
+                  batch[reverse].id == id else { return nil }
+        }
+        return best
+    }
+
+    private func deliveryCandidate(
+        in candidates: [DoorayNotification], within seconds: TimeInterval, oppositeSourceOnly: Bool = false
+    ) -> Int? {
         var best: Int?
         var distance = TimeInterval.infinity
         var namedMatch = false
         var ambiguous = false
-        for (index, other) in candidates.enumerated() where matchesDelivery(of: other, within: seconds) {
+        for (index, other) in candidates.enumerated() {
+            if oppositeSourceOnly, (recId > 0) == (other.recId > 0) { continue }
+            guard matchesDelivery(of: other, within: seconds) else { continue }
             if id == other.id || (recId > 0 && recId == other.recId) { return index }
             if let channel = conversationChannelId, channel == other.conversationChannelId {
                 if let seq = channelSeq, seq > 0, seq == other.channelSeq { return index }

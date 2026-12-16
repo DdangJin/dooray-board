@@ -1033,21 +1033,25 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         mentionRule: MentionRule
     ) {
         let activeChannel = activeChannelIdProvider()
-        var notifications: [DoorayNotification] = []
-        for candidate in candidates {
-            guard shouldDeliverLocked(candidate, activeChannel: activeChannel, rule: mentionRule),
-                  let item = makeNotification(for: candidate.entry, nameMap: nameMap, mentionRule: mentionRule) else { continue }
-            if let osId = consumeMatchingOSDeliveryLocked(item) {
-                logger?.log("thread-watcher", "matchedOS", fields: item.logFields)
-                if let handler = stateLock.withLock({ _onDeliveryMatched }) {
-                    dispatchCallback { handler(item, osId) }
-                }
-            } else {
-                logger?.log("thread-watcher", "detected", fields: item.logFields)
-                notifications.append(item)
+        let batch = candidates.compactMap { candidate -> DoorayNotification? in
+            guard shouldDeliverLocked(candidate, activeChannel: activeChannel, rule: mentionRule) else { return nil }
+            return makeNotification(for: candidate.entry, nameMap: nameMap, mentionRule: mentionRule)
+        }
+        let notifications = recentOSNotifications.isEmpty ? batch : batch.filter { item in
+            guard let index = item.matchingDeliveryIndex(
+                in: recentOSNotifications, batch: batch, within: osNotificationSuppressionWindow
+            ) else { return true }
+            let osId = recentOSNotifications.remove(at: index).id
+            logger?.log("thread-watcher", "matchedOS", fields: item.logFields)
+            if let handler = stateLock.withLock({ _onDeliveryMatched }) {
+                dispatchCallback { handler(item, osId) }
             }
+            return false
         }
         guard !notifications.isEmpty else { return }
+        if let logger {
+            for item in notifications { logger.log("thread-watcher", "detected", fields: item.logFields) }
+        }
         recordRecentNotifications(notifications)
         if let handler = stateLock.withLock({ _onNotifications }) {
             let emitted = notifications
@@ -1177,10 +1181,4 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         if let handler { dispatchCallback { handler(threads) } }
     }
 
-    private func consumeMatchingOSDeliveryLocked(_ notification: DoorayNotification) -> UUID? {
-        guard let index = notification.matchingDeliveryIndex(
-            in: recentOSNotifications, within: osNotificationSuppressionWindow
-        ) else { return nil }
-        return recentOSNotifications.remove(at: index).id
-    }
 }

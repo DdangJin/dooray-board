@@ -285,7 +285,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             for raw in notifications {
                 recordRecentTitleLocked(raw.title)
                 var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
-                if recordInRecentHistory, mergeDeliveredLocked(item, effects: &pausedEffects) { continue }
+                if recordInRecentHistory, mergeDeliveredLocked(item, batch: notifications, effects: &pausedEffects) { continue }
                 recordChannelTypeObservationLocked(item)
                 item = applyLearnedNonDMClassificationLocked(item)
                 detectAndLearnBroadcastBotLocked(
@@ -324,13 +324,13 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 if !(item.isThread && item.channelSeq != nil), let readSyncWatcher,
                    readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate) {
                     if recordInRecentHistory {
-                        recordRecentNotificationLocked(item, insertAtFront: true)
+                        recordRecentNotificationLocked(item, batch: notifications, insertAtFront: true)
                     }
                     logDecisionLocked("app", "filtered", item: item, reason: "alreadyRead")
                     continue
                 }
                 if recordInRecentHistory {
-                    recordRecentNotificationLocked(item, insertAtFront: true)
+                    recordRecentNotificationLocked(item, batch: notifications, insertAtFront: true)
                     if !pausedArrivals.contains(where: { $0.id == item.id }) {
                         pausedArrivals.append(item)
                         if pausedArrivals.count > maxPausedArrivals {
@@ -376,7 +376,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         for raw in notifications {
             recordRecentTitleLocked(raw.title)
             var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
-            if recordInRecentHistory, mergeDeliveredLocked(item, effects: &effects) { continue }
+            if recordInRecentHistory, mergeDeliveredLocked(item, batch: notifications, effects: &effects) { continue }
             recordChannelTypeObservationLocked(item)
             item = applyLearnedNonDMClassificationLocked(item)
             detectAndLearnBroadcastBotLocked(
@@ -418,7 +418,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 if !(item.isThread && item.channelSeq != nil), let readSyncWatcher,
                    readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate) {
                     if recordInRecentHistory {
-                        recordRecentNotificationLocked(item, insertAtFront: true)
+                        recordRecentNotificationLocked(item, batch: notifications, insertAtFront: true)
                     }
                     logDecisionLocked("board", "filtered", item: item, reason: "alreadyRead")
                     continue
@@ -426,14 +426,14 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             }
 
             if recordInRecentHistory {
-                recordRecentNotificationLocked(item, insertAtFront: true)
+                recordRecentNotificationLocked(item, batch: notifications, insertAtFront: true)
             }
 
             if wakeMatchingSnoozedCardIfNeededLocked(item, to: &effects) {
                 wokeSnoozed = true
             }
 
-            let (cardId, _, wasCoalesced) = upsertBoardNotificationLocked(item, rule: settings.mentionRule, isVIP: isVIP, effects: &effects)
+            let (cardId, _, wasCoalesced) = upsertBoardNotificationLocked(item, batch: notifications, rule: settings.mentionRule, isVIP: isVIP, effects: &effects)
             logger?.log("board", "accepted", fields: item.logFields.merging(["coalesced": .bool(wasCoalesced)], uniquingKeysWith: { _, value in value }))
             acceptedCount += 1
             lastTargetCardId = cardId
@@ -512,7 +512,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         for raw in notifications {
             recordRecentTitleLocked(raw.title)
             var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
-            if recordInRecentHistory, mergeDeliveredLocked(item, effects: &effects) { continue }
+            if recordInRecentHistory, mergeDeliveredLocked(item, batch: notifications, effects: &effects) { continue }
             recordChannelTypeObservationLocked(item)
             item = applyLearnedNonDMClassificationLocked(item)
             detectAndLearnBroadcastBotLocked(
@@ -555,7 +555,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 if !(item.isThread && item.channelSeq != nil), let readSyncWatcher,
                    readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate) {
                     if recordInRecentHistory {
-                        recordRecentNotificationLocked(item, insertAtFront: true)
+                        recordRecentNotificationLocked(item, batch: notifications, insertAtFront: true)
                     }
                     logDecisionLocked("toast", "filtered", item: item, reason: "alreadyRead")
                     continue
@@ -563,7 +563,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             }
 
             if recordInRecentHistory {
-                recordRecentNotificationLocked(item, insertAtFront: true)
+                recordRecentNotificationLocked(item, batch: notifications, insertAtFront: true)
             }
 
             guard !_snapshot.isScreenLocked else {

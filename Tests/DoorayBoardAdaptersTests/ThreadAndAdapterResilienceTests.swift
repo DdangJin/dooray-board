@@ -493,6 +493,27 @@ struct ThreadAndAdapterResilienceTests {
         #expect(matches.elements.map(\.1) == [os[0].id, os[1].id, os[3].id])
     }
 
+    @Test("One anonymous OS photo cannot claim either of two server photos in a single batch")
+    func ambiguousOSFirstThreadPhotos() {
+        let h = WatcherHarness()
+        defer { h.watcher.stop() }
+        h.setFeed(0, read: 0)
+        h.start()
+        let time = h.clock.now()
+        let matched = LockedArray<UUID>()
+        h.watcher.onDeliveryMatched = { _, id in matched.append(id) }
+        h.watcher.recordOSNotificationDelivered(threadWatcherOSNotification(
+            "9101", title: "개발팀 | 첫 댓글", body: "김개발: 사진을 보냈습니다.", at: time
+        ))
+        h.setFeed(2, read: 0, entries: [
+            h.entry(1, body: "[사진] first.png"),
+            h.entry(2, body: "[사진] second.png", at: time.addingTimeInterval(1)),
+        ])
+        h.poll()
+        #expect(matched.elements.isEmpty)
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [1, 2])
+    }
+
     @Test("OS-first file notices match one upload each without swallowing a second nearby upload")
     func attachmentNoticeIsConsumedOnce() {
         let h = WatcherHarness()
