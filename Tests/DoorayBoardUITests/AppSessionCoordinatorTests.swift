@@ -1,6 +1,6 @@
 import AppKit
 import DoorayBoardCore
-import DoorayBoardUI
+@testable import DoorayBoardUI
 import XCTest
 
 @MainActor
@@ -182,6 +182,25 @@ final class AppSessionCoordinatorTests: XCTestCase {
         var prewarmCalls = 0
         var nextSummary: String? = "배포 PR 리뷰 및 승인 요청"
         var calls: [(cardId: UUID, fingerprint: String)] = []
+        var deferred = false
+        var cards: [ChannelCard] = []
+        var cancelled: [UUID] = []
+        var replies: [@Sendable (CardSummaryOutcome) -> Void] = []
+
+        func cancelSummary(forCardId cardId: UUID) { cancelled.append(cardId) }
+
+        func summarizeWithOutcome(card: ChannelCard, fingerprint: String,
+                                  completion: @escaping @Sendable (UUID, String, CardSummaryOutcome) -> Void) {
+            cards.append(card)
+            if deferred {
+                calls.append((card.id, fingerprint))
+                replies.append { completion(card.id, fingerprint, $0) }
+            } else {
+                summarize(card: card, fingerprint: fingerprint) { id, fp, text in
+                    completion(id, fp, text.map { .success(CardSummaryResult(text: $0)) } ?? .failed)
+                }
+            }
+        }
         var purgeCalls: [Bool] = []
 
         func prewarm() {
@@ -1046,6 +1065,153 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertFalse(h.coordinator.lastEffectivePauseState)
         XCTAssertGreaterThanOrEqual(statusUpdateCount, 1)
         XCTAssertGreaterThanOrEqual(rescheduleCount, 1)
+    }
+
+    private func bannerNote(_ id: Int64, _ text: String, room: String = "42", test: Bool = false) -> DoorayNotification {
+        DoorayNotification(recId: id, title: "Room \(room)", subtitle: nil, body: text,
+                           deliveredDate: Date(timeIntervalSince1970: 1_796_173_200 + Double(id)),
+                           isTest: test, channelId: room)
+    }
+
+    private func drainSummaryCallbacks() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+    }
+
+    func testImmediateBannerSummaryUsesOnlyTextAndLeavesPriorityAndSoundAlone() async throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, enableOnDeviceSummary: true))
+        defer { h.overlay.stop() }
+        var first = bannerNote(1, "[사진]")
+        first.attachment = NotificationAttachment(title: "점검 안내", text: String(repeating: "상세 공지 ", count: 26),
+                                                  titleLink: "https://example.com", colorHex: "#fff",
+                                                  extraSearchableText: "excluded", previewData: Data([0]))
+        h.overlay.apply([.showBanner(first), .showBanner(bannerNote(2, "네"))])
+        await drainSummaryCallbacks()
+        let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        let input = try XCTUnwrap(h.summarizer.cards.first?.messages.first)
+        XCTAssertEqual(input.cleanBody, "")
+        XCTAssertEqual(input.attachment?.title, "점검 안내")
+        XCTAssertNil(input.attachment?.titleLink)
+        XCTAssertNil(input.attachment?.extraSearchableText)
+        XCTAssertNil(input.attachment?.previewData)
+        XCTAssertEqual(panel.summaryResult?.text, h.summarizer.nextSummary)
+        XCTAssertEqual(panel.notification.priority, .group)
+        XCTAssertEqual(h.workspace.soundCount, 0)
+    }
+
+    func testBannerSummaryUsesActualInputAndRejectsOutOfOrderReplies() async throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 10, enableOnDeviceSummary: true))
+        defer { h.overlay.stop() }
+        let ai = h.summarizer
+        ai.deferred = true
+        let first = bannerNote(1, String(repeating: "가", count: 30))
+        var second = bannerNote(2, String(repeating: "나", count: 29))
+        h.overlay.apply([.showBanner(first), .showBanner(second)])
+        XCTAssertTrue(ai.cards.isEmpty)
+        second.cleanBody += "나"
+        h.overlay.apply([.updateBanner(second)])
+        let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        let id = panel.summaryCardID
+        XCTAssertEqual(ai.cards.map(\.id), [id])
+        second.attachment = NotificationAttachment(title: nil, text: nil, titleLink: "https://example.com", colorHex: nil,
+                                                   extraSearchableText: "excluded", previewData: Data([0]))
+        h.overlay.apply([.updateBanner(second)])
+        XCTAssertEqual(ai.cards.count, 1)
+        second.cleanBody = String(repeating: "다", count: 30)
+        h.overlay.apply([.updateBanner(second)])
+        XCTAssertEqual(ai.cancelled, [id])
+        XCTAssertEqual(ai.cards.count, 2)
+        XCTAssertNil(ai.cards.last?.messages.first?.attachment)
+        XCTAssertNotEqual(ai.calls[0].fingerprint, ai.calls[1].fingerprint)
+        let other = (3...5).map { bannerNote(Int64($0), "자료 수정 \($0)", room: "43") }
+        h.overlay.apply(other.map(BoardEffect.showBanner))
+        XCTAssertEqual(ai.cards.count, 3)
+        XCTAssertEqual(ai.cards[2].messages.map(\.id), other.reversed().map(\.id))
+        XCTAssertNotEqual(ai.cards[2].id, id)
+        ai.replies[2](.failed)
+        ai.replies[1](.success(CardSummaryResult(text: "요약: 새 결과")))
+        ai.replies[0](.success(CardSummaryResult(text: "오래된 결과")))
+        await drainSummaryCallbacks()
+        XCTAssertEqual(panel.summaryResult?.text, "새 결과")
+        XCTAssertTrue(panel.hasDismissTimerForTesting)
+        XCTAssertTrue(h.engine.snapshot.cards.isEmpty)
+        h.overlay.refreshBannerSummaries()
+        XCTAssertEqual(ai.cards.count, 3)
+        h.overlay.apply([.showBanner(bannerNote(6, "네"))])
+        XCTAssertNil(panel.summaryResult)
+        XCTAssertEqual(ai.cards.count, 4)
+        h.coordinator.toggleEnableOnDeviceSummary()
+        XCTAssertEqual(ai.cancelled.last, id)
+        ai.replies[3](.success(CardSummaryResult(text: "늦은 결과")))
+        await Task.yield()
+        XCTAssertNil(panel.summaryResult)
+        h.coordinator.toggleEnableOnDeviceSummary()
+        XCTAssertEqual(ai.cards.count, 6)
+        h.coordinator.handleScreenLocked()
+        XCTAssertEqual(h.overlay.activeBannerCount, 0)
+        ai.replies[4](.success(CardSummaryResult(text: "잠금 이후")))
+        await Task.yield()
+        XCTAssertNil(panel.summaryResult)
+    }
+
+    func testBannerSummaryFiltersAndEligibilityTransitions() async throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0, enableOnDeviceSummary: true))
+        defer { h.overlay.stop() }
+        let ai = h.summarizer
+        ai.deferred = true
+        h.overlay.apply(["네", "감사합니다", "[사진]", "[스티커]"].enumerated().map {
+            .showBanner(bannerNote(Int64($0.offset + 1), $0.element))
+        })
+        h.overlay.apply((5...7).map { .showBanner(bannerNote(Int64($0), "테스트용 대화", room: "99", test: true)) })
+        XCTAssertTrue(ai.cards.isEmpty)
+        ai.isAvailable = false
+        h.overlay.apply((8...15).map { .showBanner(bannerNote(Int64($0), "내용 \($0)")) })
+        XCTAssertTrue(ai.calls.isEmpty)
+        ai.isAvailable = true
+        h.overlay.refreshBannerSummaries()
+        let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        XCTAssertEqual(ai.cards.first?.messages.map(\.recId), [15, 14, 13, 12, 11, 10])
+        ai.isThrottled = true
+        h.coordinator.handleLowPowerModeChanged(true)
+        XCTAssertNil(panel.summaryInput)
+        ai.isThrottled = false
+        h.coordinator.handleLowPowerModeChanged(false)
+        XCTAssertEqual(ai.calls.count, 2)
+        h.overlay.setDisplaySleeping(true)
+        XCTAssertNil(panel.summaryInput)
+        h.overlay.setDisplaySleeping(false)
+        XCTAssertEqual(ai.calls.count, 3)
+        h.settings.update { $0.isPaused = true }
+        h.coordinator.handlePauseStateTransition()
+        XCTAssertNil(panel.summaryInput)
+        h.settings.update { $0.isPaused = false }
+        h.coordinator.handlePauseStateTransition()
+        XCTAssertEqual(ai.calls.count, 4)
+        h.coordinator.handleMemoryPressure(critical: true)
+        XCTAssertNil(panel.summaryInput)
+        h.overlay.refreshBannerSummaries()
+        ai.replies[4](.transientSkip)
+        await Task.yield()
+        h.overlay.refreshBannerSummaries()
+        XCTAssertEqual(ai.calls.count, 5)
+        h.settings.update { $0.privacyModeEnabled = true }
+        h.overlay.refreshAppearance()
+        XCTAssertNil(panel.summaryInput)
+        h.settings.update { $0.privacyModeEnabled = false }
+        h.overlay.refreshAppearance()
+        XCTAssertEqual(ai.calls.count, 6)
+        h.settings.update { $0.displayMode = .dedicatedBoard }
+        h.overlay.refreshBannerSummaries()
+        XCTAssertNil(panel.summaryInput)
+        h.settings.update { $0.displayMode = .banner }
+        h.overlay.refreshBannerSummaries()
+        panel.onDismissRequested?(panel)
+        ai.replies.last?(.success(CardSummaryResult(text: "닫힌 뒤")))
+        await Task.yield()
+        XCTAssertNil(panel.summaryResult)
+        XCTAssertFalse(panel.hasDismissTimerForTesting)
+        XCTAssertFalse(h.overlay.activeBannerPanelsForTesting.contains { $0 === panel })
     }
 
     func testOnDeviceSummaryCoordinatorAndCardStripWiring() throws {

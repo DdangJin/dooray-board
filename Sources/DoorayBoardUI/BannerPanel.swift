@@ -77,7 +77,21 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var persistentBodyLabel: NSTextField?
     private var contextLabel: NSTextField?
     private(set) var summaryResult: CardSummaryResult?
+    let summaryCardID = UUID()
+    var summaryInput: ChannelCard?
+    var summaryLatestID: UUID?
+    var summaryGeneration: String?
     var contextText: String? { contextLabel?.isHidden == false ? contextLabel?.stringValue : nil }
+
+    func discardSummary(using port: (any MessageSummarizerPort)?, repaint: Bool = true) {
+        let pending = summaryGeneration != nil
+        summaryGeneration = nil
+        summaryInput = nil
+        summaryLatestID = nil
+        if pending { port?.cancelSummary(forCardId: summaryCardID) }
+        if repaint && !groupedNotifications.isEmpty { displaySummary(nil) }
+        else { summaryResult = nil }
+    }
 
     func displaySummary(_ result: CardSummaryResult?) {
         guard !isClosing, summaryResult != result else { return }
@@ -126,6 +140,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     var expansionMinimumHeight: CGFloat { expandedChrome + 96 }
 
     func setExpanded(_ expanded: Bool, maxHeight: CGFloat) {
+        guard !groupedNotifications.isEmpty else { return }
         let next = expanded && canExpand
         let changed = next != isExpanded
         guard changed || (next && expansionLimit != maxHeight) else { return }

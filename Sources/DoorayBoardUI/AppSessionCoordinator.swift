@@ -68,6 +68,7 @@ public final class AppSessionCoordinator {
         self.engine = engine
         self.overlayCoordinator = overlayCoordinator
         overlayCoordinator.logger = logger
+        overlayCoordinator.bannerSummarizer = summarizer
         self.lastEffectivePauseState = settingsStore.load().isEffectivelyPaused(at: clock.now(), calendar: calendar.calendar)
     }
 
@@ -543,6 +544,7 @@ public final class AppSessionCoordinator {
     }
 
     public func handleThermalStateChanged() {
+        overlayCoordinator.refreshBannerSummaries()
         let info = ProcessInfo.processInfo
         guard !info.isLowPowerModeEnabled else { return }
         let thermal = info.thermalState
@@ -580,6 +582,7 @@ public final class AppSessionCoordinator {
     }
 
     public func handleMemoryPressure(critical: Bool) {
+        if critical { overlayCoordinator.cancelBannerSummaries() }
         attachmentEnricher.purgeCachesOnMemoryPressure(critical: critical)
         threadReplyWatcher?.purgeCachesOnMemoryPressure(critical: critical)
         summarizer?.purgeCachesOnMemoryPressure(critical: critical)
@@ -635,6 +638,7 @@ public final class AppSessionCoordinator {
         onRescheduleSnoozeTimer?()
         onStatusIconNeedsUpdate?()
         overlayCoordinator.refreshPauseState()
+        overlayCoordinator.refreshBannerSummaries()
         if expiredAny {
             logger?.log("app", "pauseTimerExpired", fields: ["paused": .bool(effectivePaused)])
         }
@@ -810,6 +814,7 @@ public final class AppSessionCoordinator {
 
     public func toggleEnableOnDeviceSummary() {
         let updated = settingsStore.update { $0.enableOnDeviceSummary.toggle() }
+        overlayCoordinator.refreshBannerSummaries()
         if updated.enableOnDeviceSummary && updated.displayMode == .dedicatedBoard {
             summarizer?.prewarm()
         }

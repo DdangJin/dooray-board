@@ -10,6 +10,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     private let gap: CGFloat = 10
 
     private var activeBanners: [BannerPanel] = []
+    var bannerSummarizer: (any MessageSummarizerPort)?
+    private var applyingEffects = false
     private weak var expandedBanner: BannerPanel?
     private var expandedDisplayID: UInt32?
     private var expansionClickMonitor: ExpansionClickMonitor?
@@ -142,6 +144,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     }
 
     private func retireBanner(_ panel: BannerPanel) {
+        panel.discardSummary(using: bannerSummarizer, repaint: false)
         let wasExpanded = expandedBanner === panel
         if wasExpanded { clearExpansion() }
         activeBanners.removeAll { $0 === panel }
@@ -183,6 +186,12 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     }
 
     public func apply(_ effects: [BoardEffect]) {
+        let nested = applyingEffects
+        applyingEffects = true
+        defer {
+            applyingEffects = nested
+            if !nested { refreshBannerSummaries() }
+        }
         let lastRenderIdx = effects.lastIndex {
             if case .renderBoard = $0 { return true }
             return false
@@ -258,6 +267,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         guard isDisplaySleeping != sleeping else { return }
         isDisplaySleeping = sleeping
         boardPanel?.setDisplaySleeping(sleeping)
+        defer { refreshBannerSummaries() }
         if sleeping, expandedBanner != nil {
             clearExpansion()
             relayoutIfNeeded()
@@ -533,6 +543,69 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
 
     // MARK: - Banner Panel Management
 
+    private var summariesAllowed: Bool {
+        let settings = settingsProvider()
+        return settings.displayMode == .banner && settings.enableOnDeviceSummary && !settings.privacyModeEnabled
+            && !isScreenLocked && !latestSnapshot.isScreenLocked && !isDisplaySleeping
+            && !settings.isEffectivelyPaused(at: nowProvider(), calendar: calendar)
+            && bannerSummarizer?.isAvailable == true && bannerSummarizer?.isThrottled == false
+    }
+
+    func cancelBannerSummaries() {
+        var resized = false
+        for panel in activeBanners where panel.summaryInput != nil || panel.summaryResult != nil {
+            let previous = panel.cardSize
+            panel.discardSummary(using: bannerSummarizer)
+            if previous != panel.cardSize { resized = true }
+        }
+        if resized {
+            let nested = applyingEffects
+            applyingEffects = true
+            relayoutIfNeeded()
+            applyingEffects = nested
+        }
+    }
+
+    func refreshBannerSummaries() {
+        guard !activeBanners.isEmpty else { return }
+        guard let port = bannerSummarizer, summariesAllowed else {
+            cancelBannerSummaries()
+            return
+        }
+        for panel in activeBanners {
+            guard let card = panel.makeSummaryInput() else {
+                panel.discardSummary(using: port)
+                continue
+            }
+            let latest = panel.displayMessages.last?.id
+            guard panel.summaryInput != card || panel.summaryLatestID != latest else { continue }
+            panel.discardSummary(using: port)
+            panel.summaryInput = card
+            panel.summaryLatestID = latest
+            let generation = UUID().uuidString
+            panel.summaryGeneration = generation
+            port.summarizeWithOutcome(card: card, fingerprint: generation) { [weak self, weak panel] id, fingerprint, outcome in
+                DispatchQueue.main.async { [weak self, weak panel] in
+                    guard let self, let panel, self.activeBanners.contains(where: { $0 === panel }),
+                          panel.summaryCardID == id, generation == fingerprint,
+                          panel.summaryGeneration == generation else { return }
+                    panel.summaryGeneration = nil
+                    guard self.summariesAllowed, panel.summaryLatestID == panel.displayMessages.last?.id,
+                          panel.summaryInput == card, panel.makeSummaryInput() == card else {
+                        panel.discardSummary(using: self.bannerSummarizer)
+                        return
+                    }
+                    // Keep the accepted input even on failure: only a change should retry it.
+                    guard case let .success(result) = outcome,
+                          let text = CardSummaryPolicy.sanitizeSummary(result.text) else { return }
+                    let size = panel.cardSize
+                    panel.displaySummary(CardSummaryResult(text: text, actionTag: result.actionTag))
+                    if size != panel.cardSize { self.relayoutIfNeeded() }
+                }
+            }
+        }
+    }
+
     private func showBanner(_ notification: DoorayNotification) {
         guard !isScreenLocked, !latestSnapshot.isScreenLocked else { return }
         let settings = settingsProvider()
@@ -718,6 +791,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     }
 
     private func layoutBanners(in display: DisplayDescriptor, settings: SettingsSnapshot, arriving: BannerPanel? = nil) {
+        defer { if !applyingEffects { refreshBannerSummaries() } }
         if let expandedBanner,
            !expandedBanner.canExpand || settings.privacyModeEnabled || settings.displayMode != .banner
             || expandedDisplayID != display.displayId {
@@ -828,6 +902,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     private func dismiss(_ panel: BannerPanel, animated: Bool, relayout: Bool = true) {
         guard let idx = activeBanners.firstIndex(where: { $0 === panel }) else { return }
         if panel.navigating { finishNavigation() }
+        panel.discardSummary(using: bannerSummarizer, repaint: false)
         panel.markClosing()
         if expandedBanner === panel { clearExpansion() }
         activeBanners.remove(at: idx)
