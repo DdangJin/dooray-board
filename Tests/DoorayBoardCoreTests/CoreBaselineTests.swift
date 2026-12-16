@@ -206,6 +206,27 @@ struct CoreBaselineTests {
         #expect(!alreadyMerged.matchesDelivery(of: message("확인"), within: 5))
     }
 
+    @Test("A generic upload notification cannot claim one of two nearby attachments by time alone")
+    func ambiguousAttachmentDelivery() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func item(_ text: String, _ seq: Int64?, rec: Int64 = 0, offset: Double = 0) -> DoorayNotification {
+            DoorayNotification(recId: rec, title: "공유", subtitle: nil, body: text, sender: "김개발",
+                               deliveredDate: now.addingTimeInterval(offset), isTest: false, channelId: "42", channelSeq: seq)
+        }
+        for (prefix, phrase) in [("[사진]", "이미지를 전송했습니다."), ("[파일]", "파일을 보냈습니다.")] {
+            let a = item("\(prefix) a", 1, offset: -1.5)
+            let b = item("\(prefix) b", 2, offset: -0.1)
+            let os = item(phrase, nil, rec: 1)
+            #expect(os.matchingDeliveryIndex(in: [a, b]) == nil)
+            #expect(os.matchingDeliveryIndex(in: [b, a]) == nil)
+            #expect(os.matchingDeliveryIndex(in: [a]) == 0)
+            #expect(item("\(prefix) a", nil, rec: 1).matchingDeliveryIndex(in: [b, a]) == 1)
+            #expect(a.matchingDeliveryIndex(in: [os, item(phrase, nil, rec: 2, offset: -1.4)]) == nil)
+            #expect(a.matchingDeliveryIndex(in: [os, item("\(prefix) a", nil, rec: 2)]) == 1)
+            #expect(item(phrase, 1, rec: 2).matchingDeliveryIndex(in: [b, a]) == 1)
+        }
+    }
+
     @Test("Legacy fullScreen displayStyle maps cleanly to dedicatedBoard")
     func legacyDisplayModeCompatibility() {
         #expect(DisplayMode.fromStoredRawValue("fullScreen") == .dedicatedBoard)

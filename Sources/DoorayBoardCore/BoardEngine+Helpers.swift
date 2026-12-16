@@ -179,22 +179,12 @@ extension BoardEngine {
         }
     }
 
-    private func deliveryIndex(_ item: DoorayNotification, in messages: [DoorayNotification]) -> Int? {
-        var closest: Int?
-        var distance = TimeInterval.infinity
-        for (index, other) in messages.enumerated() where other.matchesDelivery(of: item, within: 5) {
-            if other.id == item.id || (item.recId > 0 && item.recId == other.recId) { return index }
-            let delta = abs(other.deliveredDate.timeIntervalSince(item.deliveredDate))
-            if delta < distance { closest = index; distance = delta }
-        }
-        return closest
-    }
-
     private func mergedDelivery(_ existing: DoorayNotification, _ item: DoorayNotification) -> DoorayNotification {
-        DoorayNotification(
+        let useNamedUpload = item.recId == 0 && item.hasUploadName && !existing.hasUploadName
+        return DoorayNotification(
             id: existing.id, recId: max(existing.recId, item.recId), title: existing.title,
-            subtitle: existing.subtitle ?? item.subtitle, body: existing.body,
-            sender: existing.sender ?? item.sender, cleanBody: existing.cleanBody.isEmpty ? item.cleanBody : existing.cleanBody,
+            subtitle: existing.subtitle ?? item.subtitle, body: useNamedUpload ? item.body : existing.body,
+            sender: existing.sender ?? item.sender, cleanBody: existing.cleanBody.isEmpty || useNamedUpload ? item.cleanBody : existing.cleanBody,
             priority: min(existing.priority, item.priority), deliveredDate: existing.deliveredDate,
             isTest: existing.isTest, channelId: existing.channelId ?? item.channelId,
             attachment: existing.attachment ?? item.attachment, repeatCount: max(existing.repeatCount, item.repeatCount),
@@ -218,7 +208,7 @@ extension BoardEngine {
         if let matchedID {
             recent = _snapshot.recentNotifications.firstIndex { $0.id == matchedID }
         } else {
-            recent = deliveryIndex(item, in: _snapshot.recentNotifications)
+            recent = item.matchingDeliveryIndex(in: _snapshot.recentNotifications)
         }
         let identity = matchedID ?? recent.map { _snapshot.recentNotifications[$0].id }
         var matched = false
@@ -226,7 +216,7 @@ extension BoardEngine {
         func merge(_ messages: inout [DoorayNotification]) -> Int? {
             let index: Int?
             if let identity { index = messages.firstIndex { $0.id == identity } }
-            else { index = deliveryIndex(item, in: messages) }
+            else { index = item.matchingDeliveryIndex(in: messages) }
             guard let index else { return nil }
             matched = true
             let merged = mergedDelivery(messages[index], item)
@@ -242,7 +232,7 @@ extension BoardEngine {
         if let index = merge(&bannerNotifications) { effects.append(.updateBanner(bannerNotifications[index])) }
         if matchedID != nil {
             if merge(&pausedArrivals) != nil { updatePausedCatchUpSnapshotLocked() }
-        } else if let index = deliveryIndex(item, in: pausedArrivals) {
+        } else if let index = item.matchingDeliveryIndex(in: pausedArrivals) {
             let queued = pausedArrivals[index]
             if queued.id == item.id && !settingsStore.load().isEffectivelyPaused(at: clock.now(), calendar: calendar.calendar) {
                 pausedArrivals.remove(at: index)
@@ -285,7 +275,7 @@ extension BoardEngine {
         if copy.attachment == nil, let cachedAtt = attachmentCache[copy.id] {
             copy.attachment = cachedAtt
         }
-        if let idx = deliveryIndex(copy, in: _snapshot.recentNotifications) {
+        if let idx = copy.matchingDeliveryIndex(in: _snapshot.recentNotifications) {
             copy = mergedDelivery(_snapshot.recentNotifications[idx], copy)
             if insertAtFront {
                 _snapshot.recentNotifications.remove(at: idx)
@@ -323,7 +313,7 @@ extension BoardEngine {
 
         for raw in fallbackCandidates {
             var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
-            if let dupIdx = deliveryIndex(item, in: _snapshot.recentNotifications) {
+            if let dupIdx = item.matchingDeliveryIndex(in: _snapshot.recentNotifications) {
                 _snapshot.recentNotifications[dupIdx] = mergedDelivery(_snapshot.recentNotifications[dupIdx], item)
                 continue
             }
@@ -562,7 +552,7 @@ extension BoardEngine {
             let beforeFP = CardSummaryPolicy.fingerprint(for: beforeCard)
             var incoming = notification
             var didCoalesce = false
-            if let dupIdx = deliveryIndex(incoming, in: beforeCard.messages) {
+            if let dupIdx = incoming.matchingDeliveryIndex(in: beforeCard.messages) {
                 incoming = mergedDelivery(beforeCard.messages[dupIdx], incoming)
                 if let att = incoming.attachment {
                     let combined = [att.title, att.text, att.extraSearchableText].compactMap { $0 }.joined(separator: "\n")
@@ -729,7 +719,7 @@ extension BoardEngine {
         target.isPinned = target.isPinned || source.isPinned
         target.isVIP = target.isVIP || source.isVIP
         for var msg in source.messages {
-            if let existingIdx = deliveryIndex(msg, in: target.messages) {
+            if let existingIdx = msg.matchingDeliveryIndex(in: target.messages) {
                 target.messages[existingIdx] = mergedDelivery(target.messages[existingIdx], msg)
             } else {
                 if msg.channelId == nil, let chId = target.channelId, !chId.isEmpty {

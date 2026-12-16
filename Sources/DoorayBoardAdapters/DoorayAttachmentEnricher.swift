@@ -20,16 +20,11 @@ public struct DoorayChannelLogEntry: Equatable, Sendable {
     public let isImageFile: Bool
 
     public var displayText: String {
-        if !text.isEmpty {
-            return text
-        }
-        if let fileName, !fileName.isEmpty {
+        // Dooray also sends the filename as text for uploads without a caption.
+        if let fileName, !fileName.isEmpty, text.isEmpty || text == fileName {
             return isImageFile ? "[사진] \(fileName)" : "[파일] \(fileName)"
         }
-        if isImageFile {
-            return "[사진]"
-        }
-        return ""
+        return text.isEmpty && isImageFile ? "[사진]" : text
     }
 
     public init(

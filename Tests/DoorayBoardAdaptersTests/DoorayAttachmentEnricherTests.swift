@@ -5,6 +5,41 @@ import Testing
 
 @Suite("DoorayAttachmentEnricher Parity & Offline HTTP")
 struct DoorayAttachmentEnricherTests {
+    @Test("Only empty or filename-only upload text is replaced with a typed attachment label")
+    func filenameOnlyDisplay() {
+        func entry(_ text: String, file: String?, image: Bool) -> DoorayChannelLogEntry {
+            DoorayChannelLogEntry(id: "1", channelId: "12", seq: 1, type: 4, senderId: "3", senderName: nil,
+                                  sentAt: Date(timeIntervalSince1970: 1_800_000_000), text: text, isBotMessage: false,
+                                  attachment: nil, fileName: file, isImageFile: image)
+        }
+        #expect(entry("chart.png", file: "chart.png", image: true).displayText == "[사진] chart.png")
+        #expect(entry("report.csv", file: "report.csv", image: false).displayText == "[파일] report.csv")
+        #expect(entry("", file: "chart.png", image: true).displayText == "[사진] chart.png")
+        #expect(entry("chart.png 설명", file: "chart.png", image: true).displayText == "chart.png 설명")
+        #expect(entry("자료 확인", file: "report.csv", image: false).displayText == "자료 확인")
+        #expect(entry("chart.png", file: nil, image: false).displayText == "chart.png")
+    }
+
+    @Test("A nearby photo cannot replace the referenced photo, and an ambiguous placeholder gets no preview")
+    func consecutivePhotoPreviews() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func photo(_ seq: Int, _ name: String, _ delta: Int) -> [String: Any] {
+            ["id": "7\(seq)", "seq": seq, "channelId": "12", "type": 4, "sentAt": 1_800_000_000_000 + delta,
+             "file": ["id": "8\(seq)", "fileName": name, "mimeType": "image/png"]]
+        }
+        let logs = [photo(1, "a.png", -600), photo(2, "b.png", -10)]
+        var item = DoorayNotification(recId: 0, title: "테스트", subtitle: nil, body: "[사진] a.png",
+                                      deliveredDate: now, isTest: false, channelId: "12", channelLogId: "71", channelSeq: 1)
+        #expect(MediaPreview.path(in: logs, for: item, channelId: "12") == "/messenger/v2/api/channel/12/file/81")
+        item.channelLogId = nil
+        item.channelSeq = nil
+        #expect(MediaPreview.path(in: logs, for: item, channelId: "12") == "/messenger/v2/api/channel/12/file/81")
+        item.cleanBody = "사진을 보냈습니다."
+        #expect(MediaPreview.path(in: logs, for: item, channelId: "12") == nil)
+        item.channelSeq = 1
+        #expect(MediaPreview.path(in: logs.reversed(), for: item, channelId: "12") == "/messenger/v2/api/channel/12/file/81")
+    }
+
     @Test("Only matching, recent media from the right channel can supply a preview")
     func mediaRoutes() {
         let date = Date(timeIntervalSince1970: 1_800_000_000)
@@ -1134,12 +1169,12 @@ struct DoorayAttachmentEnricherTests {
                   "channelLogMap": {
                     "8001001": {"id": "8001001", "channelId": "5001001", "seq": 10, "type": 0, "senderId": "9001", "sentAt": \#(t1Ms), "text": "repo 서버에 잠깐 올려서 넘기기"},
                     "8001002": {"id": "8001002", "channelId": "7001001", "seq": 4, "type": 0, "senderId": "9002", "sentAt": \#(t2Ms - 5000), "text": "굿"},
-                    "8001003": {"id": "8001003", "channelId": "7001001", "seq": 5, "type": 0, "senderId": "9003", "sentAt": \#(t2Ms), "text": "", "file": {"fileName": "deploy.png", "mimeType": "image/png"}},
+                    "8001003": {"id": "8001003", "channelId": "7001001", "seq": 5, "type": 4, "senderId": "9003", "sentAt": \#(t2Ms), "text": "deploy.png", "file": {"fileName": "deploy.png", "mimeType": "image/png"}},
                     "8001004": {"id": "8001004", "channelId": "7001001", "seq": 6, "type": 0, "sentAt": \#(t2Ms), "text": "{\"type\":\"sampleChannel\",\"sampleChannel\":{\"host\":123}}", "attachments": [{"title":"표시하면 안 되는 첨부"}], "file": {"fileName": "event.png", "mimeType": "image/png"}},
                     "8001005": {"id": "8001005", "channelId": "7001001", "seq": 7, "type": 5, "sentAt": \#(t2Ms), "text": "{\"stickerPackId\":12,\"stickerId\":\"01\"}"},
                     "8001006": {"seq": 8, "type": 0, "sentAt": \#(t2Ms), "text": "{\"type\":\"sampleChannel\",\"sampleChannel\":{\"host\":true}}"},
                     "8002001": {"id": "8002001", "channelId": "5001002", "seq": 4, "type": 0, "senderId": "9002", "sentAt": \#(t1Ms), "text": "{\"type\":\"joinMember\",\"joinMember\":{\"host\":\"9002\",\"members\":[\"9001\"]}}", "attachments": [{"title":"표시하면 안 되는 원글"}]},
-                    "8002002": {"id": "8002002", "channelId": "7001002", "seq": 2, "type": 0, "senderId": "9002", "sentAt": \#(t1Ms), "text": "", "file": {"fileName": "report.pdf", "mimeType": "application/pdf"}}
+                    "8002002": {"id": "8002002", "channelId": "7001002", "seq": 2, "type": 4, "senderId": "9002", "sentAt": \#(t1Ms), "text": "report.pdf", "file": {"fileName": "report.pdf", "mimeType": "application/pdf"}}
                   }
                 }
               }

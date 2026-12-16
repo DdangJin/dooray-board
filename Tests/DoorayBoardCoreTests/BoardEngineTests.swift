@@ -122,6 +122,48 @@ struct BoardEngineTests {
         )
     }
 
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [true, false])
+    func attachmentDeliveryKeepsServerNameAndOneIdentity(mode: DisplayMode, osFirst: Bool) throws {
+        for (label, placeholder) in [("[사진] a.png", "사진을 보냈습니다."), ("[파일] b.csv", "파일을 전송했습니다.")] {
+            let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
+            let now = h.clock.now()
+            let thread = ThreadIdentity(channelId: "123", parentRoom: "개발", topic: "공유")
+            let os = makeNotif(recId: 47, title: "개발 | 공유", body: "김개발: \(placeholder)",
+                               deliveredDate: now.addingTimeInterval(0.3), channelId: "123")
+            let reply = DoorayNotification(recId: 0, title: os.title, subtitle: nil, body: label, sender: "김개발",
+                                           deliveredDate: now, isTest: false, channelId: "123", thread: thread,
+                                           channelLogId: "300", channelSeq: 3)
+            h.engine.show(osFirst ? os : reply)
+            let effects = h.engine.show(osFirst ? reply : os)
+            let recent = h.engine.snapshot.recentNotifications
+            #expect(recent.count == 1)
+            let merged = try #require(recent.first)
+            #expect(merged.id == (osFirst ? os.id : reply.id))
+            #expect(merged.cleanBody == label)
+            #expect(merged.channelSeq == 3 && merged.recId == 47)
+            if mode == .banner {
+                #expect(effects.contains(.updateBanner(merged)))
+                #expect(!effects.contains { if case .showBanner = $0 { return true }; return false })
+            } else {
+                #expect(h.engine.snapshot.cards.flatMap(\.messages).map(\.cleanBody) == [label])
+            }
+        }
+    }
+
+    @Test(arguments: ["[사진] a.png", "[파일] a.csv"])
+    func consecutiveUploadsKeepBothSequencesEvenWhenNamesRepeat(_ label: String) {
+        let h = makeHarness()
+        let thread = ThreadIdentity(channelId: "123", parentRoom: "개발", topic: "공유")
+        let replies = [1, 2].map { seq in
+            DoorayNotification(recId: 0, title: "개발 | 공유", subtitle: nil, body: label, sender: "김개발",
+                               deliveredDate: h.clock.now().addingTimeInterval(Double(seq)), isTest: false,
+                               channelId: "123", thread: thread, channelLogId: String(seq), channelSeq: Int64(seq))
+        }
+        h.engine.showBatch(replies)
+        #expect(Set(h.engine.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq)) == [1, 2])
+        #expect(Set(replies.map(\.bannerContentKey)).count == 2)
+    }
+
     @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
     func lifecycleLogsCorrelateThreadWithoutNotificationContent(mode: DisplayMode) {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, mutedKeywords: ["private-muted-keyword"]))

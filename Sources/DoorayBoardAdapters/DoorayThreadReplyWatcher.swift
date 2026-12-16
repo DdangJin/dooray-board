@@ -1178,17 +1178,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     }
 
     private func consumeMatchingOSDeliveryLocked(_ notification: DoorayNotification) -> UUID? {
-        var nearest: Int?
-        var shortest = Double.infinity
-        for index in recentOSNotifications.indices {
-            let item = recentOSNotifications[index]
-            let distance = abs(item.deliveredDate.timeIntervalSince(notification.deliveredDate))
-            if distance < shortest, item.matchesDelivery(of: notification, within: osNotificationSuppressionWindow) {
-                nearest = index
-                shortest = distance
-            }
-        }
-        guard let nearest else { return nil }
-        return recentOSNotifications.remove(at: nearest).id
+        guard let index = notification.matchingDeliveryIndex(
+            in: recentOSNotifications, within: osNotificationSuppressionWindow
+        ) else { return nil }
+        return recentOSNotifications.remove(at: index).id
     }
 }

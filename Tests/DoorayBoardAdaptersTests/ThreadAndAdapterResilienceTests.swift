@@ -493,6 +493,28 @@ struct ThreadAndAdapterResilienceTests {
         #expect(matches.elements.map(\.1) == [os[0].id, os[1].id, os[3].id])
     }
 
+    @Test("OS-first file notices match one upload each without swallowing a second nearby upload")
+    func attachmentNoticeIsConsumedOnce() {
+        let h = WatcherHarness()
+        defer { h.watcher.stop() }
+        h.setFeed(0, read: 0)
+        h.start()
+        let time = h.clock.now()
+        let matches = LockedArray<Int64?>()
+        h.watcher.onDeliveryMatched = { reply, _ in matches.append(reply.channelSeq) }
+        let os = threadWatcherOSNotification("9101", title: "개발팀 | 첫 댓글", body: "김개발: [파일] first.csv", at: time)
+        h.watcher.recordOSNotificationDelivered(os)
+        func file(_ seq: Int64, _ name: String) -> DoorayChannelLogEntry {
+            DoorayChannelLogEntry(id: "m\(seq)", channelId: "9101", seq: seq, type: 4, senderId: "12",
+                                  senderName: "김개발", sentAt: time.addingTimeInterval(Double(seq) / 10),
+                                  text: name, isBotMessage: false, attachment: nil, fileName: name)
+        }
+        h.setFeed(2, read: 0, entries: [file(1, "second.csv"), file(2, "first.csv")])
+        h.poll()
+        #expect(matches.elements == [2])
+        #expect(h.emitted.elements.map(\.cleanBody) == ["[파일] second.csv"])
+    }
+
     @Test("Low power read-only feeds leave unread ranges for the next normal poll")
     func lowPowerDoesNotAdvanceUnreadCursor() {
         let h = WatcherHarness()

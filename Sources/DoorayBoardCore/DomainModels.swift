@@ -274,7 +274,7 @@ extension DoorayNotification {
     }
 
     /// Strong IDs identify a delivery; content and time are only a fallback for OS-to-server pairs.
-    /// Callers resolve ambiguity among multiple content matches by choosing the nearest unused sample.
+    /// Use matchingDeliveryIndex when choosing among multiple possible deliveries.
     public func matchesDelivery(of other: DoorayNotification, within seconds: TimeInterval = 5) -> Bool {
         guard isTest == other.isTest else { return false }
         if id == other.id || (recId > 0 && recId == other.recId) { return true }
@@ -328,6 +328,55 @@ extension DoorayNotification {
         return true
     }
 
+    /// A generic OS upload notice does not identify which of several files it belongs to.
+    public func matchingDeliveryIndex(in candidates: [DoorayNotification], within seconds: TimeInterval = 5) -> Int? {
+        var best: Int?
+        var distance = TimeInterval.infinity
+        var namedMatch = false
+        var ambiguous = false
+        for (index, other) in candidates.enumerated() where matchesDelivery(of: other, within: seconds) {
+            if id == other.id || (recId > 0 && recId == other.recId) { return index }
+            if let channel = conversationChannelId, channel == other.conversationChannelId {
+                if let seq = channelSeq, seq > 0, seq == other.channelSeq { return index }
+                if let log = channelLogId, !log.isEmpty, log == other.channelLogId { return index }
+            }
+            if isUpload {
+                let named = hasUploadName && other.hasUploadName
+                if best != nil && named == namedMatch {
+                    ambiguous = true
+                } else if best == nil || named {
+                    best = index
+                    namedMatch = named
+                    ambiguous = false
+                }
+            } else {
+                let delta = abs(deliveredDate.timeIntervalSince(other.deliveredDate))
+                if delta < distance {
+                    distance = delta
+                    best = index
+                }
+            }
+        }
+        return ambiguous ? nil : best
+    }
+
+    var hasUploadName: Bool {
+        cleanBody.hasPrefix("[사진] ") || cleanBody.hasPrefix("[파일] ")
+    }
+
+    private var isUpload: Bool {
+        mediaKind == .photo || Self.isFile(cleanBody)
+    }
+
+    private static func isFile(_ body: String) -> Bool {
+        switch body {
+        case "[파일]", "파일을 보냈습니다.", "파일을 전송했습니다.", "파일을 보냈습니다", "파일을 전송했습니다":
+            return true
+        default:
+            return body.hasPrefix("[파일] ")
+        }
+    }
+
     private static func hasEquivalentMedia(_ lhs: String, _ rhs: String) -> Bool {
         func filenamesMatch(prefix: String) -> Bool {
             guard lhs.hasPrefix(prefix), rhs.hasPrefix(prefix) else { return true }
@@ -337,20 +386,16 @@ extension DoorayNotification {
         if let kind = MediaKind(body: lhs), kind == MediaKind(body: rhs) {
             return kind != .photo || filenamesMatch(prefix: "[사진] ")
         }
-        func isFile(_ body: String) -> Bool {
-            switch body {
-            case "[파일]", "파일을 보냈습니다.", "파일을 전송했습니다.", "파일을 보냈습니다", "파일을 전송했습니다":
-                return true
-            default:
-                return body.hasPrefix("[파일] ")
-            }
-        }
         return isFile(lhs) && isFile(rhs) && filenamesMatch(prefix: "[파일] ")
     }
 
-    /// Identical deliveries (same sender, text and attachment) count once in a coalesced banner.
+    /// Repeated uploads can have identical filenames but distinct server deliveries.
     public var bannerContentKey: String {
-        [sender ?? "", cleanBody, attachment?.title ?? "", attachment?.text ?? ""].joined(separator: "\u{1F}")
+        if isUpload {
+            if let seq = channelSeq, seq > 0 { return "upload:seq:\(seq)" }
+            if let log = channelLogId, !log.isEmpty { return "upload:log:\(log)" }
+        }
+        return [sender ?? "", cleanBody, attachment?.title ?? "", attachment?.text ?? ""].joined(separator: "\u{1F}")
     }
 }
 
