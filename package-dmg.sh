@@ -26,42 +26,81 @@ cleanup() {
 }
 trap cleanup EXIT
 
+HOST_ARCH="$(uname -m)"
+build_slice() {
+    local arch="$1" dir="$2" bin
+    local build=(swift build --package-path "$SCRIPT_DIR" -c release)
+    echo "Building ${arch} Binary v${VERSION}..."
+    if [[ "$arch" == "$HOST_ARCH" ]]; then
+        "${build[@]}" -Xswiftc -warnings-as-errors
+    else
+        # SwiftPM can share the host output directory across triples.
+        build+=(--scratch-path "$SCRIPT_DIR/.build/cross-$arch" --triple "$arch-apple-macosx")
+        "${build[@]}" --product DoorayBoard -Xswiftc -warnings-as-errors
+    fi
+    bin="$("${build[@]}" --show-bin-path)"
+    mkdir -p "$dir"
+    cp "$bin/DoorayBoard" "$dir/DoorayBoard.$arch"
+    if [[ "$arch" == "$HOST_ARCH" ]]; then
+        "$bin/DoorayBoardScreenshots" --generate-icon "$STAGE_PARENT/AppIcon.iconset"
+        iconutil -c icns "$STAGE_PARENT/AppIcon.iconset" -o "$dir/AppIcon.icns"
+    fi
+}
+
+SLICES="$STAGE_PARENT/slices"
+case "${1:-}" in
+    --build-slice)
+        if [[ $# != 3 || ( "$2" != arm64 && "$2" != x86_64 ) || -z "$3" ]]; then
+            echo "Usage: $0 --build-slice <arm64|x86_64> <output-directory>" >&2
+            exit 2
+        fi
+        build_slice "$2" "$3"
+        exit 0
+        ;;
+    --from-slices)
+        if [[ $# != 2 || ! -d "$2" ]]; then
+            echo "Usage: $0 --from-slices <input-directory>" >&2
+            exit 2
+        fi
+        SLICES="$2"
+        DMG_UNIVERSAL=1
+        ;;
+    "")
+        build_slice "$HOST_ARCH" "$SLICES"
+        if [[ "$DMG_UNIVERSAL" == 1 ]]; then
+            case "$HOST_ARCH" in
+                arm64) build_slice x86_64 "$SLICES" ;;
+                x86_64) build_slice arm64 "$SLICES" ;;
+                *) echo "Unsupported Universal build host: $HOST_ARCH" >&2; exit 1 ;;
+            esac
+        fi
+        ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+esac
+
 STAGE_DIR="$STAGE_PARENT/dmg-root"
 APP_NAME="DoorayBoard.app"
 APP_DIR="$STAGE_DIR/$APP_NAME"
 MACOS_DIR="$APP_DIR/Contents/MacOS"
 RES_DIR="$APP_DIR/Contents/Resources"
-ICONSET_DIR="$STAGE_PARENT/AppIcon.iconset"
 mkdir -p "$MACOS_DIR" "$RES_DIR"
+cp "$SLICES/AppIcon.icns" "$RES_DIR/AppIcon.icns"
 
-HOST_ARCH="$(uname -m)"
-echo "Building ${HOST_ARCH} Binary v${VERSION}..."
-swift build --package-path "$SCRIPT_DIR" -c release -Xswiftc -warnings-as-errors
-BIN_PATH="$(swift build --package-path "$SCRIPT_DIR" -c release --show-bin-path)"
-
-echo "Generating original AppIcon.icns..."
-"$BIN_PATH/DoorayBoardScreenshots" --generate-icon "$ICONSET_DIR"
-iconutil -c icns "$ICONSET_DIR" -o "$RES_DIR/AppIcon.icns"
-
-if [[ "$DMG_UNIVERSAL" == "1" ]]; then
-    case "$HOST_ARCH" in
-        arm64) OTHER_ARCH=x86_64 ;;
-        x86_64) OTHER_ARCH=arm64 ;;
-        *) echo "Unsupported Universal build host: $HOST_ARCH" >&2; exit 1 ;;
-    esac
-    echo "Building ${OTHER_ARCH} Binary v${VERSION}..."
-    # Some SwiftPM build systems share the same release directory across triples.
-    CROSS_BUILD=(swift build --package-path "$SCRIPT_DIR" -c release
-        --scratch-path "$SCRIPT_DIR/.build/cross-$OTHER_ARCH" --triple "$OTHER_ARCH-apple-macosx")
-    "${CROSS_BUILD[@]}" --product DoorayBoard -Xswiftc -warnings-as-errors
-    OTHER_BIN_PATH="$("${CROSS_BUILD[@]}" --show-bin-path)"
-    lipo -create "$BIN_PATH/DoorayBoard" "$OTHER_BIN_PATH/DoorayBoard" -output "$MACOS_DIR/DoorayBoard"
+if [[ "$DMG_UNIVERSAL" == 1 ]]; then
+    for arch in arm64 x86_64; do
+        actual="$(lipo -archs "$SLICES/DoorayBoard.$arch")"
+        if [[ "$actual" != "$arch" ]]; then
+            echo "Expected $arch slice, got $actual" >&2
+            exit 1
+        fi
+    done
+    lipo -create "$SLICES/DoorayBoard.arm64" "$SLICES/DoorayBoard.x86_64" -output "$MACOS_DIR/DoorayBoard"
     for arch in arm64 x86_64; do
         lipo "$MACOS_DIR/DoorayBoard" -verify_arch "$arch"
     done
     ARCH_TAG="universal"
 else
-    cp "$BIN_PATH/DoorayBoard" "$MACOS_DIR/DoorayBoard"
+    cp "$SLICES/DoorayBoard.$HOST_ARCH" "$MACOS_DIR/DoorayBoard"
     ARCH_TAG="$HOST_ARCH"
 fi
 chmod +x "$MACOS_DIR/DoorayBoard"

@@ -12,12 +12,15 @@ on:
         default: ''
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-dmg:
-    name: Build & Publish Universal DMG
-    runs-on: macos-15
+  verify:
+    name: Verify release source
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      sha: ${{ steps.source.outputs.sha }}
     steps:
       - name: Select release tag
         id: release
@@ -41,6 +44,7 @@ jobs:
           ref: refs/tags/${{ steps.release.outputs.tag }}
 
       - name: Verify release tag & version metadata
+        id: source
         env:
           TAG_NAME: ${{ steps.release.outputs.tag }}
         run: |
@@ -51,19 +55,96 @@ jobs:
             exit 1
           fi
           ./bump-version.sh --check-tag "$TAG_NAME"
+          printf 'sha=%s\n' "$HEAD_COMMIT" >> "$GITHUB_OUTPUT"
 
-      - name: Run full test suite and invariants
-        run: ./test.sh
+  test:
+    name: Test & check invariants
+    needs: verify
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+      - run: ./test.sh
 
-      - name: Package universal DMG
-        run: DMG_UNIVERSAL=1 SIGN_IDENTITY="-" ./package-dmg.sh
+  build:
+    name: Build ${{ matrix.arch }}
+    needs: verify
+    runs-on: macos-15
+    strategy:
+      matrix:
+        arch: [arm64, x86_64]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+      - run: ./package-dmg.sh --build-slice "${{ matrix.arch }}" slice
+      - uses: actions/upload-artifact@v7
+        with:
+          name: slice-${{ needs.verify.outputs.sha }}-${{ matrix.arch }}
+          path: slice/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  package:
+    name: Package Universal DMG
+    needs: [verify, build]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: slice-${{ needs.verify.outputs.sha }}-*
+          merge-multiple: true
+          path: slices
+      - run: SIGN_IDENTITY="-" ./package-dmg.sh --from-slices slices
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dmg-${{ needs.verify.outputs.sha }}
+          path: |
+            dist/DoorayBoard-*-universal.dmg
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 1
+
+  publish:
+    name: Publish verified release
+    needs: [verify, test, package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ needs.verify.outputs.tag }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v6
+        with:
+          name: dmg-${{ needs.verify.outputs.sha }}
+          path: dist
+      - name: Verify tag and downloaded package
+        env:
+          EXPECTED_SHA: ${{ needs.verify.outputs.sha }}
+          TAG_NAME: ${{ needs.verify.outputs.tag }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          cd dist
+          sha256sum "DoorayBoard-${TAG_NAME#v}-universal.dmg" | cmp - SHA256SUMS.txt
 
       - name: Upload GitHub Release assets
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ steps.release.outputs.tag }}
+          TAG_NAME: ${{ needs.verify.outputs.tag }}
         run: |
-          APP_VERSION="$(awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' Sources/DoorayBoardCore/DomainModels.swift)"
+          APP_VERSION="${TAG_NAME#v}"
           DMG_FILE="dist/DoorayBoard-${APP_VERSION}-universal.dmg"
           if [[ ! -f "$DMG_FILE" ]]; then
             echo "FAIL: Expected packaged DMG not found at $DMG_FILE" >&2
@@ -86,7 +167,7 @@ jobs:
              - 상단 메뉴 막대(🔔) → **`로그인 시 자동 시작`** 켜기
              - **`세부 설정… → 알림 · 필터 → 멘션 키워드`**에서 본인 멘션 키워드 등록
           NOTES
-          sed -i '' -e "s|__TAG_NAME__|${TAG_NAME}|g" -e "s|__DMG_BASENAME__|${DMG_BASENAME}|g" "$NOTES_FILE"
+          sed -i -e "s|__TAG_NAME__|${TAG_NAME}|g" -e "s|__DMG_BASENAME__|${DMG_BASENAME}|g" "$NOTES_FILE"
 
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" "$DMG_FILE" dist/SHA256SUMS.txt --clobber

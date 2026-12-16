@@ -151,7 +151,7 @@ cd dooray-board
 | [`package-dmg.sh`](package-dmg.sh) | Universal(`arm64`+`x86_64`) `.dmg` 및 `SHA256SUMS.txt` 패키징 |
 | [`setup-signing-cert.sh`](setup-signing-cert.sh) | `DoorayBoard Local Signer` 인증서 1회 생성 |
 | [`install-launchagent.sh`](install-launchagent.sh) / [`uninstall.sh`](uninstall.sh) | 사용자 `LaunchAgents` 등록/재시작 및 완전 제거 |
-| [`.github/workflows/`](.github/workflows) | macOS SwiftPM CI(`ci.yml`) & `v*` 태그 Universal DMG 릴리즈(`release.yml`) |
+| [`.github/workflows/`](.github/workflows) | `release.yml`은 태그 검증 후 테스트와 CPU별 빌드를 병렬 실행합니다. 테스트와 Universal DMG 검증이 모두 성공해야 게시합니다. |
 | [`AGENTS.md`](AGENTS.md) | 아키텍처 불변 규칙 및 개발/배포 워크플로 |
 
 </details>
