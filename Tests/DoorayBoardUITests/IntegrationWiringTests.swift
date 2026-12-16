@@ -135,6 +135,91 @@ final class IntegrationWiringTests: XCTestCase {
         XCTAssertTrue(engine.snapshot.dismissedHistory.isEmpty)
     }
 
+    func testVoiceOverReadRemovalCannotActOnAnotherConversation() throws {
+        for allRead in [false, true] {
+            let now = Date(timeIntervalSince1970: 1_796_173_200)
+            let settings = MemorySettings(SettingsSnapshot(displayMode: .banner, toastDuration: 10))
+            let engine = BoardEngine(clock: FixedClock(now), calendar: FixedCalendar(),
+                                     settingsStore: settings, scheduler: InlineScheduler())
+            let frame = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+            let display = DisplayDescriptor(displayId: 1, name: "Test", frame: frame, visibleFrame: frame, isPrimary: true)
+            let overlay = OverlayCoordinator(displaysProvider: { [display] }, settingsProvider: { settings.load() },
+                                             motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) })
+            defer { overlay.stop() }
+            var actions = 0
+            overlay.onBannerActivated = { _, _ in actions += 1 }
+            overlay.onBannerDismissed = { _ in actions += 1 }
+            func show(_ id: Int) {
+                let note = DoorayNotification(recId: Int64(id), title: "Room \(id)", subtitle: nil, body: "Text \(id)",
+                                              deliveredDate: now, isTest: false, channelId: String(id))
+                overlay.apply(engine.showBatch([note], bypassFilter: true))
+            }
+            show(1)
+            show(2)
+            let target = try XCTUnwrap(overlay.beginBannerNavigation())
+            let window = try XCTUnwrap(target.window as? BannerPanel)
+            XCTAssertFalse(window.hasDismissTimerForTesting)
+            window.contentView?.layoutSubtreeIfNeeded()
+            let originalButtonFrame = target.convert(target.bounds, to: nil)
+            let originalParent = target.superview
+            show(3)
+            overlay.apply(allRead ? engine.markAllRead() : engine.markChannelRead(channelId: "2", knownTitles: []))
+            show(4)
+            overlay.refreshAppearance()
+            overlay.bringBannersToFrontIfNeeded()
+            XCTAssertTrue(window.isVisible)
+            XCTAssertTrue(window.groupedNotifications.isEmpty)
+            XCTAssertTrue(overlay.beginBannerNavigation() === target)
+            XCTAssertTrue(target.superview === originalParent)
+            XCTAssertEqual(target.convert(target.bounds, to: nil), originalButtonFrame)
+            XCTAssertEqual(window.accessibilityActionsForTesting, ["탐색 끝내기"])
+            XCTAssertEqual(window.accessibilitySummaryForTesting, "알림이 사라졌습니다")
+            XCTAssertEqual(target.accessibilityLabel(), "알림이 사라졌습니다 · 탐색 끝내기")
+            let visible = { overlay.activeBannerPanelsForTesting.filter(\.isVisible).map(\.notification.recId) }
+            XCTAssertEqual(visible(), allRead ? [] : [1])
+            XCTAssertTrue(target.accessibilityPerformPress())
+            XCTAssertFalse(target.accessibilityPerformPress())
+            XCTAssertFalse(window.isVisible)
+            XCTAssertEqual(actions, 0)
+            XCTAssertEqual(visible(), allRead ? [4] : [1, 3, 4])
+            XCTAssertEqual(overlay.activeBannerCount, engine.visibleCount)
+        }
+    }
+
+    func testExplicitBannerActionsDoNotLeaveReadNoticeBehind() throws {
+        let now = Date(timeIntervalSince1970: 1_796_173_200)
+        let frame = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let display = DisplayDescriptor(displayId: 1, name: "Test", frame: frame, visibleFrame: frame, isPrimary: true)
+        for snooze in [false, true] {
+            let settings = MemorySettings(SettingsSnapshot(displayMode: .banner, toastDuration: 0))
+            let engine = BoardEngine(clock: FixedClock(now), calendar: FixedCalendar(),
+                                     settingsStore: settings, scheduler: InlineScheduler())
+            let overlay = OverlayCoordinator(displaysProvider: { [display] }, settingsProvider: { settings.load() },
+                                             motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) })
+            defer { overlay.stop() }
+            overlay.onCardSnooze = { [weak overlay] id, duration in
+                overlay?.apply(engine.snoozeCard(cardId: id, duration: duration))
+            }
+            overlay.onBannerActivated = { [weak overlay] note, _ in
+                overlay?.apply(engine.activateCard(cardId: note.id, optionPressed: false))
+            }
+            let notes = (1...2).map { id in
+                DoorayNotification(recId: Int64(id), title: "Room \(id)", subtitle: nil, body: "Message",
+                                   deliveredDate: now, isTest: false, channelId: String(id))
+            }
+            overlay.apply(engine.showBatch([notes[0]], bypassFilter: true))
+            let button = try XCTUnwrap(overlay.beginBannerNavigation())
+            let panel = try XCTUnwrap(button.window as? BannerPanel)
+            overlay.apply(engine.showBatch([notes[1]], bypassFilter: true))
+            let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+            if snooze { try XCTUnwrap(card.onSnooze)() } else { try XCTUnwrap(card.onActivate)(false) }
+            XCTAssertFalse(panel.isVisible)
+            XCTAssertFalse(button.isEnabled)
+            XCTAssertEqual(engine.snapshot.snoozedCards.count, snooze ? 1 : 0)
+            XCTAssertEqual(overlay.activeBannerPanelsForTesting.filter(\.isVisible).map(\.notification.recId), [2])
+        }
+    }
+
     func testSnoozedBannerRestoresItsWholeConversationAndClosesWithoutBoardRemainder() throws {
         let now = Date(timeIntervalSince1970: 1_796_173_200)
         let clock = FixedClock(now)

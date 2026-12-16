@@ -90,6 +90,7 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 이때만 DoorayBoard가 앞으로 옵니다. 원하는 배너의 닫기 버튼을 가리키고 `VO-Shift-F5`로 커서를 옮깁니다.
 `배너 닫기`가 들리면 `VO-Space`로 닫습니다. 대화방을 열려면 배너 그룹의 동작 메뉴(`VO-Command-Space`)에서 `대화방 열기`를 선택합니다.
 탐색 중 다른 대화방의 새 배너는 잠시 대기합니다. 탐색을 시작한 배너를 닫거나 다른 앱으로 전환하면 아직 읽지 않은 배너가 표시됩니다.
+탐색 중 알림이 읽음 처리되면 본문 대신 `알림이 사라졌습니다 · 탐색 끝내기`가 표시됩니다. `VO-Space`를 누르면 다른 대화방을 열거나 닫지 않고 탐색만 끝납니다.
 
 ![DoorayBoard 배너 모드 예시](images/banner-mode.png)
 

@@ -10,7 +10,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     private let gap: CGFloat = 10
 
     private var activeBanners: [BannerPanel] = []
-    private weak var navigationAnchor: BannerPanel?
+    private var navigationAnchor: BannerPanel?
     private var boardPanel: DedicatedBoardPanel?
     private var latestSnapshot: BoardSnapshot = BoardSnapshot()
     private var isScreenLocked = false
@@ -71,14 +71,15 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public var activeBannerCount: Int { activeBanners.count }
     public func beginBannerNavigation() -> PillActionButton? {
         let panel = navigationAnchor ?? activeBanners.last(where: { $0.isVisible })
-        guard let button = panel?.accessibleCloseButton else { return nil }
+        guard let button = panel?.beginNavigation() else { return nil }
         navigationAnchor = panel
         return button
     }
 
     public func endBannerNavigation() {
-        guard navigationAnchor != nil else { return }
+        guard let anchor = navigationAnchor else { return }
         navigationAnchor = nil
+        anchor.endNavigation()
         relayoutIfNeeded()
     }
 
@@ -141,6 +142,12 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                 if let panel = activeBanners.first(where: { $0.containsNotification(id: id) }) {
                     if panel.removeNotification(id: id) {
                         relayoutIfNeeded()
+                    } else if panel === navigationAnchor {
+                        activeBanners.removeAll { $0 === panel }
+                        panel.showNavigationEnd { [weak self, weak panel] in
+                            guard let self, let panel, self.navigationAnchor === panel else { return }
+                            self.endBannerNavigation()
+                        }
                     } else {
                         dismiss(panel, animated: true)
                     }
@@ -525,9 +532,11 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             dismiss(activeBanners[victimIdx], animated: false, relayout: false)
         }
 
+        // A user action can synchronously emit dismissBanner. Detach the panel first
+        // so that feedback isn't mistaken for a read arriving during navigation.
         let snoozeHandler: ((BannerPanel) -> Void)? = onCardSnooze != nil ? { [weak self] p in
-            self?.onCardSnooze?(p.notification.id, 30 * 60)
             self?.dismiss(p, animated: true)
+            self?.onCardSnooze?(p.notification.id, 30 * 60)
         } : nil
 
         let panel = BannerPanel(
@@ -542,21 +551,23 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             onSnoozeRequested: snoozeHandler
         )
         panel.onDismissRequested = { [weak self] p in
-            self?.onBannerDismissed?(p.notification)
             self?.dismiss(p, animated: true)
+            self?.onBannerDismissed?(p.notification)
         }
         panel.onActivateRequested = { [weak self] p, optionPressed in
-            self?.onBannerActivated?(p.notification, optionPressed)
             self?.dismiss(p, animated: true)
+            self?.onBannerActivated?(p.notification, optionPressed)
         }
         panel.onSnoozeDurationRequested = onCardSnooze != nil ? { [weak self] p, duration in
-            self?.onCardSnooze?(p.notification.id, duration)
             self?.dismiss(p, animated: true)
+            self?.onCardSnooze?(p.notification.id, duration)
         } : nil
         panel.onMuteChannelRequested = onChannelMute != nil ? { [weak self] p in
+            if self?.navigationAnchor === p { self?.endBannerNavigation() }
             self?.onChannelMute?(p.notification.title)
         } : nil
         panel.onMuteChannelTemporarilyRequested = onChannelMuteTemporarily != nil ? { [weak self] p, duration in
+            if self?.navigationAnchor === p { self?.endBannerNavigation() }
             self?.onChannelMuteTemporarily?(p.notification.title, duration)
         } : nil
         panel.onToggleVIPRequested = onToggleVIPChannel != nil ? { [weak self] p in
@@ -564,12 +575,12 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         } : nil
         panel.onOpenAttachmentLinkRequested = { [weak self] p, url in
             guard let self else { return }
+            self.dismiss(p, animated: true)
             if let onCardOpenLink = self.onCardOpenLink {
                 onCardOpenLink(p.notification.id, url)
             } else {
                 self.onActivationAction?(.openExternalURL(url))
             }
-            self.dismiss(p, animated: true)
         }
 
         activeBanners.append(panel)
@@ -627,6 +638,10 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     }
 
     private func dismissAllBanners(animated: Bool) {
+        if let anchor = navigationAnchor, anchor.groupedNotifications.isEmpty {
+            navigationAnchor = nil
+            anchor.endNavigation()
+        }
         let copy = activeBanners
         for panel in copy {
             dismiss(panel, animated: animated, relayout: false)
@@ -682,6 +697,9 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         var result = Array(repeating: NSRect.zero, count: panels.count)
         let bottom = position == .bottomRight
         var cursorY = bottom ? vf.minY + margin : vf.maxY - margin
+        if let anchor = navigationAnchor, anchor.groupedNotifications.isEmpty {
+            cursorY += (bottom ? 1 : -1) * (anchor.cardSize.height + gap)
+        }
         for i in panels.indices.reversed() {
             if navigationAnchor != nil && panels[i].awaitingPresentation {
                 result[i] = panels[i].frame

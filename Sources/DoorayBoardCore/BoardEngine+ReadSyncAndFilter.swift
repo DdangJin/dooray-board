@@ -40,7 +40,7 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
 
-        return markReadLocked(reason: "allRead", dismissAllBannersWhenEmpty: true) { item in
+        return markReadLocked(reason: "allRead") { item in
             guard includeTest || !item.isTest else { return false }
             return cutoffDate.map { item.deliveredDate <= $0 } ?? true
         }
@@ -48,7 +48,6 @@ extension BoardEngine {
 
     private func markReadLocked(
         reason: LogValue,
-        dismissAllBannersWhenEmpty: Bool = false,
         preserveOverflow: Bool = false,
         where shouldRemove: (DoorayNotification) -> Bool
     ) -> [BoardEffect] {
@@ -121,13 +120,9 @@ extension BoardEngine {
             if boardChanged {
                 sortAndCapCardsLocked(effects: &effects)
             }
-            if dismissAllBannersWhenEmpty, bannerNotifications.isEmpty,
-               settings.displayMode != .dedicatedBoard || !matchingBanners.isEmpty {
-                effects.append(.dismissAllBanners)
-            } else {
-                for removedBanner in matchingBanners {
-                    effects.append(.dismissBanner(removedBanner.id))
-                }
+            // Read sync retires specific messages. A blanket clear also ends user navigation.
+            for removedBanner in matchingBanners {
+                effects.append(.dismissBanner(removedBanner.id))
             }
         }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))

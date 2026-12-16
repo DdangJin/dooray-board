@@ -189,6 +189,38 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertEqual(coordinator.activeBannerPanelsForTesting.filter(\.isVisible).map(\.notification.recId), [1, 3])
     }
 
+    func testNavigationRemovalHandlesPartialReadsResignationAndTeardown() throws {
+        for teardown in ["resign", "lock", "stop", "clear"] {
+            let coordinator = makeBannerCoordinator(settings: SettingsSnapshot(displayMode: .banner, toastDuration: 10))
+            defer { coordinator.stop() }
+            let notes = (1...3).map { id in
+                DoorayNotification(recId: Int64(id), title: id < 3 ? "Group" : "Next", subtitle: nil, body: "Text \(id)",
+                                   deliveredDate: Date(), isTest: false, channelId: id < 3 ? "1" : "2")
+            }
+            coordinator.apply([.showBanner(notes[0]), .showBanner(notes[1])])
+            let target = try XCTUnwrap(coordinator.beginBannerNavigation())
+            let window = try XCTUnwrap(target.window as? BannerPanel)
+            coordinator.apply([.showBanner(notes[2]), .dismissBanner(notes[0].id)])
+            XCTAssertTrue(window.contentView is BannerCardView)
+            XCTAssertEqual(window.groupedNotifications.map(\.id), [notes[1].id])
+            coordinator.apply([.dismissBanner(notes[1].id), .dismissBanner(notes[1].id), .updateBanner(notes[1])])
+            XCTAssertEqual(window.accessibilityActionsForTesting, ["탐색 끝내기"])
+            XCTAssertEqual(coordinator.activeBannerCount, 1)
+            switch teardown {
+            case "resign": coordinator.endBannerNavigation()
+            case "lock": coordinator.setScreenLocked(true)
+            case "stop": coordinator.stop()
+            default: coordinator.apply([.dismissAllBanners])
+            }
+            XCTAssertFalse(window.isVisible)
+            XCTAssertFalse(target.accessibilityPerformPress())
+            XCTAssertEqual(coordinator.activeBannerCount, teardown == "resign" ? 1 : 0)
+            if teardown == "resign" {
+                XCTAssertTrue(try XCTUnwrap(coordinator.activeBannerPanelsForTesting.first).isVisible)
+            }
+        }
+    }
+
     func testVoiceOverHitsBannerButtonInsteadOfItsSymbol() throws {
         let panel = BannerPanel(notification: DoorayNotification(
             recId: 1, title: "Example", subtitle: nil, body: "Message",
@@ -2100,8 +2132,7 @@ final class BannerAndBoardUITests: XCTestCase {
 
         // BannerCardView custom actions & live horizontal drag snap
         let bannerCard = BannerCardView(frame: NSRect(x: 0, y: 0, width: 340, height: 100))
-        let actions = bannerCard.accessibilityCustomActions() ?? []
-        XCTAssertEqual(actions.map(\.name), ["대화방 열기", "닫기"])
+        XCTAssertEqual(bannerCard.accessibilityCustomActions()?.map(\.name), [])
         bannerCard.applyDragVisualForTesting(deltaX: 70)
         XCTAssertLessThan(bannerCard.alphaValue, 1.0)
         bannerCard.resetDragVisualForTesting()

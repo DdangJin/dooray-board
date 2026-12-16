@@ -51,7 +51,7 @@ public final class BannerCardView: AccessibleCardContainerView {
     override public func isAccessibilityElement() -> Bool { true }
 
     override public func accessibilityHelp() -> String? {
-        "동작 메뉴에서 대화방 열기 또는 닫기를 선택하세요."
+        onActivate == nil ? "탐색 끝내기" : "동작 메뉴에서 대화방 열기 또는 닫기를 선택하세요."
     }
 
     public func applyDragVisualForTesting(deltaX: CGFloat) {
@@ -100,12 +100,14 @@ public final class BannerCardView: AccessibleCardContainerView {
     }
 
     override public func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
-        var actions: [NSAccessibilityCustomAction] = [
-            NSAccessibilityCustomAction(name: "대화방 열기") { [weak self] in
-                self?.onActivate?(false)
+        var actions: [NSAccessibilityCustomAction] = []
+        if onActivate != nil {
+            actions.append(NSAccessibilityCustomAction(name: "대화방 열기") { [weak self] in
+                guard let activate = self?.onActivate else { return false }
+                activate(false)
                 return true
-            },
-        ]
+            })
+        }
         if onCopy != nil {
             actions.append(NSAccessibilityCustomAction(name: "메시지 복사") { [weak self] in
                 guard let self, let onCopy = self.onCopy else { return false }
@@ -120,10 +122,13 @@ public final class BannerCardView: AccessibleCardContainerView {
                 return true
             })
         }
-        actions.append(NSAccessibilityCustomAction(name: "닫기") { [weak self] in
-            self?.onDismiss?()
-            return true
-        })
+        if onDismiss != nil {
+            actions.append(NSAccessibilityCustomAction(name: onActivate == nil ? "탐색 끝내기" : "닫기") { [weak self] in
+                guard let dismiss = self?.onDismiss else { return false }
+                dismiss()
+                return true
+            })
+        }
         return actions
     }
 

@@ -89,9 +89,64 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var isContextMenuOpen = false
     private var isClosing = false
     var awaitingPresentation = false
-    var accessibleCloseButton: PillActionButton? {
-        guard isVisible, !isClosing else { return nil }
-        return persistentCloseButton
+    private var navigating = false
+
+    func beginNavigation() -> PillActionButton? {
+        guard isVisible, let button = persistentCloseButton, button.isEnabled else { return nil }
+        if !navigating {
+            navigating = true
+            handleHoverChanged(true)
+        }
+        return button
+    }
+
+    func endNavigation() {
+        navigating = false
+        if groupedNotifications.isEmpty {
+            markClosing()
+            orderOut(nil)
+            close()
+        } else {
+            syncHoverFromCursor()
+        }
+    }
+
+    func showNavigationEnd(onFinish: @escaping () -> Void) {
+        guard let button = persistentCloseButton, let card = persistentCardView else { return }
+        // Reparenting the button invalidates the VoiceOver cursor even in the same panel.
+        isClosing = true
+        cancelTimer()
+        persistentContentHost?.layer?.removeAllAnimations()
+        persistentMediaPreview?.animates = false
+        persistentAttBox?.onTap = nil
+        for view in persistentHeaderRow?.arrangedSubviews ?? [] where view !== button && view !== persistentTitleLabel {
+            view.isHidden = true
+        }
+        let message = "알림이 사라졌습니다"
+        let action = "탐색 끝내기"
+        persistentTitleLabel?.stringValue = message
+        persistentBodyLabel?.stringValue = action
+        persistentBodyLabel?.isHidden = false
+        persistentSubtitleLabel?.isHidden = true
+        persistentAttBox?.isHidden = true
+        persistentMediaPreview?.isHidden = true
+        progressTrackView?.isHidden = true
+        button.toolTip = "\(message) · \(action)"
+        button.onTap = onFinish
+        card.actionButtons = [button]
+        card.attachmentBoxes.removeAll()
+        card.onContextMenuRequested = nil
+        card.onCopy = nil
+        card.onSnooze = nil
+        card.onActivate = nil
+        card.onDismiss = onFinish
+        card.accessibilitySummary = message
+        card.layoutSubtreeIfNeeded()
+        NSAccessibility.post(element: button, notification: .titleChanged)
+        NSAccessibility.post(element: self, notification: .announcementRequested, userInfo: [
+            .announcement: "\(message). \(action)",
+            .priority: NSAccessibilityPriorityLevel.high.rawValue,
+        ])
     }
 
     public var isContextMenuOpenForTesting: Bool { isContextMenuOpen }
@@ -1239,7 +1294,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     private func handleHoverChanged(_ hovered: Bool) {
-        if !hovered && isContextMenuOpen {
+        if !hovered && (isContextMenuOpen || navigating) {
             return
         }
         isHovered = hovered
