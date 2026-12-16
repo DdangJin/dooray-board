@@ -336,7 +336,7 @@ struct DoorayBoardMain {
             signalSources.append(src)
         }
 
-        let app = NSApplication.shared
+        let app = DoorayBoardApplication.shared
         let delegate = AppDelegate(settingsStore: settingsStore, logger: logger)
         activeDelegate = delegate
         app.delegate = delegate

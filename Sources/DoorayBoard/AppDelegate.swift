@@ -217,6 +217,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         NSApp.mainMenu = mainMenu
     }
 
+    public func applicationDidBecomeActive(_ notification: Notification) {
+        BannerVoiceOverNavigation.didBecomeActive(overlayCoordinator)
+    }
+
     public func applicationDidResignActive(_ notification: Notification) {
         overlayCoordinator.endBannerNavigation()
     }

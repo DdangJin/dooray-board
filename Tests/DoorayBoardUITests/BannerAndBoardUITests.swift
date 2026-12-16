@@ -104,6 +104,39 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertTrue(card.isAccessibilityElement())
     }
 
+    func testInitialBannerFocusWaitsForActivationAndIsDeliveredOnce() throws {
+        let coordinator = makeBannerCoordinator(settings: SettingsSnapshot(displayMode: .banner, toastDuration: 10))
+        defer { coordinator.stop() }
+        let note = DoorayNotification(recId: 1, title: "Example", subtitle: nil, body: "Message",
+                                      deliveredDate: Date(), isTest: true)
+        coordinator.apply([.showBanner(note)])
+        XCTAssertNil(coordinator.takeBannerFocusTarget(applicationActive: true))
+        let button = try XCTUnwrap(coordinator.beginBannerNavigation())
+        XCTAssertNil(coordinator.takeBannerFocusTarget(applicationActive: false))
+        XCTAssertNil(coordinator.bannerAccessibilityFocus)
+        coordinator.bringBannersToFrontIfNeeded()
+        XCTAssertEqual(coordinator.bannerReassertCountForTesting, 0)
+        XCTAssertTrue(coordinator.takeBannerFocusTarget(applicationActive: true) === button)
+        XCTAssertNil(coordinator.takeBannerFocusTarget(applicationActive: true))
+        XCTAssertTrue(coordinator.bannerAccessibilityFocus === button)
+        XCTAssertFalse(try XCTUnwrap(button.window).canBecomeKey)
+
+        _ = coordinator.beginBannerNavigation()
+        coordinator.endBannerNavigation()
+        XCTAssertNil(coordinator.bannerAccessibilityFocus)
+        XCTAssertNil(coordinator.takeBannerFocusTarget(applicationActive: true))
+        XCTAssertTrue(try XCTUnwrap(coordinator.activeBannerPanelsForTesting.first).hasDismissTimerForTesting)
+
+        _ = coordinator.beginBannerNavigation()
+        coordinator.apply([.dismissBanner(note.id)])
+        let retired = try XCTUnwrap(coordinator.takeBannerFocusTarget(applicationActive: true))
+        XCTAssertTrue(retired === button)
+        XCTAssertEqual(retired.accessibilityLabel(), "알림이 사라졌습니다 · 탐색 끝내기")
+        coordinator.setScreenLocked(true)
+        XCTAssertNil(coordinator.bannerAccessibilityFocus)
+        XCTAssertNil(coordinator.takeBannerFocusTarget(applicationActive: true))
+    }
+
     func testVoiceOverCloseTargetSurvivesNewBannerAndNeverOpensRoom() throws {
         let coordinator = makeBannerCoordinator(settings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
         defer { coordinator.stop() }

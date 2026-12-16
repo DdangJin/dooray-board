@@ -12,6 +12,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     private var activeBanners: [BannerPanel] = []
     // VO-Shift-F5 can target any visible banner, not just the one announced by the menu.
     private var navigationPanels: [BannerPanel] = []
+    private let pendingFocus = WorkItemBox()
     private var boardPanel: DedicatedBoardPanel?
     private var latestSnapshot: BoardSnapshot = BoardSnapshot()
     private var isScreenLocked = false
@@ -77,7 +78,31 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                 _ = panel.beginNavigation()
             }
         }
-        return navigationPanels.last?.beginNavigation()
+        guard let target = navigationPanels.last?.beginNavigation() else {
+            endBannerNavigation()
+            return nil
+        }
+        // Activation can be declined. Never leave timers and new arrivals suspended.
+        let expiry = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.endBannerNavigation() }
+        }
+        pendingFocus.replace(with: expiry)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: expiry)
+        return target
+    }
+
+    public var bannerAccessibilityFocus: PillActionButton? {
+        pendingFocus.isPending ? nil : navigationPanels.last?.navigationButton
+    }
+
+    public func takeBannerFocusTarget(applicationActive: Bool) -> PillActionButton? {
+        guard applicationActive, pendingFocus.isPending else { return nil }
+        pendingFocus.cancel()
+        guard let button = bannerAccessibilityFocus else {
+            endBannerNavigation()
+            return nil
+        }
+        return button
     }
 
     public func endBannerNavigation() {
@@ -87,6 +112,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     }
 
     private func finishNavigation() {
+        pendingFocus.cancel()
         let panels = navigationPanels
         navigationPanels = []
         for panel in panels { panel.endNavigation() }
@@ -257,7 +283,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     }
 
     public func bringBannersToFrontIfNeeded() {
-        guard !isScreenLocked, !latestSnapshot.isScreenLocked, !activeBanners.isEmpty else { return }
+        guard !isScreenLocked, !latestSnapshot.isScreenLocked, !activeBanners.isEmpty,
+              navigationPanels.isEmpty else { return }
         bannerReassertCountForTesting += 1
         for panel in activeBanners {
             panel.ensureAlwaysOnTop()

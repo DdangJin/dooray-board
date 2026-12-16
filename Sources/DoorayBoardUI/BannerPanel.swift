@@ -91,8 +91,13 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     var awaitingPresentation = false
     private(set) var navigating = false
 
-    func beginNavigation() -> PillActionButton? {
+    var navigationButton: PillActionButton? {
         guard isVisible, let button = persistentCloseButton, button.isEnabled else { return nil }
+        return button
+    }
+
+    func beginNavigation() -> PillActionButton? {
+        guard let button = navigationButton else { return nil }
         if !navigating {
             navigating = true
             handleHoverChanged(true)
