@@ -689,14 +689,16 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     override public func accessibilityHitTest(_ point: NSPoint) -> Any? {
+        guard Thread.isMainThread else { return super.accessibilityHitTest(point) }
         // AppKit can return the underlying NSImageCell even when its view is ignored.
-        if let card = persistentCardView {
+        let hit = MainActor.assumeIsolated { () -> NSView? in
+            guard let card = persistentCardView else { return nil }
             let local = convertPoint(fromScreen: point)
-            for button in card.actionButtons where !button.isHiddenOrHasHiddenAncestor {
-                if button.bounds.contains(button.convert(local, from: nil)) { return button }
+            return card.actionButtons.first { button in
+                !button.isHiddenOrHasHiddenAncestor && button.bounds.contains(button.convert(local, from: nil))
             }
         }
-        return super.accessibilityHitTest(point)
+        return hit ?? super.accessibilityHitTest(point)
     }
 
     public func markClosing() {
