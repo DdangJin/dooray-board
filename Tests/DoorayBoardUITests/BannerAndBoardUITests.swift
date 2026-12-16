@@ -2512,6 +2512,31 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertEqual(opened, [false])
     }
 
+    func testOutOfOrderAttachmentsUseDisplayedLinkInBothStates() throws {
+        let latest = try XCTUnwrap(URL(string: "https://example.com/latest"))
+        func message(_ id: Int64, url: String?) -> DoorayNotification {
+            DoorayNotification(recId: id, title: "Room", subtitle: nil, body: "Text \(id)",
+                               deliveredDate: Date(timeIntervalSince1970: Double(id)), isTest: false, channelId: "42",
+                               attachment: NotificationAttachment(title: "File \(id)", text: nil, titleLink: url, colorHex: nil))
+        }
+        for earlierURL: String? in [nil, "https://example.com/earlier"] {
+            let panel = BannerPanel(notification: message(2, url: latest.absoluteString))
+            defer { panel.close() }
+            panel.coalesce(message(1, url: earlierURL))
+            var links: [URL] = []
+            panel.onOpenAttachmentLinkRequested = { _, url in links.append(url) }
+            let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+            XCTAssertTrue(try XCTUnwrap(card.attachmentBoxes.first).accessibilityPerformPress())
+            panel.triggerCopyForTesting()
+            XCTAssertEqual(NSPasteboard.general.string(forType: .string), latest.absoluteString)
+            panel.setExpanded(true, maxHeight: 480)
+            let link = try XCTUnwrap(card.actionButtons.first { $0.toolTip == "첨부 링크 열기" })
+            XCTAssertTrue(link.accessibilityPerformPress())
+            XCTAssertEqual(links, [latest, latest])
+            XCTAssertEqual(panel.notification.recId, 1)
+        }
+    }
+
     func testExpandedControlsKeepIndependentTargets() throws {
         let settings = SettingsSnapshot(displayMode: .banner, toastDuration: 0)
         let overlay = makeBannerCoordinator(settings: settings)

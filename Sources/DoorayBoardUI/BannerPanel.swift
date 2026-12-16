@@ -42,6 +42,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     /// Every notification coalesced into this banner, in arrival order.
     public private(set) var groupedNotifications: [DoorayNotification]
     private(set) var displayMessages: [DoorayNotification]
+    // Actions on visible content follow delivery time; group actions keep the last received ID.
+    private var latestDisplayed: DoorayNotification { displayMessages.last ?? notification }
     public private(set) var cardSize: NSSize
 
     private var settings: SettingsSnapshot
@@ -738,7 +740,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
     private func buildUI() {
         if !canExpand { summaryResult = nil }
-        var notification = displayMessages.last ?? self.notification
+        var notification = latestDisplayed
         notification.priority = self.notification.priority
         let rootRect = NSRect(origin: .zero, size: cardSize)
         let viewState = presenter.buildViewState(notification: notification, settings: settings)
@@ -1488,7 +1490,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             card?.onActivate?(false)
         }
         let link = PillActionButton(leadingSymbol: "link", toolTip: "첨부 링크 열기") { [weak self] in
-            guard let self, self.isExpanded, let url = self.notification.attachment?.validLinkURL else { return }
+            guard let self, self.isExpanded, let url = self.latestDisplayed.attachment?.validLinkURL else { return }
             self.onOpenAttachmentLinkRequested?(self, url)
         }
         linkButton = link
@@ -1585,7 +1587,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     private func copyNotificationPayload() {
-        let item = notification
+        let item = latestDisplayed
         let payload: String
         if let url = item.attachment?.validLinkURL {
             payload = url.absoluteString
@@ -1684,7 +1686,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             menu.addItem(copyAllItem)
         }
 
-        if notification.attachment?.validLinkURL != nil {
+        if latestDisplayed.attachment?.validLinkURL != nil {
             let copyLinkItem = NSMenuItem(title: "첨부 링크 복사", action: #selector(contextCopyAttachmentLink), keyEquivalent: "")
             copyLinkItem.target = self
             menu.addItem(copyLinkItem)
@@ -1806,7 +1808,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     @objc private func contextCopyAttachmentLink() {
-        guard !isClosing, let url = notification.attachment?.validLinkURL else { return }
+        guard !isClosing, let url = latestDisplayed.attachment?.validLinkURL else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(url.absoluteString, forType: .string)
