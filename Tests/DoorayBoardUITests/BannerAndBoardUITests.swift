@@ -2474,6 +2474,122 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertEqual(threadBanner.bodyTextForTesting, "이원경: 좋습니당")
     }
 
+    func testBannerExpansionKeepsFocusAndDoesNotOpenUntilExplicitAction() throws {
+        let overlay = makeBannerCoordinator(settings: SettingsSnapshot(displayMode: .banner, toastDuration: 8))
+        defer { overlay.stop() }
+        var opened: [Bool] = []
+        var dismissed = 0
+        overlay.onBannerActivated = { _, option in opened.append(option) }
+        overlay.onBannerDismissed = { _ in dismissed += 1 }
+        let notes = (1...3).map { i in
+            DoorayNotification(recId: Int64(i), title: "Room", subtitle: nil, body: "Text \(i)",
+                               deliveredDate: Date(timeIntervalSince1970: Double(i)), isTest: false, channelId: "42")
+        }
+        overlay.apply([.showBanner(notes[1]), .showBanner(notes[0])])
+        let panel = try XCTUnwrap(overlay.activeBannerPanelsForTesting.first)
+        let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+        card.layoutSubtreeIfNeeded()
+        try performClick(on: card, in: panel, at: NSPoint(x: 95, y: 22))
+        card.layoutSubtreeIfNeeded()
+        XCTAssertTrue(panel.isExpanded)
+        XCTAssertFalse(panel.canBecomeKey || panel.canBecomeMain || panel.hasDismissTimerForTesting)
+        XCTAssertEqual(card.messageList?.rowIDs, Array(notes.prefix(2)).map(\.id))
+        let header = try XCTUnwrap(card.expansionHeader)
+        let headerPoint = header.convert(NSPoint(x: 10, y: 10), to: card)
+        try performClick(on: card, in: panel, at: headerPoint)
+        XCTAssertFalse(panel.isExpanded)
+        XCTAssertTrue(panel.hasDismissTimerForTesting)
+        card.layoutSubtreeIfNeeded()
+        let count = try XCTUnwrap(collectSubviews(ofType: NSTextField.self, in: card).first { $0.stringValue == "2건" })
+        try performClick(on: card, in: panel, at: count.convert(NSPoint(x: 2, y: 2), to: card))
+        overlay.apply([.showBanner(notes[2]), .dismissBanner(notes[0].id)])
+        XCTAssertTrue(panel.isExpanded)
+        XCTAssertEqual(opened, [])
+        XCTAssertEqual(dismissed, 0)
+        let open = try XCTUnwrap(card.actionButtons.first { $0.toolTip == "대화방 열기" })
+        card.layoutSubtreeIfNeeded()
+        try performClick(on: open, in: panel, at: NSPoint(x: open.bounds.midX, y: open.bounds.midY))
+        XCTAssertEqual(opened, [false])
+    }
+
+    func testExpandedControlsKeepIndependentTargets() throws {
+        let settings = SettingsSnapshot(displayMode: .banner, toastDuration: 0)
+        let overlay = makeBannerCoordinator(settings: settings)
+        defer { overlay.stop() }
+        let url = try XCTUnwrap(URL(string: "https://example.com/document"))
+        let notes = (1...2).map { id in
+            DoorayNotification(recId: Int64(id), title: "Room", subtitle: nil, body: "Text \(id)",
+                               deliveredDate: Date(timeIntervalSince1970: Double(id)), isTest: false, channelId: "42",
+                               attachment: NotificationAttachment(title: "문서", text: nil, titleLink: url.absoluteString, colorHex: nil))
+        }
+        var events: [String] = []
+        overlay.onCardSnooze = { id, duration in
+            XCTAssertEqual(id, notes[1].id)
+            XCTAssertEqual(duration, 1800)
+            events.append("snooze")
+        }
+        overlay.onCardOpenLink = { id, link in
+            XCTAssertEqual(id, notes[1].id)
+            XCTAssertEqual(link, url)
+            events.append("link")
+        }
+        overlay.onBannerDismissed = { _ in events.append("close") }
+        overlay.onBannerActivated = { _, option in events.append(option ? "option" : "open") }
+        for (tip, expected) in [("첨부 링크 열기", "link"), ("30분 뒤 다시 알림", "snooze"),
+                                ("배너 닫기 · 좌우로 쓸거나 드래그", "close"), ("", "option")] {
+            overlay.apply(notes.map(BoardEffect.showBanner))
+            let panel = try XCTUnwrap(overlay.activeBannerPanelsForTesting.first)
+            let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+            card.onToggleExpansion?()
+            card.layoutSubtreeIfNeeded()
+            XCTAssertTrue(panel.isExpanded)
+            if tip.isEmpty {
+                try performClick(on: card, in: panel, at: NSPoint(x: 30, y: 50), optionPressed: true)
+            } else {
+                let button = try XCTUnwrap(card.actionButtons.first { $0.toolTip == tip })
+                try performClick(on: button, in: panel, at: NSPoint(x: button.bounds.midX, y: button.bounds.midY))
+            }
+            XCTAssertEqual(events, [expected])
+            events.removeAll()
+        }
+    }
+
+    func testExpansionPausesRemainingTimeThroughMenuAndPrivacy() throws {
+        var now = Date(timeIntervalSince1970: 12345)
+        var settings = SettingsSnapshot(displayMode: .banner, toastDuration: 10)
+        func note(_ id: Int64) -> DoorayNotification {
+            DoorayNotification(recId: id, title: "Room", subtitle: nil, body: "private \(id)",
+                               deliveredDate: now, isTest: false)
+        }
+        let panel = BannerPanel(notification: note(1), settings: settings, nowProvider: { now })
+        defer { panel.close() }
+        panel.setFrameOrigin(NSPoint(x: -5000, y: -5000))
+        panel.coalesce(note(2))
+        panel.scheduleDismiss(after: 10)
+        now.addTimeInterval(4)
+        panel.setExpanded(true, maxHeight: 480)
+        XCTAssertEqual(panel.progressRemainingFractionForTesting, 0.6, accuracy: 0.01)
+        panel.setContextMenuOpenForTesting(true)
+        now.addTimeInterval(15)
+        panel.setExpanded(false, maxHeight: 480)
+        XCTAssertFalse(panel.hasDismissTimerForTesting)
+        panel.setContextMenuOpenForTesting(false)
+        XCTAssertTrue(panel.hasDismissTimerForTesting)
+        XCTAssertEqual(panel.progressRemainingFractionForTesting, 0.6, accuracy: 0.01)
+        panel.setExpanded(true, maxHeight: 480)
+        settings.privacyModeEnabled = true
+        panel.updateSettings(settings)
+        let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+        XCTAssertFalse(panel.isExpanded)
+        XCTAssertNil(card.onToggleExpansion)
+        XCTAssertNil(card.messageList)
+        XCTAssertEqual(panel.bodyTextForTesting, "새 알림")
+        XCTAssertFalse(card.accessibilitySummary.contains("private"))
+        panel.scheduleDismiss(after: 0)
+        panel.setHoveredForTesting(false)
+        XCTAssertFalse(panel.hasDismissTimerForTesting)
+    }
+
     func testSameConversationBannersCoalesceWithCountAndClearTogether() throws {
         let now = Date(timeIntervalSince1970: 1_796_173_260)
         let settings = SettingsSnapshot(displayMode: .banner, toastDuration: 6)

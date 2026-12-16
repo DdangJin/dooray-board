@@ -10,6 +10,29 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     private let gap: CGFloat = 10
 
     private var activeBanners: [BannerPanel] = []
+    private weak var expandedBanner: BannerPanel?
+    private var expandedDisplayID: UInt32?
+    private var expansionClickMonitor: ExpansionClickMonitor?
+    private weak var outsideClickExpansion: BannerPanel?
+
+    private final class ExpansionClickMonitor {
+        private let tokens: [Any]
+
+        init(_ tokens: [Any]) {
+            self.tokens = tokens
+        }
+
+        deinit {
+            if Thread.isMainThread {
+                tokens.forEach(NSEvent.removeMonitor)
+            } else {
+                nonisolated(unsafe) let tokens = self.tokens
+                DispatchQueue.main.async {
+                    tokens.forEach(NSEvent.removeMonitor)
+                }
+            }
+        }
+    }
     // VO-Shift-F5 can target any visible banner, not just the one announced by the menu.
     private var navigationPanels: [BannerPanel] = []
     private let pendingFocus = WorkItemBox()
@@ -119,11 +142,14 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     }
 
     private func retireBanner(_ panel: BannerPanel) {
+        let wasExpanded = expandedBanner === panel
+        if wasExpanded { clearExpansion() }
         activeBanners.removeAll { $0 === panel }
         panel.showNavigationEnd { [weak self, weak panel] in
             guard panel?.navigating == true else { return }
             self?.endBannerNavigation()
         }
+        if wasExpanded { relayoutIfNeeded() }
     }
 
     public var boardPanelForTesting: DedicatedBoardPanel? { boardPanel }
@@ -177,13 +203,13 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                       let panel = activeBanners.first(where: { $0.containsNotification(id: notification.id) }) else { continue }
                 let previousSize = panel.cardSize
                 panel.update(with: notification, settings: settingsProvider(), applyFrame: false)
-                if panel.cardSize != previousSize {
+                if panel.cardSize != previousSize || expandedBanner?.canExpand == false {
                     relayoutIfNeeded()
                 }
 
             case .dismissBanner(let id):
                 if let panel = activeBanners.first(where: { $0.containsNotification(id: id) }) {
-                    if panel.removeNotification(id: id) {
+                    if panel.removeNotification(id: id, applyFrame: false) {
                         relayoutIfNeeded()
                     } else if panel.navigating {
                         retireBanner(panel)
@@ -232,6 +258,10 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         guard isDisplaySleeping != sleeping else { return }
         isDisplaySleeping = sleeping
         boardPanel?.setDisplaySleeping(sleeping)
+        if sleeping, expandedBanner != nil {
+            clearExpansion()
+            relayoutIfNeeded()
+        }
     }
 
     public func stop() {
@@ -242,11 +272,10 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public func refreshAppearance() {
         let settings = settingsProvider()
         boardPanel?.refreshAppearance(settings: settings)
-        let hasBanners = !activeBanners.isEmpty
         for panel in activeBanners {
-            panel.updateSettings(settings, updateFrameImmediately: !hasBanners)
+            panel.updateSettings(settings, updateFrameImmediately: false)
         }
-        if hasBanners {
+        if !activeBanners.isEmpty {
             relayoutIfNeeded()
         }
     }
@@ -283,59 +312,25 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     }
 
     public func bringBannersToFrontIfNeeded() {
-        guard !isScreenLocked, !latestSnapshot.isScreenLocked, !activeBanners.isEmpty,
-              navigationPanels.isEmpty else { return }
+        guard !isScreenLocked, !latestSnapshot.isScreenLocked, !isDisplaySleeping,
+              !activeBanners.isEmpty, navigationPanels.isEmpty else { return }
         bannerReassertCountForTesting += 1
-        for panel in activeBanners {
+        for panel in activeBanners where !panel.isSpaceHidden {
             panel.ensureAlwaysOnTop()
         }
     }
 
     public func relayoutIfNeeded() {
-        if settingsProvider().displayMode == .dedicatedBoard {
+        let settings = settingsProvider()
+        if settings.displayMode == .dedicatedBoard {
             renderBoardIfEligible(latestSnapshot)
         }
-
-        let panels = navigationPanels.isEmpty ? activeBanners : navigationPanels
-        guard !panels.isEmpty else { return }
-        let settings = settingsProvider()
+        guard !activeBanners.isEmpty || !navigationPanels.isEmpty else { return }
         guard let display = resolveTargetDisplay(settings: settings) else {
             dismissAllBanners(animated: false)
             return
         }
-
-        let frames = computeBannerFrames(
-            for: panels,
-            in: display.visibleFrame,
-            position: settings.bannerPosition
-        )
-        if !shouldAnimateBanners(to: frames) {
-            for (idx, panel) in panels.enumerated() {
-                panel.setFrame(frames[idx], display: true)
-            }
-        } else {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.18
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                for (idx, panel) in panels.enumerated() {
-                    if panel.awaitingPresentation {
-                        panel.setFrame(frames[idx], display: false)
-                    } else {
-                        panel.animator().setFrame(frames[idx], display: true)
-                    }
-                }
-            }
-        }
-        for panel in panels {
-            if panel.awaitingPresentation {
-                panel.awaitingPresentation = false
-                panel.showWithoutActivating()
-                didPresent(panel, duration: settings.toastDuration)
-            } else {
-                panel.ensureAlwaysOnTop()
-            }
-            panel.syncHoverFromCursor()
-        }
+        layoutBanners(in: display, settings: settings)
     }
 
     // MARK: - Board Panel Management
@@ -541,23 +536,27 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     private func showBanner(_ notification: DoorayNotification) {
         guard !isScreenLocked, !latestSnapshot.isScreenLocked else { return }
         let settings = settingsProvider()
-        guard let display = resolveTargetDisplay(settings: settings) else { return }
+        guard let display = resolveTargetDisplay(settings: settings) else {
+            dismissAllBanners(animated: false)
+            return
+        }
 
         closeBoardPanel()
 
         if let existingPanel = activeBanners.first(where: { $0.containsNotification(id: notification.id) }) {
-            existingPanel.update(with: notification, settings: settings)
-            relayoutIfNeeded()
-            existingPanel.ensureAlwaysOnTop()
-            existingPanel.scheduleDismiss(after: settings.toastDuration)
+            existingPanel.update(with: notification, settings: settings, applyFrame: false)
+            layoutBanners(in: display, settings: settings)
             return
         }
 
         if let conversationPanel = activeBanners.first(where: { $0.isSameConversation(as: notification) }) {
-            conversationPanel.coalesce(notification, settings: settings)
+            let previousCount = conversationPanel.coalescedMessageCount
+            conversationPanel.coalesce(notification, settings: settings, applyFrame: false)
             logger?.log("toast", "coalesced", fields: notification.logFields)
-            relayoutIfNeeded()
-            conversationPanel.scheduleDismiss(after: settings.toastDuration)
+            layoutBanners(in: display, settings: settings)
+            if conversationPanel.coalescedMessageCount > previousCount {
+                conversationPanel.scheduleDismiss(after: settings.toastDuration)
+            }
             return
         }
 
@@ -596,6 +595,9 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             onSnoozeRequested: snoozeHandler
         )
         panel.logger = logger
+        panel.onToggleExpansionRequested = { [weak self] panel in
+            self?.toggleBannerExpansion(panel)
+        }
         panel.onDismissRequested = { [weak self] p in
             self?.dismiss(p, animated: true)
             self?.onBannerDismissed?(p.notification)
@@ -637,38 +639,169 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             return
         }
 
-        let frames = computeBannerFrames(
-            for: activeBanners,
-            in: display.visibleFrame,
-            position: settings.bannerPosition
-        )
-        guard let newFrame = frames.last else { return }
+        layoutBanners(in: display, settings: settings, arriving: panel)
+    }
 
-        if !shouldAnimateBanners(to: frames) {
-            for (idx, p) in activeBanners.enumerated() where idx < frames.count {
-                p.setFrame(frames[idx], display: true)
+    private func toggleBannerExpansion(_ panel: BannerPanel) {
+        guard panel.isVisible, activeBanners.contains(where: { $0 === panel }) else { return }
+        let settings = settingsProvider()
+        guard settings.displayMode == .banner, !settings.privacyModeEnabled, !isDisplaySleeping,
+              !isScreenLocked, !latestSnapshot.isScreenLocked, panel.canExpand,
+              let display = resolveTargetDisplay(settings: settings) else { return }
+
+        let wasExpanded = expandedBanner === panel
+        clearExpansion()
+        if !wasExpanded {
+            expandedBanner = panel
+            expandedDisplayID = display.displayId
+            installExpansionClickMonitor()
+        }
+        layoutBanners(in: display, settings: settings)
+    }
+
+    private func clearExpansion() {
+        let panel = expandedBanner
+        expandedBanner = nil
+        expandedDisplayID = nil
+        outsideClickExpansion = nil
+        expansionClickMonitor = nil
+        panel?.setExpanded(false, maxHeight: 0)
+    }
+
+    var isMonitoringBannerExpansion: Bool { expansionClickMonitor != nil }
+
+    private func installExpansionClickMonitor() {
+        let down: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        let up: NSEvent.EventTypeMask = [.leftMouseUp, .rightMouseUp, .otherMouseUp]
+        let global = NSEvent.addGlobalMonitorForEvents(matching: down) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let panel = self.expandedBanner, !panel.isMenuTracking,
+                      !panel.frame.contains(NSEvent.mouseLocation) else { return }
+                self.collapseAfterOutsideClick(panel)
             }
-            panel.alphaValue = 1.0
-            panel.showWithoutActivating()
-        } else {
-            let startOffset: CGFloat = (settings.bannerPosition == .bottomRight) ? -14 : 14
-            let initialFrame = newFrame.offsetBy(dx: 0, dy: startOffset)
+        }
+        let local = NSEvent.addLocalMonitorForEvents(matching: [down, up]) { [weak self] event in
+            self?.handleBannerExpansionClick(event) ?? event
+        }
+        expansionClickMonitor = ExpansionClickMonitor([global, local].compactMap { $0 })
+    }
 
-            panel.alphaValue = 0
-            panel.setFrame(initialFrame, display: false)
-            panel.showWithoutActivating()
+    func handleBannerExpansionClick(_ event: NSEvent) -> NSEvent {
+        switch event.type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            outsideClickExpansion = nil
+            guard let panel = expandedBanner, !panel.isMenuTracking, event.window !== panel else { return event }
+            if event.window is BannerPanel {
+                // Moving the stack now could change what the sibling hits on mouseUp.
+                outsideClickExpansion = panel
+            } else {
+                collapseAfterOutsideClick(panel)
+            }
+        case .leftMouseUp, .rightMouseUp, .otherMouseUp:
+            guard let panel = outsideClickExpansion, let monitor = expansionClickMonitor else { return event }
+            outsideClickExpansion = nil
+            DispatchQueue.main.async { [weak self, weak panel, weak monitor] in
+                guard let self, let panel, let monitor, self.expansionClickMonitor === monitor else { return }
+                self.collapseAfterOutsideClick(panel)
+            }
+        default:
+            break
+        }
+        return event
+    }
 
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.22
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                for (idx, p) in activeBanners.enumerated() where idx < frames.count {
-                    p.animator().setFrame(frames[idx], display: true)
-                }
-                panel.animator().alphaValue = 1.0
+    private func collapseAfterOutsideClick(_ panel: BannerPanel) {
+        guard expandedBanner === panel, !panel.isMenuTracking,
+              !activeBanners.contains(where: \.isMenuTracking) else { return }
+        clearExpansion()
+        relayoutIfNeeded()
+    }
+
+    private func layoutBanners(in display: DisplayDescriptor, settings: SettingsSnapshot, arriving: BannerPanel? = nil) {
+        if let expandedBanner,
+           !expandedBanner.canExpand || settings.privacyModeEnabled || settings.displayMode != .banner
+            || expandedDisplayID != display.displayId {
+            clearExpansion()
+        }
+        let navigating = !navigationPanels.isEmpty
+        let candidates = navigating ? navigationPanels : activeBanners
+        let expanded = expandedBanner
+        let availableHeight = max(1, CGFloat(display.visibleFrame.height) - 2 * margin)
+        let heightLimit = 480 * max(1, CGFloat(settings.fontScaleMultiplier))
+
+        // Measure the natural stack first. Compaction is temporary, not a property of a banner's contents.
+        // A retired VoiceOver target has no messages left to render.
+        for panel in candidates where !panel.groupedNotifications.isEmpty { panel.setCompact(false) }
+        var siblingsHeight = candidates.reduce(CGFloat.zero) { height, panel in
+            panel === expanded ? height : height + panel.cardSize.height
+        } + gap * CGFloat(max(0, candidates.count - 1))
+        let minimumExpandedHeight = min(heightLimit, expanded?.expansionMinimumHeight ?? 0)
+
+        if navigating || expanded == nil {
+            // Keep the navigation targets alive and sacrifice decoration/detail before list space.
+            for panel in candidates where panel !== expanded && !panel.groupedNotifications.isEmpty {
+                guard siblingsHeight + minimumExpandedHeight > availableHeight else { break }
+                let naturalHeight = panel.cardSize.height
+                panel.setCompact(true)
+                siblingsHeight -= naturalHeight - panel.cardSize.height
             }
         }
 
-        didPresent(panel, duration: settings.toastDuration)
+        var visible: [BannerPanel] = []
+        for panel in candidates {
+            let hide = expanded != nil && !navigating && panel !== expanded
+                && siblingsHeight + minimumExpandedHeight > availableHeight
+            if hide {
+                siblingsHeight -= panel.cardSize.height + gap
+                if !panel.isSpaceHidden {
+                    panel.setSpaceHidden(true)
+                    panel.orderOut(nil)
+                }
+            } else {
+                visible.append(panel)
+            }
+        }
+        expanded?.setExpanded(true, maxHeight: min(heightLimit, max(1, availableHeight - siblingsHeight)))
+
+        let frames = computeBannerFrames(for: visible, in: display.visibleFrame, position: settings.bannerPosition)
+        for (panel, frame) in zip(visible, frames) where panel.frame != frame {
+            panel.setFrame(frame, display: panel.isVisible)
+        }
+        for panel in visible {
+            if panel === arriving {
+                showArrivingBanner(panel, duration: settings.toastDuration, animated: expanded == nil)
+            } else if panel.awaitingPresentation {
+                panel.awaitingPresentation = false
+                panel.showWithoutActivating()
+                panel.syncHoverFromCursor()
+                didPresent(panel, duration: settings.toastDuration)
+            } else {
+                if panel.isSpaceHidden {
+                    panel.showWithoutActivating()
+                    panel.setSpaceHidden(false)
+                }
+                panel.syncHoverFromCursor()
+            }
+        }
+        if let arriving, arriving.isSpaceHidden {
+            // New arrivals can start out hidden on a short screen. Their full lifetime is paused.
+            arriving.scheduleDismiss(after: settings.toastDuration)
+        }
+    }
+
+    private func showArrivingBanner(_ panel: BannerPanel, duration: Double, animated: Bool) {
+        let fadeIn = animated && shouldAnimateBanners(to: [panel.frame])
+        panel.alphaValue = fadeIn ? 0 : 1
+        panel.showWithoutActivating()
+        if fadeIn {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.22
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().alphaValue = 1
+            }
+        }
+        panel.syncHoverFromCursor()
+        didPresent(panel, duration: duration)
     }
 
     private func didPresent(_ panel: BannerPanel, duration: Double) {
@@ -684,6 +817,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     }
 
     private func dismissAllBanners(animated: Bool) {
+        clearExpansion()
         finishNavigation()
         let copy = activeBanners
         for panel in copy {
@@ -695,6 +829,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         guard let idx = activeBanners.firstIndex(where: { $0 === panel }) else { return }
         if panel.navigating { finishNavigation() }
         panel.markClosing()
+        if expandedBanner === panel { clearExpansion() }
         activeBanners.remove(at: idx)
 
         let finishClose: @MainActor () -> Void = {
@@ -702,7 +837,9 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             panel.close()
         }
 
-        if animated && !panel.awaitingPresentation && shouldAnimateBanners(to: [panel.frame]) {
+        // If siblings will move into this spot, remove the old surface before placing them.
+        if animated && panel.isVisible && (!relayout || activeBanners.isEmpty)
+            && shouldAnimateBanners(to: [panel.frame]) {
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.18
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
@@ -712,11 +849,10 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                     finishClose()
                 }
             })
-            if relayout { relayoutIfNeeded() }
         } else {
             finishClose()
-            if relayout { relayoutIfNeeded() }
         }
+        if relayout { relayoutIfNeeded() }
     }
 
     /// Window animations only advance on a connected display, so frames off every screen (an unplugged monitor) are applied directly.

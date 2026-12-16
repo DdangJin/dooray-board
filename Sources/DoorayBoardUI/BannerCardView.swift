@@ -40,6 +40,18 @@ public final class BannerCardView: AccessibleCardContainerView {
     public var actionButtons: [NSView] = []
     public var attachmentBoxes: [NSView] = []
 
+    var onToggleExpansion: (() -> Void)?
+    var messageCount = 1
+    var isExpanded = false {
+        didSet {
+            guard isExpanded != oldValue else { return }
+            if scrollAxis == .horizontal { resetDragVisual(animated: false) }
+            resetScrollGesture()
+        }
+    }
+    weak var messageList: BannerMessageListView?
+    weak var expansionHeader: NSView?
+
     var logger: (any LoggerPort)?
     var pointerSource: (NSEvent) -> String? = { event in
         guard let source = event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID),
@@ -51,14 +63,26 @@ public final class BannerCardView: AccessibleCardContainerView {
     private var isCursorInside = false
     private var pressOrigin: NSPoint?
     private var didDrag = false
+    private var verticalDrag = false
+
+    private enum ScrollAxis { case horizontal, vertical }
+    private var scrollAxis: ScrollAxis?
     private var scrollOffset: NSPoint?
-    private var verticalGesture = false
+    private var scrollStartEvent: NSEvent?
+    private weak var scrollList: BannerMessageListView?
+    private var forwardingListScroll = false
     public var motionInputProvider: @MainActor () -> AccessibilityMotionInput = { AccessibilityMotionInput() }
 
     override public func isAccessibilityElement() -> Bool { true }
 
     override public func accessibilityHelp() -> String? {
-        onActivate == nil ? "탐색 끝내기" : "동작 메뉴에서 대화방 열기 또는 닫기를 선택하세요."
+        if onActivate == nil { return "탐색 끝내기" }
+        if messageCount > 1 && onToggleExpansion != nil {
+            return isExpanded
+                ? "원문을 스크롤해 읽거나 동작 메뉴에서 메시지를 접을 수 있습니다."
+                : "원문을 읽으려면 동작 메뉴에서 메시지 펼치기를 선택하세요."
+        }
+        return "동작 메뉴에서 대화방 열기 또는 닫기를 선택하세요."
     }
 
     public func applyDragVisualForTesting(deltaX: CGFloat) {
@@ -93,7 +117,7 @@ public final class BannerCardView: AccessibleCardContainerView {
     override public func viewDidHide() {
         super.viewDidHide()
         pressOrigin = nil
-        scrollOffset = nil
+        resetScrollGesture()
         resetDragVisual(animated: false)
         if isCursorInside {
             isCursorInside = false
@@ -108,6 +132,15 @@ public final class BannerCardView: AccessibleCardContainerView {
 
     override public func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
         var actions: [NSAccessibilityCustomAction] = []
+        if messageCount > 1 && onToggleExpansion != nil {
+            let expanded = isExpanded
+            actions.append(NSAccessibilityCustomAction(name: expanded ? "메시지 접기" : "메시지 \(messageCount)건 펼치기") { [weak self] in
+                guard let self, self.messageCount > 1, self.isExpanded == expanded,
+                      let toggle = self.onToggleExpansion else { return false }
+                toggle()
+                return true
+            })
+        }
         if onActivate != nil {
             actions.append(NSAccessibilityCustomAction(name: "대화방 열기") { [weak self] in
                 guard let self, let activate = self.onActivate else { return false }
@@ -149,22 +182,22 @@ public final class BannerCardView: AccessibleCardContainerView {
 
     override public func hitTest(_ point: NSPoint) -> NSView? {
         guard let hit = super.hitTest(point) else { return nil }
-        // Keep the drag on the card even when it starts over text or glass.
-        return isEventInSubview(convert(point, from: superview)) ? hit : self
+        // Leave the native scrollbar and other controls alone, but drag from message content.
+        return isEventInSubview(convert(point, from: superview), hit: hit) ? hit : self
     }
 
     override public func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         guard bounds.contains(pt), !isEventInSubview(pt) else { return }
         // VO-Space on a non-actionable child can synthesize a click in a new
-        // background banner. Only the explicit AX action may open a room for VoiceOver.
+        // background banner. VoiceOver must use an explicit accessibility action.
         guard pointerSource(event) != "com.apple.VoiceOver" else {
             pressOrigin = nil
             resetDragVisual(animated: false)
             logger?.log("activate", "bannerClickIgnored", fields: ["input": "voiceOverPointer"])
             return
         }
-        scrollOffset = nil
+        resetScrollGesture()
         resetDragVisual(animated: false)
         pressOrigin = event.locationInWindow
         didDrag = false
@@ -182,9 +215,9 @@ public final class BannerCardView: AccessibleCardContainerView {
         guard didDrag || max(abs(dx), abs(dy)) >= 5 else { return }
         if !didDrag {
             didDrag = true
-            verticalGesture = abs(dy) >= abs(dx)
+            verticalDrag = abs(dy) >= abs(dx)
         }
-        updateSwipe(dx, dy)
+        updateSwipe(dx, dy, vertical: verticalDrag)
     }
 
     override public func mouseUp(with event: NSEvent) {
@@ -193,58 +226,118 @@ public final class BannerCardView: AccessibleCardContainerView {
         let point = event.locationInWindow
         let dx = point.x - origin.x, dy = point.y - origin.y
         if didDrag || max(abs(dx), abs(dy)) >= 5 {
-            if !didDrag { verticalGesture = abs(dy) >= abs(dx) }
-            finishSwipe(dx, dy)
+            finishSwipe(dx, dy, vertical: didDrag ? verticalDrag : abs(dy) >= abs(dx))
             return
         }
         resetDragVisual(animated: false)
         let pt = convert(point, from: nil)
-        if bounds.contains(pt), !isEventInSubview(pt), let onActivate {
+        guard bounds.contains(pt), !isEventInSubview(pt) else { return }
+        let optionPressed = event.modifierFlags.contains(.option)
+        if optionPressed || messageCount <= 1 {
+            guard let onActivate else { return }
             logger?.log("activate", "bannerOpenRequested", fields: ["input": "pointer"])
-            onActivate(event.modifierFlags.contains(.option))
+            onActivate(optionPressed)
+        } else if !isExpanded || isInExpansionHeader(pt) {
+            onToggleExpansion?()
         }
     }
 
     override public func scrollWheel(with event: NSEvent) {
-        guard event.momentumPhase.isEmpty, !event.phase.isEmpty else {
+        // At a scroll limit AppKit may send the event back up the responder chain.
+        guard !forwardingListScroll else { return }
+        if !event.momentumPhase.isEmpty {
+            if scrollAxis == .vertical {
+                forwardToScrollList(event)
+            }
+            if event.momentumPhase.contains(.ended) || event.momentumPhase.contains(.cancelled) {
+                resetScrollGesture()
+            }
+        } else if !event.phase.isEmpty {
+            trackSwipe(phase: event.phase, dx: event.scrollingDeltaX, dy: event.scrollingDeltaY, event: event)
+        } else if abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX),
+                  let list = messageList(at: convert(event.locationInWindow, from: nil)) {
+            forwardScroll(event, to: list)
+        } else {
             super.scrollWheel(with: event)
-            return
         }
-        trackSwipe(phase: event.phase, dx: event.scrollingDeltaX, dy: event.scrollingDeltaY)
     }
 
-    func trackSwipe(phase: NSEvent.Phase, dx: CGFloat, dy: CGFloat) {
+    func trackSwipe(phase: NSEvent.Phase, dx: CGFloat, dy: CGFloat, event: NSEvent? = nil) {
         guard pressOrigin == nil else { return }
         if phase.contains(.began) {
+            resetScrollGesture()
             scrollOffset = .zero
-            verticalGesture = false
+            if let event {
+                scrollList = messageList(at: convert(event.locationInWindow, from: nil))
+            }
         }
         guard var offset = scrollOffset else { return }
         if phase.contains(.cancelled) {
-            scrollOffset = nil
-            resetDragVisual(animated: true)
+            if scrollAxis == .vertical, let event { forwardToScrollList(event) }
+            if scrollAxis == .horizontal { resetDragVisual(animated: true) }
+            resetScrollGesture()
             return
         }
-        offset.x += dx
-        offset.y += dy
-        scrollOffset = offset
-        if abs(offset.y) >= 8 && abs(offset.y) >= abs(offset.x) {
-            verticalGesture = true
+
+        if scrollAxis == nil {
+            if dx != 0 || dy != 0 {
+                scrollAxis = abs(dy) >= abs(dx) ? .vertical : .horizontal
+                if scrollAxis == .vertical, let start = scrollStartEvent {
+                    forwardToScrollList(start)
+                }
+                scrollStartEvent = nil
+            } else if phase.contains(.began), scrollList != nil {
+                // While the axis is unknown, retain the native scroll's zero-delta start.
+                scrollStartEvent = event
+            }
+        }
+
+        switch scrollAxis {
+        case .vertical:
+            if let event { forwardToScrollList(event) }
+        case .horizontal:
+            offset.x += dx
+            offset.y += dy
+            scrollOffset = offset
+            if phase.contains(.ended) {
+                finishSwipe(offset.x, offset.y, vertical: false)
+            } else {
+                updateSwipe(offset.x, offset.y, vertical: false)
+            }
+        case nil:
+            break
         }
         if phase.contains(.ended) {
             scrollOffset = nil
-            finishSwipe(offset.x, offset.y)
-        } else {
-            updateSwipe(offset.x, offset.y)
+            scrollStartEvent = nil
+            // Keep the chosen axis and list for any following momentum events.
         }
     }
 
-    private func updateSwipe(_ dx: CGFloat, _ dy: CGFloat) {
-        applyDragVisual(deltaX: !verticalGesture && abs(dx) > abs(dy) ? dx : 0)
+    private func resetScrollGesture() {
+        scrollAxis = nil
+        scrollOffset = nil
+        scrollStartEvent = nil
+        scrollList = nil
     }
 
-    private func finishSwipe(_ dx: CGFloat, _ dy: CGFloat) {
-        guard !verticalGesture, abs(dx) > abs(dy), abs(dx) >= 64 else {
+    private func forwardToScrollList(_ event: NSEvent) {
+        guard let list = scrollList, list === visibleMessageList else { return }
+        forwardScroll(event, to: list)
+    }
+
+    private func forwardScroll(_ event: NSEvent, to list: BannerMessageListView) {
+        forwardingListScroll = true
+        defer { forwardingListScroll = false }
+        list.scrollVertically(with: event)
+    }
+
+    private func updateSwipe(_ dx: CGFloat, _ dy: CGFloat, vertical: Bool) {
+        applyDragVisual(deltaX: !vertical && abs(dx) > abs(dy) ? dx : 0)
+    }
+
+    private func finishSwipe(_ dx: CGFloat, _ dy: CGFloat, vertical: Bool) {
+        guard !vertical, abs(dx) > abs(dy), abs(dx) >= 64 else {
             resetDragVisual(animated: true)
             return
         }
@@ -294,12 +387,31 @@ public final class BannerCardView: AccessibleCardContainerView {
         }
     }
 
-    private func isEventInSubview(_ pt: NSPoint) -> Bool {
-        for btn in actionButtons where !btn.isHidden {
+    private var visibleMessageList: BannerMessageListView? {
+        guard isExpanded, let messageList, !messageList.isHiddenOrHasHiddenAncestor else { return nil }
+        return messageList
+    }
+
+    private func messageList(at point: NSPoint) -> BannerMessageListView? {
+        guard let list = visibleMessageList, list.bounds.contains(list.convert(point, from: self)) else { return nil }
+        return list
+    }
+
+    private func isInExpansionHeader(_ point: NSPoint) -> Bool {
+        guard let header = expansionHeader, !header.isHiddenOrHasHiddenAncestor else { return false }
+        return point.y >= convert(header.bounds, from: header).minY
+    }
+
+    private func isEventInSubview(_ pt: NSPoint, hit: NSView? = nil) -> Bool {
+        if let hit, let scroller = visibleMessageList?.verticalScroller,
+           hit === scroller || hit.isDescendant(of: scroller) {
+            return true
+        }
+        for btn in actionButtons where !btn.isHiddenOrHasHiddenAncestor {
             let btnRect = convert(btn.bounds, from: btn)
             if btnRect.contains(pt) { return true }
         }
-        for box in attachmentBoxes where !box.isHidden {
+        for box in attachmentBoxes where !box.isHiddenOrHasHiddenAncestor {
             let boxRect = convert(box.bounds, from: box)
             if boxRect.contains(pt) { return true }
         }

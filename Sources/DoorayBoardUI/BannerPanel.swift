@@ -94,6 +94,76 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var isClosing = false
     var awaitingPresentation = false
     private(set) var navigating = false
+    private(set) var isExpanded = false
+    private(set) var isSpaceHidden = false
+    private var compact = false
+    private var expansionLimit: CGFloat = 480
+    private weak var textColumn: NSStackView?
+    private weak var expansionColumn: NSStackView?
+    private var listHeight: NSLayoutConstraint?
+    private var messageList: BannerMessageListView?
+    private var footer: NSStackView?
+    private var linkButton: PillActionButton?
+    private var chevron: NSImageView?
+    private var layersBehind: [NSView] = []
+    var onToggleExpansionRequested: ((BannerPanel) -> Void)?
+    var isMenuTracking: Bool { isContextMenuOpen }
+    var canExpand: Bool { !isClosing && !settings.privacyModeEnabled && coalescedMessageCount > 1 }
+    private var stackInset: CGFloat { canExpand && !isExpanded && !compact ? 8 : 0 }
+    private var expandedChrome: CGFloat {
+        Self.textTopInset + Self.textBottomInset + 2 * Self.textStackSpacing
+            + ceil(persistentHeaderRow?.fittingSize.height ?? 24) + ceil(footer?.fittingSize.height ?? 26)
+    }
+    var expansionMinimumHeight: CGFloat { expandedChrome + 96 }
+
+    func setExpanded(_ expanded: Bool, maxHeight: CGFloat) {
+        let next = expanded && canExpand
+        let changed = next != isExpanded
+        guard changed || (next && expansionLimit != maxHeight) else { return }
+        expansionLimit = maxHeight
+        isExpanded = next
+        if changed { syncPauseState() }
+        render(applyFrame: onToggleExpansionRequested == nil)
+        if changed && !settings.privacyModeEnabled { animateInPlaceUpdate(duration: 0.18) }
+    }
+
+    func setCompact(_ value: Bool) {
+        guard compact != value else { return }
+        compact = value
+        render(applyFrame: false)
+    }
+
+    func setSpaceHidden(_ hidden: Bool) {
+        guard isSpaceHidden != hidden else { return }
+        isSpaceHidden = hidden
+        syncPauseState()
+        if hidden {
+            releasePreview()
+        } else {
+            render(applyFrame: false)
+        }
+    }
+
+    private func releasePreview() {
+        persistentMediaPreview?.animates = false
+        persistentMediaPreview?.update(data: nil, maxSize: Self.mediaMaxSize)
+    }
+
+    private func toggleExpansion() {
+        guard canExpand else { return }
+        if let onToggleExpansionRequested { onToggleExpansionRequested(self) }
+        else { setExpanded(!isExpanded, maxHeight: 480 * max(1, CGFloat(settings.fontScaleMultiplier))) }
+    }
+
+    private func clearExpansion() {
+        isExpanded = false
+        messageList?.clear()
+        messageList?.isHidden = true
+        listHeight?.isActive = false
+        footer?.isHidden = true
+        persistentCardView?.messageList = nil
+        persistentCardView?.isExpanded = false
+    }
 
     var navigationButton: PillActionButton? {
         guard isVisible, let button = persistentCloseButton, button.isEnabled else { return nil }
@@ -123,8 +193,14 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     func showNavigationEnd(onFinish: @escaping () -> Void) {
         guard let button = persistentCloseButton, let card = persistentCardView else { return }
         // Reparenting the button invalidates the VoiceOver cursor even in the same panel.
+        let wasExpanded = isExpanded
         groupedNotifications.removeAll()
         displayMessages.removeAll()
+        clearExpansion()
+        card.onToggleExpansion = nil
+        card.messageCount = 0
+        chevron?.isHidden = true
+        layersBehind.forEach { $0.isHidden = true }
         isClosing = true
         cancelTimer()
         persistentContentHost?.layer?.removeAllAnimations()
@@ -152,6 +228,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         card.onActivate = nil
         card.onDismiss = onFinish
         card.accessibilitySummary = message
+        if wasExpanded {
+            cardSize.height = measuredCardHeight()
+            persistentSurfaceContainer?.frame = NSRect(origin: .zero, size: cardSize)
+        }
         card.layoutSubtreeIfNeeded()
         NSAccessibility.post(element: button, notification: .titleChanged)
         NSAccessibility.post(element: self, notification: .announcementRequested, userInfo: [
@@ -308,7 +388,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     public func ensureAlwaysOnTop() {
-        guard !isClosing, !awaitingPresentation else { return }
+        guard !isClosing, !awaitingPresentation, !isSpaceHidden else { return }
         let targetLevel = Self.alwaysOnTopLevel
         if level != targetLevel {
             level = targetLevel
@@ -318,7 +398,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
     public func updateSettings(_ newSettings: SettingsSnapshot, updateFrameImmediately: Bool = true) {
         let previousDuration = self.settings.toastDuration
-        if !isHovered, let started = dismissStartedAt, totalDismissDuration > 0 {
+        if !dismissPaused, let started = dismissStartedAt, totalDismissDuration > 0 {
             let elapsed = max(0, nowProvider().timeIntervalSince(started))
             let nextRemaining = max(0.25, remainingDismissDuration - elapsed)
             remainingDismissDuration = nextRemaining
@@ -329,7 +409,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         render(applyFrame: updateFrameImmediately)
         if abs(previousDuration - newSettings.toastDuration) > 0.001 || totalDismissDuration <= 0 {
             scheduleDismiss(after: newSettings.toastDuration)
-        } else if isHovered || isClosing {
+        } else if dismissPaused {
             updateProgressBarForState(duration: totalDismissDuration, pausedOrDisabled: true)
         } else {
             let resumeDur = max(0.25, remainingDismissDuration)
@@ -386,7 +466,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     /// Adds a newer message of the same conversation and shows it in place of the previous one.
-    public func coalesce(_ notification: DoorayNotification, settings: SettingsSnapshot? = nil) {
+    public func coalesce(_ notification: DoorayNotification, settings: SettingsSnapshot? = nil, applyFrame: Bool = true) {
         if let settings {
             self.settings = settings
             self.sharingType = settings.hideFromScreenSharing ? .none : .readOnly
@@ -398,35 +478,42 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             groupedNotifications.append(notification)
         }
         rebuildDisplayMessages()
-        render(applyFrame: true)
+        render(applyFrame: applyFrame)
         if coalescedMessageCount != previousCount {
             animateInPlaceUpdate()
         }
     }
 
     /// Drops one coalesced notification; returns false when none remain and the banner should close.
-    public func removeNotification(id: UUID) -> Bool {
+    public func removeNotification(id: UUID, applyFrame: Bool = true) -> Bool {
         guard let idx = groupedNotifications.firstIndex(where: { $0.id == id }) else { return true }
         groupedNotifications.remove(at: idx)
         rebuildDisplayMessages()
-        guard !groupedNotifications.isEmpty else { return false }
-        render(applyFrame: true)
+        guard !groupedNotifications.isEmpty else {
+            if !navigating { clearExpansion() }
+            return false
+        }
+        render(applyFrame: applyFrame)
         return true
     }
 
-    private func animateInPlaceUpdate() {
+    private func animateInPlaceUpdate(duration: Double = 0.2) {
         guard !MotionPolicy.shouldReduceMotion(input: motionInputProvider()) else { return }
         persistentContentHost?.wantsLayer = true
         guard let layer = persistentContentHost?.layer else { return }
         let fade = CATransition()
         fade.type = .fade
-        fade.duration = 0.2
+        fade.duration = duration
         fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
         layer.add(fade, forKey: "coalesceFade")
         coalesceAnimationCountForTesting += 1
     }
 
     private func render(applyFrame: Bool) {
+        if isExpanded && !canExpand {
+            clearExpansion()
+            syncPauseState()
+        }
         copyFeedbackWorkItem.cancel()
         var displayed = groupedNotifications[groupedNotifications.count - 1]
         displayed.priority = groupedNotifications.map(\.priority).min() ?? displayed.priority
@@ -448,7 +535,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             setFrame(updatedFrame, display: true)
         }
 
-        if !hoverPinnedForTesting {
+        if applyFrame && !hoverPinnedForTesting {
             let insideUpdated = updatedFrame.contains(NSEvent.mouseLocation)
             if isHovered != insideUpdated {
                 handleHoverChanged(insideUpdated)
@@ -464,8 +551,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         remainingDismissDuration = max(0, duration)
         pausedProgressFraction = duration > 0 ? 1.0 : 0.0
         dismissStartedAt = nil
-        guard duration > 0, !isHovered, !isClosing else {
-            updateProgressBarForState(duration: duration, pausedOrDisabled: duration <= 0 || isHovered || isClosing)
+        guard duration > 0, !dismissPaused else {
+            updateProgressBarForState(duration: duration, pausedOrDisabled: true)
             return
         }
         startResumedDismiss(after: duration, fromFraction: 1.0)
@@ -473,7 +560,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
     private func startResumedDismiss(after duration: Double, fromFraction: Double) {
         dismissTimer.invalidate()
-        guard duration > 0, !isHovered, !isClosing else {
+        guard duration > 0, !dismissPaused else {
             updateProgressBarForState(duration: totalDismissDuration, pausedOrDisabled: true)
             return
         }
@@ -567,6 +654,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     public func markClosing() {
+        clearExpansion()
+        persistentMediaPreview?.animates = false
         isClosing = true
         persistentCloseButton?.isEnabled = false
         ignoresMouseEvents = true
@@ -581,6 +670,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     override public func close() {
+        clearExpansion()
+        releasePreview()
         cancelTimer()
         super.close()
     }
@@ -650,6 +741,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             self.onSnoozeRequested?(self)
         } : nil
         let messageCount = coalescedMessageCount
+        cardView.messageCount = messageCount
+        cardView.isExpanded = isExpanded
+        cardView.onToggleExpansion = canExpand ? { [weak self] in self?.toggleExpansion() } : nil
         cardView.accessibilitySummary = messageCount > 1
             ? "\(viewState.accessibilityLabel), 새 메시지 \(messageCount)건"
             : viewState.accessibilityLabel
@@ -843,7 +937,13 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             countBox.setAccessibilityElement(false)
             countLbl.setAccessibilityElement(false)
 
-            let headerRow = NSStackView(views: [badgeBox, threadBadgeBox, titleLabel, countBox, timeLabel, bannerCopyButton, bannerSnoozeButton, closeButton])
+            let arrow = NSImageView()
+            arrow.setAccessibilityElement(false)
+            arrow.imageScaling = .scaleProportionallyDown
+            arrow.widthAnchor.constraint(equalToConstant: 12).isActive = true
+            chevron = arrow
+            let headerRow = NSStackView(views: [badgeBox, threadBadgeBox, titleLabel, countBox, arrow, timeLabel, bannerCopyButton, bannerSnoozeButton, closeButton])
+            cardView.expansionHeader = headerRow
             headerRow.orientation = .horizontal
             headerRow.alignment = .centerY
             headerRow.distribution = .fill
@@ -913,6 +1013,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             mediaPreview.setContentCompressionResistancePriority(.required, for: .vertical)
 
             let textStack = NSStackView(views: [headerRow, subtitleLabel, bodyLabel, mediaPreview, attBox])
+            textColumn = textStack
             textStack.translatesAutoresizingMaskIntoConstraints = false
             textStack.orientation = .vertical
             textStack.alignment = .leading
@@ -1000,6 +1101,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             }
         }
 
+        chevron?.isHidden = !canExpand
+        chevron?.image = canExpand ? NSImage(systemSymbolName: isExpanded ? "chevron.up" : "chevron.down", accessibilityDescription: nil) : nil
+        persistentHeaderRow?.spacing = canExpand ? 3 : 6
         let threadParts = notification.threadComponents
         if let titleLabel = persistentTitleLabel {
             titleLabel.stringValue = ChannelTitleMatcher.displayTitle(
@@ -1100,13 +1204,14 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
 
         persistentMediaPreview?.update(
-            data: privacyMasked ? nil : notification.attachment?.previewData,
+            data: privacyMasked || isExpanded || compact ? nil : notification.attachment?.previewData,
             maxSize: Self.mediaMaxSize
         )
-        persistentMediaPreview?.animates = !privacyMasked && !MotionPolicy.shouldReduceMotion(input: motionInput)
+        persistentMediaPreview?.animates = persistentMediaPreview?.image != nil && !MotionPolicy.shouldReduceMotion(input: motionInput)
         let visibleBody = persistentMediaPreview?.image == nil ? notification.cleanBody : ""
         let hasBannerBody = !visibleBody.isEmpty || !(notification.sender ?? "").isEmpty
         if let bodyLabel = persistentBodyLabel {
+            bodyLabel.maximumNumberOfLines = compact ? 1 : 3
             if privacyMasked {
                 bodyLabel.isHidden = false
                 bodyLabel.attributedStringValue = NSAttributedString(
@@ -1202,6 +1307,33 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             }
         }
 
+        if privacyMasked {
+            persistentAttTitleLabel?.stringValue = ""
+            persistentAttTextLabel?.stringValue = ""
+        }
+        if isExpanded || compact {
+            persistentSubtitleLabel?.isHidden = true
+            persistentAttBox?.isHidden = true
+            cardView.attachmentBoxes.removeAll()
+            if isExpanded { persistentBodyLabel?.isHidden = true }
+        }
+        if isExpanded, let textColumn, expansionColumn !== textColumn {
+            installExpansion(in: textColumn, card: cardView)
+        }
+        if isExpanded, let list = messageList, let footer {
+            cardView.messageList = list
+            list.update(messages: displayMessages, width: Self.textColumnWidth, fontScale: mult,
+                        calendar: calendar, mentionBuilder: mentionBuilder,
+                        reduceMotion: MotionPolicy.shouldReduceMotion(input: motionInput))
+            listHeight?.isActive = true
+            list.isHidden = false
+            linkButton?.isHidden = notification.attachment?.validLinkURL == nil
+            footer.isHidden = false
+            cardView.actionButtons.append(contentsOf: footer.arrangedSubviews.filter { !$0.isHidden })
+        } else {
+            clearExpansion()
+        }
+
         if let pTrack = progressTrackView, let pFill = progressFillView {
             pTrack.isHidden = (settings.toastDuration <= 0)
             let fillColor: NSColor
@@ -1214,13 +1346,62 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
 
         cardSize = NSSize(width: Self.cardWidth, height: measuredCardHeight())
+        // Reserve the natural height so restoring a hidden sibling never displaces the list.
+        if isSpaceHidden { releasePreview() }
         let measuredRect = NSRect(origin: .zero, size: cardSize)
         cardView.frame = measuredRect
-        container.frame = measuredRect
+        container.frame = NSRect(x: 0, y: stackInset, width: cardSize.width, height: cardSize.height - stackInset)
+        if stackInset > 0 && layersBehind.isEmpty {
+            for _ in 0..<2 {
+                let layer = NSView()
+                layer.setAccessibilityElement(false)
+                layer.wantsLayer = true
+                layer.layer?.cornerRadius = 14
+                cardView.addSubview(layer, positioned: .below, relativeTo: container)
+                layersBehind.append(layer)
+            }
+        }
+        for (index, layer) in layersBehind.enumerated() {
+            layer.isHidden = stackInset == 0
+            let offset = CGFloat(2 - index) * 4
+            layer.frame = NSRect(x: offset, y: stackInset - offset, width: cardSize.width - 2 * offset, height: 34)
+            layer.layer?.backgroundColor = NSColor(white: index == 0 ? 0.20 : 0.28, alpha: motionInput.reduceTransparency ? 1 : 0.85).cgColor
+            layer.layer?.borderWidth = motionInput.increaseContrast ? 1.5 : 0.5
+            layer.layer?.borderColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.8 : 0.32).cgColor
+        }
 
         if self.contentView !== cardView {
             self.contentView = cardView
         }
+    }
+
+    private func installExpansion(in stack: NSStackView, card: BannerCardView) {
+        expansionColumn = stack
+        let list = messageList ?? BannerMessageListView(frame: .zero)
+        list.card = card
+        list.isHidden = false
+        messageList = list
+        list.removeFromSuperview()
+        stack.addArrangedSubview(list)
+        listHeight?.isActive = false
+        listHeight = list.heightAnchor.constraint(equalToConstant: 96)
+        list.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+        let collapse = PillActionButton(title: "접기", leadingSymbol: "chevron.up", toolTip: "메시지 접기") { [weak self] in
+            self?.toggleExpansion()
+        }
+        let open = PillActionButton(title: "대화방 열기", trailingSymbol: "arrow.up.right", toolTip: "대화방 열기") { [weak card] in
+            card?.onActivate?(false)
+        }
+        let link = PillActionButton(leadingSymbol: "link", toolTip: "첨부 링크 열기") { [weak self] in
+            guard let self, self.isExpanded, let url = self.notification.attachment?.validLinkURL else { return }
+            self.onOpenAttachmentLinkRequested?(self, url)
+        }
+        linkButton = link
+        let actions = NSStackView(views: [collapse, open, link])
+        actions.detachesHiddenViews = true
+        footer = actions
+        stack.addArrangedSubview(actions)
     }
 
     /// Dooray thread titles carry the root message, often multi-line; header labels must stay one line or
@@ -1259,6 +1440,13 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
     /// Height from the configured views' own line metrics, so the window never needs to grow to fit them.
     private func measuredCardHeight() -> CGFloat {
+        if isExpanded, let list = messageList {
+            let chrome = expandedChrome
+            let limit = min(expansionLimit, 480 * max(1, CGFloat(settings.fontScaleMultiplier)))
+            let viewport = max(0, min(limit - chrome, max(96, ceil(list.contentHeight))))
+            listHeight?.constant = viewport
+            return chrome + viewport
+        }
         var rows: [CGFloat] = []
         if let headerRow = persistentHeaderRow {
             rows.append(headerRow.fittingSize.height)
@@ -1282,7 +1470,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         let stackHeight = rows.reduce(0) { $0 + ceil($1) } + Self.textStackSpacing * CGFloat(max(0, rows.count - 1))
         let contentHeight = Self.textTopInset + stackHeight + Self.textBottomInset
         let scaledMax = ceil(Self.maxCardHeight * max(1.0, CGFloat(settings.fontScaleMultiplier)))
-        return min(max(contentHeight, Self.minCardHeight), scaledMax)
+        return min(max(contentHeight, Self.minCardHeight), scaledMax) + stackInset
     }
 
     private func copyNotificationPayload() {
@@ -1335,7 +1523,15 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             return
         }
         isHovered = hovered
-        if hovered {
+        syncPauseState()
+    }
+
+    private var dismissPaused: Bool {
+        isHovered || isContextMenuOpen || navigating || isExpanded || isSpaceHidden || isClosing || awaitingPresentation
+    }
+
+    private func syncPauseState() {
+        if dismissPaused {
             if let started = dismissStartedAt, totalDismissDuration > 0 {
                 let elapsed = max(0, nowProvider().timeIntervalSince(started))
                 let nextRemaining = max(0.25, remainingDismissDuration - elapsed)
