@@ -231,7 +231,8 @@ extension BoardEngine {
                     effects.append(.renderBoard(_snapshot))
                 } else if settings.displayMode != .dedicatedBoard, !_snapshot.isScreenLocked,
                           bannerNotifications.contains(where: { $0.id == notificationId }) {
-                    effects.append(attachment.previewData == nil ? .showBanner(updatedMsg) : .updateBanner(updatedMsg))
+                    if attachment.previewData == nil { appendBannerPresentationLocked(updatedMsg, to: &effects) }
+                    else { effects.append(.updateBanner(updatedMsg)) }
                 }
                 if upgradedToMention {
                     effects.append(.notifyPromotedToMention)
@@ -317,7 +318,8 @@ extension BoardEngine {
                 effects.append(.notifyActiveCountChanged(visibleCountLocked))
             }
             if !_snapshot.isScreenLocked {
-                effects.append(attachment.previewData == nil ? .showBanner(updated) : .updateBanner(updated))
+                if attachment.previewData == nil { appendBannerPresentationLocked(updated, to: &effects) }
+                else { effects.append(.updateBanner(updated)) }
             }
             if upgradedToMention {
                 effects.append(.notifyPromotedToMention)
@@ -333,7 +335,7 @@ extension BoardEngine {
             if mentionsUser {
                 pending.attachment = attachment
                 pending.priority = .mention
-                var effects = showBatchLocked([pending], bypassFilter: false, recordInRecentHistory: true)
+                var effects = showBatchLocked([pending], bypassFilter: false, origin: .enrichment)
                 let accepted = _snapshot.cards.contains(where: { card in
                     card.messages.contains(where: { $0.id == pending.id })
                 }) || bannerNotifications.contains(where: { $0.id == pending.id })

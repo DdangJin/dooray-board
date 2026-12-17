@@ -274,7 +274,7 @@ extension BoardEngine {
         } else if matchedID != nil, let recent {
             logDecisionLocked("app", "deliveryHistoryMerged", item: _snapshot.recentNotifications[recent], reason: "explicitCorrelation")
         }
-        return matched
+        return matched || (_snapshot.isBannerStackHidden && recent != nil)
     }
 
     func recordRecentNotificationLocked(_ notification: DoorayNotification, batch: [DoorayNotification], insertAtFront: Bool) {
@@ -652,6 +652,10 @@ extension BoardEngine {
             }
         }
         return true
+    }
+
+    func appendBannerPresentationLocked(_ item: DoorayNotification, to effects: inout [BoardEffect]) {
+        if !_snapshot.isBannerStackHidden { effects.append(.showBanner(item)) }
     }
 
     func upsertBannerLocked(_ notification: DoorayNotification) {

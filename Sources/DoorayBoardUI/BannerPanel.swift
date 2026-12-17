@@ -239,6 +239,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         displayMessages.removeAll()
         clearExpansion()
         card.onToggleExpansion = nil
+        onHideBannerStackRequested = nil
         card.messageCount = 0
         chevron?.isHidden = true
         layersBehind.forEach { $0.isHidden = true }
@@ -356,6 +357,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         handleHoverChanged(hovered)
     }
 
+    var onHideBannerStackRequested: (() -> Void)? {
+        didSet { persistentCardView?.onHideBannerStack = isClosing ? nil : onHideBannerStackRequested }
+    }
     public var onDismissRequested: ((BannerPanel) -> Void)?
     public var onActivateRequested: ((BannerPanel, Bool) -> Void)?
     public var onOpenAttachmentLinkRequested: ((BannerPanel, URL) -> Void)?
@@ -699,6 +703,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     public func markClosing() {
+        onHideBannerStackRequested = nil
         clearExpansion()
         persistentMediaPreview?.animates = false
         isClosing = true
@@ -715,6 +720,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     override public func close() {
+        onHideBannerStackRequested = nil
         clearExpansion()
         releasePreview()
         cancelTimer()
@@ -789,6 +795,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         } : nil
         let messageCount = coalescedMessageCount
         cardView.messageCount = messageCount
+        cardView.onHideBannerStack = isClosing ? nil : onHideBannerStackRequested
         cardView.isExpanded = isExpanded
         cardView.onToggleExpansion = canExpand ? { [weak self] in self?.toggleExpansion() } : nil
         cardView.accessibilitySummary = messageCount > 1

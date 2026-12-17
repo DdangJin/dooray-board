@@ -94,6 +94,7 @@ public final class AppSessionCoordinator {
             }
         }
 
+        overlayCoordinator.onHideBannerStack = { [weak self] in self?.setBannerStackHidden(true) }
         overlayCoordinator.onBannerDismissed = { [weak self] notif in
             guard let self else { return }
             self.applyEffects(self.engine.dismissBanner(notificationId: notif.id))
@@ -729,6 +730,11 @@ public final class AppSessionCoordinator {
 
     public func dismissVisible() {
         applyEffects(engine.dismissVisible())
+    }
+
+    public func setBannerStackHidden(_ hidden: Bool) {
+        applyEffects(engine.setBannerStackHidden(hidden))
+        onStatusIconNeedsUpdate?()
     }
 
     public func toggleHideBoard() {

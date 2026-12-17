@@ -122,6 +122,77 @@ struct BoardEngineTests {
         )
     }
 
+    private func presented(_ effects: [BoardEffect]) -> [UUID] {
+        effects.compactMap { if case let .showBanner(item) = $0 { return item.id }; return nil }
+    }
+
+    @Test func hiddenStackOnlyRevealsSurvivingDeliveries() {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let e = h.engine
+        func note(_ id: Int64, room: String? = nil, test: Bool = false) -> DoorayNotification {
+            makeNotif(recId: id, title: room ?? "Room \(id)", body: "예시: 알림 \(id)", deliveredDate: h.clock.now(),
+                      isTest: test, channelId: room ?? String(id))
+        }
+        #expect(e.setBannerStackHidden(true).isEmpty)
+        let a = note(1), b = note(2)
+        e.showBatch([a, b])
+        let before = e.snapshot
+        #expect(e.setBannerStackHidden(true) == [.dismissAllBanners])
+        #expect(e.setBannerStackHidden(true).isEmpty)
+        #expect(e.visibleCount == 2)
+        #expect(e.snapshot.dailyHandledCount == before.dailyHandledCount)
+        #expect(e.snapshot.recentNotifications == before.recentNotifications)
+        e.markChannelRead(channelId: "1", knownTitles: [])
+        #expect(presented(e.show(a)).isEmpty)
+        #expect(presented(e.show(b)).isEmpty)
+        let attachment = NotificationAttachment(title: "문서", text: nil, titleLink: nil, colorHex: nil)
+        #expect(presented(e.applyAttachment(notificationId: b.id, attachment: attachment).effects).isEmpty)
+        #expect(e.snapshot.isBannerStackHidden)
+        let same = note(3, room: "2")
+        #expect(presented(e.show(same)) == [b.id, same.id])
+        #expect(!e.snapshot.isBannerStackHidden)
+        #expect(e.setBannerStackHidden(false).isEmpty)
+        e.setBannerStackHidden(true)
+        let batch = (4...9).map { note(Int64($0)) }
+        #expect(presented(e.showBatch(batch)) == batch.suffix(4).map(\.id))
+        e.setBannerStackHidden(true)
+        #expect(presented(e.show(note(10, test: true), bypassFilter: true)).isEmpty)
+        #expect(e.snapshot.isBannerStackHidden)
+        e.dismissVisible()
+        #expect(!e.snapshot.isBannerStackHidden)
+    }
+
+    @Test(arguments: ["manual", "read", "lock", "mode", "clear", "replay", "wake"])
+    func hiddenStackTransitions(action: String) {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let e = h.engine
+        let a = makeNotif(recId: 1, title: "A", body: "확인", deliveredDate: h.clock.now(), channelId: "1")
+        let b = makeNotif(recId: 2, title: "B", body: "안내", deliveredDate: h.clock.now(), channelId: "2")
+        e.showBatch([a, b])
+        if action == "wake" { e.snoozeCard(cardId: a.id, duration: 60) }
+        e.setBannerStackHidden(true)
+        switch action {
+        case "lock": e.setScreenLocked(true)
+        case "mode":
+            e.setDisplayMode(.dedicatedBoard)
+            #expect(e.snapshot.cards.count == 2)
+            #expect(e.setBannerStackHidden(true).isEmpty)
+        case "clear": e.dismissAll()
+        case "read":
+            e.markAllRead()
+            #expect(e.setBannerStackHidden(false).isEmpty)
+        case "replay":
+            e.markChannelRead(channelId: "1", knownTitles: [])
+            #expect(presented(e.replayNotification(id: a.id)).count == 2)
+        case "wake":
+            let snoozedID = e.snapshot.snoozedCards[0].card.id
+            #expect(presented(e.wakeSnoozedCard(cardId: snoozedID)).isEmpty)
+            #expect(presented(e.setBannerStackHidden(false)) == [b.id, a.id])
+        default: #expect(presented(e.setBannerStackHidden(false)) == [a.id, b.id])
+        }
+        #expect(!e.snapshot.isBannerStackHidden)
+    }
+
     @Test func wrappedThreadTextIsStrictAndSingleLayer() {
         let raw = #"{"type":0,"text":"검토: 완료"}"#
         #expect(MessageParser.threadText(fromOSBody: "예시: " + raw) == "검토: 완료")

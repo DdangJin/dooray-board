@@ -1,6 +1,6 @@
 import AppKit
 import DoorayBoardCore
-import DoorayBoardUI
+@testable import DoorayBoardUI
 import XCTest
 
 @MainActor
@@ -133,6 +133,168 @@ final class IntegrationWiringTests: XCTestCase {
         coordinator.apply(engine.markChannelRead(channelId: "1002", knownTitles: []))
         XCTAssertEqual(engine.snapshot.cards.count, 1)
         XCTAssertTrue(engine.snapshot.dismissedHistory.isEmpty)
+    }
+
+    func testHiddenBannerStackRestoresOnlyUnreadBannersOnNewDelivery() throws {
+        let now = Date(timeIntervalSince1970: 1_796_173_200)
+        let clock = FixedClock(now)
+        let calendar = FixedCalendar()
+        let settings = MemorySettings(SettingsSnapshot(
+            displayMode: .banner, filterMode: .priorityAll, toastDuration: 60,
+            playSoundOnHighPriority: true, enableOnDeviceSummary: false
+        ))
+        let engine = BoardEngine(clock: clock, calendar: calendar,
+                                 settingsStore: settings, scheduler: InlineScheduler())
+        let frame = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let display = DisplayDescriptor(displayId: 1, name: "Test", frame: frame, visibleFrame: frame, isPrimary: true)
+        var sounds = 0
+        let overlay = OverlayCoordinator(
+            displaysProvider: { [display] }, settingsProvider: { settings.load() },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            nowProvider: { clock.now() }, calendar: calendar.calendar,
+            onPlayHighPrioritySound: { sounds += 1 }
+        )
+        defer { overlay.stop() }
+
+        var hideEffects: [BoardEffect] = []
+        overlay.onHideBannerStack = { [weak overlay] in
+            hideEffects = engine.setBannerStackHidden(true)
+            overlay?.apply(hideEffects)
+        }
+        overlay.onBannerDismissed = { [weak overlay] note in
+            overlay?.apply(engine.dismissBanner(notificationId: note.id))
+        }
+
+        func note(_ id: Int64, room: String, _ body: String, priority: PriorityTier = .dm) -> DoorayNotification {
+            DoorayNotification(recId: id, title: "Room \(room)", subtitle: nil, body: body,
+                               cleanBody: body, priority: priority, deliveredDate: clock.now(),
+                               isTest: false, channelId: room)
+        }
+        func shown(_ effects: [BoardEffect]) -> [UUID] {
+            effects.compactMap { if case .showBanner(let note) = $0 { return note.id }; return nil }
+        }
+        func enrichmentRequests(_ effects: [BoardEffect]) -> [UUID] {
+            effects.compactMap {
+                if case .requestAttachmentEnrichment(let note, _) = $0 { return note.id }
+                return nil
+            }
+        }
+        func applyWhileHidden(_ effects: [BoardEffect], file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertTrue(shown(effects).isEmpty, file: file, line: line)
+            overlay.apply(effects)
+            XCTAssertTrue(engine.snapshot.isBannerStackHidden, file: file, line: line)
+            XCTAssertEqual(overlay.activeBannerCount, 0, file: file, line: line)
+            XCTAssertEqual(sounds, 1, file: file, line: line)
+        }
+
+        let a = note(1, room: "101", "First message")
+        let nextA = note(2, room: "101", "Second message")
+        let b = note(3, room: "102", "[사진]", priority: .mention)
+        let initialEffects = engine.showBatch([a, nextA, b])
+        XCTAssertEqual(enrichmentRequests(initialEffects), [b.id])
+        overlay.apply(initialEffects)
+        XCTAssertEqual(overlay.activeBannerCount, 2)
+        XCTAssertEqual(sounds, 1)
+        let originalA = try XCTUnwrap(overlay.activeBannerPanelsForTesting.first { $0.containsNotification(id: a.id) })
+        let originalB = try XCTUnwrap(overlay.activeBannerPanelsForTesting.first { $0.containsNotification(id: b.id) })
+        let staleDismiss = try XCTUnwrap(originalB.onDismissRequested)
+        XCTAssertTrue(originalB.hasDismissTimerForTesting)
+        originalA.onToggleExpansionRequested?(originalA)
+        XCTAssertTrue(originalA.isExpanded)
+        let navigation = try XCTUnwrap(overlay.beginBannerNavigation())
+        let card = try XCTUnwrap(navigation.window?.contentView as? BannerCardView)
+        originalA.displaySummary(CardSummaryResult(text: "Two messages"))
+        XCTAssertNotNil(originalA.summaryResult)
+        let beforeHide = engine.snapshot
+        try XCTUnwrap(card.onHideBannerStack)()
+
+        XCTAssertEqual(hideEffects, [.dismissAllBanners])
+        XCTAssertTrue(engine.snapshot.isBannerStackHidden)
+        XCTAssertEqual(engine.snapshot.recentNotifications, beforeHide.recentNotifications)
+        XCTAssertEqual(engine.snapshot.dismissedHistory, beforeHide.dismissedHistory)
+        XCTAssertEqual(engine.snapshot.dailyHandledCount, beforeHide.dailyHandledCount)
+        XCTAssertEqual(engine.visibleCount, 2)
+        XCTAssertEqual(overlay.activeBannerCount, 0)
+        for panel in [originalA, originalB] {
+            XCTAssertFalse(panel.isVisible)
+            XCTAssertFalse(panel.navigating)
+            XCTAssertFalse(panel.hasDismissTimerForTesting)
+        }
+        XCTAssertFalse(originalA.isExpanded)
+        XCTAssertNil(originalA.summaryResult)
+        XCTAssertNil(card.onHideBannerStack)
+
+        applyWhileHidden(engine.markChannelRead(channelId: "101", knownTitles: []))
+        XCTAssertEqual(engine.visibleCount, 1)
+        let afterRead = engine.snapshot
+        XCTAssertEqual(afterRead.dailyHandledCount, beforeHide.dailyHandledCount + 2)
+
+        // A now exists only in history; B still exists in the hidden stack.
+        clock.current = now.addingTimeInterval(4)
+        let duplicateA = DoorayNotification(
+            recId: 0, title: a.title, subtitle: nil, body: a.body, cleanBody: a.cleanBody,
+            priority: .dm, deliveredDate: a.deliveredDate, isTest: false, channelId: a.channelId,
+            channelLogId: "201", channelSeq: 1
+        )
+        let duplicateEffects = engine.showBatch([duplicateA, b])
+        XCTAssertTrue(enrichmentRequests(duplicateEffects).isEmpty)
+        applyWhileHidden(duplicateEffects)
+        XCTAssertEqual(engine.snapshot.recentNotifications.map(\.id), afterRead.recentNotifications.map(\.id))
+        XCTAssertEqual(engine.snapshot.recentNotifications.first { $0.id == a.id }?.channelLogId, "201")
+        XCTAssertEqual(engine.visibleCount, 1)
+
+        let metadata = NotificationAttachment(title: "sample.png", text: nil, titleLink: nil, colorHex: nil)
+        let (metadataApplied, metadataEffects) = engine.applyAttachment(notificationId: b.id, attachment: metadata)
+        XCTAssertTrue(metadataApplied)
+        applyWhileHidden(metadataEffects)
+        let photo = NotificationAttachment(title: "sample.png", text: nil, titleLink: nil, colorHex: nil,
+                                           previewData: try XCTUnwrap(Data(base64Encoded: BannerMediaTests.photo)))
+        let (photoApplied, photoEffects) = engine.applyAttachment(notificationId: b.id, attachment: photo)
+        XCTAssertTrue(photoApplied)
+        applyWhileHidden(photoEffects)
+
+        settings.update { $0.filterMode = .dmAndMentionOnly }
+        applyWhileHidden(engine.applyFilterChanges())
+        XCTAssertEqual(engine.visibleCount, 1)
+        applyWhileHidden(engine.show(note(4, room: "104", "Filtered group message", priority: .group)))
+        settings.update { $0.isPaused = true }
+        let paused = note(5, room: "105", "Queued while paused")
+        applyWhileHidden(engine.show(paused))
+        XCTAssertEqual(engine.snapshot.pausedArrivalCount, 1)
+        settings.update { $0.isPaused = false }
+        overlay.refreshPauseState()
+        overlay.refreshAppearance()
+        XCTAssertTrue(engine.snapshot.isBannerStackHidden)
+        XCTAssertEqual(overlay.activeBannerCount, 0)
+
+        clock.current = now.addingTimeInterval(8)
+        let c = note(6, room: "106", "[스티커]")
+        let restoreEffects = engine.show(c)
+        let restoredIDs = shown(restoreEffects)
+        XCTAssertEqual(restoredIDs.count, 2)
+        XCTAssertEqual(Set(restoredIDs), [b.id, c.id])
+        XCTAssertEqual(enrichmentRequests(restoreEffects), [c.id])
+        XCTAssertTrue(restoreEffects.contains(.notifyActiveCountChanged(2)))
+        overlay.apply(restoreEffects)
+
+        XCTAssertFalse(engine.snapshot.isBannerStackHidden)
+        XCTAssertEqual(overlay.activeBannerCount, 2)
+        XCTAssertEqual(Set(overlay.activeBannerPanelsForTesting.map(\.notification.id)), [b.id, c.id])
+        let restoredB = try XCTUnwrap(overlay.activeBannerPanelsForTesting.first { $0.notification.id == b.id })
+        XCTAssertFalse(restoredB === originalB)
+        XCTAssertTrue(restoredB.hasDismissTimerForTesting)
+        XCTAssertEqual(restoredB.notification.attachment, photo)
+        XCTAssertEqual(sounds, 2)
+        let recentIDs = engine.snapshot.recentNotifications.map(\.id)
+        XCTAssertEqual(recentIDs.count, 5)
+        XCTAssertEqual(Set(recentIDs), [a.id, nextA.id, b.id, paused.id, c.id])
+        XCTAssertEqual(engine.snapshot.dismissedHistory, beforeHide.dismissedHistory)
+        XCTAssertEqual(engine.snapshot.dailyHandledCount, afterRead.dailyHandledCount)
+
+        staleDismiss(originalB)
+        XCTAssertTrue(overlay.activeBannerPanelsForTesting.contains { $0 === restoredB })
+        XCTAssertEqual(engine.visibleCount, 2)
+        XCTAssertEqual(engine.snapshot.dailyHandledCount, afterRead.dailyHandledCount)
     }
 
     func testWrappedThreadDeliveryMergesWhenOSArrivesFirst() throws {

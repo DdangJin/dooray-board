@@ -2036,6 +2036,270 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(panel.level, BannerPanel.alwaysOnTopLevel)
     }
 
+    func testHidingBannerStackCancelsPresentationAndRestoresOnlyLiveMessagesOnDelivery() async throws {
+        let logger = RecordingLogger()
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .banner,
+            targetDisplayName: "Offscreen Display",
+            targetDisplayId: 1,
+            toastDuration: 6,
+            playSoundOnHighPriority: true,
+            enableOnDeviceSummary: true
+        ), logger: logger)
+        h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+        h.summarizer.deferred = true
+        defer { h.overlay.stop() }
+
+        let read = bannerNote(101, "First room update", room: "1001")
+        var first = bannerNote(102, "Prepare the review notes", room: "1002")
+        first.priority = .mention
+        let second = bannerNote(103, "Review starts after lunch", room: "1002")
+        let third = bannerNote(104, "Bring the latest draft", room: "1002")
+        let photo = bannerNote(105, "[사진]", room: "1002")
+        let pendingGroup = [first, second, third, photo]
+        h.coordinator.handleWatcherEvent(.notifications([read] + pendingGroup))
+        let old = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.id == photo.id })
+        let card = try XCTUnwrap(old.contentView as? BannerCardView)
+        let staleDismiss = try XCTUnwrap(old.onDismissRequested)
+        let staleActivate = try XCTUnwrap(old.onActivateRequested)
+        let staleSummary = try XCTUnwrap(h.summarizer.replies.last)
+        let hide = try XCTUnwrap(card.onHideBannerStack)
+        let before = h.engine.snapshot
+        let recentBefore = h.coordinator.recentNotificationMenuItems()
+        let settingsBefore = h.settings.load()
+        let soundsBefore = h.workspace.soundCount
+        XCTAssertEqual(soundsBefore, 1)
+        XCTAssertTrue(h.overlay.activeBannerPanelsForTesting.allSatisfy(\.hasDismissTimerForTesting))
+
+        card.onToggleExpansion?()
+        XCTAssertTrue(old.isExpanded)
+        XCTAssertNotNil(h.overlay.beginBannerNavigation())
+        XCTAssertTrue(old.navigating)
+        var iconUpdates = 0
+        h.coordinator.onStatusIconNeedsUpdate = { iconUpdates += 1 }
+        hide()
+
+        XCTAssertGreaterThan(iconUpdates, 0)
+        XCTAssertTrue(h.engine.snapshot.isBannerStackHidden)
+        XCTAssertEqual(h.engine.visibleCount, 2)
+        XCTAssertEqual(h.overlay.activeBannerCount, 0)
+        XCTAssertFalse(old.isVisible)
+        XCTAssertFalse(old.isExpanded)
+        XCTAssertFalse(old.navigating)
+        XCTAssertFalse(old.hasDismissTimerForTesting)
+        XCTAssertNil(h.overlay.takeBannerFocusTarget(applicationActive: true))
+        XCTAssertTrue(h.summarizer.cancelled.contains(old.summaryCardID))
+        XCTAssertEqual(h.engine.snapshot.dailyHandledCount, before.dailyHandledCount)
+        XCTAssertEqual(h.engine.snapshot.dismissedHistory, before.dismissedHistory)
+        XCTAssertEqual(h.engine.snapshot.recentNotifications, before.recentNotifications)
+        XCTAssertEqual(h.coordinator.recentNotificationMenuItems().map(\.id), recentBefore.map(\.id))
+        XCTAssertEqual(h.coordinator.recentNotificationMenuItems().map(\.isCurrentlyVisible), recentBefore.map(\.isCurrentlyVisible))
+        XCTAssertEqual(h.settings.load(), settingsBefore)
+
+        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "1001", knownTitles: []))
+        XCTAssertEqual(h.engine.snapshot.dailyHandledCount, before.dailyHandledCount + 1)
+        XCTAssertFalse(try XCTUnwrap(h.coordinator.recentNotificationMenuItems().first { $0.id == read.id }).isCurrentlyVisible)
+        h.coordinator.handleWatcherEvent(.notifications([read, second]))
+        XCTAssertEqual(h.overlay.activeBannerCount, 0)
+
+        let caption = NotificationAttachment(title: "Review draft", text: nil, titleLink: nil, colorHex: nil)
+        let captionUpdate = h.engine.applyAttachment(notificationId: photo.id, attachment: caption)
+        XCTAssertTrue(captionUpdate.applied)
+        h.coordinator.applyEffects(captionUpdate.effects)
+        XCTAssertEqual(h.overlay.activeBannerCount, 0)
+        let preview = try XCTUnwrap(Data(base64Encoded: BannerMediaTests.photo))
+        let photoUpdate = h.engine.applyAttachment(
+            notificationId: photo.id,
+            attachment: NotificationAttachment(title: caption.title, text: nil, titleLink: nil, colorHex: nil, previewData: preview)
+        )
+        XCTAssertTrue(photoUpdate.applied)
+        h.coordinator.applyEffects(photoUpdate.effects)
+        XCTAssertEqual(h.overlay.activeBannerCount, 0)
+
+        h.coordinator.selectDuration(10)
+        h.coordinator.selectPosition(.bottomRight)
+        h.coordinator.handleExternalWindowActivationOrSpaceChange()
+        XCTAssertEqual(h.overlay.bannerReassertCountForTesting, 0)
+        XCTAssertEqual(h.overlay.activeBannerCount, 0)
+
+        h.coordinator.selectFilterMode(.humanOnly)
+        var bot = bannerNote(106, "Scheduled service report", room: "1003")
+        bot.priority = .bot
+        h.coordinator.handleWatcherEvent(.notifications([bot]))
+        XCTAssertEqual(h.overlay.activeBannerCount, 0)
+        XCTAssertTrue(h.engine.snapshot.isBannerStackHidden)
+        XCTAssertFalse(h.engine.snapshot.recentNotifications.contains { $0.id == bot.id })
+
+        h.coordinator.togglePause()
+        let paused = bannerNote(107, "Arrived while paused", room: "1004")
+        h.coordinator.handleWatcherEvent(.notifications([paused]))
+        XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 1)
+        h.coordinator.resumePause()
+        XCTAssertEqual(h.overlay.activeBannerCount, 0)
+        XCTAssertTrue(h.engine.snapshot.isBannerStackHidden)
+
+        let presentationPrefix = "[toast] level=info event=presented"
+        let presentedBefore = logger.messages.filter { $0.hasPrefix(presentationPrefix) }.count
+        let enrichmentBefore = h.enricher.enrichCalls.map(\.0)
+        h.clock.current = h.clock.current.addingTimeInterval(30)
+        let arrival = bannerNote(108, "A new room update", room: "1005")
+        h.coordinator.handleWatcherEvent(.notifications([arrival]))
+
+        let restored = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.id == photo.id })
+        XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.id), [photo.id, arrival.id])
+        XCTAssertEqual(logger.messages.filter { $0.hasPrefix(presentationPrefix) }.count - presentedBefore, 2)
+        XCTAssertFalse(h.engine.snapshot.isBannerStackHidden)
+        XCTAssertFalse(restored === old)
+        XCTAssertEqual(restored.groupedNotifications.map(\.id), pendingGroup.map(\.id))
+        XCTAssertEqual(restored.notification.attachment?.previewData, preview)
+        XCTAssertFalse(restored.isExpanded)
+        XCTAssertFalse(restored.navigating)
+        XCTAssertTrue(restored.hasDismissTimerForTesting)
+        XCTAssertEqual(h.workspace.soundCount, soundsBefore)
+        XCTAssertEqual(h.enricher.enrichCalls.map(\.0), enrichmentBefore)
+        XCTAssertEqual(h.engine.snapshot.dailyHandledCount, before.dailyHandledCount + 1)
+        XCTAssertEqual(h.engine.snapshot.dismissedHistory, before.dismissedHistory)
+        let recent = h.coordinator.recentNotificationMenuItems()
+        XCTAssertEqual(Set(recent.filter(\.isCurrentlyVisible).map(\.id)), Set(pendingGroup.map(\.id) + [arrival.id]))
+        for item in [read] + pendingGroup + [arrival] {
+            XCTAssertEqual(recent.filter { $0.id == item.id }.count, 1)
+        }
+
+        staleSummary(.success(CardSummaryResult(text: "Obsolete summary")))
+        await drainSummaryCallbacks()
+        XCTAssertNil(old.summaryResult)
+        XCTAssertNil(restored.summaryResult)
+        staleDismiss(old)
+        staleActivate(old, false)
+        hide()
+        XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.id), [photo.id, arrival.id])
+        XCTAssertEqual(h.engine.visibleCount, 2)
+        XCTAssertEqual(h.engine.snapshot.dailyHandledCount, before.dailyHandledCount + 1)
+        XCTAssertTrue(h.workspace.openedURLs.isEmpty)
+        XCTAssertEqual(h.workspace.activateCount, 0)
+    }
+
+    func testManualBannerStackRestoreDoesNotReplayReadHistoryOrStartAnUnlimitedTimer() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 6))
+        defer { h.overlay.stop() }
+
+        let read = bannerNote(201, "Read while hidden", room: "2001")
+        let unread = bannerNote(202, "Still unread", room: "2002")
+        h.coordinator.setBannerStackHidden(true)
+        XCTAssertFalse(h.engine.snapshot.isBannerStackHidden)
+        h.coordinator.handleWatcherEvent(.notifications([read, unread]))
+        h.coordinator.setBannerStackHidden(true)
+        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "2001", knownTitles: []))
+        h.coordinator.selectDuration(0)
+        let historyBefore = h.engine.snapshot.recentNotifications
+
+        h.coordinator.setBannerStackHidden(false)
+        let restored = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.id), [unread.id])
+        XCTAssertFalse(restored.hasDismissTimerForTesting)
+        XCTAssertEqual(h.engine.snapshot.recentNotifications, historyBefore)
+        h.coordinator.setBannerStackHidden(false)
+        XCTAssertTrue(h.overlay.activeBannerPanelsForTesting.first === restored)
+
+        h.coordinator.setBannerStackHidden(true)
+        h.coordinator.handleReadSyncEvent(.allRead)
+        h.coordinator.setBannerStackHidden(false)
+        XCTAssertFalse(h.engine.snapshot.isBannerStackHidden)
+        XCTAssertEqual(h.engine.visibleCount, 0)
+        XCTAssertEqual(h.overlay.activeBannerCount, 0)
+        XCTAssertEqual(h.engine.snapshot.recentNotifications, historyBefore)
+    }
+
+    func testBannerStackRestoresForSameRoomDeliveryAndPresentsOnlyFinalCappedGroups() throws {
+        let logger = RecordingLogger()
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0), logger: logger)
+        defer { h.overlay.stop() }
+
+        let first = bannerNote(301, "Original update", room: "3001")
+        h.coordinator.handleWatcherEvent(.notifications([first]))
+        h.coordinator.setBannerStackHidden(true)
+        let next = bannerNote(302, "Another update to the same room", room: "3001")
+        h.coordinator.handleWatcherEvent(.notifications([next]))
+        let grouped = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        XCTAssertFalse(h.engine.snapshot.isBannerStackHidden)
+        XCTAssertEqual(h.overlay.activeBannerCount, 1)
+        XCTAssertEqual(grouped.groupedNotifications.map(\.id), [first.id, next.id])
+
+        h.coordinator.setBannerStackHidden(true)
+        let prefix = "[toast] level=info event=presented"
+        let presentedBefore = logger.messages.filter { $0.hasPrefix(prefix) }.count
+        let batch = (303...307).map { bannerNote(Int64($0), "Update \($0)", room: "\($0)") }
+        h.coordinator.handleWatcherEvent(.notifications(batch))
+        XCTAssertFalse(h.engine.snapshot.isBannerStackHidden)
+        XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.id), batch.suffix(4).map(\.id))
+        XCTAssertEqual(logger.messages.filter { $0.hasPrefix(prefix) }.count - presentedBefore, 4)
+        XCTAssertEqual(h.engine.visibleCount, 4)
+    }
+
+    func testOnlyAnAcceptedReplayRevealsHiddenBanners() {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
+        defer { h.overlay.stop() }
+
+        let kept = bannerNote(351, "Keep this unread", room: "3501")
+        let buffered = bannerNote(352, "Show this from paused arrivals", room: "3502")
+        h.coordinator.handleWatcherEvent(.notifications([kept]))
+        h.coordinator.setBannerStackHidden(true)
+        h.coordinator.replayAllDisappeared()
+        h.coordinator.sendTestToast()
+        XCTAssertTrue(h.engine.snapshot.isBannerStackHidden)
+        XCTAssertEqual(h.overlay.activeBannerCount, 0)
+        // A test toast is admitted to engine storage, but must not reveal the stack on its own.
+        h.coordinator.handleReadSyncEvent(.allRead)
+        h.coordinator.togglePause()
+        h.coordinator.handleWatcherEvent(.notifications([buffered]))
+        h.coordinator.resumePause()
+        XCTAssertTrue(h.engine.snapshot.isBannerStackHidden)
+        XCTAssertEqual(h.overlay.activeBannerCount, 0)
+        XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 1)
+
+        h.coordinator.showPausedArrivals()
+        XCTAssertFalse(h.engine.snapshot.isBannerStackHidden)
+        XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 0)
+        XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.filter { !$0.notification.isTest }.map(\.notification.id), [buffered.id])
+        XCTAssertEqual(h.coordinator.recentNotificationMenuItems().filter { $0.id == buffered.id }.count, 1)
+    }
+
+    func testClearScreenLockAndDisplayModeResetHiddenBannerStack() {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
+        defer { h.overlay.stop() }
+
+        let cleared = bannerNote(401, "Clear while hidden", room: "4001")
+        h.coordinator.handleWatcherEvent(.notifications([cleared]))
+        h.coordinator.setBannerStackHidden(true)
+        let handled = h.engine.snapshot.dailyHandledCount
+        h.coordinator.dismissVisible()
+        XCTAssertFalse(h.engine.snapshot.isBannerStackHidden)
+        XCTAssertEqual(h.engine.visibleCount, 0)
+        XCTAssertEqual(h.engine.snapshot.dailyHandledCount, handled + 1)
+        h.coordinator.setBannerStackHidden(false)
+        XCTAssertEqual(h.overlay.activeBannerCount, 0)
+
+        let locked = bannerNote(402, "Lock while hidden", room: "4002")
+        h.coordinator.handleWatcherEvent(.notifications([locked]))
+        h.coordinator.setBannerStackHidden(true)
+        h.coordinator.handleScreenLocked()
+        XCTAssertFalse(h.engine.snapshot.isBannerStackHidden)
+        h.coordinator.handleScreenUnlocked()
+        h.coordinator.setBannerStackHidden(false)
+        XCTAssertEqual(h.overlay.activeBannerCount, 0)
+
+        let migrated = bannerNote(403, "Move to the board while hidden", room: "4003")
+        h.coordinator.handleWatcherEvent(.notifications([migrated]))
+        h.coordinator.setBannerStackHidden(true)
+        h.coordinator.selectDisplayMode(.dedicatedBoard)
+        XCTAssertFalse(h.engine.snapshot.isBannerStackHidden)
+        XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [migrated.id])
+        XCTAssertEqual(h.overlay.activeBannerCount, 0)
+        h.coordinator.setBannerStackHidden(true)
+        XCTAssertFalse(h.engine.snapshot.isBannerStackHidden)
+        XCTAssertFalse(h.engine.snapshot.isBoardHidden)
+    }
+
     func testBannerContextMenuMuteTempMuteAndVIPWireThroughCoordinator() throws {
         let settings = SettingsSnapshot(
             displayMode: .banner,

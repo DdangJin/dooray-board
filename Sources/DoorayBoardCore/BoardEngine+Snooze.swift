@@ -7,11 +7,11 @@ extension BoardEngine {
         guard !_snapshot.isScreenLocked else { return }
         for message in card.messages.reversed() where message.id != preferredID {
             upsertBannerLocked(message)
-            effects.append(.showBanner(message))
+            appendBannerPresentationLocked(message, to: &effects)
         }
         if let preferredID, let message = card.messages.first(where: { $0.id == preferredID }) {
             upsertBannerLocked(message)
-            effects.append(.showBanner(message))
+            appendBannerPresentationLocked(message, to: &effects)
         }
     }
 

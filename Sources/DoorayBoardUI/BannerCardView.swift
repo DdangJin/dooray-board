@@ -44,6 +44,7 @@ public final class BannerCardView: AccessibleCardContainerView {
     public var attachmentBoxes: [NSView] = []
 
     var onToggleExpansion: (() -> Void)?
+    var onHideBannerStack: (() -> Void)?
     var messageCount = 1
     var isExpanded = false {
         didSet {

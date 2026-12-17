@@ -56,6 +56,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public var onActivationAction: ((ActivationAction) -> Void)?
     public var onPlayHighPrioritySound: (() -> Void)?
     public var onBannerDismissed: ((DoorayNotification) -> Void)?
+    var onHideBannerStack: (() -> Void)?
     public var onBannerActivated: ((DoorayNotification, Bool) -> Void)?
 
     // Board interaction hooks for AppDelegate / Engine wiring
@@ -653,8 +654,9 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         // A user action can synchronously emit dismissBanner. Detach the panel first
         // so that feedback isn't mistaken for a read arriving during navigation.
         let snoozeHandler: ((BannerPanel) -> Void)? = onCardSnooze != nil ? { [weak self] p in
-            self?.dismiss(p, animated: true)
-            self?.onCardSnooze?(p.notification.id, 30 * 60)
+            guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }
+            self.dismiss(p, animated: true)
+            self.onCardSnooze?(p.notification.id, 30 * 60)
         } : nil
 
         let panel = BannerPanel(
@@ -669,34 +671,44 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             onSnoozeRequested: snoozeHandler
         )
         panel.logger = logger
+        panel.onHideBannerStackRequested = { [weak self, weak panel] in
+            guard let self, let panel, self.activeBanners.contains(where: { $0 === panel }) else { return }
+            self.onHideBannerStack?()
+        }
         panel.onToggleExpansionRequested = { [weak self] panel in
             self?.toggleBannerExpansion(panel)
         }
         panel.onDismissRequested = { [weak self] p in
-            self?.dismiss(p, animated: true)
-            self?.onBannerDismissed?(p.notification)
+            guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }
+            self.dismiss(p, animated: true)
+            self.onBannerDismissed?(p.notification)
         }
         panel.onActivateRequested = { [weak self] p, optionPressed in
-            self?.dismiss(p, animated: true)
-            self?.onBannerActivated?(p.notification, optionPressed)
+            guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }
+            self.dismiss(p, animated: true)
+            self.onBannerActivated?(p.notification, optionPressed)
         }
         panel.onSnoozeDurationRequested = onCardSnooze != nil ? { [weak self] p, duration in
-            self?.dismiss(p, animated: true)
-            self?.onCardSnooze?(p.notification.id, duration)
+            guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }
+            self.dismiss(p, animated: true)
+            self.onCardSnooze?(p.notification.id, duration)
         } : nil
         panel.onMuteChannelRequested = onChannelMute != nil ? { [weak self] p in
-            if p.navigating { self?.endBannerNavigation() }
-            self?.onChannelMute?(p.notification.title)
+            guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }
+            if p.navigating { self.endBannerNavigation() }
+            self.onChannelMute?(p.notification.title)
         } : nil
         panel.onMuteChannelTemporarilyRequested = onChannelMuteTemporarily != nil ? { [weak self] p, duration in
-            if p.navigating { self?.endBannerNavigation() }
-            self?.onChannelMuteTemporarily?(p.notification.title, duration)
+            guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }
+            if p.navigating { self.endBannerNavigation() }
+            self.onChannelMuteTemporarily?(p.notification.title, duration)
         } : nil
         panel.onToggleVIPRequested = onToggleVIPChannel != nil ? { [weak self] p in
-            self?.onToggleVIPChannel?(p.notification.title)
+            guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }
+            self.onToggleVIPChannel?(p.notification.title)
         } : nil
         panel.onOpenAttachmentLinkRequested = { [weak self] p, url in
-            guard let self else { return }
+            guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }
             self.dismiss(p, animated: true)
             if let onCardOpenLink = self.onCardOpenLink {
                 onCardOpenLink(p.notification.id, url)

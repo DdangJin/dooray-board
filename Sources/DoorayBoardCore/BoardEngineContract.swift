@@ -15,6 +15,7 @@ public struct BoardSnapshot: Equatable, Sendable {
     public var lastHandledAt: Date?
     public var displayMode: DisplayMode
     public var isBoardHidden: Bool
+    public var isBannerStackHidden = false
     public var isScreenLocked: Bool
     public var isDisplaySleeping: Bool
     public var pausedArrivalCount: Int

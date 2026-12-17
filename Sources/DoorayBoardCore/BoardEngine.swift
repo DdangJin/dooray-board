@@ -260,14 +260,17 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     public func showBatch(_ notifications: [DoorayNotification], bypassFilter: Bool = false) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
-        return showBatchLocked(notifications, bypassFilter: bypassFilter, recordInRecentHistory: true)
+        return showBatchLocked(notifications, bypassFilter: bypassFilter, origin: .delivery)
     }
+
+    enum BatchOrigin { case delivery, enrichment, replay }
 
     func showBatchLocked(
         _ notifications: [DoorayNotification],
         bypassFilter: Bool,
-        recordInRecentHistory: Bool
+        origin: BatchOrigin
     ) -> [BoardEffect] {
+        let recordInRecentHistory = origin != .replay
         guard !notifications.isEmpty else { return [] }
 
         let settings = settingsStore.load()
@@ -359,7 +362,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 settings: settings,
                 now: now,
                 bypassFilter: bypassFilter,
-                recordInRecentHistory: recordInRecentHistory
+                origin: origin
             )
         }
 
@@ -498,8 +501,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         settings: SettingsSnapshot,
         now: Date,
         bypassFilter: Bool,
-        recordInRecentHistory: Bool
+        origin: BatchOrigin
     ) -> [BoardEffect] {
+        let recordInRecentHistory = origin != .replay
         var effects: [BoardEffect] = []
         var acceptedCount = 0
         var wokeSnoozed = false
@@ -623,20 +627,44 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 }
             } else {
                 for updatedBanner in updatedBannerNotifications {
-                    effects.append(.showBanner(updatedBanner))
+                    appendBannerPresentationLocked(updatedBanner, to: &effects)
                 }
             }
         }
         guard acceptedCount > 0 else { return effects }
 
-        for banner in bannerItems {
-            effects.append(.showBanner(bannerNotifications.first { $0.id == banner.id } ?? banner))
+        if _snapshot.isBannerStackHidden {
+            let reveal = origin == .replay || (origin == .delivery && !bypassFilter && bannerItems.contains { item in
+                !item.isTest && bannerNotifications.contains { $0.id == item.id }
+            })
+            if reveal { effects.append(contentsOf: revealBannerStackLocked()) }
+        } else {
+            for banner in bannerItems {
+                appendBannerPresentationLocked(bannerNotifications.first { $0.id == banner.id } ?? banner, to: &effects)
+            }
         }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         if hasNonTestHighPriority {
             appendHighPrioritySoundIfNeededLocked(isTest: false, settings: settings, now: now, to: &effects)
         }
         return effects
+    }
+
+    @discardableResult
+    public func setBannerStackHidden(_ hidden: Bool) -> [BoardEffect] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard _snapshot.displayMode == .banner, !_snapshot.isScreenLocked,
+              hidden != _snapshot.isBannerStackHidden else { return [] }
+        if !hidden { return revealBannerStackLocked() }
+        guard !bannerNotifications.isEmpty else { return [] }
+        _snapshot.isBannerStackHidden = true
+        return [.dismissAllBanners]
+    }
+
+    private func revealBannerStackLocked() -> [BoardEffect] {
+        _snapshot.isBannerStackHidden = false
+        return bannerNotifications.map(BoardEffect.showBanner)
     }
 
     // MARK: - Pin, Dismiss & Undo
@@ -719,6 +747,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         logMessagesLocked(bannerNotifications, category: "toast", event: "dismissed", reason: "clearVisible")
         removeBoardCopiesLocked(bannerNotifications)
         bannerNotifications.removeAll()
+        _snapshot.isBannerStackHidden = false
         return [.dismissAllBanners, .notifyActiveCountChanged(0)]
     }
 
@@ -766,6 +795,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     public func dismissAll() -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
+        _snapshot.isBannerStackHidden = false
 
         if !_snapshot.snoozedCards.isEmpty {
             for entry in _snapshot.snoozedCards {

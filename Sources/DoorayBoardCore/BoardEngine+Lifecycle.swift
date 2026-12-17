@@ -304,6 +304,7 @@ extension BoardEngine {
 
         var effects: [BoardEffect] = []
         if updatedSettings.displayMode == .dedicatedBoard {
+            _snapshot.isBannerStackHidden = false
             if !bannerNotifications.isEmpty {
                 for banner in bannerNotifications {
                     let isVIP = updatedSettings.isVIPChannel(title: banner.title, thread: banner.thread)
@@ -390,7 +391,7 @@ extension BoardEngine {
         _snapshot.isBoardHidden = settings.isBoardHidden
 
         let replayed = prepareForReplayLocked(target, settings: settings)
-        let effects = showBatchLocked([replayed], bypassFilter: true, recordInRecentHistory: false)
+        let effects = showBatchLocked([replayed], bypassFilter: true, origin: .replay)
         if settings.displayMode == .dedicatedBoard {
             grantReplayGraceLocked(for: [replayed])
         }
@@ -415,7 +416,7 @@ extension BoardEngine {
         _snapshot.isBoardHidden = settings.isBoardHidden
 
         let replayed = prepareForReplayLocked(target, settings: settings)
-        let effects = showBatchLocked([replayed], bypassFilter: true, recordInRecentHistory: false)
+        let effects = showBatchLocked([replayed], bypassFilter: true, origin: .replay)
         if settings.displayMode == .dedicatedBoard {
             grantReplayGraceLocked(for: [replayed])
         }
@@ -454,7 +455,7 @@ extension BoardEngine {
         _snapshot.isBoardHidden = settings.isBoardHidden
 
         let prepared = missing.map { prepareForReplayLocked($0, settings: settings) }
-        var effects = showBatchLocked(Array(prepared.reversed()), bypassFilter: true, recordInRecentHistory: false)
+        var effects = showBatchLocked(Array(prepared.reversed()), bypassFilter: true, origin: .replay)
         if !pausedArrivals.isEmpty {
             let restored = Set(prepared.filter { isRecentNotificationVisibleLocked($0, displayMode: settings.displayMode) }.map(\.id))
             prunePausedArrivalsLocked { restored.contains($0.id) }
@@ -521,7 +522,7 @@ extension BoardEngine {
         _snapshot.isBoardHidden = settings.isBoardHidden
 
         let prepared = candidates.map { prepareForReplayLocked($0, settings: settings) }
-        let effects = showBatchLocked(prepared, bypassFilter: true, recordInRecentHistory: false)
+        let effects = showBatchLocked(prepared, bypassFilter: true, origin: .replay)
         if settings.displayMode == .dedicatedBoard {
             grantReplayGraceLocked(for: prepared)
         }
@@ -556,6 +557,7 @@ extension BoardEngine {
         _snapshot.isScreenLocked = locked
 
         if locked {
+            _snapshot.isBannerStackHidden = false
             let hadBanners = !bannerNotifications.isEmpty
             bannerNotifications.removeAll()
             var effects: [BoardEffect] = [.dismissAllBanners]

@@ -515,7 +515,7 @@ extension BoardEngine {
         var effects = cancelledEffects + applyFilterChangesLocked()
         if !_snapshot.isScreenLocked, settingsStore.load().displayMode != .dedicatedBoard {
             for banner in bannerNotifications where changedBannerIds.contains(banner.id) || banner.priority == .mention {
-                effects.append(.showBanner(banner))
+                appendBannerPresentationLocked(banner, to: &effects)
             }
         }
         return effects
