@@ -324,8 +324,12 @@ extension DoorayNotification {
 
         let lhsBody = cleanBody.trimmingCharacters(in: .whitespacesAndNewlines)
         let rhsBody = other.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !lhsBody.isEmpty, !rhsBody.isEmpty,
-              lhsBody == rhsBody || Self.hasEquivalentMedia(lhsBody, rhsBody) else { return false }
+        guard !lhsBody.isEmpty, !rhsBody.isEmpty else { return false }
+        if lhsBody != rhsBody && !Self.hasEquivalentMedia(lhsBody, rhsBody) {
+            let (os, server) = recId > 0 ? (self, other) : (other, self)
+            guard os.recId > 0, server.recId == 0, server.thread != nil,
+                  MessageParser.threadText(fromOSBody: os.body) == server.cleanBody else { return false }
+        }
 
         if let sender, let otherSender = other.sender, sender != otherSender {
             let lhs = ChannelTitleMatcher.normalize(sender)

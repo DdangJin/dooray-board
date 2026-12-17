@@ -3,6 +3,15 @@ import Foundation
 // MARK: - Text Normalization & Message Parsing
 
 public enum DoorayTextNormalizer {
+    public static func wrappedMessageText(_ raw: String) -> String? {
+        guard raw.first(where: { !$0.isWhitespace }) == "{",
+              let object = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
+              object.count == 2, let type = object["type"] as? NSNumber,
+              CFGetTypeID(type) != CFBooleanGetTypeID(), type == 0,
+              let text = object["text"] as? String, text.contains(where: { !$0.isWhitespace }) else { return nil }
+        return text
+    }
+
     private static let mentionLinkRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"\[(@[^\]]+)\]\(dooray://[^)]+\)"#,
         options: []
@@ -31,6 +40,18 @@ public enum MessageParser {
 
     public static func parse(body: String) -> (sender: String?, cleanBody: String) {
         parse(body: body, extractLeadingSender: true)
+    }
+
+    static func threadText(fromOSBody body: String) -> String? {
+        guard body.contains("{") else { return nil }
+        let first = body.prefix { !$0.isNewline }
+        let raw: String
+        if let prefix = extractSenderPrefix(from: String(first)) {
+            raw = prefix.remainder + body[first.endIndex...]
+        } else {
+            raw = body
+        }
+        return DoorayTextNormalizer.wrappedMessageText(raw).map(cleanBodyPreservingPrefix)
     }
 
     public static func cleanBodyPreservingPrefix(_ body: String) -> String {
@@ -622,7 +643,7 @@ public enum NotificationClassifier {
     ) -> DoorayNotification {
         let trimmedExplicitSender = explicitSender?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedSender: String?
-        let resolvedCleanBody: String
+        var resolvedCleanBody: String
         if let explicit = trimmedExplicitSender, !explicit.isEmpty {
             resolvedSender = explicit
             resolvedCleanBody = MessageParser.cleanBodyPreservingPrefix(body)
@@ -630,6 +651,9 @@ public enum NotificationClassifier {
             let parsed = MessageParser.parse(body: body)
             resolvedSender = parsed.sender
             resolvedCleanBody = parsed.cleanBody
+        }
+        if recId > 0, thread != nil, let text = MessageParser.threadText(fromOSBody: body) {
+            resolvedCleanBody = text
         }
         var resolvedPriority = classify(
             title: title,

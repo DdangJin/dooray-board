@@ -135,28 +135,92 @@ final class IntegrationWiringTests: XCTestCase {
         XCTAssertTrue(engine.snapshot.dismissedHistory.isEmpty)
     }
 
-    func testThreadRepeatedTextSurvivesOSMergeAndPartialRead() throws {
+    func testWrappedThreadDeliveryMergesWhenOSArrivesFirst() throws {
+        try assertWrappedThreadDelivery(osFirst: true)
+    }
+
+    func testWrappedThreadDeliveryMergesWhenServerArrivesFirst() throws {
+        try assertWrappedThreadDelivery(osFirst: false)
+    }
+
+    private func assertWrappedThreadDelivery(osFirst: Bool) throws {
         let now = Date(timeIntervalSince1970: 1_796_173_200)
-        let settings = MemorySettings(SettingsSnapshot(displayMode: .banner))
-        let engine = BoardEngine(clock: FixedClock(now), calendar: FixedCalendar(),
+        let clock = FixedClock(now)
+        let calendar = FixedCalendar()
+        let text = "검토 완료"
+        let settings = MemorySettings(SettingsSnapshot(
+            displayMode: .banner, mentionKeywords: [text], toastDuration: 0,
+            playSoundOnHighPriority: true, enableOnDeviceSummary: false
+        ))
+        let engine = BoardEngine(clock: clock, calendar: calendar,
                                  settingsStore: settings, scheduler: InlineScheduler())
         let frame = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
         let display = DisplayDescriptor(displayId: 1, name: "Test", frame: frame, visibleFrame: frame, isPrimary: true)
-        let overlay = OverlayCoordinator(displaysProvider: { [display] }, settingsProvider: { settings.load() },
-                                         motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) })
+        var sounds = 0
+        let overlay = OverlayCoordinator(
+            displaysProvider: { [display] }, settingsProvider: { settings.load() },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            nowProvider: { clock.now() }, calendar: calendar.calendar,
+            onPlayHighPrioritySound: { sounds += 1 }
+        )
         defer { overlay.stop() }
+
         let thread = ThreadIdentity(channelId: "123", parentRoom: "개발", topic: "공유")
-        for seq: Int64? in [nil, 1, 2] {
-            let note = DoorayNotification(recId: seq == nil ? 42 : 0, title: "개발 | 공유", subtitle: nil,
-                                          body: "같은 내용", deliveredDate: now, isTest: false, channelId: "123",
-                                          thread: thread, channelSeq: seq)
-            overlay.apply(engine.show(note))
+        let title = "개발 | 공유"
+        let sender = "예시"
+        let rule = settings.load().mentionRule
+        let os = NotificationClassifier.makeNotification(
+            recId: 42, title: title, subtitle: nil, body: #"예시: {"type":0,"text":"검토 완료"}"#,
+            deliveredDate: now.addingTimeInterval(0.3), isTest: false, channelId: thread.channelId, rule: rule
+        )
+        func reply(seq: Int64, logId: String? = nil, date: Date) -> DoorayNotification {
+            NotificationClassifier.makeNotification(
+                recId: 0, title: title, subtitle: nil, body: text, deliveredDate: date,
+                isTest: false, channelId: thread.channelId, rule: rule, explicitSender: sender,
+                thread: thread, channelLogId: logId, channelSeq: seq
+            )
         }
+
+        let server = reply(seq: 1, logId: "201", date: now)
+        let first = osFirst ? os : server
+        let duplicate = osFirst ? server : os
+        overlay.apply(engine.show(first))
         let panel = try XCTUnwrap(overlay.activeBannerPanelsForTesting.first)
-        XCTAssertEqual(panel.countBadgeTextForTesting, "2건")
-        overlay.apply(engine.markThreadRead(channelId: "123", through: 1))
+        XCTAssertEqual(sounds, 1)
+
+        // Move past the sound cooldown so throttling cannot mask a duplicate delivery.
+        clock.current = now.addingTimeInterval(3)
+        let duplicateEffects = engine.show(duplicate)
+        XCTAssertFalse(duplicateEffects.contains { if case .showBanner = $0 { return true }; return false })
+        overlay.apply(duplicateEffects)
+
+        XCTAssertEqual(sounds, 1)
+        XCTAssertEqual(overlay.activeBannerCount, 1)
+        XCTAssertTrue(overlay.activeBannerPanelsForTesting.first === panel)
         XCTAssertEqual(panel.coalescedMessageCount, 1)
-        overlay.apply(engine.markThreadRead(channelId: "123", through: 2))
+        XCTAssertEqual(panel.bodyTextForTesting, "\(sender): \(text)")
+        XCTAssertEqual(panel.notification.id, first.id)
+        XCTAssertEqual(panel.notification.deliveredDate, first.deliveredDate)
+        XCTAssertEqual(panel.notification.channelSeq, 1)
+        XCTAssertEqual(panel.notification.channelLogId, "201")
+        XCTAssertEqual(panel.notification.recId, os.recId)
+        XCTAssertEqual(engine.snapshot.recentNotifications.map(\.id), [first.id])
+
+        // A different sequence distinguishes this reply even without a second log ID.
+        let next = reply(seq: 2, date: clock.now())
+        overlay.apply(engine.show(next))
+        XCTAssertEqual(sounds, 2)
+        XCTAssertEqual(overlay.activeBannerCount, 1)
+        XCTAssertEqual(panel.countBadgeTextForTesting, "2건")
+        XCTAssertEqual(Set(engine.snapshot.recentNotifications.compactMap(\.channelSeq)), [1, 2])
+        XCTAssertTrue(panel.containsNotification(id: first.id))
+        XCTAssertTrue(panel.containsNotification(id: next.id))
+
+        overlay.apply(engine.markThreadRead(channelId: thread.channelId, through: 1))
+        XCTAssertEqual(overlay.activeBannerCount, 1)
+        XCTAssertEqual(panel.coalescedMessageCount, 1)
+        XCTAssertEqual(panel.notification.id, next.id)
+        overlay.apply(engine.markThreadRead(channelId: thread.channelId, through: 2))
         XCTAssertEqual(overlay.activeBannerCount, 0)
     }
 

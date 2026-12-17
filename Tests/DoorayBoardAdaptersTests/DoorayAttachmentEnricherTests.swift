@@ -1167,8 +1167,8 @@ struct DoorayAttachmentEnricherTests {
                     "5001002": {"channelId": "5001002", "title": "", "opponentId": "9002", "type": "direct"}
                   },
                   "channelLogMap": {
-                    "8001001": {"id": "8001001", "channelId": "5001001", "seq": 10, "type": 0, "senderId": "9001", "sentAt": \#(t1Ms), "text": "repo 서버에 잠깐 올려서 넘기기"},
-                    "8001002": {"id": "8001002", "channelId": "7001001", "seq": 4, "type": 0, "senderId": "9002", "sentAt": \#(t2Ms - 5000), "text": "굿"},
+                    "8001001": {"id": "8001001", "channelId": "5001001", "seq": 10, "type": 0, "senderId": "9001", "sentAt": \#(t1Ms), "text": "{\"type\":0,\"text\":\"검토: 완료\"}"},
+                    "8001002": {"id": "8001002", "channelId": "7001001", "seq": 4, "type": 0, "senderId": "9002", "sentAt": \#(t2Ms - 5000), "text": "  {\"type\":0,\"text\":\"첫 줄\\n\\\"다음 줄\\\" [@예시](dooray://123/members/9001 \\\"member\\\")\"}  "},
                     "8001003": {"id": "8001003", "channelId": "7001001", "seq": 5, "type": 4, "senderId": "9003", "sentAt": \#(t2Ms), "text": "deploy.png", "file": {"fileName": "deploy.png", "mimeType": "image/png"}},
                     "8001004": {"id": "8001004", "channelId": "7001001", "seq": 6, "type": 0, "sentAt": \#(t2Ms), "text": "{\"type\":\"sampleChannel\",\"sampleChannel\":{\"host\":123}}", "attachments": [{"title":"표시하면 안 되는 첨부"}], "file": {"fileName": "event.png", "mimeType": "image/png"}},
                     "8001005": {"id": "8001005", "channelId": "7001001", "seq": 7, "type": 5, "sentAt": \#(t2Ms), "text": "{\"stickerPackId\":12,\"stickerId\":\"01\"}"},
@@ -1188,9 +1188,21 @@ struct DoorayAttachmentEnricherTests {
             let logsPayload = #"""
             {"result":{"content":{"logs":[
               {"seq":1,"sentAt":\#(t1Ms),"text":"{\"type\":\"sampleChannel\",\"sampleChannel\":{\"host\":\"9001\"}}"},
-              {"id":"8001007","seq":2,"sentAt":\#(t2Ms),"text":"[@예시](dooray://123/members/9001 \"member\") [@다른이](dooray://123/members/90010)"},
-              {"id":"8001008","seq":3,"sentAt":\#(t2Ms),"text":"{잘못된 JSON"},
-              {"id":"8001009","seq":4,"sentAt":\#(t2Ms),"text":"발신자가 대화방에 초대했습니다"}
+              {"id":"8001007","seq":2,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"[@예시](dooray://123/members/9001 \\\"member\\\") [@예시](dooray://123/members/90010)\\n\\\"확인\\\"\"}"},
+              {"id":"8001008","seq":3,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"잘린 본문\""},
+              {"id":"8001009","seq":4,"sentAt":\#(t2Ms),"text":"발신자가 대화방에 초대했습니다"},
+              {"seq":5,"type":4,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"파일 설명\"}","file":{"fileName":"sample.csv","mimeType":"text/csv"}},
+              {"seq":6,"type":0,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"사진 설명\"}","file":{"fileName":"sample.png","mimeType":"image/png"}},
+              {"seq":7,"type":0,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"봇 본문\"}","bot":{"name":"예시 봇"}},
+              {"seq":8,"type":5,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"스티커 본문\"}"},
+              {"seq":9,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"본문\",\"extra\":true}"},
+              {"seq":10,"sentAt":\#(t2Ms),"text":"{\"type\":false,\"text\":\"본문\"}"},
+              {"seq":11,"sentAt":\#(t2Ms),"text":"{\"type\":\"0\",\"text\":\"본문\"}"},
+              {"seq":12,"sentAt":\#(t2Ms),"text":"{\"type\":1,\"text\":\"본문\"}"},
+              {"seq":13,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"   \"}"},
+              {"seq":14,"sentAt":\#(t2Ms),"text":"```\n{\"type\":0,\"text\":\"예제\"}\n```"},
+              {"seq":15,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"{\\\"type\\\":0,\\\"text\\\":\\\"안쪽 본문\\\"}\"}"},
+              {"seq":16,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"{\\\"type\\\":\\\"sampleChannel\\\",\\\"sampleChannel\\\":{\\\"host\\\":123}}\"}"}
             ]}}}
             """#
             let memberPayload = """
@@ -1249,14 +1261,18 @@ struct DoorayAttachmentEnricherTests {
             #expect(snapshot.threads[0].viewerId == "9001")
             #expect(!snapshot.threads[1].isFollowing)
             #expect(snapshot.threads[0].parentChannelTitle == "[팀] 서비스 배포")
-            #expect(snapshot.threads[0].rootMessageText == "repo 서버에 잠깐 올려서 넘기기")
+            #expect(snapshot.threads[0].rootMessageText == "검토: 완료")
             #expect(snapshot.threads[0].title == nil)
             let firstEntries = snapshot.threads[0].recentEntries
             #expect(firstEntries.map(\.seq) == [4, 5, 6, 7, 8])
             #expect(firstEntries.map(\.displayText) == [
-                "굿", "[사진] deploy.png", "", "[스티커]",
+                "첫 줄\n\"다음 줄\" @예시", "[사진] deploy.png", "", "[스티커]",
                 #"{"type":"sampleChannel","sampleChannel":{"host":true}}"#,
             ])
+            let detailReply = try #require(firstEntries.first(where: { $0.seq == 4 }))
+            #expect(detailReply.mentionedMemberIds == ["9001"])
+            #expect(detailReply.channelLogId == "8001002")
+            #expect(detailReply.senderId == "9002")
             let eventEntry = try #require(firstEntries.first(where: { $0.seq == 6 }))
             #expect(eventEntry.attachment == nil)
             #expect(eventEntry.fileName == nil)
@@ -1273,16 +1289,37 @@ struct DoorayAttachmentEnricherTests {
             ])
 
             let page: DoorayChannelLogsPage? = await withCheckedContinuation { continuation in
-                enricher.fetchRecentChannelLogs(channelId: "7001001", limit: 5, bypassLogCache: true) {
+                enricher.fetchRecentChannelLogs(channelId: "7001001", limit: 20, bypassLogCache: true) {
                     continuation.resume(returning: $0)
                 }
             }
             let logEntries = try #require(page?.entries)
-            #expect(logEntries.map(\.displayText) == ["", "@예시 @다른이", "{잘못된 JSON", "발신자가 대화방에 초대했습니다"])
-            #expect(logEntries[1].mentionedMemberIds == ["9001", "90010"])
+            #expect(logEntries.map(\.seq) == Array(Int64(1)...16))
+            #expect(logEntries.map(\.displayText) == [
+                "",
+                "@예시 @예시\n\"확인\"",
+                #"{"type":0,"text":"잘린 본문""#,
+                "발신자가 대화방에 초대했습니다",
+                #"{"type":0,"text":"파일 설명"}"#,
+                #"{"type":0,"text":"사진 설명"}"#,
+                #"{"type":0,"text":"봇 본문"}"#,
+                "[스티커]",
+                #"{"type":0,"text":"본문","extra":true}"#,
+                #"{"type":false,"text":"본문"}"#,
+                #"{"type":"0","text":"본문"}"#,
+                #"{"type":1,"text":"본문"}"#,
+                #"{"type":0,"text":"   "}"#,
+                "```\n{\"type\":0,\"text\":\"예제\"}\n```",
+                #"{"type":0,"text":"안쪽 본문"}"#,
+                #"{"type":"sampleChannel","sampleChannel":{"host":123}}"#,
+            ])
+            let recoveredReply = try #require(logEntries.first(where: { $0.seq == 2 }))
+            #expect(recoveredReply.mentionedMemberIds == ["9001", "90010"])
+            #expect(recoveredReply.channelLogId == "8001007")
             #expect(logEntries.first?.id == "7001001:1")
             #expect(logEntries.first?.channelLogId == nil)
-            #expect(logEntries.dropFirst().first?.channelLogId == "8001007")
+            #expect(logEntries.first(where: { $0.seq == 5 })?.fileName == "sample.csv")
+            #expect(logEntries.first(where: { $0.seq == 6 })?.isImageFile == true)
 
             // Batch resolveMemberNames (invalid non-digit IDs filtered out, valid IDs cached on reuse)
             let names1 = LockedBox<[String: String]?>(nil)
@@ -1570,7 +1607,7 @@ struct DoorayAttachmentEnricherTests {
             eventLog["attachments"] = [["title": "보이면 안 되는 첨부"]]
             var liveLogs = visibleLogs
             liveLogs["3"] = eventLog
-            liveLogs["4"] = log("4", seq: 4, text: reply, at: ms + 1_000)
+            liveLogs["4"] = log("4", seq: 4, text: #"{"type":0,"text":"\#(reply)"}"#, at: ms + 1_000)
             func payload(seq: Int, readSeq: Int, logs: [String: [String: Any]]) throws -> Data {
                 try JSONSerialization.data(withJSONObject: ["result": [
                     "content": [

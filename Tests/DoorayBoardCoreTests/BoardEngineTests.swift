@@ -1,4 +1,4 @@
-import DoorayBoardCore
+@testable import DoorayBoardCore
 import Foundation
 import Testing
 
@@ -120,6 +120,42 @@ struct BoardEngineTests {
             attachment: attachment,
             rule: rule
         )
+    }
+
+    @Test func wrappedThreadTextIsStrictAndSingleLayer() {
+        let raw = #"{"type":0,"text":"검토: 완료"}"#
+        #expect(MessageParser.threadText(fromOSBody: "예시: " + raw) == "검토: 완료")
+        #expect(MessageParser.threadText(fromOSBody: "예시: {\n\"type\":0,\"text\":\"답변\"}") == "답변")
+        #expect(DoorayTextNormalizer.wrappedMessageText(#"{"type":0,"text":"{\"type\":0,\"text\":\"검토: 완료\"}"}"#) == raw)
+        for invalid in [String(raw.dropLast()), "```\n\(raw)\n```", #"{"type":0,"text":" "}"#,
+                        #"{"type":0,"text":"a","id":1}"#, #"{"type":false,"text":"a"}"#,
+                        #"{"type":"0","text":"a"}"#, #"{"type":1,"text":"a"}"#] {
+            #expect(MessageParser.threadText(fromOSBody: invalid) == nil)
+        }
+    }
+
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [true, false])
+    func wrappedDelivery(mode: DisplayMode, osFirst: Bool) {
+        let thread = ThreadIdentity(channelId: "123", parentRoom: "개발", topic: "공유")
+        for late in [false, true] {
+            let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
+            let os = makeNotif(recId: 47, title: "개발 | 공유", body: #"예시: {"type":0,"text":"검토: 완료"}"#,
+                               deliveredDate: h.clock.now(), channelId: "123")
+            let server = DoorayNotification(recId: 0, title: os.title, subtitle: nil, body: "검토: 완료",
+                                            sender: "예시", cleanBody: "검토: 완료", deliveredDate: os.deliveredDate,
+                                            isTest: false, channelId: "123", thread: thread, channelSeq: 3)
+            h.engine.show(osFirst ? os : server)
+            if late && osFirst {
+                #expect(h.engine.snapshot.recentNotifications.first?.cleanBody.contains("type") == true)
+                h.engine.confirmThreads([thread])
+                #expect(h.engine.snapshot.recentNotifications.first?.cleanBody == server.cleanBody)
+            }
+            h.engine.show(osFirst ? server : os)
+            let recent = h.engine.snapshot.recentNotifications
+            #expect(recent.map(\.cleanBody) == ["검토: 완료"])
+            #expect(recent.first?.id == (osFirst ? os.id : server.id))
+            #expect(recent.first?.channelSeq == 3)
+        }
     }
 
     @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [true, false])

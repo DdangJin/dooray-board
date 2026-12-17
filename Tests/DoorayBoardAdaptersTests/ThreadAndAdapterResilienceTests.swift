@@ -1062,8 +1062,9 @@ struct ThreadAndAdapterResilienceTests {
         }
     }
 
-    @Test("Short Korean replies, media OS alerts, summary.title preservation, and safe fallback title")
-    func osDedupShortAndMediaAndSafeTitle() {
+    @Test("Plain and wrapped short OS replies deduplicate against recovered replies; media and titles stay intact",
+          arguments: ["넵", #"김개발: {"type":0,"text":"넵"}"#])
+    func osDedupShortAndMediaAndSafeTitle(osBody: String) {
         let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
         let scheduler = FakeScheduler(clock: clock)
         let fetcher = MockLogsFetcher()
@@ -1093,16 +1094,17 @@ struct ThreadAndAdapterResilienceTests {
             initialLowPowerMode: false
         )
         let emitted = LockedArray<DoorayNotification>()
+        let matched = LockedArray<(reply: DoorayNotification, osID: UUID)>()
         watcher.onNotifications = { for item in $0 { emitted.append(item) } }
+        watcher.onDeliveryMatched = { reply, osID in matched.append((reply, osID)) }
         watcher.start()
         defer { watcher.stop() }
         watcher.flushForTesting()
 
-        // OS usernoted delivered short reply (<12 chars) & photo without channelId
+        // usernoted delivered a short reply and a photo without a channel ID.
         let t1 = clock.now().addingTimeInterval(2.0)
-        watcher.recordOSNotificationDelivered(threadWatcherOSNotification(
-            nil, title: "[팀] 개발 | 명시적 스레드 제목", body: "넵", at: t1
-        ))
+        let osReply = threadWatcherOSNotification(nil, title: "[팀] 개발 | 명시적 스레드 제목", body: osBody, at: t1)
+        watcher.recordOSNotificationDelivered(osReply)
         watcher.recordOSNotificationDelivered(threadWatcherOSNotification(
             nil, title: "[팀] 개발 | 명시적 스레드 제목", body: "사진을 보냈습니다.", at: t1.addingTimeInterval(0.5), recId: 2
         ))
@@ -1114,7 +1116,7 @@ struct ThreadAndAdapterResilienceTests {
                 DoorayChannelLogEntry(
                     id: "m2", channelId: "9100", seq: 2, type: 0,
                     senderId: "2002", senderName: "김개발", sentAt: t1,
-                    text: "넵", isBotMessage: false, attachment: nil
+                    text: "넵", isBotMessage: false, attachment: nil, channelLogId: "m2"
                 ),
                 DoorayChannelLogEntry(
                     id: "m3", channelId: "9100", seq: 3, type: 0,
@@ -1150,7 +1152,10 @@ struct ThreadAndAdapterResilienceTests {
         scheduler.advance(by: 60.0)
         watcher.flushForTesting()
 
-        // Short "넵" and "[사진] shot.png" MUST be suppressed by OS dedup; only "추가 코멘트" emits AND keeps summary.title!
+        let matchedReplies = matched.elements.filter { $0.osID == osReply.id }
+        #expect(matchedReplies.map { $0.reply.cleanBody } == ["넵"])
+        #expect(matchedReplies.map { $0.reply.channelSeq } == [2])
+        #expect(matchedReplies.map { $0.reply.channelLogId } == ["m2"])
         #expect(emitted.elements.count == 1)
         #expect(emitted.elements.first?.cleanBody == "추가 코멘트")
         #expect(emitted.elements.first?.title == "[팀] 개발 | 명시적 스레드 제목")

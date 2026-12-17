@@ -181,10 +181,15 @@ extension BoardEngine {
 
     private func mergedDelivery(_ existing: DoorayNotification, _ item: DoorayNotification) -> DoorayNotification {
         let useNamedUpload = item.recId == 0 && item.hasUploadName && !existing.hasUploadName
+        let threadText = existing.recId > 0 && item.thread != nil
+            ? MessageParser.threadText(fromOSBody: existing.body) : nil
+        let useOSBody = existing.recId == 0 && existing.thread != nil && item.recId > 0
+            && MessageParser.threadText(fromOSBody: item.body) == existing.cleanBody
         return DoorayNotification(
             id: existing.id, recId: max(existing.recId, item.recId), title: existing.title,
-            subtitle: existing.subtitle ?? item.subtitle, body: useNamedUpload ? item.body : existing.body,
-            sender: existing.sender ?? item.sender, cleanBody: existing.cleanBody.isEmpty || useNamedUpload ? item.cleanBody : existing.cleanBody,
+            subtitle: existing.subtitle ?? item.subtitle, body: useNamedUpload || useOSBody ? item.body : existing.body,
+            sender: existing.sender ?? item.sender,
+            cleanBody: existing.cleanBody.isEmpty || useNamedUpload ? item.cleanBody : threadText ?? existing.cleanBody,
             priority: min(existing.priority, item.priority), deliveredDate: existing.deliveredDate,
             isTest: existing.isTest, channelId: existing.channelId ?? item.channelId,
             attachment: existing.attachment ?? item.attachment, repeatCount: max(existing.repeatCount, item.repeatCount),
@@ -857,6 +862,9 @@ extension BoardEngine {
 
     func reclassifyNotification(_ msg: DoorayNotification, rule: MentionRule) -> DoorayNotification {
         var updated = msg
+        if msg.recId > 0, msg.thread != nil, let text = MessageParser.threadText(fromOSBody: msg.body) {
+            updated.cleanBody = text
+        }
         var prio = NotificationClassifier.classify(
             title: updated.title,
             rawBody: updated.cleanBody,
