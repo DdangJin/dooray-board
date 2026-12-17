@@ -161,7 +161,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         isExpanded = next
         if changed { syncPauseState() }
         render(applyFrame: onToggleExpansionRequested == nil)
-        if changed && !settings.privacyModeEnabled { animateInPlaceUpdate(duration: 0.18) }
+        if changed { persistentContentHost?.layer?.removeAnimation(forKey: "coalesceFade") }
     }
 
     func setCompact(_ value: Bool) {
@@ -194,10 +194,11 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
     private func clearExpansion() {
         isExpanded = false
-        messageList?.clear()
-        messageList?.isHidden = true
         listHeight?.isActive = false
-        footer?.isHidden = true
+        messageList?.clear()
+        messageList?.removeFromSuperview()
+        footer?.removeFromSuperview()
+        expansionColumn = nil
         persistentCardView?.messageList = nil
         persistentCardView?.isExpanded = false
     }
@@ -315,7 +316,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     /// Distance between the bottom of the laid-out text column and the card's bottom edge; negative means clipped.
     public var contentBottomInsetForTesting: CGFloat? {
         guard let host = persistentContentHost,
-              let stack = persistentBodyLabel?.superview as? NSStackView else { return nil }
+              let stack = textColumn else { return nil }
         host.layoutSubtreeIfNeeded()
         return stack.frame.minY
     }
@@ -416,7 +417,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         self.ignoresMouseEvents = false
 
         buildUI()
-        setContentSize(cardSize)
+        applyMeasuredFrame(NSRect(origin: frame.origin, size: cardSize), display: false)
     }
 
     deinit {
@@ -577,9 +578,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             width: BannerPanel.cardWidth,
             height: newHeight
         )
-        if applyFrame && self.frame != updatedFrame {
-            setFrame(updatedFrame, display: true)
-        }
+        if applyFrame { applyMeasuredFrame(updatedFrame, display: true) }
 
         if applyFrame && !hoverPinnedForTesting {
             let insideUpdated = updatedFrame.contains(NSEvent.mouseLocation)
@@ -758,7 +757,6 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
         let cardView: BannerCardView
         if let existingCardView = persistentCardView {
-            existingCardView.frame = rootRect
             cardView = existingCardView
         } else {
             let created = BannerCardView(frame: rootRect)
@@ -817,8 +815,6 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         if let existingContainer = persistentSurfaceContainer,
            let existingHost = persistentContentHost,
            lastReduceTransparency == motionInput.reduceTransparency {
-            existingContainer.frame = rootRect
-            existingHost.frame = rootRect
             #if canImport(FoundationModels)
             if #available(macOS 26.0, *), let glass = existingContainer as? NSGlassEffectView {
                 glass.tintColor = priorityTint
@@ -1446,9 +1442,6 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         cardSize = NSSize(width: Self.cardWidth, height: measuredCardHeight())
         // Reserve the natural height so restoring a hidden sibling never displaces the list.
         if isSpaceHidden { releasePreview() }
-        let measuredRect = NSRect(origin: .zero, size: cardSize)
-        cardView.frame = measuredRect
-        container.frame = NSRect(x: 0, y: stackInset, width: cardSize.width, height: cardSize.height - stackInset)
         if stackInset > 0 && layersBehind.isEmpty {
             for _ in 0..<2 {
                 let layer = NSView()
@@ -1461,8 +1454,6 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
         for (index, layer) in layersBehind.enumerated() {
             layer.isHidden = stackInset == 0
-            let offset = CGFloat(2 - index) * 4
-            layer.frame = NSRect(x: offset, y: stackInset - offset, width: cardSize.width - 2 * offset, height: 34)
             layer.layer?.backgroundColor = NSColor(white: index == 0 ? 0.20 : 0.28, alpha: motionInput.reduceTransparency ? 1 : 0.85).cgColor
             layer.layer?.borderWidth = motionInput.increaseContrast ? 1.5 : 0.5
             layer.layer?.borderColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.8 : 0.32).cgColor
@@ -1471,6 +1462,19 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         if self.contentView !== cardView {
             self.contentView = cardView
         }
+    }
+
+    func applyMeasuredFrame(_ target: NSRect, display: Bool) {
+        guard let card = persistentCardView, let surface = persistentSurfaceContainer else { return }
+        card.layoutSubtreeIfNeeded()
+        if frame != target { setFrame(target, display: false) }
+        let bounds = card.bounds
+        surface.frame = NSRect(x: 0, y: stackInset, width: bounds.width, height: bounds.height - stackInset)
+        for (index, layer) in layersBehind.enumerated() {
+            let offset = CGFloat(2 - index) * 4
+            layer.frame = NSRect(x: offset, y: stackInset - offset, width: bounds.width - 2 * offset, height: 34)
+        }
+        if display { displayIfNeeded() }
     }
 
     private func installExpansion(in stack: NSStackView, card: BannerCardView) {
@@ -1484,6 +1488,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         listHeight?.isActive = false
         listHeight = list.heightAnchor.constraint(equalToConstant: 96)
         list.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        if let footer {
+            stack.addArrangedSubview(footer)
+            return
+        }
 
         let collapse = PillActionButton(title: "접기", leadingSymbol: "chevron.up", toolTip: "메시지 접기") { [weak self] in
             self?.toggleExpansion()

@@ -5,6 +5,40 @@ import XCTest
 
 @MainActor
 final class BannerExpansionPlacementTests: XCTestCase {
+    func testPhotoCollapseWhenNeighborExpands() throws {
+        for position in [BannerPosition.topLeft, .topCenter, .topRight, .bottomRight] {
+            for scale in [70, 100, 160] {
+                for reduced in [false, true] {
+                    let f = Fixture(position: position, scale: scale, duration: 0)
+                    f.reduced = reduced
+                    defer { f.coordinator.stop() }
+                    var photo = f.message(3, room: "Photos")
+                    photo.attachment = NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil,
+                                                              previewData: Data(base64Encoded: BannerMediaTests.photo))
+                    let dm = (4...9).map { f.message($0, room: "DM", priority: .dm) }
+                    f.coordinator.apply(([f.message(1, room: "Photos"), f.message(2, room: "Photos"), photo] + dm).map { .showBanner($0) })
+                    let panels = f.coordinator.activeBannerPanelsForTesting
+                    let p = try XCTUnwrap(panels.first { $0.notification.title == "Photos" })
+                    let other = try XCTUnwrap(panels.first { $0 !== p })
+                    let size = p.cardSize
+                    for _ in 0..<2 {
+                        p.onToggleExpansionRequested?(p)
+                        XCTAssertTrue(p.isExpanded)
+                        other.onToggleExpansionRequested?(other)
+                        XCTAssertFalse(p.isExpanded)
+                        XCTAssertTrue(other.isExpanded)
+                        assertFrames(panels, fit: f.rect)
+                        XCTAssertEqual(p.cardSize, size)
+                        XCTAssertEqual(p.frame.size, size)
+                        XCTAssertEqual(p.contentView?.bounds.size, size)
+                        XCTAssertEqual(try XCTUnwrap(p.contentView?.subviews.map(\.frame.height).max()), size.height - 8, accuracy: 1)
+                        XCTAssertEqual(try XCTUnwrap(p.contentBottomInsetForTesting), 14, accuracy: 1)
+                    }
+                }
+            }
+        }
+    }
+
     func testExpandedStackFitsEveryAnchorAndFontScale() throws {
         for position in [BannerPosition.topLeft, .topCenter, .topRight, .bottomRight] {
             for scale in [70, 100, 160] {
@@ -280,6 +314,7 @@ final class BannerExpansionPlacementTests: XCTestCase {
         var now = Date(timeIntervalSince1970: 1_796_173_260)
         var height: CGFloat = 875
         var displayAvailable = true
+        var reduced = true
         var rect: DisplayRect { DisplayRect(x: -5000, y: -5000, width: 1280, height: Double(height)) }
         lazy var coordinator = OverlayCoordinator(
             displaysProvider: { [unowned self] in
@@ -287,7 +322,9 @@ final class BannerExpansionPlacementTests: XCTestCase {
                 return [DisplayDescriptor(displayId: 1, name: "TestDisplay", frame: rect, visibleFrame: rect, isPrimary: true)]
             },
             settingsProvider: { [unowned self] in settings },
-            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true, increaseContrast: true, reduceTransparency: true) },
+            motionInputProvider: { [unowned self] in
+                AccessibilityMotionInput(reduceMotion: reduced, increaseContrast: reduced, reduceTransparency: reduced)
+            },
             nowProvider: { [unowned self] in now }
         )
 

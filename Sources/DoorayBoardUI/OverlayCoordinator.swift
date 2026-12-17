@@ -838,9 +838,11 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         }
         expanded?.setExpanded(true, maxHeight: min(heightLimit, max(1, availableHeight - siblingsHeight)))
 
+        let restoring = visible.filter(\.isSpaceHidden)
+        for panel in restoring { panel.setSpaceHidden(false) }
         let frames = computeBannerFrames(for: visible, in: display.visibleFrame, position: settings.bannerPosition)
-        for (panel, frame) in zip(visible, frames) where panel.frame != frame {
-            panel.setFrame(frame, display: panel.isVisible)
+        for (panel, frame) in zip(visible, frames) {
+            panel.applyMeasuredFrame(frame, display: panel.isVisible)
         }
         for panel in visible {
             if panel === arriving {
@@ -851,10 +853,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                 panel.syncHoverFromCursor()
                 didPresent(panel, duration: settings.toastDuration)
             } else {
-                if panel.isSpaceHidden {
-                    panel.showWithoutActivating()
-                    panel.setSpaceHidden(false)
-                }
+                if restoring.contains(panel) { panel.showWithoutActivating() }
                 panel.syncHoverFromCursor()
             }
         }

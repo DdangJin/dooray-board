@@ -5,11 +5,45 @@ import XCTest
 
 @MainActor
 final class BannerMediaTests: XCTestCase {
-    private static let photo = "iVBORw0KGgoAAAANSUhEUgAAAUAAAACgAQAAAABV2IgxAAAALklEQVR4nO3KoQEAAAwCIP9/Wl9YWIRMehRRFEVRFEVRFEVRFEVRFEVRFEXxIw58nuhpBhoosQAAAABJRU5ErkJggg=="
+    static let photo = "iVBORw0KGgoAAAANSUhEUgAAAUAAAACgAQAAAABV2IgxAAAALklEQVR4nO3KoQEAAAwCIP9/Wl9YWIRMehRRFEVRFEVRFEVRFEVRFEVRFEXxIw58nuhpBhoosQAAAABJRU5ErkJggg=="
     private static let sticker = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABAAQAAAACCEkxzAAAAEklEQVR4nGP4DwUMo4xRBukMAOPT/hD4qL4fAAAAAElFTkSuQmCC"
 
     override func setUp() async throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
+    }
+
+    func testPhotoCollapseRoundTrip() async throws {
+        let first = makeNotification(body: "이전")
+        let second = makeNotification(body: "다음", rec: 2)
+        var photo = makeNotification(body: "[사진]", rec: 3)
+        let panel = BannerPanel(notification: first)
+        let control = BannerPanel(notification: first)
+        defer { panel.close(); control.close() }
+        for p in [panel, control] { p.coalesce(second); p.coalesce(photo) }
+        panel.setExpanded(true, maxHeight: 480)
+        photo.attachment = mediaAttachment(try XCTUnwrap(Data(base64Encoded: Self.photo)))
+        for p in [panel, control] {
+            p.update(with: photo)
+            p.displaySummary(CardSummaryResult(text: "사진 공유"))
+        }
+        let root = try XCTUnwrap(panel.contentView)
+        for _ in 0..<2 {
+            panel.setExpanded(true, maxHeight: 480)
+            panel.setExpanded(false, maxHeight: 0)
+            for delay in [0, 220] {
+                if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
+                root.layoutSubtreeIfNeeded()
+                XCTAssertEqual(panel.cardSize, control.cardSize)
+                XCTAssertEqual(panel.frame.height, panel.cardSize.height, accuracy: 1)
+                XCTAssertEqual(root.bounds.height, panel.cardSize.height, accuracy: 1)
+                XCTAssertEqual(try XCTUnwrap(root.subviews.map(\.frame.height).max()), panel.cardSize.height - 8, accuracy: 1)
+                XCTAssertEqual(try XCTUnwrap(panel.contentBottomInsetForTesting), 14, accuracy: 1)
+                let size = try XCTUnwrap(findPreview(in: root)).frame.size
+                XCTAssertGreaterThan(size.height, 0)
+                XCTAssertLessThanOrEqual(size.height, 72)
+                XCTAssertEqual(size.width, 2 * size.height, accuracy: 1)
+            }
+        }
     }
 
     func testLatePhotoPreviewFitsBannerAndPreservesSpokenBody() throws {
