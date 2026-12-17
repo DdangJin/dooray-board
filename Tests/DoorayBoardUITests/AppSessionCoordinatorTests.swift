@@ -2179,6 +2179,46 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.workspace.activateCount, 0)
     }
 
+    func testMenuVoiceOverAndHeaderDragHideWithoutHandling() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
+        defer { h.overlay.stop() }
+        h.coordinator.handleWatcherEvent(.notifications([bannerNote(41, "문서", room: "41"), bannerNote(42, "검토", room: "42")]))
+        let initial = h.engine.snapshot
+        for input in ["menu", "voiceOver", "drag"] {
+            let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+            let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+            let name = "새 알림까지 모두 가리기"
+            let action = try XCTUnwrap(card.accessibilityCustomActions()?.first { $0.name == name })
+            switch input {
+            case "menu":
+                let menu = panel.contextMenuForTesting()
+                let index = try XCTUnwrap(menu.items.firstIndex { $0.title == name })
+                XCTAssertEqual(menu.items[index + 1].title, "배너 닫기")
+                menu.performActionForItem(at: index)
+            case "voiceOver": XCTAssertTrue(action.handler?() == true)
+            default:
+                card.layoutSubtreeIfNeeded()
+                let header = try XCTUnwrap(card.expansionHeader)
+                let start = header.convert(NSPoint(x: 8, y: header.bounds.midY), to: nil)
+                for type in [NSEvent.EventType.leftMouseDown, .leftMouseDragged, .leftMouseUp] {
+                    let point = NSPoint(x: start.x, y: start.y + (type == .leftMouseDown ? 0 : 24))
+                    let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0,
+                                                               windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+                    if type == .leftMouseDown { card.mouseDown(with: event) }
+                    else if type == .leftMouseDragged { card.mouseDragged(with: event) }
+                    else { card.mouseUp(with: event) }
+                }
+            }
+            XCTAssertTrue(h.engine.snapshot.isBannerStackHidden)
+            XCTAssertEqual(h.overlay.activeBannerCount, 0)
+            XCTAssertEqual(h.engine.snapshot.dailyHandledCount, initial.dailyHandledCount)
+            XCTAssertEqual(h.engine.snapshot.recentNotifications, initial.recentNotifications)
+            h.coordinator.setBannerStackHidden(false)
+            XCTAssertFalse(action.handler?() ?? true)
+            XCTAssertEqual(h.overlay.activeBannerCount, 2)
+        }
+    }
+
     func testManualBannerStackRestoreDoesNotReplayReadHistoryOrStartAnUnlimitedTimer() throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 6))
         defer { h.overlay.stop() }

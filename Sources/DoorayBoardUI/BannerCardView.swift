@@ -44,13 +44,14 @@ public final class BannerCardView: AccessibleCardContainerView {
     public var attachmentBoxes: [NSView] = []
 
     var onToggleExpansion: (() -> Void)?
-    var onHideBannerStack: (() -> Void)?
+    var onHideBannerStack: (() -> Void)? {
+        didSet { if onHideBannerStack == nil { cancelGestures() } }
+    }
     var messageCount = 1
     var isExpanded = false {
         didSet {
             guard isExpanded != oldValue else { return }
-            if scrollAxis == .horizontal { resetDragVisual(animated: false) }
-            resetScrollGesture()
+            cancelGestures()
         }
     }
     weak var messageList: BannerMessageListView?
@@ -68,6 +69,9 @@ public final class BannerCardView: AccessibleCardContainerView {
     private var pressOrigin: NSPoint?
     private var didDrag = false
     private var verticalDrag = false
+    private var startedOnHeader = false
+    private var hideHint: NSTextField?
+    var hideHintText: String? { hideHint?.stringValue }
 
     private enum ScrollAxis { case horizontal, vertical }
     private var scrollAxis: ScrollAxis?
@@ -120,9 +124,7 @@ public final class BannerCardView: AccessibleCardContainerView {
 
     override public func viewDidHide() {
         super.viewDidHide()
-        pressOrigin = nil
-        resetScrollGesture()
-        resetDragVisual(animated: false)
+        cancelGestures()
         if isCursorInside {
             isCursorInside = false
             onHoverChanged?(false)
@@ -167,6 +169,13 @@ public final class BannerCardView: AccessibleCardContainerView {
                 return true
             })
         }
+        if onHideBannerStack != nil {
+            actions.append(NSAccessibilityCustomAction(name: "새 알림까지 모두 가리기") { [weak self] in
+                guard let hide = self?.onHideBannerStack else { return false }
+                hide()
+                return true
+            })
+        }
         if onDismiss != nil {
             actions.append(NSAccessibilityCustomAction(name: onActivate == nil ? "탐색 끝내기" : "닫기") { [weak self] in
                 guard let dismiss = self?.onDismiss else { return false }
@@ -204,6 +213,7 @@ public final class BannerCardView: AccessibleCardContainerView {
         resetScrollGesture()
         resetDragVisual(animated: false)
         pressOrigin = event.locationInWindow
+        startedOnHeader = startsOnHeader(pt)
         didDrag = false
         alphaValue = 0.88
         if !MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
@@ -222,15 +232,19 @@ public final class BannerCardView: AccessibleCardContainerView {
             verticalDrag = abs(dy) >= abs(dx)
         }
         updateSwipe(dx, dy, vertical: verticalDrag)
+        if verticalDrag && startedOnHeader { showHideHint(dx: dx, up: dy, threshold: 24) }
     }
 
     override public func mouseUp(with event: NSEvent) {
         guard let origin = pressOrigin else { return }
         pressOrigin = nil
+        defer { startedOnHeader = false }
         let point = event.locationInWindow
         let dx = point.x - origin.x, dy = point.y - origin.y
         if didDrag || max(abs(dx), abs(dy)) >= 5 {
-            finishSwipe(dx, dy, vertical: didDrag ? verticalDrag : abs(dy) >= abs(dx))
+            let vertical = didDrag ? verticalDrag : abs(dy) >= abs(dx)
+            if vertical && startedOnHeader { finishHeaderSwipe(dx: dx, up: dy, threshold: 24) }
+            else { finishSwipe(dx, dy, vertical: vertical) }
             return
         }
         resetDragVisual(animated: false)
@@ -252,14 +266,10 @@ public final class BannerCardView: AccessibleCardContainerView {
         // At a scroll limit AppKit may send the event back up the responder chain.
         guard !forwardingListScroll else { return }
         if !event.momentumPhase.isEmpty {
-            if scrollAxis == .vertical {
-                forwardToScrollList(event)
-            }
-            if event.momentumPhase.contains(.ended) || event.momentumPhase.contains(.cancelled) {
-                resetScrollGesture()
-            }
-        } else if !event.phase.isEmpty {
-            trackSwipe(phase: event.phase, dx: event.scrollingDeltaX, dy: event.scrollingDeltaY, event: event)
+            handleMomentum(event.momentumPhase, event: event)
+        } else if !event.phase.isEmpty && event.hasPreciseScrollingDeltas {
+            trackSwipe(phase: event.phase, dx: event.scrollingDeltaX, dy: event.scrollingDeltaY,
+                       event: event, inverted: event.isDirectionInvertedFromDevice)
         } else if abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX),
                   let list = messageList(at: convert(event.locationInWindow, from: nil)) {
             forwardScroll(event, to: list)
@@ -268,13 +278,20 @@ public final class BannerCardView: AccessibleCardContainerView {
         }
     }
 
-    func trackSwipe(phase: NSEvent.Phase, dx: CGFloat, dy: CGFloat, event: NSEvent? = nil) {
+    func handleMomentum(_ phase: NSEvent.Phase, event: NSEvent) {
+        if scrollAxis == .vertical { forwardToScrollList(event) }
+        if phase.contains(.ended) || phase.contains(.cancelled) { resetScrollGesture() }
+    }
+
+    func trackSwipe(phase: NSEvent.Phase, dx: CGFloat, dy: CGFloat, event: NSEvent? = nil, inverted: Bool = false) {
         guard pressOrigin == nil else { return }
         if phase.contains(.began) {
             resetScrollGesture()
             scrollOffset = .zero
             if let event {
-                scrollList = messageList(at: convert(event.locationInWindow, from: nil))
+                let point = convert(event.locationInWindow, from: nil)
+                startedOnHeader = startsOnHeader(point)
+                scrollList = messageList(at: point)
             }
         }
         guard var offset = scrollOffset else { return }
@@ -300,7 +317,16 @@ public final class BannerCardView: AccessibleCardContainerView {
 
         switch scrollAxis {
         case .vertical:
-            if let event { forwardToScrollList(event) }
+            if startedOnHeader {
+                offset.x += dx
+                offset.y += inverted ? -dy : dy
+                scrollOffset = offset
+                if phase.contains(.ended) {
+                    finishHeaderSwipe(dx: offset.x, up: offset.y, threshold: 48)
+                } else {
+                    showHideHint(dx: offset.x, up: offset.y, threshold: 48)
+                }
+            } else if let event { forwardToScrollList(event) }
         case .horizontal:
             offset.x += dx
             offset.y += dy
@@ -316,11 +342,53 @@ public final class BannerCardView: AccessibleCardContainerView {
         if phase.contains(.ended) {
             scrollOffset = nil
             scrollStartEvent = nil
+            startedOnHeader = false
             // Keep the chosen axis and list for any following momentum events.
         }
     }
 
+    private func startsOnHeader(_ point: NSPoint) -> Bool {
+        guard onHideBannerStack != nil, let header = expansionHeader, !header.isHiddenOrHasHiddenAncestor else { return false }
+        return convert(header.bounds, from: header).contains(point) && !isEventInSubview(point)
+    }
+
+    private func showHideHint(dx: CGFloat, up: CGFloat, threshold: CGFloat) {
+        guard up >= 6, let header = expansionHeader else { clearHint(); return }
+        let label = hideHint ?? NSTextField(labelWithString: "")
+        if hideHint == nil {
+            label.setAccessibilityElement(false)
+            label.textColor = .white
+            label.font = .systemFont(ofSize: 12, weight: .semibold)
+            label.drawsBackground = true
+            label.backgroundColor = .black
+            addSubview(label)
+            hideHint = label
+        }
+        label.stringValue = up >= max(threshold, 1.5 * abs(dx)) ? "놓으면 모두 가리기" : "위로 쓸어 모두 가리기"
+        label.sizeToFit()
+        label.setFrameOrigin(NSPoint(x: floor(bounds.midX - label.frame.width / 2),
+                                     y: convert(header.bounds, from: header).minY - label.frame.height - 3))
+    }
+
+    private func finishHeaderSwipe(dx: CGFloat, up: CGFloat, threshold: CGFloat) {
+        cancelGestures()
+        if up >= max(threshold, 1.5 * abs(dx)) { onHideBannerStack?() }
+    }
+
+    private func clearHint() {
+        hideHint?.removeFromSuperview()
+        hideHint = nil
+    }
+
+    private func cancelGestures() {
+        pressOrigin = nil
+        resetScrollGesture()
+        resetDragVisual(animated: false)
+    }
+
     private func resetScrollGesture() {
+        startedOnHeader = false
+        clearHint()
         scrollAxis = nil
         scrollOffset = nil
         scrollStartEvent = nil

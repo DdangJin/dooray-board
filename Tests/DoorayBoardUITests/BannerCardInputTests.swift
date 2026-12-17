@@ -131,6 +131,95 @@ final class BannerCardInputTests: XCTestCase {
         XCTAssertEqual(dismissed, 1)
     }
 
+    func testHeaderDragBoundariesAndReversal() throws {
+        let (window, card) = makeCard()
+        defer { window.close() }
+        let header = NSView(frame: NSRect(x: 20, y: 140, width: 320, height: 25))
+        card.addSubview(header)
+        card.expansionHeader = header
+        let control = NSButton(frame: NSRect(x: 280, y: 140, width: 25, height: 25))
+        card.addSubview(control)
+        card.actionButtons = [control]
+        var hidden = 0, dismissed = 0
+        card.onHideBannerStack = { hidden += 1 }
+        card.onDismiss = { dismissed += 1 }
+        card.onActivate = { _ in XCTFail("drag opened room") }
+        let start = NSPoint(x: 140, y: 150)
+        func drag(_ dx: CGFloat, _ dy: CGFloat, from p: NSPoint, reverse: Bool = false) throws {
+            let end = NSPoint(x: p.x + dx, y: p.y + dy)
+            try card.mouseDown(with: mouse(.leftMouseDown, at: p, in: card))
+            try card.mouseDragged(with: mouse(.leftMouseDragged, at: end, in: card))
+            if p == start && dx == 0 && dy >= 6 {
+                XCTAssertEqual(card.hideHintText, dy >= 24 ? "놓으면 모두 가리기" : "위로 쓸어 모두 가리기")
+            }
+            try card.mouseUp(with: mouse(.leftMouseUp, at: reverse ? p : end, in: card))
+            XCTAssertNil(card.hideHintText)
+        }
+        try drag(0, 6, from: start)
+        try drag(0, 23, from: start)
+        try drag(0, -50, from: start)
+        try drag(20, 24, from: start)
+        try drag(0, 30, from: start, reverse: true)
+        try drag(0, 80, from: NSPoint(x: 140, y: 70))
+        try drag(0, 24, from: NSPoint(x: 140, y: 170))
+        try drag(0, 24, from: NSPoint(x: 290, y: 150))
+        XCTAssertEqual(hidden, 0)
+        try drag(0, 24, from: start)
+        for sign: CGFloat in [-1, 1] {
+            try drag(sign * 63, 0, from: start)
+            try drag(sign * 64, 0, from: start)
+        }
+        XCTAssertEqual(hidden, 1)
+        XCTAssertEqual(dismissed, 2)
+    }
+
+    func testTrackpadHeaderLocksDirectionAndClearsHint() throws {
+        let (window, card) = makeCard()
+        defer { window.close() }
+        let header = NSView(frame: NSRect(x: 20, y: 140, width: 320, height: 25))
+        card.addSubview(header)
+        card.expansionHeader = header
+        var hidden = 0, dismissed = 0
+        card.onHideBannerStack = { hidden += 1 }
+        card.onDismiss = { dismissed += 1 }
+        let start = try mouse(.leftMouseDown, at: NSPoint(x: 140, y: 150), in: card)
+        let body = try mouse(.leftMouseDown, at: NSPoint(x: 140, y: 90), in: card)
+        for inverted in [false, true] {
+            let sign: CGFloat = inverted ? -1 : 1
+            func swipe(_ dy: CGFloat, dx: CGFloat = 0, end: NSEvent.Phase = .ended, back: CGFloat = 0) {
+                card.trackSwipe(phase: .began, dx: 0, dy: 0, event: start, inverted: inverted)
+                card.trackSwipe(phase: .changed, dx: dx, dy: dy * sign, inverted: inverted)
+                card.trackSwipe(phase: end, dx: 0, dy: back * sign, inverted: inverted)
+                XCTAssertNil(card.hideHintText)
+            }
+            let before = hidden
+            swipe(47); swipe(-60); swipe(48, dx: 40); swipe(60, end: .cancelled); swipe(60, back: -20)
+            XCTAssertEqual(hidden, before)
+            swipe(48)
+            XCTAssertEqual(hidden, before + 1)
+        }
+        card.trackSwipe(phase: .began, dx: 0, dy: 6, event: start)
+        card.handleMomentum(.changed, event: start)
+        card.handleMomentum(.ended, event: start)
+        XCTAssertNil(card.hideHintText)
+        card.trackSwipe(phase: .ended, dx: 0, dy: 60, event: start)
+        for event in [body, nil] {
+            card.trackSwipe(phase: .began, dx: 0, dy: 10, event: event)
+            card.trackSwipe(phase: .ended, dx: 0, dy: 60, event: start)
+        }
+        card.trackSwipe(phase: .began, dx: 0, dy: 50, event: start)
+        XCTAssertEqual(card.hideHintText, "놓으면 모두 가리기")
+        card.isExpanded = true
+        XCTAssertNil(card.hideHintText)
+        card.trackSwipe(phase: .ended, dx: 0, dy: 60, event: start)
+        for dx: CGFloat in [-64, -63, 63, 64] {
+            card.trackSwipe(phase: .began, dx: dx, dy: 0, event: start)
+            card.trackSwipe(phase: .ended, dx: 0, dy: 0)
+        }
+        XCTAssertEqual(hidden, 2)
+        XCTAssertEqual(dismissed, 2)
+    }
+
     private func makeCard() -> (NSWindow, BannerCardView) {
         let bounds = NSRect(x: 0, y: 0, width: 360, height: 180)
         let window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)

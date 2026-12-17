@@ -37,6 +37,14 @@ extension AppDelegate {
         sessionCoordinator.dismissVisible()
     }
 
+    @objc func hideBannerStack() {
+        sessionCoordinator.setBannerStackHidden(true)
+    }
+
+    @objc func revealBannerStack() {
+        sessionCoordinator.setBannerStackHidden(false)
+    }
+
     @objc func toggleHideBoard() {
         sessionCoordinator.toggleHideBoard()
     }

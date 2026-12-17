@@ -358,7 +358,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     var onHideBannerStackRequested: (() -> Void)? {
-        didSet { persistentCardView?.onHideBannerStack = isClosing ? nil : onHideBannerStackRequested }
+        didSet {
+            persistentCardView?.onHideBannerStack = isClosing ? nil : onHideBannerStackRequested
+            updateHeaderHelp()
+        }
     }
     public var onDismissRequested: ((BannerPanel) -> Void)?
     public var onActivateRequested: ((BannerPanel, Bool) -> Void)?
@@ -1265,7 +1268,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
 
         let grouped = messageCount > 1
-        persistentHeaderRow?.toolTip = canExpand ? (isExpanded ? "클릭하여 접기" : "클릭하여 펼치기") : nil
+        updateHeaderHelp()
         let mediaSize = grouped ? NSSize(width: Self.textColumnWidth, height: 72) : Self.mediaMaxSize
         persistentMediaPreview?.update(
             data: privacyMasked || isExpanded || compact ? nil : notification.attachment?.previewData,
@@ -1680,6 +1683,12 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
     // MARK: - Context Menu (Board Parity)
 
+    private func updateHeaderHelp() {
+        let toggle = canExpand ? (isExpanded ? "클릭하여 접기" : "클릭하여 펼치기") : nil
+        let hide = onHideBannerStackRequested == nil ? nil : "위로 쓸어 새 알림까지 모두 가리기"
+        persistentHeaderRow?.toolTip = [toggle, hide].compactMap { $0 }.joined(separator: " · ")
+    }
+
     private func buildContextMenu() -> NSMenu {
         let menu = NSMenu()
 
@@ -1780,6 +1789,11 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
         menu.addItem(.separator())
 
+        if onHideBannerStackRequested != nil {
+            let hide = NSMenuItem(title: "새 알림까지 모두 가리기", action: #selector(contextHideBannerStack), keyEquivalent: "")
+            hide.target = self
+            menu.addItem(hide)
+        }
         let dismissItem = NSMenuItem(title: "배너 닫기", action: #selector(contextDismissBanner), keyEquivalent: "")
         dismissItem.target = self
         menu.addItem(dismissItem)
@@ -1858,6 +1872,11 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     @objc private func contextMuteToday() {
         guard !isClosing else { return }
         onMuteChannelTemporarilyRequested?(self, 8 * 3600)
+    }
+
+    @objc private func contextHideBannerStack() {
+        guard !isClosing else { return }
+        onHideBannerStackRequested?()
     }
 
     @objc private func contextDismissBanner() {

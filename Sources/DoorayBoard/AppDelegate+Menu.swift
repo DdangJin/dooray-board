@@ -88,6 +88,7 @@ extension AppDelegate {
         if isRightClick {
             quickControlPanel?.dismiss()
             let menu = NSMenu()
+            menu.autoenablesItems = false
             populateRightClickMenu(menu)
             if NSWorkspace.shared.isVoiceOverEnabled, let window = sender.window {
                 // End menu tracking before VoiceOver routes back into the app's floating panels.
@@ -189,6 +190,15 @@ extension AppDelegate {
                 symbolName: settings.isBoardHidden ? "eye" : "eye.slash",
                 action: #selector(toggleHideBoard)
             ))
+        } else {
+            let hidden = engine.snapshot.isBannerStackHidden
+            let item = makeSymbolMenuItem(
+                title: hidden ? "가린 배너 다시 보기" : "새 알림까지 모두 가리기",
+                symbolName: hidden ? "eye" : "eye.slash",
+                action: hidden ? #selector(revealBannerStack) : #selector(hideBannerStack)
+            )
+            item.isEnabled = hidden || engine.visibleCount > 0
+            menu.addItem(item)
         }
 
         let switchModeItem = makeSymbolMenuItem(
