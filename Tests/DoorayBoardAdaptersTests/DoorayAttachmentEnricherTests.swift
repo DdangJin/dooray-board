@@ -1374,6 +1374,55 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
+    @Test("Offline transport bounds detail fan-out and successful authorization reopens it")
+    func offlineThreadDetails() async throws {
+        try await withTempDirectoryAsync { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('.dooray.com', 'SESSION', 'test', 100, 100);")
+            }
+            let host = "offline-details.dooray.com"
+            let clock = FakeClock()
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            let requests = LockedArray<String>()
+            let online = LockedBox(false)
+            StubURLProtocol.register(host: host) { request in
+                let url = request.url!
+                requests.append(url.lastPathComponent)
+                guard online.value else { throw URLError(.notConnectedToInternet) }
+                let content = url.lastPathComponent == "me"
+                    ? #"{"id":"42","accessToken":"test","websocketUrl":"/socket"}"#
+                    : #"{"type":"thread","channelId":"25","parentChannelId":"90"}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data("{\"result\":{\"content\":\(content)}}".utf8))
+            }
+            defer { session.invalidateAndCancel(); StubURLProtocol.unregister(host: host) }
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host),
+                session: session, clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+            )
+            func fetch(_ ids: [String]) async -> DoorayThreadChannelsSnapshot? {
+                await withCheckedContinuation { continuation in
+                    enricher.fetchThreadChannels(channelIds: ids) { continuation.resume(returning: $0) }
+                }
+            }
+            #expect(await fetch((11...29).map(String.init)) == nil)
+            let count = requests.count
+            #expect((1...4).contains(count))
+            #expect(await fetch(["25"]) == nil)
+            #expect(requests.count == count)
+            clock.advance(by: 61)
+            #expect(await fetch(["25"]) == nil)
+            #expect(requests.count == count + 1)
+            online.value = true
+            #expect(await enricher.authorizeThreadSocket() != nil)
+            #expect(await fetch(["25"])?.threads.first?.channelId == "25")
+        }
+    }
+
     @Test("Thread details cap active requests and complete pending batches on deinit")
     func threadDetailsBoundedAndCompleteOnDeinit() async throws {
         try await withTempDirectoryAsync { dir in

@@ -243,12 +243,12 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
         self.connection = nil
         let status = (connection.socket.response as? HTTPURLResponse)?.statusCode
         connection.cancel()
-        retry(reason: reason, status: status)
+        retry(reason: reason, status: status, wasOpen: connection.opened)
         if connection.opened { receiver?(.disconnected) }
     }
 
-    private func retry(reason: Failure, status: Int? = nil) {
-        logger?.log("thread-socket", "disconnected", level: .warning, fields: [
+    private func retry(reason: Failure, status: Int? = nil, wasOpen: Bool = false) {
+        logger?.log("thread-socket", wasOpen ? "disconnected" : "connectFailed", level: .warning, fields: [
             "reason": .code(reason.rawValue), "http": .number(status), "retrySeconds": .number(retrySeconds),
         ])
         let delay = Duration.seconds(retrySeconds)

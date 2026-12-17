@@ -64,7 +64,7 @@ struct ThreadSocketTests {
         #expect(delay == .seconds(1))
         #expect(logger.messages == [
             "[thread-socket] level=info event=connecting",
-            "[thread-socket] level=warning event=disconnected reason=authorization retrySeconds=1",
+            "[thread-socket] level=warning event=connectFailed reason=authorization retrySeconds=1",
             "[thread-socket] level=info event=stopped",
         ])
     }

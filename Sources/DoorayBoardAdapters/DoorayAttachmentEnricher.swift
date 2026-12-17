@@ -286,6 +286,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private var threadDetailWaiters: [String: [(String, ThreadDetail) -> Void]] = [:]
     private var pendingThreadDetails: Set<String> = []
     private var activeThreadDetailCount = 0
+    private var detailOfflineUntil: Date = .distantPast
     private var inFlightMemberWaiters: [String: [@Sendable () -> Void]] = [:]
     private var channelLogsCache: [String: (logs: [[String: Any]], hasPrev: Bool, limit: Int, fetchedAt: Date)] = [:]
     private var memberNameCache: [String: (name: String?, fetchedAt: Date)] = [:]
@@ -1164,6 +1165,14 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     }
 
     private func startPendingThreadDetails() {
+        guard !pendingThreadDetails.isEmpty else { return }
+        // Fail queued waiters together; socket authorization can still probe for recovery.
+        if clock.now() < detailOfflineUntil {
+            while let id = pendingThreadDetails.popFirst() {
+                threadDetailWaiters.removeValue(forKey: id)?.forEach { $0(id, .failed) }
+            }
+            return
+        }
         while activeThreadDetailCount < 4, let id = pendingThreadDetails.popFirst() {
             activeThreadDetailCount += 1
             fetchAuthenticatedWAPIAsync(path: "/messenger/v1/api/channel/\(id)", operation: .threadDetail(id)) { [weak self] data, didSucceed in
@@ -1204,6 +1213,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                         return
                     }
                     queue.async { [weak self] in
+                        self?.detailOfflineUntil = .distantPast
                         continuation.resume(returning: self?.makeThreadSocketAuthorization(from: data, host: host))
                     }
                 }
@@ -1789,7 +1799,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
         let state = RequestState()
 
-        let finishOnce: @Sendable (Data?, Int, Bool) -> Void = { data, statusCode, didSucceed in
+        let finishOnce: @Sendable (Data?, Int, Bool, Bool) -> Void = { [weak self] data, statusCode, didSucceed, offline in
             state.lock.lock()
             if state.finished {
                 state.lock.unlock()
@@ -1800,6 +1810,12 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             state.timeoutToken = nil
             state.lock.unlock()
             token?.cancel()
+            if offline, let self {
+                self.enrichQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.detailOfflineUntil = self.clock.now().addingTimeInterval(60)
+                }
+            }
             completion(data, statusCode, didSucceed)
         }
 
@@ -1810,13 +1826,13 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 if !(nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled) {
                     self?.logWAPIFailure(operation, reason: "transport", errorCode: nsErr.domain == NSURLErrorDomain ? nsErr.code : nil)
                 }
-                finishOnce(nil, statusCode, false)
+                finishOnce(nil, statusCode, false, nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorNotConnectedToInternet)
                 return
             }
             if let expectedHost {
                 guard let url = response?.url, url.host?.lowercased() == expectedHost,
                       url.scheme == "https", url.port == nil || url.port == 443 else {
-                    finishOnce(nil, 0, false)
+                    finishOnce(nil, 0, false, false)
                     return
                 }
             }
@@ -1824,10 +1840,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 if !Self.authFailureStatusCodes.contains(statusCode) {
                     self?.logWAPIFailure(operation, reason: "httpStatus", statusCode: statusCode)
                 }
-                finishOnce(nil, statusCode, false)
+                finishOnce(nil, statusCode, false, false)
                 return
             }
-            finishOnce(data, statusCode, true)
+            finishOnce(data, statusCode, true, false)
         }
 
         state.lock.lock()

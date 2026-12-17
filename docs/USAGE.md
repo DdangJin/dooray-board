@@ -246,13 +246,16 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 
 | 항목 | 확인할 내용 |
 |---|---|
-| `lastThreadSocketStatus` | 연결(`connected`), 첫 서버 응답과 이후 약 1분 간격의 `pong`, 끊긴 원인과 재시도 시간(`disconnected`), 중지(`stopped`) |
+| `lastThreadSocketStatus` | 연결(`connected`), 첫 응답과 이후 약 1분 간격의 `pong`, 연결 시도 실패(`connectFailed`), 연결 후 단절(`disconnected`), 중지(`stopped`) |
 | `lastThreadSocketReceive` | WebSocket 수신. `channelCreate`는 글타래 생성, `channelLogCreate`는 답글, `channelMemberReadSeqUpdate`는 본인의 채널 읽음 순번 변경 |
 | `lastThreadWatcherStatus` | 글타래 조회·읽음·중복·알림 판정. `filtered reason=notFollowing`은 팔로우하지 않고 직접 멘션도 받지 않은 경우 |
 | `lastWatcherStatus` / `lastDoorayLogStatus` | macOS 알림 감시 상태 / 메신저 로그에서 관찰한 최근 동작 |
 
 **한 답글 추적:** `threadId`와 `seq`가 같은 줄을 비교합니다. `detected`는 보드에 전달, `matchedOS`는 macOS 알림과 일치, `accepted`는 보드 또는 배너에서 수락했다는 뜻입니다.
 일반 대화도 포함하는 읽음 이벤트에는 `channelId`와 `readSeq`를 씁니다.
+
+`gap`의 `firstMissing`은 보충하지 못한 첫 순번입니다. 같은 순번을 다시 조회할 때마다 경고를 남기지는 않습니다.
+`detailFailed`는 글타래별로 연속 실패의 첫 건만 기록합니다. `connectFailed` 횟수는 연결이 끊긴 횟수가 아닙니다.
 
 파일 열기나 쓰기가 실패하면 macOS 통합 로그는 계속 기록하고, 30초가 지난 뒤 첫 로그에서 파일을 다시 엽니다.
 복구하면 `event=recovered`를 기록합니다. 장애 중 파일에 쓰지 못한 로그는 다시 저장하지 않습니다.

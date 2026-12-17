@@ -608,6 +608,76 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.watcher.recentNotifications.compactMap(\.channelSeq) == [2, 1])
     }
 
+    @Test("A missing historical sequence does not keep a new thread polling or mark it read")
+    func historicalGap() {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        h.fetcher.setThreadSnapshot(.init(threads: []))
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        let old = h.clock.now().addingTimeInterval(-3600)
+        h.setFeed(93, read: 0, entries: [h.entry(93)])
+        h.fetcher.setPage(.init(entries: [h.entry(92, at: old), h.entry(84, at: old), h.entry(82, at: old)], hasPrev: false), for: "9101")
+        stream.send(.changed(channelId: "9101", seq: 93))
+        h.watcher.flushForTesting()
+        let polls = h.fetcher.feedPollCount()
+        h.scheduler.advance(by: 600, drain: h.watcher.flushForTesting)
+        #expect(h.fetcher.feedPollCount() == polls)
+        #expect(!h.logger.messages.contains { $0.contains("event=gap ") })
+        h.setFeed(94, read: 0, entries: [h.entry(93), h.entry(94)])
+        stream.send(.changed(channelId: "9101", seq: 94))
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [93, 94])
+        #expect(h.reads.elements.isEmpty && h.partialReads.elements.isEmpty)
+    }
+
+    @Test("Live holes back off without hiding late replies or blocking newer ones")
+    func liveGapBackoff() {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        h.setFeed(1, read: 1)
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+        h.setFeed(3, read: 1, entries: [h.entry(3)])
+        h.fetcher.setPage(.init(entries: [h.entry(3)], hasPrev: false), for: "9101")
+        stream.send(.changed(channelId: "9101", seq: 3))
+        h.watcher.flushForTesting()
+        let polls = h.fetcher.feedPollCount()
+        h.scheduler.advance(by: 121, drain: h.watcher.flushForTesting)
+        #expect(h.fetcher.feedPollCount() == polls + 1)
+        #expect(h.logger.messages.filter { $0.contains("event=gap ") }.count == 1)
+        h.setFeed(4, read: 1, entries: [h.entry(4)])
+        stream.send(.changed(channelId: "9101", seq: 4))
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [3, 4])
+        h.fetcher.setPage(.init(entries: [h.entry(2), h.entry(3), h.entry(4)], hasPrev: false), for: "9101")
+        h.scheduler.advance(by: 600, drain: h.watcher.flushForTesting)
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [3, 4, 2])
+        #expect(h.logger.messages.filter { $0.contains("event=gap ") }.count == 1)
+    }
+
+    @Test("Repeated detail failures report once per outage and reconcile immediately on reconnect")
+    func failedDetailRecovery() {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        h.setFeed(1, read: 1)
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+        stream.send(.disconnected)
+        h.fetcher.setThreadSnapshot(nil, fail: true)
+        h.scheduler.advance(by: 181, drain: h.watcher.flushForTesting)
+        #expect(h.logger.messages.filter { $0.contains("event=detailFailed ") }.count == 1)
+        h.setFeed(2, read: 1, entries: [h.entry(2)])
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [2])
+    }
+
     @Test("A hole between list entries survives failed and empty backfills")
     func middleGapIsRetriedWithoutRedelivery() {
         let h = WatcherHarness()

@@ -129,7 +129,7 @@ grep -E '\[(thread-socket(-rx)?|thread-watcher|watcher|board|toast)\]' "$LOG" | 
 printf '글타래 ID: '; read -r tid
 case "$tid" in ''|*[!0-9]*) echo '숫자 ID 필요' ;; *) grep -E " (threadId|channelId)=${tid}( |$)" "$LOG" | tail -60 ;; esac
 # 장애 및 복구 기록
-grep -E ' level=(warning|error) | event=(recovered|disconnected|connected|pong)( |$)' "$LOG" | tail -40
+grep -E ' level=(warning|error) | event=(recovered|connectFailed|disconnected|connected|pong)( |$)' "$LOG" | tail -40
 ```
 
 | 확인할 질문 | 근거 | 판정할 때 주의할 점 |
@@ -192,6 +192,16 @@ grep -E ' level=(warning|error) | event=(recovered|disconnected|connected|pong)(
 두 경로의 알림이 모두 도착했는지 확인하고 `threadId`, `seq`, 수신 순서, 병합 이벤트와 배너 건수를 대조한다.
 `accepted source=os`가 추가로 기록되면 화면 건수와 함께 남긴다.
 모바일 읽음(R02), 부모 대화방만 열기(R03), 장시간 연결(S01)은 계속 관찰한다.
+
+### 2026-12-16 · 15:54~23:54 KST · 수정 전 8시간 관찰
+
+| 항목 | 관찰 결과 | 수정본에서 다시 확인할 조건 |
+| --- | --- | --- |
+| S01 · 보류 | `pong` 기록 446회, 100초 초과 지연 2회. 기존 `disconnected` 50회 중 인증 단계 47회, 수신 단계 3회 | 8시간 동안 `connectFailed`와 실제 단절을 구분하고 복구 후 답글 수신 확인 |
+| S03 · 실패 | 한 글타래에서 `gap` 349회. 개별 조회 결과 1~94 중 83만 빠졌고 92까지는 감시 시작 전 기록 | 이전 기록 때문에 반복 조회하지 않고, 감시 중 빠진 답글은 나중에 한 번만 표시 |
+| S03 · 실패 | 네트워크 오류 `-1009` 중 상세 조회 실패 665회(글타래 19개), 소켓 인증 요청 실패 47회 | 오프라인 중 상세 조회 제한, 재인증 직후 누락 보충 확인 |
+
+`channelLogCreate` 147회, `deliveryMerged` 8회는 이벤트 수다. 고유 답글 수나 첨부 병합 통과 건수로 세지 않는다.
 
 ### 다음 관찰 기록
 
