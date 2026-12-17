@@ -219,7 +219,14 @@ dwarfdump --uuid /Applications/DoorayBoard.app/Contents/MacOS/DoorayBoard
 awk '$2=="snapshot" {print $1,$3,$4,$5}' "$OBS" | awk 'NR==1 || NR%60==0; END {print}'
 ```
 
-마지막 줄이 `finished;`이고 `observedSec`가 28,800 이상이면 관찰을 마친 것이다.
+마지막 줄의 `finished;`와 `observedSec` 28,800초 이상은 **수집 종료**만 뜻한다.
+S01은 `pmset -g log`에서 화면 꺼짐·절전·DarkWake와 실제 복귀 시각을 대조한 뒤 판정한다.
+이미 제외한 구간을 이중으로 빼지 말고, 깨어 있는 관찰 시간이 8시간에 못 미치면 부족한 시간만큼 추가 관찰한다.
+
+09:46:27 화면 꺼짐과 `stopped`가 일치했다.
+09:46:32 덮개 절전과 09:46:34 DarkWake가 포함된 구간에도 `observedSec`가 181초에서 191초로 늘고 `pongDelays`가 1회 기록됐다.
+이 지연은 망 장애로 세지 않고 화면 복귀 후 `connected`와 `pong`을 확인한다.
+
 실행 중이면 다음 기록을 기다리고, 종료됐는데 `finished;`가 빠졌다면 중단 시각을 남기고 판정을 보류한다.
 각 줄의 건수는 **누적값**이므로 합산하지 않는다.
 
