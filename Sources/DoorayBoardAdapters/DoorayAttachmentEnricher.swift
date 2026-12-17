@@ -287,6 +287,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private var pendingThreadDetails: Set<String> = []
     private var activeThreadDetailCount = 0
     private var detailOfflineUntil: Date = .distantPast
+    private var recoveryGeneration: UInt64 = 0
     private var inFlightMemberWaiters: [String: [@Sendable () -> Void]] = [:]
     private var channelLogsCache: [String: (logs: [[String: Any]], hasPrev: Bool, limit: Int, fetchedAt: Date)] = [:]
     private var memberNameCache: [String: (name: String?, fetchedAt: Date)] = [:]
@@ -1213,8 +1214,12 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                         return
                     }
                     queue.async { [weak self] in
-                        self?.detailOfflineUntil = .distantPast
-                        continuation.resume(returning: self?.makeThreadSocketAuthorization(from: data, host: host))
+                        let authorization = self?.makeThreadSocketAuthorization(from: data, host: host)
+                        if authorization != nil {
+                            self?.recoveryGeneration &+= 1
+                            self?.detailOfflineUntil = .distantPast
+                        }
+                        continuation.resume(returning: authorization)
                     }
                 }
             }
@@ -1799,6 +1804,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
         let state = RequestState()
 
+        let recoveryAtStart = recoveryGeneration
         let finishOnce: @Sendable (Data?, Int, Bool, Bool) -> Void = { [weak self] data, statusCode, didSucceed, offline in
             state.lock.lock()
             if state.finished {
@@ -1812,7 +1818,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             token?.cancel()
             if offline, let self {
                 self.enrichQueue.async { [weak self] in
-                    guard let self else { return }
+                    // An older request can finish after successful socket reauthorization.
+                    guard let self, self.recoveryGeneration == recoveryAtStart else { return }
                     self.detailOfflineUntil = self.clock.now().addingTimeInterval(60)
                 }
             }

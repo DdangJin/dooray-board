@@ -1374,7 +1374,19 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
-    @Test("Offline transport bounds detail fan-out and successful authorization reopens it")
+    private final class DelayedOfflineDetail: URLProtocol, @unchecked Sendable {
+        static let pending = AsyncStream<DelayedOfflineDetail>.makeStream()
+
+        override class func canInit(with request: URLRequest) -> Bool {
+            request.url?.lastPathComponent == "30"
+        }
+
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+        override func startLoading() { Self.pending.continuation.yield(self) }
+        override func stopLoading() {}
+    }
+
+    @Test("Offline transport bounds detail fan-out and successful authorization reopens it", .timeLimit(.minutes(1)))
     func offlineThreadDetails() async throws {
         try await withTempDirectoryAsync { dir in
             let cookieDB = dir.appendingPathComponent("Cookies").path
@@ -1385,7 +1397,7 @@ struct DoorayAttachmentEnricherTests {
             let host = "offline-details.dooray.com"
             let clock = FakeClock()
             let config = URLSessionConfiguration.ephemeral
-            config.protocolClasses = [StubURLProtocol.self]
+            config.protocolClasses = [DelayedOfflineDetail.self, StubURLProtocol.self]
             let session = URLSession(configuration: config)
             let requests = LockedArray<String>()
             let online = LockedBox(false)
@@ -1419,6 +1431,15 @@ struct DoorayAttachmentEnricherTests {
             #expect(requests.count == count + 1)
             online.value = true
             #expect(await enricher.authorizeThreadSocket() != nil)
+            #expect(await fetch(["25"])?.threads.first?.channelId == "25")
+
+            let (results, completed) = AsyncStream<DoorayThreadChannelsSnapshot?>.makeStream()
+            enricher.fetchThreadChannels(channelIds: ["30"]) { completed.yield($0); completed.finish() }
+            var pending = DelayedOfflineDetail.pending.stream.makeAsyncIterator()
+            let late = try #require(await pending.next())
+            #expect(await enricher.authorizeThreadSocket() != nil)
+            late.client?.urlProtocol(late, didFailWithError: URLError(.notConnectedToInternet))
+            for await result in results { #expect(result == nil) }
             #expect(await fetch(["25"])?.threads.first?.channelId == "25")
         }
     }
