@@ -100,7 +100,7 @@
 
 - [ ] **S01 장시간 연결**: 깨어 있는 상태로 업무 시간 8시간 동안 `pong`이 이어지는지 확인한다.
     - 절전·망 변경 외 반복 재접속과 긴 공백을 기록한다.
-- [ ] **S02 자원 사용량**: 활동 모니터에서 오전·오후·퇴근 전 CPU와 메모리를 비교한다.
+- [ ] **S02 자원 사용량**: 같은 실행 구간에서 오전·오후·퇴근 전 CPU, RSS와 Physical Footprint를 비교한다.
     - 알림이 뜸해진 뒤에도 부하나 메모리 증가가 지속되는지 확인한다.
 - [ ] **S03 로그 상태**: 경고·오류, 반복되는 `gap`, `detailFailed`를 확인한다.
     - 실제 파일 장애가 있었으면 해소 후 `recovered`와 새 기록을 확인한다.
@@ -233,11 +233,29 @@ S01은 `pmset -g log`에서 화면 꺼짐·절전·DarkWake와 실제 복귀 시
 | 항목 | 대조할 근거 | 판정 기준 |
 | --- | --- | --- |
 | S01 연결 | `pongDelays`, `connectFailed`, `disconnected`, `samplingBreaks` | 100초 초과 지연과 절전·망 전환 시각을 대조한다. 연결 시도 실패와 실제 단절을 구분하고 복구 후 수신을 확인한다. |
-| S02 자원 | 1분 간격 `rssKiB`, `cpuPct` | 같은 PID에서 오전·오후·종료 전 사용량을 비교한다. `appChanged`가 있으면 빌드를 재확인하고 구간을 분리한다. |
+| S02 자원 | 1분 간격 `rssKiB`, `cpuPct`, `footprintKiB`, `peakKiB` | 동일 PID의 유휴 시점끼리 비교한다. `appChanged`가 있으면 빌드를 재확인하고 구간을 분리한다. |
 | S03 반복 실패 | `repeatGap`, `distinctGaps`, `detailFailed`, `offlineDetails` | 같은 글타래의 같은 `firstMissing`이 반복됐는지 앱 로그와 대조한다. `-1009` 발생 시 상세 조회 제한과 재인증 직후 복구를 확인한다. |
 
 `detailFailed`는 수정 후 연속 실패의 첫 건만 기록하므로 이전 665회와 직접 비교하지 않는다.
 망 단절이나 누락이 발생하지 않은 조건은 미관찰로 남기고 아래 표에 항목별 결과를 적는다.
+
+#### S02 추가 측정: Physical Footprint
+
+11:06에 앱을 재시작했다. 이후 PID는 `31623`, 설치 파일 UUID는 `6B9FAF33-0D2A-3149-B9F3-7E2CBCA01BA7`이다.
+11:22:58 KST부터 `dooray-board-footprint`가 기존 관찰의 `snapshot`마다 같은 PID의 메모리를 별도로 측정한다.
+이전 구간은 RSS만 비교한다.
+
+```bash
+FP="$HOME/Library/Logs/dooray-board-footprint-20261217-094329.log"
+tail -n 3 "$FP"
+awk '/ footprintKiB=/ && !seen[$3]++ {print}' "$FP"
+```
+
+- `source` 시각과 PID로 원래 기록을 대조한다. `source=start`는 최초 독립 측정이다.
+- `footprintKiB`는 현재 앱에 귀속되는 메모리, `peakKiB`는 프로세스 시작 이후 최대값이다. RSS와 합산하지 않는다.
+- 최초 측정은 RSS 98,160 KiB, Physical Footprint 36,656 KiB, 최대 39,697 KiB다.
+- 사진 수신 전후와 알림이 사라진 뒤의 현재값을 비교한다. 최대값 상승만으로 누수로 판정하지 않는다.
+- 원래 관찰이 끝나면 보조 관찰도 종료한다. `unavailable`과 `interrupted`는 측정 실패와 중단으로 구분한다.
 
 ### 다음 관찰 기록
 
