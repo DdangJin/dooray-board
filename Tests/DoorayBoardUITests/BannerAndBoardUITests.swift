@@ -2537,6 +2537,37 @@ final class BannerAndBoardUITests: XCTestCase {
         }
     }
 
+    func testExpandedContentOpensExactlyOnce() throws {
+        let first = DoorayNotification(recId: 1, title: "Room", subtitle: nil, body: "First",
+                                       deliveredDate: Date(timeIntervalSince1970: 1), isTest: false)
+        let photo = DoorayNotification(recId: 2, title: "Room", subtitle: nil, body: "[사진]",
+                                       deliveredDate: Date(timeIntervalSince1970: 2), isTest: false,
+                                       attachment: NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil,
+                                                                          previewData: Data(base64Encoded: BannerMediaTests.photo)))
+        let panel = BannerPanel(notification: first)
+        defer { panel.close() }
+        panel.coalesce(photo)
+        panel.displaySummary(CardSummaryResult(text: "사진 공유"))
+        var opened: [Bool] = []
+        panel.onActivateRequested = { _, option in opened.append(option) }
+        let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+        try performClick(on: card, in: panel, at: NSPoint(x: 95, y: 22))
+        XCTAssertTrue(panel.isExpanded)
+        XCTAssertTrue(opened.isEmpty)
+        card.layoutSubtreeIfNeeded()
+        let doc = try XCTUnwrap(card.messageList?.documentView)
+        let body = try XCTUnwrap(collectSubviews(ofType: NSTextField.self, in: doc).first { $0.stringValue == "First" })
+        let preview = try XCTUnwrap(collectSubviews(ofType: BannerMediaPreviewView.self, in: doc).first)
+        let summary = try XCTUnwrap(collectSubviews(ofType: BannerSummaryView.self, in: doc).first)
+        for view: NSView in [body, preview, summary] {
+            let point = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: card)
+            XCTAssertTrue(card.hitTest(point) === card)
+            try performClick(on: card, in: panel, at: point)
+            XCTAssertEqual(opened, [false])
+            opened.removeAll()
+        }
+    }
+
     func testExpandedControlsKeepIndependentTargets() throws {
         let settings = SettingsSnapshot(displayMode: .banner, toastDuration: 0)
         let overlay = makeBannerCoordinator(settings: settings)

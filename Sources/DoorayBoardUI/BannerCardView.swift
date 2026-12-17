@@ -242,6 +242,8 @@ public final class BannerCardView: AccessibleCardContainerView {
             onActivate(optionPressed)
         } else if !isExpanded || isInExpansionHeader(pt) {
             onToggleExpansion?()
+        } else if messageList(at: pt) != nil {
+            onActivate?(false)
         }
     }
 

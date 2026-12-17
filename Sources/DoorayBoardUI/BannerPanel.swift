@@ -1258,6 +1258,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
 
         let grouped = messageCount > 1
+        persistentHeaderRow?.toolTip = canExpand ? (isExpanded ? "클릭하여 접기" : "클릭하여 펼치기") : nil
         let mediaSize = grouped ? NSSize(width: Self.textColumnWidth, height: 72) : Self.mediaMaxSize
         persistentMediaPreview?.update(
             data: privacyMasked || isExpanded || compact ? nil : notification.attachment?.previewData,
@@ -1472,6 +1473,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         expansionColumn = stack
         let list = messageList ?? BannerMessageListView(frame: .zero)
         list.card = card
+        list.toolTip = "클릭하여 대화방 열기"
         list.isHidden = false
         messageList = list
         list.removeFromSuperview()

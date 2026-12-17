@@ -9,12 +9,15 @@ final class BannerCardInputTests: XCTestCase {
         NSApplication.shared.setActivationPolicy(.prohibited)
     }
 
-    func testBodyAndHeaderClicksToggleWithoutOpeningGroupedMessages() throws {
+    func testFirstClickExpandsThenListOpensAndHeaderCollapses() throws {
         let (window, card) = makeCard()
         defer { window.close() }
         let header = NSView(frame: NSRect(x: 20, y: 140, width: 320, height: 25))
         card.addSubview(header)
         card.expansionHeader = header
+        let list = BannerMessageListView(frame: NSRect(x: 20, y: 30, width: 320, height: 100))
+        card.addSubview(list)
+        card.messageList = list
         var opened: [Bool] = []
         var toggled = 0
         var dismissed = 0
@@ -32,6 +35,9 @@ final class BannerCardInputTests: XCTestCase {
         }
         try click(body, in: card)
         XCTAssertTrue(card.isExpanded)
+        XCTAssertEqual(opened, [false])
+        try click(NSPoint(x: 50, y: 10), in: card)
+        XCTAssertEqual(opened, [false])
         try click(body, in: card)
         XCTAssertTrue(card.isExpanded)
         try click(aboveHeader, in: card)
@@ -39,7 +45,7 @@ final class BannerCardInputTests: XCTestCase {
         try click(aboveHeader, in: card)
         XCTAssertTrue(card.isExpanded)
         try click(body, in: card, flags: .option)
-        XCTAssertEqual(opened, [false, true])
+        XCTAssertEqual(opened, [false, false, true])
         XCTAssertEqual(toggled, 3)
         XCTAssertEqual(dismissed, 0)
     }
