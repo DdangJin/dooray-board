@@ -5,7 +5,7 @@ Data-flow and security overview: [ARCHITECTURE.md](ARCHITECTURE.md). User setup 
 
 ## 1. Data Contracts (`Sources/DoorayBoardAdapters/`, `Sources/DoorayBoardCore/`)
 - **Media previews**: `MediaKind` covers DM, group and thread placeholders independently of bot classification. `MediaPreview` reads `type == 5` sticker JSON from `text` and image metadata from `file`.
-  Preserve leading zeros in `stickerId` and the original encoded bytes in `NotificationAttachment.previewData` so GIF timing and transparency survive.
+  Preserve leading zeros in `stickerId` and original multi-frame bytes for GIF playback. `MediaPreview.prepare` downsamples oversized stills on a dedicated serial queue before delivery (1024 × 280 px, orientation applied, PNG with alpha).
 - **Image limits**: `validatedImage` checks the completed response (16 MiB, 50 million pixels), not the number of bytes buffered during transfer. Invalid or unavailable media leaves the original notification text visible.
 - **Channel log cache**: `DoorayAttachmentEnricher` retains validated response bytes, not parsed JSON. On `enrichQueue`, replace the same channel and evict oldest responses first (40 channels, 2 MiB total). Deliver oversized pages without caching them.
   - Reuse only fresh pages with a sufficient requested limit. One timer expires entries after 2.5 seconds even when idle. Memory pressure cancels expiry and advances `purgeGeneration` so late responses cannot refill the cache.
@@ -59,6 +59,13 @@ Only the header gesture compensates for `isDirectionInvertedFromDevice`. Route i
 Use explicit hide/reveal commands in the status menu. Ignore callbacks from panels no longer in `activeBanners`, even if a restored panel has the same notification ID.
 
 ## 3. Tests (`Tests/DoorayBoardCoreTests/`, `Tests/DoorayBoardAdaptersTests/`, `Tests/DoorayBoardUITests/`, `test.sh`)
+- **Red → Green → Refactor**: name one behavior and its failure mode before changing production code. Use `swift test --filter 'SuiteName/testName'` and check the test name and failing assertion in the output. A passing test before the fix does not reproduce the defect.
+  - Keep the same assertion for the green run. Cover error paths and boundary inputs with isolated fixtures, not live accounts or timing sleeps. Run `./test.sh` after the final edit.
+  - If an existing test already exposes the defect, use it. For behavior-preserving refactors, establish and retain passing behavior tests rather than inventing a failure. Documentation-only changes need document checks, not dummy tests.
+  - If test-first execution is blocked, record why, compare the same regression on an isolated old implementation and the new one, and identify the comparison as retrospective.
+- **Performance and lifetime review**: identify the main thread, receive queues and retained data before changing a hot path. Keep expensive work off both delivery paths; bound queued work and cache size/lifetime.
+  - Write the regression case first. Compare the same input before/after, separating CPU cost from main-thread latency and RSS from physical footprint.
+  - Exercise repeated use, idle expiry, cancellation and owner release as applicable. Check for retained callbacks, timers and views; a lower peak alone does not establish leak freedom.
 - `./test.sh` stages (4/4):
   1. `1/4` Shell script lint (`bash -n` across scripts)
   2. `2/4` SwiftPM build with `-warnings-as-errors`

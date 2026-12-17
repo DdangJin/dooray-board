@@ -14,7 +14,9 @@
 7. Docs readability: keep `README.md` / `docs/` scannable — concise bullets (≤2 lines), tables, GitHub Alerts (`[!IMPORTANT]`/`[!TIP]`/`[!WARNING]`), `<details>` for deep reference, full-width primary UI screenshots (avoid side-by-side squishing for text-heavy captures), and no duplicated feature lists.
 
 ## Workflow
-- TDD: write/update a failing test in `Tests/DoorayBoardCoreTests/`, `Tests/DoorayBoardAdaptersTests/`, or `Tests/DoorayBoardUITests/` first, implement in the owning `Sources/` target, then run `./test.sh` (shell lint → `-warnings-as-errors` SwiftPM build → SwiftPM Full TDD suite → 16 static & architectural invariant checks).
+- TDD for every behavior change, including bug and performance fixes: before editing `Sources/`, write the smallest observable regression in the owning `Tests/` target and run `swift test --filter '<Suite>/<test>'`. Confirm the intended assertion fails, not a build error or zero matches.
+- Implement the minimum fix, rerun the same case, refactor while green, then run `./test.sh`. Follow [Development §3](docs/DEVELOPMENT.md) for CPU, delivery latency, bounded memory and cleanup checks.
+- Report the test name, observed failure and passing result. Never label a post-implementation comparison as test-first; distinguish it explicitly when execution order is constrained.
 - Git commits: after completing each verified step (tests passing + relevant docs updated), always stage only the files from that step and make a clear `git commit` so work is recorded step-by-step; defer `git push` until final delivery or explicit user request.
 - Deploy: `./build.sh && ./install-launchagent.sh`; verify with `pgrep -fl DoorayBoard`, `$APP --version`, `$APP --status`, `tail ~/Library/Logs/dooray-board.log` (`APP=/Applications/DoorayBoard.app/Contents/MacOS/DoorayBoard`).
 - Rebuilding with ad-hoc signing invalidates TCC: run `./setup-signing-cert.sh` once.
