@@ -105,7 +105,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         else { summaryResult = nil }
     }
 
-    func displaySummary(_ result: CardSummaryResult?) {
+    package func displaySummary(_ result: CardSummaryResult?) {
         guard !isClosing, summaryResult != result else { return }
         summaryResult = result
         render(applyFrame: onToggleExpansionRequested == nil)
@@ -151,7 +151,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
     var expansionMinimumHeight: CGFloat { expandedChrome + 96 }
 
-    func setExpanded(_ expanded: Bool, maxHeight: CGFloat) {
+    package func setExpanded(_ expanded: Bool, maxHeight: CGFloat) {
         guard !groupedNotifications.isEmpty else { return }
         let next = expanded && canExpand
         let changed = next != isExpanded
