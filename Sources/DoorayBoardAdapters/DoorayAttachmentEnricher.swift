@@ -289,7 +289,16 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private var detailOfflineUntil: Date = .distantPast
     private var recoveryGeneration: UInt64 = 0
     private var inFlightMemberWaiters: [String: [@Sendable () -> Void]] = [:]
-    private var channelLogsCache: [String: (logs: [[String: Any]], hasPrev: Bool, limit: Int, fetchedAt: Date)] = [:]
+    // Keep wire bytes, not the much larger JSON object graph, between lookups.
+    private struct CachedLogs {
+        let channelId: String
+        let data: Data
+        let limit: Int
+        let expiresAt: Date
+    }
+    private var channelLogsCache: [CachedLogs] = []
+    private var cachedLogBytes = 0
+    private var logExpiryToken: (any SchedulerToken)?
     private var memberNameCache: [String: (name: String?, fetchedAt: Date)] = [:]
     private var purgeGeneration: UInt64 = 0
     private var attemptedIds: [UUID] = []
@@ -316,6 +325,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             !pendingRetryIds.isEmpty
         }
     }
+
+    var cachedLogCountForTesting: Int { enrichQueue.sync { channelLogsCache.count } }
 
     public var attemptedCountForTesting: Int {
         enrichQueue.sync {
@@ -359,6 +370,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     }
 
     deinit {
+        logExpiryToken?.cancel()
         if ownsSession {
             session.invalidateAndCancel()
         }
@@ -475,8 +487,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
             let cachedMatch: NotificationAttachment? = {
                 guard notification.mediaKind == nil, attempt == 1,
-                      let cached = self.channelLogsCache[channelId],
-                      self.clock.now().timeIntervalSince(cached.fetchedAt) < self.channelLogsCacheTTL else {
+                      let cached = self.cachedLogs(channelId: channelId, limit: 0) else {
                     return nil
                 }
                 return self.matchAttachment(in: cached.logs, for: notification, channelId: channelId)
@@ -502,19 +513,20 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 }
                 if let logs, let path = MediaPreview.path(in: logs, for: notification, channelId: channelId) {
                     self.fetchAuthenticatedWAPIAsync(path: path, operation: .mediaPreview) { [weak self] data, success in
-                        guard let self else { return }
-                        let preview = success ? data.flatMap(MediaPreview.validatedImage) : nil
-                        self.enrichQueue.async {
-                            self.inFlightIds.remove(notification.id)
-                            guard self.purgeGeneration == attemptStartGen else {
-                                self.deliverPendingCompletions(for: notification.id, on: cbQueue, attachment: nil)
-                                return
+                        MediaPreview.prepare(success ? data : nil) { [weak self] preview in
+                            guard let self else { return }
+                            self.enrichQueue.async {
+                                self.inFlightIds.remove(notification.id)
+                                guard self.purgeGeneration == attemptStartGen else {
+                                    self.deliverPendingCompletions(for: notification.id, on: cbQueue, attachment: nil)
+                                    return
+                                }
+                                self.markAttemptedLocked(notification.id)
+                                let attachment = preview.map {
+                                    NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: $0)
+                                }
+                                self.deliverPendingCompletions(for: notification.id, on: cbQueue, attachment: attachment)
                             }
-                            self.markAttemptedLocked(notification.id)
-                            let attachment = preview.map {
-                                NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: $0)
-                            }
-                            self.deliverPendingCompletions(for: notification.id, on: cbQueue, attachment: attachment)
                         }
                     }
                     return
@@ -639,7 +651,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         enrichQueue.async { [weak self] in
             guard let self else { return }
             self.purgeGeneration &+= 1
+            self.logExpiryToken?.cancel()
+            self.logExpiryToken = nil
             self.channelLogsCache.removeAll()
+            self.cachedLogBytes = 0
             if critical {
                 self.memberNameCache.removeAll()
                 let leftoverCompletions = self.cookieLock.withLock {
@@ -1620,6 +1635,45 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         return (logs: logs, hasPrev: hasPrev)
     }
 
+    private func cachedLogs(channelId: String, limit: Int) -> (logs: [[String: Any]], hasPrev: Bool)? {
+        guard let entry = channelLogsCache.last(where: { $0.channelId == channelId }),
+              entry.limit >= limit, entry.expiresAt > clock.now() else { return nil }
+        return Self.decodeLogsPayload(from: entry.data)
+    }
+
+    private func cacheLogs(_ data: Data, channelId: String, limit: Int) {
+        let budget = 2 * 1024 * 1024
+        if let index = channelLogsCache.firstIndex(where: { $0.channelId == channelId }) {
+            cachedLogBytes -= channelLogsCache.remove(at: index).data.count
+        }
+        guard data.count <= budget else { return }
+        let now = clock.now()
+        while let oldest = channelLogsCache.first,
+              oldest.expiresAt <= now || channelLogsCache.count >= 40 || cachedLogBytes + data.count > budget {
+            cachedLogBytes -= channelLogsCache.removeFirst().data.count
+        }
+        channelLogsCache.append(CachedLogs(channelId: channelId, data: data, limit: limit,
+                                          expiresAt: now.addingTimeInterval(channelLogsCacheTTL)))
+        cachedLogBytes += data.count
+        scheduleLogExpiry(now: now)
+    }
+
+    private func scheduleLogExpiry(now: Date) {
+        guard logExpiryToken == nil, let first = channelLogsCache.first else { return }
+        let generation = purgeGeneration
+        logExpiryToken = scheduler.scheduleOnce(after: first.expiresAt.timeIntervalSince(now)) { [weak self] in
+            self?.enrichQueue.async { [weak self] in
+                guard let self, self.purgeGeneration == generation else { return }
+                self.logExpiryToken = nil
+                let now = self.clock.now()
+                while let first = self.channelLogsCache.first, first.expiresAt <= now {
+                    self.cachedLogBytes -= self.channelLogsCache.removeFirst().data.count
+                }
+                self.scheduleLogExpiry(now: now)
+            }
+        }
+    }
+
     private func fetchChannelLogsOnQueue(
         channelId: String,
         limit: Int,
@@ -1637,11 +1691,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         bypassLogCache: Bool,
         completion: @escaping (_ logs: [[String: Any]]?, _ hasPrev: Bool, _ didSucceed: Bool) -> Void
     ) {
-        let now = clock.now()
-        if !bypassLogCache,
-           let cached = channelLogsCache[channelId],
-           cached.limit >= limit,
-           now.timeIntervalSince(cached.fetchedAt) < channelLogsCacheTTL {
+        if !bypassLogCache, let cached = cachedLogs(channelId: channelId, limit: limit) {
             completion(cached.logs, cached.hasPrev, true)
             return
         }
@@ -1663,12 +1713,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 let parsedLogs = decoded?.logs
                 let hasPrev = decoded?.hasPrev ?? false
                 let resolvedSuccess = didSucceed && (parsedLogs != nil)
-                if let parsedLogs, self.purgeGeneration == generationAtStart {
-                    if self.channelLogsCache.count > 40 {
-                        let cutoff = self.clock.now().addingTimeInterval(-self.channelLogsCacheTTL)
-                        self.channelLogsCache = self.channelLogsCache.filter { $0.value.fetchedAt >= cutoff }
-                    }
-                    self.channelLogsCache[channelId] = (logs: parsedLogs, hasPrev: hasPrev, limit: limit, fetchedAt: self.clock.now())
+                if let data, resolvedSuccess, self.purgeGeneration == generationAtStart {
+                    self.cacheLogs(data, channelId: channelId, limit: limit)
                 } else if didSucceed && data != nil && parsedLogs == nil {
                     self.logWAPIFailure(.channelLogs(channelId), reason: "invalidResponse")
                 }

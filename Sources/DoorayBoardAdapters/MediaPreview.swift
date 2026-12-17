@@ -49,15 +49,42 @@ enum MediaPreview {
         return closestSticker?.path
     }
 
+    // Never serialize image work with URLSession callbacks or thread reconciliation.
+    private static let imageQueue = DispatchQueue(label: "io.github.ddangjin.dooray-board.preview", qos: .utility)
+
+    static func prepare(_ data: Data?, completion: @escaping @Sendable (Data?) -> Void) {
+        guard let data else { completion(nil); return }
+        imageQueue.async {
+            completion(autoreleasepool { validatedImage(data) })
+        }
+    }
+
     static func validatedImage(_ data: Data) -> Data? {
         guard data.count <= 16 * 1024 * 1024,
-              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Int,
               let height = properties[kCGImagePropertyPixelHeight] as? Int,
               width > 0, height > 0, width <= 50_000_000 / height,
               CGImageSourceGetStatus(source) == .statusComplete else { return nil }
-        // Preserve the encoded frames, timing, loop count and transparency for NSImageView.
-        return data
+        // Multi-frame files need their original timing, looping and transparency.
+        guard CGImageSourceGetCount(source) == 1 else { return data }
+        let rotated = (5...8).contains(properties[kCGImagePropertyOrientation] as? Int ?? 1)
+        let w = rotated ? height : width
+        let h = rotated ? width : height
+        // One rendition covers the tallest board card (140 pt at 2x) and banner resizing.
+        guard w > 1024 || h > 280 else { return data }
+        let scale = min(1024.0 / Double(w), 280.0 / Double(h))
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: Int((Double(max(w, h)) * scale).rounded()),
+        ]
+        guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        let bytes = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(bytes, "public.png" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, thumbnail, nil)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return bytes as Data
     }
 }

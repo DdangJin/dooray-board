@@ -1,6 +1,7 @@
 @testable import DoorayBoardAdapters
 import DoorayBoardCore
 import Foundation
+import ImageIO
 import Testing
 
 @Suite("DoorayAttachmentEnricher Parity & Offline HTTP")
@@ -18,6 +19,39 @@ struct DoorayAttachmentEnricherTests {
         #expect(entry("chart.png 설명", file: "chart.png", image: true).displayText == "chart.png 설명")
         #expect(entry("자료 확인", file: "report.csv", image: false).displayText == "자료 확인")
         #expect(entry("chart.png", file: nil, image: false).displayText == "chart.png")
+    }
+
+    @Test("Static previews preserve orientation, transparency and small originals off the main thread")
+    @MainActor
+    func boundedStaticPreviews() async throws {
+        for (width, height, orientation, expectedWidth, expectedHeight) in [
+            (1600, 800, 1, 560, 280), (800, 1600, 1, 140, 280), (2048, 256, 1, 1024, 128),
+            (1600, 800, 6, 140, 280), (80, 40, 1, 80, 40),
+        ] {
+            let context = try #require(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                                 bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            context.setFillColor(red: 1, green: 0, blue: 0, alpha: 0.5)
+            context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            let data = NSMutableData()
+            let type = orientation == 1 ? "public.png" : "public.jpeg"
+            let destination = try #require(CGImageDestinationCreateWithData(data, type as CFString, 1, nil))
+            let image = try #require(context.makeImage())
+            CGImageDestinationAddImage(destination, image, [kCGImagePropertyOrientation: orientation] as CFDictionary)
+            try #require(CGImageDestinationFinalize(destination))
+            let original = data as Data
+            let (preview, wasMain): (Data?, Bool) = await withCheckedContinuation { continuation in
+                MediaPreview.prepare(original) { continuation.resume(returning: ($0, Thread.isMainThread)) }
+            }
+            #expect(!wasMain)
+            let bytes = try #require(preview)
+            let source = try #require(CGImageSourceCreateWithData(bytes as CFData, nil))
+            let output = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            #expect(output.width == expectedWidth)
+            #expect(output.height == expectedHeight)
+            if orientation == 1 { #expect(output.alphaInfo != .none && output.alphaInfo != .noneSkipLast && output.alphaInfo != .noneSkipFirst) }
+            if width == 80 { #expect(bytes == original) }
+        }
     }
 
     @Test("A nearby photo cannot replace the referenced photo, and an ambiguous placeholder gets no preview")
@@ -743,10 +777,10 @@ struct DoorayAttachmentEnricherTests {
                 enricher.enrich(notification: notif, channelId: "55501") { _, att in
                     result.record(att)
                 }
-                for _ in 0..<50 where scheduler.pendingCount == 0 {
+                for _ in 0..<50 where !enricher.hasPendingRetryForTesting {
                     try await Task.sleep(nanoseconds: 10_000_000)
                 }
-                #expect(scheduler.pendingCount == 1)
+                #expect(enricher.hasPendingRetryForTesting)
             }
 
             // Enricher is now deallocated; advancing scheduler must still invoke completion(nil)
@@ -1020,6 +1054,92 @@ struct DoorayAttachmentEnricherTests {
                 execSQLite(db, "INSERT INTO cookies (host_key, name, value, last_access_utc, creation_utc) VALUES ('.dooray.com', 'SESSION', 'secret-token-v2', 200, 200);")
             }
             #expect(dupEnricher.readSessionCookieForTesting(host: dupHost) == "secret-token-v2")
+        }
+    }
+
+    @Test("Channel logs expire while idle, cap retained bytes, and still deliver oversized pages")
+    func boundedChannelLogs() async throws {
+        try await withTempDirectoryAsync { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('.dooray.com', 'SESSION', 'test', 100, 100);")
+            }
+            let host = "bounded-logs.dooray.com"
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let requests = LockedArray<String>()
+            StubURLProtocol.register(host: host) { request in
+                let url = request.url!
+                let id = url.deletingLastPathComponent().lastPathComponent
+                requests.append(id)
+                let padding = id == "99" ? 2_097_152 : (id == "97" || id == "98" ? 1_048_576 : 0)
+                var data = Data(#"{"result":{"content":{"hasPrev":true,"logs":[{"seq":3,"sentAt":1800000000000,"text":"reply"}]}}}"#.utf8)
+                data.append(Data(repeating: 32, count: padding))
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
+            }
+            defer { session.invalidateAndCancel(); StubURLProtocol.unregister(host: host) }
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host),
+                session: session, clock: clock, scheduler: scheduler, callbackQueue: nil
+            )
+            func fetch(_ id: String, limit: Int = 5) async -> DoorayChannelLogsPage? {
+                await withCheckedContinuation { continuation in
+                    enricher.fetchRecentChannelLogs(channelId: id, limit: limit, bypassLogCache: false) {
+                        continuation.resume(returning: $0)
+                    }
+                }
+            }
+            let original = try #require(await fetch("1"))
+            #expect(original.hasPrev && original.entries.first?.seq == 3)
+            #expect(await fetch("1") == original)
+            #expect(requests.count == 1)
+            scheduler.advance(by: 1)
+            _ = await fetch("2")
+            scheduler.advance(by: 1.5)
+            #expect(enricher.cachedLogCountForTesting == 1)
+            _ = await fetch("2")
+            #expect(requests.count == 2)
+            scheduler.advance(by: 1)
+            #expect(enricher.cachedLogCountForTesting == 0)
+            for id in 1...41 { _ = await fetch(String(id)) }
+            #expect(enricher.cachedLogCountForTesting == 40)
+            _ = await fetch("41")
+            #expect(requests.count == 43)
+            _ = await fetch("1")
+            #expect(requests.count == 44)
+            _ = await fetch("97")
+            _ = await fetch("98")
+            #expect(enricher.cachedLogCountForTesting == 1)
+            _ = await fetch("98")
+            #expect(requests.count == 46)
+            for _ in 0..<2 {
+                #expect(await fetch("99")?.entries.first?.seq == 3)
+            }
+            #expect(requests.count == 48)
+            #expect(enricher.cachedLogCountForTesting == 1)
+            enricher.purgeCachesOnMemoryPressure(critical: false)
+            #expect(enricher.cachedLogCountForTesting == 0)
+            #expect(scheduler.pendingCount == 0)
+
+            weak var released: DoorayAttachmentEnricher?
+            do {
+                let owner = DoorayAttachmentEnricher(
+                    cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host),
+                    session: session, clock: clock, scheduler: scheduler, callbackQueue: nil
+                )
+                released = owner
+                let page: DoorayChannelLogsPage? = await withCheckedContinuation { continuation in
+                    owner.fetchRecentChannelLogs(channelId: "1") { continuation.resume(returning: $0) }
+                }
+                #expect(page == original)
+                #expect(owner.cachedLogCountForTesting == 1)
+            }
+            #expect(released == nil)
+            #expect(scheduler.pendingCount == 0)
         }
     }
 
