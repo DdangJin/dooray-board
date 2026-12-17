@@ -37,6 +37,25 @@ Data-flow and security overview: [ARCHITECTURE.md](ARCHITECTURE.md). User setup 
 - **Monitors**: `ScreenMatcher.resolveTargetDisplay(named:preferredDisplayId:in:)` matches `NSScreenNumber`+name, then exact name, then case-insensitive contains; `preferredDisplayId` defaults to `effectiveTargetDisplayId`.
 - **Korean copy**: always use natural counters (`"대화방 N개"`, `"BOT N건"`, `"중요 N건"`, `"숨긴 대화방 관리"`); never abbreviate room counts with a bare `"방"` suffix.
 
+### Grouped banner invariants
+
+- **Collapse**: deactivate the list height constraint and detach the list and footer before measuring. A hidden expanded list can keep the panel taller than `cardSize`.
+- **Geometry**: use `BannerPanel.applyMeasuredFrame` even when the panel frame is unchanged. Size the surface from the final root bounds, reserving 8 pt for the collapsed stack. Do not resize the glass host separately.
+- **Photos**: fit grouped previews proportionally within 72 pt. Restore previews before placing siblings. Cancel `coalesceFade` on expansion changes; reserve the fade for incoming messages.
+- **Summary**: `BannerSummaryView` measures the heading and tag together, then the text. Collapse to two lines, then one before shrinking attachments or photos. Expanded summaries use the full text.
+- **Rows**: keep one row per message ID, including repeated senders and times. Reserve the time column and scrollbar space before wrapping. Preserve the reading position when a summary arrives.
+- **Accessibility**: expose the summary, tag and text as one phrase. Clear content, accessibility labels and measured height together on removal. Ignore synthetic VoiceOver clicks; use explicit actions.
+
+| Input | Result |
+|---|---|
+| Group click | Expand first. Once expanded, the header collapses; the message list opens the room. Keep buttons, links and scrollbars independent. |
+| Horizontal drag or swipe | Dismiss one banner at 64 pt in either direction. Never use distance to escalate to hiding all banners. |
+| Upward motion starting inside the header | Show feedback at 6 pt. On release require 24 pt by mouse or 48 pt by trackpad, and at least 1.5 times the absolute horizontal displacement. |
+| Vertical motion starting in the list | Scroll only. Lock the initial axis; do not reinterpret momentum, a cancelled gesture or an ordinary wheel event as a hide request. |
+
+Only the header gesture compensates for `isDirectionInvertedFromDevice`. Route it, the context menu and VoiceOver through the same hide request.
+Use explicit hide/reveal commands in the status menu. Ignore callbacks from panels no longer in `activeBanners`, even if a restored panel has the same notification ID.
+
 ## 3. Tests (`Tests/DoorayBoardCoreTests/`, `Tests/DoorayBoardAdaptersTests/`, `Tests/DoorayBoardUITests/`, `test.sh`)
 - `./test.sh` stages (4/4):
   1. `1/4` Shell script lint (`bash -n` across scripts)
@@ -49,6 +68,8 @@ Data-flow and security overview: [ARCHITECTURE.md](ARCHITECTURE.md). User setup 
   - `Tests/DoorayBoardUITests/` (`EndToEndContractTests.swift`, `Wave5AccessibilityAndSettingsUITests.swift`, `BannerAndBoardUITests.swift`): offscreen `NonActivatingOverlayPanel`, `AppSessionCoordinator` production `ControlSurfaces` wiring, `OverlayCoordinator` with injected `displaysProvider`/`settingsProvider`/`motionInputProvider`, `BannerPanel`/`DedicatedBoardPanel` testing hooks (`headerLeftFrameForTesting`, `headerRightFrameForTesting`, `botTickerMenuForTesting`, `isClockTimerRunningForTesting`, `standbyViewForTesting`, `cardViewsForTesting`)
 - Pitfalls: never touch `UserDefaults.standard` in tests (use `InMemorySettingsStore` or isolated `UserDefaults(suiteName:)`); clean up temp dirs in `defer`; create replacement files via `rename` so APFS allocates a new inode; keep `NSApplication.shared.setActivationPolicy(.prohibited)` in AppKit UI test setup; for UI container tests, call `layoutSubtreeIfNeeded()` and assert child frame geometry (compact button width + trailing alignment), not just accessibility attributes; test fixtures must cover OS-boundary quirks (macOS `usernoted` 128-char title truncation, newline/multi-tenant normalization, punctuation in sender names) and must NEVER copy real colleague names, internal tool/ticket names, or real channel IDs from screenshots/logs (always use synthetic placeholders like `김개발`, `박리드`, `이디자인`, `DEV/OPS`, `example.dooray.com`).
 - Regenerate `docs/images/*.png`: `swift run DoorayBoardScreenshots --output docs/images`.
+  `banner-mode.png` shows the collapsed group on a synthetic desktop. `banner-expanded.png` shows the same messages and summary in the expanded panel. No live account or model is required.
+- Check grouped banners with `swift test -Xswiftc -warnings-as-errors --filter 'BannerMediaTests|BannerExpansionPlacementTests|BannerMessageListViewTests|BannerSummaryTests|BannerCardInputTests|AppSessionCoordinatorTests|IntegrationWiringTests'`.
 
 ## 4. Runtime Verification & Gotchas
 ```bash

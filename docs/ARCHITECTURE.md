@@ -10,7 +10,7 @@ DoorayBoard는 외부 패키지 의존성(`.package(` 금지) 없이 `Foundation
 | **`DoorayBoardAdapters`** *(OS/I/O 어댑터)* | [`SystemClock.swift`](../Sources/DoorayBoardAdapters/SystemClock.swift), [`StatSnapshot.swift`](../Sources/DoorayBoardAdapters/StatSnapshot.swift), [`ReadOnlySQLiteProbe.swift`](../Sources/DoorayBoardAdapters/ReadOnlySQLiteProbe.swift), [`UserDefaultsSettingsStore.swift`](../Sources/DoorayBoardAdapters/UserDefaultsSettingsStore.swift), [`UserNotedWatcher.swift`](../Sources/DoorayBoardAdapters/UserNotedWatcher.swift), [`DoorayLogWatcher.swift`](../Sources/DoorayBoardAdapters/DoorayLogWatcher.swift), [`DoorayDeepLinkResolver.swift`](../Sources/DoorayBoardAdapters/DoorayDeepLinkResolver.swift), [`FocusModeWatcher.swift`](../Sources/DoorayBoardAdapters/FocusModeWatcher.swift), [`GlobalHotKeyManager.swift`](../Sources/DoorayBoardAdapters/GlobalHotKeyManager.swift), [`DoorayAttachmentEnricher.swift`](../Sources/DoorayBoardAdapters/DoorayAttachmentEnricher.swift), [`DoorayThreadReplyWatcher.swift`](../Sources/DoorayBoardAdapters/DoorayThreadReplyWatcher.swift), [`AppleIntelligenceSummarizer.swift`](../Sources/DoorayBoardAdapters/AppleIntelligenceSummarizer.swift), [`ServiceManagementLoginItemManager.swift`](../Sources/DoorayBoardAdapters/ServiceManagementLoginItemManager.swift), [`GitHubReleaseUpdater.swift`](../Sources/DoorayBoardAdapters/GitHubReleaseUpdater.swift), [`MacWorkspaceAdapter.swift`](../Sources/DoorayBoardAdapters/MacWorkspaceAdapter.swift) | `usernoted` 읽기 전용 SQLite 워처, Dooray 로그 읽음/전환 동기화 워처, 알림 끈 방 글타래 감시(`DoorayThreadReplyWatcher`), `config.json` 딥링크 리졸버, 집중 모드 워처, Carbon 단축키, `:memory:` 쿠키 + WAPI 첨부·로그 조회기(`ChannelLogsFetching`), 온디바이스 AI 요약기(`FoundationModels`), `SMAppService.mainApp` 로그인 항목 관리자, `GitHubReleaseUpdater`, `os.Logger` + `SESSION=` 마스킹 로거, `UserDefaults` 저장소, macOS 작업 공간 어댑터 |
 | **`DoorayBoardUI`** *(AppKit HUD & 프레젠터)* | [`DesignTokens.swift`](../Sources/DoorayBoardUI/DesignTokens.swift), [`AppKitBridge.swift`](../Sources/DoorayBoardUI/AppKitBridge.swift), [`BoardPresenterContract.swift`](../Sources/DoorayBoardUI/BoardPresenterContract.swift), [`Presenters.swift`](../Sources/DoorayBoardUI/Presenters.swift), [`StatusIconPresenter.swift`](../Sources/DoorayBoardUI/StatusIconPresenter.swift), [`InteractiveControls.swift`](../Sources/DoorayBoardUI/InteractiveControls.swift), [`BannerCardView.swift`](../Sources/DoorayBoardUI/BannerCardView.swift), [`BannerPanel.swift`](../Sources/DoorayBoardUI/BannerPanel.swift), [`BoardCardView.swift`](../Sources/DoorayBoardUI/BoardCardView.swift), [`BoardHeaderView.swift`](../Sources/DoorayBoardUI/BoardHeaderView.swift), [`BoardStandbyView.swift`](../Sources/DoorayBoardUI/BoardStandbyView.swift), [`BotTickerBarView.swift`](../Sources/DoorayBoardUI/BotTickerBarView.swift), [`DedicatedBoardPanel.swift`](../Sources/DoorayBoardUI/DedicatedBoardPanel.swift), [`QuickControlPanel.swift`](../Sources/DoorayBoardUI/QuickControlPanel.swift), [`SettingsWindowController.swift`](../Sources/DoorayBoardUI/SettingsWindowController.swift), [`OverlayCoordinator.swift`](../Sources/DoorayBoardUI/OverlayCoordinator.swift), [`AppSessionCoordinator.swift`](../Sources/DoorayBoardUI/AppSessionCoordinator.swift), [`+ControlSurfaces`](../Sources/DoorayBoardUI/AppSessionCoordinator+ControlSurfaces.swift) | 프레젠터 상태 매핑, 포커스 비탈취 `NonActivatingOverlayPanel`, 배너·전용 보드·빠른 제어·설정 창 뷰/패널, `OverlayCoordinator` 이펙트 실행기, `AppSessionCoordinator` 세션 배선 및 단일 컨트롤 팩토리 (`DoorayBoardAdapters`·`SQLite3` 비의존) |
 | **`DoorayBoard`** *(실행 타깃)* | [`CLIOptions.swift`](../Sources/DoorayBoard/CLIOptions.swift), [`SingleInstanceLock.swift`](../Sources/DoorayBoard/SingleInstanceLock.swift), [`AppDelegate.swift`](../Sources/DoorayBoard/AppDelegate.swift) ([`+Menu`](../Sources/DoorayBoard/AppDelegate+Menu.swift), [`+Actions`](../Sources/DoorayBoard/AppDelegate+Actions.swift)), [`DoorayBoardMain.swift`](../Sources/DoorayBoard/DoorayBoardMain.swift) | CLI 인자 파서(`CLIParser`), POSIX 단일 인스턴스 락(`SingleInstanceLock`), `SIGTERM`/`SIGINT` 처리, 메뉴 막대/시스템 옵저버/앱 조립 루트(`AppDelegate`) |
-| **`DoorayBoardScreenshots`** *(보조 실행 타깃)* | [`DoorayBoardScreenshotsMain.swift`](../Sources/DoorayBoardScreenshots/DoorayBoardScreenshotsMain.swift) | `docs/images/*.png` 5종(보드 4종 + 배너 모드 1종) 및 오리지널 `AppIcon.iconset`을 오프스크린 렌더링하는 독립 생성 도구 |
+| **`DoorayBoardScreenshots`** *(보조 실행 타깃)* | [`DoorayBoardScreenshotsMain.swift`](../Sources/DoorayBoardScreenshots/DoorayBoardScreenshotsMain.swift) | 합성 데이터로 보드 4종과 배너 2종(작업 화면·펼친 묶음)을 렌더링하고 `AppIcon.iconset`을 생성하는 도구 |
 
 ---
 
@@ -65,7 +65,20 @@ flowchart LR
 - **반복 조회 제한**: 감시 시작 전의 답글로 확인한 과거 구간은 읽음 순번을 바꾸지 않고 건너뜁니다. 이후 누락은 1분부터 최대 15분 간격으로 재조회하며 새 답글은 바로 처리합니다.
 - **망 단절**: 네트워크 연결 불가(`-1009`)가 발생하면 글타래 상세 조회를 60초간 보류합니다. WebSocket 인증 요청이 성공하면 즉시 재개합니다.
 - **한계**: 최근 100건 밖의 답글이나 연결 단절 중에 생성돼 로컬 기록에 남지 않은 글타래는 복구되지 않을 수 있습니다.
-- **이중 소스 병합 & 부모방 상속**: `BoardEngine`은 `usernoted`(`recId > 0`)와 `DoorayThreadReplyWatcher`(`recId == 0`)의 동일 글타래 알림을 자동 병합하고, `ChannelTitleMatcher.matchesRoomOrParent`로 부모 대화방의 숨김·일시숨김·VIP 규칙을 하위 글타래에 상속합니다.
+- **부모방 상속**: `ChannelTitleMatcher.matchesRoomOrParent`로 부모 대화방의 숨김·일시 알림 끄기·VIP 규칙을 하위 글타래에 적용합니다.
+
+#### 글타래 본문과 중복 알림
+
+| 입력 | 표시할 본문을 정하는 시점 |
+|---|---|
+| 서버 상세·누락 복구 | 채널 이벤트를 먼저 구분합니다. 일반 텍스트 로그에서만 본문을 꺼내고, 표시 이름으로 바꾸기 전에 멘션 ID를 찾습니다. 파일·봇·스티커는 별도로 처리합니다. |
+| macOS 알림 | 글타래가 확인되면 첫 줄의 발신자를 분리하고 나머지 전체를 해석합니다. 뒤늦게 글타래로 확인돼도 원본 `body`에서 `cleanBody`를 다시 정합니다. |
+
+`DoorayTextNormalizer.wrappedMessageText`는 `{"type":0,"text":"검토: 완료"}`처럼 두 키만 있고 숫자 0과 공백이 아닌 문자열이 들어 있는 객체를 한 겹만 풉니다.
+잘린 JSON·추가 키·코드 블록은 그대로 기존 처리에 맡깁니다. 같은 형식의 JSON 자체를 공유하려면 코드 블록으로 감싸세요.
+
+`matchesDelivery`는 순번·로그 ID가 충돌하는 메시지를 합치지 않습니다. 본문·미디어 비교가 실패하면 macOS 알림과 확인된 서버 답글에 한해 풀어낸 본문도 비교합니다.
+대화방·발신자·5초 이내 조건을 유지하고 한 건씩 대응시킵니다. 첫 알림의 ID와 시각을 유지하며 서버 순번과 본문을 보강하므로 배너나 소리를 반복하지 않습니다.
 
 ### ④ `NotificationClassifier`, `FocusModeWatcher`, `GlobalHotKeyManager` & `BoardEngine`
 
@@ -81,6 +94,20 @@ flowchart LR
 - **집중 모드 · 단축키 · 보류/되돌리기**: `FocusModeWatcher`는 `Assertions.json`을 읽기 전용 `kqueue` 감시(`setSyncEnabled` 동기화)하고, `GlobalHotKeyManager`는 Carbon `RegisterEventHotKey`로 `⌃⌥⌘B/P/C/Z/O`를 등록합니다. 카드 보류(`snoozedCards`)·되돌리기 이력(최대 15건)은 표시 방식(`dedicatedBoard` ↔ `banner`) 전환 시에도 보존됩니다.
 
 ---
+
+### 배너 전체 가리기와 복원
+
+`BoardSnapshot.isBannerStackHidden`은 배너 모드의 세션 상태입니다. `dismissAllBanners`로 화면의 패널만 닫고 `bannerNotifications`는 유지합니다.
+따로 사본을 두지 않으므로 가린 동안에도 읽음·삭제·필터·보류 만료가 반영됩니다. 처리 건수는 가리기 자체로 늘지 않습니다.
+
+| 입력 | 가린 상태에서의 처리 |
+|---|---|
+| 새 수신(`delivery`) | 중복·읽음·제외 검사를 통과한 실제 새 메시지가 최종 목록에 남으면 복원합니다. 같은 대화방의 추가 메시지도 포함합니다. |
+| 보강(`enrichment`)·설정 변경·테스트 알림 | 배너를 다시 띄우지 않습니다. 최근 이력에만 남은 읽은 알림의 중복 수신도 복원 사유가 아닙니다. |
+| 수동 복원·다시 보기(`replay`) | `가린 배너 다시 보기`는 현재 목록만 표시합니다. 최근 알림이나 일시정지 수신분을 명시적으로 다시 볼 때는 수락한 항목이 있어야 복원합니다. |
+| 화면 잠금·전체 지우기·전용 보드 전환 | 가림 상태를 해제합니다. 전용 보드로 전환하면 남은 알림을 카드로 이관합니다. |
+
+복원은 대화방별 묶기와 우선순위에 따른 최대 4개 선정을 마친 뒤 한 번만 실행합니다. 기존 알림의 소리·첨부 요청·이력 추가는 반복하지 않습니다.
 
 ## 3. 포커스 비탈취, Calm UX & UI 불변 규칙
 

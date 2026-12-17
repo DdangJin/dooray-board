@@ -53,7 +53,7 @@ struct DoorayBoardScreenshotsMain {
             fputs("Error: \(error)\n", stderr)
             return 1
         }
-        print("Rendered 5 screenshots cleanly to \(outputDir)")
+        print("Rendered 6 screenshots cleanly to \(outputDir)")
         return 0
     }
 
@@ -430,46 +430,65 @@ struct DoorayBoardScreenshotsMain {
             rule: rule,
             thread: bannerThread
         )
-        let bannerNotifications: [DoorayNotification] = [
-            NotificationClassifier.makeNotification(
-                recId: 401,
-                title: "프로덕션 배포 · 릴리즈",
-                subtitle: nil,
-                body: "박리드: @김개발 오늘 15:00 배포 게이트 확인 부탁드립니다.",
-                deliveredDate: now.addingTimeInterval(-12),
-                isTest: false,
-                channelId: "101",
-                attachment: mentionAtt,
-                rule: rule
-            ),
-            threadNotification,
-            NotificationClassifier.makeNotification(
-                recId: 403,
-                title: "개발팀 | 운영",
-                subtitle: nil,
-                body: "서버 점검 일정을 공유드립니다.",
-                deliveredDate: now.addingTimeInterval(-110),
-                isTest: false,
-                channelId: "403",
-                rule: rule
-            ),
+        func panel(_ notification: DoorayNotification) -> BannerPanel {
+            BannerPanel(
+                notification: notification, settings: bannerSettings, mentionMatcher: MentionHighlighter(),
+                motionInputProvider: { AccessibilityMotionInput(reduceMotion: true, reduceTransparency: true) },
+                nowProvider: { now }, calendar: kstCalendar
+            )
+        }
+        let messages = [
+            "박기획: 오늘 오후 회의 시간을 바꿔야 합니다.",
+            "박기획: 오후 3시는 어떠세요?",
+            "이개발: 3시부터 가능합니다.",
+            "최디자인: 저도 그 시간에 참석할게요.",
+            "박기획: 그럼 오후 3시에 만나요.",
+            "박기획: 장소는 그대로 2층 회의실입니다.",
         ]
-        var protectedBannerSettings = bannerSettings
-        protectedBannerSettings.privacyModeEnabled = true
+        func meeting(_ index: Int) -> DoorayNotification {
+            NotificationClassifier.makeNotification(
+                recId: Int64(410 + index), title: "제품 회의", subtitle: nil, body: messages[index],
+                deliveredDate: now.addingTimeInterval(Double(index - messages.count) * 20),
+                isTest: false, channelId: "410", rule: rule
+            )
+        }
+        let group = panel(meeting(0))
+        for index in messages.indices.dropFirst() { group.coalesce(meeting(index)) }
+        group.displaySummary(CardSummaryResult(text: "오늘 회의가 오후 3시로 바뀌었습니다. 2층 회의실에서 만납니다.", actionTag: "일정 변경"))
+
+        let mention = NotificationClassifier.makeNotification(
+            recId: 401, title: "서비스 배포", subtitle: nil,
+            body: "박리드: @김개발 15시 배포 전 점검 부탁해요.",
+            deliveredDate: now.addingTimeInterval(-12), isTest: false, channelId: "101",
+            attachment: mentionAtt, rule: rule
+        )
+        let panels = [group, panel(mention), panel(threadNotification)]
+        defer { panels.forEach { $0.close() } }
         try renderBannerShowcasePNG(
-            size: NSSize(width: 1600, height: 900),
-            banners: bannerNotifications.map { ($0, bannerSettings) } + [(threadNotification, protectedBannerSettings)],
-            now: now,
-            calendar: kstCalendar,
+            size: NSSize(width: 1600, height: 900), banners: panels,
             to: (outputDir as NSString).appendingPathComponent("banner-mode.png")
         )
+        group.setExpanded(true, maxHeight: 480)
+        let expandedPath = (outputDir as NSString).appendingPathComponent("banner-expanded.png")
+        try writePNG(captureBanner(group, path: expandedPath), to: expandedPath)
+    }
+
+    private static func captureBanner(_ panel: BannerPanel, path: String) throws -> NSBitmapImageRep {
+        guard let view = panel.contentView else {
+            throw RenderFailure(path: path, reason: "banner has no content view")
+        }
+        view.layoutSubtreeIfNeeded()
+        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
+            throw RenderFailure(path: path, reason: "could not allocate bitmap for banner")
+        }
+        bitmap.size = view.bounds.size
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        return bitmap
     }
 
     private static func renderBannerShowcasePNG(
         size: NSSize,
-        banners: [(notification: DoorayNotification, settings: SettingsSnapshot)],
-        now: Date,
-        calendar: Calendar,
+        banners: [BannerPanel],
         to outputPath: String
     ) throws {
         let width = Int(size.width)
@@ -573,7 +592,7 @@ struct DoorayBoardScreenshotsMain {
                 ("// 코딩·문서 작업 중에도 DoorayBoard 배너는 키보드 포커스를 뺏지 않습니다.", true),
                 ("func processIncomingBatch(_ notifications: [DoorayNotification]) -> [BoardEffect] {", false),
                 ("    let visible = engine.showBatch(notifications, bypassFilter: false)", false),
-                ("    // 호버 시 카운트다운 일시정지 · 스와이프로 즉시 닫기 · 30분 보류", true),
+                ("    // 좌우로 쓸어 하나만 닫기 · 제목 줄을 위로 쓸어 모두 가리기", true),
                 ("    return visible", false),
                 ("}", false),
             ]
@@ -586,32 +605,13 @@ struct DoorayBoardScreenshotsMain {
             }
 
             var cursorTopY = size.height - menuBarH - 18
-            for (index, (notification, settings)) in banners.enumerated() {
-                let panel = BannerPanel(
-                    notification: notification,
-                    settings: settings,
-                    mentionMatcher: MentionHighlighter(),
-                    motionInputProvider: { AccessibilityMotionInput() },
-                    nowProvider: { now },
-                    calendar: calendar
-                )
-                defer { panel.close() }
-                guard let contentView = panel.contentView else {
-                    throw RenderFailure(path: outputPath, reason: "banner \(index + 1) has no content view")
-                }
-                contentView.layoutSubtreeIfNeeded()
-                let bounds = contentView.bounds
-                guard let panelRep = contentView.bitmapImageRepForCachingDisplay(in: bounds) else {
-                    throw RenderFailure(path: outputPath, reason: "could not allocate bitmap for banner \(index + 1)")
-                }
-                panelRep.size = bounds.size
-                contentView.cacheDisplay(in: bounds, to: panelRep)
-
+            for (index, panel) in banners.enumerated() {
+                let panelRep = try captureBanner(panel, path: outputPath)
                 let destRect = NSRect(
-                    x: size.width - bounds.width - 20,
-                    y: cursorTopY - bounds.height,
-                    width: bounds.width,
-                    height: bounds.height
+                    x: size.width - panelRep.size.width - 20,
+                    y: cursorTopY - panelRep.size.height,
+                    width: panelRep.size.width,
+                    height: panelRep.size.height
                 )
                 guard destRect.minY >= 0 else {
                     throw RenderFailure(path: outputPath, reason: "banner \(index + 1) does not fit on the canvas")
