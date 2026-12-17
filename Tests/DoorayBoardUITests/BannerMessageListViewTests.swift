@@ -80,6 +80,54 @@ final class BannerMessageListViewTests: XCTestCase {
         XCTAssertEqual(offset(in: list), anchor.frame.minY + 5, accuracy: 0.5)
     }
 
+    func testSameMinuteDMsKeepSixDistinctSingleLineRowsAndFiveDividers() throws {
+        let list = makeList()
+        var messages = makeMessages(count: 6)
+        for index in messages.indices {
+            messages[index].sender = nil
+        }
+        update(list, messages)
+        let time = BoardFormatters.formatTime(messages[0].deliveredDate, calendar: calendar)
+        var previous: NSView?
+        for index in messages.indices {
+            let message = messages[index]
+            let row = try row(at: index, in: list)
+            let timestamp = try visibleLabel(time, in: row)
+            let body = try visibleLabel(message.body, in: row)
+            XCTAssertEqual(row.subviews.compactMap { $0 as? NSTextField }.filter { !$0.isHidden }.count, 2)
+            XCTAssertEqual(timestamp.frame.minY, body.frame.minY, accuracy: 0.5)
+            XCTAssertEqual(body.frame.minX - timestamp.frame.maxX, 8, accuracy: 0.5)
+            XCTAssertEqual(row.bounds.maxX - body.frame.maxX, 14, accuracy: 0.5)
+            XCTAssertEqual(body.frame.minY, 6, accuracy: 0.5)
+            XCTAssertLessThan(body.frame.height, 24)
+            XCTAssertEqual(row.accessibilityLabel(), "\(time), \(message.body)")
+            let dividers = visibleDividers(in: row)
+            XCTAssertEqual(dividers.count, index == messages.count - 1 ? 0 : 1)
+            XCTAssertEqual(row.bounds.maxY - max(timestamp.frame.maxY, body.frame.maxY), 6 + CGFloat(dividers.count), accuracy: 0.5)
+            if let divider = dividers.first {
+                XCTAssertEqual(divider.frame.maxY, row.bounds.maxY, accuracy: 0.5)
+                XCTAssertFalse(divider.isAccessibilityElement())
+            }
+            if let previous {
+                XCTAssertEqual(previous.frame.maxY, row.frame.minY, accuracy: 0.5)
+            }
+            previous = row
+        }
+
+        let first = try row(at: 0, in: list)
+        let divider = try XCTUnwrap(visibleDividers(in: first).first)
+        let normalOpacity = divider.alphaValue
+        update(list, messages, highContrast: true)
+        XCTAssertGreaterThan(try XCTUnwrap(visibleDividers(in: first).first).alphaValue, normalOpacity)
+
+        let oldLast = try row(at: 5, in: list)
+        update(list, messages + makeMessages(count: 1, startingAt: 6))
+        XCTAssertEqual(visibleDividers(in: oldLast).count, 1)
+        update(list, messages)
+        XCTAssertTrue(try row(at: 5, in: list) === oldLast)
+        XCTAssertTrue(visibleDividers(in: oldLast).isEmpty)
+    }
+
     func testRowsWrapSpeakOriginalAndReleaseMediaWhenCleared() throws {
         let list = makeList()
         let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAUAAAACgAQAAAABV2IgxAAAALklEQVR4nO3KoQEAAAwCIP9/Wl9YWIRMehRRFEVRFEVRFEVRFEVRFEVRFEVRFEXxIw58nuhpBhoosQAAAABJRU5ErkJggg=="))
@@ -89,22 +137,45 @@ final class BannerMessageListViewTests: XCTestCase {
         messages[1].attachment = NotificationAttachment(title: "Synthetic attachment", text: "Full attachment text", titleLink: nil, colorHex: nil, previewData: png)
         messages[2].cleanBody = "[스티커]"
         messages[2].attachment = NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: Data([0]))
-        update(list, messages)
+        update(list, messages, width: 190, fontScale: 1.6)
 
         let long = try row(at: 0, in: list)
-        XCTAssertGreaterThan(long.frame.height, 120)
-        XCTAssertTrue(long.accessibilityLabel()?.contains(messages[0].cleanBody) == true)
-        XCTAssertTrue(long.accessibilityLabel()?.contains("Example Sender") == true)
-        XCTAssertTrue(long.accessibilityLabel()?.contains(BoardFormatters.formatTime(messages[0].deliveredDate, calendar: calendar)) == true)
+        let sender = "Example Sender"
+        let time = BoardFormatters.formatTime(messages[0].deliveredDate, calendar: calendar)
+        let timestamp = try visibleLabel(time, in: long)
+        let senderLabel = try visibleLabel(sender, in: long)
+        let longBody = try visibleLabel(messages[0].cleanBody, in: long)
+        XCTAssertGreaterThan(longBody.frame.height, senderLabel.frame.height)
+        XCTAssertEqual(senderLabel.frame.minY, timestamp.frame.minY, accuracy: 0.5)
+        XCTAssertEqual(senderLabel.frame.minX - timestamp.frame.maxX, 8, accuracy: 0.5)
+        XCTAssertEqual(longBody.frame.minX, senderLabel.frame.minX, accuracy: 0.5)
+        XCTAssertEqual(longBody.frame.minY - senderLabel.frame.maxY, 3, accuracy: 0.5)
+        XCTAssertEqual(long.accessibilityLabel(), "\(sender), \(time), \(messages[0].cleanBody)")
+
         let photo = try row(at: 1, in: list)
-        XCTAssertTrue(photo.accessibilityLabel()?.contains("[사진]") == true)
-        XCTAssertTrue(photo.accessibilityLabel()?.contains("Full attachment text") == true)
+        XCTAssertEqual(long.frame.maxY, photo.frame.minY, accuracy: 0.5)
+        XCTAssertEqual(photo.accessibilityLabel(), "\(sender), \(time), [사진], Synthetic attachment, Full attachment text")
+        let photoBody = try visibleLabel("[사진]", in: photo)
+        let title = try visibleLabel("Synthetic attachment", in: photo)
+        let text = try visibleLabel("Full attachment text", in: photo)
         let preview = try XCTUnwrap(photo.subviews.compactMap { $0 as? BannerMediaPreviewView }.first)
-        XCTAssertEqual(preview.frame.height, 72, accuracy: 0.5)
+        XCTAssertLessThan(preview.frame.height, 72)
         XCTAssertEqual(preview.frame.width, 2 * preview.frame.height, accuracy: 0.5)
         XCTAssertFalse(preview.animates)
+        for (upper, lower) in zip([photoBody.frame, preview.frame, title.frame], [preview.frame, title.frame, text.frame]) {
+            XCTAssertEqual(lower.minY - upper.maxY, 3, accuracy: 0.5)
+            XCTAssertEqual(lower.minX, longBody.frame.minX, accuracy: 0.5)
+            XCTAssertLessThanOrEqual(lower.maxX, photo.bounds.maxX - 14)
+        }
         let sticker = try row(at: 2, in: list)
-        XCTAssertTrue(sticker.subviews.compactMap { $0 as? NSTextField }.contains { !$0.isHidden && $0.stringValue == "[스티커]" })
+        XCTAssertTrue(try visibleLabel("[스티커]", in: sticker).frame.height > 0)
+        XCTAssertEqual(photo.frame.maxY, sticker.frame.minY, accuracy: 0.5)
+        XCTAssertLessThan(photo.frame.minY + text.frame.maxY, sticker.frame.minY)
+
+        update(list, messages)
+        XCTAssertTrue(try row(at: 1, in: list) === photo)
+        XCTAssertEqual(preview.frame.height, 72, accuracy: 0.5)
+        XCTAssertEqual(preview.frame.width, 2 * preview.frame.height, accuracy: 0.5)
 
         list.clear()
         XCTAssertEqual(list.rowIDs, [])
@@ -132,9 +203,23 @@ final class BannerMessageListViewTests: XCTestCase {
         }
     }
 
-    private func update(_ list: BannerMessageListView, _ messages: [DoorayNotification]) {
-        list.update(messages: messages, width: 300, fontScale: 1, calendar: calendar, mentionBuilder: MentionAttributedTextBuilder(), reduceMotion: true)
+    private func update(
+        _ list: BannerMessageListView, _ messages: [DoorayNotification], width: CGFloat = 300,
+        fontScale: CGFloat = 1, highContrast: Bool = false
+    ) {
+        list.update(
+            messages: messages, width: width, fontScale: fontScale, calendar: calendar,
+            mentionBuilder: MentionAttributedTextBuilder(), reduceMotion: true, highContrast: highContrast
+        )
         list.layoutSubtreeIfNeeded()
+    }
+
+    private func visibleLabel(_ text: String, in row: NSView) throws -> NSTextField {
+        try XCTUnwrap(row.subviews.compactMap { $0 as? NSTextField }.first { !$0.isHidden && $0.stringValue == text })
+    }
+
+    private func visibleDividers(in row: NSView) -> [NSView] {
+        row.subviews.filter { !$0.isHidden && $0.frame.height == 1 }
     }
 
     private func row(at index: Int, in list: BannerMessageListView) throws -> NSView {

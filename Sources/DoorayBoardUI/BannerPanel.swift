@@ -78,9 +78,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var persistentSubtitleLabel: NSTextField?
     private var persistentBodyLabel: NSTextField?
     private var contextLabel: NSTextField?
-    private var contextRow: NSStackView?
-    private var contextTag: BannerActionTagView?
-    var visibleActionTag: String? { contextTag?.isHidden == false ? summaryResult?.actionTag : nil }
+    private(set) var collapsedSummary: BannerSummaryView?
+    var visibleActionTag: String? { collapsedSummary?.isHidden == false ? summaryResult?.actionTag : nil }
     private(set) var summaryResult: CardSummaryResult?
     let summaryCardID = UUID()
     private(set) var summaryInput: ChannelCard?
@@ -235,8 +234,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         summaryResult = nil
         contextLabel?.stringValue = ""
         contextLabel?.isHidden = true
-        contextRow?.isHidden = true
-        contextTag?.configure(nil, scale: 1, highContrast: false)
+        collapsedSummary?.clear()
         groupedNotifications.removeAll()
         displayMessages.removeAll()
         clearExpansion()
@@ -1064,14 +1062,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             context.lineBreakMode = .byTruncatingTail
             context.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             contextLabel = context
-            let tag = BannerActionTagView()
-            let row = NSStackView(views: [tag, context])
-            row.spacing = 5
-            row.alignment = .centerY
-            row.detachesHiddenViews = true
-            contextRow = row
-            contextTag = tag
-            let textStack = NSStackView(views: [headerRow, subtitleLabel, row, bodyLabel, mediaPreview, attBox])
+            let summary = BannerSummaryView(frame: .zero)
+            collapsedSummary = summary
+            let textStack = NSStackView(views: [headerRow, subtitleLabel, context, summary, bodyLabel, mediaPreview, attBox])
             textColumn = textStack
             textStack.translatesAutoresizingMaskIntoConstraints = false
             textStack.orientation = .vertical
@@ -1099,7 +1092,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 textStack.bottomAnchor.constraint(lessThanOrEqualTo: contentHost.bottomAnchor, constant: -Self.textBottomInset),
                 headerRow.widthAnchor.constraint(equalTo: textStack.widthAnchor),
                 subtitleLabel.widthAnchor.constraint(equalTo: textStack.widthAnchor),
-                row.widthAnchor.constraint(equalTo: textStack.widthAnchor),
+                context.widthAnchor.constraint(equalTo: textStack.widthAnchor),
+                summary.widthAnchor.constraint(equalTo: textStack.widthAnchor),
                 bodyLabel.widthAnchor.constraint(equalTo: textStack.widthAnchor),
                 attBox.widthAnchor.constraint(equalTo: textStack.widthAnchor),
 
@@ -1269,35 +1263,32 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             data: privacyMasked || isExpanded || compact ? nil : notification.attachment?.previewData,
             maxSize: mediaSize
         )
+        let showContext = canExpand && !isExpanded && !compact
+        if showContext, let summaryResult {
+            collapsedSummary?.configure(summaryResult, width: Self.textColumnWidth, fontScale: mult,
+                                        highContrast: motionInput.increaseContrast, maxLines: 2)
+            if let spoken = collapsedSummary?.accessibilityLabel() {
+                cardView.accessibilitySummary = "\(spoken), \(cardView.accessibilitySummary)"
+            }
+        } else {
+            collapsedSummary?.clear()
+        }
         if let context = contextLabel {
             var line = ""
-            if canExpand && !isExpanded && !compact {
-                if let summaryResult {
-                    line = "AI 요약 · \(summaryResult.text)"
-                } else {
-                    let previous = displayMessages.dropLast()
-                    let media = notification.mediaKind != nil || notification.attachment?.previewData != nil
-                    let item = media ? previous.last { $0.mediaKind == nil && $0.attachment?.previewData == nil } : previous.last
-                    if let item {
-                        let text = item.cleanBody.isEmpty ? (item.attachment?.title ?? item.attachment?.text ?? "") : item.cleanBody
-                        line = (item.sender?.isEmpty == false ? "\(item.sender!): " : "") + Self.singleLine(text)
-                    }
+            if showContext && summaryResult == nil {
+                let previous = displayMessages.dropLast()
+                let media = notification.mediaKind != nil || notification.attachment?.previewData != nil
+                let item = media ? previous.last { $0.mediaKind == nil && $0.attachment?.previewData == nil } : previous.last
+                if let item {
+                    let text = item.cleanBody.isEmpty ? (item.attachment?.title ?? item.attachment?.text ?? "") : item.cleanBody
+                    line = (item.sender?.isEmpty == false ? "\(item.sender!): " : "") + Self.singleLine(text)
                 }
             }
             context.font = .systemFont(ofSize: round(13 * mult), weight: .medium)
             context.textColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 1 : 0.82)
             context.stringValue = line
             context.isHidden = line.isEmpty
-            contextRow?.isHidden = line.isEmpty
-            contextTag?.configure(line.isEmpty ? nil : summaryResult?.actionTag, scale: mult, highContrast: motionInput.increaseContrast)
-            if let tag = contextTag, !tag.isHidden,
-               tag.intrinsicContentSize.width + context.intrinsicContentSize.width + 5 > Self.textColumnWidth {
-                tag.isHidden = true
-            }
-            if !line.isEmpty {
-                let spoken = visibleActionTag.map { "\($0), " } ?? ""
-                cardView.accessibilitySummary = "\(spoken)\(line), \(cardView.accessibilitySummary)"
-            }
+            if !line.isEmpty { cardView.accessibilitySummary = "\(line), \(cardView.accessibilitySummary)" }
         }
         persistentMediaPreview?.animates = persistentMediaPreview?.image != nil && !MotionPolicy.shouldReduceMotion(input: motionInput)
         let visibleBody = persistentMediaPreview?.image == nil ? notification.cleanBody : ""
@@ -1563,6 +1554,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         if let contextLabel, !contextLabel.isHidden {
             rows.append(contextLabel.intrinsicContentSize.height)
         }
+        if let collapsedSummary, !collapsedSummary.isHidden { rows.append(collapsedSummary.intrinsicContentSize.height) }
         if let body = persistentBodyLabel, !body.isHidden {
             body.preferredMaxLayoutWidth = Self.textColumnWidth
             rows.append(body.intrinsicContentSize.height)
@@ -1579,6 +1571,12 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         var contentHeight = Self.textTopInset + stackHeight + Self.textBottomInset
         let scaledMax = ceil(Self.maxCardHeight * max(1.0, CGFloat(settings.fontScaleMultiplier)))
         let limit = scaledMax - stackInset
+        if contentHeight > limit, let summaryResult, let view = collapsedSummary, !view.isHidden {
+            let before = ceil(view.intrinsicContentSize.height)
+            view.configure(summaryResult, width: Self.textColumnWidth, fontScale: CGFloat(settings.fontScaleMultiplier),
+                           highContrast: motionInputProvider().increaseContrast, maxLines: 1)
+            contentHeight -= before - ceil(view.intrinsicContentSize.height)
+        }
         if contentHeight > limit, let box = persistentAttBox, !box.isHidden,
            let detail = persistentAttTextLabel, !detail.isHidden {
             let before = ceil(box.fittingSize.height)

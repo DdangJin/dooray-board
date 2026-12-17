@@ -1101,7 +1101,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.overlay.apply([.showBanner(bannerNote(20, "긴 내용"))])
         ai.replies.last?(.success(CardSummaryResult(text: String(repeating: "일정이 변경되었습니다. ", count: 7), actionTag: "일정 변경")))
         await drainSummaryCallbacks()
-        XCTAssertNil(panel.visibleActionTag)
+        XCTAssertEqual(panel.visibleActionTag, "일정 변경")
         let card = try XCTUnwrap(panel.contentView as? BannerCardView)
         card.onToggleExpansion?()
         XCTAssertTrue(card.messageList?.documentView?.subviews.contains { $0.accessibilityLabel()?.contains("일정 변경") == true } == true)

@@ -15,8 +15,7 @@ final class BannerMessageListView: NSScrollView {
     private var rows: [UUID: BannerMessageRowView] = [:]
     private var needsInitialScroll = true
     private let messageDocument = BannerMessageDocumentView()
-    private var summaryLabel: NSTextField?
-    private var summaryTag: BannerActionTagView?
+    private var summaryView: BannerSummaryView?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -52,32 +51,16 @@ final class BannerMessageListView: NSScrollView {
 
         var y: CGFloat = 0
         if let summary {
-            let label = summaryLabel ?? NSTextField(wrappingLabelWithString: "")
-            if summaryLabel == nil { messageDocument.addSubview(label) }
-            summaryLabel = label
-            label.stringValue = "AI 요약\n\(summary.text)"
-            let spoken = summary.actionTag.map { "\($0), " } ?? ""
-            label.setAccessibilityLabel("AI 요약, \(spoken)\(summary.text)")
-            label.textColor = BoardColors.textPrimary
-            label.font = .systemFont(ofSize: round(13 * fontScale), weight: .medium)
-            label.preferredMaxLayoutWidth = width - 14
-            label.frame = NSRect(x: 0, y: 5, width: width - 14, height: ceil(label.intrinsicContentSize.height))
-            if let action = summary.actionTag {
-                let tag = summaryTag ?? BannerActionTagView()
-                if summaryTag == nil { messageDocument.addSubview(tag) }
-                summaryTag = tag
-                tag.configure(action, scale: fontScale, highContrast: highContrast)
-                let size = tag.intrinsicContentSize
-                tag.frame = NSRect(x: width - 14 - size.width, y: 5, width: size.width, height: size.height)
-            } else {
-                summaryTag?.removeFromSuperview()
-                summaryTag = nil
-            }
-            y = label.frame.maxY + 8
+            let view = summaryView ?? BannerSummaryView()
+            summaryView = view
+            if view.superview == nil { messageDocument.addSubview(view) }
+            view.configure(summary, width: width - 14, fontScale: fontScale, highContrast: highContrast, maxLines: 0)
+            view.frame = NSRect(origin: NSPoint(x: 0, y: 5), size: view.intrinsicContentSize)
+            y = view.frame.maxY + 8
         } else {
             removeSummary()
         }
-        for message in messages {
+        for (index, message) in messages.enumerated() {
             let row: BannerMessageRowView
             if let existing = rows[message.id] {
                 row = existing
@@ -88,7 +71,8 @@ final class BannerMessageListView: NSScrollView {
             }
             let height = row.update(
                 message, width: width, fontScale: fontScale, calendar: calendar,
-                mentionBuilder: mentionBuilder, reduceMotion: reduceMotion
+                mentionBuilder: mentionBuilder, reduceMotion: reduceMotion,
+                showsDivider: index < messages.count - 1, highContrast: highContrast
             )
             row.frame = NSRect(x: 0, y: y, width: width, height: height)
             y += height
@@ -99,7 +83,11 @@ final class BannerMessageListView: NSScrollView {
         case .bottom:
             target = nil
         case let .summary(offset):
-            target = summaryLabel == nil ? 0 : offset
+            if let summaryView, !summaryView.isHidden {
+                target = min(offset, max(0, summaryView.frame.maxY - 1))
+            } else {
+                target = 0
+            }
         case let .row(index, offset):
             if let row = rows[rowIDs[index]] {
                 target = row.frame.minY + min(offset, max(0, row.frame.height - 1))
@@ -116,17 +104,13 @@ final class BannerMessageListView: NSScrollView {
     }
 
     private func removeSummary() {
-        summaryTag?.removeFromSuperview()
-        summaryTag = nil
-        summaryLabel?.stringValue = ""
-        summaryLabel?.setAccessibilityLabel(nil)
-        summaryLabel?.removeFromSuperview()
-        summaryLabel = nil
+        guard let summaryView, !summaryView.isHidden else { return }
+        summaryView.clear()
+        summaryView.removeFromSuperview()
     }
 
     func clear() {
         removeSummary()
-        guard !rowIDs.isEmpty else { return }
         for row in rows.values {
             row.clear()
             row.removeFromSuperview()
@@ -152,19 +136,19 @@ final class BannerMessageListView: NSScrollView {
     }
 
     override func setFrameSize(_ newSize: NSSize) {
-        let oldViewport = rowIDs.isEmpty ? nil : contentView.bounds
+        let oldViewport = contentHeight > 0 ? contentView.bounds : nil
         super.setFrameSize(newSize)
         if let oldViewport { restoreAfterResize(from: oldViewport) }
     }
 
     override func tile() {
-        let oldViewport = rowIDs.isEmpty ? nil : contentView.bounds
+        let oldViewport = contentHeight > 0 ? contentView.bounds : nil
         super.tile()
         if let oldViewport { restoreAfterResize(from: oldViewport) }
     }
 
     private func restoreAfterResize(from oldViewport: NSRect) {
-        guard !rowIDs.isEmpty, oldViewport.size != contentView.bounds.size else { return }
+        guard contentHeight > 0, oldViewport.size != contentView.bounds.size else { return }
         let followBottom = needsInitialScroll || contentHeight - oldViewport.maxY <= 2
         restoreOffset(followBottom ? maximumOffset : oldViewport.minY)
     }
@@ -173,7 +157,7 @@ final class BannerMessageListView: NSScrollView {
 
     private func restoreOffset(_ y: CGFloat) {
         guard contentView.bounds.height > 0 else { return }
-        if !rowIDs.isEmpty { needsInitialScroll = false }
+        if contentHeight > 0 { needsInitialScroll = false }
         let origin = NSPoint(x: 0, y: min(max(0, y), maximumOffset))
         guard contentView.bounds.origin != origin else { return }
         contentView.scroll(to: origin)
@@ -183,7 +167,7 @@ final class BannerMessageListView: NSScrollView {
     private func scrollAnchor() -> ScrollAnchor {
         let top = contentView.bounds.minY
         if !needsInitialScroll, maximumOffset - top > 2 {
-            if let summaryLabel, top < summaryLabel.frame.maxY { return .summary(top) }
+            if let summaryView, !summaryView.isHidden, top < summaryView.frame.maxY { return .summary(top) }
             for (index, id) in rowIDs.enumerated() {
                 if let row = rows[id], row.frame.maxY > top {
                     return .row(index: index, offset: max(0, top - row.frame.minY))
@@ -205,16 +189,24 @@ private final class BannerMessageDocumentView: NSView {
 
 @MainActor
 private final class BannerMessageRowView: NSView {
-    private let heading = BannerMessageRowView.makeLabel()
+    private final class Divider: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    private let timestamp = NSTextField(labelWithString: "")
+    private let senderLabel = BannerMessageRowView.makeLabel()
     private let body = BannerMessageRowView.makeLabel()
     private let attachmentTitle = BannerMessageRowView.makeLabel()
     private let attachmentText = BannerMessageRowView.makeLabel()
+    private var divider: Divider?
     private var preview: BannerMediaPreviewView?
     private var spokenText = ""
 
     init() {
         super.init(frame: .zero)
-        addSubview(heading)
+        timestamp.setAccessibilityElement(false)
+        addSubview(timestamp)
+        addSubview(senderLabel)
         addSubview(body)
         addSubview(attachmentTitle)
         addSubview(attachmentText)
@@ -230,7 +222,8 @@ private final class BannerMessageRowView: NSView {
 
     func clear() {
         clearMedia()
-        heading.stringValue = ""
+        timestamp.stringValue = ""
+        senderLabel.stringValue = ""
         body.stringValue = ""
         attachmentTitle.stringValue = ""
         attachmentText.stringValue = ""
@@ -244,14 +237,25 @@ private final class BannerMessageRowView: NSView {
 
     func update(
         _ message: DoorayNotification, width: CGFloat, fontScale: CGFloat, calendar: Calendar,
-        mentionBuilder: MentionAttributedTextBuilder, reduceMotion: Bool
+        mentionBuilder: MentionAttributedTextBuilder, reduceMotion: Bool, showsDivider: Bool, highContrast: Bool
     ) -> CGFloat {
         let time = BoardFormatters.formatTime(message.deliveredDate, calendar: calendar)
+        timestamp.stringValue = time
+        timestamp.font = .monospacedDigitSystemFont(ofSize: round(11 * fontScale), weight: .regular)
+        timestamp.textColor = BoardColors.textWhite(alpha: highContrast ? 0.94 : 0.75)
+
+        // Every formatted HH:mm has the same measured width as 00:00 with fixed-width digits.
+        let timeSize = timestamp.intrinsicContentSize
+        let padding: CGFloat = 6
+        timestamp.frame = NSRect(x: 0, y: padding, width: ceil(timeSize.width), height: ceil(timeSize.height))
+        let textX = timestamp.frame.maxX + 8
+        let usableWidth = width - 14 // Leave room for the overlay scroller.
+        let textWidth = max(1, usableWidth - textX)
+
         let sender = message.sender?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let metadata = sender.isEmpty ? time : "\(sender) · \(time)"
-        heading.stringValue = metadata
-        heading.font = .systemFont(ofSize: round(11 * fontScale), weight: .semibold)
-        heading.textColor = BoardColors.textWhite(alpha: 0.90)
+        senderLabel.stringValue = sender
+        senderLabel.font = .systemFont(ofSize: round(12 * fontScale), weight: .semibold)
+        senderLabel.textColor = BoardColors.senderColor(priority: message.priority)
 
         if let data = message.attachment?.previewData {
             let media: BannerMediaPreviewView
@@ -265,8 +269,7 @@ private final class BannerMessageRowView: NSView {
                 addSubview(media)
                 preview = media
             }
-            // Decode at the height limit; horizontal fitting below does not depend on the old width.
-            media.update(data: data, maxSize: NSSize(width: CGFloat.greatestFiniteMagnitude, height: 72))
+            media.update(data: data, maxSize: NSSize(width: textWidth, height: 72))
             media.animates = !reduceMotion && media.image != nil
         } else {
             clearMedia()
@@ -285,7 +288,7 @@ private final class BannerMessageRowView: NSView {
         }
         body.attributedStringValue = mentionBuilder.attributedString(
             text: original, baseFont: .systemFont(ofSize: round(13 * fontScale)),
-            baseColor: BoardColors.textWhite(alpha: 0.94)
+            baseColor: BoardColors.textPrimary
         )
         attachmentTitle.attributedStringValue = mentionBuilder.attributedString(
             text: title, baseFont: .systemFont(ofSize: round(12 * fontScale), weight: .semibold),
@@ -295,31 +298,47 @@ private final class BannerMessageRowView: NSView {
             text: text, baseFont: .systemFont(ofSize: round(12 * fontScale)),
             baseColor: BoardColors.textWhite(alpha: 0.90)
         )
-        spokenText = [metadata, original, title, text].filter { !$0.isEmpty }.joined(separator: ", ")
+        spokenText = [sender, time, original, title, text].filter { !$0.isEmpty }.joined(separator: ", ")
 
-        // Leave room for the overlay scroller without narrowing the document to its visible width.
-        let textWidth = max(1, width - 14)
-        var y: CGFloat = 6
-        place(heading, width: textWidth, y: &y)
-        place(body, width: textWidth, y: &y)
+        let spacing: CGFloat = 3
+        var y = padding
+        place(senderLabel, x: textX, width: textWidth, spacing: spacing, y: &y)
+        place(body, x: textX, width: textWidth, spacing: spacing, y: &y)
         if let preview, preview.image != nil {
-            let size = preview.intrinsicContentSize
-            let scale = min(1, textWidth / size.width)
-            preview.frame = NSRect(x: 0, y: y, width: size.width * scale, height: size.height * scale)
-            y += ceil(preview.frame.height) + 3
+            preview.frame = NSRect(origin: NSPoint(x: textX, y: y), size: preview.intrinsicContentSize)
+            y = preview.frame.maxY + spacing
         }
-        place(attachmentTitle, width: textWidth, y: &y)
-        place(attachmentText, width: textWidth, y: &y)
-        return y + 3
+        place(attachmentTitle, x: textX, width: textWidth, spacing: spacing, y: &y)
+        place(attachmentText, x: textX, width: textWidth, spacing: spacing, y: &y)
+        let height = ceil(max(timestamp.frame.maxY, y - spacing)) + padding
+        if showsDivider {
+            let line: Divider
+            if let divider {
+                line = divider
+            } else {
+                line = Divider()
+                line.setAccessibilityElement(false)
+                line.wantsLayer = true
+                line.layer?.backgroundColor = BoardColors.textPrimary.cgColor
+                addSubview(line)
+                divider = line
+            }
+            line.isHidden = false
+            line.alphaValue = highContrast ? 0.36 : 0.14
+            line.frame = NSRect(x: 0, y: height, width: usableWidth, height: 1)
+            return height + 1
+        }
+        divider?.isHidden = true
+        return height
     }
 
-    private func place(_ label: NSTextField, width: CGFloat, y: inout CGFloat) {
+    private func place(_ label: NSTextField, x: CGFloat, width: CGFloat, spacing: CGFloat, y: inout CGFloat) {
         label.isHidden = label.stringValue.isEmpty
         guard !label.isHidden else { return }
         label.preferredMaxLayoutWidth = width
         let height = ceil(label.intrinsicContentSize.height)
-        label.frame = NSRect(x: 0, y: y, width: width, height: height)
-        y += height + 3
+        label.frame = NSRect(x: x, y: y, width: width, height: height)
+        y += height + spacing
     }
 
     private static func makeLabel() -> NSTextField {
