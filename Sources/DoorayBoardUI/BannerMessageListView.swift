@@ -179,6 +179,88 @@ final class BannerMessageListView: NSScrollView {
 }
 
 @MainActor
+final class BannerSummaryView: NSView {
+    private let title = NSTextField(labelWithString: "AI 요약")
+    private let body = NSTextField(wrappingLabelWithString: "")
+    private let actionBadge = BannerActionTagView()
+    private var measuredSize = NSSize.zero
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.backgroundColor = NSColor(calibratedWhite: 0.12, alpha: 1).cgColor
+        layer?.borderColor = BoardColors.textWhite(alpha: 0.60).cgColor
+        title.textColor = BoardColors.textWhite(alpha: 0.88)
+        body.textColor = BoardColors.textPrimary
+        body.lineBreakMode = .byWordWrapping
+        title.setAccessibilityElement(false)
+        body.setAccessibilityElement(false)
+        addSubview(title)
+        addSubview(actionBadge)
+        addSubview(body)
+        isHidden = true
+        actionBadge.isHidden = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var isFlipped: Bool { true }
+    override var intrinsicContentSize: NSSize { measuredSize }
+
+    func configure(_ summary: CardSummaryResult, width: CGFloat, fontScale: CGFloat, highContrast: Bool, maxLines: Int) {
+        let insetX: CGFloat = 8
+        let insetY: CGFloat = 6
+        let bodyWidth = width - 2 * insetX
+        title.font = .systemFont(ofSize: round(11 * fontScale), weight: .semibold)
+        body.font = .systemFont(ofSize: round(13 * fontScale), weight: .medium)
+        body.maximumNumberOfLines = maxLines
+        body.cell?.truncatesLastVisibleLine = maxLines > 0
+        body.preferredMaxLayoutWidth = bodyWidth
+        // Hard breaks bypass the line limit in the field's intrinsic height.
+        if maxLines > 0, summary.text.contains(where: \.isNewline) {
+            body.stringValue = summary.text.split(whereSeparator: \.isNewline).joined(separator: " ")
+        } else {
+            body.stringValue = summary.text
+        }
+        actionBadge.configure(summary.actionTag, scale: fontScale, highContrast: highContrast)
+
+        let titleSize = title.intrinsicContentSize
+        let tagSize = actionBadge.isHidden ? .zero : actionBadge.intrinsicContentSize
+        let titleHeight = ceil(titleSize.height)
+        let headerHeight = max(titleHeight, tagSize.height)
+        title.frame = NSRect(x: insetX, y: insetY + floor((headerHeight - titleHeight) / 2),
+                             width: ceil(titleSize.width), height: titleHeight)
+        if !actionBadge.isHidden {
+            actionBadge.frame = NSRect(x: title.frame.maxX + 6, y: insetY + floor((headerHeight - tagSize.height) / 2),
+                               width: tagSize.width, height: tagSize.height)
+        }
+        body.frame = NSRect(x: insetX, y: insetY + headerHeight + 4,
+                            width: bodyWidth, height: ceil(body.intrinsicContentSize.height))
+        measuredSize = NSSize(width: width, height: body.frame.maxY + insetY)
+        layer?.borderWidth = highContrast ? 1 : 0
+
+        let spokenTag = summary.actionTag.map { "\($0), " } ?? ""
+        setAccessibilityLabel("AI 요약, \(spokenTag)\(summary.text)")
+        setAccessibilityElement(true)
+        isHidden = false
+        invalidateIntrinsicContentSize()
+    }
+
+    func clear() {
+        isHidden = true
+        body.stringValue = ""
+        actionBadge.configure(nil, scale: 1, highContrast: false)
+        setAccessibilityLabel(nil)
+        setAccessibilityElement(false)
+        measuredSize = .zero
+        setFrameSize(.zero)
+        invalidateIntrinsicContentSize()
+    }
+}
+
+@MainActor
 private final class BannerMessageDocumentView: NSView {
     override var isFlipped: Bool { true }
 
