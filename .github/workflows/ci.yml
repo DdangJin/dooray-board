@@ -16,6 +16,50 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Test documentation policy
+        run: ./test-docs.sh
+
+      - name: Check documentation for each commit
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          SHA: ${{ github.sha }}
+        run: |
+          require_sha() {
+            if [[ ! $1 =~ ^[0-9a-fA-F]{40}$ ]]; then
+              printf 'docs-check: CI: missing or invalid %s SHA\n' "$2" >&2
+              exit 2
+            fi
+          }
+          require_sha "$SHA" event
+          case "$EVENT" in
+            pull_request)
+              require_sha "$PR_BASE" PR_BASE
+              require_sha "$PR_HEAD" PR_HEAD
+              ./check-docs.sh --range "$PR_BASE" "$PR_HEAD"
+              ;;
+            push)
+              require_sha "$BEFORE" BEFORE
+              if [[ "$BEFORE" == 0000000000000000000000000000000000000000 ]]; then
+                ./check-docs.sh --commit "$SHA"
+              else
+                ./check-docs.sh --range "$BEFORE" "$SHA"
+              fi
+              ;;
+            workflow_dispatch)
+              ./check-docs.sh --commit "$SHA"
+              ;;
+            *)
+              printf 'docs-check: CI: unsupported event\n' >&2
+              exit 2
+              ;;
+          esac
 
       - name: Show Swift version
         run: swift --version

@@ -1,0 +1,6 @@
+#!/bin/bash
+if [[ ! -f ./check-docs.sh || ! -x ./check-docs.sh ]]; then
+    printf 'docs-check: staged: executable ./check-docs.sh not found\n' >&2
+    exit 2
+fi
+exec ./check-docs.sh --commit-msg "$1"

@@ -17,7 +17,8 @@
 - TDD for every behavior change, including bug and performance fixes: before editing `Sources/`, write the smallest observable regression in the owning `Tests/` target and run `swift test --filter '<Suite>/<test>'`. Confirm the intended assertion fails, not a build error or zero matches.
 - Implement the minimum fix, rerun the same case, refactor while green, then run `./test.sh`. Follow [Development §3](docs/DEVELOPMENT.md) for CPU, delivery latency, bounded memory and cleanup checks.
 - Report the test name, observed failure and passing result. Never label a post-implementation comparison as test-first; distinguish it explicitly when execution order is constrained.
-- Git commits: after completing each verified step (tests passing + relevant docs updated), always stage only the files from that step and make a clear `git commit` so work is recorded step-by-step; defer `git push` until final delivery or explicit user request.
+- Docs: plan doc and screen review with `./check-docs.sh --plan <paths>...` and [Documentation impact](docs/DEVELOPMENT.md#documentation-impact); report changes, exclusions and checks.
+- Git: selectively commit each verified step with its docs and images; defer push until final delivery or explicit request.
 - Deploy: `./build.sh && ./install-launchagent.sh`; verify with `pgrep -fl DoorayBoard`, `$APP --version`, `$APP --status`, `tail ~/Library/Logs/dooray-board.log` (`APP=/Applications/DoorayBoard.app/Contents/MacOS/DoorayBoard`).
 - Rebuilding with ad-hoc signing invalidates TCC: run `./setup-signing-cert.sh` once.
 - Release: run `./bump-version.sh <X.Y.Z>` (syncs `appVersion`, `README.md` Release badge, and versioned docs; enforced by `./test.sh` and `.github/workflows/release.yml`), verify `./test.sh`, commit, then tag `v<X.Y.Z>`.

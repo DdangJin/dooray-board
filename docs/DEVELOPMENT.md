@@ -58,6 +58,44 @@ Data-flow and security overview: [ARCHITECTURE.md](ARCHITECTURE.md). User setup 
 Only the header gesture compensates for `isDirectionInvertedFromDevice`. Route it, the context menu and VoiceOver through the same hide request.
 Use explicit hide/reveal commands in the status menu. Ignore callbacks from panels no longer in `activeBanners`, even if a restored panel has the same notification ID.
 
+### Documentation impact
+
+Review the affected explanations and examples before changing behavior. Run
+`./check-docs.sh --plan <repo-relative-path>...` from the repository root to list
+the required targets, including paths not yet created. Review semantic changes
+even when the path rules do not flag them.
+
+| Change | Review |
+|---|---|
+| Controls or visible behavior | README overview, usage instructions and comparison tables, and VoiceOver paths |
+| Notification delivery or state transitions | Architecture and development invariants |
+| Meaning of a term | Glossary |
+| Visible layout or content | Affected screenshots, their links and alt text |
+
+Generate synthetic examples with `out=$(mktemp -d)` and
+`swift run DoorayBoardScreenshots --output "$out"`. Compare the affected PNGs
+visually and copy only the ones that need updating.
+
+Commit the relevant docs and images with the code. If the existing explanation
+is still accurate or a control has no screenshot, explain why for each missing
+target in the commit trailers. Group targets only when the same reason applies:
+
+```text
+Docs-Skip: readme,usage,images — The layout calculation moved without changing controls or rendered examples.
+```
+
+Do not touch timestamps, edit unrelated text or add blanket exemptions to pass
+the check. Report changed paths, exclusions and verification when handing off.
+
+Install the local hook in each clone with `./check-docs.sh --install`. It refuses
+to overwrite a different hook or replace custom hook configuration; ask the hook
+administrator to chain `./check-docs.sh --commit-msg "$1"` in that case.
+CI checks each non-merge commit in the push or PR range, not the combined diff.
+Review documentation impact manually for merge conflict resolutions.
+After `git commit --amend`, run `./check-docs.sh --commit HEAD`: the hook only
+sees the staged delta against the previous HEAD. The check enforces coverage or
+an explicit reason, not the accuracy of either.
+
 ## 3. Tests (`Tests/DoorayBoardCoreTests/`, `Tests/DoorayBoardAdaptersTests/`, `Tests/DoorayBoardUITests/`, `test.sh`)
 - **Red → Green → Refactor**: name one behavior and its failure mode before changing production code. Use `swift test --filter 'SuiteName/testName'` and check the test name and failing assertion in the output. A passing test before the fix does not reproduce the defect.
   - Keep the same assertion for the green run. Cover error paths and boundary inputs with isolated fixtures, not live accounts or timing sleeps. Run `./test.sh` after the final edit.
