@@ -21,6 +21,38 @@ struct DoorayAttachmentEnricherTests {
         #expect(entry("chart.png", file: nil, image: false).displayText == "chart.png")
     }
 
+    @Test("Photo bursts reject excess work without blocking and release capacity after completion")
+    func previewAdmission() throws {
+        let queue = DispatchQueue(label: "preview-test")
+        let worker = MediaPreview(queue: queue)
+        let small = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAEAAAABAAQAAAACCEkxzAAAAEklEQVR4nGP4DwUMo4xRBukMAOPT/hD4qL4fAAAAAElFTkSuQmCC"))
+        let results = LockedArray<Bool>()
+        func submit(_ data: Data) {
+            worker.prepare(data) { results.append($0 != nil) }
+        }
+        queue.suspend()
+        submit(Data(count: 16 * 1024 * 1024 + 1))
+        #expect(results.elements == [false])
+        for _ in 0..<9 { submit(small) }
+        #expect(results.elements == [false, false])
+        queue.resume()
+        queue.sync {}
+        #expect(results.elements == [false, false] + Array(repeating: true, count: 8))
+
+        results.removeAll()
+        queue.suspend()
+        let large = Data(count: 16 * 1024 * 1024)
+        submit(large)
+        submit(large)
+        submit(small)
+        #expect(results.elements == [false])
+        queue.resume()
+        queue.sync {}
+        submit(small)
+        queue.sync {}
+        #expect(results.elements == [false, false, false, true])
+    }
+
     @Test("Static previews preserve orientation, transparency and small originals off the main thread")
     @MainActor
     func boundedStaticPreviews() async throws {
@@ -41,7 +73,7 @@ struct DoorayAttachmentEnricherTests {
             try #require(CGImageDestinationFinalize(destination))
             let original = data as Data
             let (preview, wasMain): (Data?, Bool) = await withCheckedContinuation { continuation in
-                MediaPreview.prepare(original) { continuation.resume(returning: ($0, Thread.isMainThread)) }
+                MediaPreview().prepare(original) { continuation.resume(returning: ($0, Thread.isMainThread)) }
             }
             #expect(!wasMain)
             let bytes = try #require(preview)

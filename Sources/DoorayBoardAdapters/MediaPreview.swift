@@ -2,7 +2,7 @@ import DoorayBoardCore
 import Foundation
 import ImageIO
 
-enum MediaPreview {
+final class MediaPreview: @unchecked Sendable {
     private struct Sticker: Decodable {
         let stickerPackId: Int
         let stickerId: String
@@ -49,18 +49,39 @@ enum MediaPreview {
         return closestSticker?.path
     }
 
-    // Never serialize image work with URLSession callbacks or thread reconciliation.
-    private static let imageQueue = DispatchQueue(label: "io.github.ddangjin.dooray-board.preview", qos: .utility)
+    private static let imageLimit = 16 * 1024 * 1024
+    private let queue: DispatchQueue
+    private let lock = NSLock()
+    private var pendingCount = 0
+    private var pendingBytes = 0
 
-    static func prepare(_ data: Data?, completion: @escaping @Sendable (Data?) -> Void) {
-        guard let data else { completion(nil); return }
-        imageQueue.async {
-            completion(autoreleasepool { validatedImage(data) })
+    init(queue: DispatchQueue = DispatchQueue(label: "io.github.ddangjin.dooray-board.preview", qos: .utility)) {
+        self.queue = queue
+    }
+
+    func prepare(_ data: Data?, completion: @escaping @Sendable (Data?) -> Void) {
+        // Reserve before enqueueing: a serial queue alone still retains every downloaded original.
+        guard let data, data.count <= Self.imageLimit, lock.withLock({
+            guard pendingCount < 8, pendingBytes + data.count <= 2 * Self.imageLimit else { return false }
+            pendingCount += 1
+            pendingBytes += data.count
+            return true
+        }) else {
+            completion(nil)
+            return
+        }
+        queue.async { [self] in
+            let preview = autoreleasepool { Self.validatedImage(data) }
+            lock.withLock {
+                pendingCount -= 1
+                pendingBytes -= data.count
+            }
+            completion(preview)
         }
     }
 
     static func validatedImage(_ data: Data) -> Data? {
-        guard data.count <= 16 * 1024 * 1024,
+        guard data.count <= imageLimit,
               let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Int,

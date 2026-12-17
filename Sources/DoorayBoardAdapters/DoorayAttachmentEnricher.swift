@@ -205,6 +205,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private let isBotLike: @Sendable (DoorayNotification) -> Bool
 
     private let enrichQueue = DispatchQueue(label: "io.github.ddangjin.dooray-board.enrich", qos: .utility)
+    private let mediaPreview = MediaPreview()
     private let cookieLock = NSLock()
     private let redirectDelegate = NoRedirectSessionDelegate()
     private let session: URLSession
@@ -513,7 +514,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 }
                 if let logs, let path = MediaPreview.path(in: logs, for: notification, channelId: channelId) {
                     self.fetchAuthenticatedWAPIAsync(path: path, operation: .mediaPreview) { [weak self] data, success in
-                        MediaPreview.prepare(success ? data : nil) { [weak self] preview in
+                        self?.mediaPreview.prepare(success ? data : nil) { [weak self] preview in
                             guard let self else { return }
                             self.enrichQueue.async {
                                 self.inFlightIds.remove(notification.id)
