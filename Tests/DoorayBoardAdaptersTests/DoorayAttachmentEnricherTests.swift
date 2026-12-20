@@ -457,7 +457,7 @@ struct DoorayAttachmentEnricherTests {
         ]
         let attachment = try #require(DoorayAttachmentEnricher().matchAttachment(in: [log], for: item))
         #expect(attachment.text?.contains("Field 5") == false)
-        #expect(board.applyAttachment(notificationId: item.id, attachment: attachment).applied)
+        #expect(board.applyAttachment(notificationId: item.id, channelId: item.channelId, attachment: attachment).applied)
         #expect(board.snapshot.cards.first?.highestPriority == .mention)
     }
 
@@ -776,6 +776,58 @@ struct DoorayAttachmentEnricherTests {
                 "[enrich] level=warning event=wapiRequestFailed errorCode=\(NSURLErrorCannotConnectToHost) operation=threadDetail reason=transport threadId=701",
                 "[enrich] level=warning event=wapiRequestFailed operation=threadDetail reason=invalidResponse threadId=702",
             ])
+        }
+    }
+
+    @Test("An attachment attempt in the inferred room cannot suppress the same delivery in the verified room")
+    func attachmentAttemptFollowsCorrectedRoom() async throws {
+        try await withTempDirectoryAsync { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('.dooray.com', 'SESSION', 'fixture', 100, 100);")
+            }
+            let host = "mock-\(UUID().uuidString.lowercased()).dooray.com"
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            defer {
+                session.invalidateAndCancel()
+                StubURLProtocol.unregister(host: host)
+            }
+            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+            let delivered = clock.now()
+            let requests = LockedArray<String>()
+            StubURLProtocol.register(host: host) { request in
+                let url = try #require(request.url)
+                requests.append(url.path)
+                let room = url.pathComponents.dropLast().last ?? ""
+                let payload: [String: Any] = ["result": ["content": ["logs": [[
+                    "sentAt": delivered.timeIntervalSince1970 * 1000, "text": "배포 완료",
+                    "attachments": [["title": "Room \(room)"]],
+                ]]]]]
+                let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+                return (response, try JSONSerialization.data(withJSONObject: payload))
+            }
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host),
+                session: session, clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+            )
+            let notification = DoorayNotification(
+                recId: 10, title: "Dooray! News", subtitle: nil, body: "배포 완료", cleanBody: "배포 완료",
+                priority: .bot, deliveredDate: delivered, isTest: false, channelId: "701"
+            )
+            func attachment(for item: DoorayNotification, room: String) async -> NotificationAttachment? {
+                await withCheckedContinuation { continuation in
+                    enricher.enrich(notification: item, channelId: room) { _, result in continuation.resume(returning: result) }
+                }
+            }
+
+            try #require(await attachment(for: notification, room: "701")?.title == "Room 701")
+            var corrected = notification
+            corrected.channelId = "702"
+            #expect(await attachment(for: corrected, room: "702")?.title == "Room 702")
+            #expect(requests.elements == ["/messenger/v1/api/channel/701/logs", "/messenger/v1/api/channel/702/logs"])
         }
     }
 

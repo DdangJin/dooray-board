@@ -1,5 +1,5 @@
 @testable import DoorayBoardAdapters
-import DoorayBoardCore
+@testable import DoorayBoardCore
 import Foundation
 import SQLite3
 import Testing
@@ -442,6 +442,150 @@ struct ThreadAndAdapterResilienceTests {
              "type": 4, "text": "other.png", "file": ["id": "92", "fileName": "other.png", "mimeType": "image/png"]],
         ]
         #expect(MediaPreview.path(in: logs, for: captioned, channelId: "9101") == "/messenger/v2/api/channel/9101/file/91")
+    }
+
+    enum PreviewSurface: CaseIterable { case board, banner, snoozed, dismissed }
+
+    @Test("An inferred-room photo preview cannot survive verified thread correlation",
+          arguments: PreviewSurface.allCases, [false, true])
+    func delayedPreviewAfterInferredChannelCorrection(surface: PreviewSurface, alreadyCompleted: Bool) throws {
+        let h = WatcherHarness()
+        defer { h.watcher.stop() }
+        h.setFeed(0, read: 0)
+        h.start()
+
+        let board = BoardEngine(clock: h.clock, calendar: StubCal(),
+                                settingsStore: MemSettings(SettingsSnapshot(displayMode: surface == .banner ? .banner : .dedicatedBoard)),
+                                scheduler: h.scheduler)
+        func deliveredCopy() -> DoorayNotification? {
+            switch surface {
+            case .board: board.snapshot.cards.first?.messages.first
+            case .banner: board.bannerNotifications.first
+            case .snoozed: board.snapshot.snoozedCards.first?.card.messages.first
+            case .dismissed: board.snapshot.dismissedHistory.first?.messages.first
+            }
+        }
+        let os = threadWatcherOSNotification(nil, title: "개발팀 | 첫 댓글",
+                                             body: "김개발: 사진을 보냈습니다.", at: h.clock.now())
+        let initial = board.showBatch([os])
+        try #require(!initial.contains { if case .requestAttachmentEnrichment = $0 { return true }; return false })
+        h.watcher.recordOSNotificationDelivered(os)
+
+        // A read-sync title mapping can arrive after the OS sample was registered.
+        let roomA = "9102"
+        let effects = board.backfillChannelId(title: os.title, channelId: roomA).effects
+        let request = try #require(effects.compactMap { effect -> DoorayNotification? in
+            guard case let .requestAttachmentEnrichment(item, channel) = effect, channel == roomA else { return nil }
+            return item
+        }.first)
+        try #require(request.id == os.id && request.channelId == roomA && request.channelIdInferredFromTitle)
+        let logsA: [[String: Any]] = [
+            ["id": "70", "seq": 8, "channelId": roomA, "sentAt": 1_800_000_000_000,
+             "senderName": "김개발", "type": 4,
+             "file": ["id": "75", "fileName": "other-room.png", "mimeType": "image/png"]],
+        ]
+        try #require(MediaPreview.path(in: logsA, for: request, channelId: roomA)
+                     == "/messenger/v2/api/channel/9102/file/75")
+
+        let png = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAEAAAABAAQAAAACCEkxzAAAAEklEQVR4nGP4DwUMo4xRBukMAOPT/hD4qL4fAAAAAElFTkSuQmCC"))
+        let bytes = try #require(MediaPreview.validatedImage(png))
+        let preview = NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: bytes)
+        if alreadyCompleted {
+            let metadata = NotificationAttachment(title: "other-room.png", text: nil, titleLink: nil, colorHex: nil)
+            try #require(board.applyAttachment(notificationId: request.id, channelId: roomA, attachment: metadata).applied)
+            try #require(board.applyAttachment(notificationId: request.id, channelId: roomA, attachment: preview).applied)
+            try #require(board.cachedAttachment(forNotificationId: os.id) == metadata)
+        }
+        switch surface {
+        case .snoozed:
+            board.snoozeCard(cardId: try #require(board.snapshot.cards.first?.id), duration: 120)
+        case .dismissed:
+            board.dismissCard(cardId: try #require(board.snapshot.cards.first?.id))
+        case .board, .banner: break
+        }
+
+        let matchedIDs = LockedArray<UUID>()
+        let correctedRequests = LockedArray<DoorayNotification>()
+        let roomB = "9101"
+        h.watcher.onThreadsConfirmed = { _ = board.confirmThreads($0) }
+        h.watcher.onDeliveryMatched = { reply, id in
+            for case let .requestAttachmentEnrichment(item, channel) in board.correlateReply(reply, with: id)
+                where channel == roomB {
+                correctedRequests.append(item)
+            }
+            matchedIDs.append(id)
+        }
+        let photo = DoorayChannelLogEntry(
+            id: "80", channelId: roomB, seq: 1, type: 4, senderId: "12", senderName: "김개발",
+            sentAt: h.clock.now(), text: "actual.png", isBotMessage: false,
+            attachment: nil, fileName: "actual.png", isImageFile: true, channelLogId: "80"
+        )
+        h.setFeed(1, read: 0, entries: [photo])
+        h.poll()
+        try #require(matchedIDs.elements == [os.id])
+        try #require(h.emitted.elements.isEmpty)
+        let corrected = try #require(deliveredCopy())
+        try #require(corrected.id == os.id && corrected.channelId == roomB && corrected.thread?.channelId == roomB)
+        try #require(corrected.channelSeq == 1 && corrected.cleanBody == "[사진] actual.png")
+        #expect(MediaPreview.path(in: logsA, for: corrected, channelId: roomB) == nil)
+
+        if !alreadyCompleted {
+            let result = board.applyAttachment(notificationId: request.id, channelId: roomA, attachment: preview)
+            #expect(!result.applied)
+            #expect(result.effects.isEmpty)
+        }
+        #expect(deliveredCopy()?.attachment == nil)
+        #expect(board.snapshot.recentNotifications.first?.attachment == nil)
+        #expect(board.cachedAttachment(forNotificationId: os.id) == nil)
+
+        if surface == .dismissed {
+            #expect(correctedRequests.elements.isEmpty)
+            #expect(board.restoreLastDismissed().restoredTitle == os.title)
+            #expect(board.snapshot.cards.first?.messages.first?.attachment == nil)
+        } else {
+            try #require(correctedRequests.elements.map(\.id) == [os.id])
+            let actual = NotificationAttachment(title: "actual.png", text: nil, titleLink: nil, colorHex: nil, previewData: bytes)
+            #expect(board.applyAttachment(notificationId: os.id, channelId: roomB, attachment: actual).applied)
+            #expect(deliveredCopy()?.attachment == actual)
+            #expect(board.snapshot.recentNotifications.first?.attachment == actual)
+            #expect(board.cachedAttachment(forNotificationId: os.id) == actual)
+        }
+    }
+
+    @Test("An empty inferred-room completion cannot consume the verified room's pending promotion")
+    func staleEmptyAttachmentDoesNotConsumeCorrectedPromotion() throws {
+        let h = WatcherHarness()
+        let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(
+            SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .dmAndMentionOnly, mentionKeywords: ["@담당"])
+        ), scheduler: h.scheduler)
+        let os = threadWatcherOSNotification(nil, title: "개발팀 | 첫 댓글",
+                                             body: "김개발: 사진을 보냈습니다.", at: h.clock.now())
+        board.showBatch([os])
+        let roomA = "9102"
+        let first = try #require(board.backfillChannelId(title: os.title, channelId: roomA).backfilled.first)
+        try #require(first.id == os.id && first.channelId == roomA && first.channelIdInferredFromTitle)
+        let roomB = "9101"
+        let reply = DoorayNotification(
+            recId: 0, title: os.title, subtitle: nil, body: "[사진] actual.png", sender: "김개발",
+            deliveredDate: os.deliveredDate, isTest: false, channelId: roomB,
+            thread: ThreadIdentity(channelId: roomB, parentRoom: "개발팀", topic: "첫 댓글"), channelSeq: 1
+        )
+        let requests = board.correlateReply(reply, with: os.id).compactMap { effect -> UUID? in
+            guard case let .requestAttachmentEnrichment(item, channel) = effect, channel == roomB else { return nil }
+            return item.id
+        }
+        try #require(requests == [os.id])
+        #expect(board.snapshot.cards.isEmpty)
+
+        let empty = NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil)
+        let stale = board.applyAttachment(notificationId: os.id, channelId: roomA, attachment: empty)
+        #expect(!stale.applied && stale.effects.isEmpty)
+
+        let mention = NotificationAttachment(title: nil, text: "@담당 확인", titleLink: nil, colorHex: nil)
+        let verified = board.applyAttachment(notificationId: os.id, channelId: roomB, attachment: mention)
+        #expect(verified.applied && verified.effects.contains(.notifyPromotedToMention))
+        #expect(board.snapshot.cards.first?.messages.first?.id == os.id)
+        #expect(board.snapshot.cards.first?.messages.first?.attachment == mention)
     }
 
     @Test("Unfollowed threads only admit exact direct mentions, never self, unrelated names, or history")

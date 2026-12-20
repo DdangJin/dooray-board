@@ -484,6 +484,7 @@ struct Wave4CoreTests {
         func attach(_ text: String) -> [BoardEffect] {
             h.engine.applyAttachment(
                 notificationId: message.id,
+                channelId: message.channelId,
                 attachment: NotificationAttachment(title: nil, text: text, titleLink: nil, colorHex: nil)
             ).effects
         }
@@ -538,6 +539,7 @@ struct Wave4CoreTests {
 
         let result = h.engine.applyAttachment(
             notificationId: message.id,
+            channelId: message.channelId,
             attachment: NotificationAttachment(title: "점검 제외", text: nil, titleLink: nil, colorHex: nil)
         )
         #expect(result.applied)

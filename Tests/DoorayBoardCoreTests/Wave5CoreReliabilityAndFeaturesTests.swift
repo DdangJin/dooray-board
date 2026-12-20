@@ -50,6 +50,7 @@ struct Wave5CoreReliabilityAndFeaturesTests {
 
         let (applied, effects) = h.engine.applyAttachment(
             notificationId: webhook.id,
+            channelId: webhook.channelId,
             attachment: NotificationAttachment(title: "배포 안내", text: "일반 정보", titleLink: nil, colorHex: nil)
         )
         try #require(applied)
@@ -217,6 +218,7 @@ struct Wave5CoreReliabilityAndFeaturesTests {
         // Attaching non-mention payload downgrades .dm -> .bot; humanOnly must prune it & notifyActiveCountChanged(0)
         let (_, downgradeEffects) = h.engine.applyAttachment(
             notificationId: webhookDM.id,
+            channelId: webhookDM.channelId,
             attachment: NotificationAttachment(title: "Task #1", text: "내용", titleLink: nil, colorHex: nil)
         )
         #expect(h.engine.snapshot.cards.isEmpty)
@@ -242,6 +244,7 @@ struct Wave5CoreReliabilityAndFeaturesTests {
         _ = h.engine.showBatch([webhookBanner], bypassFilter: false)
         let (_, bannerEffects) = h.engine.applyAttachment(
             notificationId: webhookBanner.id,
+            channelId: webhookBanner.channelId,
             attachment: NotificationAttachment(title: "Task #2", text: "일반 정보", titleLink: nil, colorHex: nil)
         )
         #expect(bannerEffects.contains(.dismissBanner(webhookBanner.id)))
@@ -305,13 +308,13 @@ struct Wave5CoreReliabilityAndFeaturesTests {
         try #require(!initial.contains("중요"))
 
         _ = h.engine.applyAttachment(
-            notificationId: notification.id,
+            notificationId: notification.id, channelId: notification.channelId,
             attachment: NotificationAttachment(title: nil, text: "일반 정보", titleLink: nil, colorHex: nil)
         )
         #expect(h.engine.snapshot.pausedCatchUpSummary == initial)
 
         _ = h.engine.applyAttachment(
-            notificationId: notification.id,
+            notificationId: notification.id, channelId: notification.channelId,
             attachment: NotificationAttachment(title: nil, text: "@dev 확인", titleLink: nil, colorHex: nil)
         )
         let updated = try #require(h.engine.snapshot.pausedCatchUpSummary)

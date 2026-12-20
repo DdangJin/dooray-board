@@ -103,7 +103,7 @@ struct AdaptersEndToEndTests {
         guard requested == [webhook.id] else { return }
 
         let attachment = NotificationAttachment(title: "업무 알림", text: "@담당 확인", titleLink: nil, colorHex: nil)
-        let result = engine.applyAttachment(notificationId: webhook.id, attachment: attachment)
+        let result = engine.applyAttachment(notificationId: webhook.id, channelId: channel, attachment: attachment)
         #expect(result.effects.contains(.notifyPromotedToMention))
         #expect(engine.visibleCount == 1)
     }
@@ -392,7 +392,7 @@ struct AdaptersEndToEndTests {
                 }
             }
             let att = try #require(enrichedAtt)
-            let (applied, applyEffects) = engine.applyAttachment(notificationId: botNotif.id, attachment: att)
+            let (applied, applyEffects) = engine.applyAttachment(notificationId: botNotif.id, channelId: enrichRequests[0].1, attachment: att)
             #expect(applied)
             #expect(applyEffects.contains(.notifyPromotedToMention))
             #expect(engine.snapshot.cards.first?.highestPriority == .mention)

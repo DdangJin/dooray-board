@@ -123,6 +123,12 @@ extension BoardEngine {
         attachmentCacheOrder.append(notificationId)
     }
 
+    func discardAttachmentLocked(for notificationId: UUID) {
+        if attachmentCache.removeValue(forKey: notificationId) != nil {
+            attachmentCacheOrder.removeAll { $0 == notificationId }
+        }
+    }
+
     func cacheSummaryLocked(_ result: CardSummaryResult, for fingerprint: String) {
         if summaryCache[fingerprint] != nil {
             summaryCache[fingerprint] = result
@@ -233,15 +239,33 @@ extension BoardEngine {
         var matched = false
         var mergedForLog: DoorayNotification?
         var resolvedReadIDs: Set<UUID> = []
+        var correctedAttachmentRequest: DoorayNotification?
+        func room(of message: DoorayNotification) -> String? {
+            message.thread?.channelId ?? message.channelId
+        }
+        func queueCorrectedAttachment(_ message: DoorayNotification, previousRoom: String?) {
+            if previousRoom != room(of: message), NotificationClassifier.shouldEnrich(message),
+               message.recId > 0 || message.mediaKind != nil || !message.isThread {
+                correctedAttachmentRequest = message
+            }
+        }
         func alreadyRead(_ message: DoorayNotification) -> Bool {
             guard let channel = message.thread?.channelId ?? message.channelId,
                   let seq = message.channelSeq, seq > 0, let through = threadReadThrough[channel] else { return false }
             return seq <= through
         }
         func mergeMessage(_ original: DoorayNotification) -> DoorayNotification {
-            let merged = original.mergingDelivery(item)
-            if (original.channelSeq != merged.channelSeq ||
-                (original.thread?.channelId ?? original.channelId) != (merged.thread?.channelId ?? merged.channelId)),
+            var merged = original.mergingDelivery(item)
+            if let previousRoom = room(of: original), previousRoom != room(of: merged) {
+                discardAttachmentLocked(for: original.id)
+                if original.attachment != nil {
+                    var withoutOldAttachment = original
+                    withoutOldAttachment.attachment = nil
+                    withoutOldAttachment = reclassifyNotification(withoutOldAttachment, rule: settings.mentionRule)
+                    merged = withoutOldAttachment.mergingDelivery(item)
+                }
+            }
+            if (original.channelSeq != merged.channelSeq || room(of: original) != room(of: merged)),
                alreadyRead(merged) {
                 resolvedReadIDs.insert(merged.id)
             }
@@ -251,16 +275,17 @@ extension BoardEngine {
             if let identity { return messages.firstIndex { $0.id == identity } }
             return item.matchingDeliveryIndex(in: messages, batch: batch)
         }
-        func merge(_ messages: inout [DoorayNotification]) -> (index: Int, changed: Bool)? {
+        func merge(_ messages: inout [DoorayNotification]) -> (index: Int, changed: Bool, previousRoom: String?)? {
             guard let index = match(in: messages) else { return nil }
             matched = true
+            let previousRoom = room(of: messages[index])
             let merged = mergeMessage(messages[index])
             if logger != nil, mergedForLog == nil || (mergedForLog?.channelSeq == nil && merged.channelSeq != nil) {
                 mergedForLog = merged
             }
-            guard merged != messages[index] else { return (index, false) }
+            guard merged != messages[index] else { return (index, false, previousRoom) }
             messages[index] = merged
-            return (index, true)
+            return (index, true, previousRoom)
         }
         func mutedChannel(_ message: DoorayNotification) -> Bool {
             isChannelMutedLocked(message.title, settings: settings, now: now, thread: message.thread)
@@ -284,13 +309,14 @@ extension BoardEngine {
 
         var countChanged = false
         var updatedBannerID: UUID?
-        if let (index, changed) = merge(&bannerNotifications), changed {
+        if let (index, changed, previousRoom) = merge(&bannerNotifications), changed {
             let message = bannerNotifications[index]
             if !resolvedReadIDs.contains(message.id) {
                 if excluded(message, category: "toast") {
                     bannerNotifications.remove(at: index)
                     effects.append(.dismissBanner(message.id))
                 } else {
+                    queueCorrectedAttachment(message, previousRoom: previousRoom)
                     updatedBannerID = message.id
                 }
                 countChanged = true
@@ -301,7 +327,7 @@ extension BoardEngine {
             if matchedID == nil, queued.id == item.id,
                !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) {
                 pausedArrivals.remove(at: index)
-            } else if let (_, changed) = merge(&pausedArrivals), changed,
+            } else if let (_, changed, _) = merge(&pausedArrivals), changed,
                       !resolvedReadIDs.contains(queued.id), excluded(pausedArrivals[index], category: "app") {
                 pausedArrivals.remove(at: index)
             }
@@ -316,7 +342,8 @@ extension BoardEngine {
         var snoozeRemoved = false
         for index in _snapshot.snoozedCards.indices.reversed() {
             if wasFoldedOrOverflowed(in: _snapshot.snoozedCards[index].card) { matched = true; continue }
-            guard let (messageIndex, changed) = merge(&_snapshot.snoozedCards[index].card.messages), changed else { continue }
+            guard let (messageIndex, changed, previousRoom) = merge(&_snapshot.snoozedCards[index].card.messages),
+                  changed else { continue }
             let card = _snapshot.snoozedCards[index].card
             let message = card.messages[messageIndex]
             guard !resolvedReadIDs.contains(message.id) else { continue }
@@ -327,6 +354,8 @@ extension BoardEngine {
                     snoozeRemoved = true
                     continue
                 }
+            } else {
+                queueCorrectedAttachment(message, previousRoom: previousRoom)
             }
             clearCardSummary(&_snapshot.snoozedCards[index].card)
             _ = repartitionSnoozedCardLocked(at: index, settings: settings)
@@ -343,7 +372,8 @@ extension BoardEngine {
                 matched = true
                 continue
             }
-            guard let (messageIndex, changed) = merge(&_snapshot.cards[index].messages), changed else { continue }
+            guard let (messageIndex, changed, previousRoom) = merge(&_snapshot.cards[index].messages),
+                  changed else { continue }
             let message = _snapshot.cards[index].messages[messageIndex]
             let previous = before.messages[messageIndex]
             routingChanged = routingChanged || previous.channelId != message.channelId || previous.thread != message.thread
@@ -373,6 +403,7 @@ extension BoardEngine {
                 }
                 countChanged = true
             } else {
+                queueCorrectedAttachment(message, previousRoom: previousRoom)
                 invalidateChangedSummaryLocked(for: before, at: index, to: &effects)
             }
             boardChanged = true
@@ -422,8 +453,17 @@ extension BoardEngine {
                 }
             } else {
                 pendingFilteredForEnrichment[pending.id]?.item = merged
+                if room(of: merged) != room(of: pending) {
+                    let canEnrich = canQueueForMentionPromotionLocked(merged, settings: settings)
+                    pendingFilteredForEnrichment[pending.id]?.awaitingAttachment = canEnrich
+                    if canEnrich { queueCorrectedAttachment(merged, previousRoom: room(of: pending)) }
+                }
             }
             matched = true
+        }
+        if let request = correctedAttachmentRequest, let channelId = request.channelId,
+           !resolvedReadIDs.contains(request.id) {
+            effects.append(.requestAttachmentEnrichment(notification: request, channelId: channelId))
         }
         if let mergedForLog {
             logDecisionLocked(

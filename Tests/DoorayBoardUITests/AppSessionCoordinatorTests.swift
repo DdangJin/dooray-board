@@ -1106,6 +1106,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         // pendingFilteredForEnrichment was cleaned up so a subsequent call does not promote it.
         let (appliedLater, _) = h.engine.applyAttachment(
             notificationId: bot.id,
+            channelId: bot.channelId,
             attachment: NotificationAttachment(
                 title: "늦은 첨부",
                 text: "@김개발 멘션",
@@ -1865,7 +1866,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         )
         h.coordinator.handleWatcherEvent(.notifications([notification]))
         for attachment in [cancellation, approval] {
-            h.coordinator.applyEffects(h.engine.applyAttachment(notificationId: notification.id, attachment: attachment).effects)
+            h.coordinator.applyEffects(h.engine.applyAttachment(notificationId: notification.id, channelId: notification.channelId, attachment: attachment).effects)
         }
 
         let original = try XCTUnwrap(h.summarizer.replies.first)
@@ -3082,13 +3083,14 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.overlay.activeBannerCount, 0)
 
         let caption = NotificationAttachment(title: "Review draft", text: nil, titleLink: nil, colorHex: nil)
-        let captionUpdate = h.engine.applyAttachment(notificationId: photo.id, attachment: caption)
+        let captionUpdate = h.engine.applyAttachment(notificationId: photo.id, channelId: photo.channelId, attachment: caption)
         XCTAssertTrue(captionUpdate.applied)
         h.coordinator.applyEffects(captionUpdate.effects)
         XCTAssertEqual(h.overlay.activeBannerCount, 0)
         let preview = try XCTUnwrap(Data(base64Encoded: BannerMediaTests.photo))
         let photoUpdate = h.engine.applyAttachment(
             notificationId: photo.id,
+            channelId: photo.channelId,
             attachment: NotificationAttachment(title: caption.title, text: nil, titleLink: nil, colorHex: nil, previewData: preview)
         )
         XCTAssertTrue(photoUpdate.applied)

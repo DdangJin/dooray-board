@@ -51,7 +51,7 @@ struct ReadSyncAndFilterTests {
 
         let attachmentTitle = containsMutedKeyword ? "[ad] Renewal" : "Release notes"
         engine.applyAttachment(
-            notificationId: candidate.id,
+            notificationId: candidate.id, channelId: candidate.channelId,
             attachment: NotificationAttachment(title: attachmentTitle, text: nil, titleLink: nil, colorHex: nil)
         )
 
@@ -299,8 +299,8 @@ struct ReadSyncAndFilterTests {
         engine.markThreadRead(channelId: "101", through: 5)
 
         let attachment = NotificationAttachment(title: "@담당 확인", text: nil, titleLink: nil, colorHex: nil)
-        #expect(!engine.applyAttachment(notificationId: old.id, attachment: attachment).applied)
-        #expect(engine.applyAttachment(notificationId: new.id, attachment: attachment).applied)
+        #expect(!engine.applyAttachment(notificationId: old.id, channelId: old.channelId, attachment: attachment).applied)
+        #expect(engine.applyAttachment(notificationId: new.id, channelId: new.channelId, attachment: attachment).applied)
         #expect(engine.snapshot.cards.first?.messages.map(\.id) == [new.id])
     }
 
@@ -433,6 +433,7 @@ struct ReadSyncAndFilterTests {
         engine.snoozeCard(cardId: id, duration: 600)
         let result = engine.applyAttachment(
             notificationId: item.id,
+            channelId: item.channelId,
             attachment: NotificationAttachment(title: "Alert", text: nil, titleLink: nil, colorHex: nil)
         )
         if isVIP {

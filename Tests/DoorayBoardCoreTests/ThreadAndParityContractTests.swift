@@ -171,7 +171,7 @@ struct ThreadAndParityContractTests {
                 h.clock.advance(by: 61)
                 effects = h.engine.wakeDueSnoozedCards()
             case "mention":
-                effects = h.engine.applyAttachment(notificationId: messages[0].id, attachment: NotificationAttachment(title: nil, text: "@호출", titleLink: nil, colorHex: nil)).effects
+                effects = h.engine.applyAttachment(notificationId: messages[0].id, channelId: messages[0].channelId, attachment: NotificationAttachment(title: nil, text: "@호출", titleLink: nil, colorHex: nil)).effects
             default: effects = h.engine.show(messages[2])
             }
             let shown = effects.compactMap { effect -> UUID? in
@@ -194,7 +194,7 @@ struct ThreadAndParityContractTests {
             h.engine.show(msg)
             let id = try #require(h.engine.snapshot.cards.first?.id)
             h.engine.snoozeCard(cardId: id, duration: 600)
-            let effects = h.engine.applyAttachment(notificationId: msg.id, attachment: NotificationAttachment(title: "알림", text: nil, titleLink: nil, colorHex: nil)).effects
+            let effects = h.engine.applyAttachment(notificationId: msg.id, channelId: msg.channelId, attachment: NotificationAttachment(title: "알림", text: nil, titleLink: nil, colorHex: nil)).effects
             #expect(h.engine.snapshot.snoozedCards.count == (vip ? 1 : 0))
             #expect(effects.contains(.scheduleNextSnoozeWake(at: nil)) == !vip)
         }
@@ -578,6 +578,7 @@ struct ThreadAndParityContractTests {
         #expect(h.engine.snapshot.cards.contains(where: { $0.channelId == "302" }))
         _ = h.engine.applyAttachment(
             notificationId: attCandidate.id,
+            channelId: attCandidate.channelId,
             attachment: NotificationAttachment(title: "[광고] 프로모션", text: "상세 내용", titleLink: nil, colorHex: nil)
         )
         #expect(!h.engine.snapshot.cards.contains(where: { $0.channelId == "302" }))
@@ -707,6 +708,7 @@ struct ThreadAndParityContractTests {
         _ = h.engine.dismissAll()
         let (appliedAfterClear, _) = h.engine.applyAttachment(
             notificationId: filteredBot.id,
+            channelId: filteredBot.channelId,
             attachment: NotificationAttachment(title: "업무", text: "@김개발 확인", titleLink: nil, colorHex: nil)
         )
         #expect(!appliedAfterClear)

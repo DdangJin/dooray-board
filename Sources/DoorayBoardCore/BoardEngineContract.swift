@@ -132,7 +132,7 @@ public protocol BoardEngineProtocol: AnyObject {
     @discardableResult
     func backfillChannelId(title: String, channelId: String) -> (backfilled: [DoorayNotification], effects: [BoardEffect])
     @discardableResult
-    func applyAttachment(notificationId: UUID, attachment: NotificationAttachment) -> (applied: Bool, effects: [BoardEffect])
+    func applyAttachment(notificationId: UUID, channelId: String?, attachment: NotificationAttachment) -> (applied: Bool, effects: [BoardEffect])
     @discardableResult
     func markChannelRead(channelId: String, knownTitles: Set<String>, before cutoffDate: Date?) -> [BoardEffect]
     @discardableResult

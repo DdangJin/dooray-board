@@ -113,7 +113,7 @@ final class IntegrationWiringTests: XCTestCase {
             titleLink: "https://example.dooray.com/task/101",
             colorHex: "#6a7dd0"
         )
-        let (applied, attEffects) = engine.applyAttachment(notificationId: bot.id, attachment: mentionAtt)
+        let (applied, attEffects) = engine.applyAttachment(notificationId: bot.id, channelId: bot.channelId, attachment: mentionAtt)
         XCTAssertTrue(applied)
         coordinator.apply(attEffects)
         XCTAssertEqual(board.cardViewsForTesting.count, 2)
@@ -244,12 +244,12 @@ final class IntegrationWiringTests: XCTestCase {
         XCTAssertEqual(engine.visibleCount, 1)
 
         let metadata = NotificationAttachment(title: "sample.png", text: nil, titleLink: nil, colorHex: nil)
-        let (metadataApplied, metadataEffects) = engine.applyAttachment(notificationId: b.id, attachment: metadata)
+        let (metadataApplied, metadataEffects) = engine.applyAttachment(notificationId: b.id, channelId: b.channelId, attachment: metadata)
         XCTAssertTrue(metadataApplied)
         applyWhileHidden(metadataEffects)
         let photo = NotificationAttachment(title: "sample.png", text: nil, titleLink: nil, colorHex: nil,
                                            previewData: try XCTUnwrap(Data(base64Encoded: BannerMediaTests.photo)))
-        let (photoApplied, photoEffects) = engine.applyAttachment(notificationId: b.id, attachment: photo)
+        let (photoApplied, photoEffects) = engine.applyAttachment(notificationId: b.id, channelId: b.channelId, attachment: photo)
         XCTAssertTrue(photoApplied)
         applyWhileHidden(photoEffects)
 
@@ -567,7 +567,7 @@ final class IntegrationWiringTests: XCTestCase {
             case .mention:
                 let attachment = NotificationAttachment(title: nil, text: "@개발자 확인 요청", titleLink: nil, colorHex: nil)
                 settings.update { $0.mentionKeywords = ["@개발자"] }
-                coordinator.apply(engine.applyAttachment(notificationId: notes[0].id, attachment: attachment).1)
+                coordinator.apply(engine.applyAttachment(notificationId: notes[0].id, channelId: notes[0].channelId, attachment: attachment).1)
             }
 
             XCTAssertEqual(coordinator.activeBannerCount, 1)

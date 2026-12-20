@@ -320,7 +320,9 @@ public final class AppSessionCoordinator {
                         MainActor.assumeIsolated {
                             guard let self else { return }
                             let resolvedAtt = att ?? NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil)
-                            let (_, applyAttEffects) = self.engine.applyAttachment(notificationId: notifId, attachment: resolvedAtt)
+                            let (_, applyAttEffects) = self.engine.applyAttachment(
+                                notificationId: notifId, channelId: channelId, attachment: resolvedAtt
+                            )
                             self.applyEffects(applyAttEffects)
                         }
                     }

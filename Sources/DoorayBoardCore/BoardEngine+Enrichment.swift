@@ -72,6 +72,8 @@ extension BoardEngine {
             guard !message.isTest else { return false }
             if message.channelIdInferredFromTitle, let channelId = message.channelId,
                !allowsChannelMappingLocked(message.title, channelId: channelId) {
+                discardAttachmentLocked(for: message.id)
+                message.attachment = nil
                 message.channelId = nil
                 message.channelIdInferredFromTitle = false
                 message.thread = nil
@@ -175,7 +177,9 @@ extension BoardEngine {
             ) {
                 removePendingEnrichmentLocked(id)
             } else {
-                if wasUnmapped, canQueueForMentionPromotionLocked(item, settings: settings) {
+                if item.channelId == nil {
+                    pending.awaitingAttachment = false
+                } else if wasUnmapped, canQueueForMentionPromotionLocked(item, settings: settings) {
                     pending.awaitingAttachment = true
                     backfilled.append(item)
                 }
@@ -198,13 +202,22 @@ extension BoardEngine {
     @discardableResult
     public func applyAttachment(
         notificationId: UUID,
+        channelId: String?,
         attachment: NotificationAttachment
     ) -> (applied: Bool, effects: [BoardEffect]) {
         lock.lock()
         defer { lock.unlock() }
 
+        // A verified reply can move every copy to another room without changing the delivery UUID.
+        func matchesRequest(_ message: DoorayNotification) -> Bool {
+            message.id == notificationId && (message.thread?.channelId ?? message.channelId) == channelId
+        }
+
         guard attachment.hasContent else {
-            if pendingFilteredForEnrichment[notificationId]?.item.recId == 0 {
+            guard let pending = pendingFilteredForEnrichment[notificationId], matchesRequest(pending.item) else {
+                return (false, [])
+            }
+            if pending.item.recId == 0 {
                 removePendingEnrichmentLocked(notificationId)
             } else {
                 pendingFilteredForEnrichment[notificationId]?.awaitingAttachment = false
@@ -218,7 +231,7 @@ extension BoardEngine {
         let mentionsUser = NotificationClassifier.containsMentionKeyword(in: combined, rule: settings.mentionRule)
 
         func updateStoredCopy(_ messages: inout [DoorayNotification]) {
-            guard let index = messages.firstIndex(where: { $0.id == notificationId }) else { return }
+            guard let index = messages.firstIndex(where: matchesRequest) else { return }
             _ = attachAndPromoteLocked(&messages[index], attachment: attachment, mentionsUser: mentionsUser)
         }
         for index in _snapshot.dismissedHistory.indices { updateStoredCopy(&_snapshot.dismissedHistory[index].messages) }
@@ -242,7 +255,7 @@ extension BoardEngine {
 
         // 1. Active board cards
         for cIdx in _snapshot.cards.indices {
-            if let mIdx = _snapshot.cards[cIdx].messages.firstIndex(where: { $0.id == notificationId }) {
+            if let mIdx = _snapshot.cards[cIdx].messages.firstIndex(where: matchesRequest) {
                 let beforePriority = _snapshot.cards[cIdx].highestPriority
                 let beforeCard = _snapshot.cards[cIdx].isSummarizing || !inFlightSummaryFingerprints.isEmpty
                     ? _snapshot.cards[cIdx] : nil
@@ -268,8 +281,8 @@ extension BoardEngine {
                         _snapshot.cards.remove(at: cIdx)
                         autoExpireGraceByCardId.removeValue(forKey: cardId)
                     }
-                    if bannerNotifications.contains(where: { $0.id == notificationId }) {
-                        bannerNotifications.removeAll { $0.id == notificationId }
+                    if let bannerIndex = bannerNotifications.firstIndex(where: matchesRequest) {
+                        bannerNotifications.remove(at: bannerIndex)
                         effects.append(.dismissBanner(notificationId))
                     }
                     sortAndCapCardsLocked(effects: &effects)
@@ -283,7 +296,7 @@ extension BoardEngine {
                 if let beforeCard {
                     invalidateChangedSummaryLocked(for: beforeCard, at: cIdx, to: &effects)
                 }
-                if let bIdx = bannerNotifications.firstIndex(where: { $0.id == notificationId }) {
+                if let bIdx = bannerNotifications.firstIndex(where: matchesRequest) {
                     bannerNotifications[bIdx] = updatedMsg
                 }
                 let isTest = updatedMsg.isTest
@@ -299,7 +312,7 @@ extension BoardEngine {
                     syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
                     effects.append(.renderBoard(_snapshot))
                 } else if settings.displayMode != .dedicatedBoard, !_snapshot.isScreenLocked,
-                          bannerNotifications.contains(where: { $0.id == notificationId }) {
+                          bannerNotifications.contains(where: matchesRequest) {
                     if attachment.previewData == nil { appendBannerPresentationLocked(updatedMsg, to: &effects) }
                     else { effects.append(.updateBanner(updatedMsg)) }
                 }
@@ -313,7 +326,7 @@ extension BoardEngine {
 
         // 2. Snoozed cards
         for sIdx in _snapshot.snoozedCards.indices {
-            if let mIdx = _snapshot.snoozedCards[sIdx].card.messages.firstIndex(where: { $0.id == notificationId }) {
+            if let mIdx = _snapshot.snoozedCards[sIdx].card.messages.firstIndex(where: matchesRequest) {
                 cacheAttachmentLocked(attachment, for: notificationId)
                 let upgradedToMention = attachAndPromoteLocked(
                     &_snapshot.snoozedCards[sIdx].card.messages[mIdx],
@@ -364,7 +377,7 @@ extension BoardEngine {
         }
 
         // 3. Active banner notifications
-        if let bIdx = bannerNotifications.firstIndex(where: { $0.id == notificationId }) {
+        if let bIdx = bannerNotifications.firstIndex(where: matchesRequest) {
             let beforePriority = bannerNotifications[bIdx].priority
             cacheAttachmentLocked(attachment, for: notificationId)
             let upgradedToMention = attachAndPromoteLocked(
@@ -398,7 +411,7 @@ extension BoardEngine {
         }
 
         // 4. Filtered dmAndMentionOnly pending enrichment promotion
-        if var pending = pendingFilteredForEnrichment[notificationId], pending.awaitingAttachment,
+        if var pending = pendingFilteredForEnrichment[notificationId], pending.awaitingAttachment, matchesRequest(pending.item),
            !readRecentIDs.contains(notificationId), !countedHandledMessageIds.contains(notificationId) {
             cacheAttachmentLocked(attachment, for: notificationId)
             if attachAndPromoteLocked(&pending.item, attachment: attachment, mentionsUser: mentionsUser) {

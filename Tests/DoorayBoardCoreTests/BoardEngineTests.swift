@@ -314,7 +314,7 @@ struct BoardEngineTests {
             return false
         })
         let empty = NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil)
-        let completion = h.engine.applyAttachment(notificationId: first.id, attachment: empty)
+        let completion = h.engine.applyAttachment(notificationId: first.id, channelId: first.channelId, attachment: empty)
         #expect(h.engine.snapshot.recentNotifications.first { $0.id == first.id }?.priority == .bot)
         #expect(h.engine.snapshot.pausedArrivalCount == 0)
         #expect(h.engine.visibleCount == 0)
@@ -544,12 +544,12 @@ struct BoardEngineTests {
         try #require(h.engine.show(item).contains(.requestAttachmentEnrichment(notification: item, channelId: "123")))
 
         if !completesWhileMuted {
-            h.engine.applyAttachment(notificationId: item.id, attachment: preview)
+            h.engine.applyAttachment(notificationId: item.id, channelId: item.channelId, attachment: preview)
         }
         h.engine.muteChannelTemporarily(title: item.title, duration: 600)
         #expect(h.engine.snapshot.cards.isEmpty)
         if completesWhileMuted {
-            h.engine.applyAttachment(notificationId: item.id, attachment: preview)
+            h.engine.applyAttachment(notificationId: item.id, channelId: item.channelId, attachment: preview)
             #expect(h.engine.snapshot.cards.isEmpty)
         }
 
@@ -571,7 +571,7 @@ struct BoardEngineTests {
         } else {
             h.engine.dismissBanner(notificationId: item.id)
         }
-        let completion = h.engine.applyAttachment(notificationId: item.id, attachment: preview)
+        let completion = h.engine.applyAttachment(notificationId: item.id, channelId: item.channelId, attachment: preview)
         #expect(h.engine.snapshot.cards.isEmpty)
         #expect(presented(completion.effects).isEmpty)
         #expect(!completion.effects.contains { if case .updateBanner = $0 { return true }; return false })
@@ -611,7 +611,7 @@ struct BoardEngineTests {
         try #require(visible().first?.attachment == metadata)
 
         let preview = Data([1, 2, 3])
-        let result = engine.applyAttachment(notificationId: os.id, attachment: NotificationAttachment(
+        let result = engine.applyAttachment(notificationId: os.id, channelId: os.channelId, attachment: NotificationAttachment(
             title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: preview
         ))
         #expect(result.applied)
@@ -662,7 +662,7 @@ struct BoardEngineTests {
         #expect(visible().first?.deliveredDate == os.deliveredDate)
 
         let preview = Data([1, 2, 3])
-        let result = engine.applyAttachment(notificationId: os.id, attachment: NotificationAttachment(
+        let result = engine.applyAttachment(notificationId: os.id, channelId: os.channelId, attachment: NotificationAttachment(
             title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: preview
         ))
         #expect(result.applied)
@@ -682,7 +682,7 @@ struct BoardEngineTests {
         engine.show(item)
         let revision = NotificationAttachment(title: "취소 검토", text: "취소 요청",
                                               titleLink: "https://example.com/cancel", colorHex: nil)
-        let result = engine.applyAttachment(notificationId: item.id, attachment: revision)
+        let result = engine.applyAttachment(notificationId: item.id, channelId: item.channelId, attachment: revision)
         #expect(result.applied)
         let visible = mode == .banner ? engine.bannerNotifications : engine.snapshot.cards.flatMap(\.messages)
         #expect(visible.map(\.id) == [item.id])
@@ -730,7 +730,7 @@ struct BoardEngineTests {
             let effects = h.engine.show(item)
             #expect(effects.contains(.requestAttachmentEnrichment(notification: item, channelId: "123")))
             let preview = NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: Data([1]))
-            let result = h.engine.applyAttachment(notificationId: item.id, attachment: preview)
+            let result = h.engine.applyAttachment(notificationId: item.id, channelId: item.channelId, attachment: preview)
             #expect(result.applied)
             if mode == .banner {
                 var updated = item
@@ -873,7 +873,7 @@ struct BoardEngineTests {
         #expect(presented(e.show(a)).isEmpty)
         #expect(presented(e.show(b)).isEmpty)
         let attachment = NotificationAttachment(title: "문서", text: nil, titleLink: nil, colorHex: nil)
-        #expect(presented(e.applyAttachment(notificationId: b.id, attachment: attachment).effects).isEmpty)
+        #expect(presented(e.applyAttachment(notificationId: b.id, channelId: b.channelId, attachment: attachment).effects).isEmpty)
         #expect(e.snapshot.isBannerStackHidden)
         let same = note(3, room: "2")
         #expect(presented(e.show(same)) == [b.id, same.id])
@@ -1096,6 +1096,7 @@ struct BoardEngineTests {
         let preview = Data([1, 2, 3])
         #expect(engine.applyAttachment(
             notificationId: os.id,
+            channelId: os.channelId,
             attachment: NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: preview)
         ).applied)
         engine.markThreadRead(channelId: thread.channelId, through: 3)
@@ -1143,8 +1144,8 @@ struct BoardEngineTests {
         engine.markThreadRead(channelId: thread.channelId, through: 3)
         _ = explicitCorrelation ? engine.correlateReply(photo, with: os.id) : engine.show(photo)
         let lateMention = NotificationAttachment(title: "@담당 확인", text: nil, titleLink: nil, colorHex: nil)
-        #expect(!engine.applyAttachment(notificationId: os.id, attachment: lateMention).applied)
-        #expect(!engine.applyAttachment(notificationId: photo.id, attachment: lateMention).applied)
+        #expect(!engine.applyAttachment(notificationId: os.id, channelId: os.channelId, attachment: lateMention).applied)
+        #expect(!engine.applyAttachment(notificationId: photo.id, channelId: photo.channelId, attachment: lateMention).applied)
         #expect(engine.snapshot.cards.isEmpty)
     }
 
@@ -1477,7 +1478,7 @@ struct BoardEngineTests {
             titleLink: "https://example.dooray.com/task/101",
             colorHex: "#6a7dd0"
         )
-        let (applied, applyEffects) = h.engine.applyAttachment(notificationId: botNotif.id, attachment: attWithMention)
+        let (applied, applyEffects) = h.engine.applyAttachment(notificationId: botNotif.id, channelId: "9999", attachment: attWithMention)
         #expect(applied)
         #expect(h.engine.cachedAttachment(forNotificationId: botNotif.id) != nil)
         #expect(h.engine.snapshot.snoozedCards.isEmpty)
@@ -1761,7 +1762,7 @@ struct BoardEngineTests {
         let bot = makeNotif(recId: 50, title: "Dooray! News", body: "Comment", deliveredDate: h.clock.now(), channelId: "8888")
         h.engine.show(bot)
         let att = NotificationAttachment(title: "태스크", text: "@김개발 확인", titleLink: "https://example.dooray.com/1", colorHex: "#6a7dd0")
-        _ = h.engine.applyAttachment(notificationId: bot.id, attachment: att)
+        _ = h.engine.applyAttachment(notificationId: bot.id, channelId: bot.channelId, attachment: att)
 
         h.engine.markChannelRead(channelId: "8888", knownTitles: [])
         #expect(h.engine.snapshot.cards.isEmpty)
@@ -2072,7 +2073,7 @@ struct BoardEngineTests {
         h.engine.setDisplayMode(.banner)
 
         let attWithMention = NotificationAttachment(title: "태스크", text: "@김개발 확인 요청", titleLink: "https://example.dooray.com/1", colorHex: nil)
-        let (applied, promoEffects) = h.engine.applyAttachment(notificationId: botOld.id, attachment: attWithMention)
+        let (applied, promoEffects) = h.engine.applyAttachment(notificationId: botOld.id, channelId: botOld.channelId, attachment: attWithMention)
         #expect(applied)
         #expect(promoEffects.contains(where: {
             if case .showBanner(let shown) = $0 { return shown.id == botOld.id }
@@ -2086,7 +2087,7 @@ struct BoardEngineTests {
         let pendingBot = makeNotif(recId: 4, title: "Dooray! News", body: "Comment", deliveredDate: hFiltered.clock.now(), channelId: "44")
         _ = hFiltered.engine.show(pendingBot)
         hFiltered.store.update { $0.isPaused = true }
-        let (promoAccepted, promoWhilePausedEffects) = hFiltered.engine.applyAttachment(notificationId: pendingBot.id, attachment: attWithMention)
+        let (promoAccepted, promoWhilePausedEffects) = hFiltered.engine.applyAttachment(notificationId: pendingBot.id, channelId: pendingBot.channelId, attachment: attWithMention)
         #expect(!promoAccepted)
         #expect(!promoWhilePausedEffects.contains(.notifyPromotedToMention))
     }
@@ -2298,7 +2299,7 @@ struct BoardEngineTests {
         h.engine.show(misclassifiedDM)
         #expect(h.engine.snapshot.cards.first(where: { $0.channelId == "9400" })?.highestPriority == .dm)
         let richAtt = NotificationAttachment(title: "리포트 요약", text: "상태 정상", titleLink: "https://example.dooray.com/report/1", colorHex: "#6a7dd0")
-        let (applied, _) = h.engine.applyAttachment(notificationId: misclassifiedDM.id, attachment: richAtt)
+        let (applied, _) = h.engine.applyAttachment(notificationId: misclassifiedDM.id, channelId: misclassifiedDM.channelId, attachment: richAtt)
         #expect(applied)
         #expect(h.engine.snapshot.cards.first(where: { $0.channelId == "9400" })?.highestPriority == .bot)
     }
@@ -2502,7 +2503,7 @@ struct BoardEngineTests {
         let att = NotificationAttachment(title: "이슈 #1", text: "@김개발 확인", titleLink: "https://example.dooray.com/1", colorHex: "#6a7dd0")
         let botOld = makeNotif(recId: 41, title: "Dooray! News", body: "Comment", deliveredDate: oldDelivered, channelId: "8888")
         hSel.engine.show(botOld)
-        _ = hSel.engine.applyAttachment(notificationId: botOld.id, attachment: att)
+        _ = hSel.engine.applyAttachment(notificationId: botOld.id, channelId: botOld.channelId, attachment: att)
         hSel.engine.markChannelRead(channelId: "8888", knownTitles: [])
         #expect(hSel.engine.snapshot.cards.isEmpty)
 
@@ -2690,7 +2691,7 @@ struct BoardEngineTests {
         #expect(engine.snapshot.isBannerStackHidden)
 
         let attachment = NotificationAttachment(title: "@김개발 확인", text: nil, titleLink: nil, colorHex: nil)
-        let update = engine.applyAttachment(notificationId: bot.id, attachment: attachment)
+        let update = engine.applyAttachment(notificationId: bot.id, channelId: bot.channelId, attachment: attachment)
         #expect(update.applied)
         #expect(presented(update.effects).isEmpty)
         #expect(engine.snapshot.isBannerStackHidden)

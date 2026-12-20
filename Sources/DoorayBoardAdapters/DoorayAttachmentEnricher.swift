@@ -338,9 +338,13 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private var logExpiryToken: (any SchedulerToken)?
     private var memberNameCache: [String: (name: String?, fetchedAt: Date)] = [:]
     private var purgeGeneration: UInt64 = 0
-    private var attemptedIds: [UUID] = []
-    private var attemptedIdSet: Set<UUID> = []
-    // A late callback may finish only the flight that owns it, never a replacement for the same ID.
+    private struct EnrichmentKey: Hashable {
+        let notificationId: UUID
+        let channelId: String
+    }
+    private var attemptedKeys: [EnrichmentKey] = []
+    private var attemptedKeySet: Set<EnrichmentKey> = []
+    // A late callback may finish only the flight that owns it, never a replacement for the same key.
     private struct EnrichmentFlight {
         let generation: UInt64
         let notification: DoorayNotification
@@ -349,7 +353,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         var retry: (serial: UInt64, token: any SchedulerToken)?
     }
 
-    private var enrichmentFlights: [UUID: EnrichmentFlight] = [:]
+    private var enrichmentFlights: [EnrichmentKey: EnrichmentFlight] = [:]
     private var retrySerial: UInt64 = 0
     private let maxAttemptedHistory = 300
 
@@ -390,7 +394,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
     public var attemptedCountForTesting: Int {
         enrichQueue.sync {
-            attemptedIds.count
+            attemptedKeys.count
         }
     }
 
@@ -479,24 +483,24 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         completion: @escaping @Sendable (UUID, NotificationAttachment?) -> Void
     ) {
         let cbQueue = callbackQueue
-        let id = notification.id
+        let key = EnrichmentKey(notificationId: notification.id, channelId: channelId)
         enrichQueue.async { [weak self] in
             guard let self else {
-                Self.deliverCompletion(completion, on: cbQueue, id: id, attachment: nil)
+                Self.deliverCompletion(completion, on: cbQueue, id: key.notificationId, attachment: nil)
                 return
             }
-            if self.enrichmentFlights[id] != nil {
-                self.enrichmentFlights[id]?.callbacks.append(completion)
+            if self.enrichmentFlights[key] != nil {
+                self.enrichmentFlights[key]?.callbacks.append(completion)
                 return
             }
-            guard (bypassAttemptCache || !self.attemptedIdSet.contains(id)),
+            guard (bypassAttemptCache || !self.attemptedKeySet.contains(key)),
                   DoorayDeepLinkResolver.isStrictAsciiDigits(channelId) else {
-                Self.deliverCompletion(completion, on: cbQueue, id: id, attachment: nil)
+                Self.deliverCompletion(completion, on: cbQueue, id: key.notificationId, attachment: nil)
                 return
             }
 
             let generation = self.purgeGeneration
-            self.enrichmentFlights[id] = EnrichmentFlight(
+            self.enrichmentFlights[key] = EnrichmentFlight(
                 generation: generation, notification: notification, channelId: channelId, callbacks: [completion]
             )
             // Join an ongoing fetch before considering a cached page, so its earlier deliveries match first.
@@ -504,25 +508,25 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             if notification.mediaKind == nil, self.inFlightByChannel[request] == nil,
                let cached = self.cachedLogs(channelId: channelId, limit: 0),
                let attachment = self.matchEnrichmentAttachmentLocked(in: cached.logs, for: notification, channelId: channelId) {
-                self.finishEnrichment(id, generation: generation, attachment: attachment, markAttempted: true)
+                self.finishEnrichment(key, generation: generation, attachment: attachment, markAttempted: true)
                 return
             }
 
-            self.performEnrichLocked(notification: notification, channelId: channelId, generation: generation, mayRetry: true)
+            self.performEnrichLocked(notification: notification, key: key, generation: generation, mayRetry: true)
         }
     }
 
     private func performEnrichLocked(
         notification: DoorayNotification,
-        channelId: String,
+        key: EnrichmentKey,
         generation: UInt64,
         mayRetry: Bool
     ) {
-        let id = notification.id
+        let channelId = key.channelId
         fetchChannelLogsOnQueue(channelId: channelId, limit: Self.enrichmentLogLimit, bypassLogCache: true) { [weak self] logs, didSucceed in
             guard let self else { return }
             guard self.purgeGeneration == generation else {
-                self.finishEnrichment(id, generation: generation, attachment: nil)
+                self.finishEnrichment(key, generation: generation, attachment: nil)
                 return
             }
             if let logs, let path = MediaPreview.path(in: logs, for: notification, channelId: channelId) {
@@ -534,13 +538,13 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                         self?.enrichQueue.async { [weak self] in
                             guard let self else { return }
                             guard self.purgeGeneration == generation else {
-                                self.finishEnrichment(id, generation: generation, attachment: nil)
+                                self.finishEnrichment(key, generation: generation, attachment: nil)
                                 return
                             }
                             let attachment = preview.map {
                                 NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: $0)
                             }
-                            self.finishEnrichment(id, generation: generation, attachment: attachment, markAttempted: true)
+                            self.finishEnrichment(key, generation: generation, attachment: attachment, markAttempted: true)
                         }
                     }
                 }
@@ -548,7 +552,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             }
             if notification.mediaKind == nil, let logs,
                let attachment = self.matchEnrichmentAttachmentLocked(in: logs, for: notification, channelId: channelId) {
-                self.finishEnrichment(id, generation: generation, attachment: attachment, markAttempted: true)
+                self.finishEnrichment(key, generation: generation, attachment: attachment, markAttempted: true)
                 return
             }
             if mayRetry && didSucceed {
@@ -556,21 +560,21 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 let serial = self.retrySerial
                 let token = self.scheduler.scheduleOnce(after: 1.0) { [weak self] in
                     self?.enrichQueue.async { [weak self] in
-                        guard let self, self.enrichmentFlights[id]?.retry?.serial == serial else { return }
+                        guard let self, self.enrichmentFlights[key]?.retry?.serial == serial else { return }
                         guard self.purgeGeneration == generation else {
-                            self.finishEnrichment(id, generation: generation, attachment: nil)
+                            self.finishEnrichment(key, generation: generation, attachment: nil)
                             return
                         }
-                        self.enrichmentFlights[id]?.retry = nil
+                        self.enrichmentFlights[key]?.retry = nil
                         self.performEnrichLocked(
-                            notification: notification, channelId: channelId, generation: generation, mayRetry: false
+                            notification: notification, key: key, generation: generation, mayRetry: false
                         )
                     }
                 }
-                self.enrichmentFlights[id]?.retry = (serial, token)
+                self.enrichmentFlights[key]?.retry = (serial, token)
                 return
             }
-            self.finishEnrichment(id, generation: generation, attachment: nil, markAttempted: didSucceed)
+            self.finishEnrichment(key, generation: generation, attachment: nil, markAttempted: didSucceed)
         }
     }
 
@@ -600,7 +604,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                     claimMatchingAttachmentLocked(in: logs, for: earlier, channelId: channelId, recentExactOnly: true)
                 }
                 if let attachment {
-                    finishEnrichment(earlier.id, generation: flight.generation, attachment: attachment, markAttempted: true)
+                    let key = EnrichmentKey(notificationId: earlier.id, channelId: channelId)
+                    finishEnrichment(key, generation: flight.generation, attachment: attachment, markAttempted: true)
                 }
             }
         }
@@ -608,25 +613,25 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     }
 
     private func finishEnrichment(
-        _ id: UUID, generation: UInt64, attachment: NotificationAttachment?, markAttempted: Bool = false
+        _ key: EnrichmentKey, generation: UInt64, attachment: NotificationAttachment?, markAttempted: Bool = false
     ) {
-        guard enrichmentFlights[id]?.generation == generation,
-              let flight = enrichmentFlights.removeValue(forKey: id) else { return }
+        guard enrichmentFlights[key]?.generation == generation,
+              let flight = enrichmentFlights.removeValue(forKey: key) else { return }
         flight.retry?.token.cancel()
         let isCurrent = purgeGeneration == generation
-        if isCurrent && markAttempted { markAttemptedLocked(id) }
+        if isCurrent && markAttempted { markAttemptedLocked(key) }
         for callback in flight.callbacks {
-            Self.deliverCompletion(callback, on: callbackQueue, id: id, attachment: isCurrent ? attachment : nil)
+            Self.deliverCompletion(callback, on: callbackQueue, id: key.notificationId, attachment: isCurrent ? attachment : nil)
         }
     }
 
     private func cancelEnrichmentFlights() {
         let flights = enrichmentFlights
         enrichmentFlights.removeAll()
-        for (id, flight) in flights {
+        for (key, flight) in flights {
             flight.retry?.token.cancel()
             for callback in flight.callbacks {
-                Self.deliverCompletion(callback, on: callbackQueue, id: id, attachment: nil)
+                Self.deliverCompletion(callback, on: callbackQueue, id: key.notificationId, attachment: nil)
             }
         }
     }
@@ -688,12 +693,12 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             if critical {
                 self.memberNameCache.removeAll()
                 self.cancelEnrichmentFlights()
-                if self.attemptedIds.count > 100 {
-                    let excess = self.attemptedIds.count - 100
-                    for oldId in self.attemptedIds.prefix(excess) {
-                        self.attemptedIdSet.remove(oldId)
+                if self.attemptedKeys.count > 100 {
+                    let excess = self.attemptedKeys.count - 100
+                    for key in self.attemptedKeys.prefix(excess) {
+                        self.attemptedKeySet.remove(key)
                     }
-                    self.attemptedIds.removeFirst(excess)
+                    self.attemptedKeys.removeFirst(excess)
                 }
             }
         }
@@ -1046,13 +1051,11 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
     }
 
-    private func markAttemptedLocked(_ id: UUID) {
-        guard !attemptedIdSet.contains(id) else { return }
-        attemptedIds.append(id)
-        attemptedIdSet.insert(id)
-        if attemptedIds.count > maxAttemptedHistory {
-            let evicted = attemptedIds.removeFirst()
-            attemptedIdSet.remove(evicted)
+    private func markAttemptedLocked(_ key: EnrichmentKey) {
+        guard attemptedKeySet.insert(key).inserted else { return }
+        attemptedKeys.append(key)
+        if attemptedKeys.count > maxAttemptedHistory {
+            attemptedKeySet.remove(attemptedKeys.removeFirst())
         }
     }
 
