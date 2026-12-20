@@ -8,13 +8,15 @@ import Foundation
 struct DoorayBoardScreenshotsMain {
     static func main() {
         let args = Array(CommandLine.arguments.dropFirst())
-        if args.contains("-h") || args.contains("--help") {
+        if args == ["-h"] || args == ["--help"] {
             print("Usage: DoorayBoardScreenshots [--output <directory> | --generate-icon <output.iconset>]")
             return
         }
 
-        guard let path = args.last, !path.isEmpty, !path.hasPrefix("-"),
-              args.count == 1 || (args.count == 2 && ["--output", "--generate-icon"].contains(args[0])) else {
+        guard let path = args.last, !path.isEmpty,
+              (args.count == 1 && !path.hasPrefix("-"))
+              || (args.count == 2 && ["--output", "--generate-icon"].contains(args[0])
+                  && !path.hasPrefix("--") && path != "-h") else {
             fputs("Error: Specify --output <directory> or --generate-icon <output.iconset>\n", stderr)
             exit(2)
         }

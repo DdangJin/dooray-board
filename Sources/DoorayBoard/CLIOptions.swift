@@ -73,12 +73,13 @@ public enum CLIParser {
       --send-test                  Send a test notification to the running instance
         --title <text>             Notification title
         --subtitle <text>          Notification subtitle
-        --body <text>              Notification body
+        --body <text>              Notification body (use --body=<text> for option-looking text)
         --channel-id <id>          Channel ID for grouping / deep link
         --attachment-title <text>  Attachment card title
         --attachment-text <text>   Attachment card body preview
         --attachment-color <hex>   Attachment accent color (e.g. #6a7dd0)
         --attachment-link <url>    Attachment clickable URL (http/https)
+                                   Attachment color/link require a nonblank attachment title or text
       --clear                      Clear all cards from the board
       --pause                      Pause incoming notifications on the running instance
       --resume                     Resume incoming notifications on the running instance
@@ -108,6 +109,13 @@ public enum CLIParser {
             }
             i += 1
             return .success(value)
+        }
+
+        func requireChannelID(for flag: String) -> Result<String, CLIParseError> {
+            requireValue(for: flag).flatMap { value in
+                let id = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                return id.isEmpty ? .failure(.invalidValue(flag: flag, value: value)) : .success(id)
+            }
         }
 
         while i < arguments.count {
@@ -161,8 +169,10 @@ public enum CLIParser {
                 case .success(let value): opts.body = value
                 case .failure(let err): return .failure(err)
                 }
+            case let x where x.hasPrefix("--body="):
+                opts.body = String(x.dropFirst("--body=".count))
             case "--channel-id":
-                switch requireValue(for: arg) {
+                switch requireChannelID(for: arg) {
                 case .success(let value): opts.channelId = value
                 case .failure(let err): return .failure(err)
                 }
@@ -192,14 +202,14 @@ public enum CLIParser {
                 case .failure(let err): return .failure(err)
                 }
             case "--simulate-read-channel":
-                switch requireValue(for: arg) {
+                switch requireChannelID(for: arg) {
                 case .success(let value): opts.simulateReadChannel = value
                 case .failure(let err): return .failure(err)
                 }
             case "--simulate-read-all":
                 opts.simulateReadAll = true
             case "--probe-enrich":
-                switch requireValue(for: arg) {
+                switch requireChannelID(for: arg) {
                 case .success(let value): opts.probeEnrichChannel = value
                 case .failure(let err): return .failure(err)
                 }
@@ -229,6 +239,15 @@ public enum CLIParser {
             || opts.attachmentLink != nil
         if hasTestPayloadFlag && !opts.sendTest {
             return .failure(.invalidCombination(message: "--title/--subtitle/--body/--channel-id/--attachment-* require --send-test."))
+        }
+        if opts.attachmentColor != nil || opts.attachmentLink != nil {
+            let hasTitle = opts.attachmentTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            let hasText = opts.attachmentText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            if !hasTitle && !hasText {
+                return .failure(.invalidCombination(
+                    message: "--attachment-color and --attachment-link require a nonblank --attachment-title or --attachment-text."
+                ))
+            }
         }
         if opts.simulateReadAll && opts.simulateReadChannel != nil {
             return .failure(.invalidCombination(message: "--simulate-read-all and --simulate-read-channel cannot be used together."))

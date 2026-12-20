@@ -220,6 +220,10 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 원격 제어 옵션끼리는 함께 쓸 수 있지만 `--simulate-read-all`과 `--simulate-read-channel`은 함께 쓸 수 없습니다.
 `--dry-run`은 원격 제어 전용입니다. 방식이 충돌하면 아무 작업도 하지 않고 종료 코드 2를 반환합니다.
 
+`--channel-id`, `--simulate-read-channel`, `--probe-enrich`에는 공백만으로 된 대화방 ID를 지정할 수 없습니다.
+`--attachment-color` 또는 `--attachment-link`를 쓰려면 `--attachment-title`이나 `--attachment-text`에 표시할 내용을 지정하세요.
+테스트 알림 본문이 옵션처럼 시작하면 `--body="-- 다음 항목"`처럼 등호로 값을 붙이세요.
+
 > [!NOTE]
 > `--status` 및 `--status --json` 출력은 `vipRoomsCount`, `privacyMode`, `temporaryMutedRooms`, `hotKeysEnabled`, `summarizerDetail`, `wapiHost`, `sessionCookie` 등의 상태만 보고하며 **쿠키 값·메시지 본문·내부 도메인은 절대 출력하지 않습니다.**
 

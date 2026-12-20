@@ -31,19 +31,24 @@ struct CLIAndLockIntegrationTests {
     }
 
     static func runCLI(arguments: [String]) throws -> (status: Int32, stdout: String, stderr: String) {
-        let bin = try locateDoorayBoardBinary()
+        try runSandboxed(binary: locateDoorayBoardBinary(), arguments: arguments)
+    }
+
+    private static func runSandboxed(
+        binary: URL, arguments: [String], in directory: URL? = nil
+    ) throws -> (status: Int32, stdout: String, stderr: String) {
         let process = Process()
         // Even if parsing accepts a bad command, block live IPC, network access, and file writes.
         let profile = "(version 1) (allow default) (deny mach-lookup) (deny network*) (deny file-write*)"
         process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
-        process.arguments = ["-p", profile, bin.path] + arguments
+        process.arguments = ["-p", profile, binary.path] + arguments
 
         let outPipe = Pipe()
         let errPipe = Pipe()
         process.standardOutput = outPipe
         process.standardError = errPipe
 
-        try withTempDirectory { home in
+        func launch(in home: URL) throws {
             var environment = ProcessInfo.processInfo.environment
             environment["HOME"] = home.path
             environment["CFFIXED_USER_HOME"] = home.path
@@ -51,6 +56,11 @@ struct CLIAndLockIntegrationTests {
             process.currentDirectoryURL = home
             try process.run()
             process.waitUntilExit()
+        }
+        if let directory {
+            try launch(in: directory)
+        } else {
+            try withTempDirectory { try launch(in: $0) }
         }
 
         return (
@@ -138,22 +148,97 @@ struct CLIAndLockIntegrationTests {
         #expect(!hasSessionValue)
     }
 
+    @Test("CLI rejects blank channel IDs and attachment styling without visible content")
+    func cliRejectsUnusablePayloads() throws {
+        let testCommand = ["--send-test", "--dry-run"]
+        for (command, flag) in [
+            (testCommand, "--channel-id"),
+            (["--dry-run"], "--simulate-read-channel"),
+            (["--dry-run"], "--probe-enrich"),
+        ] {
+            for value in ["", " \t\n"] {
+                let result = try Self.runCLI(arguments: command + [flag, value])
+                #expect(result.status == 2)
+                #expect(result.stdout.isEmpty)
+                #expect(result.stderr.contains("Invalid value") && result.stderr.contains(flag))
+            }
+        }
+
+        let paddedID = try Self.runCLI(arguments: ["--simulate-read-channel", " demo-dm ", "--dry-run"])
+        #expect(paddedID.status == 0)
+        #expect(paddedID.stdout == "DRY-RUN remote=[] clear=false simulateRead=demo-dm sendTest=false\n")
+        #expect(paddedID.stderr.isEmpty)
+
+        let link = ["--attachment-link", "https://example.invalid/task"]
+        let color = ["--attachment-color", "#6a7dd0"]
+        for payload in [link, color, link + color + ["--attachment-title", " \t", "--attachment-text", "\n"]] {
+            let result = try Self.runCLI(arguments: testCommand + payload)
+            #expect(result.status == 2)
+            #expect(result.stdout.isEmpty)
+            #expect(result.stderr.contains("--attachment-title") && result.stderr.contains("--attachment-text"))
+        }
+
+        for content in [["--attachment-title", "Demo"], ["--attachment-text", "Demo"]] {
+            let result = try Self.runCLI(arguments: testCommand + link + color + content)
+            #expect(result.status == 0)
+            #expect(result.stdout == "DRY-RUN remote=[] clear=false simulateRead=none sendTest=true\n")
+            #expect(result.stderr.isEmpty)
+        }
+    }
+
+    @Test("An explicit value can contain option-looking text without triggering a command")
+    func cliLiteralDoubleDashText() throws {
+        for argument in ["--body=-- next item", "--body=--pause"] {
+            let result = try Self.runCLI(arguments: ["--send-test", argument, "--dry-run"])
+            #expect(result.status == 0)
+            #expect(result.stdout == "DRY-RUN remote=[] clear=false simulateRead=none sendTest=true\n")
+            #expect(result.stderr.isEmpty)
+        }
+
+        for token in ["--unknown", "--attachment-text=demo"] {
+            let result = try Self.runCLI(arguments: ["--send-test", "--body", token, "--dry-run"])
+            #expect(result.status == 2)
+            #expect(result.stdout.isEmpty)
+            #expect(result.stderr.contains("Missing value for --body"))
+        }
+        let result = try Self.runCLI(arguments: ["--dry-run=--pause"])
+        #expect(result.status == 2)
+        #expect(result.stdout.isEmpty)
+        #expect(result.stderr.contains("Unknown option"))
+    }
+
+    @Test("Screenshot output treats a single-dash filename as a path after --output")
+    func screenshotDashPrefixedOutput() throws {
+        let binary = try Self.locateDoorayBoardBinary().deletingLastPathComponent()
+            .appendingPathComponent("DoorayBoardScreenshots")
+        try withTempDirectory { directory in
+            // An occupied path reaches directory creation without rendering the six images.
+            let output = directory.appendingPathComponent("-draft")
+            try Data("keep".utf8).write(to: output)
+            let result = try Self.runSandboxed(binary: binary, arguments: ["--output", "-draft"], in: directory)
+            #expect(result.status == 1)
+            #expect(result.stderr.contains("-draft: could not create directory"))
+            #expect(try Data(contentsOf: output) == Data("keep".utf8))
+        }
+    }
+
     @Test("Screenshot modes reject missing paths and conflicting options before creating files")
     func screenshotModeConflicts() throws {
         let binary = try Self.locateDoorayBoardBinary().deletingLastPathComponent()
             .appendingPathComponent("DoorayBoardScreenshots")
-        for args in [["--generate-icon", "--output", "scratch"], ["--output", "example", "--generate-icon", "icons"],
-                     ["--output", "--unknown"], ["--generate-icon"], ["--output", ""]] {
-            try withTempDirectory { directory in
-                let process = Process()
-                process.executableURL = binary
-                process.arguments = args
-                process.currentDirectoryURL = directory
-                process.standardError = FileHandle.nullDevice
-                try process.run()
-                process.waitUntilExit()
-                #expect(process.terminationStatus == 2)
+        try withTempDirectory { directory in
+            for args in [["--generate-icon", "--output", "scratch"], ["--output", "example", "--generate-icon", "icons"],
+                         ["--output", "--unknown"], ["--output", "--help"], ["--output", "-h"],
+                         ["--generate-icon"], ["--output", ""], ["-draft"]] {
+                let result = try Self.runSandboxed(binary: binary, arguments: args, in: directory)
+                #expect(result.status == 2, "Options: \(args)")
+                #expect(result.stdout.isEmpty)
                 #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
+            }
+            for flag in ["--help", "-h"] {
+                let result = try Self.runSandboxed(binary: binary, arguments: [flag], in: directory)
+                #expect(result.status == 0)
+                #expect(result.stdout.contains("Usage: DoorayBoardScreenshots"))
             }
         }
     }
