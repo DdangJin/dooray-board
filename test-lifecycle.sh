@@ -104,14 +104,21 @@ run_case install-launchagent bootstrap 1
     set -euo pipefail
     work="$tmp/dmg publication"
     export TMPDIR="$work/stage"
-    mkdir -p "$work"/{bin,checkout/Sources/DoorayBoardCore,slices,stage}
-    cp "$ROOT/package-dmg.sh" "$work/checkout/"
+    mkdir -p "$work"/{bin,checkout/Sources/DoorayBoardCore,payload,slices,stage}
+    cp "$ROOT/"{package-dmg.sh,Package.swift} "$work/checkout/"
     cp "$ROOT/Sources/DoorayBoardCore/DomainModels.swift" "$work/checkout/Sources/DoorayBoardCore/"
     version=$(awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' "$work/checkout/Sources/DoorayBoardCore/DomainModels.swift")
     dmg="DoorayBoard-$version-universal.dmg"
-    for file in AppIcon.icns DoorayBoard.arm64 DoorayBoard.x86_64; do
-        printf 'synthetic slice\n' > "$work/slices/$file"
-    done
+    printf 'synthetic slice\n' > "$work/payload/DoorayBoard"
+    printf '#!/bin/bash\n[[ "$1" == --generate-icon ]]\n' > "$work/payload/DoorayBoardScreenshots"
+    cat > "$work/bin/swift" <<'SH'
+#!/bin/bash
+set -eu
+[[ "$1" == build ]]
+if [[ "${!#}" == --show-bin-path ]]; then printf '%s\n' "$DMG_FIXTURE/payload"; fi
+SH
+    printf '#!/bin/bash\nprintf "arm64\\n"\n' > "$work/bin/uname"
+    printf '#!/bin/bash\nprintf "fixture icon\\n" > "${!#}"\n' > "$work/bin/iconutil"
     cat > "$work/bin/lipo" <<'SH'
 #!/bin/bash
 set -eu
@@ -135,11 +142,14 @@ SH
 set -eu
 case "$1" in
     create)
+        until [[ "$1" == -srcfolder ]]; do shift; done
+        cp "$2/처음 실행 안내.txt" "$DMG_FIXTURE/guide-$PACKAGE_WRITER"
         printf '%s synthetic image\n' "$PACKAGE_WRITER" > "${!#}"
+        [[ -z "$DMG_BYTES" ]] || dd if=/dev/null of="${!#}" bs=1 seek="$DMG_BYTES" 2>/dev/null
         [[ "$FAIL_PHASE" != create ]]
         ;;
     verify)
-        [[ $(<"$2") == "$PACKAGE_WRITER synthetic image" && "$FAIL_PHASE" != verify ]] || exit 1
+        [[ "$FAIL_PHASE" != verify && -s "$2" ]] || exit 1
         if [[ "$PACKAGE_WRITER" == second ]]; then
             printf 'staged\n' > "$DMG_FIXTURE/second-ready"
         fi
@@ -173,7 +183,11 @@ if [[ "$FAIL_PHASE" == restore && "$destination" == "$OUTPUT_DIR/SHA256SUMS.txt"
 fi
 exec /bin/mv "$@"
 SH
-    chmod +x "$work/bin/"*
+    chmod +x "$work/bin/"* "$work/payload/DoorayBoardScreenshots"
+    for arch in arm64 x86_64; do
+        PATH="$work/bin:$PATH" DMG_FIXTURE="$work" \
+            "$work/checkout/package-dmg.sh" --build-slice "$arch" "$work/slices"
+    done
     fail() {
         printf 'DMG %s: %s\n' "$case_name" "$*" >&2
         if [[ "$case_name" == concurrent ]]; then
@@ -188,7 +202,7 @@ SH
     package() {
         local status=0 writer="${3:-new}" log="$work/log${3:+-$3}"
         PATH="$work/bin:$PATH" OUTPUT_DIR="$output" DMG_NAME="$dmg" FAIL_PHASE="$1" SIGN_IDENTITY=- NOTARY_PROFILE='' \
-            DMG_FIXTURE="$work" PACKAGE_WRITER="$writer" \
+            DMG_FIXTURE="$work" PACKAGE_WRITER="$writer" DMG_BYTES="${bytes:-}" \
             "$work/checkout/package-dmg.sh" --from-slices "$work/slices" > "$log" 2>&1 || status=$?
         [[ "$status" == "$2" ]] || fail "expected exit $2, got $status ($writer)"
     }
@@ -281,7 +295,222 @@ SH
         wait "$second"
     fi
     check_pair second
-    printf 'DMG publication: 13 cases passed.\n'
+
+    case_name=CDPATH
+    mkdir -p "$work/search/빌드 결과" "$work/caller/빌드 결과"
+    (
+        unset CDPATH
+        cd "$work/caller"
+        output='빌드 결과'
+        CDPATH="$work/search" package none 0
+        check_pair new
+        [[ ! -e "$work/search/$output/$dmg" && ! -e "$work/search/$output/SHA256SUMS.txt" ]] ||
+            fail 'package used the CDPATH directory'
+    )
+    case_name='빌드 결과'
+    seed_pair
+    sibling="$output"
+    output="$sibling"$'\n'
+    package none 0
+    if [[ ! -f "$output/$dmg" && $(<"$sibling/$dmg") == 'new synthetic image' ]]; then
+        fail 'published to the newline-free sibling instead of the requested directory'
+    fi
+    check_pair new
+    output="$sibling"
+    check_pair previous
+
+    case_name=size
+    seed_pair
+    bytes=$((50 * 1024 * 1024 + 1))
+    package none 1
+    check_pair previous
+    bytes=$((bytes - 1))
+    package none 0
+    [[ $(wc -c < "$output/$dmg") -eq "$bytes" ]] || fail 'wrong size at updater limit'
+    (cd "$output" && shasum -a 256 -c SHA256SUMS.txt >/dev/null) || fail 'image and checksum do not match'
+    printf 'DMG publication: 17 cases passed.\n'
+)
+
+# Build through both slice entry points; old output must not become a new release.
+(
+    work="$tmp/slice-versions"
+    mkdir -p "$work"/{bin,payload,A/Sources/DoorayBoardCore,B/Sources/DoorayBoardCore,C/Sources/DoorayBoardCore}
+    export PATH="$work/bin:$PATH" SLICE_FIXTURE="$work" SIGN_IDENTITY=- NOTARY_PROFILE=''
+    for snapshot in A B C; do
+        cp "$ROOT/"{package-dmg.sh,Package.swift} "$work/$snapshot/"
+        version=1.15.0
+        [[ "$snapshot" == A ]] || version=1.15.1
+        printf 'static let appVersion = "%s"\n' "$version" > "$work/$snapshot/Sources/DoorayBoardCore/DomainModels.swift"
+        printf '// Source revision %s\n' "$snapshot" > "$work/$snapshot/Sources/DoorayBoardCore/Additional.swift"
+    done
+    cat > "$work/bin/stub" <<'SH'
+#!/bin/bash
+set -euo pipefail
+case "${0##*/}" in
+    uname) printf 'arm64\n' ;;
+    swift)
+        [[ "$1" == build && "$2" == --package-path ]]
+        source="$3"
+        arch=arm64
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --triple) arch="${2%%-*}"; shift ;;
+                --show-bin-path) echo "$SLICE_FIXTURE/payload"; exit ;;
+            esac
+            shift
+        done
+        version=$(awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' "$source/Sources/DoorayBoardCore/DomainModels.swift")
+        printf '%s %s\n' "$arch" "$version" > "$SLICE_FIXTURE/payload/DoorayBoard"
+        ;;
+    iconutil) printf 'fixture icon\n' > "${!#}" ;;
+    codesign) [[ -d "${!#}" ]] ;;
+    lipo)
+        case "$1" in
+            -archs) awk '{print $1}' "$2" ;;
+            -create) cat "$2" "$3" > "$5" ;;
+            -info) awk '{print $1}' "$2" ;;
+            *) [[ "$2" == -verify_arch ]] && grep -q "^$3 " "$1" ;;
+        esac
+        ;;
+    hdiutil)
+        case "$1" in
+            create)
+                until [[ "$1" == -srcfolder ]]; do shift; done
+                bundle="$2/DoorayBoard.app/Contents"
+                {
+                    cat "$bundle/MacOS/DoorayBoard"
+                    printf 'bundle %s\n' "$(plutil -extract CFBundleShortVersionString raw "$bundle/Info.plist")"
+                } > "${!#}"
+                ;;
+            verify) [[ -s "$2" ]] ;;
+            *) exit 2 ;;
+        esac
+        ;;
+esac
+SH
+    printf '#!/bin/bash\n[[ "$1" == --generate-icon ]]\n' > "$work/payload/DoorayBoardScreenshots"
+    chmod +x "$work/bin/stub" "$work/payload/DoorayBoardScreenshots"
+    for tool in uname swift iconutil codesign lipo hdiutil; do ln -s stub "$work/bin/$tool"; done
+
+    slices="$work/reused"
+    "$work/A/package-dmg.sh" --build-slice arm64 "$slices"
+    "$work/A/package-dmg.sh" --build-slice x86_64 "$slices"
+    "$work/B/package-dmg.sh" --build-slice arm64 "$slices"
+    mixed=0
+    OUTPUT_DIR="$work/mixed" "$work/B/package-dmg.sh" --from-slices "$slices" > "$work/mixed.log" 2>&1 || mixed=$?
+    dmg=DoorayBoard-1.15.1-universal.dmg
+
+    "$work/B/package-dmg.sh" --build-slice x86_64 "$slices"
+    cp -R "$work/B" "$work/archive-copy"
+    mkdir -p "$work/search/reused"
+    (
+        cd "$work"
+        CDPATH="$work/search" OUTPUT_DIR="$work/fresh" \
+            ./archive-copy/package-dmg.sh --from-slices reused
+    ) > "$work/fresh.log" 2>&1 || { cat "$work/fresh.log" >&2; exit 1; }
+    printf 'arm64 1.15.1\nx86_64 1.15.1\nbundle 1.15.1\n' | cmp - "$work/fresh/$dmg"
+    (cd "$work/fresh" && shasum -a 256 -c SHA256SUMS.txt)
+
+    failed=0
+    if [[ "$mixed" == 0 || -e "$work/mixed/$dmg" || -e "$work/mixed/SHA256SUMS.txt" ]]; then
+        printf 'Reused stale x86_64 slice: expected rejection with no artifacts, got exit %s\n' "$mixed" >&2
+        if [[ -f "$work/mixed/$dmg" ]]; then
+            cat "$work/mixed/$dmg" >&2
+            (cd "$work/mixed" && shasum -a 256 -c SHA256SUMS.txt) >&2
+        fi
+        failed=1
+    fi
+    "$work/C/package-dmg.sh" --build-slice arm64 "$slices"
+    if OUTPUT_DIR="$work/same-version" "$work/C/package-dmg.sh" --from-slices "$slices" > "$work/same-version.log" 2>&1 ||
+        [[ -e "$work/same-version/$dmg" || -e "$work/same-version/SHA256SUMS.txt" ]]; then
+        printf 'Expected rejection of different source with the same version.\n' >&2
+        failed=1
+    fi
+    "$work/C/package-dmg.sh" --build-slice x86_64 "$slices"
+    printf 'x86_64 1.15.0\n' > "$slices/DoorayBoard.x86_64"
+    if OUTPUT_DIR="$work/replaced" "$work/C/package-dmg.sh" --from-slices "$slices" > "$work/replaced.log" 2>&1; then
+        printf 'Expected rejection when binary did not match its recorded provenance.\n' >&2
+        failed=1
+    fi
+
+    script_name='빌드 소스'
+    script_path="$script_name"$'\n'
+    cp -R "$work/B" "$work/$script_path"
+    cp -R "$work/B" "$work/$script_name"
+    mkdir -p "$work/search/$script_name"
+    (
+        unset CDPATH
+        cd "$work"
+        status=0
+        CDPATH="$work/search" OUTPUT_DIR="$work/cdpath-source" "$script_name/package-dmg.sh" > "$work/source.log" 2>&1 || status=$?
+        if [[ "$status" != 0 || ! -f "$work/cdpath-source/$dmg" ]]; then
+            printf 'SCRIPT_DIR used CDPATH instead of the caller directory.\n' >&2
+            cat "$work/source.log" >&2
+            exit 1
+        fi
+        printf 'arm64 1.15.1\nx86_64 1.15.1\nbundle 1.15.1\n' | cmp - "$work/cdpath-source/$dmg"
+    ) || failed=1
+    (
+        unset CDPATH
+        cd "$work"
+        status=0
+        # The sibling with no trailing newline must never be read.
+        printf 'static let appVersion = "9.9.9"\n' > "$work/$script_name/Sources/DoorayBoardCore/DomainModels.swift"
+        OUTPUT_DIR="$work/newline-source" "$script_path/package-dmg.sh" > "$work/source.log" 2>&1 || status=$?
+        if [[ "$status" != 0 || ! -f "$work/newline-source/$dmg" || -e "$work/newline-source/DoorayBoard-9.9.9-universal.dmg" ]]; then
+            printf 'SCRIPT_DIR lost the trailing newline.\n' >&2
+            cat "$work/source.log" >&2
+            exit 1
+        fi
+        printf 'arm64 1.15.1\nx86_64 1.15.1\nbundle 1.15.1\n' | cmp - "$work/newline-source/$dmg"
+    ) || failed=1
+    [[ "$failed" == 0 ]]
+    printf 'DMG source provenance and script paths: 6 cases passed.\n'
+)
+
+# Exercise the actual publish verification shell and both onboarding surfaces.
+(
+    work="$tmp/release-artifact"
+    mkdir -p "$work/dist"
+    awk '
+        /^      - name: Verify tag and downloaded package$/ { step=1; next }
+        step && /^        run: \|$/ { body=1; next }
+        body && /^          / { print substr($0, 11); next }
+        body { exit }
+    ' "$ROOT/.github/workflows/release.yml" > "$work/verify"
+    awk '
+        /<<.NOTES.$/ { body=1; next }
+        /^          NOTES$/ { exit }
+        body { print substr($0, 11) }
+    ' "$ROOT/.github/workflows/release.yml" > "$work/notes"
+    cd "$work"
+    git init -q
+    git -c core.hooksPath=/dev/null commit -qm fixture --allow-empty
+    EXPECTED_SHA="$(git rev-parse HEAD)"
+    export EXPECTED_SHA TAG_NAME=v1.15.0
+    dmg=DoorayBoard-1.15.0-universal.dmg
+    size=$((50 * 1024 * 1024))
+    failed=0
+    for bytes in "$size" "$((size + 1))"; do
+        dd if=/dev/null of="dist/$dmg" bs=1 seek="$bytes" 2>/dev/null
+        (cd dist && shasum -a 256 "$dmg" > SHA256SUMS.txt)
+        status=0
+        bash -eo pipefail "$work/verify" > "$work/log" 2>&1 || status=$?
+        if [[ "$bytes" == "$size" && "$status" != 0 || "$bytes" != "$size" && "$status" == 0 ]]; then
+            printf 'Release DMG size %s: unexpected exit %s\n' "$bytes" "$status" >&2
+            cat "$work/log" >&2
+            failed=1
+        fi
+    done
+    for guide in "$work/notes" "$tmp/dmg publication/guide-new"; do
+        if ! tr -d '`*[]' < "$guide" | grep -Fq '세부 설정… → 동작 · 시스템 → 로그인 시 자동 시작' ||
+            ! tr -d '`*[]' < "$guide" | grep -Fq '세부 설정… → 알림 · 필터 → 멘션 키워드'; then
+            printf 'Incorrect settings routes in %s\n' "${guide##*/}" >&2
+            failed=1
+        fi
+    done
+    [[ "$failed" == 0 ]]
+    printf 'Release artifact: 2 size and 2 onboarding cases passed.\n'
 )
 
 # Tag verification tests (run the workflow's actual verification shell block).

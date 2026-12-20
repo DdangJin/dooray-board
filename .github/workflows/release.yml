@@ -152,7 +152,14 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           cd dist
-          sha256sum "DoorayBoard-${TAG_NAME#v}-universal.dmg" | cmp - SHA256SUMS.txt
+          DMG_FILE="DoorayBoard-${TAG_NAME#v}-universal.dmg"
+          # Match GitHubReleaseUpdater.maxDMGBytes in the app.
+          DMG_BYTES="$(wc -c < "$DMG_FILE")"
+          if (( DMG_BYTES > 50 * 1024 * 1024 )); then
+            echo "FAIL: DMG exceeds the in-app updater's 50 MiB limit ($DMG_BYTES bytes)." >&2
+            exit 1
+          fi
+          sha256sum "$DMG_FILE" | cmp - SHA256SUMS.txt
 
       - name: Upload GitHub Release assets
         env:
@@ -186,8 +193,8 @@ jobs:
              - **터미널 1줄**: `xattr -d com.apple.quarantine /Applications/DoorayBoard.app`
           3. **초기 필수 설정**:
              - 보드의 **`전체 디스크 접근 권한 설정 열기`** 버튼으로 권한 허용 *(업데이트 후 권한 오류가 나면 목록에서 `-` 제거 후 `+` 재추가)*
-             - 상단 메뉴 막대(🔔) → **`로그인 시 자동 시작`** 켜기
-             - **`세부 설정… → 알림 · 필터 → 멘션 키워드`**에서 본인 멘션 키워드 등록
+             - 메뉴 막대(🔔)를 우클릭하고 **`세부 설정… → 동작 · 시스템 → 로그인 시 자동 시작`** 켜기
+             - 보드 우측 상단의 ⚙ 설정에서 **`세부 설정… → 알림 · 필터 → 멘션 키워드`**를 열어 본인 멘션 키워드 등록
           NOTES
 
           verify_remote_tag() {
