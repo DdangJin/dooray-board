@@ -146,8 +146,8 @@ public final class AppSessionCoordinator {
             self.applyEffects(self.engine.wakeAllSnoozedCards())
         }
         overlayCoordinator.onCardOpenLink = { [weak self] id, url in
-            guard let self else { return }
-            self.applyEffects(self.engine.openAttachmentLink(cardId: id, url: url))
+            guard let self, self.workspace.openURL(url) else { return }
+            self.applyEffects(self.engine.attachmentLinkDidOpen(cardId: id))
         }
         overlayCoordinator.onDismissBotCards = { [weak self] in
             guard let self else { return }

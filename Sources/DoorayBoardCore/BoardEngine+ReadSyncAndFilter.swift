@@ -438,7 +438,6 @@ extension BoardEngine {
             guard _snapshot.cards[i].messages.count != original.messages.count else { continue }
             cancelInFlightSummaryIfNeededLocked(for: original, to: &effects)
             if _snapshot.cards[i].messages.isEmpty {
-                archiveDismissedLocked(original)
                 _snapshot.cards.remove(at: i)
                 autoExpireGraceByCardId.removeValue(forKey: original.id)
             } else {

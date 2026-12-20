@@ -646,20 +646,16 @@ final class IntegrationWiringTests: XCTestCase {
             mentionMatcher: MentionHighlighter(),
             snoozeOptionsProvider: { ContextualSnoozeHelper.options(now: clock.now(), calendar: cal.calendar) },
             nowProvider: { clock.now() },
-            calendar: cal.calendar,
-            onActivationAction: { action in
-                if case .openExternalURL(let url) = action {
-                    openedURLs.append(url)
-                }
-            }
+            calendar: cal.calendar
         )
         defer { coordinator.stop() }
 
-        coordinator.onCardOpenLink = { id, url in
-            coordinator.apply(engine.openAttachmentLink(cardId: id, url: url))
+        coordinator.onCardOpenLink = { [weak coordinator] id, url in
+            openedURLs.append(url)
+            coordinator?.apply(engine.attachmentLinkDidOpen(cardId: id))
         }
 
-        let link = try XCTUnwrap(URL(string: "https://example.dooray.com/task/77"))
+        let link = try XCTUnwrap(URL(string: "https://example.invalid/task/77"))
         let banner = NotificationClassifier.makeNotification(
             recId: 10,
             title: "Dooray! News",

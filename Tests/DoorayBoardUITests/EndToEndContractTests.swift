@@ -5,6 +5,27 @@ import XCTest
 
 @MainActor
 final class EndToEndContractTests: XCTestCase {
+    func testSurfaceProbeOpenTopPriorityPrefersOlderMentionOverNewerDM() {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .banner, doorayMemberId: "123456", toastDuration: 0
+        ))
+        defer { h.overlay.stop() }
+        let mention = DoorayNotification(
+            recId: 1, title: "Engineering", subtitle: nil, body: "@Example review",
+            priority: .mention, deliveredDate: h.clock.now(), isTest: false, channelId: "110"
+        )
+        let dm = DoorayNotification(
+            recId: 2, title: "Example", subtitle: nil, body: "Question",
+            priority: .dm, deliveredDate: h.clock.now().addingTimeInterval(1), isTest: false, channelId: "220"
+        )
+        h.coordinator.handleWatcherEvent(.notifications([mention, dm]))
+        XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.priority), [.mention, .dm])
+
+        h.coordinator.handleHotKeyAction(.openTopPriorityRoom)
+        XCTAssertEqual(h.workspace.openedURLs.map(\.path), ["/messenger/channel/110"])
+        XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.recId), [2])
+    }
+
     private final class FixedClock: @unchecked Sendable, ClockPort {
         var current: Date
         init(_ date: Date) { self.current = date }

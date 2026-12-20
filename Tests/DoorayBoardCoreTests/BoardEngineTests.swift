@@ -66,6 +66,84 @@ struct BoardEngineTests {
         }
     }
 
+    @Test(arguments: [false, true], [false, true])
+    func bannerRecallOnlyShowsDisappearedAlerts(dismissOlder: Bool, hideStack: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let time = h.clock.now()
+        let older = makeNotif(recId: 1, title: "Older", body: "Sender: first", deliveredDate: time, channelId: "100")
+        let newer = makeNotif(recId: 2, title: "Newer", body: "Sender: second", deliveredDate: time.addingTimeInterval(1), channelId: "200")
+        h.engine.showBatch([older, newer])
+        if dismissOlder {
+            h.engine.dismissBanner(notificationId: older.id)
+        }
+
+        if hideStack {
+            _ = h.engine.setBannerStackHidden(true)
+        }
+
+        let history = h.engine.recentHistory()
+        try #require(history.first { $0.id == older.id }?.isCurrentlyVisible == !dismissOlder)
+        try #require(history.first { $0.id == newer.id }?.isCurrentlyVisible == true)
+        #expect(h.engine.nextDisappearedReplayCandidate()?.title == (dismissOlder ? "Older" : nil))
+
+        let effects = h.engine.replayLatest()
+        let shownTitles = effects.compactMap { effect -> String? in
+            if case let .showBanner(item) = effect { return item.title }
+            return nil
+        }
+        #expect(shownTitles == (dismissOlder ? (hideStack ? ["Newer", "Older"] : ["Older"]) : []))
+        #expect(h.engine.snapshot.isBannerStackHidden == (hideStack && !dismissOlder))
+    }
+
+    @Test(arguments: [true, false])
+    func openTopPriorityInBannerModePrefersUnreadBoardDM(retainDM: Bool) throws {
+        let h = makeHarness(
+            settings: SettingsSnapshot(displayMode: .dedicatedBoard, doorayMemberId: "123456", useDeepLinkOnCardClick: true)
+        )
+        let now = h.clock.now()
+        let dm = makeNotif(recId: 21, title: "이디자인", body: "안 읽은 DM", deliveredDate: now, channelId: "2021")
+        h.engine.show(dm)
+        let cardID = try #require(h.engine.snapshot.cards.first?.id)
+        _ = h.engine.setDisplayMode(.banner)
+        if !retainDM { _ = h.engine.dismissCard(cardId: cardID) }
+        let group = makeNotif(recId: 22, title: "일반방", body: "박리드: 새 알림",
+                              deliveredDate: now.addingTimeInterval(1), channelId: "2022")
+        h.engine.show(group)
+        try #require(h.engine.bannerNotifications.map(\.priority) == [.group])
+        try #require(h.engine.snapshot.cards.map(\.highestPriority) == (retainDM ? [.dm] : []))
+
+        let (activated, effects) = h.engine.openTopPriorityCard()
+        let openedPaths = effects.compactMap { effect -> String? in
+            if case .executeActivation(.openDeepLink(let url)) = effect { return url.path }
+            return nil
+        }
+        #expect(activated)
+        #expect(openedPaths == ["/messenger/channel/\(retainDM ? "2021" : "2022")"])
+    }
+
+    @Test func coreReviewOpeningWokenBannerAttachmentStaysDismissedAcrossModeSwitch() throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let engine = h.engine
+        let attachment = NotificationAttachment(title: "Report", text: nil,
+                                  titleLink: "https://example.invalid/report", colorHex: nil)
+        let message = makeNotif(recId: 1, title: "Example", body: "Sender: Report",
+                                deliveredDate: h.clock.now(), channelId: "123", attachment: attachment)
+        engine.show(message)
+        engine.snoozeCard(cardId: message.id, duration: 60)
+        let snoozedID = try #require(engine.snapshot.snoozedCards.first?.id)
+        engine.wakeSnoozedCard(cardId: snoozedID)
+        try #require(engine.bannerNotifications.map(\.id) == [message.id])
+        let effects = engine.attachmentLinkDidOpen(cardId: message.id)
+        #expect(effects.contains(.dismissBanner(message.id)))
+        #expect(engine.bannerNotifications.isEmpty)
+        #expect(engine.attachmentLinkDidOpen(cardId: message.id).isEmpty)
+        #expect(engine.snapshot.dailyHandledCount == 1)
+        engine.switchDisplayMode()
+
+        #expect(engine.snapshot.displayMode == .dedicatedBoard)
+        #expect(engine.snapshot.cards.flatMap(\.messages).map(\.recId).isEmpty)
+    }
+
     @Test(arguments: ["스티커를 전송했습니다.", "이테스트: 이미지를 전송했습니다.", "사진을 보냈습니다."])
     func mediaEnrichmentUpdatesVisibleNotification(body: String) {
         for mode in [DisplayMode.dedicatedBoard, .banner] {
@@ -844,7 +922,6 @@ struct BoardEngineTests {
         #expect(h.engine.snapshot.cards.count == 2)
 
         let dmGroupId = h.engine.snapshot.cards.first(where: { $0.channelId == "5001" })!.id
-        let newsGroupId = h.engine.snapshot.cards.first(where: { $0.channelId == "5002" })!.id
         let dismissedBeforeClick = h.engine.snapshot.dismissedHistory.count
 
         let optEffects = h.engine.activateCard(cardId: dmGroupId, optionPressed: true)
@@ -866,10 +943,6 @@ struct BoardEngineTests {
         #expect(topEffects == [.executeActivation(.activateMessenger)])
         #expect(h.engine.snapshot.cards.count == 2)
 
-        h.store.update { $0.useDeepLinkOnCardClick = true }
-        let attEffects = h.engine.openAttachmentLink(cardId: newsGroupId, url: httpAtt.validLinkURL!)
-        #expect(attEffects == [.executeActivation(.openExternalURL(httpAtt.validLinkURL!))])
-        #expect(h.engine.snapshot.cards.count == 2)
         #expect(h.engine.snapshot.dismissedHistory.count == dismissedBeforeClick)
 
         h.engine.markChannelRead(channelId: "5001", knownTitles: [])

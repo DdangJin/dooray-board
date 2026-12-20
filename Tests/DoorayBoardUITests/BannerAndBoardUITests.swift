@@ -2606,10 +2606,11 @@ final class BannerAndBoardUITests: XCTestCase {
             XCTAssertEqual(duration, 1800)
             events.append("snooze")
         }
-        overlay.onCardOpenLink = { id, link in
+        overlay.onCardOpenLink = { [weak overlay] id, link in
             XCTAssertEqual(id, notes[1].id)
             XCTAssertEqual(link, url)
             events.append("link")
+            overlay?.apply(notes.map { .dismissBanner($0.id) })
         }
         overlay.onBannerDismissed = { _ in events.append("close") }
         overlay.onBannerActivated = { _, option in events.append(option ? "option" : "open") }

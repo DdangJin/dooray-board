@@ -5,6 +5,86 @@ import XCTest
 
 @MainActor
 final class AppSessionCoordinatorTests: XCTestCase {
+    func testOpeningWokenBannerDoesNotRestoreItWhenSwitchingToBoard() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner))
+        defer { h.overlay.stop() }
+
+        let note = bannerNote(1, "Review starts after lunch", room: "1001")
+        h.coordinator.handleWatcherEvent(.notifications([note]))
+        h.coordinator.applyEffects(h.engine.snoozeCard(cardId: note.id, duration: 60))
+        XCTAssertEqual(h.overlay.activeBannerCount, 0)
+        XCTAssertEqual(h.engine.snapshot.snoozedCards.count, 1)
+
+        h.clock.current = h.clock.now().addingTimeInterval(61)
+        h.coordinator.applyEffects(h.engine.wakeDueSnoozedCards())
+        let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        XCTAssertEqual(panel.notification.id, note.id)
+        let activate = try XCTUnwrap(panel.onActivateRequested)
+        activate(panel, false)
+        XCTAssertEqual(h.workspace.openedURLs.map(\.path), ["/messenger/channel/1001"])
+        XCTAssertEqual(h.overlay.activeBannerCount, 0)
+        XCTAssertEqual(h.engine.snapshot.dailyHandledCount, 1)
+
+        h.coordinator.selectDisplayMode(.dedicatedBoard)
+        let board = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        XCTAssertEqual(board.cardViewsForTesting.count, 0)
+    }
+
+    private func attachmentBannerFixture() throws -> (Harness, BannerPanel, URL) {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .banner, filterMode: .priorityAll, toastDuration: 0
+        ))
+        h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+        let url = try XCTUnwrap(URL(string: "https://example.invalid/tasks/77"))
+        let items = ["First reply", "Second reply"].enumerated().map { index, body in
+            NotificationClassifier.makeNotification(
+                recId: Int64(index + 1), title: "Project", subtitle: nil, body: body,
+                deliveredDate: h.clock.now().addingTimeInterval(Double(index - 2)),
+                isTest: false, channelId: "77",
+                attachment: index == 1
+                    ? NotificationAttachment(title: "Task #77", text: nil, titleLink: url.absoluteString, colorHex: nil)
+                    : nil,
+                rule: h.settings.load().mentionRule
+            )
+        }
+        h.coordinator.handleWatcherEvent(.notifications(items))
+        let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        XCTAssertEqual(panel.coalescedMessageCount, 2)
+        return (h, panel, try XCTUnwrap(panel.notification.attachment?.validLinkURL))
+    }
+
+    func testBannerAttachmentLinkFailureKeepsGroupAvailable() throws {
+        let (h, panel, url) = try attachmentBannerFixture()
+        defer { h.overlay.stop() }
+        h.workspace.openURLResult = false
+
+        try XCTUnwrap(panel.onOpenAttachmentLinkRequested)(panel, url)
+
+        XCTAssertEqual(h.workspace.openedURLs, [url])
+        XCTAssertEqual(h.overlay.activeBannerCount, 1)
+        XCTAssertEqual(h.engine.visibleCount, 1)
+        XCTAssertEqual(panel.groupedNotifications.map(\.recId), [1, 2])
+        XCTAssertEqual(h.engine.snapshot.dailyHandledCount, 0)
+
+        h.workspace.openURLResult = true
+        try XCTUnwrap(panel.onOpenAttachmentLinkRequested)(panel, url)
+        XCTAssertEqual(h.workspace.openedURLs, [url, url])
+        XCTAssertEqual(h.overlay.activeBannerCount, 0)
+        XCTAssertEqual(h.engine.snapshot.dailyHandledCount, 2)
+    }
+
+    func testBannerAttachmentLinkSuccessClosesAndHandlesGroup() throws {
+        let (h, panel, url) = try attachmentBannerFixture()
+        defer { h.overlay.stop() }
+
+        try XCTUnwrap(panel.onOpenAttachmentLinkRequested)(panel, url)
+
+        XCTAssertEqual(h.workspace.openedURLs, [url])
+        XCTAssertEqual(h.overlay.activeBannerCount, 0)
+        XCTAssertEqual(h.engine.visibleCount, 0)
+        XCTAssertEqual(h.engine.snapshot.dailyHandledCount, 2)
+    }
+
     private final class FixedClock: @unchecked Sendable, ClockPort {
         var current: Date
         init(_ date: Date) { self.current = date }
@@ -303,6 +383,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
     private final class FakeWorkspace: @unchecked Sendable, WorkspacePort {
         var doorayRunning = true
         var openedURLs: [URL] = []
+        var openURLResult = true
         var activateCount = 0
         var soundCount = 0
         var motionInput = AccessibilityMotionInput()
@@ -311,7 +392,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         func activateDoorayMessenger() { activateCount += 1 }
         func openURL(_ url: URL) -> Bool {
             openedURLs.append(url)
-            return true
+            return openURLResult
         }
         func accessibilityMotionInput() -> AccessibilityMotionInput { motionInput }
         func playHighPrioritySound() { soundCount += 1 }

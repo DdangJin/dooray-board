@@ -735,7 +735,6 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         } : nil
         panel.onOpenAttachmentLinkRequested = { [weak self] p, url in
             guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }
-            self.dismiss(p, animated: true)
             if let onCardOpenLink = self.onCardOpenLink {
                 onCardOpenLink(p.notification.id, url)
             } else {

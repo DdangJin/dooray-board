@@ -159,8 +159,9 @@ public protocol BoardEngineProtocol: AnyObject {
     func activateCard(cardId: UUID, optionPressed: Bool) -> [BoardEffect]
     @discardableResult
     func openTopPriorityCard(optionPressed: Bool) -> (activated: Bool, effects: [BoardEffect])
+    /// Retire an active banner only after the workspace accepts its attachment URL.
     @discardableResult
-    func openAttachmentLink(cardId: UUID, url: URL) -> [BoardEffect]
+    func attachmentLinkDidOpen(cardId: UUID) -> [BoardEffect]
     @discardableResult
     func switchDisplayMode() -> [BoardEffect]
     @discardableResult

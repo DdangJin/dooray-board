@@ -78,14 +78,11 @@ extension BoardEngine {
                 boardCardsMutated = (_snapshot.cards.count != beforeCount) || (_snapshot.cards.map(\.id) != beforeIds)
             }
         } else if let banner = bannerNotifications.first(where: { $0.id == cardId }) {
-            // Opening the conversation handles every message coalesced into its banner.
-            let group = removeBannerGroupLocked(containing: cardId)
             thread = banner.thread
             channelSeq = banner.channelSeq
             cardTitle = banner.title
             channelId = banner.channelId ?? lookupChannelIdForTitleLocked(cardTitle, settings: settings)
-            recordHandledMessagesLocked(group)
-            dismissedBannerIds = [cardId] + group.map(\.id).filter { $0 != cardId }
+            dismissedBannerIds = retireActivatedBannerLocked(notificationId: cardId)
         } else {
             return nil
         }
@@ -246,35 +243,41 @@ extension BoardEngine {
 
     @discardableResult
     public func openTopPriorityCard(optionPressed: Bool = false) -> (activated: Bool, effects: [BoardEffect]) {
-        lock.lock()
-        let settings = settingsStore.load()
-        let targetId: UUID?
-        if settings.displayMode == .dedicatedBoard {
-            targetId = (_snapshot.cards.first(where: { $0.highestPriority.isHighPriority }) ?? _snapshot.cards.first)?.id
-        } else {
-            targetId = (bannerNotifications.reversed().first(where: { $0.priority.isHighPriority }) ?? bannerNotifications.last)?.id
-                ?? _snapshot.cards.first(where: { $0.highestPriority.isHighPriority })?.id
+        let targetId: UUID? = lock.withLock {
+            let topBoard = _snapshot.cards.first { $0.highestPriority == .mention }
+                ?? _snapshot.cards.first { $0.highestPriority == .dm }
+            if settingsStore.load().displayMode == .dedicatedBoard {
+                return (topBoard ?? _snapshot.cards.first)?.id
+            }
+
+            let topBanner = bannerNotifications.reversed().lazy
+                .filter { $0.priority.isHighPriority }
+                .min { $0.priority < $1.priority }
+            if let topBoard, topBoard.highestPriority < (topBanner?.priority ?? .group) {
+                return topBoard.id
+            }
+            return (topBanner ?? bannerNotifications.last)?.id
         }
-        lock.unlock()
 
         guard let targetId else { return (false, []) }
         return (true, activateCard(cardId: targetId, optionPressed: optionPressed))
     }
 
     @discardableResult
-    public func openAttachmentLink(cardId: UUID, url: URL) -> [BoardEffect] {
-        lock.lock()
-        defer { lock.unlock() }
-
-        var effects: [BoardEffect] = [.executeActivation(.openExternalURL(url))]
-        let group = removeBannerGroupLocked(containing: cardId)
-        if !group.isEmpty {
-            recordHandledMessagesLocked(group)
-            effects.append(.dismissBanner(cardId))
-            effects.append(contentsOf: group.map(\.id).filter { $0 != cardId }.map { .dismissBanner($0) })
-            effects.append(.notifyActiveCountChanged(visibleCountLocked))
+    public func attachmentLinkDidOpen(cardId: UUID) -> [BoardEffect] {
+        lock.withLock {
+            let ids = retireActivatedBannerLocked(notificationId: cardId)
+            guard !ids.isEmpty else { return [] }
+            return ids.map { .dismissBanner($0) } + [.notifyActiveCountChanged(visibleCountLocked)]
         }
-        return effects
+    }
+
+    private func retireActivatedBannerLocked(notificationId: UUID) -> [UUID] {
+        let group = removeBannerGroupLocked(containing: notificationId)
+        guard !group.isEmpty else { return [] }
+        removeBoardCopiesLocked(group)
+        recordHandledMessagesLocked(group)
+        return group.map(\.id)
     }
 
     @discardableResult
@@ -361,7 +364,14 @@ extension BoardEngine {
         if settings.displayMode == .dedicatedBoard {
             return _snapshot.nextReplayableNotification
         }
-        return candidates[bannerReplayCursor % candidates.count]
+        return nextDisappearedBannerIndexLocked(in: candidates).map { candidates[$0] }
+    }
+
+    private func nextDisappearedBannerIndexLocked(in candidates: [DoorayNotification]) -> Int? {
+        // A deliberately hidden stack is still active. Skip its messages without moving the cursor here.
+        let start = bannerReplayCursor % candidates.count
+        return candidates.indices[start...].first { !isRecentNotificationVisibleLocked(candidates[$0], displayMode: .banner) }
+            ?? candidates.indices[..<start].first { !isRecentNotificationVisibleLocked(candidates[$0], displayMode: .banner) }
     }
 
     @discardableResult
@@ -377,7 +387,7 @@ extension BoardEngine {
         if initialSettings.displayMode == .dedicatedBoard {
             target = _snapshot.nextReplayableNotification ?? candidates[0]
         } else {
-            let idx = bannerReplayCursor % candidates.count
+            guard let idx = nextDisappearedBannerIndexLocked(in: candidates) else { return [] }
             target = candidates[idx]
             bannerReplayCursor = (idx + 1) % candidates.count
         }

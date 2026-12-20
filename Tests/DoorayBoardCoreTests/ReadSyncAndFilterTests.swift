@@ -4,6 +4,24 @@ import Testing
 
 @Suite("Sequence read sync and confirmed thread settings")
 struct ReadSyncAndFilterTests {
+    @Test func keywordExclusionDoesNotDisplaceLastUserDismissal() throws {
+        let (engine, store) = makeEngine(SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll))
+        let dismissed = message(1, title: "배포", channelId: "102", body: "배포 완료")
+        let excluded = message(2, title: "공지", body: "[광고] 정기 점검")
+        engine.showBatch([dismissed, excluded], bypassFilter: false)
+        let dismissedCard = try #require(engine.snapshot.cards.first { $0.channelId == "102" })
+        engine.dismissCard(cardId: dismissedCard.id)
+
+        store.update { $0.mutedKeywords = ["[광고]"] }
+        engine.applyFilterChanges()
+        try #require(engine.snapshot.cards.isEmpty)
+        #expect(engine.recentHistory(fallbackCandidates: [excluded]).allSatisfy { $0.title != excluded.title })
+
+        let restored = engine.restoreLastDismissed()
+        #expect(restored.restoredTitle == dismissed.title)
+        #expect(engine.snapshot.cards.flatMap(\.messages).map(\.body) == [dismissed.body])
+    }
+
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
     private let room = "개발팀 | 운영"
 
@@ -215,9 +233,10 @@ struct ReadSyncAndFilterTests {
 
     @Test func undoTemporaryMuteUsesConfirmedTitleInUndoBufferWithoutTouchingParentVIP() {
         let (engine, store) = makeEngine(SettingsSnapshot(vipChannelTitles: [room]))
-        let snippet = room + " | 배포…"
-        let full = room + " | 배포 보고서"
-        let identity = ThreadIdentity(channelId: "101", parentRoom: room, topic: "배포 보고서")
+        let prefix = String(repeating: "배포", count: 30)
+        let snippet = room + " | " + prefix + "…"
+        let full = room + " | " + prefix + " 보고서"
+        let identity = ThreadIdentity(channelId: "101", parentRoom: room, topic: prefix + " 보고서")
         let item = message(1, title: full, thread: identity)
         engine.show(item)
 
