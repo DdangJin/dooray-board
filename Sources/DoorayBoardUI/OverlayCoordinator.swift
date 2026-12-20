@@ -644,14 +644,10 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         }
 
         while activeBanners.count >= maxVisibleBanners {
-            var victim = activeBanners[0]
-            for candidate in activeBanners.dropFirst() {
-                if candidate.navigating != victim.navigating {
-                    if !candidate.navigating { victim = candidate }
-                } else if candidate.notification.priority > victim.notification.priority {
-                    victim = candidate
-                }
-            }
+            guard let victim = activeBanners.lazy.filter({ $0.notification.priority >= notification.priority }).max(by: {
+                if $0.navigating != $1.navigating { return $0.navigating }
+                return $0.notification.priority < $1.notification.priority
+            }) else { return }
             if victim.navigating {
                 retireBanner(victim)
             } else {

@@ -509,18 +509,19 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     ) -> [BoardEffect] {
         let recordInRecentHistory = origin != .replay
         var effects: [BoardEffect] = []
-        var acceptedCount = 0
         var wokeSnoozed = false
         var hasNonTestHighPriority = false
         var boardDirty = false
         var enrichmentRequests: [(DoorayNotification, String)] = []
-        var bannerItems: [DoorayNotification] = []
+        var presentationEffects: [BoardEffect] = []
         var updatedBannerNotifications: [DoorayNotification] = []
 
         for raw in notifications {
             recordRecentTitleLocked(raw.title)
             var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
-            if recordInRecentHistory, mergeDeliveredLocked(item, batch: notifications, effects: &effects) { continue }
+            if recordInRecentHistory, mergeDeliveredLocked(
+                item, batch: notifications, suppressHiddenHistoryDuplicate: origin != .enrichment, effects: &effects
+            ) { continue }
             recordChannelTypeObservationLocked(item)
             item = applyLearnedNonDMClassificationLocked(item)
             detectAndLearnBroadcastBotLocked(
@@ -579,22 +580,24 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 continue
             }
 
-            if wakeMatchingSnoozedCardIfNeededLocked(item, mergeIntoBoard: false, to: &effects) {
+            if wakeMatchingSnoozedCardIfNeededLocked(item, mergeIntoBoard: false, to: &presentationEffects) {
                 wokeSnoozed = true
             }
 
-            acceptedCount += 1
+            let admitted = upsertBannerLocked(item, userRequested: origin == .replay, to: &presentationEffects)
+            let isWAPIParsedThread = (item.recId == 0 && item.isThread && item.mediaKind == nil)
+            if !isWAPIParsedThread, NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
+                if !admitted && origin == .delivery {
+                    enqueuePendingEnrichmentLocked(item)
+                }
+                enrichmentRequests.append((item, chId))
+            }
             if item.priority.isHighPriority && !item.isTest {
                 hasNonTestHighPriority = true
             }
-            let isWAPIParsedThread = (item.recId == 0 && item.isThread && item.mediaKind == nil)
-            if !isWAPIParsedThread, NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
-                enrichmentRequests.append((item, chId))
-            }
-
-            upsertBannerLocked(item)
+            guard admitted else { continue }
             logger?.log("toast", "accepted", fields: item.logFields)
-            bannerItems.append(item)
+            presentationEffects.append(.showBanner(item))
         }
 
         guard !_snapshot.isScreenLocked else { return [] }
@@ -635,19 +638,27 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 }
             }
         }
-        guard acceptedCount > 0 else { return effects }
-
-        if _snapshot.isBannerStackHidden {
-            let reveal = origin == .replay || (origin == .delivery && !bypassFilter && bannerItems.contains { item in
-                !item.isTest && bannerNotifications.contains { $0.id == item.id }
-            })
-            if reveal { effects.append(contentsOf: revealBannerStackLocked()) }
-        } else {
-            for banner in bannerItems {
-                appendBannerPresentationLocked(bannerNotifications.first { $0.id == banner.id } ?? banner, to: &effects)
+        if !presentationEffects.isEmpty || wokeSnoozed {
+            if _snapshot.isBannerStackHidden {
+                let reveal = !presentationEffects.isEmpty && origin == .replay
+                    || (origin == .delivery && !bypassFilter && presentationEffects.contains { effect in
+                        guard case let .showBanner(item) = effect, !item.isTest else { return false }
+                        return bannerNotifications.contains { $0.id == item.id }
+                    })
+                if reveal { effects.append(contentsOf: revealBannerStackLocked()) }
+            } else {
+                // Preserve the order of replacement and coalescing within the batch.
+                for effect in presentationEffects {
+                    if case let .showBanner(item) = effect,
+                       let current = bannerNotifications.first(where: { $0.id == item.id }) {
+                        effects.append(.showBanner(current))
+                    } else {
+                        effects.append(effect)
+                    }
+                }
             }
+            effects.append(.notifyActiveCountChanged(visibleCountLocked))
         }
-        effects.append(.notifyActiveCountChanged(visibleCountLocked))
         if hasNonTestHighPriority {
             appendHighPrioritySoundIfNeededLocked(isTest: false, settings: settings, now: now, to: &effects)
         }

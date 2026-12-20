@@ -3,14 +3,17 @@ import Foundation
 // MARK: - Snooze & Wake
 
 extension BoardEngine {
-    func restoreBannerGroupLocked(_ card: ChannelCard, preferredID: UUID?, to effects: inout [BoardEffect]) {
+    func restoreBannerGroupLocked(
+        _ card: ChannelCard, preferredID: UUID?, userRequested: Bool = false, to effects: inout [BoardEffect]
+    ) {
         guard !_snapshot.isScreenLocked else { return }
+        let priority = card.highestPriority
         for message in card.messages.reversed() where message.id != preferredID {
-            upsertBannerLocked(message)
+            guard upsertBannerLocked(message, groupPriority: priority, userRequested: userRequested, to: &effects) else { return }
             appendBannerPresentationLocked(message, to: &effects)
         }
-        if let preferredID, let message = card.messages.first(where: { $0.id == preferredID }) {
-            upsertBannerLocked(message)
+        if let preferredID, let message = card.messages.first(where: { $0.id == preferredID }),
+           upsertBannerLocked(message, groupPriority: priority, userRequested: userRequested, to: &effects) {
             appendBannerPresentationLocked(message, to: &effects)
         }
     }
@@ -102,7 +105,7 @@ extension BoardEngine {
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
             effects.append(.renderBoard(_snapshot))
         } else {
-            restoreBannerGroupLocked(entry.card, preferredID: nil, to: &effects)
+            restoreBannerGroupLocked(entry.card, preferredID: nil, userRequested: true, to: &effects)
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
         }
         return effects
@@ -137,7 +140,7 @@ extension BoardEngine {
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
             effects.append(.renderBoard(_snapshot))
         } else {
-            for entry in all { restoreBannerGroupLocked(entry.card, preferredID: nil, to: &effects) }
+            for entry in all { restoreBannerGroupLocked(entry.card, preferredID: nil, userRequested: true, to: &effects) }
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
         }
         return effects

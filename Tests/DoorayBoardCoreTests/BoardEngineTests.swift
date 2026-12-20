@@ -1727,6 +1727,83 @@ struct BoardEngineTests {
         #expect(h.engine.snapshot.dailyHandledHighPriorityCount == 0)
     }
 
+    @Test(arguments: [false, true])
+    func weakerArrivalDoesNotReplaceOrRevealFullPriorityStack(hidden: Bool) {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let engine = h.engine
+        let mentions = (1...4).map { index in
+            makeNotif(recId: Int64(index), title: "Room \(index)", body: "예시: @김개발 확인",
+                      deliveredDate: h.clock.now(), channelId: String(index))
+        }
+        let bot = makeNotif(recId: 5, title: "Dooray! News", body: "새 소식",
+                            deliveredDate: h.clock.now(), channelId: "5")
+        engine.showBatch(mentions)
+        if hidden { engine.setBannerStackHidden(true) }
+
+        #expect(presented(engine.show(bot)).isEmpty)
+        #expect(engine.bannerNotifications.map(\.id) == mentions.map(\.id))
+        #expect(engine.snapshot.isBannerStackHidden == hidden)
+        #expect(engine.snapshot.recentNotifications.contains { $0.id == bot.id })
+
+        let replay = engine.replayNotification(id: bot.id)
+        #expect(presented(replay).contains(bot.id))
+        if !hidden { #expect(replay.contains(.dismissBanner(mentions[0].id))) }
+        #expect(engine.bannerNotifications.map(\.id) == Array(mentions.dropFirst()).map(\.id) + [bot.id])
+
+        let group = makeNotif(recId: 6, title: "Another", body: "예시: 새 소식",
+                              deliveredDate: h.clock.now(), channelId: "6")
+        let promoted = makeNotif(recId: 7, title: bot.title, body: "@김개발 확인",
+                                 deliveredDate: h.clock.now(), channelId: bot.channelId)
+        // The temporary group evicts the bot before its room reappears as a mention.
+        #expect(presented(engine.showBatch([group, promoted])) == [group.id, promoted.id])
+        #expect(engine.bannerNotifications.map(\.id) == Array(mentions.dropFirst()).map(\.id) + [promoted.id])
+    }
+
+    @Test func rejectedBannerCanBecomeEligibleAfterEnrichmentWithoutRevealingHiddenStack() {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, mentionKeywords: ["@김개발"]))
+        let engine = h.engine
+        let rooms = (1...4).map { index in
+            makeNotif(recId: Int64(index), title: "Room \(index)", body: "예시: 확인 \(index)",
+                      deliveredDate: h.clock.now(), channelId: String(index))
+        }
+        let bot = makeNotif(recId: 5, title: "Dooray! News", body: "새 소식",
+                            deliveredDate: h.clock.now(), channelId: "5")
+        engine.showBatch(rooms)
+        engine.setBannerStackHidden(true)
+        #expect(presented(engine.show(bot)).isEmpty)
+        #expect(engine.snapshot.isBannerStackHidden)
+
+        let attachment = NotificationAttachment(title: "@김개발 확인", text: nil, titleLink: nil, colorHex: nil)
+        let update = engine.applyAttachment(notificationId: bot.id, attachment: attachment)
+        #expect(update.applied)
+        #expect(presented(update.effects).isEmpty)
+        #expect(engine.snapshot.isBannerStackHidden)
+        #expect(presented(engine.setBannerStackHidden(false)) == Array(rooms.dropFirst()).map(\.id) + [bot.id])
+        #expect(engine.bannerNotifications.last?.priority == .mention)
+    }
+
+    @Test func wakingMixedPriorityBannerPreservesItsWholeGroup() {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let engine = h.engine
+        let group = makeNotif(recId: 1, title: "Mixed", body: "예시: 예고",
+                              deliveredDate: h.clock.now(), channelId: "1")
+        let mention = makeNotif(recId: 2, title: "Mixed", body: "예시: @김개발 확인",
+                                deliveredDate: h.clock.now(), channelId: "1")
+        engine.showBatch([group, mention])
+        engine.snoozeCard(cardId: mention.id, duration: 60)
+        let others = (3...6).map { index in
+            makeNotif(recId: Int64(index), title: "Room \(index)", body: "예시: @김개발 확인",
+                      deliveredDate: h.clock.now(), channelId: String(index))
+        }
+        engine.showBatch(others)
+        h.clock.advance(by: 60)
+
+        let wakeEffects = engine.wakeDueSnoozedCards()
+        #expect(wakeEffects.contains(.dismissBanner(others[0].id)))
+        #expect(presented(wakeEffects) == [group.id, mention.id])
+        #expect(engine.bannerNotifications.map(\.id) == Array(others.dropFirst()).map(\.id) + [group.id, mention.id])
+    }
+
     @Test("Step 4: priority-aware banner eviction preserves P1 over older bot banners and supports banner snooze")
     func step4PriorityAwareBannerEvictionAndSnooze() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
