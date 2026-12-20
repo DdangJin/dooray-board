@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import DoorayBoardAdapters
 import DoorayBoardCore
 import DoorayBoardUI
@@ -232,6 +233,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         sessionCoordinator.handleScreenLocked()
     }
 
+    static func isSessionLocked(_ properties: [String: Any]?) -> Bool {
+        guard let properties else { return true }
+        // Quartz omits this field when the session is unlocked.
+        return properties["CGSSessionScreenIsLocked"] as? Bool == true
+            || properties[kCGSessionOnConsoleKey] as? Bool == false
+    }
+
+    private func handleSessionUnlockIfEligible() {
+        guard !Self.isSessionLocked(CGSessionCopyCurrentDictionary() as? [String: Any]) else { return }
+        sessionCoordinator.handleScreenUnlocked()
+    }
+
     public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         installMainMenu()
@@ -297,10 +310,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             self?.overlayCoordinator.showCatchUpToast(count: count)
         }
         sessionCoordinator.wire()
-
-        if updatedSettings.displayMode == .dedicatedBoard {
-            sessionCoordinator.applyEffects([.renderBoard(engine.snapshot)])
-        }
+        installSystemObservers()
+        sessionCoordinator.initializeFocusState()
+        sessionCoordinator.initializeScreenPresentation(
+            isScreenLocked: Self.isSessionLocked(CGSessionCopyCurrentDictionary() as? [String: Any])
+        )
         sessionCoordinator.prewarmSummarizerIfEligible()
         rescheduleSnoozeTimerIfNeeded()
         startAutoExpireTimer()
@@ -313,15 +327,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         doorayLogWatcher.start()
         threadReplyWatcher.start()
 
-        focusWatcher.setSyncEnabled(updatedSettings.syncWithMacOSFocus)
-        focusWatcher.start()
-        sessionCoordinator.initializeFocusState()
-
         if settingsStore.load().enableGlobalHotKeys {
             hotKeyManager.registerAll()
         }
 
-        installSystemObservers()
         startPassiveUpdateChecks()
     }
 
@@ -472,7 +481,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.sessionCoordinator.handleScreenUnlocked()
+                self?.handleSessionUnlockIfEligible()
             }
         }
 
@@ -492,7 +501,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.sessionCoordinator.handleScreenUnlocked()
+                self?.handleSessionUnlockIfEligible()
             }
         }
 

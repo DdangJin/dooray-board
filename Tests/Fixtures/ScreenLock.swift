@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import DoorayBoardAdapters
 import DoorayBoardUI
 
@@ -7,6 +8,12 @@ struct ScreenLockFixture {
     @MainActor
     static func main() {
         NSApplication.shared.setActivationPolicy(.prohibited)
+        precondition(AppDelegate.isSessionLocked(["CGSSessionScreenIsLocked": true, kCGSessionOnConsoleKey: true]),
+                     "an already locked console must suppress presentation")
+        precondition(AppDelegate.isSessionLocked([kCGSessionOnConsoleKey: false]),
+                     "an inactive console session must suppress presentation")
+        precondition(!AppDelegate.isSessionLocked([kCGSessionOnConsoleKey: true]),
+                     "an unlocked console can omit the private lock flag")
         let suite = "ScreenLockFixture-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }

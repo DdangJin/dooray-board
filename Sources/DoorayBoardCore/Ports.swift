@@ -167,6 +167,7 @@ public protocol FocusModeWatcherPort: AnyObject {
     var isFocusActive: Bool { get }
     var onFocusStateChanged: (@Sendable (Bool) -> Void)? { get set }
 
+    /// Takes the initial snapshot before returning; change callbacks may arrive later.
     func start()
     func stop()
     func checkNow()

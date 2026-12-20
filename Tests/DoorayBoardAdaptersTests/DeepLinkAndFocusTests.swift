@@ -164,7 +164,7 @@ struct DeepLinkAndFocusTests {
                 callbackQueue: nil
             )
             watcher.onFocusStateChanged = { states.append($0) }
-            watcher.startForTesting()
+            watcher.start()
 
             #expect(watcher.isFocusActive == true)
             #expect(states.elements == [true])
@@ -207,7 +207,7 @@ struct DeepLinkAndFocusTests {
                 callbackQueue: nil
             )
             watcher.onFocusStateChanged = { states.append($0) }
-            watcher.startForTesting()
+            watcher.start()
 
             // One 0.25s retry scheduled
             #expect(scheduler.pendingCount == 1)
@@ -231,6 +231,51 @@ struct DeepLinkAndFocusTests {
             #expect(watcher.isFocusActive == false)
             #expect(states.elements == [true, false])
             watcher.stop()
+        }
+    }
+
+    @Test("Malformed Focus reads retain known activity only until it expires", arguments: [[10.0], [6, 10], [6, nil]] as [[Double?]])
+    func focusExpiryWithMalformedAssertions(expirations: [Double?]) throws {
+        try withTempDirectory { dir in
+            let fixtures = dir.appendingPathComponent("DB")
+            try FileManager.default.createDirectory(at: fixtures, withIntermediateDirectories: false)
+            let valid = fixtures.appendingPathComponent("Valid.json")
+            let malformed = fixtures.appendingPathComponent("Malformed.json")
+            let assertions = dir.appendingPathComponent("Assertions.json")
+            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+            let scheduler = FakeScheduler(clock: clock)
+            let records = expirations.map { duration in
+                guard let duration else { return "{}" }
+                let end = clock.now().timeIntervalSinceReferenceDate + duration
+                return #"{"assertionDetails":{"assertionDetailsUserVisibleEndDate":\#(end)}}"#
+            }.joined(separator: ",")
+            try Data(#"{"data":[{"storeAssertionRecords":[\#(records)]}]}"#.utf8).write(to: valid)
+            try Data("{malformed".utf8).write(to: malformed)
+            try FileManager.default.createSymbolicLink(at: assertions, withDestinationURL: valid)
+
+            let states = LockedArray<Bool>()
+            let watcher = FocusModeWatcher(
+                dndDirPath: fixtures.path, assertionsPath: assertions.path, clock: clock,
+                scheduler: scheduler, callbackQueue: nil
+            )
+            watcher.onFocusStateChanged = { states.append($0) }
+            watcher.start()
+            defer { watcher.stop() }
+            try #require(states.elements == [true])
+
+            // Change the input outside both watched vnodes so only explicit reads and timers run.
+            try FileManager.default.removeItem(at: assertions)
+            try FileManager.default.createSymbolicLink(at: assertions, withDestinationURL: malformed)
+            watcher.checkNowForTesting()
+            scheduler.advance(by: 7, drain: watcher.syncForTesting)
+            #expect(states.elements == [true])
+            #expect(watcher.isFocusActive)
+
+            scheduler.advance(by: 4, drain: watcher.syncForTesting)
+            let remainsActive = expirations.contains(nil)
+            #expect(watcher.isFocusActive == remainsActive)
+            #expect(states.elements == (remainsActive ? [true] : [true, false]))
+            #expect(scheduler.pendingCount == 0)
         }
     }
 
@@ -990,7 +1035,7 @@ struct DeepLinkAndFocusTests {
             )
             let stateChanges = LockedArray<Bool>()
             watcher.onFocusStateChanged = { stateChanges.append($0) }
-            watcher.startForTesting()
+            watcher.start()
             defer { watcher.stop() }
             watcher.syncForTesting()
             #expect(!watcher.isFocusActive)

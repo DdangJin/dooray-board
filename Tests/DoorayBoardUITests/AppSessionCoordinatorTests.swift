@@ -178,7 +178,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
         var isFocusActive = false
         var onFocusStateChanged: (@Sendable (Bool) -> Void)?
         var checkNowCount = 0
-        func start() {}
+        var focusAtStartup = false
+        func start() { isFocusActive = focusAtStartup }
         func stop() {}
         func checkNow() { checkNowCount += 1 }
     }
@@ -997,6 +998,36 @@ final class AppSessionCoordinatorTests: XCTestCase {
             dismiss(panel)
             XCTAssertEqual(h.overlay.activeBannerCount, sameRoom ? 0 : 1)
         }
+    }
+
+    func testStartupFocusProtectsDeliveryBeforeCallback() {
+        for syncEnabled in [true, false] {
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: .banner, toastDuration: 0, syncWithMacOSFocus: syncEnabled
+            ))
+            defer { h.overlay.stop() }
+            h.focusWatcher.focusAtStartup = true
+            h.coordinator.initializeFocusState()
+
+            // The first delivery need not wait for the observer's asynchronous callback.
+            h.coordinator.handleWatcherEvent(.notifications([bannerNote(1, "Fresh", room: "101")]))
+            XCTAssertEqual(h.overlay.activeBannerCount, syncEnabled ? 0 : 1)
+            XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, syncEnabled ? 1 : 0)
+        }
+    }
+
+    func testInitiallyLockedBoardStaysHiddenUntilUnlock() {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+
+        // No lock event is delivered to this instance: the session was already locked.
+        h.coordinator.initializeScreenPresentation(isScreenLocked: true)
+        XCTAssertNil(h.overlay.boardPanelForTesting)
+        XCTAssertTrue(h.engine.snapshot.isScreenLocked)
+
+        h.coordinator.handleScreenUnlocked()
+        XCTAssertNotNil(h.overlay.boardPanelForTesting)
+        XCTAssertFalse(h.engine.snapshot.isScreenLocked)
     }
 
     func testScreenLockAndUnlockSinglePassAndBannerModeGuard() throws {

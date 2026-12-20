@@ -92,27 +92,20 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
             return .transientParseError
         }
         let dataArr = json["data"] as? [[String: Any]] ?? []
-        var active = false
-        var earliestEndRef: Double?
+        var lastEndRef = nowRef
         for entry in dataArr {
             guard let records = entry["storeAssertionRecords"] as? [[String: Any]] else { continue }
             for rec in records {
                 let details = rec["assertionDetails"] as? [String: Any]
-                if let endNum = details?["assertionDetailsUserVisibleEndDate"] as? NSNumber {
-                    let endRef = endNum.doubleValue
-                    if endRef > nowRef {
-                        active = true
-                        if earliestEndRef == nil || endRef < earliestEndRef! {
-                            earliestEndRef = endRef
-                        }
-                    }
-                } else {
-                    active = true
+                guard let endNum = details?["assertionDetailsUserVisibleEndDate"] as? NSNumber else {
+                    return .active(endDate: nil)
                 }
+                lastEndRef = max(lastEndRef, endNum.doubleValue)
             }
         }
-        guard active else { return .inactive }
-        return .active(endDate: earliestEndRef.map { Date(timeIntervalSinceReferenceDate: $0) })
+        // Focus remains active until the last timed assertion ends.
+        guard lastEndRef > nowRef else { return .inactive }
+        return .active(endDate: Date(timeIntervalSinceReferenceDate: lastEndRef))
     }
 
     public static func readFocusState(at path: String, now: Date = Date()) -> FocusReadResult {
@@ -135,23 +128,12 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
     }
 
     public func start() {
-        focusQueue.async { [weak self] in
-            guard let self else { return }
-            self.isRunning = true
-            self.checkNowLocked()
-            self.dirMonitor.start()
-            self.fileMonitor.start()
-            self.scheduleFallbackTimerIfNeededLocked()
-        }
-    }
-
-    public func startForTesting() {
         focusQueue.sync {
-            self.isRunning = true
-            self.checkNowLocked()
-            self.dirMonitor.start()
-            self.fileMonitor.start()
-            self.scheduleFallbackTimerIfNeededLocked()
+            isRunning = true
+            dirMonitor.start()
+            fileMonitor.start()
+            checkNowLocked(forceRead: true)
+            scheduleFallbackTimerIfNeededLocked()
         }
     }
 
@@ -283,7 +265,8 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
         if nowKqueue != isUsingKqueueMode {
             scheduleFallbackTimerIfNeededLocked()
         }
-        let endDateExpired = activeEndDate.map { clock.now() >= $0 } ?? false
+        let now = clock.now()
+        let endDateExpired = activeEndDate.map { now >= $0 } ?? false
         if !forceRead,
            !endDateExpired,
            hasConfirmedInitialState,
@@ -292,7 +275,7 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
            parseRetryToken == nil {
             return
         }
-        let state = Self.readFocusState(at: assertionsPath, now: clock.now())
+        let state = Self.readFocusState(at: assertionsPath, now: now)
         let active: Bool
         var confirmedRead = false
         switch state {
@@ -334,7 +317,11 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
                     }
                 }
             }
-            return
+            // Keep a still-valid assertion through a failed read. After the retry,
+            // an assertion with a known end date can no longer keep Focus active.
+            guard !allowRetry, endDateExpired else { return }
+            scheduleExpiryTimerLocked(for: nil)
+            active = false
         }
 
         let isFirstConfirmedInactive = confirmedRead && !hasConfirmedInitialState && !active

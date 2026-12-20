@@ -281,13 +281,15 @@ public final class AppSessionCoordinator {
     }
 
     public func initializeFocusState() {
-        let initialFocus = focusWatcher.isFocusActive
+        let syncEnabled = settingsStore.load().syncWithMacOSFocus
+        focusWatcher.setSyncEnabled(syncEnabled)
+        focusWatcher.start()
+        let initialFocus = syncEnabled && focusWatcher.isFocusActive
         let updated = settingsStore.update { $0.isMacOSFocusActive = initialFocus }
-        focusWatcher.setSyncEnabled(updated.syncWithMacOSFocus)
         lastFocusActiveLogState = initialFocus
         let effectivePaused = updated.isEffectivelyPaused(at: clock.now(), calendar: calendar.calendar)
         lastEffectivePauseState = effectivePaused
-        if initialFocus && updated.syncWithMacOSFocus {
+        if initialFocus {
             overlayCoordinator.refreshPauseState()
             onRescheduleSnoozeTimer?()
             onStatusIconNeedsUpdate?()
@@ -497,6 +499,14 @@ public final class AppSessionCoordinator {
     }
 
     // MARK: - System Lifecycle Handlers
+
+    public func initializeScreenPresentation(isScreenLocked: Bool) {
+        if isScreenLocked {
+            handleScreenLocked()
+        } else if settingsStore.load().displayMode == .dedicatedBoard {
+            applyEffects([.renderBoard(engine.snapshot)])
+        }
+    }
 
     public func handleScreenLocked() {
         overlayCoordinator.setScreenLocked(true)

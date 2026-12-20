@@ -77,7 +77,7 @@ struct Wave4AdaptersTests {
             )
             let states = LockedArray<Bool>()
             watcher.onFocusStateChanged = { states.append($0) }
-            watcher.startForTesting()
+            watcher.start()
 
             // Directory exists even though Assertions.json is absent -> stay in kqueue mode (NO 30s polling timer)
             #expect(watcher.isUsingKqueueModeForTesting == true)
@@ -102,6 +102,39 @@ struct Wave4AdaptersTests {
             #expect(watcher.isFocusActive == false)
             #expect(states.elements == [false, true, false])
             watcher.stop()
+        }
+    }
+
+    @Test("Focus activation during the first read is observed without polling")
+    func focusActivationDuringStartupRegistration() throws {
+        try withTempDirectory { dir in
+            let assertions = dir.appendingPathComponent("Assertions.json")
+            try Data(#"{"data":[]}"#.utf8).write(to: assertions)
+            let active = Data(#"{"data":[{"storeAssertionRecords":[{}]}]}"#.utf8)
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = FocusModeWatcher(
+                dndDirPath: dir.path, assertionsPath: assertions.path,
+                clock: clock, scheduler: scheduler, callbackQueue: nil
+            )
+            defer { watcher.stop() }
+
+            let states = LockedArray<Bool>()
+            let activated = DispatchSemaphore(value: 0)
+            watcher.onFocusStateChanged = { state in
+                states.append(state)
+                if state {
+                    activated.signal()
+                } else {
+                    // This callback is synchronous with the first read.
+                    do { try active.write(to: assertions, options: .atomic) }
+                    catch { Issue.record(error) }
+                }
+            }
+            watcher.start()
+            #expect(activated.wait(timeout: .now() + 2) == .success)
+            #expect(states.elements == [false, true])
+            #expect(watcher.isFocusActive)
         }
     }
 
