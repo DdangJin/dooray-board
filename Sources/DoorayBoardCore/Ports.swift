@@ -97,7 +97,7 @@ public struct ChannelTransitionRecord: Equatable, Sendable {
 
 public enum ReadSyncEvent: Equatable, Sendable {
     case channelMappingDiscovered(title: String, channelId: String)
-    case channelRead(channelId: String, knownTitles: Set<String>)
+    case channelRead(channelId: String, knownTitles: Set<String>, observedAt: Date)
     case allRead
     case allReadBefore(Date)
     case channelTransition(ChannelTransitionRecord)
@@ -123,7 +123,7 @@ public protocol ThreadReplyWatcherPort: AnyObject {
     func recordUnreadCountIncreased(delta: Int, activeChannelId: String?)
     func recordThreadsOverviewUnreadDecreased()
     func recordOSNotificationDelivered(_ notification: DoorayNotification)
-    func recordChannelRead(channelId: String)
+    func recordChannelRead(channelId: String, at observedAt: Date)
     func recordAllRead(before cutoff: Date)
     func purgeCachesOnMemoryPressure(critical: Bool)
 }
@@ -154,8 +154,13 @@ public protocol ReadSyncWatcherPort: AnyObject {
     func setDisplaySleeping(_ sleeping: Bool)
     func setLowPowerMode(_ enabled: Bool)
     func lookupChannelId(forTitle title: String) -> String?
+    func isTitleMappingAmbiguous(_ title: String) -> Bool
     func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date) -> Bool
     func recordSimulatedRead(channelId: String?)
+}
+
+public extension ReadSyncWatcherPort {
+    func isTitleMappingAmbiguous(_ title: String) -> Bool { false }
 }
 
 public protocol FocusModeWatcherPort: AnyObject {

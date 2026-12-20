@@ -525,13 +525,12 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         }
     }
 
-    public func recordChannelRead(channelId: String) {
+    public func recordChannelRead(channelId: String, at observedAt: Date) {
         watchQueue.async { [weak self] in
             guard let self else { return }
-            let now = self.clock.now()
-            self.lastReadAtByChannel[channelId] = now
+            self.lastReadAtByChannel[channelId] = max(self.lastReadAtByChannel[channelId] ?? observedAt, observedAt)
             if self.lastReadAtByChannel.count > 200 {
-                let staleCutoff = now.addingTimeInterval(-43_200)
+                let staleCutoff = self.clock.now().addingTimeInterval(-43_200)
                 self.lastReadAtByChannel = self.lastReadAtByChannel.filter { $0.value >= staleCutoff }
             }
         }

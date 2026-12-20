@@ -223,6 +223,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         var overviewUnreadDecreaseCalls = 0
         var deliveredOSNotifications: [DoorayNotification] = []
         var readChannelIds: [String] = []
+        var channelReadTimes: [Date] = []
         var allReadCutoffs: [Date] = []
         var sleepingStates: [Bool] = []
         var lowPowerStates: [Bool] = []
@@ -249,8 +250,9 @@ final class AppSessionCoordinatorTests: XCTestCase {
         func recordOSNotificationDelivered(_ notification: DoorayNotification) {
             deliveredOSNotifications.append(notification)
         }
-        func recordChannelRead(channelId: String) {
+        func recordChannelRead(channelId: String, at observedAt: Date) {
             readChannelIds.append(channelId)
+            channelReadTimes.append(observedAt)
         }
         func recordAllRead(before cutoff: Date) {
             allReadCutoffs.append(cutoff)
@@ -2024,7 +2026,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.coordinator.handleReadSyncEvent(.channelTransition(transition))
         h.coordinator.handleReadSyncEvent(.unreadCountIncreased(oldCount: 10, newCount: 11))
         h.coordinator.handleReadSyncEvent(.threadsOverviewUnreadDecreased)
-        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "44830001", knownTitles: []))
+        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "44830001", knownTitles: [], observedAt: h.clock.now()))
         h.coordinator.handleDisplaySleeping()
         h.coordinator.handleDisplayOrSystemWake()
         h.coordinator.handleLowPowerModeChanged(true)
@@ -2052,6 +2054,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.coordinator.handleWatcherEvent(.notifications([osNotif]))
         var resolvedOSNotification = osNotif
         resolvedOSNotification.channelId = "ch-dm"
+        resolvedOSNotification.channelIdInferredFromTitle = true
         XCTAssertEqual(h.threadReplyWatcher.deliveredOSNotifications, [resolvedOSNotification])
 
         let thread = ThreadIdentity(channelId: "44830001", parentChannelId: "32520001", parentRoom: "Monitor Alerts", topic: "메모리 오류")
@@ -2137,6 +2140,28 @@ final class AppSessionCoordinatorTests: XCTestCase {
         watcher.onThreadRead?(thread.channelId, 6, [title], reply6.deliveredDate)
         XCTAssertFalse(h.engine.snapshot.cards.contains(where: { $0.channelId == thread.channelId }))
         XCTAssertTrue(h.readSyncWatcher.recordedSimulatedReads.isEmpty)
+    }
+
+    func testDelayedChannelReadRetainsNewerReplyAndForwardsObservationTime() {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        let observedAt = h.clock.now()
+        func notification(_ id: Int64, offset: TimeInterval) -> DoorayNotification {
+            NotificationClassifier.makeNotification(
+                recId: id, title: "개발팀 | 운영", subtitle: nil, body: "김개발: 답글 \(id)",
+                deliveredDate: observedAt.addingTimeInterval(offset), isTest: false, channelId: "9101",
+                rule: MentionRule()
+            )
+        }
+        let old = notification(601, offset: 0)
+        let newer = notification(602, offset: 3)
+        h.clock.current = observedAt.addingTimeInterval(4)
+        h.coordinator.handleWatcherEvent(.notifications([old, newer]))
+        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "9101", knownTitles: [], observedAt: observedAt))
+
+        XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [newer.id])
+        XCTAssertEqual(h.threadReplyWatcher.readChannelIds, ["9101"])
+        XCTAssertEqual(h.threadReplyWatcher.channelReadTimes, [observedAt])
     }
 
     func testGlobalReadForwardsObservationCutoffInsteadOfConfirmationTime() {
@@ -2631,7 +2656,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.coordinator.recentNotificationMenuItems().map(\.isCurrentlyVisible), recentBefore.map(\.isCurrentlyVisible))
         XCTAssertEqual(h.settings.load(), settingsBefore)
 
-        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "1001", knownTitles: []))
+        h.clock.current = photo.deliveredDate
+        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "1001", knownTitles: [], observedAt: h.clock.now()))
         XCTAssertEqual(h.engine.snapshot.dailyHandledCount, before.dailyHandledCount + 1)
         XCTAssertFalse(try XCTUnwrap(h.coordinator.recentNotificationMenuItems().first { $0.id == read.id }).isCurrentlyVisible)
         h.coordinator.handleWatcherEvent(.notifications([read, second]))
@@ -2764,7 +2790,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertFalse(h.engine.snapshot.isBannerStackHidden)
         h.coordinator.handleWatcherEvent(.notifications([read, unread]))
         h.coordinator.setBannerStackHidden(true)
-        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "2001", knownTitles: []))
+        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "2001", knownTitles: [], observedAt: read.deliveredDate))
         h.coordinator.selectDuration(0)
         let historyBefore = h.engine.snapshot.recentNotifications
 

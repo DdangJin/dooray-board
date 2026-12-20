@@ -353,7 +353,9 @@ grep -F '[memory]' ~/Library/Logs/dooray-board.log | tail -20
 - **첨부 미리보기(WAPI)가 안 붙는 경우**: Dooray Messenger 앱에 로그인되어 있는지, `~/Library/Logs/Dooray Messenger/log.log`에 해당 대화방의 `channelId`가 기록되었는지 확인한 뒤 `--probe-enrich <channelId>`로 점검하세요.
 - **스티커나 사진 대신 문구만 보이는 경우**: 프라이버시 모드와 메신저 로그인 상태를 먼저 확인하세요.
   해당 메시지를 찾지 못하거나 원본을 읽을 수 없는 경우, 파일이 16 MiB 또는 5,000만 화소를 초과하는 경우에는 알림 문구를 유지합니다.
-- **이미 읽은 알림이 늦게 다시 뜨는 경우**: 메신저에서 읽은 직후 1.5초 이내에 늦게 도착한 macOS 알림은 `event=filtered reason=alreadyRead`로 구분합니다.
+- **이미 읽은 알림이 늦게 다시 뜨는 경우**: 메신저 기록의 읽음 시각부터 1.5초 이내에 늦게 도착한 macOS 알림은 `event=filtered reason=alreadyRead`로 구분합니다.
+  기록 확인이 늦어져도 읽은 뒤 새로 도착한 알림까지 지우지는 않습니다.
+- **이름이 같은 대화방이나 글타래**: 제목만으로 대상을 구분할 수 없으면 임의로 연결하거나 읽음으로 처리하지 않습니다.
 
 </details>
 

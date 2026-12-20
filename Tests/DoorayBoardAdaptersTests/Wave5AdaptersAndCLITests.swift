@@ -151,7 +151,7 @@ struct Wave5AdaptersAndCLITests {
             watcher.readIncrementalForTesting(emitEvents: true)
 
             let didEmit333 = events.elements.contains {
-                if case .channelRead(let channelId, _) = $0 { return channelId == "333" }
+                if case .channelRead(let channelId, _, _) = $0 { return channelId == "333" }
                 return false
             }
             #expect(didEmit333)

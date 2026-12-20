@@ -636,12 +636,15 @@ struct Wave4AdaptersTests {
             try fh.write(contentsOf: Data(payload.utf8))
             try fh.close()
 
-            let tZero = clock.now()
+            let timestamp = DateFormatter()
+            timestamp.locale = Locale(identifier: "en_US_POSIX")
+            timestamp.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+            let tZero = try #require(timestamp.date(from: "2026-12-02 10:00:00.003"))
             watcher.readIncrementalForTesting(emitEvents: true)
 
             // Must NOT emit channelRead for AppConstants.doorayThreadsOverviewChannelId on 2 -> 1
             let overviewRead = events.elements.contains {
-                if case .channelRead(let chId, _) = $0 {
+                if case .channelRead(let chId, _, _) = $0 {
                     return chId == AppConstants.doorayThreadsOverviewChannelId
                 }
                 return false

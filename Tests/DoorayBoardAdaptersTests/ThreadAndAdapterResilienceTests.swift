@@ -1175,7 +1175,8 @@ struct ThreadAndAdapterResilienceTests {
         h.setFeed(5, read: 5)
         h.start()
         let readAt = h.clock.now()
-        h.watcher.recordChannelRead(channelId: "9101")
+        h.clock.advance(by: 4)
+        h.watcher.recordChannelRead(channelId: "9101", at: readAt)
         h.setFeed(7, read: 5, entries: [
             h.entry(6, at: readAt.addingTimeInterval(-0.5)),
             h.entry(7, at: readAt.addingTimeInterval(0.5)),

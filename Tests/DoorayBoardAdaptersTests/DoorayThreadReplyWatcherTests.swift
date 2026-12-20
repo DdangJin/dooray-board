@@ -489,7 +489,7 @@ struct DoorayThreadReplyWatcherTests {
 
         // Move away, record channel read, and deliver message within 1.5s grace window -> suppressed
         activeChannel.value = "32520001"
-        watcher.recordChannelRead(channelId: threadId)
+        watcher.recordChannelRead(channelId: threadId, at: clock.now())
         logsFetcher.setPage(
             DoorayChannelLogsPage(
                 entries: [

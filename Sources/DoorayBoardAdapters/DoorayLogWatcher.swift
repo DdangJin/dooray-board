@@ -50,9 +50,29 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     private enum PendingBlock {
-        case tenantData
-        case countStore
+        case tenantData(Date?)
+        case countStore(Date?)
     }
+
+    private enum TitleMapping: Equatable {
+        case unique(String)
+        case ambiguous
+
+        var channelId: String? {
+            if case .unique(let channelId) = self { return channelId }
+            return nil
+        }
+    }
+
+    // Only used on watchQueue, and only for subscribed record headers.
+    private lazy var timestampParser: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        return formatter
+    }()
 
     private let logDirPath: String
     private let logFilePath: String
@@ -110,7 +130,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     private let mapLock = NSLock()
-    private var titleToChannelId: [String: String] = [:]
+    private var titleMappings: [String: TitleMapping] = [:]
     private var normalizedTitleKeys: [String: Set<String>] = [:]
     private var strippedTitleKeys: [String: Set<String>] = [:]
     private var longTitleKeys: Set<String> = []
@@ -252,6 +272,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         kqueueDebounceWorkItem = nil
         mapLock.lock()
         isAwaitingPostReloadChannelSync = false
+        lastViewReloadAt = nil
         zeroObservedAt = nil
         mapLock.unlock()
         cancelPendingAllRead()
@@ -265,7 +286,11 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     public func lookupChannelId(forTitle title: String) -> String? {
         mapLock.lock()
         defer { mapLock.unlock() }
-        return lookupChannelIdLocked(forTitle: title)
+        return titleMappingLocked(for: title)?.channelId
+    }
+
+    public func isTitleMappingAmbiguous(_ title: String) -> Bool {
+        mapLock.withLock { titleMappingLocked(for: title) == .ambiguous }
     }
 
     private func indexTitleKeyLocked(_ title: String) {
@@ -298,61 +323,42 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
     }
 
-    private func bestMatchingKeyLocked(from candidates: [String]) -> String? {
-        candidates.max { lhs, rhs in
-            let lDate = titleLastSeenAt[lhs] ?? Date.distantPast
-            let rDate = titleLastSeenAt[rhs] ?? Date.distantPast
-            if lDate != rDate { return lDate < rDate }
-            return lhs.utf16.count < rhs.utf16.count
+    private func combinedMappingLocked(for candidates: some Sequence<String>) -> TitleMapping? {
+        var result: TitleMapping?
+        for key in candidates {
+            guard let candidate = titleMappings[key] else { continue }
+            if candidate == .ambiguous || (result != nil && candidate != result) { return .ambiguous }
+            result = candidate
         }
+        return result
     }
 
-    private func lookupChannelIdLocked(forTitle title: String) -> String? {
-        if let exact = titleToChannelId[title] {
-            return exact
-        }
+    private func titleMappingLocked(for title: String) -> TitleMapping? {
         let normTitle = ChannelTitleMatcher.comparisonKey(title)
         guard !normTitle.isEmpty else { return nil }
-        if let exactNormKeys = normalizedTitleKeys[normTitle], !exactNormKeys.isEmpty,
-           let best = bestMatchingKeyLocked(from: Array(exactNormKeys)) {
-            return titleToChannelId[best]
+        let info = ChannelTitleMatcher.stripTenantInfo(from: normTitle)
+        if info.hadPrefix, let exactKeys = normalizedTitleKeys[normTitle] {
+            return combinedMappingLocked(for: exactKeys)
+        }
+        if let candidates = strippedTitleKeys[info.stripped],
+           let mapping = combinedMappingLocked(for: candidates.lazy.filter({
+               !info.hadPrefix || !ChannelTitleMatcher.stripTenantInfo(
+                   from: ChannelTitleMatcher.comparisonKey($0)
+               ).hadPrefix
+           })) {
+            return mapping
         }
 
-        let titleInfo = ChannelTitleMatcher.stripTenantInfo(from: normTitle)
-        if !titleInfo.stripped.isEmpty, let strippedCandidates = strippedTitleKeys[titleInfo.stripped] {
-            let compatible = strippedCandidates.filter { key in
-                let keyNorm = ChannelTitleMatcher.comparisonKey(key)
-                if keyNorm == normTitle { return true }
-                let keyInfo = ChannelTitleMatcher.stripTenantInfo(from: keyNorm)
-                return !(titleInfo.hadPrefix && keyInfo.hadPrefix)
-            }
-            if let best = bestMatchingKeyLocked(from: Array(compatible)) {
-                return titleToChannelId[best]
-            }
+        let length = title.utf16.count
+        if length > 120 {
+            return combinedMappingLocked(for: titleMappings.keys.lazy.filter {
+                ChannelTitleMatcher.titlesMatch(title, $0)
+            })
         }
-
-        if title.utf16.count >= 80, !longTitleKeys.isEmpty {
-            let candidateDict = longTitleKeys.reduce(into: [String: String]()) { dict, key in
-                if let val = titleToChannelId[key] { dict[key] = val }
-            }
-            if !candidateDict.isEmpty,
-               let match = ChannelTitleMatcher.lookupChannelId(
-                   forTitle: title,
-                   in: candidateDict,
-                   lastSeenAt: titleLastSeenAt
-               ) {
-                return match
-            }
-        }
-        if title.utf16.count > 120 {
-            let longEnoughKeys = titleToChannelId.filter { $0.key.utf16.count >= 80 }
-            if !longEnoughKeys.isEmpty {
-                return ChannelTitleMatcher.lookupChannelId(
-                    forTitle: title,
-                    in: longEnoughKeys,
-                    lastSeenAt: titleLastSeenAt
-                )
-            }
+        if length >= 80 {
+            return combinedMappingLocked(for: longTitleKeys.lazy.filter {
+                ChannelTitleMatcher.titlesMatch(title, $0)
+            })
         }
         return nil
     }
@@ -360,7 +366,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     public func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date) -> Bool {
         mapLock.lock()
         let allRead = lastAllReadAt
-        let resolvedChId = (channelId?.isEmpty == false) ? channelId : lookupChannelIdLocked(forTitle: title)
+        let resolvedChId = (channelId?.isEmpty == false) ? channelId : titleMappingLocked(for: title)?.channelId
         let channelRead = resolvedChId.flatMap { lastReadAtByChannel[$0] }
         mapLock.unlock()
 
@@ -401,11 +407,15 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private func titlesForChannel(_ channelId: String) -> Set<String> {
         mapLock.lock()
         defer { mapLock.unlock() }
-        return channelIdToTitles[channelId] ?? []
+        return uniqueTitlesForChannelLocked(channelId)
+    }
+
+    private func uniqueTitlesForChannelLocked(_ channelId: String) -> Set<String> {
+        (channelIdToTitles[channelId] ?? []).filter { titleMappingLocked(for: $0) == .unique(channelId) }
     }
 
     private func bestTitleForChannelLocked(_ channelId: String) -> String? {
-        guard let titles = channelIdToTitles[channelId], !titles.isEmpty else { return nil }
+        let titles = uniqueTitlesForChannelLocked(channelId)
         return titles.max { lhs, rhs in
             let lDate = titleLastSeenAt[lhs] ?? Date.distantPast
             let rDate = titleLastSeenAt[rhs] ?? Date.distantPast
@@ -415,8 +425,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     private func pruneMappingsLocked(highWater: Int = 550, targetLimit: Int = 450) {
-        guard titleToChannelId.count > highWater else { return }
-        let sortedOldestFirst = titleToChannelId.keys.sorted { lhs, rhs in
+        guard titleMappings.count > highWater else { return }
+        let sortedOldestFirst = titleMappings.keys.sorted { lhs, rhs in
             if lhs == "Dooray! News" { return false }
             if rhs == "Dooray! News" { return true }
             let lDate = titleLastSeenAt[lhs] ?? Date.distantPast
@@ -424,9 +434,9 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             if lDate != rDate { return lDate < rDate }
             return lhs < rhs
         }
-        let excess = max(0, titleToChannelId.count - targetLimit)
+        let excess = max(0, titleMappings.count - targetLimit)
         for key in sortedOldestFirst.prefix(excess) {
-            if let chId = titleToChannelId.removeValue(forKey: key) {
+            if let chId = titleMappings.removeValue(forKey: key)?.channelId {
                 channelIdToTitles[chId]?.remove(key)
                 if channelIdToTitles[chId]?.isEmpty == true {
                     channelIdToTitles.removeValue(forKey: chId)
@@ -437,30 +447,27 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
     }
 
-    private func recordMapping(title: String, channelId: String, persist: Bool, pruneNow: Bool = true) {
+    private func recordMapping(title: String, channelId: String, persist: Bool) {
         let now = clock.now()
         mapLock.lock()
-        let prev = titleToChannelId[title]
-        let changed = (prev != channelId)
-        if let prev, prev != channelId {
-            channelIdToTitles[prev]?.remove(title)
-            if channelIdToTitles[prev]?.isEmpty == true {
-                channelIdToTitles.removeValue(forKey: prev)
+        defer { mapLock.unlock() }
+        let previous = titleMappings[title]
+        let incoming = TitleMapping.unique(channelId)
+        if previous == nil {
+            titleMappings[title] = incoming
+            channelIdToTitles[channelId, default: []].insert(title)
+            indexTitleKeyLocked(title)
+        } else if let oldId = previous?.channelId, oldId != channelId {
+            titleMappings[title] = .ambiguous
+            channelIdToTitles[oldId]?.remove(title)
+            if channelIdToTitles[oldId]?.isEmpty == true {
+                channelIdToTitles.removeValue(forKey: oldId)
             }
         }
-        titleToChannelId[title] = channelId
-        channelIdToTitles[channelId, default: []].insert(title)
         titleLastSeenAt[title] = now
-        if prev == nil {
-            indexTitleKeyLocked(title)
-        }
-        if pruneNow {
-            pruneMappingsLocked(highWater: 500, targetLimit: 500)
-        }
-        if persist && changed {
+        if persist && titleMappings[title] != previous {
             hasPendingMappingPersist = true
         }
-        mapLock.unlock()
     }
 
     private func scheduleMappingPersistLocked() {
@@ -487,7 +494,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         mapLock.lock()
         let needsPersist = hasPendingMappingPersist
         hasPendingMappingPersist = false
-        let snapshot = needsPersist ? titleToChannelId : nil
+        let snapshot = needsPersist ? titleMappings.compactMapValues(\.channelId) : nil
         mapLock.unlock()
         if let snapshot {
             settingsStore?.update { $0.cachedTitleToChannelId = snapshot }
@@ -509,12 +516,11 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         token?.cancel()
     }
 
-    private func scheduleAllReadConfirmation() {
+    private func scheduleAllReadConfirmation(observedAt: Date) {
         cancelPendingAllRead()
-        let now = clock.now()
         mapLock.lock()
-        let inReloadWindow = lastViewReloadAt.map { now.timeIntervalSince($0) <= reloadGuardWindow } ?? false
-        zeroObservedAt = now
+        let inReloadWindow = isInReloadWindow(at: observedAt)
+        zeroObservedAt = observedAt
         mapLock.unlock()
         let delay = inReloadWindow ? max(allReadConfirmDelay, reloadAllReadConfirmDelay) : allReadConfirmDelay
 
@@ -545,12 +551,11 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
     }
 
-    private func recordChannelReadTime(_ channelId: String) {
-        let now = clock.now()
+    private func recordChannelReadTime(_ channelId: String, at observedAt: Date) {
         mapLock.lock()
-        lastReadAtByChannel[channelId] = now
+        lastReadAtByChannel[channelId] = max(lastReadAtByChannel[channelId] ?? observedAt, observedAt)
         if lastReadAtByChannel.count > 200 {
-            let staleCutoff = now.addingTimeInterval(-43200)
+            let staleCutoff = clock.now().addingTimeInterval(-43200)
             lastReadAtByChannel = lastReadAtByChannel.filter { $0.value >= staleCutoff }
         }
         mapLock.unlock()
@@ -574,13 +579,16 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         mapLock.lock()
         recentSeedTransitions.removeAll()
         recentThreadCandidates.removeAll(keepingCapacity: true)
+        lastViewReloadAt = nil
+        isAwaitingPostReloadChannelSync = false
         mapLock.unlock()
 
         // 1. Seed from persisted SettingsStore cache
-        if let cached = settingsStore?.load().cachedTitleToChannelId, !cached.isEmpty {
+        let cached = settingsStore?.load().cachedTitleToChannelId ?? [:]
+        if !cached.isEmpty {
             mapLock.lock()
-            for (t, ch) in cached {
-                titleToChannelId[t] = ch
+            for (t, ch) in cached where titleMappings[t] == nil {
+                titleMappings[t] = .unique(ch)
                 channelIdToTitles[ch, default: []].insert(t)
                 titleLastSeenAt[t] = Date.distantPast
                 indexTitleKeyLocked(t)
@@ -609,8 +617,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
 
         mapLock.lock()
         pruneMappingsLocked(highWater: 500, targetLimit: 500)
-        let snapshot = titleToChannelId
-        let titleCount = snapshot.count
+        let snapshot = titleMappings.compactMapValues(\.channelId)
+        let titleCount = titleMappings.count
         let activeSnapshot = currentActiveChannelId
         let unreadCount = currentUnreadCount
         let seededTransitions = recentSeedTransitions
@@ -618,7 +626,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         mapLock.unlock()
         if !recentThreadCandidates.isEmpty { onThreadCandidates?(recentThreadCandidates) }
 
-        if !snapshot.isEmpty {
+        if snapshot != cached {
             settingsStore?.update { $0.cachedTitleToChannelId = snapshot }
         }
         if let seededHandler, !seededTransitions.isEmpty {
@@ -681,9 +689,14 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         let maxRotatedSeedBytes: UInt64 = 8 * 1024 * 1024
         let fdStat = StatSnapshot.capture(fileDescriptor: fh.fileDescriptor)
         if fdStat.exists, UInt64(max(0, fdStat.size)) > maxRotatedSeedBytes {
-            try? fh.seek(toOffset: UInt64(fdStat.size) - maxRotatedSeedBytes)
-            // The first line after a mid-file seek may be a suffix.
-            records.discardingUntilNewline = true
+            do {
+                try fh.seek(toOffset: UInt64(fdStat.size) - maxRotatedSeedBytes - 1)
+                // Inspect the preceding byte without discarding a complete record.
+                guard let preceding = try fh.read(upToCount: 1)?.first else { return }
+                records.discardingUntilNewline = preceding != 0x0A
+            } catch {
+                return
+            }
         }
         while true {
             let chunk = (try? fh.read(upToCount: Self.logReadChunkSize)) ?? Data()
@@ -737,7 +750,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
     }
 
-    private func shouldDecodeLineData(_ lineData: Data, emitEvents: Bool) -> Bool {
+    private func shouldDecodeLineData(_ lineData: Data) -> Bool {
         if isSeedingRotatedFile {
             return lineData.range(of: Self.markerNotiBytes) != nil
         }
@@ -747,7 +760,6 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             || lineData.range(of: Self.markerNotiBytes) != nil {
             return true
         }
-        guard emitEvents else { return false }
         return lineData.range(of: Self.markerDeepLinkBytes) != nil
             || lineData.range(of: Self.markerViewUrlBytes) != nil
             || lineData.range(of: Self.markerViewActionBytes) != nil
@@ -864,7 +876,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             if pendingBlock != nil { skipPendingBlockLine() }
             return
         }
-        if shouldDecodeLineData(data, emitEvents: emitEvents) {
+        if shouldDecodeLineData(data) {
             processLine(String(decoding: data, as: UTF8.self), emitEvents: emitEvents)
         }
     }
@@ -874,6 +886,19 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         if pendingBlockRemainingLines <= 0 {
             resetPendingBlock()
         }
+    }
+
+    private func logTimestamp(in line: String) -> Date? {
+        guard line.first == "[", let end = line.firstIndex(of: "]") else { return nil }
+        let field = line[line.index(after: line.startIndex)..<end]
+        guard field.utf8.count == 23 else { return nil }
+        return timestampParser.date(from: String(field))
+    }
+
+    // Called with mapLock held. A later record must not treat a future marker as its cause.
+    private func isInReloadWindow(at date: Date) -> Bool {
+        guard let lastViewReloadAt else { return false }
+        return (0...reloadGuardWindow).contains(date.timeIntervalSince(lastViewReloadAt))
     }
 
     private func processLine(_ rawLine: String, emitEvents: Bool) {
@@ -887,28 +912,29 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             skipPendingBlockLine()
         }
 
-        if emitEvents && (
+        if !isSeedingRotatedFile && (
             line.contains("DEEP LINK ::")
                 || line.contains("ViewUrlStore.data :: Set")
                 || line.contains("ViewAction :: URL 이동 완료")
                 || line.contains("View 로드 에러")
                 || line.contains("WebContentsView URL 로드 에러")
         ) {
-            let now = clock.now()
-            mapLock.lock()
-            lastViewReloadAt = now
-            isAwaitingPostReloadChannelSync = true
-            mapLock.unlock()
+            if let timestamp = logTimestamp(in: line) ?? (emitEvents ? clock.now() : nil) {
+                mapLock.lock()
+                lastViewReloadAt = timestamp
+                isAwaitingPostReloadChannelSync = true
+                mapLock.unlock()
+            }
         }
 
         if line.contains("TenantDataStore.data :: Set") {
-            pendingBlock = .tenantData
+            pendingBlock = .tenantData(logTimestamp(in: line))
             pendingBlockRemainingLines = 3
             return
         }
 
         if line.contains("CountStore.data :: Set") {
-            pendingBlock = .countStore
+            pendingBlock = .countStore(logTimestamp(in: line))
             pendingBlockRemainingLines = 3
             return
         }
@@ -918,16 +944,16 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             let jsonSlice = String(line[jsonStart...])
             guard let jsonData = jsonSlice.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
-                  let channelId = obj["channelId"] as? String, !channelId.isEmpty,
+                  let channelId = obj["channelId"] as? String, DoorayDeepLinkResolver.isStrictAsciiDigits(channelId),
                   let rawTitle = obj["title"] as? String else {
                 return
             }
             let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !title.isEmpty else { return }
 
-            recordMapping(title: title, channelId: channelId, persist: emitEvents, pruneNow: false)
+            recordMapping(title: title, channelId: channelId, persist: emitEvents)
             // The title is only a discovery hint. A detail response must confirm the channel type.
-            if title.contains(" | "), DoorayDeepLinkResolver.isStrictAsciiDigits(channelId) {
+            if title.contains(" | ") {
                 if emitEvents {
                     onThreadCandidates?([channelId])
                 } else {
@@ -949,7 +975,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         let rhsRaw = String(line[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
 
         switch block {
-        case .tenantData:
+        case .tenantData(let timestamp):
             let lhsUnquoted = lhsRaw.trimmingCharacters(in: Self.quoteTrimChars)
             let unquoted = rhsRaw.trimmingCharacters(in: Self.quoteTrimChars)
             if DoorayDeepLinkResolver.isStrictAsciiDigits(unquoted) {
@@ -958,7 +984,12 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 if unquoted != lhsUnquoted {
                     mapLock.lock()
                     let fromTitle = fromChannelId.flatMap { bestTitleForChannelLocked($0) }
-                    let toKnownTitles = channelIdToTitles[unquoted] ?? []
+                    let toKnownTitles = uniqueTitlesForChannelLocked(unquoted)
+                    let observedAt = timestamp ?? clock.now()
+                    let isRoom = unquoted != AppConstants.doorayThreadsOverviewChannelId
+                    let awaitingHydration = isRoom && isAwaitingPostReloadChannelSync
+                        && isInReloadWindow(at: observedAt)
+                    if isRoom { isAwaitingPostReloadChannelSync = false }
                     let transition = ChannelTransitionRecord(
                         fromChannelId: fromChannelId,
                         toChannelId: unquoted,
@@ -975,20 +1006,13 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
 
                     if emitEvents {
                         emit(.channelTransition(transition))
-                        if unquoted != AppConstants.doorayThreadsOverviewChannelId {
-                            let now = clock.now()
-                            mapLock.lock()
-                            let inReloadWindow = lastViewReloadAt.map { now.timeIntervalSince($0) <= reloadGuardWindow } ?? false
-                            let awaitingHydration = isAwaitingPostReloadChannelSync && inReloadWindow
-                            isAwaitingPostReloadChannelSync = false
-                            mapLock.unlock()
-
+                        if isRoom {
                             if awaitingHydration {
                                 logger?.log("dooray-log", "channelHydrated", level: .debug)
                             } else {
-                                recordChannelReadTime(unquoted)
+                                recordChannelReadTime(unquoted, at: observedAt)
                                 logger?.log("dooray-log", "channelOpened", level: .debug)
-                                emit(.channelRead(channelId: unquoted, knownTitles: toKnownTitles))
+                                emit(.channelRead(channelId: unquoted, knownTitles: toKnownTitles, observedAt: observedAt))
                             }
                         }
                     }
@@ -1001,7 +1025,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             }
             return false
 
-        case .countStore:
+        case .countStore(let timestamp):
             guard let oldCount = Int(lhsRaw), let newCount = Int(rhsRaw) else {
                 return false
             }
@@ -1023,18 +1047,19 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                         ])
                         emit(.threadsOverviewUnreadDecreased)
                     } else {
-                        recordChannelReadTime(active)
+                        let observedAt = timestamp ?? clock.now()
+                        recordChannelReadTime(active, at: observedAt)
                         let titles = titlesForChannel(active)
                         logger?.log("dooray-log", "unreadDecreased", level: .debug, fields: [
                             "previousCount": .number(oldCount), "count": .number(newCount), "view": "channel",
                         ])
-                        emit(.channelRead(channelId: active, knownTitles: titles))
+                        emit(.channelRead(channelId: active, knownTitles: titles, observedAt: observedAt))
                     }
                 } else if emitEvents && newCount > oldCount {
                     emit(.unreadCountIncreased(oldCount: oldCount, newCount: newCount))
                 }
             } else if emitEvents && newCount == 0 && oldCount > 0 {
-                scheduleAllReadConfirmation()
+                scheduleAllReadConfirmation(observedAt: timestamp ?? clock.now())
             }
             return true
         }

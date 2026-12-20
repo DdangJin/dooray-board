@@ -72,6 +72,7 @@ extension BoardEngine {
                 _snapshot.cards[cardIdx].channelId = resolved
                 for j in _snapshot.cards[cardIdx].messages.indices where _snapshot.cards[cardIdx].messages[j].channelId == nil {
                     _snapshot.cards[cardIdx].messages[j].channelId = resolved
+                    _snapshot.cards[cardIdx].messages[j].channelIdInferredFromTitle = true
                 }
                 mergeCardsWithSameChannelIdLocked(to: &preEffects)
                 sortAndCapCardsLocked(effects: &preEffects)
@@ -101,10 +102,8 @@ extension BoardEngine {
         let memberId: String?
         if let configured = settings.doorayMemberId, !configured.isEmpty {
             memberId = configured
-        } else if let liveMember = readSyncWatcher?.lookupChannelId(forTitle: "Dooray! News") {
-            memberId = liveMember
         } else {
-            memberId = ChannelTitleMatcher.lookupChannelId(forTitle: "Dooray! News", in: settings.cachedTitleToChannelId)
+            memberId = lookupChannelIdForTitleLocked("Dooray! News", settings: settings)
         }
 
         return ActivationContext(
@@ -210,10 +209,8 @@ extension BoardEngine {
             let memberId: String?
             if let configured = settings.doorayMemberId, !configured.isEmpty {
                 memberId = configured
-            } else if let liveMember = readSyncWatcher?.lookupChannelId(forTitle: "Dooray! News") {
-                memberId = liveMember
             } else {
-                memberId = ChannelTitleMatcher.lookupChannelId(forTitle: "Dooray! News", in: settings.cachedTitleToChannelId)
+                memberId = lookupChannelIdForTitleLocked("Dooray! News", settings: settings)
             }
             let context = ActivationContext(
                 cardTitle: recent.title,

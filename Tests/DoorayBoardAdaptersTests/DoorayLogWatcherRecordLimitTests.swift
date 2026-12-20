@@ -80,6 +80,29 @@ struct DoorayLogWatcherRecordLimitTests {
         }
     }
 
+    @Test("Rotated seed reads the first complete record in the 8 MiB window but not a suffix",
+          arguments: [true, false])
+    func rotatedSeedKeepsRecordAtWindowBoundary(onRecordBoundary: Bool) throws {
+        try withTempDirectory { dir in
+            let current = dir.appendingPathComponent("log.log")
+            let rotated = dir.appendingPathComponent("2026-12-01.log")
+            let prefix = Data((onRecordBoundary ? "prefix\n" : "prefix ").utf8)
+            var contents = prefix
+            contents.append(mapping("Window start", "94008"))
+            contents.append(mapping("Next record", "94009"))
+            try contents.write(to: rotated)
+            let handle = try FileHandle(forWritingTo: rotated)
+            try handle.truncate(atOffset: UInt64(prefix.count + 8 * 1024 * 1024))
+            try handle.close()
+            try Data().write(to: current)
+
+            let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: current.path, callbackQueue: nil)
+            watcher.seedForTesting()
+            #expect(watcher.lookupChannelId(forTitle: "Next record") == "94009")
+            #expect(watcher.lookupChannelId(forTitle: "Window start") == (onRecordBoundary ? "94008" : nil))
+        }
+    }
+
     @Test("A new file starts at a record boundary even if the old file overflowed", arguments: [false, true])
     func resetsDiscardOnFileChange(replaceInode: Bool) throws {
         try withTempDirectory { dir in

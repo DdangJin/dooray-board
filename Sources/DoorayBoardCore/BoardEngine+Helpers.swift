@@ -23,8 +23,10 @@ extension BoardEngine {
 
     func resolveChannelIdIfMissingLocked(_ notification: DoorayNotification, settings: SettingsSnapshot) -> DoorayNotification {
         var copy = notification
-        if copy.channelId == nil {
-            copy.channelId = lookupChannelIdForTitleLocked(copy.title, settings: settings)
+        if copy.channelId == nil, copy.thread == nil,
+           let id = lookupChannelIdForTitleLocked(copy.title, settings: settings) {
+            copy.channelId = id
+            copy.channelIdInferredFromTitle = true
         }
         if !copy.isTest, let id = copy.channelId, let thread = confirmedThreads[id], copy.thread != thread {
             if let issue = copy.confirmThread(thread) {
@@ -36,8 +38,19 @@ extension BoardEngine {
     }
 
     func lookupChannelIdForTitleLocked(_ title: String, settings: SettingsSnapshot) -> String? {
-        readSyncWatcher?.lookupChannelId(forTitle: title)
-            ?? ChannelTitleMatcher.lookupChannelId(forTitle: title, in: settings.cachedTitleToChannelId)
+        if let id = readSyncWatcher?.lookupChannelId(forTitle: title) { return id }
+        guard readSyncWatcher?.isTitleMappingAmbiguous(title) != true else { return nil }
+        return ChannelTitleMatcher.lookupChannelId(forTitle: title, in: settings.cachedTitleToChannelId)
+    }
+
+    func matchesChannelMappingLocked(_ title: String, channelId: String, knownTitles: Set<String>) -> Bool {
+        guard knownTitles.contains(where: { ChannelTitleMatcher.titlesMatch(title, $0) }) else { return false }
+        return allowsChannelMappingLocked(title, channelId: channelId)
+    }
+
+    func allowsChannelMappingLocked(_ title: String, channelId: String) -> Bool {
+        if let mappedID = readSyncWatcher?.lookupChannelId(forTitle: title) { return mappedID == channelId }
+        return readSyncWatcher?.isTitleMappingAmbiguous(title) != true
     }
 
     func canQueueForMentionPromotionLocked(_ item: DoorayNotification, settings: SettingsSnapshot) -> Bool {
@@ -684,7 +697,16 @@ extension BoardEngine {
     }
 
     func findCardIndexLocked(_ item: DoorayNotification) -> Int? {
-        _snapshot.cards.firstIndex { $0.isSameConversation(as: item) }
+        _snapshot.cards.firstIndex { matchesCardConversationLocked($0, item: item) }
+    }
+
+    private func matchesCardConversationLocked(_ card: ChannelCard, item: DoorayNotification) -> Bool {
+        if let latest = card.messages.first,
+           (latest.channelId == nil) != (item.channelId == nil),
+           readSyncWatcher?.isTitleMappingAmbiguous(latest.channelId == nil ? latest.title : item.title) == true {
+            return false
+        }
+        return card.isSameConversation(as: item)
     }
 
     func upsertBoardNotificationLocked(
@@ -741,6 +763,7 @@ extension BoardEngine {
                 _snapshot.cards[existingIdx].channelId = chId
                 for j in _snapshot.cards[existingIdx].messages.indices where _snapshot.cards[existingIdx].messages[j].channelId == nil {
                     _snapshot.cards[existingIdx].messages[j].channelId = chId
+                    _snapshot.cards[existingIdx].messages[j].channelIdInferredFromTitle = true
                 }
             }
             _snapshot.cards[existingIdx].isVIP = isVIP
@@ -897,6 +920,7 @@ extension BoardEngine {
             } else {
                 if msg.channelId == nil, let chId = target.channelId, !chId.isEmpty {
                     msg.channelId = chId
+                    msg.channelIdInferredFromTitle = true
                 }
                 target.messages.append(msg)
             }
@@ -908,6 +932,7 @@ extension BoardEngine {
             target.channelId = chId
             for j in target.messages.indices where target.messages[j].channelId == nil {
                 target.messages[j].channelId = chId
+                target.messages[j].channelIdInferredFromTitle = true
             }
         }
         if updateTitleFromLatest, let newestTitle = target.messages.first?.title {
@@ -1026,13 +1051,7 @@ extension BoardEngine {
         var merged: [ChannelCard] = []
         for card in _snapshot.cards {
             if let message = card.messages.first,
-               let existingIdx = merged.firstIndex(where: { existing in
-                   if let lhs = existing.thread?.channelId ?? existing.channelId,
-                      let rhs = card.thread?.channelId ?? card.channelId {
-                       return lhs == rhs && existing.containsOnlyTest == card.containsOnlyTest
-                   }
-                   return existing.isSameConversation(as: message)
-               }) {
+               let existingIdx = merged.firstIndex(where: { matchesCardConversationLocked($0, item: message) }) {
                 cancelInFlightSummaryIfNeededLocked(for: merged[existingIdx], to: &effects)
                 cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
                 mergeCardData(into: &merged[existingIdx], from: card, updateTitleFromLatest: true)

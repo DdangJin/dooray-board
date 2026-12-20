@@ -409,13 +409,18 @@ public final class AppSessionCoordinator {
             if let threadReplyWatcher {
                 let recent = engine.snapshot.recentNotifications
                 for var item in items {
-                    if item.channelId == nil {
-                        item.channelId = doorayLogWatcher.lookupChannelId(forTitle: item.title)
+                    if item.channelId == nil, let id = doorayLogWatcher.lookupChannelId(forTitle: item.title) {
+                        item.channelId = id
+                        item.channelIdInferredFromTitle = true
                     }
                     // A server-first delivery has already consumed this OS sample.
                     if item.recId > 0, let merged = recent.first(where: { $0.hasSameOSRecord(as: item) }) {
                         item.channelSeq = merged.channelSeq
                         item.channelLogId = merged.channelLogId
+                        if item.channelSeq != nil || item.channelLogId != nil {
+                            item.channelId = merged.channelId
+                            item.channelIdInferredFromTitle = merged.channelIdInferredFromTitle
+                        }
                     }
                     threadReplyWatcher.recordOSNotificationDelivered(item)
                 }
@@ -427,9 +432,12 @@ public final class AppSessionCoordinator {
         switch event {
         case .channelMappingDiscovered(let title, let channelId):
             applyNotificationEffects { engine.backfillChannelId(title: title, channelId: channelId).effects }
-        case .channelRead(let channelId, let knownTitles):
-            threadReplyWatcher?.recordChannelRead(channelId: channelId)
-            applyEffects(engine.markChannelRead(channelId: channelId, knownTitles: knownTitles))
+        case .channelRead(let channelId, let knownTitles, let observedAt):
+            threadReplyWatcher?.recordChannelRead(channelId: channelId, at: observedAt)
+            applyEffects(engine.markChannelRead(
+                channelId: channelId, knownTitles: knownTitles,
+                before: observedAt.addingTimeInterval(AppConstants.readSuppressionWindowSeconds)
+            ))
         case .allRead:
             threadReplyWatcher?.recordAllRead(before: clock.now())
             applyEffects(engine.markAllRead(includeTest: false))
@@ -1488,8 +1496,8 @@ public final class AppSessionCoordinator {
         } else if let channelId, !channelId.isEmpty {
             logger?.log("cli", "simulateReadReceived", fields: ["scope": "channel"])
             doorayLogWatcher.recordSimulatedRead(channelId: channelId)
-            threadReplyWatcher?.recordChannelRead(channelId: channelId)
-            applyEffects(engine.markChannelRead(channelId: channelId, knownTitles: []))
+            threadReplyWatcher?.recordChannelRead(channelId: channelId, at: clock.now())
+            applyEffects(engine.markChannelRead(channelId: channelId, knownTitles: [], before: nil))
         }
     }
 

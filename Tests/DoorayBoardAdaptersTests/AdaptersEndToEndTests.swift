@@ -98,6 +98,143 @@ struct AdaptersEndToEndTests {
         #expect(engine.visibleCount == 1)
     }
 
+    @Test(arguments: [false, true])
+    func sameTitleThreadsRetainUnreadReplyAfterOtherThreadRead(explicitOSIDs: Bool) throws {
+        try withTempDirectory { dir in
+            let title = "개발 | 동일 주제"
+            let path = dir.appendingPathComponent("log.log").path
+            try """
+            [info] 노티 :: {"channelId":"201","title":"개발 | 동일 주제"}
+            [info] 노티 :: {"channelId":"202","title":"개발 | 동일 주제"}
+
+            """.write(toFile: path, atomically: true, encoding: .utf8)
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: path,
+                                           clock: clock, scheduler: scheduler, callbackQueue: nil)
+            watcher.seedForTesting()
+            #expect(watcher.lookupChannelId(forTitle: title) == nil)
+            let store = InMemorySettingsStore(initial: SettingsSnapshot(
+                displayMode: .dedicatedBoard, cachedTitleToChannelId: [title: "202"]
+            ))
+            let engine = BoardEngine(clock: clock, calendar: FakeCalendar(), settingsStore: store,
+                                     scheduler: scheduler, readSyncWatcher: watcher)
+
+            let threads = ["201", "202"].map { ThreadIdentity(channelId: $0, parentRoom: "개발", topic: "동일 주제") }
+            _ = engine.confirmThreads(threads)
+            let alerts = threads.enumerated().map { index, thread in
+                DoorayNotification(recId: Int64(index + 1), title: title, subtitle: nil, body: "답글 \(index + 1)",
+                                  sender: "작성자", deliveredDate: clock.now(), isTest: false,
+                                  channelId: explicitOSIDs ? thread.channelId : nil)
+            }
+            _ = engine.showBatch(alerts)
+            for (index, alert) in alerts.enumerated() {
+                let thread = threads[index]
+                _ = engine.show(DoorayNotification(
+                    recId: 0, title: title, subtitle: nil, body: alert.body, sender: alert.sender,
+                    deliveredDate: alert.deliveredDate, isTest: false, channelId: thread.channelId,
+                    thread: thread, channelLogId: "log-\(index + 1)", channelSeq: 1
+                ))
+            }
+
+            let beforeRead = engine.snapshot.cards.flatMap(\.messages)
+            #expect(beforeRead.count == 2, "\(beforeRead.map { "\($0.cleanBody):\($0.channelId ?? "nil")" })")
+            _ = engine.markChannelRead(channelId: "202", knownTitles: [title])
+            let unread = engine.snapshot.cards.flatMap(\.messages)
+            #expect(unread.map(\.id) == [alerts[0].id], "\(unread.map { "\($0.cleanBody):\($0.channelId ?? "nil") recId=\($0.recId)" })")
+            #expect(unread.map(\.channelId) == ["201"])
+        }
+    }
+
+    @Test
+    func newlyAmbiguousTitleDoesNotRetainAnEarlierInferredChannel() throws {
+        try withTempDirectory { dir in
+            let path = dir.appendingPathComponent("log.log").path
+            let title = "Team | Topic"
+            try Data("[info] 노티 :: {\"channelId\":\"201\",\"title\":\"Team | Topic\"}\n".utf8)
+                .write(to: URL(fileURLWithPath: path))
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: path,
+                                           clock: clock, scheduler: scheduler, callbackQueue: nil)
+            watcher.seedForTesting()
+            let engine = BoardEngine(clock: clock, calendar: FakeCalendar(),
+                                     settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(displayMode: .dedicatedBoard)),
+                                     scheduler: scheduler, readSyncWatcher: watcher)
+            let threads = ["201", "202"].map { ThreadIdentity(channelId: $0, parentRoom: "Team", topic: "Topic") }
+            _ = engine.confirmThreads(threads)
+            let inferred = DoorayNotification(recId: 1, title: title, subtitle: nil, body: "Reply for channel B",
+                                              sender: "Author", deliveredDate: clock.now(), isTest: false)
+            let explicit = DoorayNotification(recId: 2, title: title, subtitle: nil, body: "Reply for channel A",
+                                              sender: "Author", deliveredDate: clock.now(), isTest: false, channelId: "201")
+            _ = engine.showBatch([inferred, explicit])
+            #expect(engine.snapshot.cards.flatMap(\.messages).allSatisfy { $0.channelId == "201" })
+            watcher.onEvent = { event in
+                if case .channelMappingDiscovered(let title, let channelId) = event {
+                    _ = engine.backfillChannelId(title: title, channelId: channelId)
+                }
+            }
+
+            let handle = try #require(FileHandle(forWritingAtPath: path))
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            try handle.write(contentsOf: Data("[info] 노티 :: {\"channelId\":\"202\",\"title\":\"Team | Topic\"}\n".utf8))
+            watcher.readIncrementalForTesting()
+            _ = engine.markChannelRead(channelId: "201", knownTitles: [title])
+            #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == [inferred.id])
+
+            _ = engine.show(DoorayNotification(
+                recId: 0, title: title, subtitle: nil, body: inferred.body, sender: inferred.sender,
+                deliveredDate: clock.now(), isTest: false, channelId: "202", thread: threads[1],
+                channelLogId: "reply-b", channelSeq: 1
+            ))
+            let unread = engine.snapshot.cards.flatMap(\.messages)
+            #expect(unread.map(\.id) == [inferred.id])
+            #expect(unread.map(\.channelId) == ["202"])
+        }
+    }
+
+    @Test
+    func ambiguousNormalizedTitleDoesNotDismissUnidentifiedNotification() throws {
+        try withTempDirectory { dir in
+            let path = dir.appendingPathComponent("log.log").path
+            try """
+            [info] 노티 :: {"channelId":"201","title":"Shared Room"}
+            [info] 노티 :: {"channelId":"202","title":"Shared  Room"}
+
+            """.write(toFile: path, atomically: true, encoding: .utf8)
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: path,
+                                           clock: clock, scheduler: scheduler, callbackQueue: nil)
+            watcher.seedForTesting()
+            let events = LockedArray<ReadSyncEvent>()
+            watcher.onEvent = { events.append($0) }
+            let store = InMemorySettingsStore(initial: SettingsSnapshot(displayMode: .dedicatedBoard))
+            let engine = BoardEngine(clock: clock, calendar: FakeCalendar(), settingsStore: store,
+                                     scheduler: scheduler, readSyncWatcher: watcher)
+            let unidentified = DoorayNotification(
+                recId: 1, title: "Shared Room", subtitle: nil, body: "Unread",
+                deliveredDate: clock.now(), isTest: false
+            )
+            _ = engine.show(unidentified)
+            let opened = FileHandle(forWritingAtPath: path)
+            let handle = try #require(opened)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            try handle.write(contentsOf: Data("[info] TenantDataStore.data :: Set\n\"\" -> \"201\"\n".utf8))
+            watcher.readIncrementalForTesting()
+            for event in events.elements {
+                if case .channelRead(let id, let titles, let observedAt) = event {
+                    _ = engine.markChannelRead(channelId: id, knownTitles: titles, before: observedAt)
+                }
+            }
+            #expect(watcher.lookupChannelId(forTitle: unidentified.title) == nil)
+            #expect(!watcher.isAlreadyRead(channelId: nil, title: unidentified.title, deliveredDate: clock.now()))
+            #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == [unidentified.id])
+        }
+    }
+
     @Test("DoorayLogWatcher channel backfill + DoorayAttachmentEnricher StubURLProtocol + BoardEngine promotion & read-sync")
     func endToEndBackfillEnrichAndReadSync() async throws {
         try await withTempDirectoryAsync { dir in
@@ -268,7 +405,7 @@ struct AdaptersEndToEndTests {
 
             let readChannelEvent = LockedBox<(String, Set<String>)?>(nil)
             logWatcher.onEvent = { event in
-                if case .channelRead(let chId, let titles) = event {
+                if case .channelRead(let chId, let titles, _) = event {
                     readChannelEvent.value = (chId, titles)
                 }
             }

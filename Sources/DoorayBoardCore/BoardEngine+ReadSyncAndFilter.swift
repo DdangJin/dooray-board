@@ -4,17 +4,19 @@ import Foundation
 
 extension BoardEngine {
     @discardableResult
-    public func markChannelRead(channelId: String, knownTitles: Set<String>) -> [BoardEffect] {
+    public func markChannelRead(
+        channelId: String, knownTitles: Set<String>, before cutoffDate: Date? = nil
+    ) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
 
-        return markReadLocked(reason: "channelRead") { item in
+        return markReadLocked(reason: "channelRead", preserveOverflow: cutoffDate != nil) { item in
+            if let cutoffDate, item.deliveredDate > cutoffDate { return false }
             if let itemChannel = item.thread?.channelId ?? item.channelId {
                 return itemChannel == channelId
+                    && (!item.channelIdInferredFromTitle || allowsChannelMappingLocked(item.title, channelId: channelId))
             }
-            return !item.isTest && knownTitles.contains {
-                ChannelTitleMatcher.titlesMatch(item.title, $0)
-            }
+            return !item.isTest && matchesChannelMappingLocked(item.title, channelId: channelId, knownTitles: knownTitles)
         }
     }
 
@@ -41,8 +43,11 @@ extension BoardEngine {
                 return advancesRead && itemChannel == channelId && itemSeq <= seq
             }
             guard let cutoff, item.deliveredDate <= cutoff else { return false }
-            if let itemChannel { return itemChannel == channelId }
-            return knownTitles.contains { ChannelTitleMatcher.titlesMatch(item.title, $0) }
+            if let itemChannel {
+                return itemChannel == channelId
+                    && (!item.channelIdInferredFromTitle || allowsChannelMappingLocked(item.title, channelId: channelId))
+            }
+            return matchesChannelMappingLocked(item.title, channelId: channelId, knownTitles: knownTitles)
         }
     }
 

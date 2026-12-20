@@ -231,6 +231,7 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public private(set) var deliveredDate: Date
     public let isTest: Bool
     public var channelId: String?
+    package var channelIdInferredFromTitle = false
     public var attachment: NotificationAttachment?
     public var repeatCount: Int
     // Keep only recent receipt identities, not another copy of the message payload.
@@ -306,7 +307,10 @@ extension DoorayNotification {
         deliveredDate = max(deliveredDate, incoming.deliveredDate)
         subtitle = incoming.subtitle ?? subtitle
         sender = sender ?? incoming.sender
-        channelId = channelId ?? incoming.channelId
+        if channelId == nil {
+            channelId = incoming.channelId
+            channelIdInferredFromTitle = incoming.channelIdInferredFromTitle
+        }
         attachment = attachment ?? incoming.attachment
         thread = incoming.thread ?? thread
     }
@@ -329,7 +333,12 @@ extension DoorayNotification {
         }
         result.subtitle = subtitle ?? other.subtitle
         result.priority = min(priority, other.priority)
-        result.channelId = channelId ?? other.channelId
+        let preferIncomingChannel = channelId == nil
+            || (channelIdInferredFromTitle && !other.channelIdInferredFromTitle && other.conversationChannelId != nil)
+        if preferIncomingChannel {
+            result.channelId = other.channelId ?? other.thread?.channelId
+            result.channelIdInferredFromTitle = other.channelIdInferredFromTitle
+        }
         if let incoming = other.attachment {
             if let current = attachment {
                 let primary = serverReply ? incoming : current
@@ -346,7 +355,8 @@ extension DoorayNotification {
             }
         }
         result.repeatCount = max(repeatCount, other.repeatCount)
-        if thread == nil || (thread?.parentChannelId == nil && other.thread?.parentChannelId != nil) {
+        if (preferIncomingChannel && channelIdInferredFromTitle) || thread == nil
+            || (thread?.parentChannelId == nil && other.thread?.parentChannelId != nil) {
             result.thread = other.thread
         }
         result.channelLogId = channelLogId ?? other.channelLogId
@@ -393,7 +403,8 @@ extension DoorayNotification {
         deliveryIdentity(as: other) == true
     }
 
-    /// Only missing evidence (nil), never a conflict, permits OS-to-server fallback.
+    /// Only missing or title-inferred identity permits OS-to-server body matching;
+    /// contradictory explicit channel IDs, log IDs, or sequences never do.
     private func deliveryIdentity(as other: DoorayNotification) -> Bool? {
         guard isTest == other.isTest else { return false }
         if hasSameLocalDelivery(as: other) { return true }
@@ -403,8 +414,10 @@ extension DoorayNotification {
 
         let sameKnownChannel: Bool
         if let lhsChannel = conversationChannelId, let rhsChannel = other.conversationChannelId {
-            guard lhsChannel == rhsChannel else { return false }
-            sameKnownChannel = true
+            guard lhsChannel == rhsChannel || channelIdInferredFromTitle || other.channelIdInferredFromTitle else {
+                return false
+            }
+            sameKnownChannel = lhsChannel == rhsChannel
         } else {
             sameKnownChannel = false
         }
@@ -447,7 +460,9 @@ extension DoorayNotification {
         let delta = abs(deliveredDate.timeIntervalSince(other.deliveredDate))
         let late = delta > seconds
         if late && (!diagnose || identity == false || delta > 2 * seconds) { return .unrelated }
-        if conversationChannelId == nil || other.conversationChannelId == nil {
+        if conversationChannelId == nil || other.conversationChannelId == nil
+            || (conversationChannelId != other.conversationChannelId
+                && (channelIdInferredFromTitle || other.channelIdInferredFromTitle)) {
             guard ChannelTitleMatcher.completeTitlesMatch(title, other.title)
                 || (thread.map {
                     ChannelTitleMatcher.matchesThreadTitleVariant(candidateTitle: title, targetTitle: other.title, thread: $0)

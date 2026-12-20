@@ -70,9 +70,21 @@ extension BoardEngine {
         }
         func update(_ message: inout DoorayNotification, enrich: Bool = false, observeEnvelope: Bool = false) -> Bool {
             guard !message.isTest else { return false }
+            if message.channelIdInferredFromTitle, let channelId = message.channelId,
+               !allowsChannelMappingLocked(message.title, channelId: channelId) {
+                message.channelId = nil
+                message.channelIdInferredFromTitle = false
+                message.thread = nil
+                message = reclassifyNotification(message, rule: settings.mentionRule)
+                changed = true
+                return true
+            }
             var mapped = false
-            if message.channelId == nil, let mapping, ChannelTitleMatcher.titlesMatch(message.title, mapping.title) {
+            if message.channelId == nil, message.thread == nil, let mapping,
+               ChannelTitleMatcher.titlesMatch(message.title, mapping.title),
+               allowsChannelMappingLocked(message.title, channelId: mapping.id) {
                 message.channelId = mapping.id
+                message.channelIdInferredFromTitle = true
                 mapped = true
             }
             guard let id = message.channelId else { return false }
@@ -92,7 +104,7 @@ extension BoardEngine {
                 if update(&card.messages[i], enrich: enrich) { updated = true }
             }
             guard updated, let latest = card.messages.first else { return false }
-            card.channelId = latest.channelId ?? card.channelId
+            card.channelId = card.messages.allSatisfy { $0.channelId == latest.channelId } ? latest.channelId : nil
             card.isVIP = settings.isVIPChannel(title: card.title, thread: latest.thread)
             card.summaryText = nil
             card.summaryActionTag = nil

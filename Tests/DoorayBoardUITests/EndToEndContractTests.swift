@@ -148,7 +148,7 @@ final class EndToEndContractTests: XCTestCase {
         func recordUnreadCountIncreased(delta: Int, activeChannelId: String?) { _ = (delta, activeChannelId) }
         func recordThreadsOverviewUnreadDecreased() {}
         func recordOSNotificationDelivered(_ notification: DoorayNotification) { _ = notification }
-        func recordChannelRead(channelId: String) { _ = channelId }
+        func recordChannelRead(channelId: String, at observedAt: Date) { _ = (channelId, observedAt) }
         func recordAllRead(before cutoff: Date) {}
         func purgeCachesOnMemoryPressure(critical: Bool) { _ = critical }
     }

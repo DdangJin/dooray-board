@@ -59,6 +59,83 @@ struct DoorayLogWatcherTests {
         }
     }
 
+    @Test("Startup keeps the valid room mapping when a later notification ID is not ASCII digits",
+          arguments: ["undefined", "５５５０２"])
+    func rejectsInvalidSeededNotificationMapping(channelId: String) throws {
+        try withTempDirectory { dir in
+            let logFile = dir.appendingPathComponent("log.log")
+            let lines = """
+            [info] 노티 :: {"channelId":"55501","title":"Release Room"}
+            [info] 노티 :: {"channelId":"\(channelId)","title":"Release Room"}
+
+            """
+            try lines.write(to: logFile, atomically: true, encoding: .utf8)
+            let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: logFile.path, callbackQueue: nil)
+
+            watcher.seedForTesting()
+
+            #expect(watcher.lookupChannelId(forTitle: "Release Room") == "55501")
+        }
+    }
+
+    @Test("An existing card opens the room even if a malformed log ID precedes the valid ID",
+          arguments: [false, true])
+    func invalidNotificationMappingDoesNotPoisonExistingCard(injectInvalid: Bool) throws {
+        try withTempDirectory { dir in
+            let logFile = dir.appendingPathComponent("log.log")
+            let configFile = dir.appendingPathComponent("config.json")
+            try Data().write(to: logFile)
+            try #"{"tenantDomains":[{"id":"t-1","default":true,"domain":"alpha.dooray.com"}]}"#
+                .write(to: configFile, atomically: true, encoding: .utf8)
+
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let store = InMemorySettingsStore(initial: SettingsSnapshot(
+                displayMode: .dedicatedBoard, filterMode: .priorityAll,
+                doorayMemberId: "998877", useDeepLinkOnCardClick: true
+            ))
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: logFile.path,
+                clock: clock, scheduler: scheduler, settingsStore: store, callbackQueue: nil
+            )
+            let engine = BoardEngine(
+                clock: clock, calendar: SystemCalendar(), settingsStore: store, scheduler: scheduler,
+                deepLinkResolver: DoorayDeepLinkResolver(configPath: configFile.path), readSyncWatcher: watcher
+            )
+            let title = "Release Room"
+            let discovered = LockedArray<String>()
+            watcher.onEvent = { event in
+                if case .channelMappingDiscovered(let title, let channelId) = event {
+                    discovered.append(channelId)
+                    _ = engine.backfillChannelId(title: title, channelId: channelId)
+                }
+            }
+            watcher.seedForTesting()
+            _ = engine.show(NotificationClassifier.makeNotification(
+                recId: 1, title: title, subtitle: nil, body: "Alex: Release is ready",
+                deliveredDate: clock.now(), isTest: false, channelId: nil, rule: store.load().mentionRule
+            ))
+            let card = try #require(engine.snapshot.cards.first)
+            try #require(card.channelId == nil)
+
+            if injectInvalid {
+                try append("[info] 노티 :: {\"channelId\":\"undefined\",\"title\":\"Release Room\"}\n", to: logFile.path)
+                watcher.readIncrementalForTesting()
+                #expect(watcher.lookupChannelId(forTitle: title) == nil)
+            }
+
+            try append("[info] 노티 :: {\"channelId\":\"55501\",\"title\":\"Release Room\"}\n", to: logFile.path)
+            watcher.readIncrementalForTesting()
+            #expect(watcher.lookupChannelId(forTitle: title) == "55501")
+            #expect(discovered.elements == ["55501"])
+            #expect(engine.snapshot.cards.first?.channelId == "55501")
+
+            let url = try #require(URL(string: "dooray-messenger-pubo://alpha.dooray.com/messenger/channel/55501?memberId=998877"))
+            let activation = engine.activateCard(cardId: card.id)
+            #expect(activation.contains(.executeActivation(.openDeepLink(url))))
+        }
+    }
+
     @Test("Finishes a CountStore block split between startup and incremental reading exactly once")
     func completesSeededCountStoreBlock() throws {
         try withTempDirectory { dir in
@@ -97,7 +174,7 @@ struct DoorayLogWatcherTests {
             let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: file.path, logger: logger, callbackQueue: nil)
             let readChannels = LockedArray<String>()
             watcher.onEvent = { event in
-                if case .channelRead(let channelId, _) = event {
+                if case .channelRead(let channelId, _, _) = event {
                     readChannels.append(channelId)
                 }
             }
@@ -114,6 +191,64 @@ struct DoorayLogWatcherTests {
             #expect(logger.messages.filter { $0.contains("event=channelOpened") } == [
                 "[dooray-log] level=debug event=channelOpened",
             ])
+        }
+    }
+
+    enum ReloadMarkerPlacement: Sendable {
+        case recentSeed, staleSeed, live, expiredLive, absent
+    }
+
+    @Test("Protects the first room hydration across the seed boundary only for a recent reload",
+          arguments: [
+              ReloadMarkerPlacement.recentSeed, .staleSeed, .live, .expiredLive, .absent,
+          ])
+    func reloadGuardForSplitStartupHydration(_ placement: ReloadMarkerPlacement) throws {
+        try withTempDirectory { dir in
+            let file = dir.appendingPathComponent("log.log")
+            let timestamp = DateFormatter()
+            timestamp.locale = Locale(identifier: "en_US_POSIX")
+            timestamp.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+            let markerTime = try #require(timestamp.date(from: "2026-12-02 10:00:00.000"))
+            let clock = FakeClock(initialDate: markerTime)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: file.path,
+                clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+            )
+            let reads = LockedArray<String>()
+            watcher.onEvent = { event in
+                if case .channelRead(let channelId, _, _) = event {
+                    reads.append(channelId)
+                }
+            }
+
+            let marker = "[2026-12-02 10:00:00.000] [info] DEEP LINK :: 특정 경로로 URL 로드 중: https://example.dooray.com/messenger/channel/55501?memberId=1\n"
+            let header = "[info] TenantDataStore.data :: Set\n"
+            switch placement {
+            case .recentSeed, .staleSeed:
+                try Data((marker + header).utf8).write(to: file)
+                clock.advance(by: placement == .recentSeed ? 1 : 6)
+                watcher.seedForTesting()
+            case .live, .expiredLive, .absent:
+                try Data().write(to: file)
+                watcher.seedForTesting()
+                try append((placement == .absent ? "" : marker) + header, to: file.path)
+                watcher.readIncrementalForTesting()
+                clock.advance(by: placement == .expiredLive ? 6 : 1)
+            }
+            #expect(reads.isEmpty)
+            #expect(watcher.activeChannelId == nil)
+
+            try append("\"\" -> \"55501\"\n", to: file.path)
+            watcher.readIncrementalForTesting()
+            #expect(watcher.activeChannelId == "55501")
+
+            let isHydration = placement == .recentSeed || placement == .live
+            #expect(reads.elements == (isHydration ? [] : ["55501"]))
+            #expect(watcher.isAlreadyRead(channelId: "55501", title: "room", deliveredDate: clock.now()) == !isHydration)
+
+            try append("[info] CountStore.data :: Set\n5 -> 3\n", to: file.path)
+            watcher.readIncrementalForTesting()
+            #expect(reads.elements == (isHydration ? ["55501"] : ["55501", "55501"]))
         }
     }
 
@@ -161,7 +296,7 @@ struct DoorayLogWatcherTests {
 
             let readChannels = LockedArray<String>()
             watcher.onEvent = { event in
-                if case .channelRead(let chId, _) = event {
+                if case .channelRead(let chId, _, _) = event {
                     readChannels.append(chId)
                 }
             }
@@ -204,6 +339,38 @@ struct DoorayLogWatcherTests {
         }
     }
 
+    @Test("A delayed room transition does not suppress a notification delivered after leaving")
+    func delayedRoomOpenPreservesNewerNotification() throws {
+        try withTempDirectory { dir in
+            let file = dir.appendingPathComponent("log.log")
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = .current
+            let openedAt = try #require(calendar.date(from: DateComponents(
+                year: 2026, month: 12, day: 2, hour: 10
+            )))
+            let clock = FakeClock(initialDate: openedAt)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: file.path, clock: clock,
+                scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+            )
+            try Data().write(to: file)
+            watcher.seedForTesting()
+
+            try append("[2026-12-02 10:00:00.000] [info] TenantDataStore.data :: Set\n\"\" -> \"55501\"\n", to: file.path)
+            clock.advance(by: 1)
+            try append("[2026-12-02 10:00:01.000] [info] TenantDataStore.data :: Set\n\"55501\" -> \"55502\"\n", to: file.path)
+            clock.advance(by: 3)
+            watcher.readIncrementalForTesting()
+
+            #expect(watcher.activeChannelId == "55502")
+            #expect(watcher.isAlreadyRead(channelId: "55501", title: "Room A", deliveredDate: openedAt))
+            let newerIsRead = watcher.isAlreadyRead(
+                channelId: "55501", title: "Room A", deliveredDate: openedAt.addingTimeInterval(3)
+            )
+            #expect(!newerIsRead, "A delivery at open +3s is newer than the 1.5s room-read grace")
+        }
+    }
+
     @Test("CountStore decrement, transient N->0->N cancel, debounce, DEEP LINK reload guard, and hydration")
     func countStoreReloadGuardAndHydration() throws {
         try withTempDirectory { dir in
@@ -228,7 +395,7 @@ struct DoorayLogWatcherTests {
                 switch event {
                 case .channelMappingDiscovered:
                     break
-                case .channelRead(let chId, _):
+                case .channelRead(let chId, _, _):
                     readChannels.append(chId)
                 case .allRead, .allReadBefore:
                     allReadCount.withLock { $0 += 1 }
@@ -582,7 +749,7 @@ struct DoorayLogWatcherTests {
                     break
                 case .threadsOverviewUnreadDecreased:
                     overviewDecreasedCount.withLock { $0 += 1 }
-                case .channelRead(let chId, _):
+                case .channelRead(let chId, _, _):
                     readChannels.append(chId)
                 case .channelTransition(let tr):
                     transitions.append(tr)
