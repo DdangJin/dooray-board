@@ -117,7 +117,12 @@ public enum BoardWindowGeometry {
             return Placement(frame: clamped(candidate, into: target.visibleFrame), shouldPersist: false)
         }
         if isSameDisplay(holder, target) {
-            return Placement(frame: withMinimumSize(candidate), shouldPersist: false)
+            let visibleFrame = target.visibleFrame
+            let fitsMinimum = visibleFrame.width >= minimumWidth && visibleFrame.height >= minimumHeight
+            let frame = fitsMinimum
+                ? withMinimumSize(candidate)
+                : clamped(candidate, into: visibleFrame)
+            return Placement(frame: frame, shouldPersist: false)
         }
         if current != nil,
            let saved,

@@ -39,6 +39,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     private var navigationPanels: [BannerPanel] = []
     private let pendingFocus = WorkItemBox()
     private var boardPanel: DedicatedBoardPanel?
+    private var boardWindowUsedDisplayOverride = false
     private var latestSnapshot: BoardSnapshot = BoardSnapshot()
     private var isScreenLocked = false
     private var isDisplaySleeping = false
@@ -392,15 +393,21 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                 // Never fight an in-flight user drag/resize; its end commits the frame and target display.
                 boardRect = existing.frame
             } else {
-                let current = boardPanel.flatMap { $0.placement == .window ? DisplayRect(nsRect: $0.frame) : nil }
+                let usesDisplayOverride = settings.cliDisplayOverride != nil
+                let returningToSavedPlacement = boardWindowUsedDisplayOverride && !usesDisplayOverride
+                // Resolve from saved settings when leaving the temporary display, not from its visible frame.
+                let current = boardPanel.flatMap {
+                    $0.placement == .window && !returningToSavedPlacement ? DisplayRect(nsRect: $0.frame) : nil
+                }
                 let resolved = BoardWindowGeometry.resolvePlacement(
                     current: current,
                     saved: settings.boardWindowFrame,
                     target: display,
                     displays: displays
                 )
+                boardWindowUsedDisplayOverride = usesDisplayOverride
                 boardRect = NSRect(displayRect: resolved.frame)
-                if resolved.shouldPersist {
+                if resolved.shouldPersist && !usesDisplayOverride {
                     placedFrameToPersist = boardRect
                 }
             }
@@ -544,6 +551,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         let finish = logger?.beginMemoryMeasurement(.boardClose)
         defer { finish?() }
         boardPanel = nil
+        boardWindowUsedDisplayOverride = false
         panel.orderOut(nil)
         panel.close()
     }

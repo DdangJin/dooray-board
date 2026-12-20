@@ -348,6 +348,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
     private func makeHarness(
         now: Date = Date(timeIntervalSince1970: 1_796_173_200),
         initialSettings: SettingsSnapshot? = nil,
+        primaryVisibleFrame: DisplayRect? = nil,
         extraDisplays: [DisplayDescriptor] = [],
         logger: (any LoggerPort)? = nil
     ) -> Harness {
@@ -357,8 +358,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let display = DisplayDescriptor(
             displayId: 1,
             name: "Offscreen Display",
-            frame: screenRect,
-            visibleFrame: screenRect,
+            frame: primaryVisibleFrame ?? screenRect,
+            visibleFrame: primaryVisibleFrame ?? screenRect,
             isPrimary: true
         )
         let defaultSettings = initialSettings ?? SettingsSnapshot(
@@ -940,6 +941,103 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(updated.targetDisplayName, "Offscreen Display")
         XCTAssertEqual(updated.targetDisplayId, 42)
         XCTAssertNil(updated.cliDisplayOverride)
+    }
+
+    func testTemporaryDisplayOverridePreservesEffectiveBoardWindowRestoration() throws {
+        let secondFrame = DisplayRect(x: -3720, y: -5000, width: 1280, height: 800)
+        let second = DisplayDescriptor(
+            displayId: 2, name: "Offscreen Second", frame: secondFrame, visibleFrame: secondFrame, isPrimary: false
+        )
+        let original = DisplayRect(x: -4980, y: -4970, width: 900, height: 560)
+        let centeredOnSecond = DisplayRect(x: -3530, y: -4880, width: 900, height: 560)
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, targetDisplayName: "Offscreen Display", targetDisplayId: 1,
+            boardPlacement: .window, boardWindowFrame: original
+        ), extraDisplays: [second])
+        defer { h.overlay.stop() }
+
+        h.settings.update { $0.cliDisplayOverride = second.name }
+        h.overlay.apply([.renderBoard(h.engine.snapshot)])
+        XCTAssertEqual(try XCTUnwrap(h.overlay.boardPanelForTesting).frame, NSRect(displayRect: centeredOnSecond))
+        XCTAssertEqual(h.settings.load().targetDisplayId, 1)
+
+        // A fresh launch retains saved settings but has no process-local --display value.
+        var persisted = h.settings.load()
+        persisted.cliDisplayOverride = nil
+        h.overlay.stop()
+        let restarted = makeHarness(initialSettings: persisted, extraDisplays: [second])
+        defer { restarted.overlay.stop() }
+        restarted.overlay.apply([.renderBoard(restarted.engine.snapshot)])
+        XCTAssertEqual(
+            try XCTUnwrap(restarted.overlay.boardPanelForTesting).frame,
+            NSRect(displayRect: original),
+            "The temporary visit must not replace the normal launch position."
+        )
+
+        // Explicit selection, unlike --display, must still commit the newly centered frame.
+        restarted.coordinator.applyDisplaySelection(second.name, displayId: second.displayId)
+        XCTAssertEqual(restarted.settings.load().targetDisplayId, 2)
+        XCTAssertEqual(restarted.settings.load().boardWindowFrame, centeredOnSecond)
+    }
+
+    func testExplicitDisplayChoiceEndsTemporaryOverride() throws {
+        let secondFrame = DisplayRect(x: -3720, y: -5000, width: 1280, height: 800)
+        let second = DisplayDescriptor(
+            displayId: 2, name: "Offscreen Second", frame: secondFrame, visibleFrame: secondFrame, isPrimary: false
+        )
+        let original = DisplayRect(x: -4980, y: -4970, width: 900, height: 560)
+        let centeredOnSecond = DisplayRect(x: -3530, y: -4880, width: 900, height: 560)
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, targetDisplayName: "Offscreen Display", targetDisplayId: 1,
+            boardPlacement: .window, boardWindowFrame: original
+        ), extraDisplays: [second])
+        defer { h.overlay.stop() }
+
+        h.settings.update { $0.cliDisplayOverride = second.name }
+        h.overlay.apply([.renderBoard(h.engine.snapshot)])
+        let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        h.coordinator.applyDisplaySelection("Offscreen Display", displayId: 1)
+        XCTAssertEqual(panel.frame, NSRect(displayRect: original))
+        XCTAssertEqual(h.settings.load().boardWindowFrame, original)
+
+        h.settings.update { $0.cliDisplayOverride = second.name }
+        h.overlay.refreshBoardIfEligible()
+        XCTAssertEqual(panel.frame, NSRect(displayRect: centeredOnSecond))
+        h.coordinator.applyDisplaySelection(second.name, displayId: second.displayId)
+        XCTAssertNil(h.settings.load().cliDisplayOverride)
+        XCTAssertEqual(h.settings.load().targetDisplayId, second.displayId)
+        XCTAssertEqual(h.settings.load().boardWindowFrame, centeredOnSecond)
+    }
+
+    func testTinyBoardWindowClampingAndResetSurviveRefreshAndRecreation() throws {
+        let visible = DisplayRect(x: -5000, y: -5000, width: 800, height: 460)
+        let original = DisplayRect(x: -9000, y: -9000, width: 900, height: 560)
+        let reset = DisplayRect(x: -4960, y: -5000, width: 720, height: 460)
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, targetDisplayName: "Offscreen Display", targetDisplayId: 1,
+            boardPlacement: .window, boardWindowFrame: original
+        ), primaryVisibleFrame: visible)
+        defer { h.overlay.stop() }
+
+        h.overlay.apply([.renderBoard(h.engine.snapshot)])
+        let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        XCTAssertEqual(panel.frame, NSRect(displayRect: visible))
+        XCTAssertEqual(h.settings.load().boardWindowFrame, original, "Fitting an unavailable frame is not a user commit.")
+        h.overlay.refreshBoardIfEligible()
+        XCTAssertEqual(panel.frame, NSRect(displayRect: visible), "Refresh must not undo the available-height cap.")
+
+        h.coordinator.buildQuickControlCallbacks().onResetBoardWindowFrame()
+        XCTAssertEqual(panel.frame, NSRect(displayRect: reset))
+        XCTAssertEqual(h.settings.load().boardWindowFrame, reset)
+        h.overlay.refreshBoardIfEligible()
+        XCTAssertEqual(panel.frame, NSRect(displayRect: reset), "Refresh must not undo the reset.")
+
+        let persisted = h.settings.load()
+        h.overlay.stop()
+        let restarted = makeHarness(initialSettings: persisted, primaryVisibleFrame: visible)
+        defer { restarted.overlay.stop() }
+        restarted.overlay.apply([.renderBoard(restarted.engine.snapshot)])
+        XCTAssertEqual(try XCTUnwrap(restarted.overlay.boardPanelForTesting).frame, NSRect(displayRect: reset))
     }
 
     func testBoardWindowPlacementToggleDisplaySelectionAndDragFollowTarget() throws {
