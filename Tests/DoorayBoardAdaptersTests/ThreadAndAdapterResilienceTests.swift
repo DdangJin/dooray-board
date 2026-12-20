@@ -153,10 +153,10 @@ struct ThreadAndAdapterResilienceTests {
         let partialReads = LockedArray<Int64>()
         let logger = StubLogger()
 
-        init(lowPower: Bool = false, stream: (any ThreadEventStreaming)? = nil) {
+        init(lowPower: Bool = false, stream: (any ThreadEventStreaming)? = nil, settings: MemSettings = MemSettings()) {
             scheduler = FakeScheduler(clock: clock)
             watcher = DoorayThreadReplyWatcher(
-                logsFetcher: fetcher, settingsStore: MemSettings(), memberIdProvider: { nil },
+                logsFetcher: fetcher, settingsStore: settings, memberIdProvider: { nil },
                 activeChannelIdProvider: { nil }, clock: clock, calendar: StubCal(), scheduler: scheduler,
                 logger: logger, callbackQueue: nil, minPollCooldown: 0, initialLowPowerMode: lowPower, eventStream: stream
             )
@@ -352,6 +352,45 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.emitted.elements.compactMap(\.channelId) == ["9102"])
     }
 
+    @Test("A socket read suppresses the read prefix when a thread is discovered after reconnect",
+          arguments: [true, false], [Int64(4), 5])
+    func socketReadAcrossDiscovery(readBeforeDiscovery: Bool, detailReadSeq: Int64) {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(), scheduler: h.scheduler)
+        h.watcher.onThreadsConfirmed = { _ = board.confirmThreads($0) }
+        h.watcher.onNotifications = { _ = board.showBatch($0, bypassFilter: false) }
+        h.watcher.onThreadReadThrough = { id, seq in _ = board.markThreadRead(channelId: id, through: seq) }
+        h.watcher.onThreadRead = { id, seq, titles, cutoff in
+            _ = board.markThreadRead(channelId: id, through: seq, knownTitles: titles, unsequencedThrough: cutoff)
+        }
+        h.fetcher.setThreadSnapshot(.init(threads: []))
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        stream.send(.disconnected)
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+
+        func receive(_ frame: String) {
+            for event in ThreadSocket.decode(Data(frame.utf8), memberId: "42").events {
+                stream.send(event)
+            }
+            h.watcher.flushForTesting()
+        }
+
+        let read = #"{"type":"channelMemberReadSeqUpdate","content":{"channelId":"9101","memberId":"42","readSeq":5}}"#
+        h.fetcher.deferFeed(true)
+        if readBeforeDiscovery { receive(read) }
+        receive(#"{"type":"channelLogCreate","content":{"channelId":"9101","parentChannelId":"100","seq":6}}"#)
+        if !readBeforeDiscovery { receive(read) }
+        h.setFeed(6, read: detailReadSeq, entries: [h.entry(5), h.entry(6)])
+        h.fetcher.resolveFeed()
+        h.watcher.flushForTesting()
+
+        #expect(board.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq).sorted() == [6])
+    }
+
     @Test("A remote full read clears an unsequenced OS card only after channel detail catches up")
     func confirmRemoteReadOfOSCard() {
         let stream = Events()
@@ -374,6 +413,41 @@ struct ThreadAndAdapterResilienceTests {
         h.scheduler.advance(by: 61, drain: h.watcher.flushForTesting)
         #expect(board.snapshot.cards.isEmpty)
         #expect(board.snapshot.dailyHandledCount == 1)
+    }
+
+    @Test("First thread detail retires an OS card only if remotely read through the tail",
+          arguments: [Int64(4), Int64(5)])
+    func firstThreadDetailReconcilesOSRead(readSeq: Int64) {
+        let h = WatcherHarness()
+        defer { h.watcher.stop() }
+        let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(), scheduler: h.scheduler)
+        h.watcher.onThreadsConfirmed = { _ = board.confirmThreads($0) }
+        h.watcher.onThreadReadThrough = { id, seq in _ = board.markThreadRead(channelId: id, through: seq) }
+        let fullReads = h.reads
+        h.watcher.onThreadRead = { id, seq, titles, cutoff in
+            fullReads.append(id)
+            _ = board.markThreadRead(channelId: id, through: seq, knownTitles: titles, unsequencedThrough: cutoff)
+        }
+        h.fetcher.setThreadSnapshot(.init(threads: []))
+        h.start()
+        let target = threadWatcherOSNotification("9101", title: "개발팀 | 첫 댓글", body: "확인 요청", at: h.clock.now())
+        let other = threadWatcherOSNotification("9102", title: "운영팀 | 점검", body: "아직 안 읽은 답글",
+                                               at: h.clock.now(), recId: 2)
+        board.showBatch([target, other], bypassFilter: false)
+        h.watcher.recordOSNotificationDelivered(target)
+        h.watcher.recordOSNotificationDelivered(other)
+        #expect(board.snapshot.cards.flatMap(\.messages).compactMap(\.channelId).sorted() == ["9101", "9102"])
+
+        let unread = threadWatcherSnapshot("9102", seq: 2, readSeq: 1, at: h.clock.now(), parent: "운영팀", topic: "점검")
+        let detail = threadWatcherSnapshot("9101", seq: 5, readSeq: readSeq, at: h.clock.now())
+        h.fetcher.setThreadSnapshot(.init(threads: detail.threads + unread.threads))
+        let before = h.fetcher.feedPollCount()
+        h.poll()
+        h.poll()
+        #expect(h.fetcher.feedPollCount() == before + 2)
+        #expect(fullReads.elements == (readSeq == 5 ? ["9101"] : []))
+        #expect(board.snapshot.cards.flatMap(\.messages).compactMap(\.channelId).sorted()
+                == (readSeq == 5 ? ["9102"] : ["9101", "9102"]))
     }
 
     @Test("A deferred full read cannot retire a newer OS delivery before its socket event")
@@ -454,6 +528,60 @@ struct ThreadAndAdapterResilienceTests {
 
         #expect(h.emitted.elements.compactMap(\.channelSeq) == [3])
         #expect(h.watcher.recentNotifications.compactMap(\.channelSeq) == [3])
+    }
+
+    @Test("Initial detail delivers a live socket reply once without replaying pre-start history")
+    func liveSocketReplyDuringInitialDetail() throws {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        let old = h.entry(1, at: h.clock.now().addingTimeInterval(-10))
+        h.watcher.seedThreadCandidates(["9101"])
+        h.fetcher.deferFeed(true)
+        h.start()
+        try #require(h.fetcher.requestedChannels.elements == [["9101"]])
+
+        stream.send(.connected(memberId: "42"))
+        h.scheduler.advance(by: 2)
+        h.setFeed(2, read: 0, entries: [old, h.entry(2)])
+        stream.send(.changed(channelId: "9101", seq: 2))
+        h.watcher.flushForTesting()
+        try #require(h.emitted.elements.isEmpty)
+        h.fetcher.deferFeed(false)
+        h.fetcher.resolveFeed()
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [2])
+
+        stream.send(.changed(channelId: "9101", seq: 2))
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [2])
+    }
+
+    @Test("A startup socket hint does not turn pre-start history into a new reply")
+    func preStartSocketReplyStaysSilent() {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        let old = h.entry(1, at: h.clock.now().addingTimeInterval(-10))
+        h.watcher.seedThreadCandidates(["9101"])
+        h.fetcher.deferFeed(true)
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.scheduler.advance(by: 2)
+        h.setFeed(1, read: 0, entries: [old])
+        stream.send(.changed(channelId: "9101", seq: 1))
+        h.watcher.flushForTesting()
+        h.fetcher.deferFeed(false)
+        h.fetcher.resolveFeed()
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.isEmpty)
+        #expect(h.reads.elements.isEmpty && h.partialReads.elements.isEmpty)
+
+        h.scheduler.advance(by: 1)
+        h.setFeed(2, read: 0, entries: [old, h.entry(2)])
+        stream.send(.changed(channelId: "9101", seq: 2))
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [2])
     }
 
     @Test("Delayed local discovery seeds old history without notifying and delivers the first live reply")
@@ -755,6 +883,36 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.emitted.elements.compactMap(\.channelSeq) == [6])
     }
 
+    @Test("A pending overview read still clears a read thread when low power ends during pause")
+    func overviewReadSurvivesPausedLowPowerExit() throws {
+        let settings = MemSettings()
+        let h = WatcherHarness(settings: settings)
+        defer { h.watcher.stop() }
+        h.setFeed(5, read: 4)
+        h.start()
+        settings.update { $0.isPaused = true }
+        h.watcher.setLowPowerMode(true)
+        h.fetcher.deferFeed(true)
+        h.poll()
+        h.poll()
+        try #require(h.fetcher.feedPollCount() == 2)
+
+        h.watcher.setLowPowerMode(false)
+        h.watcher.flushForTesting()
+        // The held request saw the old cursor; only the follow-up can report the read.
+        h.fetcher.resolveFeed()
+        h.watcher.flushForTesting()
+        let requestsAfterOldResponse = h.fetcher.feedPollCount()
+        h.setFeed(5, read: 5)
+        h.fetcher.deferFeed(false)
+        h.fetcher.resolveFeed()
+        h.watcher.flushForTesting()
+
+        #expect(requestsAfterOldResponse == 3)
+        #expect(h.reads.elements == ["9101"])
+        #expect(h.emitted.elements.isEmpty)
+    }
+
     @Test("Overlapping overview read demands coalesce without consuming unread replies in low power")
     func overviewReadDemandWhileFeedInFlight() {
         let h = WatcherHarness()
@@ -850,6 +1008,36 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.watcher.recentNotifications.compactMap(\.channelSeq) == [2, 1])
     }
 
+    @Test("Cold low-power startup delivers a known thread's new unread reply without an overview event")
+    func lowPowerStartupWithoutOverviewDeliversNewReply() throws {
+        let stream = Events()
+        let h = WatcherHarness(lowPower: true, stream: stream)
+        defer { h.watcher.stop() }
+        h.start()
+        let startedAt = h.clock.now()
+        h.watcher.seedThreadCandidates(["9101"])
+        h.clock.advance(by: 2)
+        h.setFeed(2, read: 0, entries: [
+            h.entry(1, at: startedAt.addingTimeInterval(-1)),
+            h.entry(2, at: startedAt.addingTimeInterval(1)),
+        ])
+        h.watcher.flushForTesting()
+        try #require(h.fetcher.requestedChannels.elements.isEmpty)
+        #expect(h.emitted.elements.isEmpty)
+
+        h.watcher.setLowPowerMode(false)
+        h.watcher.flushForTesting()
+        try #require(h.fetcher.requestedChannels.elements == [["9101"]])
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [2])
+
+        stream.send(.connected(memberId: "42"))
+        h.clock.advance(by: 1)
+        h.setFeed(3, read: 0, entries: [h.entry(2, at: startedAt.addingTimeInterval(1)), h.entry(3)])
+        stream.send(.changed(channelId: "9101", seq: 3))
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [2, 3])
+    }
+
     @Test("A missing historical sequence does not keep a new thread polling or mark it read")
     func historicalGap() {
         let stream = Events()
@@ -918,6 +1106,89 @@ struct ThreadAndAdapterResilienceTests {
         stream.send(.connected(memberId: "42"))
         h.watcher.flushForTesting()
         #expect(h.emitted.elements.compactMap(\.channelSeq) == [2])
+    }
+
+    @Test("A resolved reply survives transient detail failure unless read or unfollowed",
+          arguments: ["unread", "read", "unfollowed"])
+    func unreadReplySurvivesDetailFailureDuringSenderResolution(disposition: String) {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        h.setFeed(5, read: 5)
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+
+        h.fetcher.deferLookups(members: true)
+        h.setFeed(6, read: 5, entries: [h.entry(6, sender: nil)])
+        stream.send(.changed(channelId: "9101", seq: 6))
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.isEmpty)
+
+        h.fetcher.setThreadSnapshot(nil, fail: true)
+        stream.send(.changed(channelId: "9101"))
+        h.watcher.flushForTesting()
+        h.fetcher.deferLookups()
+        h.fetcher.resolveNames(["12": "발신자"])
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.isEmpty)
+
+        if disposition == "unfollowed" {
+            stream.send(.unfollowed(channelId: "9101"))
+        }
+        h.setFeed(6, read: disposition == "read" ? 6 : 5)
+        stream.send(.changed(channelId: "9101"))
+        h.watcher.flushForTesting()
+        stream.send(.changed(channelId: "9101", seq: 6))
+        h.watcher.flushForTesting()
+
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == (disposition == "unread" ? [6] : []))
+        #expect(h.emitted.elements.first?.sender == (disposition == "unread" ? "발신자" : nil))
+    }
+
+    @Test("Overview unread decrease reconciles reads while paused with the socket disconnected")
+    func overviewReadSyncWhilePausedAndDisconnected() {
+        let stream = Events()
+        let settings = MemSettings()
+        let h = WatcherHarness(stream: stream, settings: settings)
+        defer { h.watcher.stop() }
+        h.setFeed(6, read: 5)
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+
+        settings.update { $0.isPaused = true }
+        stream.send(.disconnected)
+        h.watcher.flushForTesting()
+        h.setFeed(6, read: 6)
+        h.poll()
+
+        #expect(h.reads.elements == ["9101"])
+    }
+
+    @Test("A deferred reply uses the mention rule current when its sender resolves", arguments: [false, true])
+    func mentionRuleAtSenderResolution(removeKeyword: Bool) {
+        let stream = Events()
+        let settings = MemSettings(SettingsSnapshot(mentionKeywords: ["@김개발"]))
+        let h = WatcherHarness(stream: stream, settings: settings)
+        defer { h.watcher.stop() }
+        h.setFeed(1, read: 1)
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+
+        h.fetcher.deferLookups(members: true)
+        h.setFeed(2, read: 1, entries: [h.entry(2, sender: nil, body: "@김개발 확인 요청")])
+        stream.send(.changed(channelId: "9101", seq: 2))
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.isEmpty)
+        if removeKeyword { settings.update { $0.mentionKeywords = [] } }
+        h.fetcher.resolveNames(["12": "발신자"])
+        h.watcher.flushForTesting()
+
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [2])
+        #expect(h.emitted.elements.first?.sender == "발신자")
+        #expect((h.emitted.elements.first?.priority == .mention) == !removeKeyword)
     }
 
     @Test("A hole between list entries survives failed and empty backfills")
