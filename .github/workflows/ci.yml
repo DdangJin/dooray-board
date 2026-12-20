@@ -34,11 +34,42 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           SHA: ${{ github.sha }}
         run: |
+          fatal() {
+            printf 'docs-check: CI: %s\n' "$1" >&2
+            exit 2
+          }
           require_sha() {
-            if [[ ! $1 =~ ^[0-9a-fA-F]{40}$ ]]; then
-              printf 'docs-check: CI: missing or invalid %s SHA\n' "$2" >&2
-              exit 2
-            fi
+            [[ $1 =~ ^[0-9a-fA-F]{40}$ ]] || fatal "missing or invalid $2 SHA"
+          }
+          check_first_push() {
+            local commits commit resolved result=0
+            [[ $(git rev-parse --verify HEAD) == "$SHA" ]] || fatal 'checkout does not match the push tip'
+            # A new ref has no base. Use the event's commit list, not the
+            # inherited history. At the webhook cap (2048), completeness
+            # cannot be established, even if the list contains the tip.
+            commits=$(jq -ers --arg before "$BEFORE" --arg tip "$SHA" '
+              select(length == 1) | .[0]
+              | select(.ref == "refs/heads/main" and .created == true and .deleted != true
+                       and .before == $before and .after == $tip)
+              | select((.commits | type) == "array")
+              | (.commits | length) as $count
+              | select($count > 0 and $count < 2048 and (if has("size") then .size == $count else true end))
+              | [.commits[].id]
+              | select(all(.[]; type == "string" and test("^[0-9a-f]{40}$"))
+                       and (unique | length) == $count and index($tip) != null)
+              | .[]
+            ' "${GITHUB_EVENT_PATH:-}" 2>/dev/null) || fatal 'invalid or incomplete first-push commit list'
+            while IFS= read -r commit; do
+              if ! resolved=$(git rev-parse --verify --end-of-options "${commit}^{commit}" 2>/dev/null) ||
+                [[ "$resolved" != "$commit" ]] ||
+                ! git merge-base --is-ancestor "$commit" "$SHA"; then
+                fatal 'first-push commit is not in the pushed history'
+              fi
+            done <<< "$commits"
+            while IFS= read -r commit; do
+              ./check-docs.sh --commit "$commit" || result=1
+            done <<< "$commits"
+            return "$result"
           }
           require_sha "$SHA" event
           case "$EVENT" in
@@ -50,7 +81,7 @@ jobs:
             push)
               require_sha "$BEFORE" BEFORE
               if [[ "$BEFORE" == 0000000000000000000000000000000000000000 ]]; then
-                ./check-docs.sh --commit "$SHA"
+                check_first_push
               else
                 ./check-docs.sh --range "$BEFORE" "$SHA"
               fi
@@ -59,8 +90,7 @@ jobs:
               ./check-docs.sh --commit "$SHA"
               ;;
             *)
-              printf 'docs-check: CI: unsupported event\n' >&2
-              exit 2
+              fatal 'unsupported event'
               ;;
           esac
 

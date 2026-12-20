@@ -5,13 +5,35 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
 strip_swift_comments() {
-    local target="$1"
-    if [[ -d "$target" ]]; then
-        while IFS= read -r -d '' file; do
-            sed 's|//.*||' "$file"
-        done < <(find "$target" -name '*.swift' -print0)
-    elif [[ -f "$target" ]]; then
-        sed 's|//.*||' "$target"
+    local target=$1 expectation=$2 expression
+    if [[ $expectation == absent ]]; then
+        # Skip quoted text when looking for a comment. Keep ambiguous lines
+        # with interpolation (including raw strings) rather than hiding code.
+        expression='/\\#*\(/!s~^(([^"/]|/[^"/]|"([^"\\]|\\.)*")*)//.*~\1~'
+    else
+        # For required constructs, only count matches before any //.
+        expression='s|//.*||'
+    fi
+    if [[ -d $target ]]; then
+        find "$target" -name '*.swift' -exec sed -E "$expression" {} +
+    elif [[ -f $target ]]; then
+        sed -E "$expression" "$target"
+    else
+        return 1
+    fi
+}
+
+check_swift() {
+    local target=$1 pattern=$2 expectation=$3 message=$4
+    local -a status=(0 0)
+    strip_swift_comments "$target" "$expectation" | grep -E -- "$pattern" >/dev/null || status=("${PIPESTATUS[@]}")
+    if (( status[0] != 0 || status[1] > 1 )); then
+        echo "FAIL: Could not scan Swift source in $target" >&2
+        exit 1
+    fi
+    if [[ $expectation == present && ${status[1]} == 1 || $expectation == absent && ${status[1]} == 0 ]]; then
+        echo "FAIL: $message" >&2
+        exit 1
     fi
 }
 
@@ -31,19 +53,14 @@ swift test -Xswiftc -warnings-as-errors
 ./Tests/test-voiceover-focus.sh
 
 echo "4/4 Checking static & architectural invariants..."
-if find Sources -maxdepth 1 -name '*.swift' -print -quit | grep -q .; then
+legacy_file=$(find Sources -maxdepth 1 -name '*.swift' -print -quit)
+if [[ -n $legacy_file ]]; then
     echo "FAIL: Legacy root Sources/*.swift files must not exist" >&2
     find Sources -maxdepth 1 -name '*.swift' >&2
     exit 1
 fi
-if strip_swift_comments Sources | grep -n "SQLITE_OPEN_READWRITE" >/dev/null 2>&1; then
-    echo "FAIL: Forbidden SQLITE_OPEN_READWRITE found in Sources/" >&2
-    exit 1
-fi
-if strip_swift_comments Sources | grep -n "makeKeyAndOrderFront" >/dev/null 2>&1; then
-    echo "FAIL: Forbidden makeKeyAndOrderFront found in Sources/" >&2
-    exit 1
-fi
+check_swift Sources 'SQLITE_OPEN_READWRITE' absent 'Forbidden SQLITE_OPEN_READWRITE found in Sources/'
+check_swift Sources 'makeKeyAndOrderFront' absent 'Forbidden makeKeyAndOrderFront found in Sources/'
 # A failed read is not evidence of a clean input. Never echo rejected content into CI.
 check_tree() {
     local pattern=$1 message=$2 result=0
@@ -68,42 +85,24 @@ if [[ -n $hosts ]]; then
         exit 1
     fi
 fi
-if strip_swift_comments Package.swift | grep -nE "\.package\(" >/dev/null 2>&1; then
-    echo "FAIL: External SwiftPM dependencies are forbidden in Package.swift" >&2
-    exit 1
-fi
-if strip_swift_comments Sources/DoorayBoardCore | grep -nE "import AppKit|import Carbon|import SQLite3|import SwiftUI|UserDefaults\.standard|Date\(\)|RunLoop|Preferences\.shared" >/dev/null 2>&1; then
-    echo "FAIL: DoorayBoardCore purity invariant violated" >&2
-    exit 1
-fi
-if strip_swift_comments Sources/DoorayBoardAdapters | grep -nE "Preferences\.shared|import SwiftUI" >/dev/null 2>&1; then
-    echo "FAIL: DoorayBoardAdapters architectural invariant violated" >&2
-    exit 1
-fi
-if strip_swift_comments Sources/DoorayBoardUI | grep -nE "import DoorayBoardAdapters|import SQLite3|import SwiftUI|Preferences\.shared|NSApp\.activate" >/dev/null 2>&1; then
-    echo "FAIL: DoorayBoardUI architectural invariant violated" >&2
-    exit 1
-fi
-if strip_swift_comments Tests/DoorayBoardCoreTests | grep -nE "RunLoop|UserDefaults\.standard|Preferences\.shared|import AppKit" >/dev/null 2>&1; then
-    echo "FAIL: DoorayBoardCoreTests determinism invariant violated" >&2
-    exit 1
-fi
-if ! strip_swift_comments Sources/DoorayBoardUI/QuickControlPanel.swift | grep -n "sharingType" >/dev/null 2>&1; then
-    echo "FAIL: QuickControlPanel.swift must enforce window sharingType for screen-sharing protection" >&2
-    exit 1
-fi
-if strip_swift_comments Sources | grep -nE "✕ |↩ " >/dev/null 2>&1; then
-    echo "FAIL: Literal glyph prefix (\"✕ \" or \"↩ \") found in Sources/; use SF Symbols instead" >&2
-    exit 1
-fi
-if strip_swift_comments Sources/DoorayBoardUI/SettingsWindowController.swift | grep -n '"eye\.slash"' >/dev/null 2>&1; then
-    echo "FAIL: SettingsWindowController Tab 2 must use bell.slash.fill instead of eye.slash" >&2
-    exit 1
-fi
-if ! strip_swift_comments Sources/DoorayBoard/AppDelegate.swift | grep -n "customStartMinute:" >/dev/null 2>&1; then
-    echo "FAIL: AppDelegate must pass customStartMinute: to QuietHoursOption.nextTransitionDate" >&2
-    exit 1
-fi
+check_swift Package.swift '\.package\(' absent 'External SwiftPM dependencies are forbidden in Package.swift'
+check_swift Sources/DoorayBoardCore \
+    'import AppKit|import Carbon|import SQLite3|import SwiftUI|UserDefaults\.standard|Date\(\)|RunLoop|Preferences\.shared' \
+    absent 'DoorayBoardCore purity invariant violated'
+check_swift Sources/DoorayBoardAdapters 'Preferences\.shared|import SwiftUI' \
+    absent 'DoorayBoardAdapters architectural invariant violated'
+check_swift Sources/DoorayBoardUI \
+    'import DoorayBoardAdapters|import SQLite3|import SwiftUI|Preferences\.shared|NSApp\.activate' \
+    absent 'DoorayBoardUI architectural invariant violated'
+check_swift Tests/DoorayBoardCoreTests 'RunLoop|UserDefaults\.standard|Preferences\.shared|import AppKit' \
+    absent 'DoorayBoardCoreTests determinism invariant violated'
+check_swift Sources/DoorayBoardUI/QuickControlPanel.swift 'sharingType' \
+    present 'QuickControlPanel.swift must enforce window sharingType for screen-sharing protection'
+check_swift Sources '✕ |↩ ' absent 'Literal glyph prefix ("✕ " or "↩ ") found in Sources/; use SF Symbols instead'
+check_swift Sources/DoorayBoardUI/SettingsWindowController.swift '"eye\.slash"' \
+    absent 'SettingsWindowController Tab 2 must use bell.slash.fill instead of eye.slash'
+check_swift Sources/DoorayBoard/AppDelegate.swift 'customStartMinute:' \
+    present 'AppDelegate must pass customStartMinute: to QuietHoursOption.nextTransitionDate'
 for contract_test in \
     Tests/DoorayBoardCoreTests/ThreadAndParityContractTests.swift \
     Tests/DoorayBoardAdaptersTests/ThreadAndAdapterResilienceTests.swift \

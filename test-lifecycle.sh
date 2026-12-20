@@ -599,6 +599,66 @@ SH
     printf 'DMG source provenance and script paths: 8 cases passed.\n'
 )
 
+# Run the checker itself without compiling or running Swift code.
+(
+    work="$tmp/static-scanner"
+    mkdir -p "$work/bin"
+    cp -R "$ROOT/"{Sources,Tests,docs,.github,.githooks,Package.swift,README.md,AGENTS.md,GLOSSARY.md,*.sh} "$work/"
+    cat > "$work/bin/swift" <<'SH'
+#!/bin/bash
+[[ "$1" == build || "$1" == test ]]
+SH
+    cat > "$work/bin/sed" <<'SH'
+#!/bin/bash
+if [[ ${FAIL_SWIFT_READ:-} == 1 ]]; then
+    for input do
+        if [[ $input == */ScannerFixture.swift ]]; then
+            echo 'fixture: Swift source read failed' >&2
+            exit 3
+        fi
+    done
+fi
+exec /usr/bin/sed "$@"
+SH
+    chmod +x "$work/bin/"{swift,sed}
+    export PATH="$work/bin:$PATH"
+    fixture="$work/Sources/DoorayBoardCore/ScannerFixture.swift"
+    printf '%s\n' 'let url = "https://example.com" // Date() is forbidden in this module.' > "$fixture"
+    "$work/test.sh" > "$work/clean.log" 2>&1 || { cat "$work/clean.log" >&2; exit 1; }
+
+    expect_static_rejection() {
+        local diagnostic=$1 status=0
+        "$work/test.sh" > "$work/rejected.log" 2>&1 || status=$?
+        if [[ $status != 1 ]] || ! grep -Fq "$diagnostic" "$work/rejected.log"; then
+            printf 'Expected exit 1 and %s; got exit %s\n' "$diagnostic" "$status" >&2
+            cat "$work/rejected.log" >&2
+            return 1
+        fi
+    }
+    printf '%s\n' 'let mode = SQLITE_OPEN_READWRITE' > "$fixture"
+    expect_static_rejection 'Forbidden SQLITE_OPEN_READWRITE'
+
+    failed=0
+    printf '%s\n' 'let url = "https://example.com \(Date())"' > "$fixture"
+    expect_static_rejection 'DoorayBoardCore purity invariant violated' || failed=1
+
+    printf '%s\n' '// Readable Swift source' > "$fixture"
+    status=0
+    FAIL_SWIFT_READ=1 "$work/test.sh" > "$work/unreadable.log" 2>&1 || status=$?
+    if ! grep -Fq 'fixture: Swift source read failed' "$work/unreadable.log"; then
+        printf 'Swift source read failure fixture did not run.\n' >&2
+        cat "$work/unreadable.log" >&2
+        exit 1
+    fi
+    if [[ "$status" != 1 ]] || ! grep -Fq 'Could not scan Swift source' "$work/unreadable.log"; then
+        printf 'Swift source read failure: expected checker rejection, got exit %s\n' "$status" >&2
+        cat "$work/unreadable.log" >&2
+        failed=1
+    fi
+    [[ $failed == 0 ]] || exit 1
+    printf 'Static scanner: 4 cases passed.\n'
+)
+
 # Exercise the actual publish verification shell and both onboarding surfaces.
 (
     work="$tmp/release-artifact"

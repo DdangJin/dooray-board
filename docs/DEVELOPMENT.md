@@ -102,6 +102,8 @@ Install the local hook in each clone with `./check-docs.sh --install`. It refuse
 to overwrite a different hook or replace custom hook configuration; ask the hook
 administrator to chain `./check-docs.sh --commit-msg "$1"` in that case.
 CI checks each non-merge commit in the push or PR range, not the combined diff.
+For a new `main` ref, CI checks the push event's commit list against the checked-out tip.
+It rejects an incomplete list or one at the webhook limit instead of scanning inherited history.
 Review documentation impact manually for merge conflict resolutions.
 After `git commit --amend`, run `./check-docs.sh --commit HEAD`: the hook only
 sees the staged delta against the previous HEAD. The check enforces coverage or

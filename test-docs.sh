@@ -232,6 +232,78 @@ bad_root=$(make_commit 'Uncovered initial change')
 expect 1 ./check-docs.sh --commit "$bad_root"
 contains "docs-check: $bad_root: missing images"
 
+# A new main ref publishes two local commits over history predating the policy.
+git read-tree "$bad_root"
+put "$banner" first-push-change
+first_push_commit=$(make_commit 'Undocumented first push change' -p "$bad_root")
+put docs/USAGE.md first-push-docs
+first_push_tip=$(make_commit 'Docs-only first push tip' -p "$first_push_commit")
+git update-ref HEAD "$first_push_tip"
+expect 0 ./check-docs.sh --commit "$first_push_tip"
+expect 1 ./check-docs.sh --range "$bad_root" "$first_push_tip"
+contains "docs-check: $first_push_commit: missing images"
+rejects "docs-check: $bad_root:"
+
+first_push_step=$tmp/first-push.sh
+awk '
+    /^      - name: Check documentation for each commit$/ { step=1; next }
+    step && /^        run: \|$/ { body=1; next }
+    body && /^          / { print substr($0, 11); next }
+    body && /^$/ { print; next }
+    body { exit }
+' "$source_dir/.github/workflows/ci.yml" > "$first_push_step"
+[[ -s $first_push_step ]] || { echo 'Documentation check workflow shell step missing' >&2; exit 1; }
+zeros=0000000000000000000000000000000000000000
+event=$tmp/first-push-event.json
+check_first_push() {
+    EVENT=push BEFORE="$zeros" SHA="$first_push_tip" \
+        GITHUB_EVENT_PATH="$event" bash -eo pipefail "$first_push_step"
+}
+write_push_event() {
+    printf '{"ref":"%s","created":true,"before":"%s","after":"%s","commits":%s%s}\n' \
+        "$1" "$zeros" "$2" "$3" "${4-}" > "$event"
+}
+write_push_event refs/heads/main "$first_push_tip" \
+    "[{\"id\":\"$first_push_commit\"},{\"id\":\"$first_push_tip\"}]"
+expect 1 check_first_push
+contains "docs-check: $first_push_commit: missing images"
+rejects "docs-check: $bad_root:"
+rejects "docs-check: $first_push_tip:"
+
+tip_only="[{\"id\":\"$first_push_tip\"}]"
+write_push_event refs/heads/main "$first_push_tip" "$tip_only"
+expect 0 check_first_push
+write_push_event refs/heads/main "$first_push_tip" "$tip_only" ',"size":2'
+expect 2 check_first_push
+contains 'invalid or incomplete first-push commit list'
+write_push_event refs/heads/main "$first_push_tip" "[{\"id\":\"$first_push_commit\"}]"
+expect 2 check_first_push
+contains 'invalid or incomplete first-push commit list'
+write_push_event refs/heads/main "$first_push_commit" "$tip_only"
+expect 2 check_first_push
+contains 'invalid or incomplete first-push commit list'
+write_push_event refs/heads/other "$first_push_tip" "$tip_only"
+expect 2 check_first_push
+contains 'invalid or incomplete first-push commit list'
+write_push_event refs/heads/main "$first_push_tip" \
+    "[{\"id\":\"$root\"},{\"id\":\"$first_push_tip\"}]"
+expect 2 check_first_push
+contains 'first-push commit is not in the pushed history'
+
+# At the webhook list limit there is no proof that the array is complete.
+limited_list=$(awk -v tip="$first_push_tip" 'BEGIN {
+    printf "[{\"id\":\"%s\"}", tip
+    for (i=1; i<2048; i++) printf ",{\"id\":\"%040d\"}", i
+    print "]"
+}')
+write_push_event refs/heads/main "$first_push_tip" "$limited_list"
+expect 2 check_first_push
+contains 'invalid or incomplete first-push commit list'
+write_push_event refs/heads/main "$first_push_tip" "$tip_only"
+expect 2 env EVENT=push BEFORE="$zeros" SHA="$first_push_tip" \
+    GITHUB_EVENT_PATH="$tmp/missing.json" bash -eo pipefail "$first_push_step"
+contains 'invalid or incomplete first-push commit list'
+
 printf '%s\n' "$full" > .git/shallow
 expect 2 ./check-docs.sh --range "$root" "$full"
 contains 'full Git history is required'
