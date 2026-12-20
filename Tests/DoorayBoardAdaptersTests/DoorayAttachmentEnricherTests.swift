@@ -266,6 +266,178 @@ struct DoorayAttachmentEnricherTests {
         #expect(enricher.matchAttachment(in: response, for: delivery(1, channel: "702"))?.title == "@demo")
     }
 
+    @Test("Retiring a room's attachment claim does not suppress a distinct row in another room",
+          arguments: [300, 301])
+    func retirementDoesNotSuppressAnotherRoom(claimCount: Int) throws {
+        let enricher = DoorayAttachmentEnricher()
+        let base = 1_800_000_000.0
+
+        func row(_ index: Int, channel: String) -> [String: Any] {
+            ["sentAt": (base + Double(index)) * 1_000, "channelId": channel,
+             "id": "row-\(index)", "text": "Build details", "attachments": [["title": "Build \(index)"]]]
+        }
+
+        func delivery(_ index: Int, channel: String, recId: Int64) -> DoorayNotification {
+            DoorayNotification(recId: recId, title: "Builds", subtitle: nil, body: "Build details",
+                               priority: .bot, deliveredDate: Date(timeIntervalSince1970: base + Double(index) + 1),
+                               isTest: false, channelId: channel)
+        }
+
+        for index in 0..<claimCount {
+            let attachment = enricher.matchAttachment(in: [row(index, channel: "701")],
+                                                      for: delivery(index, channel: "701", recId: Int64(index)))
+            try #require(attachment?.title == "Build \(index)")
+        }
+
+        #expect(enricher.matchAttachment(in: [row(0, channel: "701")],
+                                        for: delivery(0, channel: "701", recId: 401)) == nil)
+        #expect(enricher.matchAttachment(in: [row(-1, channel: "702")],
+                                        for: delivery(-1, channel: "702", recId: 402))?.title == "Build -1")
+        #expect(enricher.matchAttachment(in: [row(1, channel: "702")],
+                                        for: delivery(1, channel: "702", recId: 403))?.title == "Build 1")
+    }
+
+    @Test("Webhook bursts preserve send order when delivery coincides with the next send", arguments: [false, true])
+    func webhookPairAtNextSendTimePreservesSendOrder(reversed: Bool) {
+        let enricher = DoorayAttachmentEnricher()
+        let sentAt = 1_800_000_000.0
+        let logs: [[String: Any]] = [
+            ["sentAt": sentAt * 1000, "text": "Comment", "senderName": "News", "id": "1", "seq": 1,
+             "attachments": [["title": "First"]]],
+            ["sentAt": (sentAt + 1) * 1000, "text": "Comment", "senderName": "News", "id": "2", "seq": 2,
+             "attachments": [["title": "Second"]]],
+        ]
+        let response = reversed ? Array(logs.reversed()) : logs
+        func delivery(_ recId: Int64) -> DoorayNotification {
+            DoorayNotification(recId: recId, title: "Dooray! News", subtitle: nil, body: "Comment",
+                               sender: "News", priority: .bot,
+                               deliveredDate: Date(timeIntervalSince1970: sentAt + Double(recId)),
+                               isTest: false, channelId: "701")
+        }
+        #expect(enricher.matchAttachment(in: response, for: delivery(1))?.title == "First")
+        #expect(enricher.matchAttachment(in: response, for: delivery(2))?.title == "Second")
+    }
+
+    @Test("A webhook burst with an unorderable oldest timestamp stays ambiguous", arguments: [false, true])
+    func webhookBurstDoesNotGuessUnorderedRows(reversed: Bool) {
+        let enricher = DoorayAttachmentEnricher()
+        let sentAt = 1_800_000_000.0
+        let logs: [[String: Any]] = [
+            ["sentAt": sentAt * 1000, "text": "Comment", "id": "1",
+             "attachments": [["title": "First"]]],
+            ["sentAt": sentAt * 1000, "text": "Comment", "id": "3", "seq": 3,
+             "attachments": [["title": "Third"]]],
+            ["sentAt": sentAt * 1000, "text": "Comment", "id": "2", "seq": 2,
+             "attachments": [["title": "Second"]]],
+            ["sentAt": (sentAt + 1) * 1000, "text": "Comment", "id": "4", "seq": 4,
+             "attachments": [["title": "Newest"]]],
+        ]
+        let item = DoorayNotification(
+            recId: 1, title: "Dooray! News", subtitle: nil, body: "Comment", priority: .bot,
+            deliveredDate: Date(timeIntervalSince1970: sentAt + 1), isTest: false, channelId: "701"
+        )
+        let response = reversed ? Array(logs.reversed()) : logs
+        #expect(enricher.matchAttachment(in: response, for: item) == nil)
+
+        var future = logs[3]
+        future["sentAt"] = (sentAt + 2) * 1000
+        let straddling = reversed ? [future, logs[0]] : [logs[0], future]
+        #expect(enricher.matchAttachment(in: straddling, for: item) == nil)
+    }
+
+    @Test("An older webhook keeps its attachment when the newer webhook fetches first",
+          arguments: [false, true], [false, true])
+    func webhookRetryPreservesAttachmentOwnership(secondBeforeRetry: Bool, reversedRows: Bool) async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = "webhook-\(UUID().uuidString.lowercased()).example.invalid"
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('.\(host)', 'SESSION', 'fixture-only', 100, 100);")
+            }
+
+            let channel = "701"
+            let baseTime = Date(timeIntervalSince1970: 1_800_000_000)
+            let clock = FakeClock(initialDate: baseTime.addingTimeInterval(3))
+            let scheduler = FakeScheduler(clock: clock)
+            let baseMs = baseTime.timeIntervalSince1970 * 1000
+            let logs: [[String: Any]] = [
+                ["id": "11", "seq": 11, "sentAt": baseMs, "text": "Comment", "attachments": [["title": "@demo"]]],
+                ["id": "12", "seq": 12, "sentAt": baseMs + 1000, "text": "Comment", "attachments": [["title": "general"]]],
+            ]
+            let empty = Data(#"{"result":{"content":{"logs":[]}}}"#.utf8)
+            let populated = try JSONSerialization.data(withJSONObject: [
+                "result": ["content": ["logs": reversedRows ? Array(logs.reversed()) : logs]],
+            ])
+            let requests = LockedBox(0)
+            StubURLProtocol.register(host: host) { request in
+                let call = requests.withLock { count in
+                    count += 1
+                    return count
+                }
+                return (
+                    HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!,
+                    call == 1 ? empty : populated
+                )
+            }
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            defer {
+                session.invalidateAndCancel()
+                StubURLProtocol.unregister(host: host)
+            }
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host),
+                session: session, clock: clock, scheduler: scheduler, callbackQueue: nil
+            )
+
+            func delivery(_ recId: Int64) -> DoorayNotification {
+                DoorayNotification(recId: recId, title: "Dooray! News", subtitle: nil, body: "Comment",
+                                   priority: .bot, deliveredDate: baseTime.addingTimeInterval(1 + Double(recId)),
+                                   isTest: false, channelId: channel)
+            }
+            let first = delivery(1)
+            let second = delivery(2)
+            let completed = LockedArray<(id: UUID, title: String?)>()
+            enricher.enrich(notification: first, channelId: channel) { completed.append(($0, $1?.title)) }
+            for _ in 0..<200 where !enricher.hasPendingRetryForTesting {
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            try #require(enricher.hasPendingRetryForTesting)
+            #expect(requests.value == 1)
+            #expect(completed.isEmpty)
+
+            if !secondBeforeRetry {
+                scheduler.advance(by: 1)
+                for _ in 0..<200 where completed.isEmpty {
+                    try await Task.sleep(nanoseconds: 5_000_000)
+                }
+                try #require(completed.count == 1)
+            }
+
+            enricher.enrich(notification: second, channelId: channel) { completed.append(($0, $1?.title)) }
+            if secondBeforeRetry {
+                // Join the newer delivery's fetch without requiring its enrichment to finish
+                // before the older retry; an implementation can defer the newer result.
+                let page: DoorayChannelLogsPage? = await withCheckedContinuation { continuation in
+                    enricher.fetchRecentChannelLogs(channelId: channel) { continuation.resume(returning: $0) }
+                }
+                #expect(page?.entries.map(\.id).sorted() == ["11", "12"])
+                scheduler.advance(by: 1)
+            }
+
+            for _ in 0..<200 where completed.count < 2 {
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            let results = completed.elements
+            #expect(results.map(\.id).filter { $0 == first.id }.count == 1)
+            #expect(results.map(\.id).filter { $0 == second.id }.count == 1)
+            #expect(results.first { $0.id == first.id }?.title == "@demo")
+            #expect(results.first { $0.id == second.id }?.title == "general")
+        }
+    }
+
     @Test("A matched attachment promotes a mention even when the keyword is in field five", arguments: [4, 5])
     func matchedAttachmentPromotesMentionBeyondPreviewFields(fieldIndex: Int) throws {
         let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
