@@ -460,16 +460,12 @@ extension BoardEngine {
         failedSummaryFingerprints.removeAll()
         failedSummaryFingerprintOrder.removeAll()
         let settings = settingsStore.load()
+        let isVisible = settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden
+        // Enabling out of view must leave the request for the next reveal. Disabling still
+        // clears summary state and cancels any existing work, even while out of view.
+        guard isVisible || !settings.enableOnDeviceSummary else { return [] }
         var effects: [BoardEffect] = []
-        guard settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden else {
-            _ = syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
-            return effects.filter {
-                if case .cancelCardSummary = $0 { return true }
-                return false
-            }
-        }
-        let changed = syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
-        if changed {
+        if syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects), isVisible {
             effects.insert(.renderBoard(_snapshot), at: 0)
         }
         return effects

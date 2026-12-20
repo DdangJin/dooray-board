@@ -250,6 +250,42 @@ struct Wave4CoreTests {
         #expect(h.engine.snapshot.cards.first?.messages.map(\.recId) == [11])
     }
 
+    @Test(arguments: [false, true])
+    func enablingSummariesOutOfViewDefersTheFirstRequestUntilReveal(screenLocked: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(enableOnDeviceSummary: false))
+        let message = DoorayNotification(
+            recId: 1, title: "개발팀", subtitle: nil,
+            body: """
+            API 서버의 응답 지연 원인을 파악 중입니다. 오늘 배포한 변경 사항을 되돌릴지 결정해야 합니다.
+            먼저 오류가 늘기 시작한 시각을 확인하고, 이전 배포와 비교한 수치를 공유해 주세요.
+            데이터베이스 연결 수도 늘어났으니 연결 대기 시간이 함께 늘어났는지 확인 부탁드립니다.
+            """,
+            sender: "홍길동", priority: .group, deliveredDate: h.clock.now(), isTest: false, channelId: "50"
+        )
+        h.engine.show(message)
+        let card = try #require(h.engine.snapshot.cards.first)
+        try #require(CardSummaryPolicy.shouldSummarize(card))
+        if screenLocked {
+            h.engine.setScreenLocked(true)
+        } else {
+            h.engine.setBoardHidden(true)
+        }
+
+        h.store.update { $0.enableOnDeviceSummary = true }
+        #expect(h.engine.refreshSummariesForSettingsChange().isEmpty)
+
+        let revealed = screenLocked ? h.engine.setScreenLocked(false) : h.engine.setBoardHidden(false)
+        let requestedCards = revealed.compactMap { effect -> UUID? in
+            if case .requestCardSummary(let card, _) = effect { return card.id }
+            return nil
+        }
+        #expect(requestedCards == [card.id])
+        #expect(!h.engine.refreshSummariesForSettingsChange().contains {
+            if case .requestCardSummary = $0 { return true }
+            return false
+        })
+    }
+
     @Test("Substantive-only summary fingerprint skips trivial acks and keeps stale summary until refreshed")
     func staleWhileRevalidateAndTrivialAckFingerprint() throws {
         var settings = SettingsSnapshot()
