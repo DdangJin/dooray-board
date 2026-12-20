@@ -26,6 +26,79 @@ final class SettingsNavigationUITests: XCTestCase {
         XCTAssertEqual(controller.hiddenRoomRowTitlesForTesting, ["주간 회의"])
     }
 
+    func testRoomSearchRefreshUpdatesSectionTotalsForNonmatchingRooms() throws {
+        let expiry = Date(timeIntervalSince1970: 1_800_003_600)
+        var settings = SettingsSnapshot(
+            hiddenChannelTitles: ["주간 회의", "일일 회의"],
+            mutedUntilByTitle: ["주간 업무": expiry],
+            vipChannelTitles: ["주간 알림"]
+        )
+        let controller = makeController(state: makeState(settings: settings))
+        defer { controller.close() }
+        controller.selectTabForTesting(index: 2)
+        controller.setRoomsSearchQueryForTesting("주간")
+        let page = try XCTUnwrap(controller.tabViewForTesting.selectedTabViewItem?.view)
+
+        settings.hiddenChannelTitles.insert("월간 회의")
+        settings.vipChannelTitles.insert("월간 알림")
+        settings.mutedUntilByTitle["월간 업무"] = expiry
+        controller.refresh(state: makeState(settings: settings))
+
+        XCTAssertEqual(controller.roomsSearchFieldForTesting.stringValue, "주간")
+        XCTAssertEqual(controller.hiddenRoomRowTitlesForTesting, ["주간 회의"])
+        let labels = descendants(of: NSTextField.self, in: page).map(\.stringValue)
+        XCTAssertTrue(labels.contains("숨긴 대화방 (3개)"), "\(labels)")
+        XCTAssertTrue(labels.contains("VIP 대화방 (2개)"), "\(labels)")
+        XCTAssertTrue(labels.contains("일시 알림 끄기 (2개)"), "\(labels)")
+    }
+
+    func testTemporaryMuteRefreshUpdatesRelativeTimeAcrossMidnight() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let midnight = try XCTUnwrap(calendar.date(from: DateComponents(year: 2027, month: 1, day: 2)))
+        let before = midnight.addingTimeInterval(-60)
+        let after = midnight.addingTimeInterval(60)
+        let expiry = midnight.addingTimeInterval(3_600)
+        let title = "주간 업무"
+        let settings = SettingsSnapshot(mutedUntilByTitle: [title: expiry])
+        let controller = makeController(state: makeState(settings: settings, now: before, calendar: calendar))
+        defer { controller.close() }
+        controller.selectTabForTesting(index: 2)
+        let page = try XCTUnwrap(controller.tabViewForTesting.selectedTabViewItem?.view)
+
+        func label(relativeTo now: Date) -> String {
+            "\(title) (\(BoardFormatters.formatWakeTime(expiry, relativeTo: now, calendar: calendar))까지)"
+        }
+
+        let originalLabel = try XCTUnwrap(descendants(of: NSTextField.self, in: page).first { $0.stringValue == label(relativeTo: before) })
+        let stillBeforeMidnight = before.addingTimeInterval(30)
+        controller.refresh(state: makeState(settings: settings, now: stillBeforeMidnight, calendar: calendar))
+        XCTAssertTrue(descendants(of: NSTextField.self, in: page).contains { $0 === originalLabel })
+
+        controller.refresh(state: makeState(settings: settings, now: after, calendar: calendar))
+        let labels = descendants(of: NSTextField.self, in: page).map(\.stringValue)
+        XCTAssertTrue(labels.contains(label(relativeTo: after)), "\(labels)")
+        XCTAssertFalse(labels.contains(label(relativeTo: before)), "\(labels)")
+    }
+
+    func testRoomSearchRefreshUpdatesRecentVIPActionForMatchingRoom() throws {
+        var settings = SettingsSnapshot(vipChannelTitles: ["일일 회의"])
+        let recentTitles = ["[TEST] 주간 회의"]
+        let controller = makeController(state: makeState(settings: settings, recentTitles: recentTitles))
+        defer { controller.close() }
+        controller.selectTabForTesting(index: 2)
+        controller.setRoomsSearchQueryForTesting("TEST")
+        let page = try XCTUnwrap(controller.tabViewForTesting.selectedTabViewItem?.view)
+        XCTAssertTrue(descendants(of: NSButton.self, in: page).contains { $0.title == "VIP 지정" })
+
+        settings.vipChannelTitles = ["주간 회의"]
+        controller.refresh(state: makeState(settings: settings, recentTitles: recentTitles))
+
+        let buttons = descendants(of: NSButton.self, in: page)
+        XCTAssertTrue(buttons.contains { $0.title == "숨기기" })
+        XCTAssertFalse(buttons.contains { $0.title == "VIP 지정" })
+    }
+
     func testSectionJumpRevealsQuietHoursWhileKeepingNavigationVisible() throws {
         let controller = makeController()
         defer { controller.close() }
@@ -62,19 +135,29 @@ final class SettingsNavigationUITests: XCTestCase {
         }
     }
 
-    private func makeController() -> SettingsWindowController {
+    private func makeController(
+        state: QuickControlState? = nil
+    ) -> SettingsWindowController {
         SettingsWindowController(
-            state: QuickControlState(
-                settings: SettingsSnapshot(hiddenChannelTitles: ["주간 회의", "일일 회의"]),
-                watcherStatus: .initializing,
-                displays: [], resolvedDisplay: nil, targetDisplayName: "테스트 모니터",
-                highPriorityItems: [], recentItems: [], dismissedHistory: [], snoozedCards: [],
-                recentTitles: [], visibleCount: 0, hasPinnedCards: false, hasUnpinnedCards: false,
-                isSummarizerAvailable: false, updateStatus: .idle, loginItemState: nil,
-                appVersion: "1.0.0", now: Date(timeIntervalSince1970: 1_800_000_000),
-                calendar: Calendar(identifier: .gregorian)
-            ),
+            state: state ?? makeState(settings: SettingsSnapshot(hiddenChannelTitles: ["주간 회의", "일일 회의"])),
             callbacks: SettingsWindowCallbacks()
+        )
+    }
+
+    private func makeState(
+        settings: SettingsSnapshot,
+        recentTitles: [String] = [],
+        now: Date = Date(timeIntervalSince1970: 1_800_000_000),
+        calendar: Calendar = Calendar(identifier: .gregorian)
+    ) -> QuickControlState {
+        QuickControlState(
+            settings: settings,
+            watcherStatus: .initializing,
+            displays: [], resolvedDisplay: nil, targetDisplayName: "테스트 모니터",
+            highPriorityItems: [], recentItems: [], dismissedHistory: [], snoozedCards: [],
+            recentTitles: recentTitles, visibleCount: 0, hasPinnedCards: false, hasUnpinnedCards: false,
+            isSummarizerAvailable: false, updateStatus: .idle, loginItemState: nil,
+            appVersion: "1.0.0", now: now, calendar: calendar
         )
     }
 }
