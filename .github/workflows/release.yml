@@ -178,7 +178,8 @@ jobs:
           temp="$(mktemp -d)"
           trap 'rm -rf "$temp"' EXIT
           NOTES_FILE="$temp/notes"
-          marker="<!-- dooray-board-release-v1 $TAG_NAME $EXPECTED_SHA"
+          marker_type="<!-- dooray-board-release-v1"
+          marker="$marker_type $TAG_NAME $EXPECTED_SHA"
           new_header="$marker $local_digest -->"
           printf '%s\n\n' "$new_header" > "$NOTES_FILE"
           sed -e "s|__TAG_NAME__|${TAG_NAME}|g" -e "s|__DMG_BASENAME__|${DMG_BASENAME}|g" >> "$NOTES_FILE" <<'NOTES'
@@ -247,6 +248,11 @@ jobs:
             assets="$(list_pages "$releases/$release_id/assets")"
             dmg_digest="$(asset_digest "$DMG_BASENAME")"
             checksum_digest="$(asset_digest "$CHECKSUM_NAME")"
+            jq -e --arg dmg "$DMG_BASENAME" '
+              all(.[] | select(.name == $dmg);
+                  .size | type == "number" and floor == . and . >= 0 and . <= 50 * 1024 * 1024)
+            ' <<< "$assets" >/dev/null ||
+              fail "Remote DMG size is invalid or exceeds the in-app updater's 50 MiB limit."
           }
           prepare_checksum() {
             printf '%s  %s\n' "$1" "$DMG_BASENAME" > "$temp/$CHECKSUM_NAME"
@@ -292,8 +298,16 @@ jobs:
           state="$(jq -er '.draft | if type == "boolean" then tostring else error("invalid draft state") end' <<< "$release")"
 
           if [[ "$state" == false ]]; then
+            jq -e '.prerelease == false' <<< "$release" >/dev/null ||
+              fail "Published release $TAG_NAME is a prerelease or has invalid prerelease status."
             read_assets
             [[ -n "$dmg_digest" ]] || fail "Published release $TAG_NAME is missing the DMG."
+            # Legacy releases have no marker. Marked releases must identify
+            # this commit and their published package, not the new rebuild.
+            header="$(jq -er '(.body // "") | split("\n")[0] // ""' <<< "$release")"
+            if [[ "$header" == "$marker_type"* && "$header" != "$marker $dmg_digest -->" ]]; then
+              fail "Published release $TAG_NAME does not match the verified commit and package identity."
+            fi
             prepare_checksum "$dmg_digest"
             [[ "$checksum_digest" == "$expected_checksum" ]] || fail "Published release $TAG_NAME has no matching checksum."
             verify_remote_tag

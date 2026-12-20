@@ -30,10 +30,25 @@ read_app_version() {
     awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' "$DOMAIN_MODELS"
 }
 
+is_release_version() {
+    local LC_ALL=C
+    local -a components
+    local component max=9223372036854775807
+    [[ "$1" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || return 1
+    IFS=. read -r -a components <<< "$1"
+    # Compare decimal strings to avoid overflowing Bash arithmetic.
+    for component in "${components[@]}"; do
+        if (( ${#component} > ${#max} )) ||
+           { (( ${#component} == ${#max} )) && [[ "$component" > "$max" ]]; }; then
+            return 1
+        fi
+    done
+}
+
 check_sync() {
     local app_version
     app_version="$(read_app_version)"
-    if [[ ! "$app_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    if ! is_release_version "$app_version"; then
         echo "FAIL: Invalid or missing appVersion '$app_version' in $DOMAIN_MODELS" >&2
         return 1
     fi
@@ -91,8 +106,8 @@ check_tag() {
 apply_bump() {
     local raw_version="$1"
     local new_version="${raw_version#v}"
-    if [[ ! "$new_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        echo "Error: Invalid SemVer '$raw_version' (expected X.Y.Z or vX.Y.Z)" >&2
+    if ! is_release_version "$new_version"; then
+        echo "Error: Invalid SemVer '$raw_version' (expected X.Y.Z or vX.Y.Z without leading zeros; each component must fit Int64)" >&2
         exit 2
     fi
 

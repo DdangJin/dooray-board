@@ -231,10 +231,12 @@ public enum AppUpdatePolicy {
             return .invalidResponse
         }
 
-        let assets = (payload.assets ?? []).filter { isSafeAssetFilename($0.name) }
-        let universalAsset = assets.first(where: { $0.name.lowercased().hasSuffix("-universal.dmg") })
-        let fallbackDmgAsset = assets.first(where: { $0.name.lowercased().hasSuffix(".dmg") })
-        let chosenDmg = universalAsset ?? fallbackDmgAsset
+        let version = "\(remoteSemver.major).\(remoteSemver.minor).\(remoteSemver.patch)"
+        let canonicalDmg = "DoorayBoard-\(version)-universal.dmg"
+        let assets = (payload.assets ?? []).lazy.filter { isSafeAssetFilename($0.name) }
+        let chosenDmg = assets.first { $0.name == canonicalDmg }
+            ?? assets.first { $0.name.lowercased().hasSuffix("-universal.dmg") }
+            ?? assets.first { $0.name.lowercased().hasSuffix(".dmg") }
 
         let dmgURL: URL?
         let dmgFilename: String?
@@ -259,7 +261,7 @@ public enum AppUpdatePolicy {
         return .updateAvailable(
             AppReleaseInfo(
                 tagName: payload.tagName,
-                version: "\(remoteSemver.major).\(remoteSemver.minor).\(remoteSemver.patch)",
+                version: version,
                 releasePageURL: pageURL,
                 dmgDownloadURL: dmgURL,
                 dmgFilename: dmgFilename,

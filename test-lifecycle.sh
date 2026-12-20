@@ -752,7 +752,54 @@ SH
     verify_case annotated push "$annotated" pass
     verify_case invalid-object push "$(git rev-parse HEAD:marker)" 'resolve the tag push event SHA'
     verify_case manual workflow_dispatch "$original" pass
-    printf 'Release tag verification: 5 cases passed.\n'
+
+    max=9223372036854775807
+    overflow=9223372036854775808
+    version_files=(README.md AGENTS.md docs/PARITY_MATRIX.md docs/USAGE.md Sources/DoorayBoardCore/DomainModels.swift)
+    failed=0
+    for candidate in "$max.$max.$max" "$overflow.0.0" "0.$overflow.0" "0.0.$overflow" "01.15.0"; do
+        for file in "${version_files[@]}"; do cp "$ROOT/$file" "$file"; done
+        bump_status=0
+        ./bump-version.sh "$candidate" > "$work/bump-log" 2>&1 || bump_status=$?
+        if [[ "$candidate" == "$max.$max.$max" ]]; then
+            expected=pass
+            [[ "$bump_status" == 0 ]] || { cat "$work/bump-log" >&2; exit 1; }
+        else
+            expected=reject
+            if [[ "$bump_status" != 2 ]]; then
+                printf 'Version %s: expected bump exit 2, got %s\n' "$candidate" "$bump_status" >&2
+                failed=1
+            fi
+            for file in "${version_files[@]}"; do
+                if ! cmp -s "$ROOT/$file" "$file"; then
+                    printf 'Version %s: rejected bump changed %s\n' "$candidate" "$file" >&2
+                    failed=1
+                fi
+                # Check independently against synchronized but invalid metadata.
+                sed "s/${version//./\\.}/$candidate/g" "$ROOT/$file" > "$file"
+            done
+        fi
+        TAG_NAME="v$candidate"
+        git tag "$TAG_NAME" "$replacement"
+        sync_status=0
+        source_status=0
+        : > "$GITHUB_OUTPUT"
+        ./bump-version.sh --check > "$work/sync-log" 2>&1 || sync_status=$?
+        EVENT_NAME=push EVENT_SHA="$replacement" bash -e "$verify" > "$work/log" 2>&1 || source_status=$?
+        if [[ "$expected" == pass ]]; then
+            if [[ "$sync_status" == 0 && "$source_status" == 0 && $(<"$GITHUB_OUTPUT") == "sha=$replacement" ]]; then
+                continue
+            fi
+        elif [[ "$sync_status" != 0 && "$source_status" != 0 && ! -s "$GITHUB_OUTPUT" ]]; then
+            continue
+        fi
+        printf 'Version %s: expected %s (sync exit %s, verification exit %s, output %s)\n' \
+            "$candidate" "$expected" "$sync_status" "$source_status" "$(<"$GITHUB_OUTPUT")" >&2
+        cat "$work/sync-log" "$work/log" >&2
+        failed=1
+    done
+    [[ "$failed" == 0 ]] || exit 1
+    printf 'Release tag verification: 10 cases passed.\n'
 )
 
 # Publication tests run the workflow shell; no GitHub account or network is used.
@@ -990,5 +1037,33 @@ SH
     jq -e '.draft' remote/release.json >/dev/null
     publish_case draft-retry-complete '' 'publish'
     assert_published_pair
-    printf 'Release tag publication: 26 cases passed.\n'
+
+    failed=0
+    seed_release published
+    jq '.prerelease = true' remote/release.json > prerelease.json
+    mv prerelease.json remote/release.json
+    (publish_case published-prerelease 'is a prerelease' '') || failed=1
+    jq -e '.draft == false and .prerelease == true' remote/release.json >/dev/null
+    assert_published_pair
+
+    seed_release absent
+    jq '.draft = false' owned.json > remote/release.json
+    cp "dist/$dmg" dist/SHA256SUMS.txt remote/
+    printf 'image built after the tag moved\n' > "dist/$dmg"
+    (cd dist && shasum -a 256 "$dmg" > SHA256SUMS.txt)
+    publish_case published-marked-rebuild '' ''
+    (EXPECTED_SHA="$MOVED_SHA" publish_case published-recorded-sha 'Published release' '') || failed=1
+    assert_published_pair
+
+    seed_release published
+    limit=$((50 * 1024 * 1024))
+    for size in "$limit" "$((limit + 1))"; do
+        dd if=/dev/null of="remote/$dmg" bs=1 seek="$size" 2>/dev/null
+        (cd remote && shasum -a 256 "$dmg" > SHA256SUMS.txt)
+        expected=''
+        [[ "$size" == "$limit" ]] || expected='50 MiB limit'
+        (publish_case "published-size-$size" "$expected" '') || failed=1
+    done
+    [[ "$failed" == 0 ]] || exit 1
+    printf 'Release tag publication: 31 cases passed.\n'
 )

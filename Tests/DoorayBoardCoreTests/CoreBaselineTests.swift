@@ -423,6 +423,43 @@ struct CoreBaselineTests {
         #expect(offState.title == "로그인 시 자동 시작")
     }
 
+    @Test(arguments: ["canonical only", "canonical first", "extra first"])
+    func appUpdatePolicySelectsCanonicalPublishedDMG(assetOrder: String) throws {
+        let canonical = "DoorayBoard-1.15.0-universal.dmg"
+        let extra = "DoorayBoard-1.15.0-preview-universal.dmg"
+        let checksum = "SHA256SUMS.txt"
+        let releaseURL = "https://github.com/DdangJin/dooray-board/releases"
+        let downloadURL = "\(releaseURL)/download/v1.15.0"
+        let dmgs: [String]
+        switch assetOrder {
+        case "canonical only": dmgs = [canonical]
+        case "canonical first": dmgs = [canonical, extra]
+        default: dmgs = [extra, canonical]
+        }
+        let assets = (dmgs + [checksum]).map { name in
+            """
+            {"name":"\(name)","browser_download_url":"\(downloadURL)/\(name)"}
+            """
+        }.joined(separator: ",")
+        let json = """
+        {
+          "tag_name": "v1.15.0",
+          "html_url": "\(releaseURL)/tag/v1.15.0",
+          "assets": [\(assets)]
+        }
+        """
+        let release = try #require(
+            AppUpdatePolicy.parseLatestReleaseJSON(Data(json.utf8), currentVersion: "1.14.0")
+        )
+        let selected = try #require(release.dmgFilename)
+        let hash = String(repeating: "a", count: 64)
+        let sums = "\(hash)  \(canonical)\n"
+        #expect(release.sha256SumsURL?.absoluteString == "\(downloadURL)/\(checksum)")
+        #expect(selected == canonical)
+        #expect(release.dmgDownloadURL?.absoluteString == "\(downloadURL)/\(canonical)")
+        #expect(AppUpdatePolicy.parseExpectedSHA256(from: sums, filename: selected) == hash)
+    }
+
     @Test("AppUpdatePolicy parses SemVer, validates GitHub Releases JSON/SHA-256, and enforces /Applications eligibility")
     func appUpdatePolicyParsingAndValidation() {
         #expect(SemanticVersion(parsing: "v1.12.0") == SemanticVersion(major: 1, minor: 12, patch: 0))
