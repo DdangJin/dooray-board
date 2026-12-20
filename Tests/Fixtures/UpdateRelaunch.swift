@@ -16,7 +16,8 @@ struct UpdateRelaunchFixture {
         defer { defaults.removePersistentDomain(forName: suite) }
         let app = AppDelegate(settingsStore: UserDefaultsSettingsStore(defaults: defaults),
                               logger: ConsoleLogger(filePath: directory.appendingPathComponent("app.log").path))
-        precondition(app.loginItemManager.legacyLaunchAgentPath == plist.path, "expected an isolated stale LaunchAgent plist")
+        let loginItemManager = ServiceManagementLoginItemManager(homeDirectory: directory.path)
+        precondition(loginItemManager.legacyLaunchAgentPath == nil, "an empty stale plist is not a configured job")
 
         struct HelperStartFailed: Error {}
         let bundle = directory.appendingPathComponent("Updated DoorayBoard.app").path

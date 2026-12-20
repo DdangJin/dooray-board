@@ -15,7 +15,9 @@ mkdir -p "$sandbox/bin" "$HOME/Library/LaunchAgents"
 cd "$sandbox"
 for script in install-launchagent.sh uninstall.sh launchagent-common.sh; do
     [[ -f $ROOT/$script ]] || continue
-    sed -e 's|/Applications/|$sandbox/|g' -e 's|/tmp/dooray-board|$sandbox/dooray-board|g' "$ROOT/$script" > "$script"
+    sed -e 's|/Applications/|$sandbox/|g' -e 's|/tmp/dooray-board|$sandbox/dooray-board|g' \
+        -e 's|$(pgrep |$("$sandbox/bin/pgrep" |g' -e 's|$(ps |$("$sandbox/bin/ps" |g' \
+        -e 's|$(lsof |$("$sandbox/bin/lsof" |g' "$ROOT/$script" > "$script"
 done
 cat > bin/stub <<'STUB'
 #!/bin/bash
@@ -24,21 +26,48 @@ case ${0##*/} in
     launchctl)
         case $1 in
             print) [[ $SCENARIO != domain ]] || exit 1
-                [[ $2 == */*/* && ! -e registered ]] && exit 113
-                exit 0 ;;
-            bootout) [[ $SCENARIO != bootout ]] || exit 5
+                if [[ $2 == */*/* ]]; then
+                    [[ -e registered ]] || exit 113
+                    printf '\tpath = %s\n' "$(<registered-path)"
+                fi ;;
+            bootout) [[ $2 == "gui/$(id -u)/io.github.ddangjin.dooray-board" ]] || exit 90
+                [[ $SCENARIO != bootout ]] || exit 5
                 rm -f "$sandbox/registered"
+                if [[ $SCENARIO == signal-bootout ]]; then /bin/kill -HUP "$PPID"; fi
                 [[ $SCENARIO != raced ]] ;;
-            bootstrap) [[ $SCENARIO != bootstrap ]] ;;
+            print-disabled)
+                if [[ -e disabled ]]; then printf '\t"%s" => disabled\n' io.github.ddangjin.dooray-board; fi ;;
+            enable|disable)
+                [[ $2 == "gui/$(id -u)/io.github.ddangjin.dooray-board" ]] || exit 90
+                if [[ $1 == enable ]]; then rm -f "$sandbox/disabled"; else touch disabled; fi ;;
+            bootstrap)
+                [[ $2 == "gui/$(id -u)" && $3 == "$HOME/Library/LaunchAgents/"* ]] || exit 90
+                if cmp -s "$3" "$sandbox/original.plist"; then
+                    printf 'original\n' > "$sandbox/registered"
+                else
+                    case $SCENARIO in
+                        bootstrap*) exit 5 ;;
+                        signal)
+                            printf 'replacement\n' > "$sandbox/registered"
+                            /bin/kill -TERM "$PPID"
+                            exit 5 ;;
+                    esac
+                    printf 'replacement\n' > "$sandbox/registered"
+                fi ;;
             *) exit 0 ;;
         esac ;;
     pgrep) [[ $SCENARIO != query ]] || exit 2
-        [[ $SCENARIO == stuck || $SCENARIO == relative || $SCENARIO == unrelated ]] || exit 1
-        echo 99999999 ;;
-    lsof) [[ $SCENARIO != unrelated ]] || { echo n/other/DoorayBoard; exit; }
+        case $SCENARIO in stuck|relative|alias|unrelated|spoofed) echo 99999999 ;; *) exit 1 ;; esac ;;
+    lsof) case $SCENARIO in
+        unrelated|spoofed) echo n/other/DoorayBoard; exit ;;
+        alias) echo "n$sandbox/absolute-alias"; exit ;;
+        esac
         echo "n$sandbox/DoorayBoard.app/Contents/MacOS/DoorayBoard" ;;
-    ps) [[ $SCENARIO != unrelated ]] || { echo /other/DoorayBoard; exit; }
-        [[ $SCENARIO != relative ]] || { echo ./DoorayBoard; exit; }
+    ps) case $SCENARIO in
+        unrelated) echo /other/DoorayBoard; exit ;;
+        relative) echo ./DoorayBoard; exit ;;
+        alias) echo "$sandbox/absolute-alias --display Demo"; exit ;;
+        esac
         echo "$sandbox/DoorayBoard.app/Contents/MacOS/DoorayBoard --display Demo" ;;
     rm) for arg do case $arg in -*|"$sandbox"/*|"$HOME"/*) ;; *) exit 90 ;; esac; done
         exec /bin/rm "$@" ;;
@@ -63,10 +92,21 @@ run_case() {
     chmod +x "$app/Contents/MacOS/DoorayBoard"
     plutil -create xml1 "$app/Contents/Info.plist"
     plutil -insert CFBundleIdentifier -string "$label" "$app/Contents/Info.plist"
-    echo original > "$plist"
-    touch registered
+    plutil -create xml1 "$plist.new"
+    plutil -insert Label -string "$label" "$plist.new"
+    plutil -insert Program -string "$app/Contents/MacOS/DoorayBoard" "$plist.new"
+    cp "$plist.new" original.plist
+    mv "$plist.new" "$plist"
+    printf 'original\n' > registered
+    printf '%s\n' "$plist" > registered-path
+    printf 'unrelated\n' > other-agent
+    /bin/rm -f absolute-alias disabled
     case $SCENARIO in
-        absent) /bin/rm -f registered ;;
+        absent|bootstrap-unloaded) /bin/rm -f registered ;;
+        bootstrap-fresh) /bin/rm -f registered "$plist" ;;
+        bootstrap-disabled) /bin/rm -f registered; touch disabled ;;
+        alias) ln -s "$app/Contents/MacOS/DoorayBoard" absolute-alias ;;
+        other-registration) printf '%s\n' "$HOME/Library/LaunchAgents/other.plist" > registered-path ;;
         missing) /bin/rm -rf "$app" ;;
         foreign) plutil -replace CFBundleIdentifier -string other "$app/Contents/Info.plist" ;;
         link) mv "$app" "$sandbox/target-$command"; ln -s "$sandbox/target-$command" "$app" ;;
@@ -74,29 +114,43 @@ run_case() {
     : > events
     bash "$command.sh" > output 2>&1 || result=$?
     if [[ $result != "$expected" ]]; then echo "$command $2: expected $expected, got $result"; cat output events; exit 1; fi
-    [[ -f $lock && -f $sandbox/.DoorayBoard.app.old.other ]]
+    [[ -f $lock && -f $sandbox/.DoorayBoard.app.old.other && $(<other-agent) == unrelated ]]
     if [[ $result != 0 ]]; then
         ! grep -Eq 'Installed and started|Removed LaunchAgent' output || exit 1
-        if [[ $SCENARIO != bootstrap ]]; then
-            [[ $(cat "$plist") == original && -d $app ]]
-            ! grep -q 'launchctl bootstrap' events || exit 1
-        fi
+        case $SCENARIO in
+            bootstrap|signal|signal-bootout) cmp "$plist" original.plist && [[ $(<registered) == original ]] || exit 1 ;;
+            bootstrap-disabled)
+                cmp "$plist" original.plist && [[ ! -e registered && -e disabled ]] || exit 1
+                grep -q '^launchctl disable ' events ;;
+            bootstrap-unloaded) cmp "$plist" original.plist && [[ ! -e registered ]] || exit 1 ;;
+            bootstrap-fresh) [[ ! -e $plist && ! -e registered ]] || exit 1 ;;
+            *) cmp "$plist" original.plist && [[ -d $app ]] || exit 1
+                ! grep -q '^launchctl bootstrap' events || exit 1 ;;
+        esac
     elif [[ $command == uninstall ]]; then
         [[ ! -e $app && ! -e $plist ]]
     else
         plutil -lint "$plist" >/dev/null
         grep -q 'launchctl bootstrap' events
     fi
-    if [[ $SCENARIO == unrelated ]]; then ! grep -Eq '^(p?kill) ' events || exit 1; fi
-    if [[ $SCENARIO == stuck ]]; then grep -q 'kill -KILL 99999999' events; fi
+    case $SCENARIO in
+        unrelated|spoofed) ! grep -Eq '^(p?kill) ' events || exit 1 ;;
+        stuck|alias) grep -q 'kill -KILL 99999999' events ;;
+        other-registration) ! grep -q '^launchctl bootout' events || exit 1 ;;
+    esac
     echo "PASS $command $2"
 }
 for command in install-launchagent uninstall; do
-    for scenario in bootout domain stuck relative query foreign link; do run_case "$command" "$scenario" 1; done
-    for scenario in absent raced unrelated normal; do run_case "$command" "$scenario" 0; done
+    for scenario in bootout domain stuck relative query foreign link alias other-registration; do run_case "$command" "$scenario" 1; done
+    for scenario in absent raced unrelated normal spoofed; do run_case "$command" "$scenario" 0; done
 done
 run_case uninstall missing 0
 run_case install-launchagent bootstrap 1
+run_case install-launchagent bootstrap-unloaded 1
+run_case install-launchagent bootstrap-fresh 1
+run_case install-launchagent bootstrap-disabled 1
+run_case install-launchagent signal 143
+run_case install-launchagent signal-bootout 129
 )
 
 # DMG publication tests (synthetic slices, no signing or image creation on the host).

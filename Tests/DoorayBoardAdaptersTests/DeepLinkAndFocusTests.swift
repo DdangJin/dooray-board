@@ -615,7 +615,7 @@ struct DeepLinkAndFocusTests {
         #expect(oldestRange != nil && newestRange != nil && oldestRange!.lowerBound < newestRange!.lowerBound)
     }
 
-    @Test("ServiceManagementLoginItemManager maps SMAppService.Status, validates bundle location, and detects legacy LaunchAgent")
+    @Test("ServiceManagementLoginItemManager maps SMAppService.Status and validates bundle location")
     func serviceManagementLoginItemManager() throws {
         #expect(ServiceManagementLoginItemManager.mapSMStatus(.notRegistered) == .notRegistered)
         #expect(ServiceManagementLoginItemManager.mapSMStatus(.enabled) == .enabled)
@@ -623,7 +623,6 @@ struct DeepLinkAndFocusTests {
         #expect(ServiceManagementLoginItemManager.mapSMStatus(.notFound) == .notFound)
 
         try withTempDirectory { dir in
-            let plistPath = dir.appendingPathComponent("\(AppConstants.bundleID).plist")
             let mgrWithoutPlist = ServiceManagementLoginItemManager(
                 bundlePath: "/Applications/DoorayBoard.app",
                 homeDirectory: "/Users/tester",
@@ -632,15 +631,77 @@ struct DeepLinkAndFocusTests {
             #expect(mgrWithoutPlist.locationState == .eligible)
             #expect(mgrWithoutPlist.legacyLaunchAgentPath == nil)
 
-            try Data("plist".utf8).write(to: plistPath)
-            #expect(mgrWithoutPlist.legacyLaunchAgentPath == plistPath.path)
-
             let dmgMgr = ServiceManagementLoginItemManager(
                 bundlePath: "/Volumes/DoorayBoard/DoorayBoard.app",
                 homeDirectory: "/Users/tester",
                 launchAgentsDir: dir.path
             )
             #expect(dmgMgr.locationState == .mountedVolume)
+        }
+    }
+
+    @Test("Only a usable legacy plist counts as configured startup, even without an active job")
+    func r4LegacyLoginItemFixture() throws {
+        try withTempDirectory { home in
+            let bundle = home.appendingPathComponent("Applications/DoorayBoard.app")
+            let executable = bundle.appendingPathComponent("Contents/MacOS/DoorayBoard")
+            let agents = home.appendingPathComponent("Library/LaunchAgents")
+            try FileManager.default.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: agents, withIntermediateDirectories: true)
+            try Data("#!/bin/sh\nexit 0\n".utf8).write(to: executable)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+            let plist = agents.appendingPathComponent("\(AppConstants.bundleID).plist")
+            let manager = ServiceManagementLoginItemManager(bundlePath: bundle.path, homeDirectory: home.path)
+            try #require(manager.locationState == .eligible)
+
+            func menuState() -> LoginItemMenuState {
+                LoginItemPolicy.menuState(
+                    status: .notRegistered,
+                    location: manager.locationState,
+                    hasLegacyLaunchAgent: manager.legacyLaunchAgentPath != nil
+                )
+            }
+
+            let valid = try PropertyListSerialization.data(fromPropertyList: [
+                "Label": AppConstants.bundleID,
+                "ProgramArguments": [executable.path],
+                "RunAtLoad": true,
+                "KeepAlive": true,
+                "LimitLoadToSessionType": "Aqua",
+            ], format: .xml, options: 0)
+            try valid.write(to: plist)
+            #expect(menuState().isChecked)
+
+            try Data().write(to: plist)
+            #expect(!menuState().isChecked, "zero-byte plist")
+
+            let invalid = try PropertyListSerialization.data(fromPropertyList: [
+                "Label": AppConstants.bundleID,
+                "RunAtLoad": true,
+            ], format: .xml, options: 0)
+            try invalid.write(to: plist)
+            #expect(!menuState().isChecked, "plist without a program")
+
+            let alias = home.appendingPathComponent("executable-alias")
+            try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: executable)
+            func writeJob(label: String = AppConstants.bundleID, program: String, argv0: String) throws {
+                let data = try PropertyListSerialization.data(fromPropertyList: [
+                    "Label": label, "Program": program, "ProgramArguments": [argv0], "RunAtLoad": true,
+                ], format: .xml, options: 0)
+                try data.write(to: plist)
+            }
+            try writeJob(program: alias.path, argv0: "custom-name")
+            #expect(menuState().isChecked)
+
+            try writeJob(program: "/bin/sh", argv0: executable.path)
+            #expect(!menuState().isChecked, "Program overrides argv[0]")
+
+            try writeJob(label: "other.job", program: executable.path, argv0: executable.path)
+            #expect(!menuState().isChecked, "filename alone is not the job's label")
+
+            try writeJob(program: executable.path, argv0: executable.path)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: executable.path)
+            #expect(!menuState().isChecked, "the configured app must be executable")
         }
     }
 

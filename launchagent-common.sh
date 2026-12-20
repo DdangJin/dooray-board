@@ -20,47 +20,66 @@ if [[ -e $APP_DIR || -L $APP_DIR ]]; then
     fi
 fi
 
-service_registered() {
-    local status=0
-    launchctl print "$SERVICE" >/dev/null 2>&1 || status=$?
-    if [[ $status == 0 ]]; then return 0; fi
+read_service_registration() {
+    local info line status=0
+    registered=0
+    info=$(launchctl print "$SERVICE" 2>/dev/null) || status=$?
+    if [[ $status == 0 ]]; then
+        while IFS= read -r line; do
+            line=${line#"${line%%[![:space:]]*}"}
+            if [[ $line == 'path = '* ]]; then
+                line=${line#path = }
+                if [[ $line == "$PLIST_PATH" || $line -ef "$PLIST_PATH" ]]; then
+                    registered=1
+                    return 0
+                fi
+                break
+            fi
+        done <<< "$info"
+        echo "Error: $SERVICE is not registered from $PLIST_PATH." >&2
+        return 1
+    fi
     # launchd reports 113 for an unknown service. A missing GUI domain is not success.
-    if [[ $status == 113 ]] && launchctl print "$DOMAIN" >/dev/null; then return 1; fi
+    if [[ $status == 113 ]] && launchctl print "$DOMAIN" >/dev/null; then return 0; fi
     echo "Error: Cannot determine registration of $SERVICE ($status)." >&2
-    exit 1
+    return 1
+}
+
+unregister_dooray_board() {
+    launchctl bootout "$SERVICE" || echo 'Checking registration after bootout failure.' >&2
+    read_service_registration || return 1
+    if (( registered )); then
+        echo "Error: $SERVICE is still registered." >&2
+        return 1
+    fi
 }
 
 collect_app_pids() {
-    local candidates pid command files status=0
+    local candidates pid files line status=0
     app_pids=()
     candidates=$(pgrep -u "$UID_NUM" -x DoorayBoard) || status=$?
     if [[ $status == 1 ]]; then return; fi
     if [[ $status != 0 ]]; then echo 'Error: Process lookup failed.' >&2; exit 1; fi
     for pid in $candidates; do
-        if ! command=$(ps -ww -p "$pid" -o command=); then
-            if kill -0 "$pid" 2>/dev/null; then echo "Error: Cannot inspect PID $pid." >&2; exit 1; fi
+        # argv[0] may be a symlink, or may claim the path of a different executable.
+        if ! files=$(lsof -nP -a -p "$pid" -d txt -Fn 2>/dev/null); then
+            if kill -0 "$pid" 2>/dev/null; then echo "Error: Cannot resolve PID $pid." >&2; exit 1; fi
             continue
         fi
-        if [[ $command == "$APP_BIN" || $command == "$APP_BIN "* ]]; then
-            app_pids+=("$pid")
-        elif [[ $command != /* ]]; then
-            # Relative argv[0] alone cannot distinguish this bundle from another checkout.
-            if ! files=$(lsof -nP -a -p "$pid" -d txt -Fn 2>/dev/null); then
-                if kill -0 "$pid" 2>/dev/null; then echo "Error: Cannot resolve PID $pid." >&2; exit 1; fi
-                continue
+        while IFS= read -r line; do
+            if [[ $line == n/* && ( ${line:1} == "$APP_BIN" || ${line:1} -ef "$APP_BIN" ) ]]; then
+                app_pids+=("$pid")
+                break
             fi
-            if grep -Fxq "n$APP_BIN" <<< "$files"; then app_pids+=("$pid"); fi
-        fi
+        done <<< "$files"
     done
 }
 
 stop_dooray_board() {
     local -a app_pids
     local signal pid attempts
-    if service_registered; then
-        launchctl bootout "$SERVICE" || echo 'Checking registration after bootout failure.' >&2
-        if service_registered; then echo "Error: $SERVICE is still registered." >&2; exit 1; fi
-    fi
+    read_service_registration || exit 1
+    if (( registered )); then unregister_dooray_board || exit 1; fi
     collect_app_pids
     for signal in TERM KILL; do
         if [[ ${#app_pids[@]} == 0 ]]; then return 0; fi

@@ -48,8 +48,34 @@ public final class ServiceManagementLoginItemManager: LoginItemPort, @unchecked 
     }
 
     public var legacyLaunchAgentPath: String? {
-        let plistPath = (launchAgentsDir as NSString).appendingPathComponent("\(AppConstants.bundleID).plist")
-        return FileManager.default.fileExists(atPath: plistPath) ? plistPath : nil
+        let plist = URL(fileURLWithPath: launchAgentsDir).appendingPathComponent("\(AppConstants.bundleID).plist")
+        let files = FileManager.default
+        guard let attributes = try? files.attributesOfItem(atPath: plist.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let data = try? Data(contentsOf: plist),
+              let job = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
+              job["Label"] as? String == AppConstants.bundleID else { return nil }
+
+        // launchd uses Program when present, otherwise the first ProgramArguments entry.
+        let arguments = job["ProgramArguments"] as? [String]
+        if job["ProgramArguments"] != nil && (arguments?.isEmpty ?? true) { return nil }
+        let program: String?
+        if let declaredProgram = job["Program"] {
+            program = declaredProgram as? String
+        } else {
+            program = arguments?.first
+        }
+        guard let program, program.hasPrefix("/") else { return nil }
+        let executable = URL(fileURLWithPath: program).resolvingSymlinksInPath()
+        guard let executableAttributes = try? files.attributesOfItem(atPath: executable.path),
+              executableAttributes[.type] as? FileAttributeType == .typeRegular,
+              files.isExecutableFile(atPath: executable.path) else { return nil }
+
+        let matchesInstallation = ["/Applications/DoorayBoard.app", bundlePath].contains { path in
+            let binaries = URL(fileURLWithPath: path).appendingPathComponent("Contents/MacOS").resolvingSymlinksInPath()
+            return executable.path == binaries.appendingPathComponent("DoorayBoard").path
+        }
+        return matchesInstallation ? plist.path : nil
     }
 
     public func register() throws {
