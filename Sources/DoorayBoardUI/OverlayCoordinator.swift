@@ -318,6 +318,9 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
 
     public func refreshClock() {
         boardPanel?.refreshClock()
+        for panel in activeBanners {
+            panel.refreshClock()
+        }
     }
 
     public func refreshPauseState() {

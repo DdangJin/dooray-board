@@ -103,6 +103,12 @@ final class BannerMessageListView: NSScrollView {
         restoreOffset(target ?? maximumOffset)
     }
 
+    func refreshTimestamps(messages: [DoorayNotification], calendar: Calendar) {
+        for message in messages {
+            rows[message.id]?.updateTimestamp(message.deliveredDate, calendar: calendar)
+        }
+    }
+
     private func removeSummary() {
         guard let summaryView, !summaryView.isHidden else { return }
         summaryView.clear()
@@ -282,7 +288,6 @@ private final class BannerMessageRowView: NSView {
     private let attachmentText = BannerMessageRowView.makeLabel()
     private var divider: Divider?
     private var preview: BannerMediaPreviewView?
-    private var spokenText = ""
 
     init() {
         super.init(frame: .zero)
@@ -300,7 +305,11 @@ private final class BannerMessageRowView: NSView {
     override var isFlipped: Bool { true }
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { .staticText }
-    override func accessibilityLabel() -> String? { spokenText.isEmpty ? nil : spokenText }
+    override func accessibilityLabel() -> String? {
+        let text = [senderLabel, timestamp, body, attachmentTitle, attachmentText]
+            .map(\.stringValue).filter { !$0.isEmpty }.joined(separator: ", ")
+        return text.isEmpty ? nil : text
+    }
 
     func clear() {
         clearMedia()
@@ -309,7 +318,6 @@ private final class BannerMessageRowView: NSView {
         body.stringValue = ""
         attachmentTitle.stringValue = ""
         attachmentText.stringValue = ""
-        spokenText = ""
     }
 
     private func clearMedia() {
@@ -317,12 +325,15 @@ private final class BannerMessageRowView: NSView {
         preview?.update(data: nil, maxSize: .zero)
     }
 
+    func updateTimestamp(_ date: Date, calendar: Calendar) {
+        timestamp.stringValue = BoardFormatters.formatTime(date, calendar: calendar)
+    }
+
     func update(
         _ message: DoorayNotification, width: CGFloat, fontScale: CGFloat, calendar: Calendar,
         mentionBuilder: MentionAttributedTextBuilder, reduceMotion: Bool, showsDivider: Bool, highContrast: Bool
     ) -> CGFloat {
-        let time = BoardFormatters.formatTime(message.deliveredDate, calendar: calendar)
-        timestamp.stringValue = time
+        updateTimestamp(message.deliveredDate, calendar: calendar)
         timestamp.font = .monospacedDigitSystemFont(ofSize: round(11 * fontScale), weight: .regular)
         timestamp.textColor = BoardColors.textWhite(alpha: highContrast ? 0.94 : 0.75)
 
@@ -380,7 +391,6 @@ private final class BannerMessageRowView: NSView {
             text: text, baseFont: .systemFont(ofSize: round(12 * fontScale)),
             baseColor: BoardColors.textWhite(alpha: 0.90)
         )
-        spokenText = [sender, time, original, title, text].filter { !$0.isEmpty }.joined(separator: ", ")
 
         let spacing: CGFloat = 3
         var y = padding

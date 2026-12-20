@@ -444,6 +444,19 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         showWithoutActivating()
     }
 
+    func refreshClock() {
+        updateHeaderTimestamp(for: latestDisplayed)
+        if isExpanded {
+            messageList?.refreshTimestamps(messages: displayMessages, calendar: calendar)
+        }
+    }
+
+    private func updateHeaderTimestamp(for message: DoorayNotification) {
+        guard let label = persistentTimeLabel else { return }
+        label.stringValue = message.isTest ? "테스트" : BoardFormatters.formatTime(message.deliveredDate, calendar: calendar)
+        label.toolTip = BoardFormatters.formatFullDateTime(message.deliveredDate, calendar: calendar)
+    }
+
     public func updateSettings(_ newSettings: SettingsSnapshot, updateFrameImmediately: Bool = true) {
         let previousDuration = self.settings.toastDuration
         if !dismissPaused, let started = dismissStartedAt, totalDismissDuration > 0 {
@@ -1187,13 +1200,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 countBox.isHidden = true
             }
         }
+        updateHeaderTimestamp(for: notification)
         if let timeLabel = persistentTimeLabel {
-            timeLabel.stringValue = notification.isTest
-                ? "테스트"
-                : BoardFormatters.formatTime(notification.deliveredDate, calendar: calendar)
             timeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: round(11 * mult), weight: .regular)
             timeLabel.textColor = BoardColors.textWhite(alpha: motionInput.increaseContrast ? 0.88 : 0.65)
-            timeLabel.toolTip = BoardFormatters.formatFullDateTime(notification.deliveredDate, calendar: calendar)
         }
         if let copyButton {
             copyButton.toolTip = notification.attachment?.validLinkURL != nil ? "첨부 링크 복사" : "메시지 복사"

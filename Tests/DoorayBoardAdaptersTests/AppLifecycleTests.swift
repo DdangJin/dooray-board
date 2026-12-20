@@ -10,7 +10,11 @@ struct AppLifecycleTests {
         try runFixture("ScreenLock")
     }
 
-    private func runFixture(_ name: String) throws {
+    @Test func accessibilityChangeRefreshesStatusIconWithoutNewDelivery() throws {
+        try runFixture("AccessibilityStatusIcon", alongsideDelegate: true)
+    }
+
+    private func runFixture(_ name: String, alongsideDelegate: Bool = false) throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let sources = root.appendingPathComponent("Sources/DoorayBoard")
@@ -21,8 +25,19 @@ struct AppLifecycleTests {
             let runner = directory.appendingPathComponent("fixture")
             var arguments = ["swiftc", "-swift-version", "6", "-warnings-as-errors",
                              "-I", build.path, "-I", build.appendingPathComponent("Modules").path,
-                             "-lsqlite3", "-o", runner.path, fixture.path]
-            for file in ["AppDelegate.swift", "AppDelegate+Actions.swift", "AppDelegate+Menu.swift", "BannerVoiceOverNavigation.swift"] {
+                             "-lsqlite3", "-o", runner.path]
+            let delegate = sources.appendingPathComponent("AppDelegate.swift")
+            if alongsideDelegate {
+                // Same-file fixture may call private observer installation without starting live watchers.
+                let combined = directory.appendingPathComponent("AppDelegateFixture.swift")
+                let delegateCode = try String(contentsOf: delegate, encoding: .utf8)
+                let fixtureCode = try String(contentsOf: fixture, encoding: .utf8)
+                try (delegateCode + "\n" + fixtureCode).write(to: combined, atomically: true, encoding: .utf8)
+                arguments.append(combined.path)
+            } else {
+                arguments += [delegate.path, fixture.path]
+            }
+            for file in ["AppDelegate+Actions.swift", "AppDelegate+Menu.swift", "BannerVoiceOverNavigation.swift"] {
                 arguments.append(sources.appendingPathComponent(file).path)
             }
             for target in ["DoorayBoardAdapters", "DoorayBoardUI", "DoorayBoardCore"] {

@@ -276,11 +276,8 @@ public final class AppSessionCoordinator {
     }
 
     private func applyNotificationEffects(_ update: () -> [BoardEffect]) {
-        let beforePaused = engine.snapshot.pausedArrivalCount
-        applyEffects(update())
-        if engine.snapshot.pausedArrivalCount != beforePaused {
-            onStatusIconNeedsUpdate?()
-        }
+        // Recent history and paused arrivals can change without an active-count effect.
+        applyEffects(update(), refreshStatus: true)
     }
 
     public func initializeFocusState() {
@@ -298,8 +295,16 @@ public final class AppSessionCoordinator {
     }
 
     public func applyEffects(_ effects: [BoardEffect]) {
-        guard !effects.isEmpty else { return }
+        applyEffects(effects, refreshStatus: false)
+    }
+
+    private func applyEffects(_ effects: [BoardEffect], refreshStatus: Bool) {
+        guard !effects.isEmpty else {
+            if refreshStatus { onStatusIconNeedsUpdate?() }
+            return
+        }
         overlayCoordinator.apply(effects)
+        var statusNeedsUpdate = refreshStatus
         var queuedSummaries: [(card: ChannelCard, fingerprint: String, token: UUID)] = []
         let summarizerAvailable = (summarizer?.isAvailable == true) && !(summarizer?.isThrottled ?? false)
         var didChangeBoardOrBanners = false
@@ -330,15 +335,18 @@ public final class AppSessionCoordinator {
                 boardSummaryRequests.removeValue(forKey: cardId)
                 summarizer?.cancelSummary(forCardId: cardId)
             case .notifyActiveCountChanged, .notifyPromotedToMention:
-                onStatusIconNeedsUpdate?()
+                statusNeedsUpdate = true
             case .renderBoard, .showBanner, .updateBanner, .dismissBanner, .dismissAllBanners:
                 didChangeBoardOrBanners = true
             case .executeActivation, .playHighPrioritySound, .scheduleNextSnoozeWake:
                 break
             }
         }
+        if statusNeedsUpdate {
+            onStatusIconNeedsUpdate?()
+        }
         if didChangeBoardOrBanners {
-            onMaintenanceScheduleNeedsUpdate?()
+            rescheduleMaintenanceIfAwake()
         }
 
         if let summarizer, !queuedSummaries.isEmpty {
@@ -516,27 +524,34 @@ public final class AppSessionCoordinator {
         doorayLogWatcher.setDisplaySleeping(false)
         threadReplyWatcher?.setDisplaySleeping(false)
         focusWatcher.setDisplaySleeping(false)
+        let wasDisplaySleeping = engine.snapshot.isDisplaySleeping
         overlayCoordinator.setDisplaySleeping(false)
         applyEffects(engine.setDisplaySleeping(false))
         if settingsStore.load().syncWithMacOSFocus {
             focusWatcher.checkNow()
         }
         handlePauseStateTransition()
-        applyEffects(engine.pruneExpiredNotifications())
+        pruneExpiredNotifications()
         applyEffects(engine.wakeDueSnoozedCards())
         overlayCoordinator.relayoutIfNeeded()
         overlayCoordinator.refreshClock()
+        if !wasDisplaySleeping {
+            // A system wake may arrive without a preceding display-sleep event.
+            rescheduleMaintenanceIfAwake()
+        }
     }
 
     public func handleClockChanged() {
         handlePauseStateTransition()
         applyEffects(engine.wakeDueSnoozedCards())
         overlayCoordinator.refreshClock()
+        rescheduleMaintenanceIfAwake()
     }
 
     public func handleTimeZoneChanged() {
         handlePauseStateTransition()
         overlayCoordinator.refreshClock()
+        rescheduleMaintenanceIfAwake()
     }
 
     public func handleExternalWindowActivationOrSpaceChange() {
@@ -575,6 +590,11 @@ public final class AppSessionCoordinator {
         ])
     }
 
+    private func rescheduleMaintenanceIfAwake() {
+        guard !engine.snapshot.isDisplaySleeping else { return }
+        onMaintenanceScheduleNeedsUpdate?()
+    }
+
     public func nextMaintenanceWakeDelay(now: Date? = nil) -> TimeInterval {
         let current = now ?? clock.now()
         let cal = calendar.calendar
@@ -605,8 +625,15 @@ public final class AppSessionCoordinator {
         logger?.log("app", "memoryPressureHandled", level: .warning, fields: ["critical": .bool(critical)])
     }
 
+    private func pruneExpiredNotifications() {
+        let muteCount = settingsStore.load().mutedUntilByTitle.count
+        let effects = engine.pruneExpiredNotifications()
+        let mutesChanged = muteCount > 0 && settingsStore.load().mutedUntilByTitle.count != muteCount
+        applyEffects(effects, refreshStatus: mutesChanged)
+    }
+
     public func handleAutoExpireTick() {
-        applyEffects(engine.pruneExpiredNotifications())
+        pruneExpiredNotifications()
         applyEffects(engine.wakeDueSnoozedCards())
         let settings = settingsStore.load()
         if settings.syncWithMacOSFocus {
@@ -1080,15 +1107,15 @@ public final class AppSessionCoordinator {
 
     public func selectAutoExpire(_ opt: AutoExpireOption) {
         settingsStore.update { $0.autoExpireOption = opt }
-        applyEffects(engine.pruneExpiredNotifications())
-        onMaintenanceScheduleNeedsUpdate?()
+        pruneExpiredNotifications()
+        rescheduleMaintenanceIfAwake()
         logger?.log("app", "autoExpireChanged", fields: ["minutes": .number(opt.rawValue)])
     }
 
     public func toggleKeepHighPriorityOnAutoExpire() {
         let updated = settingsStore.update { $0.keepHighPriorityOnAutoExpire.toggle() }
-        applyEffects(engine.pruneExpiredNotifications())
-        onMaintenanceScheduleNeedsUpdate?()
+        pruneExpiredNotifications()
+        rescheduleMaintenanceIfAwake()
         logger?.log("app", "keepHighPriorityOnAutoExpireChanged", fields: ["enabled": .bool(updated.keepHighPriorityOnAutoExpire)])
     }
 

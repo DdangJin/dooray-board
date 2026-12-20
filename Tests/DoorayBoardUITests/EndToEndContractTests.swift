@@ -569,6 +569,77 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertEqual(recent.first?.thread, thread)
     }
 
+    func testLateMatchedSenderRefreshesOpenRecentDrawer() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .banner,
+            targetDisplayName: "Offscreen Display",
+            targetDisplayId: 1
+        ))
+        defer { h.overlay.stop() }
+
+        let thread = ThreadIdentity(channelId: "9101", parentRoom: "팀", topic: "배포")
+        let os = NotificationClassifier.makeNotification(
+            recId: 812, title: "팀 | 배포", subtitle: nil, body: "완료",
+            deliveredDate: h.clock.now(), isTest: false, channelId: thread.channelId,
+            rule: MentionRule()
+        )
+        let server = NotificationClassifier.makeNotification(
+            recId: 0, title: os.title, subtitle: nil, body: "완료",
+            deliveredDate: os.deliveredDate, isTest: false, channelId: thread.channelId,
+            rule: MentionRule(), explicitSender: "지수", thread: thread, channelSeq: 2
+        )
+        XCTAssertNil(os.sender)
+        XCTAssertEqual(server.matchingDeliveryIndex(in: [os]), 0)
+
+        let coordinator = h.coordinator
+        let displays = [h.display]
+        let panel = QuickControlPanel(callbacks: coordinator.buildQuickControlCallbacks())
+        defer { panel.dismiss() }
+        // AppDelegate's status refresh updates a visible Quick Control panel.
+        coordinator.onStatusIconNeedsUpdate = { [weak coordinator, weak panel] in
+            guard let coordinator, let panel, panel.isVisible else { return }
+            panel.update(state: coordinator.buildQuickControlState(displays: displays))
+        }
+        let watcherStatus = WatcherStatus.watching(appId: 59, lastRecId: 812)
+        h.watcher.onEvent?(.statusChanged(watcherStatus))
+        h.watcher.onEvent?(.notifications([os]))
+        h.threadReplyWatcher.onThreadsConfirmed?([thread])
+        let banner = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        XCTAssertEqual(banner.notification.thread, thread)
+
+        panel.show(
+            anchoredTo: NSRect(x: -4900, y: -4300, width: 32, height: 24),
+            state: coordinator.buildQuickControlState(displays: displays),
+            visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 800)
+        )
+        panel.simulateRecentDrawerToggleForTesting()
+        func renderedRow() throws -> String {
+            let root = try XCTUnwrap(panel.contentView)
+            let label = try XCTUnwrap(allSubviews(in: root).compactMap { $0 as? NSTextField }.first {
+                !$0.isHiddenOrHasHiddenAncestor && $0.stringValue.hasSuffix("완료")
+            })
+            XCTAssertTrue(label.window === panel)
+            return label.stringValue
+        }
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertEqual(try renderedRow(), "팀 · 배포 — 완료")
+
+        let match = try XCTUnwrap(h.threadReplyWatcher.onDeliveryMatched)
+        match(server, os.id)
+        XCTAssertEqual(h.overlay.activeBannerCount, 1)
+        XCTAssertEqual(banner.notification.sender, "지수")
+        XCTAssertEqual(coordinator.recentNotificationMenuItems().map(\.id), [os.id])
+        XCTAssertEqual(coordinator.recentNotificationMenuItems().first?.sender, "지수")
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertEqual(try renderedRow(), "팀 · 배포 — 지수: 완료")
+
+        // Repeating the same watcher status on the same panel separates missing
+        // invalidation from a formatter or panel render-key defect.
+        h.watcher.onEvent?(.statusChanged(watcherStatus))
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertEqual(try renderedRow(), "팀 · 배포 — 지수: 완료")
+    }
+
     func testTitleOnlyBannerMasksInPrivacyModeWithoutBadgeAndClosesOnParentMuteConfirmation() throws {
         let thread = ThreadIdentity(channelId: "th-operations", parentRoom: "개발팀", topic: "운영")
         let title = "개발팀 | 운영"

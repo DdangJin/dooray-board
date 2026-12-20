@@ -409,7 +409,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.logger.log("app", "woke")
-                self.startAutoExpireTimer()
                 self.sessionCoordinator.handleDisplayOrSystemWake()
             }
         }
@@ -433,9 +432,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self else { return }
-                self.startAutoExpireTimer()
-                self.sessionCoordinator.handleDisplayOrSystemWake()
+                self?.sessionCoordinator.handleDisplayOrSystemWake()
             }
         }
 
@@ -531,7 +528,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     self.overlayCoordinator.endBannerNavigation()
                 }
                 self.overlayCoordinator.refreshAppearance()
-                self.refreshControlSurfacesIfVisible()
+                self.updateStatusIcon()
             }
         }
 
@@ -641,6 +638,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private func startAutoExpireTimer() {
         autoExpireTimer?.invalidate()
         autoExpireTimer = nil
+        guard !engine.snapshot.isDisplaySleeping else { return }
         let now = clock.now()
         let nextDelay = max(5.0, sessionCoordinator.nextMaintenanceWakeDelay(now: now))
         let timer = Timer(timeInterval: nextDelay, repeats: false) { [weak self] _ in

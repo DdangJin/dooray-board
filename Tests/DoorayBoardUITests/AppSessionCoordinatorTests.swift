@@ -350,7 +350,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
         initialSettings: SettingsSnapshot? = nil,
         primaryVisibleFrame: DisplayRect? = nil,
         extraDisplays: [DisplayDescriptor] = [],
-        logger: (any LoggerPort)? = nil
+        logger: (any LoggerPort)? = nil,
+        bannerCalendar: Calendar? = nil
     ) -> Harness {
         let clock = FixedClock(now)
         let cal = FixedCalendar()
@@ -397,7 +398,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             mentionMatcher: MentionHighlighter(),
             snoozeOptionsProvider: { ContextualSnoozeHelper.options(now: clock.now(), calendar: cal.calendar) },
             nowProvider: { clock.now() },
-            calendar: cal.calendar,
+            calendar: bannerCalendar ?? cal.calendar,
             onActivationAction: { action in
                 switch action {
                 case .openDeepLink(let url), .openExternalURL(let url):
@@ -1852,6 +1853,78 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.engine.visibleCount, 1)
     }
 
+    func testDisplaySleepDoesNotRearmMaintenanceUntilWake() {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        var maintenanceArmed = false
+        h.coordinator.onMaintenanceScheduleNeedsUpdate = { maintenanceArmed = true }
+
+        h.coordinator.applyEffects([.renderBoard(h.engine.snapshot)])
+        XCTAssertTrue(maintenanceArmed, "An awake board change schedules maintenance")
+
+        // The host cancels maintenance before forwarding its display-sleep notification.
+        maintenanceArmed = false
+        h.coordinator.handleDisplaySleeping()
+        XCTAssertTrue(h.engine.snapshot.isDisplaySleeping)
+        XCTAssertFalse(maintenanceArmed, "Display sleep must not rearm maintenance")
+
+        h.coordinator.applyEffects([.renderBoard(h.engine.snapshot)])
+        h.coordinator.handleClockChanged()
+        h.coordinator.handleTimeZoneChanged()
+        h.coordinator.selectAutoExpire(.off)
+        XCTAssertFalse(maintenanceArmed, "Other inputs must not rearm maintenance while asleep")
+
+        h.coordinator.handleDisplayOrSystemWake()
+        XCTAssertFalse(h.engine.snapshot.isDisplaySleeping)
+        XCTAssertTrue(maintenanceArmed, "Wake permits board changes to schedule maintenance again")
+
+        maintenanceArmed = false
+        h.coordinator.handleDisplayOrSystemWake()
+        XCTAssertTrue(maintenanceArmed, "System wake also reschedules when display sleep was not reported")
+    }
+
+    func testMaintenanceTickRemovesExpiredTemporaryMuteFromOpenRoomsTab() throws {
+        let calendar = FixedCalendar().calendar
+        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2027, month: 1, day: 2, hour: 12)))
+        let title = "Temporary mute regression room"
+        let otherTitle = "A later temporary mute"
+        let expiry = now.addingTimeInterval(60)
+        let laterExpiry = expiry.addingTimeInterval(60)
+        let h = makeHarness(now: now, initialSettings: SettingsSnapshot(
+            mutedUntilByTitle: [title: expiry, otherTitle: laterExpiry],
+            autoExpireOption: .off
+        ))
+        defer { h.overlay.stop() }
+        func state() -> QuickControlState { h.coordinator.buildQuickControlState(displays: []) }
+        let controller = SettingsWindowController(state: state(), callbacks: SettingsWindowCallbacks())
+        defer { controller.close() }
+        controller.selectTabForTesting(index: 2)
+        let page = try XCTUnwrap(controller.tabViewForTesting.selectedTabViewItem?.view)
+        func hasMuteRow(_ room: String, in view: NSView) -> Bool {
+            if let label = view as? NSTextField, label.stringValue.hasPrefix("\(room) (") { return true }
+            return view.subviews.contains { hasMuteRow(room, in: $0) }
+        }
+        h.coordinator.onStatusIconNeedsUpdate = { [weak coordinator = h.coordinator] in
+            guard let coordinator else { return }
+            controller.refresh(state: coordinator.buildQuickControlState(displays: []))
+        }
+
+        XCTAssertTrue(hasMuteRow(title, in: page))
+        XCTAssertTrue(hasMuteRow(otherTitle, in: page))
+        XCTAssertEqual(h.coordinator.nextMaintenanceWakeDelay(), 60)
+        h.clock.current = expiry
+        h.coordinator.handleAutoExpireTick()
+
+        XCTAssertEqual(h.settings.load().mutedUntilByTitle, [otherTitle: laterExpiry])
+        XCTAssertFalse(hasMuteRow(title, in: page), "The existing Rooms tab must drop the expired mute without manual refresh")
+        XCTAssertTrue(hasMuteRow(otherTitle, in: page))
+        XCTAssertEqual(h.coordinator.nextMaintenanceWakeDelay(), 60)
+
+        h.clock.current = laterExpiry
+        h.coordinator.handleAutoExpireTick()
+        XCTAssertFalse(hasMuteRow(otherTitle, in: page))
+    }
+
     func testThreadReplyWatcherWiringForwardsEventsAndIngestsReplies() {
         let h = makeHarness(initialSettings: SettingsSnapshot(
             displayMode: .dedicatedBoard,
@@ -2719,6 +2792,58 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.coordinator.setBannerStackHidden(true)
         XCTAssertFalse(h.engine.snapshot.isBannerStackHidden)
         XCTAssertFalse(h.engine.snapshot.isBoardHidden)
+    }
+
+    func testExpandedBannerUpdatesVisibleReceiptTimesAfterTimeZoneChange() throws {
+        let originalZone = NSTimeZone.default
+        defer { NSTimeZone.default = originalZone }
+        NSTimeZone.default = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let calendar = Calendar.autoupdatingCurrent
+        let now = Date(timeIntervalSince1970: 1_577_837_160) // 00:06 UTC
+        let h = makeHarness(
+            now: now,
+            initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0, enableOnDeviceSummary: false),
+            bannerCalendar: calendar
+        )
+        defer { h.overlay.stop() }
+        let first = DoorayNotification(
+            recId: 921, title: "질문방", subtitle: nil, body: "첫 번째 질문",
+            deliveredDate: now.addingTimeInterval(-60), isTest: false, channelId: "2201"
+        )
+        let second = DoorayNotification(
+            recId: 922, title: "질문방", subtitle: nil, body: "두 번째 질문",
+            deliveredDate: now, isTest: false, channelId: "2201"
+        )
+        h.coordinator.handleWatcherEvent(.notifications([first, second]))
+        let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+        card.onToggleExpansion?()
+
+        func visibleTimes() throws -> [String] {
+            let list = try XCTUnwrap(card.messageList?.documentView)
+            return list.subviews.flatMap(\.subviews).compactMap {
+                guard let field = $0 as? NSTextField, !field.isHidden else { return nil }
+                let text = field.stringValue
+                return text.count == 5 && text.contains(":") ? text : nil
+            }.sorted()
+        }
+
+        let list = try XCTUnwrap(card.messageList)
+        let document = try XCTUnwrap(list.documentView)
+        let rows = document.subviews
+        let offset = list.contentView.bounds.origin
+        XCTAssertEqual(try visibleTimes(), ["00:05", "00:06"])
+        NSTimeZone.default = try XCTUnwrap(TimeZone(secondsFromGMT: 9 * 3600))
+        XCTAssertEqual(BoardFormatters.formatTime(first.deliveredDate, calendar: calendar), "09:05")
+        h.coordinator.handleTimeZoneChanged()
+        XCTAssertEqual(try visibleTimes(), ["09:05", "09:06"])
+        XCTAssertEqual(document.subviews, rows)
+        XCTAssertEqual(list.contentView.bounds.origin, offset)
+        XCTAssertEqual(rows.compactMap { $0.accessibilityLabel() }, ["09:05, 첫 번째 질문", "09:06, 두 번째 질문"])
+
+        card.onToggleExpansion?()
+        card.onToggleExpansion?()
+        XCTAssertEqual(try visibleTimes(), ["09:05", "09:06"])
     }
 
     func testBannerContextMenuMuteTempMuteAndVIPWireThroughCoordinator() throws {
