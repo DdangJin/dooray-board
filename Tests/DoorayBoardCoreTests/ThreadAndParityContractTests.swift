@@ -423,6 +423,96 @@ struct ThreadAndParityContractTests {
         #expect(nextFromSat == monMidnight)
     }
 
+    @Test func customQuietHoursResumeAtFallBack() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "America/New_York"))
+        let iso = ISO8601DateFormatter()
+        let first0145 = try #require(iso.date(from: "2026-11-01T05:45:00Z"))
+        let rollback = try #require(iso.date(from: "2026-11-01T06:00:00Z"))
+        let second0130 = try #require(iso.date(from: "2026-11-01T06:30:00Z"))
+        let option = QuietHoursOption.custom
+
+        func quiet(at date: Date) -> Bool {
+            option.isQuiet(at: date, calendar: calendar, customStartMinute: 30, customEndMinute: 90)
+        }
+
+        #expect(!quiet(at: first0145))
+        #expect(!quiet(at: rollback.addingTimeInterval(-1)))
+        #expect(quiet(at: rollback))
+        #expect(!quiet(at: second0130))
+        let next = try #require(option.nextTransitionDate(
+            after: first0145, calendar: calendar, customStartMinute: 30, customEndMinute: 90
+        ))
+        #expect((rollback...rollback.addingTimeInterval(1)).contains(next))
+    }
+
+    @Test("Custom quiet hours schedule both occurrences of a repeated wall-clock interval")
+    func customQuietHoursRepeatedHourTransitions() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "America/New_York"))
+        let formatter = ISO8601DateFormatter()
+        func date(_ utc: String) throws -> Date {
+            try #require(formatter.date(from: utc))
+        }
+        func next(_ now: Date) -> Date? {
+            QuietHoursOption.custom.nextTransitionDate(
+                after: now, calendar: calendar, customStartMinute: 75, customEndMinute: 90
+            )
+        }
+        func isQuiet(_ now: Date) -> Bool {
+            QuietHoursOption.custom.isQuiet(
+                at: now, calendar: calendar, customStartMinute: 75, customEndMinute: 90
+            )
+        }
+
+        let firstStart = try date("2026-11-01T05:15:01Z")
+        let firstEnd = try date("2026-11-01T05:30:01Z")
+        let afterFirstEnd = try date("2026-11-01T05:45:00Z")
+        let secondStart = try date("2026-11-01T06:15:01Z")
+        let secondEnd = try date("2026-11-01T06:30:01Z")
+
+        #expect(next(firstStart) == firstEnd)
+        #expect(!isQuiet(afterFirstEnd))
+        #expect(isQuiet(secondStart))
+        #expect(!isQuiet(secondEnd))
+        #expect(next(afterFirstEnd) == secondStart)
+        #expect(next(secondStart) == secondEnd)
+    }
+
+    @Test func customQuietHoursRepeatedHalfHourTransitions() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "Australia/Lord_Howe"))
+        let formatter = ISO8601DateFormatter()
+        let firstEnd = try #require(formatter.date(from: "2026-04-04T14:50:01Z"))
+        let secondStart = try #require(formatter.date(from: "2026-04-04T15:15:01Z"))
+        let secondEnd = try #require(formatter.date(from: "2026-04-04T15:20:01Z"))
+
+        func next(_ now: Date) -> Date? {
+            QuietHoursOption.custom.nextTransitionDate(
+                after: now, calendar: calendar, customStartMinute: 105, customEndMinute: 110
+            )
+        }
+
+        #expect(next(firstEnd) == secondStart)
+        #expect(next(secondStart) == secondEnd)
+    }
+
+    @Test func customQuietHoursSkipMissingSpringBoundaries() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "America/New_York"))
+        let formatter = ISO8601DateFormatter()
+        let beforeJump = try #require(formatter.date(from: "2026-03-08T06:45:00Z"))
+        let jump = try #require(formatter.date(from: "2026-03-08T07:00:00Z"))
+        let nextDayStart = try #require(formatter.date(from: "2026-03-09T06:15:01Z"))
+
+        #expect(QuietHoursOption.custom.nextTransitionDate(
+            after: beforeJump, calendar: calendar, customStartMinute: 135, customEndMinute: 195
+        ) == jump)
+        #expect(QuietHoursOption.custom.nextTransitionDate(
+            after: beforeJump, calendar: calendar, customStartMinute: 135, customEndMinute: 150
+        ) == nextDayStart)
+    }
+
     @Test("Equal custom quiet hours endpoints leave weekend-only transitions")
     func customQuietHoursEqualEndpointsWeekendTransitions() throws {
         let calendar = FakeCalendar().calendar

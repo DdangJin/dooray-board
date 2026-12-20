@@ -236,7 +236,6 @@ public enum QuietHoursOption: String, CaseIterable, Sendable {
         customEndMinute: Int = 9 * 60,
         customWeekdaysOnly: Bool = false
     ) -> Date? {
-        if self == .off { return nil }
         let boundaryMinutes: [(Int, Int)]
         let weekdaysOnly: Bool
         var includesWeekendMidnight = false
@@ -269,42 +268,63 @@ public enum QuietHoursOption: String, CaseIterable, Sendable {
             includesWeekendMidnight = weekdaysOnly && s <= e
         }
 
-        let startOfToday = calendar.startOfDay(for: now)
-        let currentQuiet = isQuiet(
-            at: now,
-            calendar: calendar,
-            customStartMinute: customStartMinute,
-            customEndMinute: customEndMinute,
-            customWeekdaysOnly: customWeekdaysOnly
-        )
-        for dayOffset in 0...7 {
-            guard let dayDate = calendar.date(byAdding: .day, value: dayOffset, to: startOfToday) else { continue }
-            let wd = calendar.component(.weekday, from: dayDate)
-            var candidates = boundaryMinutes
-            if weekdaysOnly && !(2...6).contains(wd) {
-                if wd == 7, includesWeekendMidnight {
-                    candidates = [(0, 0)]
-                } else {
-                    continue
+        func quiet(at date: Date) -> Bool {
+            isQuiet(
+                at: date,
+                calendar: calendar,
+                customStartMinute: customStartMinute,
+                customEndMinute: customEndMinute,
+                customWeekdaysOnly: customWeekdaysOnly
+            )
+        }
+
+        let currentQuiet = quiet(at: now)
+        guard let horizon = calendar.date(byAdding: .day, value: 8, to: calendar.startOfDay(for: now)) else {
+            return nil
+        }
+
+        func nextScheduledBoundary(from start: Date, until end: Date, calendar: Calendar) -> Date? {
+            var day = calendar.startOfDay(for: start)
+            while day < end {
+                let weekday = calendar.component(.weekday, from: day)
+                var candidates = boundaryMinutes
+                if weekdaysOnly && !(2...6).contains(weekday) {
+                    candidates = weekday == 7 && includesWeekendMidnight ? [(0, 0)] : []
+                } else if weekday == 2, includesWeekendMidnight, !candidates.contains(where: { $0 == (0, 0) }) {
+                    candidates.insert((0, 0), at: 0)
                 }
-            } else if wd == 2, includesWeekendMidnight, !candidates.contains(where: { $0 == (0, 0) }) {
-                candidates.insert((0, 0), at: 0)
-            }
-            for (hour, minute) in candidates {
-                if let candidate = calendar.date(bySettingHour: hour, minute: minute, second: 1, of: dayDate),
-                   candidate > now {
-                    let nextQuiet = isQuiet(
-                        at: candidate,
-                        calendar: calendar,
-                        customStartMinute: customStartMinute,
-                        customEndMinute: customEndMinute,
-                        customWeekdaysOnly: customWeekdaysOnly
-                    )
-                    if nextQuiet != currentQuiet {
+                for (hour, minute) in candidates {
+                    if let candidate = calendar.date(bySettingHour: hour, minute: minute, second: 1, of: day),
+                       candidate > start, candidate < end, quiet(at: candidate) != currentQuiet {
                         return candidate
                     }
                 }
+                guard let nextDay = calendar.date(byAdding: .day, value: 1, to: day), nextDay > day else { return nil }
+                day = nextDay
             }
+            return nil
+        }
+
+        let timeZone = calendar.timeZone
+        var start = now
+        while start < horizon {
+            let nextJump = timeZone.nextDaylightSavingTimeTransition(after: start)
+            let end = min(nextJump ?? horizon, horizon)
+            guard end > start,
+                  let fixedOffset = TimeZone(secondsFromGMT: timeZone.secondsFromGMT(for: start)) else { return nil }
+
+            // A constant offset makes each local time unique inside this segment. Restricting
+            // candidates to the segment skips spring gaps and searches both fall occurrences.
+            var segmentCalendar = calendar
+            segmentCalendar.timeZone = fixedOffset
+            if let scheduled = nextScheduledBoundary(from: start, until: end, calendar: segmentCalendar) {
+                return scheduled
+            }
+
+            // A clock jump can itself change the state without landing on a schedule boundary.
+            guard end < horizon else { return nil }
+            if quiet(at: end) != currentQuiet { return end }
+            start = end
         }
         return nil
     }
