@@ -1806,6 +1806,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 container.addSubview(cardView)
             }
 
+            cardView.vipThreadActionTitle = card.thread.map {
+                VIPActionLabel.title(title: card.title, thread: $0, settings: settings)
+            }
             orderedViews.append(cardView)
             if isTarget && !isDisplaySleeping {
                 animateCardEntrance(cardView)

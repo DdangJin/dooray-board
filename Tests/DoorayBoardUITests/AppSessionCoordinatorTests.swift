@@ -3450,6 +3450,55 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(try visibleTimes(), ["09:05", "09:06"])
     }
 
+    func testInheritedVIPActionsToggleOnlyTheExplicitThreadRule() throws {
+        for mode in [DisplayMode.banner, .dedicatedBoard] {
+            let parent = "배포 대화방"
+            let thread = ThreadIdentity(channelId: "thread-201", parentRoom: parent, topic: "운영")
+            let title = "\(parent) | \(thread.topic)"
+            let settings = SettingsSnapshot(
+                displayMode: mode,
+                targetDisplayName: "Offscreen Display",
+                targetDisplayId: 1,
+                toastDuration: 0,
+                vipChannelTitles: [parent]
+            )
+            let h = makeHarness(initialSettings: settings)
+            defer { h.overlay.stop() }
+
+            let reply = NotificationClassifier.makeNotification(
+                recId: 201, title: title, subtitle: nil, body: "배포를 확인했습니다",
+                deliveredDate: h.clock.now(), isTest: false, channelId: thread.channelId,
+                rule: settings.mentionRule, thread: thread
+            )
+            h.coordinator.handleWatcherEvent(.notifications([reply]))
+
+            func actions() throws -> (NSMenu, [String]) {
+                if mode == .banner {
+                    let banner = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+                    return (banner.contextMenuForTesting(), banner.accessibilityActionsForTesting)
+                }
+                let card = try XCTUnwrap(h.overlay.boardPanelForTesting?.cardViewsForTesting.first)
+                return (card.contextMenuForTesting(), (card.accessibilityCustomActions() ?? []).map(\.name))
+            }
+
+            func performVIPAction(_ name: String) throws {
+                let (menu, accessibilityActions) = try actions()
+                XCTAssertTrue(accessibilityActions.contains(name), "\(mode): missing VoiceOver action \(name)")
+                let index = try XCTUnwrap(menu.items.firstIndex { $0.title == name && $0.action != nil }, "\(mode)")
+                menu.performActionForItem(at: index)
+            }
+
+            try performVIPAction("글타래 VIP 별도 지정 (부모방 VIP 적용 중)")
+            XCTAssertEqual(h.settings.load().vipChannelTitles, [parent, title])
+            try performVIPAction("글타래 VIP 해제 (부모방 VIP 유지)")
+            XCTAssertEqual(h.settings.load().vipChannelTitles, [parent])
+            XCTAssertTrue(h.settings.load().isVIPChannel(title: title, thread: thread))
+
+            h.coordinator.toggleVIPRoom(title: parent)
+            XCTAssertFalse(h.settings.load().isVIPChannel(title: title, thread: thread))
+        }
+    }
+
     func testBannerContextMenuMuteTempMuteAndVIPWireThroughCoordinator() throws {
         let settings = SettingsSnapshot(
             displayMode: .banner,

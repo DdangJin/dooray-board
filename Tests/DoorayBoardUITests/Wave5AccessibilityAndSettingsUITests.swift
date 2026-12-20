@@ -286,13 +286,13 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
         var savedMutedKeywords: [[String]] = []
         var selectedSounds: [String] = []
         var updatedCustomQuiet: [(Int, Int, Bool)] = []
-        var toggledVIP: [String] = []
+        var addedVIP: [String] = []
 
         var callbacks = SettingsWindowCallbacks()
         callbacks.onUpdateMutedKeywords = { savedMutedKeywords.append($0) }
         callbacks.onSelectAlertSound = { selectedSounds.append($0) }
         callbacks.onUpdateCustomQuietHours = { updatedCustomQuiet.append(($0, $1, $2)) }
-        callbacks.onToggleVIPRoom = { toggledVIP.append($0) }
+        callbacks.onAddVIPRoom = { addedVIP.append($0) }
 
         let state = QuickControlState(
             settings: SettingsSnapshot(
@@ -354,7 +354,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
         let tab2Buttons = collectSubviews(ofType: NSButton.self, in: tab2)
         let vipBtn = try XCTUnwrap(tab2Buttons.first(where: { $0.title == "VIP 지정" }))
         vipBtn.performClick(nil)
-        XCTAssertEqual(toggledVIP, ["최근일반방"])
+        XCTAssertEqual(addedVIP, ["최근일반방"])
     }
 
     func testThreadCardAndBannerRenderThreadBadgeParentRoomTopicSenderAndVoiceOver() {

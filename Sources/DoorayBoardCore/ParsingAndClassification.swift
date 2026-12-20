@@ -1002,6 +1002,13 @@ public enum ChannelTitleMatcher {
             || matchesThreadTitleVariant(candidateTitle: candidateTitle, targetTitle: targetTitle, thread: thread)
     }
 
+    /// Match a stored rule for the conversation itself, not one inherited from its parent.
+    static func matchesTitleSettingKey(_ key: String, title: String, thread: ThreadIdentity?) -> Bool {
+        if completeTitlesMatch(title, key) { return true }
+        guard let thread else { return false }
+        return matchesThreadTitleVariant(candidateTitle: title, targetTitle: key, thread: thread)
+    }
+
     /// Compare title variants only when the caller knows they describe threads. For titles backed
     /// by an identity, `matchesThreadTitleVariant` also handles separators inside the verified parent name.
     public static func threadTitlesMatch(_ lhs: String, _ rhs: String) -> Bool {

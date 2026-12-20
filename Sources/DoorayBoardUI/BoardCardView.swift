@@ -25,6 +25,8 @@ public final class BoardCardView: AccessibleCardContainerView {
     private let onMuteTemporarily: ((TimeInterval) -> Void)?
     private let onTogglePin: () -> Void
     private var onToggleVIP: (() -> Void)?
+    var vipThreadActionTitle: String?
+    private var vipActionTitle: String { vipThreadActionTitle ?? (card.isVIP ? "VIP 해제" : "VIP 지정") }
     private let onSnooze: ((TimeInterval) -> Void)?
     private let onOpenAttachmentLink: (URL) -> Void
     private var onToggleExpand: (() -> Void)?
@@ -1854,9 +1856,11 @@ public final class BoardCardView: AccessibleCardContainerView {
             )
         }
         if onToggleVIP != nil {
+            let actionTitle = vipActionTitle
             actions.append(
-                NSAccessibilityCustomAction(name: card.isVIP ? "VIP 해제" : "VIP 지정") { [weak self] in
-                    self?.onToggleVIP?()
+                NSAccessibilityCustomAction(name: actionTitle) { [weak self] in
+                    guard let self, self.vipActionTitle == actionTitle, let toggle = self.onToggleVIP else { return false }
+                    toggle()
                     return true
                 }
             )
@@ -2136,7 +2140,7 @@ public final class BoardCardView: AccessibleCardContainerView {
 
         if onToggleVIP != nil {
             let vipItem = NSMenuItem(
-                title: card.isVIP ? "VIP 해제" : "VIP 지정",
+                title: vipActionTitle,
                 action: #selector(contextToggleVIP),
                 keyEquivalent: ""
             )

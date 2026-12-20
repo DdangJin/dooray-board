@@ -819,6 +819,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             created.onCopy = { [weak self] in
                 self?.contextCopyPayload()
             }
+            created.makeVIPAccessibilityAction = { [weak self] in self?.makeVIPAccessibilityAction() }
             created.onHoverChanged = { [weak self] hovered in
                 self?.handleHoverChanged(hovered)
             }
@@ -1711,6 +1712,21 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         persistentHeaderRow?.toolTip = [toggle, hide].compactMap { $0 }.joined(separator: " · ")
     }
 
+    private var vipActionTitle: String {
+        VIPActionLabel.title(title: notification.title, thread: notification.thread, settings: settings)
+    }
+
+    private func makeVIPAccessibilityAction() -> NSAccessibilityCustomAction? {
+        guard !isClosing, onToggleVIPRequested != nil else { return nil }
+        let actionTitle = vipActionTitle
+        return NSAccessibilityCustomAction(name: actionTitle) { [weak self] in
+            guard let self, !self.isClosing, self.vipActionTitle == actionTitle,
+                  let toggle = self.onToggleVIPRequested else { return false }
+            toggle(self)
+            return true
+        }
+    }
+
     private func buildContextMenu() -> NSMenu {
         let menu = NSMenu()
 
@@ -1741,9 +1757,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
 
         if onToggleVIPRequested != nil {
-            let isVIP = settings.isVIPChannel(title: notification.title, thread: notification.thread)
             let vipItem = NSMenuItem(
-                title: isVIP ? "VIP 해제" : "VIP 지정",
+                title: vipActionTitle,
                 action: #selector(contextToggleVIP),
                 keyEquivalent: ""
             )

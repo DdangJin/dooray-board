@@ -1177,7 +1177,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
         let shortcutHint = state.settings.enableGlobalHotKeys ? " (⌃⌥⌘O)" : ""
         let headerLabel = sectionHeading(
-            "중요 알림 바로 이동 · \(state.highPriorityItems.count)건\(shortcutHint)",
+            "중요 알림 바로 이동 · 대화방 \(state.highPriorityItems.count)개\(shortcutHint)",
             increaseContrast: increaseContrast
         )
         let headerRow = NSStackView()
@@ -1221,7 +1221,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             row.widthAnchor.constraint(equalTo: box.widthAnchor).isActive = true
         }
         if state.highPriorityItems.count > 3 {
-            let moreLbl = NSTextField(labelWithString: "+\(state.highPriorityItems.count - 3)건 더")
+            let moreLbl = NSTextField(labelWithString: "대화방 \(state.highPriorityItems.count - 3)개 더")
             moreLbl.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
             moreLbl.textColor = BoardColors.textWhite(alpha: increaseContrast ? 0.80 : 0.56)
             box.addArrangedSubview(moreLbl)

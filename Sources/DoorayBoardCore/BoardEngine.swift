@@ -156,13 +156,20 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         return visibleCountLocked
     }
 
+    /// Number displayed by status controls: board conversations or individual banner notifications.
+    package var visibleStatusCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _snapshot.displayMode == .dedicatedBoard ? _snapshot.cards.count : bannerNotifications.count
+    }
+
     public var visibleHighPriorityCount: Int {
         lock.lock()
         defer { lock.unlock() }
         if _snapshot.displayMode == .dedicatedBoard {
-            return _snapshot.cards.filter { $0.highestPriority.isHighPriority }.count
+            return _snapshot.cards.reduce(0) { $0 + $1.messages.count { $0.priority.isHighPriority } }
         }
-        return bannerGroupsLocked.filter { Self.bannerGroupPriority($0).isHighPriority }.count
+        return bannerNotifications.count { $0.priority.isHighPriority }
     }
 
     public var totalHighPriorityRoomCount: Int {

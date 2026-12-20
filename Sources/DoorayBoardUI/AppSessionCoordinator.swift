@@ -846,6 +846,14 @@ public final class AppSessionCoordinator {
         logger?.log("app", "privacyModeChanged", fields: ["enabled": .bool(updated.privacyModeEnabled)])
     }
 
+    func addVIPRoom(title: String) {
+        let effects = engine.addVIPChannel(title: title)
+        guard !effects.isEmpty else { return }
+        applyEffects(effects)
+        overlayCoordinator.refreshAppearance()
+        onStatusIconNeedsUpdate?()
+    }
+
     public func toggleVIPRoom(title: String) {
         applyEffects(engine.toggleVIPChannel(title: title))
         overlayCoordinator.refreshAppearance()

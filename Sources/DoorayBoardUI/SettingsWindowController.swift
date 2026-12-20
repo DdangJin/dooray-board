@@ -35,6 +35,7 @@ public struct SettingsWindowCallbacks {
     public var onUnmuteRoom: (String) -> Void = { _ in }
     public var onUnmuteTemporaryRoom: (String) -> Void = { _ in }
     public var onUnmuteAllRooms: () -> Void = {}
+    public var onAddVIPRoom: (String) -> Void = { _ in }
     public var onToggleVIPRoom: (String) -> Void = { _ in }
 
     public var onToggleGlobalHotKeys: () -> Void = {}
@@ -1493,7 +1494,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
                 if let muteBtn = row.arrangedSubviews.last as? NSButton {
                     muteTitleByButtonId[ObjectIdentifier(muteBtn)] = room.title
                     if room.canMarkVIP {
-                        let vipBtn = NSButton(title: "VIP 지정", target: self, action: #selector(vipRoomToggleClicked(_:)))
+                        let vipBtn = NSButton(title: "VIP 지정", target: self, action: #selector(vipRecentRoomAddClicked(_:)))
                         vipBtn.bezelStyle = .rounded
                         vipBtn.controlSize = .small
                         vipTitleByButtonId[ObjectIdentifier(vipBtn)] = room.title
@@ -1839,12 +1840,12 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         let trimmed = addVIPField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         addVIPField.stringValue = ""
-        let normalizedNew = ChannelTitleMatcher.normalize(trimmed)
-        let alreadyExists = state.settings.vipChannelTitles.contains {
-            ChannelTitleMatcher.normalize($0) == normalizedNew
-        }
-        guard !alreadyExists else { return }
-        callbacks.onToggleVIPRoom(trimmed)
+        callbacks.onAddVIPRoom(trimmed)
+    }
+
+    @objc private func vipRecentRoomAddClicked(_ sender: NSButton) {
+        guard let title = vipTitleByButtonId[ObjectIdentifier(sender)] else { return }
+        callbacks.onAddVIPRoom(title)
     }
 
     @objc private func vipRoomToggleClicked(_ sender: NSButton) {

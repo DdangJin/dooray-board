@@ -670,6 +670,10 @@ public struct SettingsSnapshot: Equatable, Sendable {
         }
     }
 
+    package func hasExplicitVIPRule(title: String, thread: ThreadIdentity?) -> Bool {
+        vipChannelTitles.contains { ChannelTitleMatcher.matchesTitleSettingKey($0, title: title, thread: thread) }
+    }
+
     private static func formatHourMinute(_ date: Date, calendar: Calendar) -> String {
         let comps = calendar.dateComponents([.hour, .minute], from: date)
         let hour = comps.hour ?? 0

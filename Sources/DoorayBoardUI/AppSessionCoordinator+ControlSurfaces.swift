@@ -67,7 +67,7 @@ extension AppSessionCoordinator {
             dismissedHistory: snapshot.dismissedHistory,
             snoozedCards: snapshot.snoozedCards.sorted { $0.wakeAt < $1.wakeAt },
             recentTitles: engine.recentTitles,
-            visibleCount: engine.visibleCount,
+            visibleCount: engine.visibleStatusCount,
             pausedArrivalCount: snapshot.pausedArrivalCount,
             pausedCatchUpSummary: snapshot.pausedCatchUpSummary,
             hasPinnedCards: snapshot.cards.contains(where: { $0.isPinned }),
@@ -285,6 +285,9 @@ extension AppSessionCoordinator {
         }
         callbacks.onUnmuteAllRooms = { [weak self] in
             performAction { self?.unmuteAllRooms() }
+        }
+        callbacks.onAddVIPRoom = { [weak self] title in
+            performAction { self?.addVIPRoom(title: title) }
         }
         callbacks.onToggleVIPRoom = { [weak self] title in
             performAction { self?.toggleVIPRoom(title: title) }

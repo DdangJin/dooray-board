@@ -10,6 +10,16 @@ enum ConversationLabel {
     }
 }
 
+enum VIPActionLabel {
+    static func title(title: String, thread: ThreadIdentity?, settings: SettingsSnapshot) -> String {
+        let explicit = settings.hasExplicitVIPRule(title: title, thread: thread)
+        if let thread, settings.isVIPChannel(title: thread.parentRoom) {
+            return explicit ? "글타래 VIP 해제 (부모방 VIP 유지)" : "글타래 VIP 별도 지정 (부모방 VIP 적용 중)"
+        }
+        return explicit ? "VIP 해제" : "VIP 지정"
+    }
+}
+
 enum MessageCopy {
     static func text(for message: DoorayNotification, conversationTitle: String) -> String {
         var header = "[\(ChannelTitleMatcher.displayTitle(conversationTitle))]"

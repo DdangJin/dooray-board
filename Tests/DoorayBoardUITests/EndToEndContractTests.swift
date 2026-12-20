@@ -640,6 +640,52 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertEqual(h.engine.visibleCount, 3)
     }
 
+    func testGroupedBannerCountsMessagesButPriorityJumpCountsDestinations() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
+        defer { h.overlay.stop() }
+        let watcherStatus = WatcherStatus.watching(appId: 59, lastRecId: 3)
+        h.watcher.onEvent?(.statusChanged(watcherStatus))
+        let messageCount = 3
+        let highPriorityCount = 2
+        let now = h.clock.now()
+        h.coordinator.handleWatcherEvent(.notifications([
+            DoorayNotification(
+                recId: 1, title: "지수", subtitle: nil, body: "첫 번째",
+                priority: .dm, deliveredDate: now, isTest: false, channelId: "11"
+            ),
+            DoorayNotification(
+                recId: 2, title: "지수", subtitle: nil, body: "두 번째",
+                priority: .dm, deliveredDate: now.addingTimeInterval(1), isTest: false, channelId: "11"
+            ),
+            DoorayNotification(
+                recId: 3, title: "개발팀", subtitle: nil, body: "동현: 확인",
+                priority: .group, deliveredDate: now.addingTimeInterval(2), isTest: false, channelId: "22"
+            )
+        ]))
+        XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map { $0.groupedNotifications.count }.sorted(), [1, 2])
+
+        let state = h.coordinator.buildQuickControlState(displays: [h.display])
+        let panel = QuickControlPanel(callbacks: h.coordinator.buildQuickControlCallbacks())
+        defer { panel.dismiss() }
+        panel.show(
+            anchoredTo: NSRect(x: -4900, y: -4300, width: 32, height: 24),
+            state: state,
+            visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 800)
+        )
+        let root = try XCTUnwrap(panel.contentView)
+        let labels = allSubviews(in: root).compactMap { ($0 as? NSTextField)?.stringValue }
+        XCTAssertTrue(labels.contains("배너 모드 · 미확인 \(messageCount)건"))
+        XCTAssertTrue(labels.contains { $0.hasPrefix("중요 알림 바로 이동 · 대화방 1개") })
+
+        let status = StatusIconPresenter.build(
+            settings: state.settings, watcherStatus: watcherStatus,
+            visibleCount: state.visibleCount, visibleHighPriorityCount: h.engine.visibleHighPriorityCount,
+            pausedArrivalCount: 0, now: now, calendar: h.calendar.calendar
+        )
+        XCTAssertEqual(status.countTitle, " \(messageCount)")
+        XCTAssertEqual(status.tooltip, "DoorayBoard (미확인 \(messageCount)건 · 중요 \(highPriorityCount)건)")
+    }
+
     func testSurfaceProbeLateThreadConfirmationSeparatesBanners() throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
         defer { h.overlay.stop() }
@@ -1112,7 +1158,7 @@ final class EndToEndContractTests: XCTestCase {
     }
 
     // 4. Production-wired SettingsWindowController 4-tab E2E loop
-    func testProductionSettingsWindowFourTabE2ELoop() {
+    func testProductionSettingsWindowFourTabE2ELoop() throws {
         let now = Date(timeIntervalSince1970: 1_796_173_200)
         let h = makeHarness(
             now: now,
@@ -1138,16 +1184,19 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertTrue(h.settings.load().privacyModeEnabled)
 
         settingsWC.selectTabForTesting(index: 2)
-        // Re-submitting an existing VIP room must remain idempotent (never accidentally toggle off)
         settingsWC.refresh(state: h.coordinator.buildQuickControlState(displays: [h.display]))
-        if let vipField = allSubviews(in: settingsWC.window?.contentView ?? NSView())
-            .compactMap({ $0 as? NSTextField })
-            .first(where: { $0.placeholderString?.contains("VIP") == true }),
-           let action = vipField.action {
-            vipField.stringValue = "인프라팀"
-            NSApp.sendAction(action, to: vipField.target, from: vipField)
+        let vipField = try XCTUnwrap(allSubviews(in: settingsWC.window?.contentView ?? NSView())
+            .compactMap { $0 as? NSTextField }
+            .first { $0.placeholderString?.contains("VIP") == true })
+        let action = try XCTUnwrap(vipField.action)
+        for title in ["인프라팀", "[DEMO] 인프라팀", "[DEMO] 인프라팀"] {
+            vipField.stringValue = title
+            XCTAssertTrue(NSApp.sendAction(action, to: vipField.target, from: vipField))
+            XCTAssertEqual(h.settings.load().vipChannelTitles, ["인프라팀"], "Adding \(title) must be idempotent")
         }
-        XCTAssertEqual(h.settings.load().vipChannelTitles, ["인프라팀"])
+        vipField.stringValue = "신규 대화방"
+        XCTAssertTrue(NSApp.sendAction(action, to: vipField.target, from: vipField))
+        XCTAssertEqual(h.settings.load().vipChannelTitles, ["인프라팀", "신규 대화방"])
 
         settingsWC.selectTabForTesting(index: 0)
         settingsWC.setMutedKeywordsTextAndSaveForTesting("  QA봇 , , 테스트 ")

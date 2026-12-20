@@ -250,7 +250,7 @@ extension BoardEngine {
         let thread = threadForTitleActionLocked(title)
         _ = settingsStore.update { settings in
             settings.hiddenChannelTitles = settings.hiddenChannelTitles.filter {
-                !matchesTitleSettingKey($0, title: title, thread: thread)
+                !ChannelTitleMatcher.matchesTitleSettingKey($0, title: title, thread: thread)
             }
         }
         var effects: [BoardEffect] = []
@@ -283,20 +283,35 @@ extension BoardEngine {
 
     @discardableResult
     public func toggleVIPChannel(title: String) -> [BoardEffect] {
+        changeVIPChannel(title: title, toggle: true)
+    }
+
+    package func addVIPChannel(title: String) -> [BoardEffect] {
+        changeVIPChannel(title: title, toggle: false)
+    }
+
+    private func changeVIPChannel(title: String, toggle: Bool) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
 
         let thread = threadForTitleActionLocked(title)
+        var changed = false
         _ = settingsStore.update { settings in
-            let matching = settings.vipChannelTitles.filter {
-                matchesTitleSettingKey($0, title: title, thread: thread)
+            if toggle {
+                let matching = settings.vipChannelTitles.filter {
+                    ChannelTitleMatcher.matchesTitleSettingKey($0, title: title, thread: thread)
+                }
+                if !matching.isEmpty {
+                    settings.vipChannelTitles.subtract(matching)
+                    changed = true
+                    return
+                }
+            } else if settings.hasExplicitVIPRule(title: title, thread: thread) {
+                return
             }
-            if matching.isEmpty {
-                settings.vipChannelTitles.insert(title)
-            } else {
-                settings.vipChannelTitles.subtract(matching)
-            }
+            changed = settings.vipChannelTitles.insert(title).inserted
         }
+        guard changed else { return [] }
         updatePausedCatchUpSnapshotLocked()
         return applyFilterChangesLocked()
     }
@@ -330,15 +345,9 @@ extension BoardEngine {
         return thread
     }
 
-    private func matchesTitleSettingKey(_ key: String, title: String, thread: ThreadIdentity?) -> Bool {
-        if ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: title, targetTitle: key) { return true }
-        guard let thread else { return false }
-        return ChannelTitleMatcher.matchesThreadTitleVariant(candidateTitle: title, targetTitle: key, thread: thread)
-    }
-
     private func removeTemporaryMuteKeys(title: String, thread: ThreadIdentity?, settings: inout SettingsSnapshot) {
         settings.mutedUntilByTitle = settings.mutedUntilByTitle.filter {
-            !matchesTitleSettingKey($0.key, title: title, thread: thread)
+            !ChannelTitleMatcher.matchesTitleSettingKey($0.key, title: title, thread: thread)
         }
     }
 
