@@ -556,6 +556,12 @@ extension BoardEngine {
                 rule: rule
             )
         }
+        if !pausedArrivals.isEmpty {
+            for idx in pausedArrivals.indices {
+                pausedArrivals[idx] = reclassifyNotification(pausedArrivals[idx], rule: rule)
+            }
+            updatePausedCatchUpSnapshotLocked()
+        }
         var effects = cancelledEffects + applyFilterChangesLocked()
         if !_snapshot.isScreenLocked, settingsStore.load().displayMode != .dedicatedBoard {
             for banner in bannerNotifications where changedBannerIds.contains(banner.id) || banner.priority == .mention {

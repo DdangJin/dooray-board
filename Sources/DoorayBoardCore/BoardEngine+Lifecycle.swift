@@ -492,24 +492,25 @@ extension BoardEngine {
 
         let initialSettings = settingsStore.load()
         let now = clock.now()
-        let candidates = buffered.filter { item in
+        let prepared = buffered.compactMap { bufferedItem -> DoorayNotification? in
+            let item = prepareForReplayLocked(bufferedItem, settings: initialSettings)
             if isChannelMutedLocked(item.title, settings: initialSettings, now: now, thread: item.thread) {
-                return false
+                return nil
             }
             let isVIP = initialSettings.isVIPChannel(title: item.title, thread: item.thread)
             if isNotificationMutedByKeywordLocked(item, settings: initialSettings, isVIP: isVIP) {
-                return false
+                return nil
             }
             if !isVIP && !initialSettings.filterMode.allows(item.priority) {
-                return false
+                return nil
             }
             if !(item.isThread && item.channelSeq != nil), let readSyncWatcher,
                readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate) {
-                return false
+                return nil
             }
-            return true
+            return item
         }
-        guard !candidates.isEmpty else {
+        guard !prepared.isEmpty else {
             return [.notifyActiveCountChanged(visibleCountLocked)]
         }
 
@@ -521,7 +522,6 @@ extension BoardEngine {
         _snapshot.displayMode = settings.displayMode
         _snapshot.isBoardHidden = settings.isBoardHidden
 
-        let prepared = candidates.map { prepareForReplayLocked($0, settings: settings) }
         let effects = showBatchLocked(prepared, bypassFilter: true, origin: .replay)
         if settings.displayMode == .dedicatedBoard {
             grantReplayGraceLocked(for: prepared)

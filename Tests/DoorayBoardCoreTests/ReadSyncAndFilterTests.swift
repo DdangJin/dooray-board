@@ -189,6 +189,30 @@ struct ReadSyncAndFilterTests {
         #expect(engine.snapshot.cards.first?.messages.map(\.id) == [unknown.id, new.id])
     }
 
+    @Test(arguments: [false, true])
+    func catchUpFiltersAgainstTheCurrentMentionRule(reclassifyFirst: Bool) {
+        let (engine, store) = makeEngine(SettingsSnapshot(mentionKeywords: ["@Jordan"], isPaused: true))
+        let thread = ThreadIdentity(channelId: "101", parentRoom: "개발팀", topic: "운영")
+        let promoted = message(1, seq: 5, thread: thread, body: "배포 상황 @Alex")
+        let demoted = message(2, seq: 6, thread: thread, priority: .mention, body: "배포 상황 @Jordan")
+        engine.showBatch([promoted, demoted], bypassFilter: false)
+        #expect(engine.snapshot.pausedArrivalCount == 2)
+
+        store.update {
+            $0.mentionKeywords = ["@Alex"]
+            $0.filterMode = .dmAndMentionOnly
+            $0.isPaused = false
+        }
+        if reclassifyFirst {
+            engine.reclassifyAll()
+        }
+        engine.openPausedArrivals()
+
+        #expect(engine.snapshot.pausedArrivalCount == 0)
+        #expect(engine.snapshot.cards.first?.messages.map(\.id) == [promoted.id])
+        #expect(engine.snapshot.cards.first?.messages.first?.priority == .mention)
+    }
+
     @Test func undoTemporaryMuteUsesConfirmedTitleInUndoBufferWithoutTouchingParentVIP() {
         let (engine, store) = makeEngine(SettingsSnapshot(vipChannelTitles: [room]))
         let snippet = room + " | 배포…"
