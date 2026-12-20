@@ -124,6 +124,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
     private let overrideAvailability: SummarizerAvailability?
     private let customInferencer: (@Sendable (InferenceRequest, Bool) async throws -> String?)?
     private let structuredInferencer: (@Sendable (InferenceRequest, Bool) async throws -> CardSummaryResult?)?
+    private let observeStandbyReservation: (@Sendable () -> Void)?
     private var pendingQueue: [PendingEntry] = []
     private var activeWork: ActiveWork?
     private var debounceWorkItem: DispatchWorkItem?
@@ -139,9 +140,10 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         self.overrideAvailability = nil
         self.customInferencer = nil
         self.structuredInferencer = nil
+        self.observeStandbyReservation = nil
     }
 
-    public init(
+    public convenience init(
         logger: (any LoggerPort)? = nil,
         timeoutSeconds: TimeInterval = 15.0,
         debounceSeconds: TimeInterval = 0.0,
@@ -149,12 +151,33 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         inferencer: (@Sendable (InferenceRequest, Bool) async throws -> String?)? = nil,
         structuredInferencer: (@Sendable (InferenceRequest, Bool) async throws -> CardSummaryResult?)? = nil
     ) {
+        self.init(
+            logger: logger,
+            timeoutSeconds: timeoutSeconds,
+            debounceSeconds: debounceSeconds,
+            availabilityOverride: availabilityOverride,
+            inferencer: inferencer,
+            structuredInferencer: structuredInferencer,
+            observeStandbyReservation: nil
+        )
+    }
+
+    init(
+        logger: (any LoggerPort)? = nil,
+        timeoutSeconds: TimeInterval = 15.0,
+        debounceSeconds: TimeInterval = 0.0,
+        availabilityOverride: SummarizerAvailability? = nil,
+        inferencer: (@Sendable (InferenceRequest, Bool) async throws -> String?)? = nil,
+        structuredInferencer: (@Sendable (InferenceRequest, Bool) async throws -> CardSummaryResult?)? = nil,
+        observeStandbyReservation: (@Sendable () -> Void)?
+    ) {
         self.logger = logger
         self.timeoutSeconds = max(0.05, timeoutSeconds)
         self.debounceSeconds = max(0.0, debounceSeconds)
         self.overrideAvailability = availabilityOverride
         self.customInferencer = inferencer
         self.structuredInferencer = structuredInferencer
+        self.observeStandbyReservation = observeStandbyReservation
     }
 
     deinit {
@@ -198,17 +221,32 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
     }
 
     public func prewarm() {
+        prewarm(expectedGeneration: nil)
+    }
+
+    private func prewarm(expectedGeneration: UInt64?) {
+        if let observeStandbyReservation, let expectedGeneration {
+            if lock.withLock({ canReplenishStandbyLocked(generation: expectedGeneration, cancelled: false) }) {
+                observeStandbyReservation()
+            }
+            return
+        }
         guard availability.isAvailable, !Self.shouldThrottleInference() else { return }
         #if canImport(FoundationModels)
         if #available(macOS 26.0, *), customInferencer == nil, structuredInferencer == nil {
-            let startInfo: (Bool, UInt64) = lock.withLock {
-                guard standbySessionObj == nil, !isPrewarming else { return (false, purgeGeneration) }
+            let genAtStart = lock.withLock { () -> UInt64? in
+                if let expectedGeneration {
+                    guard canReplenishStandbyLocked(generation: expectedGeneration, cancelled: false) else { return nil }
+                } else {
+                    guard standbySessionObj == nil, !isPrewarming else { return nil }
+                }
                 isPrewarming = true
-                return (true, purgeGeneration)
+                return purgeGeneration
             }
-            guard startInfo.0 else { return }
-            let genAtStart = startInfo.1
+            guard let genAtStart else { return }
+            let automatic = expectedGeneration != nil
             Task(priority: .background) { [weak self] in
+                guard self?.shouldStartReservedPrewarm(generation: genAtStart, automatic: automatic) == true else { return }
                 let finish = self?.logger?.beginMemoryMeasurement(.aiPrewarm)
                 defer { finish?() }
                 let session = LanguageModelSession(instructions: Self.humanInstructions)
@@ -223,6 +261,21 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             }
         }
         #endif
+    }
+
+    func canReplenishStandbyLocked(generation: UInt64, cancelled: Bool) -> Bool {
+        !cancelled && generation == purgeGeneration && activeWork == nil && pendingQueue.isEmpty
+            && standbySessionObj == nil && !isPrewarming
+    }
+
+    private func shouldStartReservedPrewarm(generation: UInt64, automatic: Bool) -> Bool {
+        lock.withLock {
+            guard generation == purgeGeneration, !automatic || (activeWork == nil && pendingQueue.isEmpty) else {
+                isPrewarming = false
+                return false
+            }
+            return true
+        }
     }
 
     public static func buildPrompt(for card: ChannelCard) -> String {
@@ -455,6 +508,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         debounceWorkItem = nil
 
         let next = pendingQueue.remove(at: readyIdx)
+        let generation = purgeGeneration
         let timeoutNs = UInt64(max(0.05, timeoutSeconds) * 1_000_000_000)
         let custom = customInferencer
         let structured = structuredInferencer
@@ -518,13 +572,11 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
                 let cbs = matchingActive ? (self.activeWork?.completions ?? next.completions) : next.completions
                 self.activeWork = nil
                 self.startNextIfIdleLocked(now: Date())
-                if self.activeWork == nil && self.pendingQueue.isEmpty && self.standbySessionObj == nil {
-                    shouldReplenishStandby = true
-                }
+                shouldReplenishStandby = self.canReplenishStandbyLocked(generation: generation, cancelled: cancelled)
                 return (cancelled, cbs)
             }
             if shouldReplenishStandby {
-                self.prewarm()
+                self.prewarm(expectedGeneration: generation)
             }
             let finalOutcome: CardSummaryOutcome = wasCancelled ? .transientSkip : outcome
             for cb in completions {

@@ -1,5 +1,5 @@
 import Darwin
-import DoorayBoardAdapters
+@testable import DoorayBoardAdapters
 import DoorayBoardCore
 import Foundation
 import SQLite3
@@ -221,6 +221,61 @@ struct Wave4AdaptersTests {
                 Issue.record("Expected duplicate fan-out .success, got \(out)")
             }
         }
+    }
+
+    @Test("Only work started after memory pressure can replenish standby", arguments: [false, true])
+    func summarizerDoesNotRewarmAfterMemoryPressure(critical: Bool) async throws {
+        let (starts, start) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+        let (finishes, finish) = AsyncStream<Void>.makeStream()
+        let (completions, complete) = AsyncStream<CardSummaryOutcome>.makeStream()
+        let outcomes = LockedArray<CardSummaryOutcome>()
+        let reservations = LockedBox(0)
+        let result = CardSummaryResult(text: "정상 요약", actionTag: nil)
+        let summarizer = AppleIntelligenceSummarizer(
+            availabilityOverride: .available,
+            structuredInferencer: { request, _ in
+                if request.fingerprint == "before-purge" {
+                    // The detached worker ignores cancellation until the test releases it.
+                    await withCheckedContinuation { continuation in
+                        start.yield(continuation)
+                    }
+                    finish.yield(())
+                }
+                return result
+            },
+            observeStandbyReservation: { reservations.withLock { $0 += 1 } }
+        )
+
+        let message = DoorayNotification(recId: 1, title: "Demo", subtitle: nil, body: "Review release checklist.", deliveredDate: Date(), isTest: false)
+        let card = ChannelCard(channelId: "demo", title: "Demo", messages: [message])
+        summarizer.summarizeWithOutcome(card: card, fingerprint: "before-purge") { _, _, outcome in
+            outcomes.append(outcome)
+            complete.yield(outcome)
+        }
+
+        var started = starts.makeAsyncIterator()
+        let release = try #require(await started.next())
+        summarizer.purgeCachesOnMemoryPressure(critical: critical)
+        if !critical { release.resume() }
+
+        var completed = completions.makeAsyncIterator()
+        let initialOutcome = critical ? CardSummaryOutcome.transientSkip : .success(result)
+        #expect(await completed.next() == initialOutcome)
+        #expect(reservations.value == 0)
+
+        let followup = await withCheckedContinuation { continuation in
+            summarizer.summarizeWithOutcome(card: card, fingerprint: "after-purge") { _, _, outcome in
+                continuation.resume(returning: outcome)
+            }
+        }
+        #expect(followup == .success(result))
+        #expect(reservations.value == 1)
+
+        if critical { release.resume() }
+        var finished = finishes.makeAsyncIterator()
+        _ = await finished.next()
+        #expect(outcomes.elements == [initialOutcome])
+        #expect(reservations.value == 1)
     }
 
     @Test("DoorayThreadReplyWatcher does not falsely suppress replies from empty-body OS signal and skips redundant unread WAPI poll when OS alert delivered")
