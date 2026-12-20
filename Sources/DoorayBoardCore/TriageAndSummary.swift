@@ -120,30 +120,33 @@ public enum CardSummaryPolicy {
         if trivialAckWords.contains(normalized) {
             return true
         }
-        let tokens = normalized
-            .split(whereSeparator: { $0.isWhitespace })
-            .map { $0.trimmingCharacters(in: punctuationAndSymbols) }
-            .filter { !$0.isEmpty }
-        return !tokens.isEmpty && tokens.count <= 4 && tokens.allSatisfy { trivialAckWords.contains($0) }
+        var count = 0
+        var rest = normalized[...]
+        while !rest.isEmpty {
+            let end = rest.firstIndex(where: \.isWhitespace) ?? rest.endIndex
+            let token = rest[..<end].trimmingCharacters(in: punctuationAndSymbols)
+            if !token.isEmpty {
+                guard count < 4, trivialAckWords.contains(token) else { return false }
+                count += 1
+            }
+            rest = rest[end...].drop(while: \.isWhitespace)
+        }
+        return count > 0
     }
 
     public static func shouldSummarize(_ card: ChannelCard) -> Bool {
         guard !card.messages.isEmpty, !card.containsOnlyTest else { return false }
-        let substantiveMessages = card.messages.filter(isSubstantive)
-        guard !substantiveMessages.isEmpty else { return false }
-        if substantiveMessages.count >= minMessageCount {
-            return true
+        var count = 0
+        var length = 0
+        for message in card.messages where isSubstantive(message) {
+            count += 1
+            if count >= minMessageCount { return true }
+            length += message.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines).count
+            length += message.attachment?.title?.count ?? 0
+            length += message.attachment?.text?.count ?? 0
+            if length >= (count == 1 ? minCombinedLength : minMultiMessageCombinedLength) { return true }
         }
-        let substantiveLength = substantiveMessages.reduce(0) { acc, msg in
-            let bodyCount = msg.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines).count
-            let attTitleCount = msg.attachment?.title?.count ?? 0
-            let attTextCount = msg.attachment?.text?.count ?? 0
-            return acc + bodyCount + attTitleCount + attTextCount
-        }
-        if substantiveMessages.count >= 2 && substantiveLength >= minMultiMessageCombinedLength {
-            return true
-        }
-        return substantiveLength >= minCombinedLength
+        return false
     }
 
     public static func sanitizeForPrompt(_ raw: String) -> String {
