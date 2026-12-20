@@ -48,6 +48,12 @@ fi
 [[ $actual == "$expected" ]] || { printf 'Banner plan mismatch. Expected:\n%s\nActual:\n%s\n' "$expected" "$actual" >&2; exit 1; }
 cases=$((cases + 1))
 
+expect 0 ./check-docs.sh --plan launchagent-common.sh
+contains $'usage\tdocs/USAGE.md'
+contains $'development\tdocs/DEVELOPMENT.md'
+expect 0 ./check-docs.sh --plan test-lifecycle.sh
+contains $'development\tdocs/DEVELOPMENT.md'
+
 expect 2 ./check-docs.sh --plan
 expect 2 ./check-docs.sh --bogus
 expect 2 ./check-docs.sh --commit --help

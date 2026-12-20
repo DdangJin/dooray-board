@@ -16,7 +16,7 @@ strip_swift_comments() {
 }
 
 echo "1/4 Linting shell scripts..."
-for script in build.sh install-launchagent.sh setup-signing-cert.sh uninstall.sh test.sh package-dmg.sh bump-version.sh; do
+for script in build.sh install-launchagent.sh launchagent-common.sh setup-signing-cert.sh uninstall.sh test.sh test-lifecycle.sh package-dmg.sh bump-version.sh; do
     bash -n "$script"
 done
 
