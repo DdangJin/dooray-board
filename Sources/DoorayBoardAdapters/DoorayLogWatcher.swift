@@ -12,6 +12,42 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private static let markerViewUrlBytes = Data("ViewUrlStore.data :: Set".utf8)
     private static let markerViewActionBytes = Data("ViewAction :: URL 이동 완료".utf8)
     private static let markerErrorBytes = Data("에러".utf8)
+    private static let logReadChunkSize = 256 * 1024
+
+    private struct LogRecordBuffer {
+        private static let maxRecordBytes = 1_048_576
+
+        private(set) var partial = Data()
+        var discardingUntilNewline = false
+
+        mutating func consume(_ chunk: Data, onRecord: (Data?) -> Void) {
+            var start = chunk.startIndex
+            while start < chunk.endIndex {
+                let newline = chunk[start...].firstIndex(of: 0x0A)
+                let end = newline ?? chunk.endIndex
+                if !discardingUntilNewline {
+                    if end - start > Self.maxRecordBytes - partial.count {
+                        partial = Data()
+                        discardingUntilNewline = true
+                    } else if newline != nil && partial.isEmpty {
+                        onRecord(chunk[start..<end])
+                    } else {
+                        partial.append(chunk[start..<end])
+                        if newline != nil {
+                            onRecord(partial)
+                            partial.removeAll(keepingCapacity: partial.count <= 65_536)
+                        }
+                    }
+                }
+                guard let newline else { return }
+                if discardingUntilNewline {
+                    onRecord(nil)
+                    discardingUntilNewline = false
+                }
+                start = chunk.index(after: newline)
+            }
+        }
+    }
 
     private enum PendingBlock {
         case tenantData
@@ -61,7 +97,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private var isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
     private var isUsingKqueueMode = false
     private var isSeedingRotatedFile = false
-    private var partialDataBuffer = Data()
+    private var currentLogRecords = LogRecordBuffer()
     private var pendingBlock: PendingBlock?
     private var pendingBlockRemainingLines: Int = 0
 
@@ -526,7 +562,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     private func resetLineParser() {
-        partialDataBuffer = Data()
+        currentLogRecords = LogRecordBuffer()
         resetPendingBlock()
     }
 
@@ -613,34 +649,15 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         guard fdStat.exists else { return }
         currentInode = fdStat.inode
         let totalSize = UInt64(max(0, fdStat.size))
-        let chunkSize = 256 * 1024
-        let newlineByte: UInt8 = 0x0A
-        var buffer = Data()
 
         while currentOffset < totalSize {
             let remaining = totalSize - currentOffset
-            let toRead = Int(min(UInt64(chunkSize), remaining))
+            let toRead = Int(min(UInt64(Self.logReadChunkSize), remaining))
             let chunk = (try? fh.read(upToCount: toRead)) ?? Data()
             if chunk.isEmpty { break }
             currentOffset += UInt64(chunk.count)
-            buffer.append(chunk)
-
-            var lineStart = buffer.startIndex
-            while let nlIdx = buffer[lineStart...].firstIndex(of: newlineByte) {
-                let lineData = buffer[lineStart..<nlIdx]
-                if shouldDecodeLineData(lineData, emitEvents: false) {
-                    processLine(String(decoding: lineData, as: UTF8.self), emitEvents: false)
-                }
-                lineStart = buffer.index(after: nlIdx)
-            }
-            if lineStart < buffer.endIndex {
-                let leftover = Data(buffer[lineStart...])
-                buffer = leftover.count > 1_048_576 ? Data() : leftover
-            } else {
-                buffer.removeAll(keepingCapacity: true)
-            }
+            currentLogRecords.consume(chunk) { processRecord($0, emitEvents: false) }
         }
-        partialDataBuffer = buffer
         lastLogStat = StatSnapshot(
             exists: true,
             mtimeSec: fdStat.mtimeSec,
@@ -660,48 +677,21 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             isSeedingRotatedFile = false
             try? fh.close()
         }
-        var buffer = Data()
-        let chunkSize = 256 * 1024
+        var records = LogRecordBuffer()
         let maxRotatedSeedBytes: UInt64 = 8 * 1024 * 1024
         let fdStat = StatSnapshot.capture(fileDescriptor: fh.fileDescriptor)
         if fdStat.exists, UInt64(max(0, fdStat.size)) > maxRotatedSeedBytes {
             try? fh.seek(toOffset: UInt64(fdStat.size) - maxRotatedSeedBytes)
-            // Discard potentially partial first line after mid-file seek
-            while true {
-                let probe = (try? fh.read(upToCount: 4096)) ?? Data()
-                if probe.isEmpty { break }
-                if let nlIdx = probe.firstIndex(of: 0x0A) {
-                    let afterNL = probe.index(after: nlIdx)
-                    if afterNL < probe.endIndex {
-                        buffer.append(probe[afterNL...])
-                    }
-                    break
-                }
-            }
+            // The first line after a mid-file seek may be a suffix.
+            records.discardingUntilNewline = true
         }
-        let newlineByte: UInt8 = 0x0A
         while true {
-            let chunk = (try? fh.read(upToCount: chunkSize)) ?? Data()
+            let chunk = (try? fh.read(upToCount: Self.logReadChunkSize)) ?? Data()
             if chunk.isEmpty { break }
-            buffer.append(chunk)
-            var lineStart = buffer.startIndex
-            while let nlIdx = buffer[lineStart...].firstIndex(of: newlineByte) {
-                let lineData = buffer[lineStart..<nlIdx]
-                if shouldDecodeLineData(lineData, emitEvents: false) {
-                    let line = String(decoding: lineData, as: UTF8.self)
-                    processLine(line, emitEvents: false)
-                }
-                lineStart = buffer.index(after: nlIdx)
-            }
-            if lineStart < buffer.endIndex {
-                let remaining = Data(buffer[lineStart...])
-                buffer = remaining.count > 1_048_576 ? Data() : remaining
-            } else {
-                buffer.removeAll(keepingCapacity: true)
-            }
+            records.consume(chunk) { processRecord($0, emitEvents: false) }
         }
-        if !buffer.isEmpty, shouldDecodeLineData(buffer, emitEvents: false) {
-            processLine(String(decoding: buffer, as: UTF8.self), emitEvents: false)
+        if !records.partial.isEmpty {
+            processRecord(records.partial, emitEvents: false)
         }
     }
 
@@ -836,33 +826,13 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
 
         do {
             try fh.seek(toOffset: currentOffset)
-            let chunkSize = 256 * 1024
-            let newlineByte: UInt8 = 0x0A
             var totalBytesRead = 0
             while true {
-                let data = try fh.read(upToCount: chunkSize) ?? Data()
+                let data = try fh.read(upToCount: Self.logReadChunkSize) ?? Data()
                 if data.isEmpty { break }
                 totalBytesRead += data.count
                 currentOffset += UInt64(data.count)
-                partialDataBuffer.append(data)
-
-                var lineStart = partialDataBuffer.startIndex
-                while let nlIdx = partialDataBuffer[lineStart...].firstIndex(of: newlineByte) {
-                    let lineData = partialDataBuffer[lineStart..<nlIdx]
-                    if shouldDecodeLineData(lineData, emitEvents: emitEvents) {
-                        let line = String(decoding: lineData, as: UTF8.self)
-                        processLine(line, emitEvents: emitEvents)
-                    }
-                    lineStart = partialDataBuffer.index(after: nlIdx)
-                }
-                if lineStart < partialDataBuffer.endIndex {
-                    let remaining = Data(partialDataBuffer[lineStart...])
-                    partialDataBuffer = remaining.count > 1_048_576 ? Data() : remaining
-                } else if data.count > 65_536 {
-                    partialDataBuffer = Data()
-                } else {
-                    partialDataBuffer.removeAll(keepingCapacity: true)
-                }
+                currentLogRecords.consume(data) { processRecord($0, emitEvents: emitEvents) }
             }
             guard totalBytesRead > 0 else {
                 lastLogStat = fdStat
@@ -888,6 +858,24 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
     }
 
+    private func processRecord(_ data: Data?, emitEvents: Bool) {
+        guard let data else {
+            // An oversized record still occupies one line of block lookahead.
+            if pendingBlock != nil { skipPendingBlockLine() }
+            return
+        }
+        if shouldDecodeLineData(data, emitEvents: emitEvents) {
+            processLine(String(decoding: data, as: UTF8.self), emitEvents: emitEvents)
+        }
+    }
+
+    private func skipPendingBlockLine() {
+        pendingBlockRemainingLines -= 1
+        if pendingBlockRemainingLines <= 0 {
+            resetPendingBlock()
+        }
+    }
+
     private func processLine(_ rawLine: String, emitEvents: Bool) {
         let line = rawLine.trimmingCharacters(in: Self.lineTrimChars)
 
@@ -896,10 +884,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 resetPendingBlock()
                 return
             }
-            pendingBlockRemainingLines -= 1
-            if pendingBlockRemainingLines <= 0 {
-                pendingBlock = nil
-            }
+            skipPendingBlockLine()
         }
 
         if emitEvents && (
