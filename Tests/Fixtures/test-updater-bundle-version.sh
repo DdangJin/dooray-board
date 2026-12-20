@@ -25,7 +25,7 @@ private final class InstallFixture {
     let artifact: URL
     let filename = "DoorayBoard-universal.dmg"
     let dmg = Data("synthetic DMG bytes".utf8)
-    let allowedHosts: Set<String> = ["fixture.invalid"]
+    let allowedHosts: Set<String> = ["fixture.example.invalid"]
     let currentVersion = "1.15.0"
     var bundlePath: String { home.appendingPathComponent("Applications/DoorayBoard.app").path }
     var canInstallInPlace: Bool {
@@ -55,7 +55,7 @@ private final class InstallFixture {
     }
 
     private func transferSync(url: URL, timeout: TimeInterval, maxBytes: Int, destination: URL?) -> Result<Data, AppUpdateError> {
-        precondition(url.host == "fixture.invalid")
+        precondition(url.host == "fixture.example.invalid")
         switch (url.lastPathComponent, destination) {
         case ("SHA256SUMS.txt", nil):
             let hash = SHA256.hash(data: dmg).map { String(format: "%02x", $0) }.joined()
@@ -127,7 +127,7 @@ private func bundleVersion(_ app: URL) throws -> String {
 private let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true).resolvingSymlinksInPath()
 private let fixture = InstallFixture(root: root)
 private let target = URL(fileURLWithPath: fixture.bundlePath)
-private let releasePage = URL(string: "https://fixture.invalid/release")!
+private let releasePage = URL(string: "https://fixture.example.invalid/release")!
 private let payloadVersion = "1.16.0"
 private let advertisedVersion = "1.17.0"
 

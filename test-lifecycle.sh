@@ -966,8 +966,9 @@ case "$1 $2" in
                 digest=$(shasum -a 256 "remote/$name" | cut -d ' ' -f 1)
                 asset_state=uploaded
                 if [[ $CASE == starter && $name == "$dmg" ]]; then asset_state=starter; fi
+                size=$(wc -c < "remote/$name")
                 jq -n --arg name "$name" --arg digest "sha256:$digest" --arg state "$asset_state" \
-                    '{name:$name, digest:$digest, state:$state}'
+                    --argjson size "$size" '{name:$name, digest:$digest, state:$state, size:$size}'
             done
         ) | jq -s '[.]'
         ;;
