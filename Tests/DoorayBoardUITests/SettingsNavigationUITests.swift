@@ -26,6 +26,45 @@ final class SettingsNavigationUITests: XCTestCase {
         XCTAssertEqual(controller.hiddenRoomRowTitlesForTesting, ["주간 회의"])
     }
 
+    func testDisplayPopupSelectsEachMonitorWithTheSameLabelAndKeepsCustomInput() throws {
+        func display(_ id: UInt32, name: String, primary: Bool = false) -> DisplayDescriptor {
+            let frame = DisplayRect(x: Double(id) * 1920, y: 0, width: 1920, height: 1080)
+            return DisplayDescriptor(displayId: id, name: name, frame: frame, visibleFrame: frame, isPrimary: primary)
+        }
+        var state = makeState(settings: SettingsSnapshot(targetDisplayName: "DELL", targetDisplayId: 3))
+        state.displays = [display(1, name: "Built-in", primary: true), display(2, name: "DELL"), display(3, name: "DELL")]
+        state.resolvedDisplay = state.displays[2]
+        state.targetDisplayName = "DELL"
+
+        var selections: [(String, UInt32?)] = []
+        var customPrompts = 0
+        var callbacks = SettingsWindowCallbacks()
+        callbacks.onSelectDisplay = { selections.append(($0, $1)) }
+        callbacks.onPromptCustomDisplay = { customPrompts += 1 }
+        let controller = SettingsWindowController(state: state, callbacks: callbacks)
+        defer { controller.close() }
+        let window = try XCTUnwrap(controller.window)
+        XCTAssertTrue(window.performKeyEquivalent(with: try commandKey("2", in: window)))
+        let page = try XCTUnwrap(controller.tabViewForTesting.selectedTabViewItem?.view)
+        let customTitle = "모니터 이름 직접 입력…"
+        let popup = try XCTUnwrap(descendants(of: NSPopUpButton.self, in: page).first { $0.itemTitles.contains(customTitle) })
+
+        let menu = try XCTUnwrap(popup.menu)
+        let secondaryIndices = popup.itemTitles.indices.filter { popup.itemTitles[$0].hasPrefix("DELL") }
+        XCTAssertEqual(secondaryIndices.count, 2)
+        XCTAssertEqual(popup.indexOfSelectedItem, secondaryIndices.last, "The saved display ID selects the second DELL monitor.")
+        for index in secondaryIndices {
+            menu.performActionForItem(at: index)
+        }
+        XCTAssertEqual(selections.map(\.0), ["DELL", "DELL"])
+        XCTAssertEqual(selections.map(\.1), [2, 3])
+
+        let customIndex = try XCTUnwrap(popup.itemTitles.firstIndex(of: customTitle))
+        menu.performActionForItem(at: customIndex)
+        XCTAssertEqual(customPrompts, 1)
+        XCTAssertEqual(selections.count, 2, "Custom entry must not select a monitor.")
+    }
+
     func testRoomSearchRefreshUpdatesSectionTotalsForNonmatchingRooms() throws {
         let expiry = Date(timeIntervalSince1970: 1_800_003_600)
         var settings = SettingsSnapshot(

@@ -244,12 +244,9 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private let testToastButton = NSButton(title: "테스트 알림 보내기", target: nil, action: nil)
     private let footerStatusLabel = NSTextField(labelWithString: "")
 
-    private var displayActionsByItemIndex: [DisplayPopupAction] = []
-
     private enum DisplayPopupAction {
         case display(name: String, id: UInt32?)
         case customPrompt
-        case none
     }
 
     public init(
@@ -1321,7 +1318,17 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
 
     private func rebuildTargetDisplayPopup() {
         targetDisplayPopup.removeAllItems()
-        displayActionsByItemIndex.removeAll()
+        guard let menu = targetDisplayPopup.menu else { return }
+
+        // NSPopUpButton.addItem(withTitle:) replaces existing items with the same title.
+        func addItem(_ title: String, action: DisplayPopupAction? = nil) -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            if let action {
+                item.representedObject = action
+            }
+            menu.addItem(item)
+            return item
+        }
 
         let matchedDisplay = ScreenMatcher.resolveTargetDisplay(
             named: state.targetDisplayName,
@@ -1329,36 +1336,33 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             in: state.displays
         )
 
-        var selectedIdx: Int?
+        var selectedItem: NSMenuItem?
         for display in state.displays {
             let roleTag = display.isPrimary ? " [주 모니터]" : ""
             let sizeTag = "\(Int(display.frame.width))×\(Int(display.frame.height))"
-            let title = "\(display.name)\(roleTag) (\(sizeTag))"
-            targetDisplayPopup.addItem(withTitle: title)
-            displayActionsByItemIndex.append(.display(name: display.name, id: display.displayId))
+            let item = addItem(
+                "\(display.name)\(roleTag) (\(sizeTag))",
+                action: .display(name: display.name, id: display.displayId)
+            )
             if matchedDisplay?.displayId == display.displayId {
-                selectedIdx = displayActionsByItemIndex.count - 1
+                selectedItem = item
             }
         }
 
         if state.displays.isEmpty {
-            targetDisplayPopup.addItem(withTitle: "연결된 모니터 없음 (\(state.targetDisplayName))")
-            displayActionsByItemIndex.append(.none)
-            selectedIdx = 0
+            selectedItem = addItem("연결된 모니터 없음 (\(state.targetDisplayName))")
         } else if matchedDisplay == nil || (state.settings.targetDisplayId == nil && !state.targetDisplayName.isEmpty && !state.displays.contains(where: { $0.name == state.targetDisplayName })) {
-            targetDisplayPopup.addItem(withTitle: "사용자 지정: \(state.targetDisplayName)")
-            displayActionsByItemIndex.append(.display(name: state.targetDisplayName, id: nil))
-            selectedIdx = displayActionsByItemIndex.count - 1
+            selectedItem = addItem(
+                "사용자 지정: \(state.targetDisplayName)",
+                action: .display(name: state.targetDisplayName, id: nil)
+            )
         }
 
-        targetDisplayPopup.menu?.addItem(.separator())
-        displayActionsByItemIndex.append(.none)
+        menu.addItem(.separator())
+        _ = addItem("모니터 이름 직접 입력…", action: .customPrompt)
 
-        targetDisplayPopup.addItem(withTitle: "모니터 이름 직접 입력…")
-        displayActionsByItemIndex.append(.customPrompt)
-
-        if let selectedIdx {
-            targetDisplayPopup.selectItem(at: selectedIdx)
+        if let selectedItem {
+            targetDisplayPopup.select(selectedItem)
         }
     }
 
@@ -1676,15 +1680,12 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     }
 
     @objc private func targetDisplayChanged(_ sender: NSPopUpButton) {
-        let idx = sender.indexOfSelectedItem
-        guard displayActionsByItemIndex.indices.contains(idx) else { return }
-        switch displayActionsByItemIndex[idx] {
+        guard let action = sender.selectedItem?.representedObject as? DisplayPopupAction else { return }
+        switch action {
         case .display(let name, let id):
             callbacks.onSelectDisplay(name, id)
         case .customPrompt:
             callbacks.onPromptCustomDisplay()
-        case .none:
-            break
         }
     }
 
