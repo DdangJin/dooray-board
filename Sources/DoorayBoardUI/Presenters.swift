@@ -79,7 +79,7 @@ public struct DefaultBoardPresenter: BoardPresenterProtocol {
                 attachment: latest?.attachment,
                 relativeTimeText: relativeTimeText,
                 visualDecayAlpha: decayAlpha,
-                unreadCount: card.messages.count,
+                unreadCount: card.totalMessageCount,
                 accessibilityLabel: Self.cardAccessibilitySummary(for: card, privacyModeEnabled: settings.privacyModeEnabled),
                 summaryText: card.summaryText,
                 summaryActionTag: card.summaryActionTag,
@@ -143,7 +143,7 @@ public struct DefaultBoardPresenter: BoardPresenterProtocol {
             } else {
                 parts.append(ChannelTitleMatcher.displayTitle(card.title, hidingThreadTopic: true))
             }
-            parts.append("\(prioLabel) 알림 \(card.messages.count)건")
+            parts.append("\(prioLabel) 알림 \(card.totalMessageCount)건")
             parts.append("내용 가림 적용됨")
             return parts.joined(separator: ", ")
         }
@@ -154,7 +154,7 @@ public struct DefaultBoardPresenter: BoardPresenterProtocol {
         } else {
             parts.append(ChannelTitleMatcher.displayTitle(card.title))
         }
-        parts.append("\(prioLabel) 알림 \(card.messages.count)건")
+        parts.append("\(prioLabel) 알림 \(card.totalMessageCount)건")
         let latest = card.messages.first
         let snippetRaw = latest?.attachment?.title ?? latest?.cleanBody ?? ""
         let snippet = snippetRaw

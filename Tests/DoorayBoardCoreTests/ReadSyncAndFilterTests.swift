@@ -188,6 +188,65 @@ struct ReadSyncAndFilterTests {
         #expect(engine.snapshot.dailyHandledCount == 3)
     }
 
+    @Test(arguments: [false, true])
+    func partialReadSubtractsOnlyMatchingOverflowedReplies(snoozed: Bool) throws {
+        let (engine, _) = makeEngine(SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll))
+        let thread = ThreadIdentity(channelId: "101", parentRoom: "개발팀", topic: "운영")
+        let replies = (1...10).map { message(Int64($0), seq: Int64($0), thread: thread) }
+        engine.showBatch(replies, bypassFilter: false)
+        let original = try #require(engine.snapshot.cards.first)
+        try #require(original.messages.compactMap(\.channelSeq) == Array((3...10).reversed()).map(Int64.init))
+        try #require(original.totalMessageCount == 10)
+        if snoozed { engine.snoozeCard(cardId: original.id, duration: 600) }
+
+        func card() throws -> ChannelCard {
+            let snapshot = engine.snapshot
+            return try #require(snoozed ? snapshot.snoozedCards.first?.card : snapshot.cards.first)
+        }
+
+        engine.markThreadRead(channelId: thread.channelId, through: 1)
+        let remaining = try card()
+        #expect(remaining.totalMessageCount == 9)
+        #expect(remaining.messages.map(\.id) == original.messages.map(\.id))
+        engine.markThreadRead(channelId: thread.channelId, through: 1)
+        #expect(try card().totalMessageCount == 9)
+        engine.markThreadRead(channelId: thread.channelId, through: 2)
+        #expect(try card().totalMessageCount == 8)
+    }
+
+    @Test func partialReadKeepsLaterIdenticalSequencedThreadBotReply() {
+        let settings = SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll)
+        let (engine, _) = makeEngine(settings)
+        let thread = ThreadIdentity(channelId: "101", parentRoom: "개발팀", topic: "운영")
+
+        func reply(_ seq: Int64) -> DoorayNotification {
+            let body = "The deployment has completed and the service is ready."
+            return NotificationClassifier.makeNotification(
+                recId: 0, title: room, subtitle: nil, body: body,
+                deliveredDate: now.addingTimeInterval(TimeInterval(seq)), isTest: false,
+                channelId: thread.channelId, rule: settings.mentionRule, explicitSender: "DeployBot",
+                inferSenderFromBody: false, thread: thread, channelLogId: "\(seq)",
+                channelSeq: seq, originalBody: body
+            )
+        }
+
+        let first = reply(1)
+        let second = reply(2)
+        #expect(first.priority == .bot)
+        #expect(second.priority == .bot)
+        engine.showBatch([first], bypassFilter: false)
+        engine.showBatch([second], bypassFilter: false)
+
+        let messages = engine.snapshot.cards.flatMap(\.messages)
+        #expect(messages.compactMap(\.channelSeq) == [2, 1])
+
+        engine.markThreadRead(channelId: thread.channelId, through: 1)
+
+        let unread = engine.snapshot.cards.flatMap(\.messages)
+        #expect(unread.map(\.id) == [second.id])
+        #expect(unread.compactMap(\.channelSeq) == [2])
+    }
+
     @Test func partialReadPreservesSnoozeUntilItsLastMessageIsRead() throws {
         let (engine, _) = makeEngine()
         let old = message(1, seq: 5)

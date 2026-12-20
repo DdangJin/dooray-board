@@ -824,7 +824,9 @@ extension BoardEngine {
               (existing.sender ?? "") == (incoming.sender ?? ""),
               existing.cleanBody == incoming.cleanBody,
               (existing.attachment?.title ?? "") == (incoming.attachment?.title ?? ""),
-              (existing.attachment?.text ?? "") == (incoming.attachment?.text ?? "") else {
+              (existing.attachment?.text ?? "") == (incoming.attachment?.text ?? ""),
+              existing.channelSeq == nil, incoming.channelSeq == nil,
+              existing.mediaKind == nil, incoming.mediaKind == nil else {
             return false
         }
         // Avoid merging unenriched placeholder webhooks (empty/bot-name-only body) before WAPI attachment fetch completes.
@@ -1055,6 +1057,7 @@ extension BoardEngine {
             _snapshot.cards[existingIdx].isVIP = syncedCard.isVIP
             resultId = _snapshot.cards[existingIdx].id
         } else {
+            sortAndCapMessagesLocked(in: &syncedCard)
             _snapshot.cards.insert(syncedCard, at: 0)
             resultId = syncedCard.id
         }

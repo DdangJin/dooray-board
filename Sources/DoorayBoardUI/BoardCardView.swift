@@ -936,7 +936,7 @@ public final class BoardCardView: AccessibleCardContainerView {
 
         if privacyModeEnabled {
             messagePreviewCache.removeAll()
-            let maskedLabel = NSTextField(labelWithString: "새 메시지 \(card.messages.count)건")
+            let maskedLabel = NSTextField(labelWithString: "새 메시지 \(card.totalMessageCount)건")
             maskedLabel.font = NSFont.systemFont(ofSize: bodyFontSize, weight: .medium)
             maskedLabel.textColor = BoardColors.textWhite(alpha: highContrast ? 0.92 : 0.78)
             messageViews.append(maskedLabel)

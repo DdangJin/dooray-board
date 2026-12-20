@@ -613,13 +613,34 @@ extension Array where Element == NotificationReceipt {
     }
 }
 
-struct OverflowedMessage: Equatable, Sendable {
+// Enough to apply the same read receipt to a retained row or an overflow entry,
+// without retaining its body, attachment or preview.
+struct NotificationReadMetadata: Equatable, Sendable {
     let receipt: NotificationReceipt
+    let channelId: String?
+    let channelSeq: Int64?
+    let channelIdInferredFromTitle: Bool
+    let title: String
+    let isTest: Bool
+
+    init(_ message: DoorayNotification) {
+        receipt = NotificationReceipt(id: message.id, date: message.deliveredDate)
+        channelId = message.thread?.channelId ?? message.channelId
+        channelSeq = message.channelSeq
+        channelIdInferredFromTitle = message.channelIdInferredFromTitle
+        title = message.title
+        isTest = message.isTest
+    }
+}
+
+struct OverflowedMessage: Equatable, Sendable {
+    let readMetadata: NotificationReadMetadata
+    var receipt: NotificationReceipt { readMetadata.receipt }
     let repeatCount: Int
     let foldedReceipts: [NotificationReceipt]
 
     init(_ message: DoorayNotification) {
-        receipt = NotificationReceipt(id: message.id, date: message.deliveredDate)
+        readMetadata = NotificationReadMetadata(message)
         repeatCount = message.repeatCount
         foldedReceipts = message.foldedReceipts
     }

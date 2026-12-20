@@ -10,9 +10,9 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
 
-        return markReadLocked(reason: "channelRead", preserveOverflow: cutoffDate != nil) { item in
-            if let cutoffDate, item.deliveredDate > cutoffDate { return false }
-            if let itemChannel = item.thread?.channelId ?? item.channelId {
+        return markReadLocked(reason: "channelRead") { item in
+            if let cutoffDate, item.receipt.date > cutoffDate { return false }
+            if let itemChannel = item.channelId {
                 return itemChannel == channelId
                     && (!item.channelIdInferredFromTitle || allowsChannelMappingLocked(item.title, channelId: channelId))
             }
@@ -36,13 +36,13 @@ extension BoardEngine {
                 threadReadThrough.removeValue(forKey: threadReadThroughOrder.removeFirst())
             }
         }
-        return markReadLocked(reason: "threadRead", preserveOverflow: true) { item in
+        return markReadLocked(reason: "threadRead") { item in
             guard !item.isTest else { return false }
-            let itemChannel = item.thread?.channelId ?? item.channelId
+            let itemChannel = item.channelId
             if let itemSeq = item.channelSeq {
                 return advancesRead && itemChannel == channelId && itemSeq <= seq
             }
-            guard let cutoff, item.deliveredDate <= cutoff else { return false }
+            guard let cutoff, item.receipt.date <= cutoff else { return false }
             if let itemChannel {
                 return itemChannel == channelId
                     && (!item.channelIdInferredFromTitle || allowsChannelMappingLocked(item.title, channelId: channelId))
@@ -54,7 +54,7 @@ extension BoardEngine {
     // A receipt can precede the server metadata on an OS delivery. Retire only
     // the newly resolved copy, not messages the user has already chosen to replay.
     func retireResolvedThreadReadsLocked(_ ids: Set<UUID>) -> [BoardEffect] {
-        markReadLocked(reason: "threadRead", preserveOverflow: true) { ids.contains($0.id) }
+        markReadLocked(reason: "threadRead") { ids.contains($0.receipt.id) }
     }
 
     @discardableResult
@@ -69,15 +69,18 @@ extension BoardEngine {
 
         return markReadLocked(reason: "allRead") { item in
             guard includeTest || !item.isTest else { return false }
-            return cutoffDate.map { item.deliveredDate <= $0 } ?? true
+            return cutoffDate.map { item.receipt.date <= $0 } ?? true
         }
     }
 
     private func markReadLocked(
         reason: LogValue,
-        preserveOverflow: Bool = false,
-        where shouldRemove: (DoorayNotification) -> Bool
+        where matchesRead: (NotificationReadMetadata) -> Bool
     ) -> [BoardEffect] {
+        func shouldRemove(_ item: DoorayNotification) -> Bool {
+            matchesRead(NotificationReadMetadata(item))
+        }
+
         var effects: [BoardEffect] = []
         var boardChanged = false
         // Read sync must not mutate replay history. Bound suppression to IDs in the recent list.
@@ -88,6 +91,7 @@ extension BoardEngine {
             readRecentIDs.insert(message.id)
         }
         for idx in _snapshot.cards.indices {
+            if removeReadOverflow(from: &_snapshot.cards[idx], matching: matchesRead) { boardChanged = true }
             let removed = _snapshot.cards[idx].messages.filter(shouldRemove)
             guard !removed.isEmpty else { continue }
             boardChanged = true
@@ -97,7 +101,6 @@ extension BoardEngine {
             cancelInFlightSummaryIfNeededLocked(for: beforeCard, to: &effects)
             _snapshot.cards[idx].messages.removeAll(where: shouldRemove)
             clearCardSummary(&_snapshot.cards[idx])
-            if !preserveOverflow { _snapshot.cards[idx].overflowMessageCount = 0 }
             if _snapshot.cards[idx].messages.isEmpty {
                 autoExpireGraceByCardId.removeValue(forKey: beforeCard.id)
             }
@@ -109,6 +112,7 @@ extension BoardEngine {
         let beforeSnoozed = _snapshot.snoozedCards.count
         var snoozedChanged = false
         for idx in _snapshot.snoozedCards.indices {
+            if removeReadOverflow(from: &_snapshot.snoozedCards[idx].card, matching: matchesRead) { snoozedChanged = true }
             let removed = _snapshot.snoozedCards[idx].card.messages.filter(shouldRemove)
             guard !removed.isEmpty else { continue }
             snoozedChanged = true
@@ -116,7 +120,6 @@ extension BoardEngine {
             logMessagesLocked(removed, category: "board", event: "readRemoved", reason: reason)
             _snapshot.snoozedCards[idx].card.messages.removeAll(where: shouldRemove)
             clearCardSummary(&_snapshot.snoozedCards[idx].card)
-            if !preserveOverflow { _snapshot.snoozedCards[idx].card.overflowMessageCount = 0 }
         }
         if snoozedChanged {
             _snapshot.snoozedCards.removeAll { $0.card.messages.isEmpty }
@@ -127,6 +130,7 @@ extension BoardEngine {
 
         var muteUndoPruned = false
         for idx in mutedCardRestoreBuffer.indices.reversed() {
+            if removeReadOverflow(from: &mutedCardRestoreBuffer[idx], matching: matchesRead) { muteUndoPruned = true }
             let removed = mutedCardRestoreBuffer[idx].messages.filter(shouldRemove)
             guard !removed.isEmpty else { continue }
             muteUndoPruned = true
@@ -137,7 +141,6 @@ extension BoardEngine {
             } else {
                 mutedCardRestoreBuffer[idx].messages.removeAll(where: shouldRemove)
                 clearCardSummary(&mutedCardRestoreBuffer[idx])
-                if !preserveOverflow { mutedCardRestoreBuffer[idx].overflowMessageCount = 0 }
             }
         }
 
@@ -183,6 +186,17 @@ extension BoardEngine {
             effects.append(.renderBoard(_snapshot))
         }
         return effects
+    }
+
+    private func removeReadOverflow(
+        from card: inout ChannelCard, matching matchesRead: (NotificationReadMetadata) -> Bool
+    ) -> Bool {
+        let before = card.overflowedMessages.count
+        card.overflowedMessages.removeAll { matchesRead($0.readMetadata) }
+        let removed = before - card.overflowedMessages.count
+        guard removed > 0 else { return false }
+        card.overflowMessageCount -= removed
+        return true
     }
 
     func clearCardSummary(_ card: inout ChannelCard) {

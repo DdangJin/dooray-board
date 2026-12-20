@@ -66,6 +66,29 @@ struct BoardEngineTests {
         }
     }
 
+    @Test func boundedAllReadPreservesNewerOverflowAfterReplay() throws {
+        let h = makeHarness()
+        let items = (1...9).map { index in
+            makeNotif(recId: Int64(index), title: "Example", body: "Sender: Message \(index)",
+                      deliveredDate: h.clock.now().addingTimeInterval(Double(index)), channelId: "201")
+        }
+        h.engine.showBatch(items)
+        h.engine.replayNotification(id: items[0].id)
+        let before = try #require(h.engine.snapshot.cards.first)
+        try #require(before.totalMessageCount == 9)
+        try #require(Set(before.messages.map(\.id)) == Set(([items[0]] + items.dropFirst(2)).map(\.id)))
+
+        h.engine.markAllRead(before: items[0].deliveredDate)
+
+        let after = try #require(h.engine.snapshot.cards.first)
+        #expect(after.messages.allSatisfy { $0.deliveredDate > items[0].deliveredDate })
+        #expect(after.totalMessageCount == 8)
+        #expect(h.engine.snapshot.recentNotifications.map(\.id) == items.reversed().map(\.id))
+        h.engine.markAllRead()
+        #expect(h.engine.snapshot.cards.isEmpty)
+    }
+
+
     @Test(arguments: [false, true], [false, true])
     func bannerRecallOnlyShowsDisappearedAlerts(dismissOlder: Bool, hideStack: Bool) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
@@ -1534,6 +1557,44 @@ struct BoardEngineTests {
         #expect(wakeEffects.contains(.showBanner(notif)))
     }
 
+    enum BannerWake: CaseIterable {
+        case selected, all, due
+    }
+
+    @Test(arguments: BannerWake.allCases)
+    func wakingNineGroupedBannersCapsBoardRows(wake: BannerWake) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let items = (1...9).map { sequence in
+            makeNotif(
+                recId: Int64(sequence), title: "Demo", body: "Sender: Notice \(sequence)",
+                deliveredDate: h.clock.now().addingTimeInterval(Double(sequence)), channelId: "201"
+            )
+        }
+
+        h.engine.showBatch(items)
+        h.engine.snoozeCard(cardId: items[0].id, duration: 60)
+        let snoozed = try #require(h.engine.snapshot.snoozedCards.first)
+        try #require(snoozed.card.messages.map(\.id) == items.reversed().map(\.id))
+        h.engine.setDisplayMode(.dedicatedBoard)
+        try #require(h.engine.snapshot.cards.isEmpty)
+
+        switch wake {
+        case .selected: h.engine.wakeSnoozedCard(cardId: snoozed.id)
+        case .all: h.engine.wakeAllSnoozedCards()
+        case .due:
+            h.clock.advance(by: 60)
+            h.engine.wakeDueSnoozedCards()
+        }
+
+        let snapshot = h.engine.snapshot
+        try #require(snapshot.cards.count == 1)
+        let card = snapshot.cards[0]
+        #expect(snapshot.snoozedCards.isEmpty)
+        #expect(card.totalMessageCount == 9)
+        #expect(card.messages.map(\.recId) == [9, 8, 7, 6, 5, 4, 3, 2])
+        #expect(card.overflowMessageCount == 1)
+    }
+
     @Test("FakeScheduler deterministically wakes snoozed card when time advances")
     func deterministicSnoozeWakeWithFakeScheduler() {
         let h = makeHarness()
@@ -2209,6 +2270,34 @@ struct BoardEngineTests {
         #expect(displayedPriorities(for: sameRoom).isEmpty)
         #expect(displayedPriorities(for: unknownRoom).isEmpty)
         #expect(displayedPriorities(for: dm) == [.dm])
+    }
+
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
+    func distinctGrafanaPhotosRequestSeparatePreviews(mode: DisplayMode) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
+        let channelId = "400"
+        let now = h.clock.now()
+        let first = makeNotif(recId: 400, title: "Monitoring", body: "Grafana: 사진을 보냈습니다.",
+                              deliveredDate: now, channelId: channelId)
+        let second = makeNotif(recId: 401, title: first.title, body: first.body,
+                               deliveredDate: now.addingTimeInterval(30), channelId: channelId)
+        for photo in [first, second] {
+            try #require(photo.sender == "Grafana" && photo.priority == .bot && photo.mediaKind == .photo)
+        }
+
+        let firstEffects = h.engine.show(first)
+        let secondEffects = h.engine.show(second)
+        #expect(firstEffects.filter {
+            if case .requestAttachmentEnrichment = $0 { return true }
+            return false
+        } == [.requestAttachmentEnrichment(notification: first, channelId: channelId)])
+        #expect(secondEffects.filter {
+            if case .requestAttachmentEnrichment = $0 { return true }
+            return false
+        } == [.requestAttachmentEnrichment(notification: second, channelId: channelId)])
+
+        let visible = mode == .banner ? h.engine.bannerNotifications : h.engine.snapshot.cards.flatMap(\.messages)
+        #expect(visible.map(\.recId).sorted() == [400, 401])
     }
 
     @Test("Replay and redelivery do not inflate a visible bot burst", arguments: [true, false])

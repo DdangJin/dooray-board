@@ -133,7 +133,7 @@ public final class BotTickerBarView: AccessibleCardContainerView {
         self.onActivate = onActivate
         self.onDismissAll = onDismissAll
 
-        let totalCount = botCards.reduce(0) { $0 + $1.messages.count }
+        let totalCount = botCards.reduce(0) { $0 + $1.totalMessageCount }
         self.accessibilitySummary = privacyModeEnabled
             ? "봇 및 뉴스 알림 \(botCards.count)개 대화방, 총 \(totalCount)건, 내용 가림 적용됨"
             : "봇 및 뉴스 알림 \(botCards.count)개 대화방, 총 \(totalCount)건"
@@ -146,7 +146,7 @@ public final class BotTickerBarView: AccessibleCardContainerView {
         var summaryParts = botCards.prefix(4).map { card -> String in
             let displayTitle = ConversationLabel.title(card.title, thread: card.thread, masked: privacyModeEnabled)
             if privacyModeEnabled {
-                return "[\(displayTitle)] (\(card.messages.count)건 · 내용 가림)"
+                return "[\(displayTitle)] (\(card.totalMessageCount)건 · 내용 가림)"
             }
             let latest = card.messages.first
             let snippet = (latest?.cleanBody ?? "").replacingOccurrences(of: "\n", with: " ")

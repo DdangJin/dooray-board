@@ -26,6 +26,69 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.recId), [2])
     }
 
+    func testDedicatedBoardAggregatesIncludeOverflowWithoutExpandingBotRepeats() throws {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        let settings = h.settings.load()
+        let now = h.clock.now()
+        let panel = DedicatedBoardPanel(
+            frame: NSRect(x: -5000, y: -5000, width: 1280, height: 800),
+            settings: settings,
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            snoozeOptionsProvider: { [] },
+            displaysProvider: { [h.display] },
+            nowProvider: { now }
+        )
+        defer { panel.close() }
+
+        func showBot(_ receipt: Int, alert: Int) {
+            h.engine.show(DoorayNotification(
+                recId: Int64(receipt), title: "Example Alerts", subtitle: nil,
+                body: "Status changed \(alert)", sender: "Example Bot", priority: .bot,
+                deliveredDate: now.addingTimeInterval(Double(receipt * 10)),
+                isTest: false, channelId: "202",
+                attachment: NotificationAttachment(title: "Status", text: "Example alert", titleLink: nil, colorHex: nil)
+            ))
+        }
+
+        func assertCounts(header: String, badge: String, file: StaticString = #filePath, line: UInt = #line) throws {
+            panel.update(snapshot: h.engine.snapshot, settings: settings)
+            XCTAssertEqual(panel.headerStatusTextForTesting, header, file: file, line: line)
+            let ticker = try XCTUnwrap(panel.botTickerViewForTesting, file: file, line: line)
+            let badgeLabel = try XCTUnwrap(allSubviews(in: ticker).compactMap { $0 as? NSTextField }
+                .first { $0.stringValue.hasPrefix("BOT ") }, file: file, line: line)
+            XCTAssertEqual(badgeLabel.stringValue, badge, file: file, line: line)
+        }
+
+        h.engine.show(DoorayNotification(
+            recId: 1, title: "Example Room", subtitle: nil, body: "Human message",
+            deliveredDate: now, isTest: false, channelId: "101"
+        ))
+        for receipt in 2...9 {
+            showBot(receipt, alert: receipt)
+        }
+        try assertCounts(header: "대화방 2개 · 9건", badge: "BOT 8건")
+
+        // An alert folded into ×2 is still one logical item, not a new row.
+        showBot(10, alert: 9)
+        let folded = try XCTUnwrap(h.engine.snapshot.cards.first { $0.channelId == "202" })
+        XCTAssertEqual(folded.messages.first?.repeatCount, 2)
+        try assertCounts(header: "대화방 2개 · 9건", badge: "BOT 8건")
+
+        // A distinct ninth alert still contributes even after the oldest row is hidden.
+        showBot(11, alert: 11)
+        let overflowing = try XCTUnwrap(h.engine.snapshot.cards.first { $0.channelId == "202" })
+        XCTAssertEqual(overflowing.totalMessageCount, 9)
+        try assertCounts(header: "대화방 2개 · 10건", badge: "BOT 9건")
+        let ticker = try XCTUnwrap(panel.botTickerViewForTesting)
+        XCTAssertEqual(ticker.accessibilityLabel(), "봇 및 뉴스 알림 1개 대화방, 총 9건")
+        for privacyModeEnabled in [false, true] {
+            XCTAssertTrue(DefaultBoardPresenter.cardAccessibilitySummary(
+                for: overflowing, privacyModeEnabled: privacyModeEnabled
+            ).contains("알림 9건"))
+        }
+    }
+
     private final class FixedClock: @unchecked Sendable, ClockPort {
         var current: Date
         init(_ date: Date) { self.current = date }

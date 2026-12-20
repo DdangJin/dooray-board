@@ -1833,7 +1833,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 snippet = rawSnippet.isEmpty ? "" : " — \(String(rawSnippet.prefix(34)))"
             }
-            let itemTitle = "[\(displayTitle)] (\(card.messages.count)건)\(snippet)"
+            let itemTitle = "[\(displayTitle)] (\(card.totalMessageCount)건)\(snippet)"
 
             let item = NSMenuItem(title: itemTitle, action: #selector(botTickerOpenCard(_:)), keyEquivalent: "")
             item.target = self
@@ -1849,7 +1849,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         let manageSub = NSMenu()
         for card in botCards {
             let displayTitle = ConversationLabel.title(card.title, thread: card.thread, masked: settings.privacyModeEnabled)
-            let subRoot = NSMenuItem(title: "[\(displayTitle)] (\(card.messages.count)건)", action: nil, keyEquivalent: "")
+            let subRoot = NSMenuItem(title: "[\(displayTitle)] (\(card.totalMessageCount)건)", action: nil, keyEquivalent: "")
             let sub = NSMenu()
 
             let pinSub = NSMenuItem(title: "상단 고정", action: #selector(botTickerPinCard(_:)), keyEquivalent: "")
