@@ -134,7 +134,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
     private final class FakeThreadReplyWatcher: @unchecked Sendable, ThreadReplyWatcherPort {
         var recentNotifications: [DoorayNotification] = []
         var onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
-        var onThreadRead: (@Sendable (_ channelId: String, _ knownTitles: Set<String>) -> Void)?
+        var onThreadRead: (@Sendable (String, Int64, Set<String>, Date) -> Void)?
         var onThreadReadThrough: (@Sendable (String, Int64) -> Void)?
         var onThreadsConfirmed: (@Sendable ([ThreadIdentity]) -> Void)?
         var onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)?
@@ -143,6 +143,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         var overviewUnreadDecreaseCalls = 0
         var deliveredOSNotifications: [DoorayNotification] = []
         var readChannelIds: [String] = []
+        var allReadCutoffs: [Date] = []
         var sleepingStates: [Bool] = []
         var lowPowerStates: [Bool] = []
         var purgeCalls: [Bool] = []
@@ -170,6 +171,9 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
         func recordChannelRead(channelId: String) {
             readChannelIds.append(channelId)
+        }
+        func recordAllRead(before cutoff: Date) {
+            allReadCutoffs.append(cutoff)
         }
         func purgeCachesOnMemoryPressure(critical: Bool) {
             purgeCalls.append(critical)
@@ -1746,9 +1750,32 @@ final class AppSessionCoordinatorTests: XCTestCase {
         watcher.onThreadReadThrough?(thread.channelId, 5)
         XCTAssertEqual(h.engine.snapshot.cards.first { $0.channelId == thread.channelId }?.messages.map(\.id), [reply6.id])
 
-        watcher.onThreadRead?(thread.channelId, [title])
+        watcher.onThreadRead?(thread.channelId, 5, [title], reply6.deliveredDate)
+        XCTAssertEqual(h.engine.snapshot.cards.first { $0.channelId == thread.channelId }?.messages.map(\.id), [reply6.id])
+        watcher.onThreadRead?(thread.channelId, 6, [title], reply6.deliveredDate)
         XCTAssertFalse(h.engine.snapshot.cards.contains(where: { $0.channelId == thread.channelId }))
-        XCTAssertEqual(h.readSyncWatcher.recordedSimulatedReads, [thread.channelId])
+        XCTAssertTrue(h.readSyncWatcher.recordedSimulatedReads.isEmpty)
+    }
+
+    func testGlobalReadForwardsObservationCutoffInsteadOfConfirmationTime() {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        let observedAt = h.clock.now()
+        func notification(_ id: Int64, _ offset: TimeInterval) -> DoorayNotification {
+            NotificationClassifier.makeNotification(
+                recId: id, title: "개발팀 | 운영", subtitle: nil, body: "김개발: 답글 \(id)",
+                deliveredDate: observedAt.addingTimeInterval(offset), isTest: false, channelId: "9101",
+                rule: MentionRule()
+            )
+        }
+        let old = notification(601, 0)
+        let newer = notification(602, 0.5)
+        h.clock.current = observedAt.addingTimeInterval(1.2)
+        h.coordinator.handleWatcherEvent(.notifications([old, newer]))
+        h.coordinator.handleReadSyncEvent(.allReadBefore(observedAt))
+
+        XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [newer.id])
+        XCTAssertEqual(h.threadReplyWatcher.allReadCutoffs, [observedAt])
     }
 
     func testRecentHistoryKeepsDistinctSendersAndMessagesButMergesMatchingDeliveries() {

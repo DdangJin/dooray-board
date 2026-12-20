@@ -19,7 +19,9 @@ extension BoardEngine {
     }
 
     @discardableResult
-    public func markThreadRead(channelId: String, through seq: Int64) -> [BoardEffect] {
+    public func markThreadRead(
+        channelId: String, through seq: Int64, knownTitles: Set<String> = [], unsequencedThrough cutoff: Date? = nil
+    ) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
 
@@ -32,9 +34,14 @@ extension BoardEngine {
             }
         }
         return markReadLocked(reason: "threadRead", preserveOverflow: true) { item in
-            guard !item.isTest, (item.thread?.channelId ?? item.channelId) == channelId,
-                  let itemSeq = item.channelSeq else { return false }
-            return itemSeq <= seq
+            guard !item.isTest else { return false }
+            let itemChannel = item.thread?.channelId ?? item.channelId
+            if let itemSeq = item.channelSeq {
+                return itemChannel == channelId && itemSeq <= seq
+            }
+            guard let cutoff, item.deliveredDate <= cutoff else { return false }
+            if let itemChannel { return itemChannel == channelId }
+            return knownTitles.contains { ChannelTitleMatcher.titlesMatch(item.title, $0) }
         }
     }
 

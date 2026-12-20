@@ -90,7 +90,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private let watchQueueKey = DispatchSpecificKey<Bool>()
     private let stateLock = NSLock()
     private var _onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
-    private var _onThreadRead: (@Sendable (_ channelId: String, _ knownTitles: Set<String>) -> Void)?
+    private var _onThreadRead: (@Sendable (String, Int64, Set<String>, Date) -> Void)?
     private var _onThreadReadThrough: (@Sendable (String, Int64) -> Void)?
     private var _onThreadsConfirmed: (@Sendable ([ThreadIdentity]) -> Void)?
     private var _onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)?
@@ -123,6 +123,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private var lastPollAt: Date = .distantPast
     private var trackedThreads: [String: TrackedThread] = [:]
     private var lastReadAtByChannel: [String: Date] = [:]
+    private var lastAllReadBefore: Date?
     private var recentOSNotifications: [DoorayNotification] = []
 
     public var recentNotifications: [DoorayNotification] {
@@ -138,7 +139,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         }
     }
 
-    public var onThreadRead: (@Sendable (_ channelId: String, _ knownTitles: Set<String>) -> Void)? {
+    public var onThreadRead: (@Sendable (_ channelId: String, _ seq: Int64, _ knownTitles: Set<String>, _ unsequencedCutoff: Date) -> Void)? {
         get {
             stateLock.withLock { _onThreadRead }
         }
@@ -265,6 +266,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         visitedQueue.removeAll()
         logRequestsInFlight.removeAll()
         lastReadAtByChannel.removeAll()
+        lastAllReadBefore = nil
         recentOSNotifications.removeAll()
         pendingUnreadObservedAt = nil
         pendingUnreadDelta = 0
@@ -521,13 +523,10 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         }
     }
 
-    public func recordAllRead() {
+    public func recordAllRead(before cutoff: Date) {
         watchQueue.async { [weak self] in
             guard let self else { return }
-            let now = self.clock.now()
-            for cid in self.feedThreads.keys {
-                self.lastReadAtByChannel[cid] = now
-            }
+            self.lastAllReadBefore = max(self.lastAllReadBefore ?? cutoff, cutoff)
         }
     }
 
@@ -708,7 +707,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                     }
                 }
                 let readOnly = readSyncOnly || self.isLowPowerMode || self.isDisplaySleeping
-                self.handleThreadChannelsSnapshotLocked(snapshot, readSyncOnly: readOnly, targeted: targeted, scheduled: respectCooldown)
+                self.handleThreadChannelsSnapshotLocked(
+                    snapshot, requestedAt: now, readSyncOnly: readOnly, targeted: targeted, scheduled: respectCooldown
+                )
                 self.unfollowedDuringFetch.removeAll(keepingCapacity: true)
                 for id in attempted where self.feedThreads[id] == nil && !self.pendingDetails.contains(id) && self.retryDetails[id] == nil {
                     self.pendingReads[id] = nil
@@ -721,7 +722,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     }
 
     private func handleThreadChannelsSnapshotLocked(
-        _ snapshot: DoorayThreadChannelsSnapshot?, readSyncOnly: Bool, targeted: Bool, scheduled: Bool
+        _ snapshot: DoorayThreadChannelsSnapshot?, requestedAt: Date, readSyncOnly: Bool, targeted: Bool, scheduled: Bool
     ) {
         let now = clock.now()
         guard let snapshot else {
@@ -815,7 +816,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 "complete": .bool(event.title != nil),
             ])
             if let title = event.title {
-                emitThreadRead(channelId: event.id, knownTitles: [title])
+                // A reply delivered after the detail request began may not be in its snapshot.
+                emitThreadRead(channelId: event.id, through: event.seq, knownTitles: [title], unsequencedThrough: requestedAt)
             } else if let handler = stateLock.withLock({ _onThreadReadThrough }) {
                 dispatchCallback { handler(event.id, event.seq) }
             }
@@ -992,6 +994,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             reason = "active"
         } else if let thread = feedThreads[entry.channelId], entry.seq <= thread.lastReadSeq {
             reason = "read"
+        } else if lastAllReadBefore.map({ entry.sentAt <= $0 }) == true {
+            reason = "localRead"
         } else if let readAt = lastReadAtByChannel[entry.channelId],
                   entry.sentAt <= (candidate.fromFeed ? readAt : readAt.addingTimeInterval(AppConstants.readSuppressionWindowSeconds)) {
             reason = "localRead"
@@ -1210,9 +1214,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         }
     }
 
-    private func emitThreadRead(channelId: String, knownTitles: Set<String>) {
+    private func emitThreadRead(channelId: String, through seq: Int64, knownTitles: Set<String>, unsequencedThrough cutoff: Date) {
         if let handler = stateLock.withLock({ _onThreadRead }) {
-            dispatchCallback { handler(channelId, knownTitles) }
+            dispatchCallback { handler(channelId, seq, knownTitles, cutoff) }
         }
     }
 

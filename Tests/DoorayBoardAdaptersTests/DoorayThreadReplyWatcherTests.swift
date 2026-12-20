@@ -869,7 +869,7 @@ struct DoorayThreadReplyWatcherTests {
         watcher.onNotifications = { items in
             for item in items { emitted.append(item) }
         }
-        watcher.onThreadRead = { chId, titles in
+        watcher.onThreadRead = { chId, _, titles, _ in
             readSyncs.append((chId, titles))
         }
 

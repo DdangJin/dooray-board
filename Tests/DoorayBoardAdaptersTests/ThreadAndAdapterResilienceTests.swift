@@ -164,7 +164,7 @@ struct ThreadAndAdapterResilienceTests {
             let reads = self.reads
             let partialReads = self.partialReads
             watcher.onNotifications = { for item in $0 { emitted.append(item) } }
-            watcher.onThreadRead = { id, _ in reads.append(id) }
+            watcher.onThreadRead = { id, _, _, _ in reads.append(id) }
             watcher.onThreadReadThrough = { _, seq in partialReads.append(seq) }
         }
 
@@ -313,7 +313,9 @@ struct ThreadAndAdapterResilienceTests {
         let os = threadWatcherOSNotification("9101", title: "개발팀 | 운영", body: "확인 요청", at: h.clock.now())
         board.showBatch([os], bypassFilter: false)
         h.watcher.onThreadReadThrough = { id, seq in _ = board.markThreadRead(channelId: id, through: seq) }
-        h.watcher.onThreadRead = { id, titles in _ = board.markChannelRead(channelId: id, knownTitles: titles) }
+        h.watcher.onThreadRead = { id, seq, titles, cutoff in
+            _ = board.markThreadRead(channelId: id, through: seq, knownTitles: titles, unsequencedThrough: cutoff)
+        }
         h.setFeed(5, read: 3)
         h.start()
         stream.send(.connected(memberId: "42"))
@@ -323,6 +325,39 @@ struct ThreadAndAdapterResilienceTests {
         h.setFeed(5, read: 5)
         h.scheduler.advance(by: 61, drain: h.watcher.flushForTesting)
         #expect(board.snapshot.cards.isEmpty)
+        #expect(board.snapshot.dailyHandledCount == 1)
+    }
+
+    @Test("A deferred full read cannot retire a newer OS delivery before its socket event")
+    func deferredFullReadPreservesNewOSDelivery() {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(), scheduler: h.scheduler)
+        let title = "개발팀 | 운영"
+        let old = threadWatcherOSNotification("9101", title: title, body: "이전 답글", at: h.clock.now())
+        board.showBatch([old], bypassFilter: false)
+        h.watcher.onThreadReadThrough = { id, seq in _ = board.markThreadRead(channelId: id, through: seq) }
+        h.watcher.onThreadRead = { id, seq, titles, cutoff in
+            _ = board.markThreadRead(channelId: id, through: seq, knownTitles: titles, unsequencedThrough: cutoff)
+        }
+        h.setFeed(5, read: 3)
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+
+        h.fetcher.deferFeed(true)
+        h.setFeed(5, read: 5)
+        stream.send(.read(channelId: "9101", through: 5))
+        h.watcher.flushForTesting()
+        h.scheduler.advance(by: 0.5)
+        let new = threadWatcherOSNotification("9101", title: title, body: "새 답글", at: h.clock.now(), recId: 2)
+        board.showBatch([new], bypassFilter: false)
+        h.watcher.recordOSNotificationDelivered(new)
+        h.fetcher.resolveFeed()
+        h.watcher.flushForTesting()
+
+        #expect(board.snapshot.cards.flatMap(\.messages).map(\.id) == [new.id])
         #expect(board.snapshot.dailyHandledCount == 1)
     }
 
@@ -341,6 +376,36 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.partialReads.elements == [5])
         #expect(h.reads.elements.isEmpty)
         #expect(h.emitted.elements.compactMap(\.channelSeq) == [6])
+    }
+
+    @Test("A confirmed global read does not consume an unread reply sent after zero was observed")
+    func globalReadCutoffDuringAuthorLookup() {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        h.setFeed(1, read: 1)
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+
+        let observedAt = h.clock.now()
+        let old = h.entry(2, sender: nil, at: observedAt)
+        h.scheduler.advance(by: 0.5)
+        let new = h.entry(3, sender: nil)
+        h.fetcher.deferLookups(members: true)
+        h.setFeed(3, read: 1, entries: [old, new])
+        stream.send(.changed(channelId: "9101", seq: 3))
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.isEmpty)
+
+        h.scheduler.advance(by: 0.7)
+        h.watcher.recordAllRead(before: observedAt)
+        h.watcher.flushForTesting()
+        h.fetcher.resolveNames(["12": "김개발"])
+        h.watcher.flushForTesting()
+
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [3])
+        #expect(h.watcher.recentNotifications.compactMap(\.channelSeq) == [3])
     }
 
     @Test("Delayed local discovery seeds old history without notifying and delivers the first live reply")
@@ -946,7 +1011,7 @@ struct ThreadAndAdapterResilienceTests {
         watcher.onNotifications = { items in
             for item in items { emitted.append(item) }
         }
-        watcher.onThreadRead = { chId, titles in
+        watcher.onThreadRead = { chId, _, titles, _ in
             readEvents.append((chId, titles))
         }
         watcher.start()
@@ -1104,7 +1169,7 @@ struct ThreadAndAdapterResilienceTests {
                 initialLowPowerMode: true
             )
             let readEvents = LockedArray<String>()
-            watcher.onThreadRead = { chId, _ in readEvents.append(chId) }
+            watcher.onThreadRead = { chId, _, _, _ in readEvents.append(chId) }
             watcher.start()
             defer { watcher.stop() }
             watcher.flushForTesting()

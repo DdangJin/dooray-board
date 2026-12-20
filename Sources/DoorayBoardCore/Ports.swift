@@ -110,7 +110,7 @@ public protocol ThreadReplyWatcherPort: AnyObject {
     var onNotifications: (@Sendable ([DoorayNotification]) -> Void)? { get set }
     var onThreadsConfirmed: (@Sendable ([ThreadIdentity]) -> Void)? { get set }
     var onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)? { get set }
-    var onThreadRead: (@Sendable (_ channelId: String, _ knownTitles: Set<String>) -> Void)? { get set }
+    var onThreadRead: (@Sendable (_ channelId: String, _ seq: Int64, _ knownTitles: Set<String>, _ unsequencedCutoff: Date) -> Void)? { get set }
     var onThreadReadThrough: (@Sendable (_ channelId: String, _ seq: Int64) -> Void)? { get set }
 
     func start()
@@ -124,14 +124,14 @@ public protocol ThreadReplyWatcherPort: AnyObject {
     func recordThreadsOverviewUnreadDecreased()
     func recordOSNotificationDelivered(_ notification: DoorayNotification)
     func recordChannelRead(channelId: String)
-    func recordAllRead()
+    func recordAllRead(before cutoff: Date)
     func purgeCachesOnMemoryPressure(critical: Bool)
 }
 
 public extension ThreadReplyWatcherPort {
     var recentNotifications: [DoorayNotification] { [] }
 
-    var onThreadRead: (@Sendable (_ channelId: String, _ knownTitles: Set<String>) -> Void)? {
+    var onThreadRead: (@Sendable (_ channelId: String, _ seq: Int64, _ knownTitles: Set<String>, _ unsequencedCutoff: Date) -> Void)? {
         get { nil }
         set {}
     }
@@ -142,7 +142,7 @@ public extension ThreadReplyWatcherPort {
     }
 
     func recordThreadsOverviewUnreadDecreased() {}
-    func recordAllRead() {}
+    func recordAllRead(before cutoff: Date) {}
 }
 
 public protocol ReadSyncWatcherPort: AnyObject {

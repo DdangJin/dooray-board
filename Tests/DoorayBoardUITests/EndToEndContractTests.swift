@@ -109,7 +109,7 @@ final class EndToEndContractTests: XCTestCase {
     private final class FakeThreadReplyWatcher: @unchecked Sendable, ThreadReplyWatcherPort {
         var recentNotifications: [DoorayNotification] = []
         var onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
-        var onThreadRead: (@Sendable (_ channelId: String, _ knownTitles: Set<String>) -> Void)?
+        var onThreadRead: (@Sendable (String, Int64, Set<String>, Date) -> Void)?
         var onThreadReadThrough: (@Sendable (String, Int64) -> Void)?
         var onThreadsConfirmed: (@Sendable ([ThreadIdentity]) -> Void)?
         var onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)?
@@ -128,10 +128,9 @@ final class EndToEndContractTests: XCTestCase {
         func recordThreadsOverviewUnreadDecreased() {}
         func recordOSNotificationDelivered(_ notification: DoorayNotification) { _ = notification }
         func recordChannelRead(channelId: String) { _ = channelId }
-        func recordAllRead() {}
+        func recordAllRead(before cutoff: Date) {}
         func purgeCachesOnMemoryPressure(critical: Bool) { _ = critical }
     }
-
     private final class FakeMessageSummarizer: @unchecked Sendable, MessageSummarizerPort {
         var isAvailable: Bool = true
         var isThrottled: Bool = false

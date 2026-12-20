@@ -256,12 +256,11 @@ public final class AppSessionCoordinator {
                 self.applyNotificationEffects { self.engine.showBatch(items, bypassFilter: false) }
             }
         }
-        threadReplyWatcher?.onThreadRead = { [weak self] channelId, knownTitles in
+        threadReplyWatcher?.onThreadRead = { [weak self] channelId, seq, knownTitles, cutoff in
             Self.dispatchToMain { [weak self] in
                 guard let self else { return }
-                self.doorayLogWatcher.recordSimulatedRead(channelId: channelId)
                 self.applyNotificationEffects {
-                    self.engine.markChannelRead(channelId: channelId, knownTitles: knownTitles)
+                    self.engine.markThreadRead(channelId: channelId, through: seq, knownTitles: knownTitles, unsequencedThrough: cutoff)
                 }
             }
         }
@@ -421,10 +420,10 @@ public final class AppSessionCoordinator {
             threadReplyWatcher?.recordChannelRead(channelId: channelId)
             applyEffects(engine.markChannelRead(channelId: channelId, knownTitles: knownTitles))
         case .allRead:
-            threadReplyWatcher?.recordAllRead()
+            threadReplyWatcher?.recordAllRead(before: clock.now())
             applyEffects(engine.markAllRead(includeTest: false))
         case .allReadBefore(let before):
-            threadReplyWatcher?.recordAllRead()
+            threadReplyWatcher?.recordAllRead(before: before)
             applyEffects(engine.markAllRead(includeTest: false, before: before))
         case .channelTransition(let transition):
             threadReplyWatcher?.recordChannelTransition(transition, activeChannelId: doorayLogWatcher.activeChannelId)
@@ -1449,7 +1448,7 @@ public final class AppSessionCoordinator {
         if all {
             logger?.log("cli", "simulateReadReceived", fields: ["scope": "all"])
             doorayLogWatcher.recordSimulatedRead(channelId: nil)
-            threadReplyWatcher?.recordAllRead()
+            threadReplyWatcher?.recordAllRead(before: clock.now())
             applyEffects(engine.markAllRead(includeTest: true))
         } else if let channelId, !channelId.isEmpty {
             logger?.log("cli", "simulateReadReceived", fields: ["scope": "channel"])

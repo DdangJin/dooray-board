@@ -1916,7 +1916,7 @@ struct DoorayAttachmentEnricherTests {
             let emitted = LockedArray<DoorayNotification>()
             let reads = LockedArray<String>()
             watcher.onNotifications = { $0.forEach { emitted.append($0) } }
-            watcher.onThreadRead = { id, _ in reads.append(id) }
+            watcher.onThreadRead = { id, _, _, _ in reads.append(id) }
             watcher.seedThreadCandidates([channelId])
             watcher.start()
             defer { watcher.stop() }
