@@ -361,7 +361,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
                     syncSummaryAndAppendRequestsLocked(settings: settings, to: &pausedEffects)
                     pausedEffects.append(.renderBoard(_snapshot))
-                } else if !_snapshot.isScreenLocked {
+                } else if !_snapshot.isScreenLocked && !_snapshot.isBannerStackHidden {
                     for item in dummyBanners where bannerNotifications.contains(where: { $0.id == item.id }) {
                         pausedEffects.append(.updateBanner(item))
                     }
@@ -605,7 +605,12 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             presentationEffects.append(.showBanner(item))
         }
 
-        guard !_snapshot.isScreenLocked else { return [] }
+        let reclassified = boardDirty || !updatedBannerNotifications.isEmpty
+        var filterEffects: [BoardEffect] = []
+        if reclassified && settings.filterMode != .priorityAll {
+            filterEffects = pruneStateForFilterLocked()
+        }
+        guard !_snapshot.isScreenLocked else { return filterEffects }
 
         if wokeSnoozed {
             let nextWake = rescheduleSnoozeWakeLocked()
@@ -615,32 +620,18 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         for (reqItem, chId) in enrichmentRequests {
             effects.append(.requestAttachmentEnrichment(notification: reqItem, channelId: chId))
         }
-        if !updatedBannerNotifications.isEmpty {
-            if settings.filterMode != .priorityAll {
-                let updatedIds = Set(updatedBannerNotifications.map(\.id))
-                let removed = bannerNotifications.filter {
-                    updatedIds.contains($0.id)
-                        && !settings.isVIPChannel(title: $0.title, thread: $0.thread)
-                        && !settings.filterMode.allows($0.priority)
-                        && !$0.isTest
-                }
-                bannerNotifications.removeAll {
-                    updatedIds.contains($0.id)
-                        && !settings.isVIPChannel(title: $0.title, thread: $0.thread)
-                        && !settings.filterMode.allows($0.priority)
-                        && !$0.isTest
-                }
-                for r in removed {
-                    logDecisionLocked("toast", "filterRemoved", item: r, reason: "priority")
-                    effects.append(.dismissBanner(r.id))
-                }
-                if !removed.isEmpty {
-                    effects.append(.notifyActiveCountChanged(visibleCountLocked))
-                }
-            } else {
-                for updatedBanner in updatedBannerNotifications {
-                    appendBannerPresentationLocked(updatedBanner, to: &effects)
-                }
+        if !filterEffects.isEmpty {
+            effects += filterEffects
+            effects.append(.notifyActiveCountChanged(visibleCountLocked))
+        }
+        if !_snapshot.isBannerStackHidden {
+            for updated in updatedBannerNotifications {
+                guard let current = bannerNotifications.first(where: { $0.id == updated.id }),
+                      !presentationEffects.contains(where: {
+                          if case .showBanner(let item) = $0 { return item.id == updated.id }
+                          return false
+                      }) else { continue }
+                effects.append(.updateBanner(current))
             }
         }
         if !presentationEffects.isEmpty || wokeSnoozed {
@@ -882,7 +873,10 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         guard let idx = _snapshot.dismissedHistory.firstIndex(where: { $0.id == cardId }) else {
             return (nil, [])
         }
-        let restored = _snapshot.dismissedHistory.remove(at: idx)
+        let settings = settingsStore.load()
+        var restored = _snapshot.dismissedHistory.remove(at: idx)
+        filterCardForUndoLocked(&restored, settings: settings)
+        guard !restored.messages.isEmpty else { return (nil, [.renderBoard(_snapshot)]) }
         logMessagesLocked(restored.messages, category: "board", event: "dismissRestored", reason: "user")
         var effects: [BoardEffect] = []
         let targetId = mergeRestoredOrWokenCardLocked(restored, to: &effects)
@@ -890,7 +884,6 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         _snapshot.highlightedCardId = targetId
         _snapshot.pulseHighPriority = false
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
-        let settings = settingsStore.load()
         if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked {
             syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
         }

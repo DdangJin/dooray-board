@@ -185,7 +185,7 @@ extension BoardEngine {
         return effects
     }
 
-    private func clearCardSummary(_ card: inout ChannelCard) {
+    func clearCardSummary(_ card: inout ChannelCard) {
         card.summaryText = nil
         card.summaryActionTag = nil
         card.isSummarizing = false

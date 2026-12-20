@@ -290,6 +290,46 @@ struct Wave5CoreReliabilityAndFeaturesTests {
         })
     }
 
+    @Test("Paused catch-up digest counts mentions added by late attachment enrichment")
+    func pausedCatchUpDigestReflectsLateAttachmentMention() throws {
+        let h = makeTestEngine(initialSettings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, filterMode: .priorityAll, mentionKeywords: ["@dev"], isPaused: true
+        ))
+        let notification = DoorayNotification(
+            recId: 26, title: "CI방", subtitle: nil, body: "빌드 완료", cleanBody: "빌드 완료",
+            priority: .bot, deliveredDate: h.clock.now(), isTest: false, channelId: "802"
+        )
+        _ = h.engine.showBatch([notification], bypassFilter: false)
+        let initial = try #require(h.engine.snapshot.pausedCatchUpSummary)
+        try #require(h.engine.snapshot.pausedArrivalCount == 1)
+        try #require(!initial.contains("중요"))
+
+        _ = h.engine.applyAttachment(
+            notificationId: notification.id,
+            attachment: NotificationAttachment(title: nil, text: "일반 정보", titleLink: nil, colorHex: nil)
+        )
+        #expect(h.engine.snapshot.pausedCatchUpSummary == initial)
+
+        _ = h.engine.applyAttachment(
+            notificationId: notification.id,
+            attachment: NotificationAttachment(title: nil, text: "@dev 확인", titleLink: nil, colorHex: nil)
+        )
+        let updated = try #require(h.engine.snapshot.pausedCatchUpSummary)
+        #expect(h.engine.snapshot.pausedArrivalCount == 1)
+        #expect(h.engine.snapshot.cards.isEmpty)
+
+        h.settings.update { $0.isPaused = false }
+        _ = h.engine.openPausedArrivals()
+        let replayed = try #require(h.engine.snapshot.cards.first?.messages.first)
+        #expect(replayed.id == notification.id)
+        #expect(replayed.priority == .mention)
+        #expect(replayed.attachment?.text == "@dev 확인")
+        #expect(h.engine.snapshot.pausedArrivalCount == 0)
+        #expect(h.engine.snapshot.pausedCatchUpSummary == nil)
+
+        #expect(updated == "일시정지 중 알림 1건 · 중요 1건 · 주요: CI방")
+    }
+
     @Test("Grace-aware nextAutoExpireDate, VIP sync, dismissedHistory backfill, and Dooray! News memberId fallback")
     func graceAwareAutoExpireAndVIPConsistency() {
         let dl = FakeDeepLinkResolver(apiHost: "example.dooray.com")

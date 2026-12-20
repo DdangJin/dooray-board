@@ -22,6 +22,52 @@ struct ReadSyncAndFilterTests {
         #expect(engine.snapshot.cards.flatMap(\.messages).map(\.body) == [dismissed.body])
     }
 
+    enum KeywordUndoPath: CaseIterable {
+        case active, dismissed, hidden, temporarilyMuted
+    }
+
+    @Test(arguments: KeywordUndoPath.allCases, [false, true])
+    func lateAttachmentRespectsMutedKeywordDuringUndo(path: KeywordUndoPath, containsMutedKeyword: Bool) throws {
+        let keyword = "[ad]"
+        let (engine, store) = makeEngine(SettingsSnapshot(
+            displayMode: .dedicatedBoard, filterMode: .priorityAll, mutedKeywords: [keyword]
+        ))
+        let candidate = message(1, body: "사진을 보냈습니다.")
+        let sibling = message(2, body: "Deployment finished")
+        let shown = engine.showBatch([candidate, sibling], bypassFilter: false)
+        try #require(shown.contains(.requestAttachmentEnrichment(notification: candidate, channelId: "101")))
+        let card = try #require(engine.snapshot.cards.first)
+        try #require(Set(card.messages.map(\.id)) == [candidate.id, sibling.id])
+
+        switch path {
+        case .active: break
+        case .dismissed: engine.dismissCard(cardId: card.id)
+        case .hidden: engine.hideChannel(title: room)
+        case .temporarilyMuted: engine.muteChannelTemporarily(title: room, duration: 600)
+        }
+        if path != .active {
+            try #require(engine.snapshot.cards.isEmpty)
+        }
+
+        let attachmentTitle = containsMutedKeyword ? "[ad] Renewal" : "Release notes"
+        engine.applyAttachment(
+            notificationId: candidate.id,
+            attachment: NotificationAttachment(title: attachmentTitle, text: nil, titleLink: nil, colorHex: nil)
+        )
+
+        switch path {
+        case .active: break
+        case .dismissed: #expect(engine.restoreLastDismissed().restoredTitle == room)
+        case .hidden: engine.undoMuteChannel(title: room)
+        case .temporarilyMuted: engine.undoTemporaryMuteChannel(title: room)
+        }
+        #expect(store.load().hiddenChannelTitles.isEmpty && store.load().mutedUntilByTitle.isEmpty)
+        #expect(store.load().mutedKeywords == [keyword])
+        #expect(engine.snapshot.cards.map(\.id) == [card.id])
+        let visible = engine.snapshot.cards.flatMap(\.messages).map { $0.attachment?.title ?? $0.cleanBody }
+        #expect(visible == (containsMutedKeyword ? [sibling.cleanBody] : [sibling.cleanBody, attachmentTitle]))
+    }
+
     @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
     func lateCorrelationAppliesConfirmedParentHiding(mode: DisplayMode) {
         let parent = "개발팀"

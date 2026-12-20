@@ -301,7 +301,7 @@ extension BoardEngine {
                 || card.overflowedMessages.contains { $0.represents(id) }
         }
 
-        let beforeSnoozed = _snapshot.snoozedCards.count
+        var snoozeRemoved = false
         for index in _snapshot.snoozedCards.indices.reversed() {
             if wasFoldedOrOverflowed(in: _snapshot.snoozedCards[index].card) { matched = true; continue }
             guard let (messageIndex, changed) = merge(&_snapshot.snoozedCards[index].card.messages), changed else { continue }
@@ -312,13 +312,14 @@ extension BoardEngine {
                 _snapshot.snoozedCards[index].card.messages.remove(at: messageIndex)
                 if _snapshot.snoozedCards[index].card.messages.isEmpty {
                     _snapshot.snoozedCards.remove(at: index)
+                    snoozeRemoved = true
                     continue
                 }
             }
-            _snapshot.snoozedCards[index].card.summaryText = nil
-            _snapshot.snoozedCards[index].card.summaryActionTag = nil
+            clearCardSummary(&_snapshot.snoozedCards[index].card)
+            _ = repartitionSnoozedCardLocked(at: index, settings: settings)
         }
-        if beforeSnoozed != _snapshot.snoozedCards.count {
+        if snoozeRemoved {
             effects.append(.scheduleNextSnoozeWake(at: rescheduleSnoozeWakeLocked()))
         }
 
@@ -638,24 +639,40 @@ extension BoardEngine {
         }
     }
 
+    func filterCardForUndoLocked(_ card: inout ChannelCard, settings: SettingsSnapshot) {
+        guard !card.isPinned, settings.filterMode != .priorityAll || !settings.mutedKeywords.isEmpty else { return }
+        let count = card.messages.count
+        card.messages.removeAll { message in
+            shouldRemoveMessageLocked(message, settings: settings,
+                                      isVIP: settings.isVIPChannel(title: message.title, thread: message.thread),
+                                      category: "board")
+        }
+        if card.messages.count != count {
+            clearCardSummary(&card)
+            card.overflowMessageCount = 0
+        }
+    }
+
     func restoreMutedCardsFromBufferLocked(matchingTitle title: String, to effects: inout [BoardEffect]) -> Bool {
-        let current = settingsStore.load()
+        let settings = settingsStore.load()
         let now = clock.now()
         let matching = mutedCardRestoreBuffer.filter {
-            !current.isChannelMuted($0.title, at: now, thread: $0.thread) &&
+            !settings.isChannelMuted($0.title, at: now, thread: $0.thread) &&
             ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: $0.title, targetTitle: title, thread: $0.thread)
         }
         guard !matching.isEmpty else { return false }
         let ids = Set(matching.map(\.id))
         mutedCardRestoreBuffer.removeAll { ids.contains($0.id) }
         var restoredId: UUID?
-        for card in matching.reversed() {
+        for var card in matching.reversed() {
+            filterCardForUndoLocked(&card, settings: settings)
+            guard !card.messages.isEmpty else { continue }
             restoredId = mergeRestoredOrWokenCardLocked(card, to: &effects)
         }
+        guard let restoredId else { return false }
         sortAndCapCardsLocked(effects: &effects)
         _snapshot.highlightedCardId = restoredId
         _snapshot.pulseHighPriority = false
-        let settings = settingsStore.load()
         if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
             syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
         }
@@ -1045,38 +1062,50 @@ extension BoardEngine {
         return resultId
     }
 
+    private func repartitionCardLocked(_ card: inout ChannelCard, settings: SettingsSnapshot) -> [ChannelCard] {
+        guard let first = card.messages.first else { return [] }
+        let primaryID = card.messages.lazy.compactMap { $0.thread?.channelId ?? $0.channelId }.first
+        card.channelId = primaryID ?? card.channelId
+        card.isVIP = settings.isVIPChannel(title: card.title, thread: first.thread)
+        guard let primaryID, card.messages.contains(where: {
+            guard let id = $0.thread?.channelId ?? $0.channelId else { return false }
+            return id != primaryID
+        }) else { return [] }
+
+        var groups: [String: [DoorayNotification]] = [:]
+        for message in card.messages {
+            let id = message.thread?.channelId ?? message.channelId ?? primaryID
+            groups[id, default: []].append(message)
+        }
+        card.messages = groups.removeValue(forKey: primaryID) ?? []
+        clearCardSummary(&card)
+        return groups.compactMap { id, messages in
+            guard let latest = messages.first else { return nil }
+            return ChannelCard(channelId: id, title: latest.title, messages: messages,
+                               isVIP: settings.isVIPChannel(title: latest.title, thread: latest.thread))
+        }
+    }
+
+    func repartitionSnoozedCardLocked(at index: Int, settings: SettingsSnapshot) -> Range<Int> {
+        let separated = repartitionCardLocked(&_snapshot.snoozedCards[index].card, settings: settings)
+        if !separated.isEmpty {
+            let wakeAt = _snapshot.snoozedCards[index].wakeAt
+            _snapshot.snoozedCards.insert(contentsOf: separated.map { SnoozedCard(card: $0, wakeAt: wakeAt) }, at: index + 1)
+        }
+        return index..<(index + 1 + separated.count)
+    }
+
     func repartitionBoardCardsLocked(settings: SettingsSnapshot, to effects: inout [BoardEffect]) {
         var separated: [ChannelCard] = []
         for index in _snapshot.cards.indices {
             let original = _snapshot.cards[index]
-            guard let first = original.messages.first else { continue }
-            let primaryID = original.messages.lazy.compactMap { $0.thread?.channelId ?? $0.channelId }.first
-            _snapshot.cards[index].channelId = primaryID ?? original.channelId
-            _snapshot.cards[index].isVIP = settings.isVIPChannel(title: original.title, thread: first.thread)
-            guard let primaryID, original.messages.contains(where: {
-                guard let id = $0.thread?.channelId ?? $0.channelId else { return false }
-                return id != primaryID
-            }) else { continue }
-
-            var groups: [String: [DoorayNotification]] = [:]
-            for message in original.messages {
-                let id = message.thread?.channelId ?? message.channelId ?? primaryID
-                groups[id, default: []].append(message)
-            }
+            let partitions = repartitionCardLocked(&_snapshot.cards[index], settings: settings)
+            guard !partitions.isEmpty else { continue }
             cancelInFlightSummaryIfNeededLocked(for: original, to: &effects)
-            _snapshot.cards[index].messages = groups.removeValue(forKey: primaryID) ?? []
-            _snapshot.cards[index].summaryText = nil
-            _snapshot.cards[index].summaryActionTag = nil
-            _snapshot.cards[index].isSummarizing = false
-            for (id, messages) in groups {
-                guard let latest = messages.first else { continue }
-                let card = ChannelCard(
-                    channelId: id, title: latest.title, messages: messages,
-                    isVIP: settings.isVIPChannel(title: latest.title, thread: latest.thread)
-                )
+            for card in partitions {
                 autoExpireGraceByCardId[card.id] = autoExpireGraceByCardId[original.id]
-                separated.append(card)
             }
+            separated += partitions
         }
         _snapshot.cards += separated
         mergeCardsWithSameChannelIdLocked(to: &effects)
@@ -1327,6 +1356,8 @@ extension BoardEngine {
                 let prio = _snapshot.snoozedCards[sIdx].card.messages[mIdx].priority
                 if prio == .dm || prio == .group {
                     _snapshot.snoozedCards[sIdx].card.messages[mIdx].priority = .bot
+                    clearCardSummary(&_snapshot.snoozedCards[sIdx].card)
+                    boardDirty = true
                 }
             }
         }

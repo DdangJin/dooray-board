@@ -106,29 +106,52 @@ extension BoardEngine {
             guard updated, let latest = card.messages.first else { return false }
             card.channelId = card.messages.allSatisfy { $0.channelId == latest.channelId } ? latest.channelId : nil
             card.isVIP = settings.isVIPChannel(title: card.title, thread: latest.thread)
-            card.summaryText = nil
-            card.summaryActionTag = nil
-            card.isSummarizing = false
-            return muted(latest)
+            return true
         }
-        for i in mutedCardRestoreBuffer.indices { _ = updateCard(&mutedCardRestoreBuffer[i]) }
+        func clearIneligibleSummary(_ card: inout ChannelCard) {
+            if !settings.enableOnDeviceSummary || !CardSummaryPolicy.shouldSummarize(card) {
+                clearCardSummary(&card)
+            }
+        }
+        for i in mutedCardRestoreBuffer.indices {
+            if updateCard(&mutedCardRestoreBuffer[i]) { clearIneligibleSummary(&mutedCardRestoreBuffer[i]) }
+        }
         for i in _snapshot.dismissedHistory.indices.reversed() {
-            if updateCard(&_snapshot.dismissedHistory[i]) { _snapshot.dismissedHistory.remove(at: i) }
+            guard updateCard(&_snapshot.dismissedHistory[i]) else { continue }
+            if let latest = _snapshot.dismissedHistory[i].messages.first, muted(latest) {
+                _snapshot.dismissedHistory.remove(at: i)
+            } else {
+                clearIneligibleSummary(&_snapshot.dismissedHistory[i])
+            }
         }
         for i in _snapshot.cards.indices.reversed() {
             let old = _snapshot.cards[i]
-            let remove = updateCard(&_snapshot.cards[i], enrich: true)
-            if old != _snapshot.cards[i] { cancelInFlightSummaryIfNeededLocked(for: old, to: &effects) }
-            if remove {
+            guard updateCard(&_snapshot.cards[i], enrich: true) else { continue }
+            if let latest = _snapshot.cards[i].messages.first, muted(latest) {
+                cancelInFlightSummaryIfNeededLocked(for: old, to: &effects)
+                clearCardSummary(&_snapshot.cards[i])
                 recordMutedCardForUndoLocked(_snapshot.cards.remove(at: i))
                 autoExpireGraceByCardId.removeValue(forKey: old.id)
+            } else if settings.enableOnDeviceSummary && CardSummaryPolicy.shouldSummarize(_snapshot.cards[i]) {
+                invalidateChangedSummaryLocked(for: old, at: i, to: &effects)
+            } else {
+                cancelInFlightSummaryIfNeededLocked(for: old, to: &effects)
+                clearCardSummary(&_snapshot.cards[i])
             }
         }
-        let before = _snapshot.snoozedCards.count
+        var snoozeRemoved = false
         for i in _snapshot.snoozedCards.indices.reversed() {
-            if updateCard(&_snapshot.snoozedCards[i].card, enrich: true) { _snapshot.snoozedCards.remove(at: i) }
+            guard updateCard(&_snapshot.snoozedCards[i].card, enrich: true) else { continue }
+            for index in repartitionSnoozedCardLocked(at: i, settings: settings).reversed() {
+                if let latest = _snapshot.snoozedCards[index].card.messages.first, muted(latest) {
+                    _snapshot.snoozedCards.remove(at: index)
+                    snoozeRemoved = true
+                } else {
+                    clearIneligibleSummary(&_snapshot.snoozedCards[index].card)
+                }
+            }
         }
-        if before != _snapshot.snoozedCards.count { effects.append(.scheduleNextSnoozeWake(at: rescheduleSnoozeWakeLocked())) }
+        if snoozeRemoved { effects.append(.scheduleNextSnoozeWake(at: rescheduleSnoozeWakeLocked())) }
         for i in bannerNotifications.indices.reversed() {
             guard update(&bannerNotifications[i], enrich: true) else { continue }
             if muted(bannerNotifications[i]) { effects.append(.dismissBanner(bannerNotifications.remove(at: i).id)) }
@@ -201,7 +224,21 @@ extension BoardEngine {
         for index in _snapshot.dismissedHistory.indices { updateStoredCopy(&_snapshot.dismissedHistory[index].messages) }
         for index in mutedCardRestoreBuffer.indices { updateStoredCopy(&mutedCardRestoreBuffer[index].messages) }
         updateStoredCopy(&_snapshot.recentNotifications)
-        updateStoredCopy(&pausedArrivals)
+
+        var digestChanged = false
+        if let index = pausedArrivals.firstIndex(where: { $0.id == notificationId }) {
+            let wasImportant = pausedArrivals[index].priority.isHighPriority
+            _ = attachAndPromoteLocked(&pausedArrivals[index], attachment: attachment, mentionsUser: mentionsUser)
+            digestChanged = wasImportant != pausedArrivals[index].priority.isHighPriority
+            if digestChanged { updatePausedCatchUpSnapshotLocked() }
+        }
+        func result(_ applied: Bool, _ effects: [BoardEffect] = []) -> (applied: Bool, effects: [BoardEffect]) {
+            // Refresh Quick Control even when no board card or banner was affected.
+            if digestChanged && !effects.contains(.notifyActiveCountChanged(visibleCountLocked)) {
+                return (applied, effects + [.notifyActiveCountChanged(visibleCountLocked)])
+            }
+            return (applied, effects)
+        }
 
         // 1. Active board cards
         for cIdx in _snapshot.cards.indices {
@@ -241,7 +278,7 @@ extension BoardEngine {
                         syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
                         effects.append(.renderBoard(_snapshot))
                     }
-                    return (true, effects)
+                    return result(true, effects)
                 }
                 if let beforeCard {
                     invalidateChangedSummaryLocked(for: beforeCard, at: cIdx, to: &effects)
@@ -270,7 +307,7 @@ extension BoardEngine {
                     effects.append(.notifyPromotedToMention)
                     appendHighPrioritySoundIfNeededLocked(isTest: isTest, settings: settings, now: now, to: &effects)
                 }
-                return (true, effects)
+                return result(true, effects)
             }
         }
 
@@ -299,7 +336,7 @@ extension BoardEngine {
                             effects.append(.renderBoard(_snapshot))
                         }
                     }
-                    return (true, effects)
+                    return result(true, effects)
                 }
                 if upgradedToMention {
                     let entry = _snapshot.snoozedCards.remove(at: sIdx)
@@ -322,7 +359,7 @@ extension BoardEngine {
                     effects.append(.notifyPromotedToMention)
                     appendHighPrioritySoundIfNeededLocked(isTest: isTest, settings: settings, now: now, to: &effects)
                 }
-                return (true, effects)
+                return result(true, effects)
             }
         }
 
@@ -344,7 +381,7 @@ extension BoardEngine {
                 bannerNotifications.remove(at: bIdx)
                 effects.append(.dismissBanner(updated.id))
                 effects.append(.notifyActiveCountChanged(visibleCountLocked))
-                return (true, effects)
+                return result(true, effects)
             }
             if beforePriority != updated.priority {
                 effects.append(.notifyActiveCountChanged(visibleCountLocked))
@@ -357,7 +394,7 @@ extension BoardEngine {
                 effects.append(.notifyPromotedToMention)
                 appendHighPrioritySoundIfNeededLocked(isTest: updated.isTest, settings: settings, now: now, to: &effects)
             }
-            return (true, effects)
+            return result(true, effects)
         }
 
         // 4. Filtered dmAndMentionOnly pending enrichment promotion
@@ -374,7 +411,7 @@ extension BoardEngine {
                 if accepted {
                     effects.append(.notifyPromotedToMention)
                 }
-                return (accepted, effects)
+                return result(accepted, effects)
             }
             if pending.item.recId > 0 {
                 pending.awaitingAttachment = false
@@ -384,7 +421,7 @@ extension BoardEngine {
             }
         }
 
-        return (false, [])
+        return result(false)
     }
 
     @discardableResult

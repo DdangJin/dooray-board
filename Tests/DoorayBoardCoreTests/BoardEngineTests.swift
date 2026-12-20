@@ -267,6 +267,35 @@ struct BoardEngineTests {
         }
     }
 
+    @Test(arguments: [false, true])
+    func vipBannerBroadcastDowngradeUpdatesWithoutReplay(stackHidden: Bool) throws {
+        let room = "Deploy room"
+        let h = makeHarness(settings: SettingsSnapshot(
+            displayMode: .banner, filterMode: .humanOnly, vipChannelTitles: [room]
+        ))
+        let first = makeNotif(recId: 1, title: room, body: "커스텀알람",
+                              deliveredDate: h.clock.now(), channelId: "9101")
+        h.engine.show(first)
+        try #require(h.engine.bannerNotifications.map(\.priority) == [.dm])
+        if stackHidden { h.engine.setBannerStackHidden(true) }
+
+        h.clock.advance(by: 2)
+        let second = makeNotif(recId: 2, title: "Build room", body: first.cleanBody,
+                               deliveredDate: h.clock.now(), channelId: "9102")
+        let effects = h.engine.show(second)
+        #expect(h.engine.bannerNotifications.map(\.id) == [first.id])
+        #expect(h.engine.bannerNotifications.map(\.priority) == [.bot])
+        let updates = effects.compactMap { effect -> DoorayNotification? in
+            if case let .updateBanner(message) = effect { return message }
+            return nil
+        }
+        #expect(updates.map(\.id) == (stackHidden ? [] : [first.id]))
+        #expect(updates.map(\.priority) == (stackHidden ? [] : [.bot]))
+        #expect(presented(effects).isEmpty)
+        #expect(!effects.contains(.dismissBanner(first.id)))
+        #expect(h.engine.snapshot.isBannerStackHidden == stackHidden)
+    }
+
     @Test(arguments: [true, false])
     func undoRetainsCorrelatedPhotoFilename(correlateBeforeDismissal: Bool) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
@@ -337,6 +366,81 @@ struct BoardEngineTests {
         engine.markThreadRead(channelId: "9101", through: 5)
         #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == [firstDeliveries[1].id])
         #expect(engine.snapshot.dailyHandledCount == 1)
+    }
+
+    @Test(arguments: ["manual", "timer"])
+    func snoozedSameTitleDeliveriesWakeAsVerifiedThreads(wake: String) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let now = h.clock.now()
+        let title = "Ops | Status"
+        let threads = ["9101", "9102"].map { ThreadIdentity(channelId: $0, parentRoom: "Ops", topic: "Status") }
+        let os = ["Deploy complete", "Rollback ready"].enumerated().map { index, body in
+            makeNotif(recId: Int64(index + 1), title: title, body: body,
+                      deliveredDate: now.addingTimeInterval(Double(index)))
+        }
+
+        engine.showBatch(os)
+        try #require(engine.snapshot.cards.count == 1)
+        let card = try #require(engine.snapshot.cards.first)
+        engine.snoozeCard(cardId: card.id, duration: 60)
+        for (item, thread) in zip(os, threads) {
+            let reply = DoorayNotification(
+                recId: 0, title: title, subtitle: nil, body: item.cleanBody,
+                deliveredDate: item.deliveredDate.addingTimeInterval(-0.1), isTest: false,
+                channelId: thread.channelId, thread: thread, channelSeq: 5
+            )
+            _ = engine.correlateReply(reply, with: item.id)
+        }
+        engine.confirmThreads(threads)
+
+        try #require(engine.snapshot.cards.isEmpty)
+        let snoozed = engine.snapshot.snoozedCards.flatMap(\.card.messages)
+        for (item, thread) in zip(os, threads) {
+            let retained = try #require(snoozed.first { $0.id == item.id })
+            try #require(retained.thread == thread && retained.channelSeq == 5)
+        }
+
+        if wake == "manual" {
+            engine.wakeAllSnoozedCards()
+        } else {
+            h.scheduler.advance(by: 60)
+        }
+
+        #expect(engine.snapshot.snoozedCards.isEmpty)
+        let groups = engine.snapshot.cards.map { $0.messages.compactMap { $0.thread?.channelId } }
+            .sorted { $0.lexicographicallyPrecedes($1) }
+        #expect(groups == [["9101"], ["9102"]])
+        #expect(Set(engine.snapshot.cards.flatMap(\.messages).map(\.id)) == Set(os.map(\.id)))
+    }
+
+    @Test(arguments: [false, true])
+    func snoozedBroadcastDowngradeHonorsHumanFilterAtWake(isVIP: Bool) throws {
+        let room = "Deploy room"
+        let h = makeHarness(settings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, filterMode: .humanOnly, vipChannelTitles: isVIP ? [room] : []
+        ))
+        let engine = h.engine
+        let now = h.clock.now()
+        let first = makeNotif(recId: 1, title: room, body: "커스텀알람", deliveredDate: now, channelId: "9101")
+        let second = makeNotif(recId: 2, title: "Build room", body: first.cleanBody,
+                               deliveredDate: now.addingTimeInterval(1), channelId: "9102")
+
+        engine.show(first)
+        let card = try #require(engine.snapshot.cards.first)
+        try #require(card.highestPriority == .dm)
+        engine.snoozeCard(cardId: card.id, duration: 60)
+        try #require(engine.snapshot.snoozedCards.first?.card.messages.map(\.id) == [first.id])
+
+        engine.show(second)
+        try #require(engine.snapshot.recentNotifications.first { $0.id == first.id }?.priority == .bot)
+        try #require(engine.snapshot.cards.isEmpty)
+
+        h.scheduler.advance(by: 60)
+        #expect(engine.snapshot.snoozedCards.isEmpty)
+        let visible = engine.snapshot.cards.flatMap(\.messages)
+        let expectedIDs = isVIP ? [first.id] : []
+        #expect(visible.map(\.id) == expectedIDs, "Visible priorities: \(visible.map(\.priority))")
     }
 
     @Test(arguments: [true, false])
