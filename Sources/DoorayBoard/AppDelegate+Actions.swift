@@ -205,8 +205,18 @@ extension AppDelegate {
                 done.alertStyle = .informational
                 done.addButton(withTitle: "지금 재시작")
                 done.window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
-                done.runModal()
-                self.relaunchAfterInAppUpdate(bundlePath: installed.bundlePath)
+                guard done.runModal() == .alertFirstButtonReturn else { return }
+                do {
+                    try self.relaunchAfterInAppUpdate(bundlePath: installed.bundlePath)
+                } catch {
+                    let failed = NSAlert()
+                    failed.messageText = "자동 재시작 실패"
+                    failed.informativeText = "새 버전은 설치되었습니다. DoorayBoard를 종료한 뒤 응용 프로그램에서 다시 열어 주세요."
+                    failed.alertStyle = .warning
+                    failed.addButton(withTitle: "확인")
+                    failed.window.level = done.window.level
+                    failed.runModal()
+                }
             case .failure(let err):
                 NSApp.activate(ignoringOtherApps: true)
                 let fail = NSAlert()
@@ -223,21 +233,55 @@ extension AppDelegate {
         }
     }
 
-    private func relaunchAfterInAppUpdate(bundlePath: String) {
-        if loginItemManager.legacyLaunchAgentPath == nil {
-            let pid = ProcessInfo.processInfo.processIdentifier
+    func relaunchAfterInAppUpdate(
+        bundlePath: String,
+        run: (Process) throws -> Void = { try $0.run() },
+        terminate: () -> Void = { NSApp.terminate(nil) }
+    ) throws {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        if !isManagedByLegacyLaunchAgent(pid: pid, run: run) {
             let helper = Process()
             helper.executableURL = URL(fileURLWithPath: "/bin/sh")
             helper.arguments = [
                 "-c",
-                "PID=\"$1\"; APP=\"$2\"; i=0; while kill -0 \"$PID\" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.2; i=$((i + 1)); done; open \"$APP\"",
+                """
+                i=0
+                while kill -0 "$1" 2>/dev/null; do
+                    [ "$i" -lt 50 ] || exit 1
+                    /bin/sleep 0.2
+                    i=$((i + 1))
+                done
+                exec /usr/bin/open "$2"
+                """,
                 "_",
                 "\(pid)",
                 bundlePath,
             ]
-            try? helper.run()
+            try run(helper)
         }
-        NSApp.terminate(nil)
+        terminate()
+    }
+
+    private func isManagedByLegacyLaunchAgent(pid: Int32, run: (Process) throws -> Void) -> Bool {
+        // Only the running job gets KeepAlive; a plist on disk does not establish ownership.
+        let lookup = Process()
+        let output = Pipe()
+        lookup.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        lookup.arguments = ["list"]
+        lookup.standardOutput = output
+        lookup.standardError = FileHandle.nullDevice
+        do {
+            try run(lookup)
+            let jobs = output.fileHandleForReading.readDataToEndOfFile()
+            lookup.waitUntilExit()
+            guard lookup.terminationStatus == 0 else { return false }
+            return String(decoding: jobs, as: UTF8.self).split(whereSeparator: \.isNewline).contains { row in
+                let columns = row.split(whereSeparator: \.isWhitespace)
+                return columns.count == 3 && columns[2] == AppConstants.bundleID && Int32(columns[0]) == pid
+            }
+        } catch {
+            return false
+        }
     }
 
     @objc func quitApp() {
