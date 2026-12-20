@@ -1592,7 +1592,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let rawText = log["text"] as? String
         // Keep the sequence number even when a page contains only system events.
         let isEvent = Self.isChannelEvent(rawText)
-        let messageText = !isEvent && type == 0 && !isBotMessage && !(log["file"] is [String: Any])
+        // A thread reply can have outer log type 10 while its text envelope still uses type 0.
+        let messageText = !isEvent && (type == 0 || type == 10) && !isBotMessage && !(log["file"] is [String: Any])
             ? rawText.flatMap(DoorayTextNormalizer.wrappedMessageText) ?? rawText : rawText
         let text = isEvent ? "" : (type == 5 ? "[스티커]" : (cleanAttachmentText(messageText) ?? ""))
         let embeddedID = log["id"] as? String

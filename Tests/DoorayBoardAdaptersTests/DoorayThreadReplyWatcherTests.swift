@@ -519,7 +519,7 @@ struct DoorayThreadReplyWatcherTests {
                                 "hasPrev": false,
                                 "logs": [
                                     ["id": "10", "channelId": threadId, "seq": 1, "type": 0, "senderId": "3507001", "sentAt": sent1Ms, "text": "장애 확인 스레드"],
-                                    ["id": "11", "channelId": threadId, "seq": 2, "type": 10, "senderId": "999888", "senderName": "박리드", "sentAt": sent2Ms, "text": "수정 반영되었습니다"],
+                                    ["id": "11", "channelId": threadId, "seq": 2, "type": 10, "senderId": "999888", "senderName": "박리드", "sentAt": sent2Ms, "text": #"{"type":0,"text":"수정 반영되었습니다"}"#],
                                     ["id": "12", "channelId": threadId, "seq": 3, "type": 1, "senderId": "999888", "sentAt": sent2Ms, "text": #"{"type":"joinMember","joinMember":{"host":"999888","members":["41","42"]}}"#],
                                     ["id": "13", "channelId": threadId, "seq": 4, "type": 1, "senderId": "999888", "sentAt": sent2Ms, "text": #"{"type":"createChannel","createChannel":{"host":"999888"}}"#],
                                     ["id": "14", "channelId": threadId, "seq": 5, "type": 0, "senderId": "999888", "senderName": "박리드", "sentAt": sent2Ms, "text": #"{"type":"joinMember","example":true}"#],

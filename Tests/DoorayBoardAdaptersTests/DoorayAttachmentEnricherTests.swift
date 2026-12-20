@@ -1354,7 +1354,9 @@ struct DoorayAttachmentEnricherTests {
               {"seq":13,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"   \"}"},
               {"seq":14,"sentAt":\#(t2Ms),"text":"```\n{\"type\":0,\"text\":\"예제\"}\n```"},
               {"seq":15,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"{\\\"type\\\":0,\\\"text\\\":\\\"안쪽 본문\\\"}\"}"},
-              {"seq":16,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"{\\\"type\\\":\\\"sampleChannel\\\",\\\"sampleChannel\\\":{\\\"host\\\":123}}\"}"}
+              {"seq":16,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"{\\\"type\\\":\\\"sampleChannel\\\",\\\"sampleChannel\\\":{\\\"host\\\":123}}\"}"},
+              {"seq":17,"type":10,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"감사합니다.\"}"},
+              {"seq":18,"type":10,"sentAt":\#(t2Ms),"text":"일반 답글"}
             ]}}}
             """#
             let memberPayload = """
@@ -1446,7 +1448,7 @@ struct DoorayAttachmentEnricherTests {
                 }
             }
             let logEntries = try #require(page?.entries)
-            #expect(logEntries.map(\.seq) == Array(Int64(1)...16))
+            #expect(logEntries.map(\.seq) == Array(Int64(1)...18))
             #expect(logEntries.map(\.displayText) == [
                 "",
                 "@예시 @예시\n\"확인\"",
@@ -1464,6 +1466,8 @@ struct DoorayAttachmentEnricherTests {
                 "```\n{\"type\":0,\"text\":\"예제\"}\n```",
                 #"{"type":0,"text":"안쪽 본문"}"#,
                 #"{"type":"sampleChannel","sampleChannel":{"host":123}}"#,
+                "감사합니다.",
+                "일반 답글",
             ])
             let recoveredReply = try #require(logEntries.first(where: { $0.seq == 2 }))
             #expect(recoveredReply.mentionedMemberIds == ["9001", "90010"])
