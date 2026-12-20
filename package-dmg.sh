@@ -22,14 +22,6 @@ DMG_UNIVERSAL="${DMG_UNIVERSAL:-1}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-}"
 
-VERSION="$(
-    awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' "$SCRIPT_DIR/Sources/DoorayBoardCore/DomainModels.swift"
-)"
-if [[ -z "$VERSION" ]]; then
-    echo "Error: Could not parse appVersion from DomainModels.swift" >&2
-    exit 1
-fi
-
 STAGE_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/dooray-board-dmg.XXXXXX")"
 PUBLISH_DIR=
 replacing=false
@@ -78,13 +70,29 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Hash paths and contents of the SwiftPM build inputs, not Git metadata or
-# file timestamps. Identical sources produce the same ID in any checkout or archive.
+VERSION_SOURCE=Sources/DoorayBoardCore/DomainModels.swift
+version_snapshot="$STAGE_PARENT/version-source"
+mkdir -p "$version_snapshot/${VERSION_SOURCE%/*}"
+cp "$SCRIPT_DIR/$VERSION_SOURCE" "$version_snapshot/$VERSION_SOURCE"
+VERSION="$(awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' "$version_snapshot/$VERSION_SOURCE")"
+if [[ -z "$VERSION" ]]; then
+    echo "Error: Could not parse appVersion from DomainModels.swift" >&2
+    exit 1
+fi
+version_entry="$(CDPATH= cd -- "$version_snapshot" && shasum -a 256 "$VERSION_SOURCE")"
+
+# Hash paths and contents, not timestamps or Git metadata. For the initial ID,
+# use the exact bytes that supplied VERSION, not a second read of the live file.
 source_fingerprint() (
     cd "$SCRIPT_DIR" || exit 1
     {
-        shasum -a 256 Package.swift &&
-            find -L Sources -type f -exec shasum -a 256 {} +
+        if [[ $# -eq 0 ]]; then
+            shasum -a 256 "$VERSION_SOURCE"
+        else
+            printf '%s\n' "$1"
+        fi &&
+            shasum -a 256 Package.swift &&
+            find -L Sources -type f ! -path "$VERSION_SOURCE" -exec shasum -a 256 {} +
     } | LC_ALL=C sort | shasum -a 256 | cut -d ' ' -f 1
 )
 
@@ -98,7 +106,7 @@ slice_manifest() (
     fi
 )
 
-SOURCE_ID="$(source_fingerprint)"
+SOURCE_ID="$(source_fingerprint "$version_entry")"
 HOST_ARCH="$(uname -m)"
 build_slice() {
     local arch="$1" dir="$2" bin current_source
@@ -134,6 +142,7 @@ build_slice() {
 }
 
 SLICES="$STAGE_PARENT/slices"
+slice_input=
 case "${1:-}" in
     --build-slice)
         if [[ $# != 3 || ( "$2" != arm64 && "$2" != x86_64 ) || -z "$3" ]]; then
@@ -148,8 +157,9 @@ case "${1:-}" in
             echo "Usage: $0 --from-slices <input-directory>" >&2
             exit 2
         fi
-        SLICES="$(absolute_dir "$2")"
-        SLICES="${SLICES%.}"
+        slice_input="$(absolute_dir "$2")"
+        slice_input="${slice_input%.}"
+        mkdir "$SLICES"
         DMG_UNIVERSAL=1
         ;;
     "")
@@ -177,24 +187,34 @@ if [[ "$DMG_UNIVERSAL" == 1 ]]; then
     arches=(arm64 x86_64)
 fi
 icon=''
+input_dir="${slice_input:-$SLICES}"
 for arch in "${arches[@]}"; do
-    manifest="$SLICES/DoorayBoard.$arch.manifest"
-    if [[ ! -f "$manifest" || ! -f "$SLICES/DoorayBoard.$arch" ]]; then
+    binary="DoorayBoard.$arch"
+    manifest="$binary.manifest"
+    arch_icon="AppIcon.$arch.icns"
+    if [[ ! -f "$input_dir/$manifest" || ! -f "$input_dir/$binary" ]]; then
         echo "Error: Missing $arch slice or manifest; rebuild it with --build-slice." >&2
         exit 1
     fi
+    # Validate and consume the same private bytes even if a slice is rebuilt.
+    if [[ -n "$slice_input" ]]; then
+        cp "$input_dir/$binary" "$input_dir/$manifest" "$SLICES/"
+        if [[ -f "$input_dir/$arch_icon" ]]; then
+            cp "$input_dir/$arch_icon" "$SLICES/"
+        fi
+    fi
     expected="$(slice_manifest "$SLICES" "$arch")"
-    if [[ "$(< "$manifest")" != "$expected" ]]; then
+    if [[ "$(< "$SLICES/$manifest")" != "$expected" ]]; then
         echo "Error: $arch slice does not match the current source or recorded files; rebuild it with --build-slice." >&2
         exit 1
     fi
-    actual="$(lipo -archs "$SLICES/DoorayBoard.$arch")"
+    actual="$(lipo -archs "$SLICES/$binary")"
     if [[ "$actual" != "$arch" ]]; then
         echo "Expected $arch slice, got $actual" >&2
         exit 1
     fi
-    if [[ -z "$icon" && -f "$SLICES/AppIcon.$arch.icns" ]]; then
-        icon="$SLICES/AppIcon.$arch.icns"
+    if [[ -z "$icon" && -f "$SLICES/$arch_icon" ]]; then
+        icon="$SLICES/$arch_icon"
     fi
 done
 if [[ -z "$icon" ]]; then

@@ -37,7 +37,8 @@ if [[ $1 == --verify && $app != */.dooray-board-install.*/DoorayBoard.app ]]; th
             printf 'swapped\n' >&7
             read -r -t 10 action <&8
             [[ $action == interrupt ]]
-            kill -TERM "$PPID"
+            [[ $PPID == "${FIXTURE_TARGET_PID:-}" ]] || exit 90
+            /bin/kill -TERM "$PPID"
             ;;
     esac
 elif [[ $1 == --verify && $scenario:$writer == race:second ]]; then
@@ -107,7 +108,7 @@ for case_name in "${cases[@]}"; do
                 ln -s "$APP_PARENT" "$sandbox/race-alias"
                 mkfifo first-ready first-release second-ready second-result
                 exec 7<>first-ready 8<>first-release 6<>second-ready 5<>second-result
-                writer=first /bin/bash source-a/build.sh > first.log 2>&1 &
+                writer=first /bin/bash -c 'export FIXTURE_TARGET_PID=$$; exec /bin/bash source-a/build.sh' > first.log 2>&1 &
                 first=$!
                 if ! read -r -t 5 ready <&7 || [[ $ready != swapped || $(<"$binary") != first ]]; then
                     printf 'interrupt\n' >&8

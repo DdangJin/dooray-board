@@ -7,7 +7,17 @@ for name in $(git rev-parse --local-env-vars); do unset "$name"; done
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TEMPLATE_DIR=
 export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.com
 export GIT_COMMITTER_NAME=$GIT_AUTHOR_NAME GIT_COMMITTER_EMAIL=$GIT_AUTHOR_EMAIL
-"$ROOT/test-lifecycle-build.sh"
+
+# The release workflow uses sha256sum, which stock macOS does not ship.
+mkdir "$tmp/bin"
+cat > "$tmp/bin/sha256sum" <<'SH'
+#!/bin/bash
+exec /usr/bin/shasum -a 256 "$@"
+SH
+chmod +x "$tmp/bin/sha256sum"
+export PATH="$tmp/bin:$PATH"
+
+/bin/bash "$ROOT/test-lifecycle-build.sh"
 (
 export sandbox="$tmp/launch" HOME="$tmp/home"
 export PATH="$sandbox/bin:$PATH"
@@ -33,7 +43,10 @@ case ${0##*/} in
             bootout) [[ $2 == "gui/$(id -u)/io.github.ddangjin.dooray-board" ]] || exit 90
                 [[ $SCENARIO != bootout ]] || exit 5
                 rm -f "$sandbox/registered"
-                if [[ $SCENARIO == signal-bootout ]]; then /bin/kill -HUP "$PPID"; fi
+                if [[ $SCENARIO == signal-bootout ]]; then
+                    [[ $PPID == "${FIXTURE_TARGET_PID:-}" ]] || exit 90
+                    /bin/kill -HUP "$PPID"
+                fi
                 [[ $SCENARIO != raced ]] ;;
             print-disabled)
                 if [[ -e disabled ]]; then printf '\t"%s" => disabled\n' io.github.ddangjin.dooray-board; fi ;;
@@ -49,6 +62,7 @@ case ${0##*/} in
                         bootstrap*) exit 5 ;;
                         signal)
                             printf 'replacement\n' > "$sandbox/registered"
+                            [[ $PPID == "${FIXTURE_TARGET_PID:-}" ]] || exit 90
                             /bin/kill -TERM "$PPID"
                             exit 5 ;;
                     esac
@@ -112,9 +126,11 @@ run_case() {
         link) mv "$app" "$sandbox/target-$command"; ln -s "$sandbox/target-$command" "$app" ;;
     esac
     : > events
-    bash "$command.sh" > output 2>&1 || result=$?
+    # An embedded shell may give a real child the host application's PID as PPID.
+    /bin/bash -c 'export FIXTURE_TARGET_PID=$$; exec /bin/bash "$@"' fixture "$command.sh" > output 2>&1 || result=$?
     if [[ $result != "$expected" ]]; then echo "$command $2: expected $expected, got $result"; cat output events; exit 1; fi
-    [[ -f $lock && -f $sandbox/.DoorayBoard.app.old.other && $(<other-agent) == unrelated ]]
+    [[ -f $lock && -f $sandbox/.DoorayBoard.app.old.other && $(<other-agent) == unrelated ]] ||
+        { echo "$command $2: unrelated state changed" >&2; exit 1; }
     if [[ $result != 0 ]]; then
         ! grep -Eq 'Installed and started|Removed LaunchAgent' output || exit 1
         case $SCENARIO in
@@ -128,7 +144,8 @@ run_case() {
                 ! grep -q '^launchctl bootstrap' events || exit 1 ;;
         esac
     elif [[ $command == uninstall ]]; then
-        [[ ! -e $app && ! -e $plist ]]
+        [[ ! -e $app && ! -e $plist ]] ||
+            { echo "$command $2: installed files remain" >&2; exit 1; }
     else
         plutil -lint "$plist" >/dev/null
         grep -q 'launchctl bootstrap' events
@@ -168,7 +185,7 @@ run_case install-launchagent signal-bootout 129
     cat > "$work/bin/swift" <<'SH'
 #!/bin/bash
 set -eu
-[[ "$1" == build ]]
+[[ "$1" == build ]] || exit 1
 if [[ "${!#}" == --show-bin-path ]]; then printf '%s\n' "$DMG_FIXTURE/payload"; fi
 SH
     printf '#!/bin/bash\nprintf "arm64\\n"\n' > "$work/bin/uname"
@@ -219,12 +236,15 @@ source=${@:(($# - 1)):1}
 if [[ "$destination" == "$OUTPUT_DIR/SHA256SUMS.txt" && "$source" != */backup/* ]]; then
     case "$FAIL_PHASE" in
         replace) exit 1 ;;
-        signal) /bin/kill -TERM "$PPID"; exit 1 ;;
+        signal)
+            [[ $PPID == "${FIXTURE_TARGET_PID:-}" ]] || exit 90
+            /bin/kill -TERM "$PPID"
+            exit 1 ;;
         concurrent)
             if [[ "$PACKAGE_WRITER" == first ]]; then
                 printf 'publishing\n' > "$DMG_FIXTURE/first-ready"
                 read -r -t 10 release < "$DMG_FIXTURE/first-release"
-                [[ "$release" == continue ]]
+                [[ "$release" == continue ]] || exit 1
             fi
             ;;
     esac
@@ -257,7 +277,8 @@ SH
         local status=0 writer="${3:-new}" log="$work/log${3:+-$3}"
         PATH="$work/bin:$PATH" OUTPUT_DIR="$output" DMG_NAME="$dmg" FAIL_PHASE="$1" SIGN_IDENTITY=- NOTARY_PROFILE='' \
             DMG_FIXTURE="$work" PACKAGE_WRITER="$writer" DMG_BYTES="${bytes:-}" \
-            "$work/checkout/package-dmg.sh" --from-slices "$work/slices" > "$log" 2>&1 || status=$?
+            /bin/bash -c 'export FIXTURE_TARGET_PID=$$; exec /bin/bash "$@"' fixture \
+                "$work/checkout/package-dmg.sh" --from-slices "$work/slices" > "$log" 2>&1 || status=$?
         [[ "$status" == "$2" ]] || fail "expected exit $2, got $status ($writer)"
     }
     seed_pair() {
@@ -403,7 +424,7 @@ set -euo pipefail
 case "${0##*/}" in
     uname) printf 'arm64\n' ;;
     swift)
-        [[ "$1" == build && "$2" == --package-path ]]
+        [[ "$1" == build && "$2" == --package-path ]] || exit 1
         source="$3"
         arch=arm64
         while [[ $# -gt 0 ]]; do
@@ -421,7 +442,13 @@ case "${0##*/}" in
     lipo)
         case "$1" in
             -archs) awk '{print $1}' "$2" ;;
-            -create) cat "$2" "$3" > "$5" ;;
+            -create)
+                if [[ -n ${REPLACE_SLICE:-} ]]; then
+                    printf 'x86_64 1.15.0\n' > "$REPLACE_SLICE.next"
+                    mv "$REPLACE_SLICE.next" "$REPLACE_SLICE"
+                fi
+                cat "$2" "$3" > "$5"
+                ;;
             -info) awk '{print $1}' "$2" ;;
             *) [[ "$2" == -verify_arch ]] && grep -q "^$3 " "$1" ;;
         esac
@@ -445,6 +472,19 @@ SH
     printf '#!/bin/bash\n[[ "$1" == --generate-icon ]]\n' > "$work/payload/DoorayBoardScreenshots"
     chmod +x "$work/bin/stub" "$work/payload/DoorayBoardScreenshots"
     for tool in uname swift iconutil codesign lipo hdiutil; do ln -s stub "$work/bin/$tool"; done
+    cat > "$work/bin/awk" <<'SH'
+#!/bin/bash
+set -euo pipefail
+if [[ -n ${BUMP_AFTER_READ:-} && ${!#} == */DomainModels.swift && ! -e "$SLICE_FIXTURE/bumped" ]]; then
+    version=$(/usr/bin/awk "$@")
+    printf 'static let appVersion = "1.15.1"\n' > "$BUMP_AFTER_READ"
+    touch "$SLICE_FIXTURE/bumped"
+    printf '%s\n' "$version"
+else
+    exec /usr/bin/awk "$@"
+fi
+SH
+    chmod +x "$work/bin/awk"
 
     slices="$work/reused"
     "$work/A/package-dmg.sh" --build-slice arm64 "$slices"
@@ -458,7 +498,7 @@ SH
     cp -R "$work/B" "$work/archive-copy"
     mkdir -p "$work/search/reused"
     (
-        cd "$work"
+        cd "$work" || exit 1
         CDPATH="$work/search" OUTPUT_DIR="$work/fresh" \
             ./archive-copy/package-dmg.sh --from-slices reused
     ) > "$work/fresh.log" 2>&1 || { cat "$work/fresh.log" >&2; exit 1; }
@@ -494,7 +534,7 @@ SH
     mkdir -p "$work/search/$script_name"
     (
         unset CDPATH
-        cd "$work"
+        cd "$work" || exit 1
         status=0
         CDPATH="$work/search" OUTPUT_DIR="$work/cdpath-source" "$script_name/package-dmg.sh" > "$work/source.log" 2>&1 || status=$?
         if [[ "$status" != 0 || ! -f "$work/cdpath-source/$dmg" ]]; then
@@ -502,11 +542,11 @@ SH
             cat "$work/source.log" >&2
             exit 1
         fi
-        printf 'arm64 1.15.1\nx86_64 1.15.1\nbundle 1.15.1\n' | cmp - "$work/cdpath-source/$dmg"
+        printf 'arm64 1.15.1\nx86_64 1.15.1\nbundle 1.15.1\n' | cmp - "$work/cdpath-source/$dmg" || exit 1
     ) || failed=1
     (
         unset CDPATH
-        cd "$work"
+        cd "$work" || exit 1
         status=0
         # The sibling with no trailing newline must never be read.
         printf 'static let appVersion = "9.9.9"\n' > "$work/$script_name/Sources/DoorayBoardCore/DomainModels.swift"
@@ -516,10 +556,47 @@ SH
             cat "$work/source.log" >&2
             exit 1
         fi
-        printf 'arm64 1.15.1\nx86_64 1.15.1\nbundle 1.15.1\n' | cmp - "$work/newline-source/$dmg"
+        printf 'arm64 1.15.1\nx86_64 1.15.1\nbundle 1.15.1\n' | cmp - "$work/newline-source/$dmg" || exit 1
     ) || failed=1
-    [[ "$failed" == 0 ]]
-    printf 'DMG source provenance and script paths: 6 cases passed.\n'
+    cp -R "$work/A" "$work/version-bump"
+    bump_source="$work/version-bump/Sources/DoorayBoardCore/DomainModels.swift"
+    bump_output="$work/version-bump-output"
+    status=0
+    BUMP_AFTER_READ="$bump_source" OUTPUT_DIR="$bump_output" \
+        "$work/version-bump/package-dmg.sh" > "$work/version-bump.log" 2>&1 || status=$?
+    [[ -f "$work/bumped" ]] || { echo 'Fixture did not bump the version after the first read.' >&2; exit 1; }
+    if [[ "$status" == 0 ]]; then
+        artifact="$bump_output/DoorayBoard-1.15.0-universal.dmg"
+        if ! printf 'arm64 1.15.0\nx86_64 1.15.0\nbundle 1.15.0\n' | cmp -s - "$artifact"; then
+            echo 'Expected matching executable, bundle and filename versions after version bump.' >&2
+            if [[ -f "$artifact" ]]; then cat "$artifact" >&2; fi
+            failed=1
+        fi
+        (cd "$bump_output" && shasum -a 256 -c SHA256SUMS.txt) || failed=1
+    elif [[ "$status" != 1 || -e "$bump_output/SHA256SUMS.txt" ]] ||
+        compgen -G "$bump_output/*.dmg" >/dev/null ||
+        ! grep -Fq 'Source changed while building' "$work/version-bump.log"; then
+        echo 'Expected rejection of the version bump without release artifacts.' >&2
+        cat "$work/version-bump.log" >&2
+        failed=1
+    fi
+
+    race_slices="$work/race-slices"
+    "$work/B/package-dmg.sh" --build-slice arm64 "$race_slices"
+    "$work/B/package-dmg.sh" --build-slice x86_64 "$race_slices"
+    REPLACE_SLICE="$race_slices/DoorayBoard.x86_64" OUTPUT_DIR="$work/raced" \
+        "$work/B/package-dmg.sh" --from-slices "$race_slices" > "$work/raced.log" 2>&1 ||
+        { cat "$work/raced.log" >&2; exit 1; }
+    [[ $(<"$race_slices/DoorayBoard.x86_64") == 'x86_64 1.15.0' ]] ||
+        { echo 'Fixture did not replace the slice at assembly.' >&2; exit 1; }
+    if ! cmp -s "$work/fresh/$dmg" "$work/raced/$dmg"; then
+        echo 'Expected verified slice bytes after the shared slice was replaced.' >&2
+        cat "$work/raced/$dmg" >&2
+        failed=1
+    fi
+    (cd "$work/raced" && shasum -a 256 -c SHA256SUMS.txt)
+    [[ "$failed" == 0 ]] || exit 1
+    printf 'DMG source provenance and script paths: 8 cases passed.\n'
 )
 
 # Exercise the actual publish verification shell and both onboarding surfaces.
@@ -563,7 +640,7 @@ SH
             failed=1
         fi
     done
-    [[ "$failed" == 0 ]]
+    [[ "$failed" == 0 ]] || exit 1
     printf 'Release artifact: 2 size and 2 onboarding cases passed.\n'
 )
 
@@ -652,14 +729,10 @@ SH
          author: {login: "github-actions[bot]"},
          body: ("<!-- dooray-board-release-v1 " + $tag + " " + $sha + " " + $digest + " -->\n\nFixture notes")}
     ' > owned.json
-    cat > bin/sha256sum <<'SH'
-#!/bin/bash
-exec shasum -a 256 "$@"
-SH
     cat > bin/git <<'SH'
 #!/bin/bash
 set -eu
-[[ $# == 2 && $1 == rev-parse && $2 == HEAD ]]
+[[ $# == 2 && $1 == rev-parse && $2 == HEAD ]] || exit 1
 echo "$EXPECTED_SHA"
 SH
     cat > bin/gh <<'SH'
@@ -669,7 +742,7 @@ release="repos/$GH_REPO/releases"
 state=remote/release.json
 case "$1 $2" in
     "api repos/{owner}/{repo}/git/ref/tags/$TAG_NAME")
-        [[ $# == 6 && $3 == --method && $4 == GET && $5 == --jq ]]
+        [[ $# == 6 && $3 == --method && $4 == GET && $5 == --jq ]] || exit 1
         if [[ $CASE == missing ]]; then exit 1; fi
         if [[ $CASE == annotated || $CASE == moved-during-peel ]]; then
             if [[ $CASE == moved-during-peel && -f peeled ]]; then
@@ -685,12 +758,12 @@ case "$1 $2" in
         fi
         ;;
     "api repos/{owner}/{repo}/git/tags/$ANNOTATED_SHA")
-        [[ $# == 6 && $3 == --method && $4 == GET && $5 == --jq ]]
+        [[ $# == 6 && $3 == --method && $4 == GET && $5 == --jq ]] || exit 1
         touch peeled
         echo "commit $EXPECTED_SHA"
         ;;
     "api $release?per_page=100")
-        [[ $# == 4 && $3 == --paginate && $4 == --slurp ]]
+        [[ $# == 4 && $3 == --paginate && $4 == --slurp ]] || exit 1
         if [[ $CASE == lookup-error ]]; then printf '[[]]\n'; exit 1; fi
         if [[ $CASE == malformed-list ]]; then printf '[{}]\n'; exit 0; fi
         if [[ $CASE == duplicate ]]; then jq -s 'map([.])' "$state" "$state"
@@ -698,7 +771,7 @@ case "$1 $2" in
         else printf '[[]]\n'; fi
         ;;
     "api $release/42/assets?per_page=100")
-        [[ $# == 4 && $3 == --paginate && $4 == --slurp && -f "$state" ]]
+        [[ $# == 4 && $3 == --paginate && $4 == --slurp && -f "$state" ]] || exit 1
         (
             for name in "$dmg" SHA256SUMS.txt extra; do
                 [[ -f remote/$name ]] || continue
@@ -712,11 +785,11 @@ case "$1 $2" in
         ;;
     "api https://uploads.github.com/$release/42/assets?name=$dmg"|"api https://uploads.github.com/$release/42/assets?name=SHA256SUMS.txt")
         [[ $# == 8 && $3 == --method && $4 == POST && $5 == --header &&
-            $6 == 'Content-Type: application/octet-stream' && $7 == --input ]]
+            $6 == 'Content-Type: application/octet-stream' && $7 == --input ]] || exit 1
         name=${2##*=}
         jq -e '.draft' "$state" >/dev/null
         printf 'upload %s\n' "$name" >> mutations
-        [[ ! -e remote/$name ]]
+        [[ ! -e remote/$name ]] || exit 1
         if [[ $CASE == fail-checksum-upload && $name == SHA256SUMS.txt ]]; then
             echo 'fixture: checksum upload failed' >&2
             exit 1
@@ -728,14 +801,14 @@ case "$1 $2" in
             if [[ $CASE == changed-owner ]]; then jq '.author.login = "other-bot"' "$state"
             else cat "$state"; fi
         else
-            [[ $# == 6 && $3 == --method && $4 == PATCH ]]
+            [[ $# == 6 && $3 == --method && $4 == PATCH ]] || exit 1
             jq -e '.draft' "$state" >/dev/null
             if [[ $5 == -f && $6 == body=* ]]; then
                 printf 'rebind\n' >> mutations
-                [[ ! -e "remote/$dmg" && ! -e remote/SHA256SUMS.txt ]]
+                [[ ! -e "remote/$dmg" && ! -e remote/SHA256SUMS.txt ]] || exit 1
                 jq --arg body "${6#body=}" '.body = $body' "$state" > remote/edit.json
             else
-                [[ $5 == -F && $6 == draft=false ]]
+                [[ $5 == -F && $6 == draft=false ]] || exit 1
                 printf 'publish\n' >> mutations
                 if [[ $CASE == still-draft ]]; then cat "$state"; exit 0; fi
                 jq '.draft = false' "$state" > remote/edit.json
@@ -747,7 +820,7 @@ case "$1 $2" in
     'release create')
         [[ $# == 11 && $3 == "$TAG_NAME" && $4 == --draft && $5 == --verify-tag &&
            $6 == --target && $7 == "$EXPECTED_SHA" && $8 == --title &&
-           $9 == "DoorayBoard $TAG_NAME" && ${10} == --notes-file && ! -e "$state" ]]
+           $9 == "DoorayBoard $TAG_NAME" && ${10} == --notes-file && ! -e "$state" ]] || exit 1
         echo create >> mutations
         jq --rawfile notes "${11}" '.body = $notes' owned.json > "$state"
         ;;
@@ -814,7 +887,7 @@ SH
     publish_case published-rerun '' ''
     rm remote/SHA256SUMS.txt
     publish_case published-incomplete 'has no matching checksum' ''
-    [[ ! -e remote/SHA256SUMS.txt ]]
+    [[ ! -e remote/SHA256SUMS.txt ]] || exit 1
     printf '%s  %s\n' "$original_digest" "$dmg" > remote/SHA256SUMS.txt
     cp "remote/$dmg" "dist/$dmg"
     cp remote/SHA256SUMS.txt dist/
@@ -838,7 +911,7 @@ SH
     (cd dist && shasum -a 256 "$dmg" > SHA256SUMS.txt)
     publish_case draft-retry '' $'upload SHA256SUMS.txt\npublish'
     assert_published_pair
-    [[ $(shasum -a 256 "remote/$dmg" | cut -d ' ' -f 1) == "$original_digest" ]]
+    [[ $(shasum -a 256 "remote/$dmg" | cut -d ' ' -f 1) == "$original_digest" ]] || exit 1
 
     seed_release owned
     publish_case draft-retry-empty '' "$(printf 'rebind\nupload %s\nupload SHA256SUMS.txt\npublish' "$dmg")"
