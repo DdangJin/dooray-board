@@ -94,3 +94,132 @@ done
 run_case uninstall missing 0
 run_case install-launchagent bootstrap 1
 )
+
+# DMG publication tests (synthetic slices, no signing or image creation on the host).
+(
+    set -euo pipefail
+    work="$tmp/dmg publication"
+    export TMPDIR="$work/stage"
+    mkdir -p "$work"/{bin,checkout/Sources/DoorayBoardCore,slices,stage}
+    cp "$ROOT/package-dmg.sh" "$work/checkout/"
+    cp "$ROOT/Sources/DoorayBoardCore/DomainModels.swift" "$work/checkout/Sources/DoorayBoardCore/"
+    version=$(awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' "$work/checkout/Sources/DoorayBoardCore/DomainModels.swift")
+    dmg="DoorayBoard-$version-universal.dmg"
+    for file in AppIcon.icns DoorayBoard.arm64 DoorayBoard.x86_64; do
+        printf 'synthetic slice\n' > "$work/slices/$file"
+    done
+    cat > "$work/bin/lipo" <<'SH'
+#!/bin/bash
+set -eu
+case "$1" in
+    -archs) printf '%s\n' "${2##*.}" ;;
+    -create) printf 'synthetic universal binary\n' > "$5" ;;
+    -info) printf 'arm64 x86_64\n' ;;
+    *) [[ "$2" == -verify_arch && -f "$1" ]] ;;
+esac
+SH
+    cat > "$work/bin/codesign" <<'SH'
+#!/bin/bash
+set -eu
+[[ -d "${!#}" ]]
+SH
+    cat > "$work/bin/hdiutil" <<'SH'
+#!/bin/bash
+set -eu
+case "$1" in
+    create)
+        printf 'new synthetic image\n' > "${!#}"
+        [[ "$FAIL_PHASE" != create ]]
+        ;;
+    verify)
+        [[ $(<"$2") == 'new synthetic image' && "$FAIL_PHASE" != verify ]]
+        ;;
+    *) exit 2 ;;
+esac
+SH
+    cat > "$work/bin/mv" <<'SH'
+#!/bin/bash
+set -eu
+destination=${!#}
+source=${@:(($# - 1)):1}
+if [[ "$destination" == "$OUTPUT_DIR/SHA256SUMS.txt" && "$source" != */backup/* ]]; then
+    case "$FAIL_PHASE" in
+        replace) exit 1 ;;
+        signal) /bin/kill -TERM "$PPID"; exit 1 ;;
+    esac
+fi
+if [[ "$FAIL_PHASE" == restore && "$destination" == "$OUTPUT_DIR/$DMG_NAME" ]]; then
+    [[ "$source" == */backup/* ]] && exit 1
+fi
+if [[ "$FAIL_PHASE" == restore && "$destination" == "$OUTPUT_DIR/SHA256SUMS.txt" && "$source" != */backup/* ]]; then
+    exit 1
+fi
+exec /bin/mv "$@"
+SH
+    chmod +x "$work/bin/"*
+    fail() { printf 'DMG %s: %s\n' "$case_name" "$*" >&2; cat "$work/log" >&2; exit 1; }
+    package() {
+        local status=0
+        PATH="$work/bin:$PATH" OUTPUT_DIR="$output" DMG_NAME="$dmg" FAIL_PHASE="$1" SIGN_IDENTITY=- NOTARY_PROFILE='' \
+            "$work/checkout/package-dmg.sh" --from-slices "$work/slices" > "$work/log" 2>&1 || status=$?
+        [[ "$status" == "$2" ]] || fail "expected exit $2, got $status"
+    }
+    seed_pair() {
+        output="$work/$case_name"
+        mkdir "$output"
+        printf 'previous synthetic image\n' > "$output/$dmg"
+        (cd "$output" && shasum -a 256 "$dmg" > SHA256SUMS.txt)
+    }
+    check_pair() {
+        [[ -f "$output/$dmg" ]] || fail 'image disappeared'
+        [[ $(<"$output/$dmg") == "$1 synthetic image" ]] || fail "expected $1 image"
+        (cd "$output" && shasum -a 256 -c SHA256SUMS.txt >/dev/null) || fail 'image and checksum do not match'
+    }
+    for case_name in create verify replace signal; do
+        seed_pair
+        status=1
+        [[ "$case_name" != signal ]] || status=143
+        package "$case_name" "$status"
+        check_pair previous
+    done
+    for case_name in image-only checksum-only neither; do
+        seed_pair
+        cp "$output/SHA256SUMS.txt" "$work/old-checksum"
+        [[ "$case_name" == image-only ]] || rm "$output/$dmg"
+        [[ "$case_name" == checksum-only ]] || rm "$output/SHA256SUMS.txt"
+        package replace 1
+        if [[ "$case_name" == image-only ]]; then
+            [[ -f "$output/$dmg" && $(<"$output/$dmg") == 'previous synthetic image' ]] || fail 'previous image not restored'
+        else
+            [[ ! -e "$output/$dmg" ]] || fail 'previously absent image was installed'
+        fi
+        if [[ "$case_name" == checksum-only ]]; then
+            cmp -s "$work/old-checksum" "$output/SHA256SUMS.txt" || fail 'previous checksum not restored'
+        else
+            [[ ! -e "$output/SHA256SUMS.txt" ]] || fail 'previously absent checksum was installed'
+        fi
+    done
+    case_name=restore
+    seed_pair
+    package restore 1
+    backup=$(sed -n 's/^.*Backup preserved at \(.*\)\.$/\1/p' "$work/log")
+    [[ "$backup" == "$output/"* && -f "$backup" && $(<"$backup") == 'previous synthetic image' ]] || fail 'missing preserved backup or recovery path'
+    [[ -f "$output/SHA256SUMS.txt" ]] || fail 'second backup was not restored'
+    case_name=directory
+    seed_pair
+    rm "$output/SHA256SUMS.txt"
+    mkdir "$output/SHA256SUMS.txt"
+    package none 1
+    [[ -d "$output/SHA256SUMS.txt" && $(<"$output/$dmg") == 'previous synthetic image' ]] || fail 'directory or image changed'
+    case_name=symlink
+    seed_pair
+    rm "$output/$dmg"
+    ln -s "$work/nonexistent" "$output/$dmg"
+    package none 1
+    [[ -L "$output/$dmg" && ! -e "$work/nonexistent" ]] || fail 'dangling symlink changed'
+    case_name=success
+    seed_pair
+    package none 0
+    check_pair new
+    printf 'DMG publication: 11 cases passed.\n'
+)

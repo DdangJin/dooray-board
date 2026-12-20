@@ -21,10 +21,48 @@ if [[ -z "$VERSION" ]]; then
 fi
 
 STAGE_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/dooray-board-dmg.XXXXXX")"
+PUBLISH_DIR=
+replacing=false
+published=false
+
+restore_artifact() {
+    local name="$1" target="$OUTPUT_DIR/$1" backup="$PUBLISH_DIR/backup/$1"
+    # A signal may arrive between a successful move and the next shell command.
+    if [[ ! -e "$PUBLISH_DIR/$name" ]] && ! rm -f "$target"; then
+        echo "Error: Could not remove the incomplete publication at $target." >&2
+        if [[ -e "$backup" ]]; then
+            echo "Backup preserved at $backup." >&2
+        fi
+        return 1
+    fi
+    if [[ -e "$backup" ]]; then
+        if [[ -e "$target" || -L "$target" ]] || ! mv -h "$backup" "$target"; then
+            echo "Error: Could not restore $target. Backup preserved at $backup." >&2
+            return 1
+        fi
+    fi
+}
+
 cleanup() {
-    rm -rf "$STAGE_PARENT"
+    local status=$? restored=true
+    trap - EXIT
+    trap '' HUP INT TERM
+    if $replacing && ! $published; then
+        restore_artifact "$DMG_FILENAME" || restored=false
+        restore_artifact "$CHECKSUM_FILENAME" || restored=false
+    fi
+    if ! $restored; then
+        status=1
+    elif [[ -n "$PUBLISH_DIR" ]]; then
+        rm -rf "$PUBLISH_DIR" || status=1
+    fi
+    rm -rf "$STAGE_PARENT" || status=1
+    exit "$status"
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 HOST_ARCH="$(uname -m)"
 build_slice() {
@@ -172,32 +210,59 @@ DoorayBoard 설치 및 처음 실행 안내
    - 상단 메뉴 막대(🔔) → [로그인 시 자동 시작]을 켜면 Mac 로그인 시 자동으로 실행됩니다.
 EOF
 
-mkdir -p "$OUTPUT_DIR"
+mkdir -p -- "$OUTPUT_DIR"
+OUTPUT_DIR="$(CDPATH= cd -- "$OUTPUT_DIR" && pwd)"
 DMG_FILENAME="DoorayBoard-${VERSION}-${ARCH_TAG}.dmg"
-DMG_PATH="$OUTPUT_DIR/$DMG_FILENAME"
-rm -f "$DMG_PATH"
+CHECKSUM_FILENAME=SHA256SUMS.txt
+PUBLISH_DIR="$(mktemp -d "$OUTPUT_DIR/.dooray-board-package.XXXXXX")"
+STAGED_DMG="$PUBLISH_DIR/$DMG_FILENAME"
 
-echo "Creating compressed DMG: $DMG_PATH"
+echo "Creating compressed DMG: $OUTPUT_DIR/$DMG_FILENAME"
 hdiutil create \
     -volname "DoorayBoard ${VERSION}" \
     -srcfolder "$STAGE_DIR" \
     -ov \
     -format UDZO \
-    "$DMG_PATH" >/dev/null
+    "$STAGED_DMG" >/dev/null
 
 if [[ "$SIGN_IDENTITY" == Developer\ ID\ Application* ]]; then
-    codesign --force --timestamp --sign "$SIGN_IDENTITY" "$DMG_PATH"
+    codesign --force --timestamp --sign "$SIGN_IDENTITY" "$STAGED_DMG"
     if [[ -n "$NOTARY_PROFILE" ]]; then
         echo "Notarizing DMG with keychain profile: $NOTARY_PROFILE"
-        xcrun notarytool submit "$DMG_PATH" --keychain-profile "$NOTARY_PROFILE" --wait
-        xcrun stapler staple "$DMG_PATH"
+        xcrun notarytool submit "$STAGED_DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+        xcrun stapler staple "$STAGED_DMG"
     fi
 fi
 
-hdiutil verify "$DMG_PATH" >/dev/null
-(cd "$OUTPUT_DIR" && shasum -a 256 "$DMG_FILENAME" > SHA256SUMS.txt)
+hdiutil verify "$STAGED_DMG" >/dev/null
+(
+    cd "$PUBLISH_DIR"
+    shasum -a 256 "$DMG_FILENAME" > "$CHECKSUM_FILENAME"
+    shasum -a 256 -c "$CHECKSUM_FILENAME" >/dev/null
+)
+
+for name in "$DMG_FILENAME" "$CHECKSUM_FILENAME"; do
+    target="$OUTPUT_DIR/$name"
+    if [[ -L "$target" || ( -e "$target" && ! -f "$target" ) ]]; then
+        echo "Error: Will not replace a non-regular artifact: $target." >&2
+        exit 1
+    fi
+done
+
+mkdir "$PUBLISH_DIR/backup"
+replacing=true
+# Each move stays on one filesystem; the pair is not a single atomic rename.
+for name in "$DMG_FILENAME" "$CHECKSUM_FILENAME"; do
+    if [[ -f "$OUTPUT_DIR/$name" ]]; then
+        mv -h "$OUTPUT_DIR/$name" "$PUBLISH_DIR/backup/$name"
+    fi
+done
+for name in "$DMG_FILENAME" "$CHECKSUM_FILENAME"; do
+    mv -h "$PUBLISH_DIR/$name" "$OUTPUT_DIR/$name"
+done
+published=true
 
 echo "Created verified DMG:"
-ls -lh "$DMG_PATH"
+ls -lh "$OUTPUT_DIR/$DMG_FILENAME"
 lipo -info "$MACOS_DIR/DoorayBoard"
-cat "$OUTPUT_DIR/SHA256SUMS.txt"
+cat "$OUTPUT_DIR/$CHECKSUM_FILENAME"
