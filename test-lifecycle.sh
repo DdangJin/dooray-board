@@ -277,3 +277,122 @@ SH
     verify_case manual workflow_dispatch "$original" pass
     printf 'Release tag verification: 5 cases passed.\n'
 )
+
+# Publication tests run the workflow shell; no GitHub account or network is used.
+(
+    set -euo pipefail
+    work="$tmp/release-publication"
+    mkdir -p "$work"/{bin,dist}
+    extract_step() {
+        awk -v step_name="      - name: $1" '
+            $0 == step_name { step=1; next }
+            step && /^        run: \|$/ { body=1; next }
+            body && /^          / { print substr($0, 11); next }
+            body && /^$/ { print; next }
+            body { exit }
+        ' "$ROOT/.github/workflows/release.yml"
+    }
+    extract_step 'Verify tag and downloaded package' > "$work/verify.sh"
+    extract_step 'Upload GitHub Release assets' > "$work/publish.sh"
+    [[ -s "$work/verify.sh" && -s "$work/publish.sh" ]] || { echo 'Release publication shell steps missing' >&2; exit 1; }
+
+    cd "$work"
+    export TAG_NAME=v1.2.3 EXPECTED_SHA=1111111111111111111111111111111111111111
+    export MOVED_SHA=2222222222222222222222222222222222222222
+    export ANNOTATED_SHA=3333333333333333333333333333333333333333
+    export GH_TOKEN=fixture-token GH_REPO=fixture/release TMPDIR="$work"
+    dmg="DoorayBoard-${TAG_NAME#v}-universal.dmg"
+    printf 'synthetic release image\n' > "dist/$dmg"
+    (cd dist && shasum -a 256 "$dmg" > SHA256SUMS.txt)
+    cat > bin/sha256sum <<'SH'
+#!/bin/bash
+exec shasum -a 256 "$@"
+SH
+    cat > bin/git <<'SH'
+#!/bin/bash
+set -eu
+[[ $# == 2 && $1 == rev-parse && $2 == HEAD ]]
+echo "$EXPECTED_SHA"
+SH
+    cat > bin/gh <<'SH'
+#!/bin/bash
+set -eu
+[[ $GH_TOKEN == fixture-token && $GH_REPO == fixture/release ]]
+case "$1" in
+    api)
+        [[ $# == 6 && $3 == --method && $4 == GET && $5 == --jq ]]
+        case "$2" in
+            "repos/{owner}/{repo}/git/ref/tags/$TAG_NAME")
+                echo ref >> events
+                if [[ $CASE == missing ]]; then exit 1; fi
+                if [[ $CASE == annotated || $CASE == moved-during-peel ]]; then
+                    if [[ $CASE == moved-during-peel ]] && grep -qx peel events; then
+                        echo "commit $MOVED_SHA"
+                    else
+                        echo "tag $ANNOTATED_SHA"
+                    fi
+                elif { [[ $CASE == moved-create || $CASE == moved-existing ]] && grep -qx view events; } ||
+                     { [[ $CASE == moved-after-upload ]] && grep -qx upload events; }; then
+                    echo "commit $MOVED_SHA"
+                else
+                    echo "commit $EXPECTED_SHA"
+                fi
+                ;;
+            "repos/{owner}/{repo}/git/tags/$ANNOTATED_SHA")
+                echo peel >> events
+                echo "commit $EXPECTED_SHA"
+                ;;
+            *) exit 99 ;;
+        esac
+        ;;
+    release)
+        [[ $3 == "$TAG_NAME" ]]
+        case "$2" in
+            view)
+                echo view >> events
+                [[ $CASE == existing || $CASE == moved-existing || $CASE == moved-after-upload ]]
+                ;;
+            create|upload|edit) echo "$2" >> events ;;
+            *) exit 99 ;;
+        esac
+        ;;
+    *) exit 99 ;;
+esac
+SH
+    # The Ubuntu runner calls GNU sed; adapt its in-place flag for macOS fixtures.
+    if [[ $(uname -s) == Darwin ]]; then
+        cat > bin/sed <<'SH'
+#!/bin/bash
+set -eu
+[[ $1 == -i ]]
+shift
+exec /usr/bin/sed -i '' "$@"
+SH
+    fi
+    chmod +x bin/*
+    export PATH="$work/bin:$PATH"
+
+    publish_case() {
+        local outcome=0
+        : > events
+        bash -eo pipefail verify.sh > "$work/log" 2>&1
+        CASE="$1" bash -eo pipefail publish.sh >> "$work/log" 2>&1 || outcome=$?
+        if [[ -z "$2" ]]; then
+            if [[ "$outcome" == 0 && $(<events) == "$3" ]]; then return; fi
+        elif [[ "$outcome" != 0 && $(<events) == "$3" ]] && grep -Fq "$2" "$work/log"; then
+            return
+        fi
+        printf 'Publish %s: unexpected outcome (exit %s; events: %s)\n' "$1" "$outcome" "$(paste -sd, events)" >&2
+        cat "$work/log" >&2
+        exit 1
+    }
+    publish_case moved-create 'does not match the verified commit' $'view\nref'
+    publish_case moved-existing 'does not match the verified commit' $'view\nref'
+    publish_case moved-after-upload 'does not match the verified commit' $'view\nref\nupload\nref'
+    publish_case missing 'Could not resolve the remote release tag' $'view\nref'
+    publish_case moved-during-peel 'does not match the verified commit' $'view\nref\npeel\nref'
+    publish_case annotated '' $'view\nref\npeel\nref\ncreate'
+    publish_case lightweight '' $'view\nref\ncreate'
+    publish_case existing '' $'view\nref\nupload\nref\nedit'
+    printf 'Release tag publication: 8 cases passed.\n'
+)

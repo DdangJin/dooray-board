@@ -154,6 +154,8 @@ jobs:
       - name: Upload GitHub Release assets
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EXPECTED_SHA: ${{ needs.verify.outputs.sha }}
           TAG_NAME: ${{ needs.verify.outputs.tag }}
         run: |
           APP_VERSION="${TAG_NAME#v}"
@@ -181,10 +183,36 @@ jobs:
           NOTES
           sed -i -e "s|__TAG_NAME__|${TAG_NAME}|g" -e "s|__DMG_BASENAME__|${DMG_BASENAME}|g" "$NOTES_FILE"
 
+          verify_remote_tag() {
+            local object_query='.object | "\(.type) \(.sha)"'
+            local -a read_ref=(api "repos/{owner}/{repo}/git/ref/tags/$TAG_NAME" --method GET --jq "$object_query")
+            local ref target
+            if ! ref="$(gh "${read_ref[@]}")"; then
+              echo "FAIL: Could not resolve the remote release tag $TAG_NAME." >&2
+              return 1
+            fi
+            target="$ref"
+            while [[ "$target" =~ ^tag\ ([0-9a-f]{40})$ ]]; do
+              if ! target="$(gh api "repos/{owner}/{repo}/git/tags/${BASH_REMATCH[1]}" --method GET --jq "$object_query")"; then
+                echo "FAIL: Could not resolve the remote release tag $TAG_NAME." >&2
+                return 1
+              fi
+            done
+            # Peeling reads immutable objects, so recheck the mutable ref after those reads.
+            if [[ "$target" != "commit $EXPECTED_SHA" ]] ||
+               { [[ "$ref" != "$target" ]] && [[ "$(gh "${read_ref[@]}")" != "$ref" ]]; }; then
+              echo "FAIL: Remote release tag $TAG_NAME does not match the verified commit." >&2
+              return 1
+            fi
+          }
+
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            verify_remote_tag
             gh release upload "$TAG_NAME" "$DMG_FILE" dist/SHA256SUMS.txt --clobber
+            verify_remote_tag
             gh release edit "$TAG_NAME" --notes-file "$NOTES_FILE"
           else
+            verify_remote_tag
             gh release create "$TAG_NAME" "$DMG_FILE" dist/SHA256SUMS.txt --verify-tag \
               --title "DoorayBoard ${TAG_NAME}" \
               --notes-file "$NOTES_FILE"
