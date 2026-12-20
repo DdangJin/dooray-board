@@ -125,7 +125,7 @@ cd dooray-board
 
 #### 우선순위 등급 & 카드 분할 규칙
 - **우선순위**: `고정 카드 · VIP 대화방` 우선 → **P1 `@멘션`**(주황 테두리) → **P1 `1:1 DM`**(파란 테두리) → **P2 `그룹/글타래`** → **P3 `BOT`**(사람 대화와 함께 있을 때 하단 `BOT N건` 요약 바 분리)
-- **자동 분할**: `0개` 대기 화면 · `1개` 대형 1칸 · `2개` 좌/우 2분할 · `3개` 좌 대형 + 우 2분할 · `4개` 2×2 · `5개` 상2/하3 · `6개` 3×2 · `7개 이상` 3열 스크롤 격자(울트라와이드 `≥ 2200pt` 4열, 12+ 카드 동적 확장, 세로 `<700pt` 1열)
+- **자동 분할**: `0개` 대기 화면 · `1개` 대형 1칸 · `2개` 좌/우 2분할 · `3개` 좌 대형 + 우 2분할 · `4개` 2×2 · `5개` 상2/하3 · `6개` 3×2 · `7개 이상` 스크롤 격자. 여백과 스크롤바를 뺀 너비가 `700pt` 미만이면 1열, `1080pt` 미만이면 2열, `2200pt` 미만이면 3열, 그 이상이면 4~6열
 
 </details>
 
@@ -149,8 +149,8 @@ cd dooray-board
 |---|---|
 | [`Package.swift`](Package.swift) | 외부 의존성 0개(`dependencies: []`) SwiftPM 매니페스트 (Swift 6 엄격 동시성) |
 | [`Sources/`](Sources) | 5개 타깃 (`DoorayBoardCore`, `DoorayBoardAdapters`, `DoorayBoardUI`, `DoorayBoard`, `DoorayBoardScreenshots`) |
-| [`Tests/`](Tests) | 3개 Full TDD 스위트 (`Core 104` · `Adapters 80` · `UI 121` = **총 305개 테스트**, E2E 계약 3종 포함) |
-| [`test.sh`](test.sh) | 셸 문법 검사, `-warnings-as-errors` 빌드, 305개 테스트 & **16개 정적·아키텍처 불변 검증** |
+| [`Tests/`](Tests) | Core·Adapters·UI 시험과 E2E 계약 시험 |
+| [`test.sh`](test.sh) | 셸 문법 검사, `-warnings-as-errors` 빌드, 전체 시험과 정적·아키텍처 검사 |
 | [`bump-version.sh`](bump-version.sh) | 버전·README 릴리즈 배지·문서 일괄 갱신 및 동기화 검증 (`--check`, `--check-tag`) |
 | [`build.sh`](build.sh) | Release 컴파일, 앱 번들 생성, 로컬 코드 서명, LaunchServices 갱신 |
 | [`package-dmg.sh`](package-dmg.sh) | Universal(`arm64`+`x86_64`) `.dmg` 및 `SHA256SUMS.txt` 패키징 |
