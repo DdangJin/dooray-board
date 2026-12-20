@@ -65,6 +65,39 @@ struct AdaptersEndToEndTests {
         }
     }
 
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [false, true])
+    func filteredWebhookPromotesWhenMappingArrives(mode: DisplayMode, mappedFirst: Bool) throws {
+        let title = "Dooray! News"
+        let channel = "55501"
+        let clock = FakeClock()
+        let store = InMemorySettingsStore(initial: SettingsSnapshot(
+            displayMode: mode, filterMode: .dmAndMentionOnly, mentionKeywords: ["@담당"]
+        ))
+        let engine = BoardEngine(clock: clock, calendar: FakeCalendar(), settingsStore: store,
+                                 scheduler: FakeScheduler(clock: clock))
+        let webhook = NotificationClassifier.makeNotification(
+            recId: 10, title: title, subtitle: nil, body: "Comment", deliveredDate: clock.now(),
+            isTest: false, channelId: mappedFirst ? channel : nil, rule: store.load().mentionRule
+        )
+
+        let arrival = engine.show(webhook)
+        #expect(engine.visibleCount == 0)
+        let effects = mappedFirst ? arrival : engine.backfillChannelId(title: title, channelId: channel).effects
+        let requested = effects.compactMap { effect -> UUID? in
+            guard case .requestAttachmentEnrichment(let message, let target) = effect, target == channel else {
+                return nil
+            }
+            return message.id
+        }
+        #expect(requested == [webhook.id])
+        guard requested == [webhook.id] else { return }
+
+        let attachment = NotificationAttachment(title: "업무 알림", text: "@담당 확인", titleLink: nil, colorHex: nil)
+        let result = engine.applyAttachment(notificationId: webhook.id, attachment: attachment)
+        #expect(result.effects.contains(.notifyPromotedToMention))
+        #expect(engine.visibleCount == 1)
+    }
+
     @Test("DoorayLogWatcher channel backfill + DoorayAttachmentEnricher StubURLProtocol + BoardEngine promotion & read-sync")
     func endToEndBackfillEnrichAndReadSync() async throws {
         try await withTempDirectoryAsync { dir in

@@ -618,7 +618,7 @@ struct ThreadAndParityContractTests {
             recId: 20,
             title: "이디자인",
             body: "확인 부탁",
-            sender: "이디자인",
+            sender: nil,
             cleanBody: "확인 부탁",
             priority: .dm,
             deliveredDate: now,
@@ -627,7 +627,7 @@ struct ThreadAndParityContractTests {
         _ = h.engine.showBatch([msg], bypassFilter: false)
         let snoozeEffects = h.engine.snoozeCard(cardId: msg.id, duration: 1800)
         #expect(snoozeEffects.contains(.dismissBanner(msg.id)))
-        let snoozedId = h.engine.snapshot.snoozedCards[0].id
+        #expect(h.engine.snapshot.snoozedCards.count == 1)
 
         h.clock.advance(by: 1801)
         let wakeEffects = h.engine.wakeDueSnoozedCards()
@@ -638,9 +638,14 @@ struct ThreadAndParityContractTests {
 
         // Manual wakeSnoozedCard in banner mode + dismissBanner also leaves board cards empty
         _ = h.engine.setDisplayMode(.banner)
-        _ = h.engine.showBatch([msg], bypassFilter: false)
+        let duplicate = h.engine.showBatch([msg], bypassFilter: false)
+        #expect(!duplicate.contains(.showBanner(msg)))
+        #expect(h.engine.replayNotification(id: msg.id).contains(.showBanner(msg)))
         _ = h.engine.snoozeCard(cardId: msg.id, duration: 600)
-        let manualWakeId = h.engine.snapshot.snoozedCards.first?.id ?? snoozedId
+        guard let manualWakeId = h.engine.snapshot.snoozedCards.first?.id else {
+            Issue.record("Explicit replay must allow a new snooze")
+            return
+        }
         let manualWakeEffects = h.engine.wakeSnoozedCard(cardId: manualWakeId)
         #expect(manualWakeEffects.contains(.showBanner(msg)))
         _ = h.engine.dismissBanner(notificationId: msg.id)

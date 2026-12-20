@@ -144,6 +144,387 @@ struct BoardEngineTests {
         #expect(engine.snapshot.cards.flatMap(\.messages).map(\.recId).isEmpty)
     }
 
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
+    func filteredOSCopyDoesNotSwallowThreadAttachmentMention(mode: DisplayMode) {
+        let rule = MentionRule(keywords: ["@담당"])
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, filterMode: .dmAndMentionOnly,
+                                                       mentionKeywords: rule.keywords))
+        let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
+        let item = makeNotif(recId: 71, title: "Example | Topic", body: "Sender: Review the release",
+                             deliveredDate: h.clock.now(), channelId: thread.channelId, rule: rule)
+        let attachment = NotificationAttachment(title: nil, text: "@담당 확인 요청", titleLink: nil, colorHex: nil)
+        let reply = NotificationClassifier.makeNotification(
+            recId: 0, title: item.title, subtitle: nil, body: item.cleanBody, deliveredDate: item.deliveredDate,
+            isTest: false, channelId: thread.channelId, attachment: attachment, rule: rule,
+            explicitSender: "Sender", thread: thread, channelSeq: 2
+        )
+        let first = h.engine.show(item)
+        #expect(!first.contains { if case .requestAttachmentEnrichment = $0 { return true }; return false })
+        #expect(h.engine.visibleCount == 0)
+
+        _ = h.engine.correlateReply(reply, with: item.id)
+
+        let visible = mode == .banner ? h.engine.bannerNotifications : h.engine.snapshot.cards.flatMap(\.messages)
+        #expect(visible.map(\.id) == [item.id])
+        #expect(visible.first?.channelSeq == 2)
+        #expect(visible.first?.attachment == attachment)
+    }
+
+
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
+    func coreReviewCorrelatedReplyRespectsMutedKeyword(mode: DisplayMode) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, mutedKeywords: ["draft"]))
+        let engine = h.engine
+        let now = h.clock.now()
+        let thread = ThreadIdentity(channelId: "123", parentChannelId: "456", parentRoom: "Example", topic: "Topic")
+        let placeholder = makeNotif(recId: 1, title: "Example | Topic", body: "Sender: 사진을 보냈습니다.",
+                                    deliveredDate: now, channelId: thread.channelId)
+        let reply = DoorayNotification(
+            recId: 0, title: placeholder.title, subtitle: nil, body: "[사진] draft.png", sender: "Sender",
+            deliveredDate: now, isTest: false, channelId: thread.channelId, thread: thread,
+            channelLogId: "900", channelSeq: 1
+        )
+        func visibleMessages() -> [DoorayNotification] {
+            mode == .banner ? engine.bannerNotifications : engine.snapshot.cards.flatMap(\.messages)
+        }
+        engine.confirmThreads([thread])
+        engine.show(placeholder)
+        try #require(visibleMessages().map(\.id) == [placeholder.id])
+
+        _ = engine.correlateReply(reply, with: placeholder.id)
+
+        #expect(visibleMessages().map(\.cleanBody).isEmpty)
+    }
+
+    @Test(arguments: DisplayMode.allCases, [false, true])
+    func humanOnlyPrunesReclassifiedBroadcast(mode: DisplayMode, paused: Bool) {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, filterMode: .humanOnly))
+        let first = makeNotif(
+            recId: 530, title: "일반채널A", body: "커스텀알람", deliveredDate: h.clock.now(), channelId: "9101"
+        )
+        let firstEffects = h.engine.show(first)
+        if mode == .banner {
+            #expect(presented(firstEffects) == [first.id])
+        }
+        #expect(h.engine.visibleCount == 1)
+        _ = h.store.update { $0.isPaused = paused }
+        h.clock.advance(by: 2)
+        let second = makeNotif(
+            recId: 531, title: "일반채널B", body: "커스텀알람", deliveredDate: h.clock.now(), channelId: "9102"
+        )
+
+        let effects = h.engine.show(second)
+        #expect(effects.contains { effect in
+            if case let .requestAttachmentEnrichment(notification, channelId) = effect {
+                return notification.id == first.id && channelId == "9101"
+            }
+            return false
+        })
+        let empty = NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil)
+        let completion = h.engine.applyAttachment(notificationId: first.id, attachment: empty)
+        #expect(h.engine.snapshot.recentNotifications.first { $0.id == first.id }?.priority == .bot)
+        #expect(h.engine.snapshot.pausedArrivalCount == 0)
+        #expect(h.engine.visibleCount == 0)
+
+        let presentation = effects + completion.effects
+        if mode == .dedicatedBoard {
+            let renderedTitles = presentation.compactMap { effect -> [String]? in
+                if case let .renderBoard(snapshot) = effect { return snapshot.cards.map(\.title) }
+                return nil
+            }.last
+            #expect(renderedTitles == [])
+        } else {
+            #expect(presentation.contains(.dismissBanner(first.id)))
+            #expect(presented(presentation).isEmpty)
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func undoRetainsCorrelatedPhotoFilename(correlateBeforeDismissal: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let now = h.clock.now()
+        let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
+        let os = makeNotif(recId: 47, title: "Example | Topic", body: "Sender: 사진을 보냈습니다.",
+                           deliveredDate: now, channelId: thread.channelId)
+        let server = DoorayNotification(
+            recId: 0, title: os.title, subtitle: nil, body: "[사진] report.png", sender: "Sender",
+            deliveredDate: now.addingTimeInterval(-0.2), isTest: false, channelId: thread.channelId,
+            thread: thread, channelLogId: "900", channelSeq: 3
+        )
+
+        engine.show(os)
+        let cardID = try #require(engine.snapshot.cards.first?.id)
+        if correlateBeforeDismissal { _ = engine.correlateReply(server, with: os.id) }
+        engine.dismissCard(cardId: cardID)
+        if !correlateBeforeDismissal { _ = engine.correlateReply(server, with: os.id) }
+
+        #expect(engine.snapshot.cards.isEmpty)
+        let recent = try #require(engine.recentHistory().first)
+        #expect(recent.id == os.id && recent.snippet == "[사진] report.png")
+
+        #expect(engine.restoreLastDismissed().restoredTitle != nil)
+        let restored = try #require(engine.snapshot.cards.first?.messages.first)
+        #expect(restored.id == os.id && restored.deliveredDate == now)
+        #expect(restored.cleanBody == "[사진] report.png")
+    }
+
+    @Test(arguments: ["matched ID", "inferred", "server first"])
+    func sameTitleDeliveriesSplitByVerifiedThread(order: String) {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let now = h.clock.now()
+        let title = "Ops | Status"
+        let threads = ["9101", "9102"].map { ThreadIdentity(channelId: $0, parentRoom: "Ops", topic: "Status") }
+        let os = ["Deploy complete", "Rollback ready"].enumerated().map { index, body in
+            makeNotif(recId: Int64(index + 1), title: title, body: body,
+                      deliveredDate: now.addingTimeInterval(Double(index)))
+        }
+        let replies = zip(os, threads).map { item, thread in
+            DoorayNotification(recId: 0, title: title, subtitle: nil, body: item.cleanBody,
+                               deliveredDate: item.deliveredDate.addingTimeInterval(-0.1), isTest: false,
+                               channelId: thread.channelId, thread: thread, channelSeq: 5)
+        }
+        if order == "server first" {
+            engine.showBatch(replies + os)
+        } else {
+            engine.showBatch(os)
+            #expect(engine.snapshot.cards.count == 1)
+            for (item, reply) in zip(os, replies) {
+                if order == "matched ID" { _ = engine.correlateReply(reply, with: item.id) }
+                else { engine.show(reply) }
+            }
+        }
+        engine.confirmThreads(threads)
+
+        let firstDeliveries = order == "server first" ? replies : os
+        let groups = engine.snapshot.cards.map { $0.messages.map { $0.thread?.channelId } }
+        #expect(groups.count == 2 && Set(groups) == Set([["9102"], ["9101"]]))
+        for (first, thread) in zip(firstDeliveries, threads) {
+            let item = engine.snapshot.cards.flatMap(\.messages).first { $0.thread == thread }
+            #expect(item?.id == first.id)
+            #expect(item?.deliveredDate == first.deliveredDate)
+            #expect(item?.channelSeq == 5)
+        }
+        engine.markThreadRead(channelId: "9101", through: 5)
+        #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == [firstDeliveries[1].id])
+        #expect(engine.snapshot.dailyHandledCount == 1)
+    }
+
+    @Test(arguments: [true, false])
+    func lateCorrelatedMentionReordersBoard(explicitCorrelation: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, mentionKeywords: ["@김개발"]))
+        let now = h.clock.now()
+        let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
+        let dm = makeNotif(recId: 46, title: "이디자인", body: "문서 검토 부탁해요", deliveredDate: now, channelId: "789")
+        let os = makeNotif(recId: 47, title: "Example | Topic", body: "Sender: 사진을 보냈습니다.",
+                           deliveredDate: now, channelId: thread.channelId)
+        let server = NotificationClassifier.makeNotification(
+            recId: 0, title: os.title, subtitle: nil, body: "[사진] example.png",
+            deliveredDate: now.addingTimeInterval(-0.2), isTest: false, channelId: thread.channelId,
+            attachment: NotificationAttachment(title: nil, text: "@김개발 검토 요청", titleLink: nil, colorHex: nil),
+            rule: MentionRule(keywords: ["@김개발"]), explicitSender: "Sender",
+            thread: thread, channelLogId: "900", channelSeq: 3
+        )
+        h.engine.showBatch([dm, os])
+        try #require(h.engine.snapshot.cards.map(\.highestPriority) == [.dm, .group])
+        try #require(server.priority == .mention)
+
+        let effects = explicitCorrelation ? h.engine.correlateReply(server, with: os.id) : h.engine.show(server)
+        let merged = try #require(h.engine.snapshot.cards.flatMap(\.messages).first { $0.id == os.id })
+        #expect(merged.priority == .mention && merged.attachment == server.attachment)
+        #expect(merged.channelSeq == 3 && merged.deliveredDate == os.deliveredDate)
+        #expect(h.engine.snapshot.cards.flatMap(\.messages).count == 2)
+        #expect(!effects.contains(.playHighPrioritySound))
+        #expect(h.engine.snapshot.cards.map(\.highestPriority) == [.mention, .dm])
+    }
+
+    @Test(arguments: [false, true])
+    func temporaryMuteUndoPreservesPhotoPreview(completesWhileMuted: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let item = makeNotif(recId: 1, title: "테스트", body: "사진을 보냈습니다.", deliveredDate: h.clock.now(), channelId: "123")
+        let preview = NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: Data([1]))
+        try #require(h.engine.show(item).contains(.requestAttachmentEnrichment(notification: item, channelId: "123")))
+
+        if !completesWhileMuted {
+            h.engine.applyAttachment(notificationId: item.id, attachment: preview)
+        }
+        h.engine.muteChannelTemporarily(title: item.title, duration: 600)
+        #expect(h.engine.snapshot.cards.isEmpty)
+        if completesWhileMuted {
+            h.engine.applyAttachment(notificationId: item.id, attachment: preview)
+            #expect(h.engine.snapshot.cards.isEmpty)
+        }
+
+        h.engine.undoTemporaryMuteChannel(title: item.title)
+        let restored = try #require(h.engine.snapshot.cards.first?.messages.first)
+        #expect(restored.id == item.id)
+        #expect(restored.attachment == preview)
+    }
+
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
+    func dismissedPhotoPreviewIsAvailableOnExplicitRestore(mode: DisplayMode) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
+        let item = makeNotif(recId: 1, title: "테스트", body: "사진을 보냈습니다.", deliveredDate: h.clock.now(), channelId: "123")
+        let preview = NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: Data([1]))
+        try #require(h.engine.show(item).contains(.requestAttachmentEnrichment(notification: item, channelId: "123")))
+
+        if mode == .dedicatedBoard {
+            h.engine.dismissCard(cardId: try #require(h.engine.snapshot.cards.first?.id))
+        } else {
+            h.engine.dismissBanner(notificationId: item.id)
+        }
+        let completion = h.engine.applyAttachment(notificationId: item.id, attachment: preview)
+        #expect(h.engine.snapshot.cards.isEmpty)
+        #expect(presented(completion.effects).isEmpty)
+        #expect(!completion.effects.contains { if case .updateBanner = $0 { return true }; return false })
+
+        if mode == .dedicatedBoard {
+            #expect(h.engine.restoreLastDismissed().restoredTitle == item.title)
+            let restored = try #require(h.engine.snapshot.cards.first?.messages.first)
+            #expect(restored.id == item.id)
+            #expect(restored.attachment == preview)
+        } else {
+            var restored = item
+            restored.attachment = preview
+            #expect(h.engine.replayLatest().contains(.showBanner(restored)))
+        }
+    }
+
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
+    func delayedPreviewPreservesCanonicalAttachment(mode: DisplayMode) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
+        let engine = h.engine
+        let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
+        let os = makeNotif(recId: 47, title: "Example | Topic", body: "Sender: 사진을 보냈습니다.",
+                           deliveredDate: h.clock.now(), channelId: thread.channelId)
+        let metadata = NotificationAttachment(title: "Report", text: "Review the chart",
+                                              titleLink: "https://example.com/report", colorHex: nil)
+        let reply = DoorayNotification(
+            recId: 0, title: os.title, subtitle: nil, body: "[사진] report.png", sender: "Sender",
+            deliveredDate: os.deliveredDate.addingTimeInterval(-0.2), isTest: false, channelId: thread.channelId,
+            attachment: metadata, thread: thread, channelLogId: "900", channelSeq: 3
+        )
+        func visible() -> [DoorayNotification] {
+            mode == .banner ? engine.bannerNotifications : engine.snapshot.cards.flatMap(\.messages)
+        }
+        try #require(engine.show(os).contains(.requestAttachmentEnrichment(notification: os, channelId: thread.channelId)))
+        let correlation = engine.correlateReply(reply, with: os.id)
+        #expect(presented(correlation).isEmpty)
+        try #require(visible().first?.attachment == metadata)
+
+        let preview = Data([1, 2, 3])
+        let result = engine.applyAttachment(notificationId: os.id, attachment: NotificationAttachment(
+            title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: preview
+        ))
+        #expect(result.applied)
+        #expect(presented(result.effects).isEmpty)
+        #expect(visible().map(\.id) == [os.id])
+        let actual = try #require(visible().first)
+        let expected = NotificationAttachment(title: "Report", text: "Review the chart",
+                                              titleLink: "https://example.com/report", colorHex: nil, previewData: preview)
+        #expect(actual.cleanBody == reply.cleanBody && actual.channelSeq == 3)
+        #expect(actual.attachment == expected)
+        #expect(engine.snapshot.recentNotifications.first?.attachment == expected)
+        if mode == .banner {
+            var updated = actual
+            updated.attachment = expected
+            #expect(result.effects.contains(.updateBanner(updated)))
+        }
+    }
+
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
+    func correlatedUnreadMentionPromotesPendingPhoto(mode: DisplayMode) throws {
+        let rule = MentionRule(keywords: ["@담당"])
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, filterMode: .dmAndMentionOnly,
+                                                       mentionKeywords: rule.keywords))
+        let engine = h.engine
+        let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
+        let os = makeNotif(recId: 47, title: "Example | Topic", body: "Sender: 사진을 보냈습니다.",
+                           deliveredDate: h.clock.now(), channelId: thread.channelId, rule: rule)
+        let reply = NotificationClassifier.makeNotification(
+            recId: 0, title: os.title, subtitle: nil, body: "[사진] @담당 검토.png",
+            deliveredDate: os.deliveredDate.addingTimeInterval(-0.2), isTest: false, channelId: thread.channelId,
+            rule: rule, explicitSender: "Sender", inferSenderFromBody: false, thread: thread,
+            channelLogId: "900", channelSeq: 3
+        )
+        func visible() -> [DoorayNotification] {
+            mode == .banner ? engine.bannerNotifications : engine.snapshot.cards.flatMap(\.messages)
+        }
+        try #require(os.priority == .group && reply.priority == .mention)
+        try #require(reply.deliverySelection(in: [os], batch: [reply], within: 5, diagnose: true).index == 0)
+        try #require(engine.show(os).contains(.requestAttachmentEnrichment(notification: os, channelId: thread.channelId)))
+        try #require(visible().isEmpty)
+
+        let correlation = engine.correlateReply(reply, with: os.id)
+        if mode == .banner { #expect(presented(correlation) == [os.id]) }
+        #expect(visible().map(\.id) == [os.id])
+        #expect(visible().first?.priority == .mention)
+        #expect(visible().first?.cleanBody == reply.cleanBody)
+        #expect(visible().first?.channelSeq == 3)
+        #expect(visible().first?.deliveredDate == os.deliveredDate)
+
+        let preview = Data([1, 2, 3])
+        let result = engine.applyAttachment(notificationId: os.id, attachment: NotificationAttachment(
+            title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: preview
+        ))
+        #expect(result.applied)
+        #expect(presented(result.effects).isEmpty)
+        #expect(visible().map(\.id) == [os.id])
+        #expect(visible().first?.attachment?.previewData == preview)
+    }
+
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
+    func textualAttachmentRevisionReplacesTitleAndText(mode: DisplayMode) {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
+        let engine = h.engine
+        let old = NotificationAttachment(title: "승인 검토", text: "승인 요청",
+                                         titleLink: "https://example.com/approve", colorHex: nil)
+        let item = makeNotif(recId: 47, title: "Example", body: "Sender: 배포 상태",
+                             deliveredDate: h.clock.now(), channelId: "123", attachment: old)
+        engine.show(item)
+        let revision = NotificationAttachment(title: "취소 검토", text: "취소 요청",
+                                              titleLink: "https://example.com/cancel", colorHex: nil)
+        let result = engine.applyAttachment(notificationId: item.id, attachment: revision)
+        #expect(result.applied)
+        let visible = mode == .banner ? engine.bannerNotifications : engine.snapshot.cards.flatMap(\.messages)
+        #expect(visible.map(\.id) == [item.id])
+        #expect(visible.first?.attachment == revision)
+        #expect(engine.snapshot.recentNotifications.first?.attachment == revision)
+    }
+
+    @Test(arguments: ["notVIP", "hidden", "read", "dismissed"])
+    func lateVIPCorrelationDoesNotResurrectSuppressedReplies(reason: String) {
+        let parent = "개발팀"
+        let thread = ThreadIdentity(channelId: "9101", parentRoom: parent, topic: "운영")
+        let h = makeHarness(settings: SettingsSnapshot(
+            displayMode: .banner,
+            filterMode: reason == "dismissed" ? .priorityAll : .dmAndMentionOnly,
+            hiddenChannelTitles: reason == "hidden" ? [parent] : [],
+            vipChannelTitles: reason == "notVIP" ? [] : [parent]
+        ))
+        let os = makeNotif(recId: 1, title: "개발팀 | 운영", body: "김개발: 배포 결과를 공유합니다.",
+                           deliveredDate: h.clock.now(), channelId: thread.channelId)
+        let reply = NotificationClassifier.makeNotification(
+            recId: 0, title: os.title, subtitle: nil, body: "배포 결과를 공유합니다.",
+            deliveredDate: os.deliveredDate, isTest: false, channelId: thread.channelId,
+            rule: MentionRule(), explicitSender: "김개발", inferSenderFromBody: false, thread: thread, channelSeq: 1
+        )
+
+        let initial = h.engine.show(os)
+        if reason == "dismissed" {
+            #expect(presented(initial) == [os.id])
+            h.engine.dismissBanner(notificationId: os.id)
+        } else {
+            #expect(presented(initial).isEmpty)
+        }
+        if reason == "read" { h.engine.markThreadRead(channelId: thread.channelId, through: 1) }
+
+        let effects = h.engine.confirmThreads([thread]) + h.engine.correlateReply(reply, with: os.id)
+        #expect(presented(effects).isEmpty)
+        #expect(h.engine.visibleCount == 0)
+    }
+
     @Test(arguments: ["스티커를 전송했습니다.", "이테스트: 이미지를 전송했습니다.", "사진을 보냈습니다."])
     func mediaEnrichmentUpdatesVisibleNotification(body: String) {
         for mode in [DisplayMode.dedicatedBoard, .banner] {
@@ -330,6 +711,33 @@ struct BoardEngineTests {
         #expect(merged.body == raw)
         #expect(merged.sender == "Sender")
         #expect(merged.cleanBody == "확인했습니다.")
+    }
+
+    @Test func dismissedServerReplyDoesNotReappearOnOSDelivery() throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let e = h.engine
+        let title = "Example | Topic"
+        let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
+        let server = DoorayNotification(
+            recId: 0, title: title, subtitle: nil, body: "[파일] example.csv", sender: "Example Sender",
+            priority: .mention, deliveredDate: h.clock.now(), isTest: false,
+            channelId: "123", thread: thread, channelLogId: "900", channelSeq: 3
+        )
+        e.confirmThreads([thread])
+        try #require(presented(e.show(server)) == [server.id])
+        e.dismissBanner(notificationId: server.id)
+        try #require(e.bannerNotifications.isEmpty)
+
+        h.clock.advance(by: 1)
+        let os = makeNotif(recId: 47, title: title, body: "Example  Sender: 파일을 보냈습니다.",
+                           deliveredDate: h.clock.now(), channelId: "123")
+        e.show(os)
+
+        #expect(e.snapshot.recentNotifications.map(\.id) == [server.id])
+        #expect(e.snapshot.recentNotifications.first?.recId == 47)
+        #expect(e.snapshot.recentNotifications.first?.cleanBody == "[파일] example.csv")
+        #expect(e.snapshot.recentNotifications.first?.channelSeq == 3)
+        #expect(e.bannerNotifications.isEmpty)
     }
 
     @Test(arguments: [DisplayMode.dedicatedBoard, .banner], ["plain", "wrapped", "photo", "file", "sticker"])

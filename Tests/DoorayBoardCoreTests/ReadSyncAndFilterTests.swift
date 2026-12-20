@@ -22,6 +22,72 @@ struct ReadSyncAndFilterTests {
         #expect(engine.snapshot.cards.flatMap(\.messages).map(\.body) == [dismissed.body])
     }
 
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
+    func lateCorrelationAppliesConfirmedParentHiding(mode: DisplayMode) {
+        let parent = "개발팀"
+        let (engine, _) = makeEngine(SettingsSnapshot(displayMode: mode, hiddenChannelTitles: [parent]))
+        let os = DoorayNotification(
+            recId: 1, title: room, subtitle: nil, body: "배포 완료",
+            priority: .group, deliveredDate: now, isTest: false
+        )
+        let first = engine.show(os)
+        if mode == .dedicatedBoard {
+            #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == [os.id])
+        } else {
+            #expect(first.contains(.showBanner(os)))
+        }
+
+        let thread = ThreadIdentity(channelId: "101", parentChannelId: "100", parentRoom: parent, topic: "운영")
+        let confirmation = engine.confirmThreads([thread])
+        #expect(!confirmation.contains(.dismissBanner(os.id)))
+        let reply = DoorayNotification(
+            recId: 0, title: os.title, subtitle: nil, body: os.body,
+            priority: .group, deliveredDate: now, isTest: false, thread: thread, channelSeq: 5
+        )
+
+        let effects = engine.correlateReply(reply, with: os.id)
+        if mode == .dedicatedBoard {
+            #expect(engine.snapshot.cards.flatMap(\.messages).map(\.body).isEmpty)
+        } else {
+            #expect(effects.contains(.dismissBanner(os.id)))
+            #expect(!effects.contains {
+                if case .updateBanner(let item) = $0 { return item.id == os.id }
+                return false
+            })
+        }
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func muteUndoKeepsOnlyUnreadReplies(temporary: Bool, correlateWhileMuted: Bool) {
+        let (engine, store) = makeEngine()
+        let thread = ThreadIdentity(channelId: "101", parentRoom: "Example", topic: "Topic")
+        let title = "Example | Topic"
+        let os = message(1, title: title, body: "Older reply")
+        let older = message(1, title: title, seq: 5, thread: thread, body: "Older reply")
+        let newer = message(2, title: title, seq: 6, thread: thread, body: "Newer reply")
+        engine.showBatch([os, newer], bypassFilter: false)
+        #expect(Set(engine.snapshot.cards.flatMap(\.messages).map(\.id)) == [os.id, newer.id])
+        if !correlateWhileMuted { _ = engine.correlateReply(older, with: os.id) }
+
+        if temporary {
+            engine.muteChannelTemporarily(title: title, duration: 600)
+        } else {
+            engine.hideChannel(title: title)
+        }
+        #expect(engine.snapshot.cards.isEmpty)
+        if correlateWhileMuted { _ = engine.correlateReply(older, with: os.id) }
+        engine.markThreadRead(channelId: thread.channelId, through: 5)
+
+        if temporary {
+            engine.undoTemporaryMuteChannel(title: title)
+        } else {
+            engine.undoMuteChannel(title: title)
+        }
+        #expect(store.load().hiddenChannelTitles.isEmpty && store.load().mutedUntilByTitle.isEmpty)
+        #expect(engine.snapshot.cards.flatMap(\.messages).map(\.cleanBody) == ["Newer reply"])
+        #expect(engine.snapshot.dailyHandledCount == 1)
+    }
+
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
     private let room = "개발팀 | 운영"
 

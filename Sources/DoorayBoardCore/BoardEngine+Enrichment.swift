@@ -131,17 +131,25 @@ extension BoardEngine {
             guard update(&pausedArrivals[i]) else { continue }
             if muted(pausedArrivals[i]) { pausedArrivals.remove(at: i) }
         }
-        for (id, original) in pendingFilteredForEnrichment {
-            var item = original
-            guard update(&item) else { continue }
-            if muted(item) {
-                pendingFilteredForEnrichment.removeValue(forKey: id)
-                pendingFilteredOrder.removeAll { $0 == id }
-            } else { pendingFilteredForEnrichment[id] = item }
+        for (id, var pending) in pendingFilteredForEnrichment {
+            let wasUnmapped = pending.item.channelId == nil
+            guard update(&pending.item) else { continue }
+            let item = pending.item
+            if muted(item) || isNotificationMutedByKeywordLocked(
+                item, settings: settings, isVIP: settings.isVIPChannel(title: item.title, thread: item.thread)
+            ) {
+                removePendingEnrichmentLocked(id)
+            } else {
+                if wasUnmapped, canQueueForMentionPromotionLocked(item, settings: settings) {
+                    pending.awaitingAttachment = true
+                    backfilled.append(item)
+                }
+                pendingFilteredForEnrichment[id] = pending
+            }
         }
         guard changed else { return ([], []) }
         updatePausedCatchUpSnapshotLocked()
-        mergeCardsWithSameChannelIdLocked(to: &effects)
+        repartitionBoardCardsLocked(settings: settings, to: &effects)
         effects += applyFilterChangesLocked()
         for item in bannerNotifications where changedBanners.contains(item.id) { effects.append(.updateBanner(item)) }
         if let mapping {
@@ -161,8 +169,11 @@ extension BoardEngine {
         defer { lock.unlock() }
 
         guard attachment.hasContent else {
-            pendingFilteredForEnrichment.removeValue(forKey: notificationId)
-            pendingFilteredOrder.removeAll { $0 == notificationId }
+            if pendingFilteredForEnrichment[notificationId]?.item.recId == 0 {
+                removePendingEnrichmentLocked(notificationId)
+            } else {
+                pendingFilteredForEnrichment[notificationId]?.awaitingAttachment = false
+            }
             return (false, [])
         }
 
@@ -171,7 +182,14 @@ extension BoardEngine {
         let combined = [attachment.title ?? "", attachment.text ?? "", attachment.extraSearchableText ?? ""].joined(separator: "\n")
         let mentionsUser = NotificationClassifier.containsMentionKeyword(in: combined, rule: settings.mentionRule)
 
-        updateAttachmentInDismissedHistoryLocked(notificationId: notificationId, attachment: attachment, mentionsUser: mentionsUser)
+        func updateStoredCopy(_ messages: inout [DoorayNotification]) {
+            guard let index = messages.firstIndex(where: { $0.id == notificationId }) else { return }
+            _ = attachAndPromoteLocked(&messages[index], attachment: attachment, mentionsUser: mentionsUser)
+        }
+        for index in _snapshot.dismissedHistory.indices { updateStoredCopy(&_snapshot.dismissedHistory[index].messages) }
+        for index in mutedCardRestoreBuffer.indices { updateStoredCopy(&mutedCardRestoreBuffer[index].messages) }
+        updateStoredCopy(&_snapshot.recentNotifications)
+        updateStoredCopy(&pausedArrivals)
 
         // 1. Active board cards
         for cIdx in _snapshot.cards.indices {
@@ -190,8 +208,7 @@ extension BoardEngine {
                 var effects: [BoardEffect] = []
                 let cardIsVIP = _snapshot.cards[cIdx].isVIP || settings.isVIPChannel(title: _snapshot.cards[cIdx].title, thread: _snapshot.cards[cIdx].thread)
                 if !_snapshot.cards[cIdx].isPinned
-                    && isNotificationMutedByKeywordLocked(updatedMsg, settings: settings, isVIP: cardIsVIP) {
-                    logDecisionLocked("board", "filterRemoved", item: updatedMsg, reason: "mutedKeyword")
+                    && shouldRemoveMessageLocked(updatedMsg, settings: settings, isVIP: cardIsVIP, category: "board") {
                     if let beforeCard { cancelInFlightSummaryIfNeededLocked(for: beforeCard, to: &effects) }
                     _snapshot.cards[cIdx].messages.remove(at: mIdx)
                     _snapshot.cards[cIdx].summaryText = nil
@@ -224,10 +241,6 @@ extension BoardEngine {
                 let afterPriority = _snapshot.cards[cIdx].highestPriority
                 if afterPriority != beforePriority {
                     sortAndCapCardsLocked(effects: &effects)
-                    if afterPriority == .bot {
-                        let filterEffects = pruneStateForFilterLocked()
-                        effects.append(contentsOf: filterEffects)
-                    }
                     effects.append(.notifyActiveCountChanged(visibleCountLocked))
                 }
                 _snapshot.highlightedCardId = upgradedToMention ? cardId : nil
@@ -336,22 +349,27 @@ extension BoardEngine {
         }
 
         // 4. Filtered dmAndMentionOnly pending enrichment promotion
-        if var pending = pendingFilteredForEnrichment.removeValue(forKey: notificationId) {
-            pendingFilteredOrder.removeAll { $0 == notificationId }
+        if var pending = pendingFilteredForEnrichment[notificationId], pending.awaitingAttachment,
+           !readRecentIDs.contains(notificationId), !countedHandledMessageIds.contains(notificationId) {
             cacheAttachmentLocked(attachment, for: notificationId)
-            if mentionsUser {
-                pending.attachment = attachment
-                pending.priority = .mention
-                var effects = showBatchLocked([pending], bypassFilter: false, origin: .enrichment)
+            if attachAndPromoteLocked(&pending.item, attachment: attachment, mentionsUser: mentionsUser) {
+                removePendingEnrichmentLocked(notificationId)
+                let item = pending.item
+                var effects = showBatchLocked([item], bypassFilter: false, origin: .enrichment)
                 let accepted = _snapshot.cards.contains(where: { card in
-                    card.messages.contains(where: { $0.id == pending.id })
-                }) || bannerNotifications.contains(where: { $0.id == pending.id })
+                    card.messages.contains(where: { $0.id == item.id })
+                }) || bannerNotifications.contains(where: { $0.id == item.id })
                 if accepted {
                     effects.append(.notifyPromotedToMention)
                 }
                 return (accepted, effects)
             }
-            return (false, [])
+            if pending.item.recId > 0 {
+                pending.awaitingAttachment = false
+                pendingFilteredForEnrichment[notificationId] = pending
+            } else {
+                removePendingEnrichmentLocked(notificationId)
+            }
         }
 
         return (false, [])

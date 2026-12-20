@@ -25,7 +25,8 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
 
-        if seq > threadReadThrough[channelId, default: 0] {
+        let advancesRead = seq > threadReadThrough[channelId, default: 0]
+        if advancesRead {
             threadReadThrough[channelId] = seq
             threadReadThroughOrder.removeAll { $0 == channelId }
             threadReadThroughOrder.append(channelId)
@@ -37,7 +38,7 @@ extension BoardEngine {
             guard !item.isTest else { return false }
             let itemChannel = item.thread?.channelId ?? item.channelId
             if let itemSeq = item.channelSeq {
-                return itemChannel == channelId && itemSeq <= seq
+                return advancesRead && itemChannel == channelId && itemSeq <= seq
             }
             guard let cutoff, item.deliveredDate <= cutoff else { return false }
             if let itemChannel { return itemChannel == channelId }
@@ -141,9 +142,9 @@ extension BoardEngine {
             logMessagesLocked(matchingBanners, category: "toast", event: "readRemoved", reason: reason)
             bannerNotifications.removeAll(where: shouldRemove)
         }
-        pendingFilteredForEnrichment = pendingFilteredForEnrichment.filter { _, item in
-            guard shouldRemove(item) else { return true }
-            logDecisionLocked("app", "pendingReadRemoved", item: item, reason: reason)
+        pendingFilteredForEnrichment = pendingFilteredForEnrichment.filter { _, pending in
+            guard shouldRemove(pending.item) else { return true }
+            logDecisionLocked("app", "pendingReadRemoved", item: pending.item, reason: reason)
             return false
         }
         pendingFilteredOrder.removeAll { pendingFilteredForEnrichment[$0] == nil }
@@ -383,7 +384,7 @@ extension BoardEngine {
             bannerReplayCursor = 0
         }
         pendingFilteredForEnrichment = pendingFilteredForEnrichment.filter {
-            !rememberIfMuted($0.value)
+            !rememberIfMuted($0.value.item)
         }
         pendingFilteredOrder.removeAll { pendingFilteredForEnrichment[$0] == nil }
 

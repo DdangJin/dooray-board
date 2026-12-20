@@ -24,6 +24,46 @@ private final class LocalStubWorkspace: @unchecked Sendable, WorkspacePort {
 
 @Suite("Wave 5 Core Reliability & Features")
 struct Wave5CoreReliabilityAndFeaturesTests {
+
+    @Test("Late bot downgrade filters the message without losing the human conversation", arguments: FilterMode.allCases)
+    func lateBotDowngradeInMixedCard(mode: FilterMode) throws {
+        let h = makeTestEngine(initialSettings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: mode))
+        let rule = MentionRule(keywords: ["@호출"])
+        let now = h.clock.now()
+        let human = NotificationClassifier.makeNotification(
+            recId: 800, title: "업무", subtitle: nil, body: "확인 부탁해요.",
+            deliveredDate: now, isTest: false, channelId: "801", attachment: nil, rule: rule
+        )
+        let webhook = NotificationClassifier.makeNotification(
+            recId: 801, title: "업무", subtitle: nil, body: "project-label",
+            deliveredDate: now.addingTimeInterval(1), isTest: false, channelId: "801", attachment: nil, rule: rule
+        )
+        try #require(human.priority == .dm && webhook.priority == .dm)
+        let arrival = h.engine.showBatch([human, webhook], bypassFilter: false)
+        try #require(arrival.contains {
+            if case .requestAttachmentEnrichment(let item, "801") = $0 { return item.id == webhook.id }
+            return false
+        })
+        let before = try #require(h.engine.snapshot.cards.first)
+        try #require(Set(before.messages.map(\.id)) == [human.id, webhook.id])
+        try #require(!before.isPinned && !before.isVIP)
+
+        let (applied, effects) = h.engine.applyAttachment(
+            notificationId: webhook.id,
+            attachment: NotificationAttachment(title: "배포 안내", text: "일반 정보", titleLink: nil, colorHex: nil)
+        )
+        try #require(applied)
+        let renderedCards = effects.compactMap { effect -> [ChannelCard]? in
+            if case .renderBoard(let snapshot) = effect { return snapshot.cards }
+            return nil
+        }
+        let card = try #require(renderedCards.last?.first { $0.id == before.id })
+        #expect(card.highestPriority == .dm)
+        let rows = card.messages.map { "\($0.cleanBody):\($0.priority)" }
+        let expected = mode == .priorityAll ? ["project-label:bot", "확인 부탁해요.:dm"] : ["확인 부탁해요.:dm"]
+        #expect(rows == expected)
+    }
+
     private func makeTestEngine(
         initialSettings: SettingsSnapshot = SettingsSnapshot(),
         startNow: Date = Date(timeIntervalSince1970: 1_800_000_000),

@@ -88,7 +88,11 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var confirmedThreads: [String: ThreadIdentity] = [:]
     var confirmedThreadOrder: [String] = []
     var bannerNotifications: [DoorayNotification] = []
-    var pendingFilteredForEnrichment: [UUID: DoorayNotification] = [:]
+    struct PendingFilteredDelivery {
+        var item: DoorayNotification
+        var awaitingAttachment: Bool
+    }
+    var pendingFilteredForEnrichment: [UUID: PendingFilteredDelivery] = [:]
     var pendingFilteredOrder: [UUID] = []
     var autoExpireGraceByCardId: [UUID: Date] = [:]
     var pausedArrivals: [DoorayNotification] = []
@@ -267,7 +271,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         return showBatchLocked(notifications, bypassFilter: bypassFilter, origin: .delivery)
     }
 
-    enum BatchOrigin { case delivery, enrichment, replay }
+    enum BatchOrigin { case delivery, enrichment, correlation, replay }
 
     func showBatchLocked(
         _ notifications: [DoorayNotification],
@@ -292,7 +296,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             for raw in notifications {
                 recordRecentTitleLocked(raw.title)
                 var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
-                if recordInRecentHistory, mergeDeliveredLocked(item, batch: notifications, effects: &pausedEffects) { continue }
+                if origin == .delivery || origin == .enrichment {
+                    if mergeDeliveredLocked(item, batch: notifications, effects: &pausedEffects) { continue }
+                }
                 recordChannelTypeObservationLocked(item)
                 item = applyLearnedNonDMClassificationLocked(item)
                 detectAndLearnBroadcastBotLocked(
@@ -318,14 +324,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     continue
                 }
                 if !isVIP && !settings.filterMode.allows(item.priority) {
-                    if canQueueForMentionPromotionLocked(item, settings: settings),
-                       let chId = item.channelId {
-                        enqueuePendingEnrichmentLocked(item)
-                        pausedEnrichmentRequests.append((item, chId))
-                        logDecisionLocked("app", "filterDeferred", item: item, reason: "pendingMentionEnrichment")
-                    } else {
-                        logDecisionLocked("app", "filtered", item: item, reason: "priority")
-                    }
+                    deferFilteredDeliveryLocked(item, settings: settings, category: "app", requests: &pausedEnrichmentRequests)
                     continue
                 }
                 if !(item.isThread && item.channelSeq != nil), let readSyncWatcher,
@@ -353,9 +352,18 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             for (reqItem, chId) in pausedEnrichmentRequests {
                 pausedEffects.append(.requestAttachmentEnrichment(notification: reqItem, channelId: chId))
             }
-            if dummyDirty && settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
+            if dummyDirty || !dummyBanners.isEmpty {
+                pausedEffects += pruneStateForFilterLocked()
+                sortAndCapCardsLocked(effects: &pausedEffects)
                 pausedEffects.append(.notifyActiveCountChanged(visibleCountLocked))
-                pausedEffects.append(.renderBoard(_snapshot))
+                if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
+                    syncSummaryAndAppendRequestsLocked(settings: settings, to: &pausedEffects)
+                    pausedEffects.append(.renderBoard(_snapshot))
+                } else if !_snapshot.isScreenLocked {
+                    for item in dummyBanners where bannerNotifications.contains(where: { $0.id == item.id }) {
+                        pausedEffects.append(.updateBanner(item))
+                    }
+                }
             }
             return pausedEffects
         }
@@ -383,7 +391,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         for raw in notifications {
             recordRecentTitleLocked(raw.title)
             var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
-            if recordInRecentHistory, mergeDeliveredLocked(item, batch: notifications, effects: &effects) { continue }
+            if origin == .delivery || origin == .enrichment {
+                if mergeDeliveredLocked(item, batch: notifications, effects: &effects) { continue }
+            }
             recordChannelTypeObservationLocked(item)
             item = applyLearnedNonDMClassificationLocked(item)
             detectAndLearnBroadcastBotLocked(
@@ -412,14 +422,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     continue
                 }
                 if !isVIP && !settings.filterMode.allows(item.priority) {
-                    if canQueueForMentionPromotionLocked(item, settings: settings),
-                       let chId = item.channelId {
-                        enqueuePendingEnrichmentLocked(item)
-                        enrichmentRequests.append((item, chId))
-                        logDecisionLocked("board", "filterDeferred", item: item, reason: "pendingMentionEnrichment")
-                    } else {
-                        logDecisionLocked("board", "filtered", item: item, reason: "priority")
-                    }
+                    deferFilteredDeliveryLocked(item, settings: settings, category: "board", requests: &enrichmentRequests)
                     continue
                 }
                 if !(item.isThread && item.channelSeq != nil), let readSyncWatcher,
@@ -492,7 +495,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         _snapshot.pulseHighPriority = anyHighPriority
 
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
-        if hasNonTestHighPriority {
+        if hasNonTestHighPriority && origin != .correlation {
             appendHighPrioritySoundIfNeededLocked(isTest: false, settings: settings, now: now, to: &effects)
         }
         if !_snapshot.isScreenLocked && !settings.isBoardHidden {
@@ -522,9 +525,11 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         for raw in notifications {
             recordRecentTitleLocked(raw.title)
             var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
-            if recordInRecentHistory, mergeDeliveredLocked(
-                item, batch: notifications, suppressHiddenHistoryDuplicate: origin != .enrichment, effects: &effects
-            ) { continue }
+            if origin == .delivery || origin == .enrichment {
+                if mergeDeliveredLocked(
+                    item, batch: notifications, suppressHiddenHistoryDuplicate: origin != .enrichment, effects: &effects
+                ) { continue }
+            }
             recordChannelTypeObservationLocked(item)
             item = applyLearnedNonDMClassificationLocked(item)
             detectAndLearnBroadcastBotLocked(
@@ -553,14 +558,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     continue
                 }
                 if !isVIP && !settings.filterMode.allows(item.priority) {
-                    if !_snapshot.isScreenLocked,
-                       canQueueForMentionPromotionLocked(item, settings: settings),
-                       let chId = item.channelId {
-                        enqueuePendingEnrichmentLocked(item)
-                        enrichmentRequests.append((item, chId))
-                        logDecisionLocked("toast", "filterDeferred", item: item, reason: "pendingMentionEnrichment")
-                    } else {
-                        logDecisionLocked("toast", "filtered", item: item, reason: "priority")
+                    if !_snapshot.isScreenLocked {
+                        deferFilteredDeliveryLocked(item, settings: settings, category: "toast", requests: &enrichmentRequests)
                     }
                     continue
                 }
@@ -591,7 +590,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             let isWAPIParsedThread = (item.recId == 0 && item.isThread && item.mediaKind == nil)
             if !isWAPIParsedThread, NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
                 if !admitted && origin == .delivery {
-                    enqueuePendingEnrichmentLocked(item)
+                    enqueuePendingEnrichmentLocked(item, awaitingAttachment: true)
                 }
                 enrichmentRequests.append((item, chId))
             }
@@ -662,7 +661,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             }
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
         }
-        if hasNonTestHighPriority {
+        if hasNonTestHighPriority && origin != .correlation {
             appendHighPrioritySoundIfNeededLocked(isTest: false, settings: settings, now: now, to: &effects)
         }
         return effects

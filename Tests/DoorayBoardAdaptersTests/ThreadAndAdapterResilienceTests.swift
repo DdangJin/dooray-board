@@ -6,6 +6,120 @@ import Testing
 
 @Suite("Thread & Adapter Resilience Contract Tests", .serialized)
 struct ThreadAndAdapterResilienceTests {
+
+    @Test("Confirmation of the same read retires unsequenced deliveries but preserves explicit replay")
+    func confirmedReadPreservesExplicitReplay() {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(), scheduler: h.scheduler)
+        let title = "개발팀 | 첫 댓글"
+        let thread = ThreadIdentity(channelId: "9101", parentRoom: "개발팀", topic: "첫 댓글")
+        let known = DoorayNotification(recId: 0, title: title, subtitle: nil, body: "Sequenced reply",
+                                       deliveredDate: h.clock.now(), isTest: false,
+                                       channelId: thread.channelId, thread: thread, channelSeq: 5)
+        let unknown = threadWatcherOSNotification(thread.channelId, title: title, body: "OS only", at: h.clock.now())
+        board.showBatch([known, unknown], bypassFilter: false)
+        let partial = LockedArray<Int64>()
+        let confirmed = LockedArray<Int64>()
+        h.watcher.onThreadReadThrough = { id, seq in
+            partial.append(seq)
+            board.markThreadRead(channelId: id, through: seq)
+        }
+        h.watcher.onThreadRead = { id, seq, titles, cutoff in
+            confirmed.append(seq)
+            board.markThreadRead(channelId: id, through: seq, knownTitles: titles, unsequencedThrough: cutoff)
+        }
+        h.setFeed(5, read: 3)
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+
+        h.fetcher.deferFeed(true)
+        h.setFeed(5, read: 5)
+        stream.send(.read(channelId: thread.channelId, through: 5))
+        h.watcher.flushForTesting()
+        #expect(partial.elements == [5])
+        #expect(confirmed.elements.isEmpty)
+        #expect(board.snapshot.cards.flatMap(\.messages).map(\.id) == [unknown.id])
+        board.show(known)
+        #expect(board.snapshot.cards.flatMap(\.messages).map(\.id) == [unknown.id])
+
+        board.replayNotification(id: known.id)
+        #expect(Set(board.snapshot.cards.flatMap(\.messages).map(\.id)) == [known.id, unknown.id])
+        h.fetcher.resolveFeed()
+        h.watcher.flushForTesting()
+        #expect(confirmed.elements == [5])
+        #expect(board.snapshot.cards.flatMap(\.messages).map(\.id) == [known.id])
+        #expect(board.snapshot.dailyHandledCount == 2)
+
+        // Exercise the advancing receipt even if the same-sequence assertion failed.
+        board.replayNotification(id: known.id)
+        #expect(board.snapshot.cards.flatMap(\.messages).map(\.id) == [known.id])
+        stream.send(.read(channelId: thread.channelId, through: 6))
+        h.watcher.flushForTesting()
+        #expect(partial.elements == [5, 6])
+        #expect(board.snapshot.cards.isEmpty)
+    }
+
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
+    func lateVIPConfirmationRecoversMatchedUnreadReply(mode: DisplayMode) throws {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        let engine = BoardEngine(
+            clock: h.clock, calendar: StubCal(),
+            settingsStore: MemSettings(SettingsSnapshot(
+                displayMode: mode, filterMode: .dmAndMentionOnly, vipChannelTitles: ["개발팀"]
+            )),
+            scheduler: h.scheduler
+        )
+        let events = LockedArray<String>()
+        h.watcher.onThreadsConfirmed = { threads in
+            engine.confirmThreads(threads)
+            if threads.contains(where: { $0.channelId == "9101" && $0.parentRoom == "개발팀" && $0.topic == "운영" }) {
+                events.append("confirmed")
+            }
+        }
+        h.watcher.onDeliveryMatched = { reply, id in
+            events.append("matched \(reply.channelSeq ?? 0) to \(id)")
+            _ = engine.correlateReply(reply, with: id)
+        }
+        let emitted = h.emitted
+        h.watcher.onNotifications = { items in
+            for item in items { emitted.append(item) }
+            engine.showBatch(items)
+        }
+        h.fetcher.setThreadSnapshot(.init(threads: []))
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+
+        h.clock.advance(by: 1)
+        let now = h.clock.now()
+        let os = threadWatcherOSNotification(
+            "9101", title: "개발팀 | 운영", body: "김개발: 배포 결과를 공유합니다.", at: now
+        )
+        engine.show(os)
+        #expect(engine.visibleCount == 0)
+        h.watcher.recordOSNotificationDelivered(os)
+        let reply = h.entry(1, body: "배포 결과를 공유합니다.", at: now.addingTimeInterval(-0.1))
+        h.fetcher.setThreadSnapshot(threadWatcherSnapshot("9101", seq: 1, readSeq: 0, at: now, topic: "운영", entries: [reply]))
+        stream.send(.changed(channelId: "9101"))
+        h.watcher.flushForTesting()
+
+        try #require(events.elements == ["confirmed", "matched 1 to \(os.id)"])
+        #expect(emitted.elements.isEmpty)
+        #expect(engine.visibleCount == 1)
+        let history = engine.snapshot.recentNotifications
+        #expect(history.map(\.id) == [os.id])
+        if let delivered = history.first {
+            #expect(delivered.deliveredDate == now)
+            #expect(delivered.thread?.parentRoom == "개발팀")
+            #expect(delivered.channelSeq == 1)
+        }
+    }
+
     private struct StubCal: CalendarPort {
         let calendar: Calendar = {
             var cal = Calendar(identifier: .gregorian)
