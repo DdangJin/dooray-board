@@ -180,8 +180,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
     private let transfer: BoundedReleaseTransfer
     private let logger: (any LoggerPort)?
     private let cacheLock = NSLock()
-    private var lastETag: String?
-    private var lastCachedRelease: AppReleaseInfo?
+    private var cachedResponse: (etag: String?, release: AppReleaseInfo?) = (nil, nil)
     private var isInstallingUpdate = false
 
     public init(
@@ -233,9 +232,9 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("DoorayBoard/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
-        let cachedETag = cacheLock.withLock { lastETag }
-        if let cachedETag, !cachedETag.isEmpty {
-            request.setValue(cachedETag, forHTTPHeaderField: "If-None-Match")
+        let cached = cacheLock.withLock { cachedResponse }
+        if let etag = cached.etag {
+            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
         }
 
         let currentVer = currentVersion
@@ -255,8 +254,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
                 return
             }
             if http.statusCode == 304 {
-                let cached = self.cacheLock.withLock { self.lastCachedRelease }
-                completion(.success(cached))
+                completion(cached.etag == nil ? .failure(.invalidResponse) : .success(cached.release))
                 return
             }
             if http.statusCode == 403,
@@ -290,12 +288,9 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
                 completion(.failure(.invalidResponse))
                 return
             }
-            let newETag = http.value(forHTTPHeaderField: "ETag")
+            let etag = http.value(forHTTPHeaderField: "ETag").flatMap { $0.isEmpty ? nil : $0 }
             self.cacheLock.withLock {
-                if let newETag, !newETag.isEmpty {
-                    self.lastETag = newETag
-                }
-                self.lastCachedRelease = release
+                self.cachedResponse = (etag, release)
             }
             completion(.success(release))
         }

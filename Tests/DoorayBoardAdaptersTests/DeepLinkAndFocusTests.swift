@@ -656,11 +656,12 @@ struct DeepLinkAndFocusTests {
 
         StubURLProtocol.register(host: host) { request in
             let step = box.next()
-            if step == 1 {
+            if step == 1 || step == 3 {
+                let version = step == 1 ? "1.12.0" : "1.13.0"
                 let json = """
                 {
-                  "tag_name": "v1.12.0",
-                  "html_url": "https://etag.example.com/releases/tag/v1.12.0",
+                  "tag_name": "v\(version)",
+                  "html_url": "https://etag.example.com/releases/tag/v\(version)",
                   "draft": false,
                   "prerelease": false,
                   "assets": []
@@ -670,12 +671,16 @@ struct DeepLinkAndFocusTests {
                     url: request.url!,
                     statusCode: 200,
                     httpVersion: nil,
-                    headerFields: ["ETag": "\"v1.12.0-etag\""]
+                    headerFields: step == 1 ? ["ETag": "\"v1.12.0-etag\""] : nil
                 )!
                 return (resp, Data(json.utf8))
             }
             if step == 2 {
                 #expect(request.value(forHTTPHeaderField: "If-None-Match") == "\"v1.12.0-etag\"")
+            } else {
+                #expect(request.value(forHTTPHeaderField: "If-None-Match") == nil)
+            }
+            if step == 2 || step == 4 {
                 let resp = HTTPURLResponse(url: request.url!, statusCode: 304, httpVersion: nil, headerFields: nil)!
                 return (resp, Data())
             }
@@ -717,8 +722,22 @@ struct DeepLinkAndFocusTests {
         let third: Result<AppReleaseInfo?, AppUpdateError> = await withCheckedContinuation { cont in
             updater.checkLatestRelease { cont.resume(returning: $0) }
         }
-        guard case .failure(.network(let msg)) = third else {
-            Issue.record("Expected network error on rate limit, got \(third)")
+        guard case .success(let rel3?) = third else {
+            Issue.record("Expected release on 200 without ETag")
+            return
+        }
+        #expect(rel3.version == "1.13.0")
+
+        let fourth: Result<AppReleaseInfo?, AppUpdateError> = await withCheckedContinuation { cont in
+            updater.checkLatestRelease { cont.resume(returning: $0) }
+        }
+        #expect(fourth == .failure(.invalidResponse))
+
+        let fifth: Result<AppReleaseInfo?, AppUpdateError> = await withCheckedContinuation { cont in
+            updater.checkLatestRelease { cont.resume(returning: $0) }
+        }
+        guard case .failure(.network(let msg)) = fifth else {
+            Issue.record("Expected network error on rate limit, got \(fifth)")
             return
         }
         #expect(msg.contains("한도 초과"))
