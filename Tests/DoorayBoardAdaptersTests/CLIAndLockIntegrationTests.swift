@@ -1,10 +1,15 @@
-import Darwin
 import DoorayBoardCore
 import Foundation
 import Testing
 
 @Suite("CLI & Single-Instance Lock Integration")
 struct CLIAndLockIntegrationTests {
+    private static var packageRoot: URL {
+        URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+    }
+
     private static func locateDoorayBoardBinary() throws -> URL {
         let bundleDir = Bundle.main.bundleURL.deletingLastPathComponent()
         let sibling = bundleDir.appendingPathComponent("DoorayBoard")
@@ -12,10 +17,6 @@ struct CLIAndLockIntegrationTests {
             return sibling
         }
 
-        let packageRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
         let candidates = [
             packageRoot.appendingPathComponent(".build/debug/DoorayBoard"),
             packageRoot.appendingPathComponent(".build/arm64-apple-macosx/debug/DoorayBoard"),
@@ -137,42 +138,57 @@ struct CLIAndLockIntegrationTests {
         #expect(!hasSessionValue)
     }
 
-    @Test("Single-instance POSIX lock enforces 0o600 permissions, contention exclusion, and O_NOFOLLOW symlink rejection")
+    @Test("SingleInstanceLock reports contention, reopens after release, and rejects invalid paths")
     func posixSingleInstanceLockInvariants() throws {
         try withTempDirectory { dir in
-            let lockPath = dir.appendingPathComponent("dooray-board-test.lock").path
-            let fd1 = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
-            #expect(fd1 >= 0)
-            defer {
-                if fd1 >= 0 {
-                    _ = flock(fd1, LOCK_UN)
-                    close(fd1)
+            let main = dir.appendingPathComponent("main.swift")
+            let executable = dir.appendingPathComponent("lock-test")
+            try """
+                import Darwin
+                import Foundation
+
+                func check(_ actual: Bool, _ message: String) {
+                    guard actual else {
+                        FileHandle.standardError.write(Data((message + "\\n").utf8))
+                        exit(1)
+                    }
                 }
-            }
 
-            var st = stat()
-            #expect(fstat(fd1, &st) == 0)
-            #expect((st.st_mode & S_IFMT) == S_IFREG)
-            #expect(st.st_uid == getuid())
-            _ = fchmod(fd1, 0o600)
-            #expect(flock(fd1, LOCK_EX | LOCK_NB) == 0)
+                let lockPath = CommandLine.arguments[1]
+                let first = SingleInstanceLock(lockPath: lockPath)
+                let second = SingleInstanceLock(lockPath: lockPath)
+                check(first.acquire() == .acquired, "first acquisition")
+                try check(
+                    FileManager.default.attributesOfItem(atPath: lockPath)[.posixPermissions] as? Int == 0o600,
+                    "lock permissions"
+                )
+                check(second.acquire() == .alreadyRunning, "contending acquisition")
+                first.release()
+                check(second.acquire() == .acquired, "acquisition after release")
 
-            // Second opener fails non-blocking flock with EWOULDBLOCK / EAGAIN
-            let fd2 = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
-            #expect(fd2 >= 0)
-            if fd2 >= 0 {
-                #expect(flock(fd2, LOCK_EX | LOCK_NB) != 0)
-                let err = errno
-                #expect(err == EWOULDBLOCK || err == EAGAIN)
-                close(fd2)
-            }
+                let symlinkPath = lockPath + ".symlink"
+                check(symlink(lockPath, symlinkPath) == 0, "symlink fixture")
+                check(SingleInstanceLock(lockPath: symlinkPath).acquire() == .failed(ELOOP), "symlink rejection")
+                check(SingleInstanceLock(lockPath: lockPath + "/child").acquire() == .failed(ENOTDIR), "invalid path")
+                """.write(to: main, atomically: true, encoding: .utf8)
 
-            // Symlink attack blocked by O_NOFOLLOW
-            let symlinkPath = dir.appendingPathComponent("symlink.lock").path
-            #expect(symlink(lockPath, symlinkPath) == 0)
-            let symFD = open(symlinkPath, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
-            #expect(symFD < 0)
-            #expect(errno == ELOOP)
+            let compile = Process()
+            compile.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+            compile.arguments = [
+                "swiftc", "-warnings-as-errors",
+                Self.packageRoot.appendingPathComponent("Sources/DoorayBoard/SingleInstanceLock.swift").path,
+                main.path, "-o", executable.path,
+            ]
+            try compile.run()
+            compile.waitUntilExit()
+            try #require(compile.terminationStatus == 0)
+
+            let run = Process()
+            run.executableURL = executable
+            run.arguments = [dir.appendingPathComponent("dooray-board-test.lock").path]
+            try run.run()
+            run.waitUntilExit()
+            #expect(run.terminationStatus == 0)
         }
     }
 }
