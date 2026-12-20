@@ -157,6 +157,38 @@ struct ReadSyncAndFilterTests {
         #expect(store.load().vipChannelTitles == [snippet, longTitle])
     }
 
+    @Test func channelReadDuringTemporaryMutePreventsUndoFromRestoringTheCard() {
+        let (engine, store) = makeEngine()
+        let item = message(1)
+        engine.show(item)
+        engine.muteChannelTemporarily(title: room, duration: 600)
+        #expect(engine.snapshot.cards.isEmpty)
+
+        engine.markChannelRead(channelId: "101", knownTitles: [room])
+        engine.undoTemporaryMuteChannel(title: room)
+
+        #expect(store.load().mutedUntilByTitle[room] == nil)
+        #expect(engine.snapshot.cards.isEmpty)
+    }
+
+    @Test func partialThreadReadDuringHideOnlyRestoresUnreadMessages() throws {
+        let (engine, store) = makeEngine()
+        let thread = ThreadIdentity(channelId: "101", parentRoom: "개발팀", topic: "운영")
+        let old = message(1, seq: 5, thread: thread)
+        let new = message(2, seq: 6, thread: thread)
+        let unknown = message(3, thread: thread)
+        engine.showBatch([old, new, unknown], bypassFilter: false)
+        let original = try #require(engine.snapshot.cards.first)
+        engine.hideChannel(title: room)
+
+        engine.markThreadRead(channelId: "101", through: 5)
+        engine.undoMuteChannel(title: room)
+
+        #expect(store.load().hiddenChannelTitles.isEmpty)
+        #expect(engine.snapshot.cards.first?.id == original.id)
+        #expect(engine.snapshot.cards.first?.messages.map(\.id) == [unknown.id, new.id])
+    }
+
     @Test func undoTemporaryMuteUsesConfirmedTitleInUndoBufferWithoutTouchingParentVIP() {
         let (engine, store) = makeEngine(SettingsSnapshot(vipChannelTitles: [room]))
         let snippet = room + " | 배포…"

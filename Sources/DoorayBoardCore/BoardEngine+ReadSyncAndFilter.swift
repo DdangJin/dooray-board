@@ -119,6 +119,22 @@ extension BoardEngine {
             }
         }
 
+        var muteUndoPruned = false
+        for idx in mutedCardRestoreBuffer.indices.reversed() {
+            let removed = mutedCardRestoreBuffer[idx].messages.filter(shouldRemove)
+            guard !removed.isEmpty else { continue }
+            muteUndoPruned = true
+            recordHandledMessagesLocked(removed)
+            logMessagesLocked(removed, category: "board", event: "readRemoved", reason: reason)
+            if removed.count == mutedCardRestoreBuffer[idx].messages.count {
+                mutedCardRestoreBuffer.remove(at: idx)
+            } else {
+                mutedCardRestoreBuffer[idx].messages.removeAll(where: shouldRemove)
+                clearCardSummary(&mutedCardRestoreBuffer[idx])
+                if !preserveOverflow { mutedCardRestoreBuffer[idx].overflowMessageCount = 0 }
+            }
+        }
+
         let matchingBanners = bannerNotifications.filter(shouldRemove)
         if !matchingBanners.isEmpty {
             recordHandledMessagesLocked(matchingBanners)
@@ -140,7 +156,7 @@ extension BoardEngine {
         let pausedPruned = _snapshot.pausedArrivalCount != prevPausedCount
 
         let visibleChanged = boardChanged || snoozedChanged || !matchingBanners.isEmpty
-        guard visibleChanged || pausedPruned else { return effects }
+        guard visibleChanged || pausedPruned || muteUndoPruned else { return effects }
         let settings = settingsStore.load()
         if visibleChanged {
             _snapshot.highlightedCardId = nil
