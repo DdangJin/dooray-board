@@ -1719,6 +1719,25 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertNil(panel.summaryResult)
     }
 
+    func testBannerSummaryExcludesAcknowledgmentWithVariationSelector() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0, enableOnDeviceSummary: true))
+        defer { h.overlay.stop() }
+        h.summarizer.deferred = true
+        let first = bannerNote(1, "Review the draft")
+        let second = bannerNote(2, "Update the chart")
+        let bareHeart = bannerNote(3, "❤")
+        let emojiHeart = bannerNote(4, "❤️")
+        h.overlay.apply([first, second, bareHeart].map(BoardEffect.showBanner))
+        XCTAssertTrue(h.summarizer.cards.isEmpty)
+        h.overlay.apply([.showBanner(emojiHeart)])
+        XCTAssertEqual(h.summarizer.cards.count, 0)
+
+        let third = bannerNote(5, "Share the result")
+        h.overlay.apply([.showBanner(third)])
+        XCTAssertEqual(h.summarizer.cards.count, 1)
+        XCTAssertEqual(h.summarizer.cards.last?.messages.map(\.recId), [third.recId, second.recId, first.recId])
+    }
+
     func testBannerSummaryFiltersAndEligibilityTransitions() async throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0, enableOnDeviceSummary: true))
         defer { h.overlay.stop() }

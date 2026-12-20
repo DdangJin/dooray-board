@@ -2310,6 +2310,13 @@ struct BoardEngineTests {
         #expect(cardA?.highestPriority == .group)
     }
 
+    @Test func summaryAcknowledgmentIgnoresHeartPresentationSelectors() {
+        #expect(CardSummaryPolicy.isTrivialAcknowledgment("❤"))
+        #expect(CardSummaryPolicy.isTrivialAcknowledgment("❤\u{FE0E}"))
+        #expect(CardSummaryPolicy.isTrivialAcknowledgment("❤️"))
+        #expect(!CardSummaryPolicy.isTrivialAcknowledgment("❤️ Release blocked"))
+    }
+
     @Test("Step 2: ack-noise filter, URL/image prompt sanitization, cancelCardSummary, and P1 daily digest metric")
     func step2SummaryTriageCancelAndDigest() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)

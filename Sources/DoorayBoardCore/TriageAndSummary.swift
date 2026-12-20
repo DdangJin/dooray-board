@@ -97,6 +97,7 @@ public enum CardSummaryPolicy {
         "감사", "감사합니다", "감사해요", "고맙습니다", "고마워요", "수고하셨습니다", "알겠습니다",
     ]
     private static let punctuationAndSymbols = CharacterSet.punctuationCharacters.union(.symbols)
+        .union(CharacterSet(charactersIn: "\u{FE0E}\u{FE0F}"))
     private static let actionTagTrimChars = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters).union(.symbols)
     private static let imageMarkdownRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"!\[[^\]]*\]\([^)]+\)"#,
