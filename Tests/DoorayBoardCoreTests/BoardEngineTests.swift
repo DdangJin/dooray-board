@@ -205,13 +205,37 @@ struct BoardEngineTests {
         try #require(h.engine.bannerNotifications.map(\.priority) == [.group])
         try #require(h.engine.snapshot.cards.map(\.highestPriority) == (retainDM ? [.dm] : []))
 
+        let (activated, effects) = h.engine.openTopPriorityCard(topmostBannerId: group.id)
+        let openedPaths = effects.compactMap { effect -> String? in
+            switch effect {
+            case .executeActivation(.openDeepLink(let url)) where retainDM: return url.path
+            case .executeBannerActivation(.openDeepLink(let url), group.id) where !retainDM: return url.path
+            default: return nil
+            }
+        }
+        #expect(activated)
+        #expect(openedPaths == ["/messenger/channel/\(retainDM ? "2021" : "2022")"])
+    }
+
+    @Test func openTopPriorityInBannerModeFallsBackToRetainedGroupWithoutBanners() throws {
+        let h = makeHarness(
+            settings: SettingsSnapshot(displayMode: .dedicatedBoard, doorayMemberId: "123456", useDeepLinkOnCardClick: true)
+        )
+        let group = DoorayNotification(recId: 22, title: "Project", subtitle: nil, body: "New message",
+                                       priority: .group, deliveredDate: h.clock.now(), isTest: false, channelId: "2022")
+        h.engine.show(group)
+        h.engine.setDisplayMode(.banner)
+        try #require(h.engine.snapshot.displayMode == .banner)
+        try #require(h.engine.bannerNotifications.isEmpty)
+        try #require(h.engine.snapshot.cards.map(\.highestPriority) == [.group])
+
         let (activated, effects) = h.engine.openTopPriorityCard()
         let openedPaths = effects.compactMap { effect -> String? in
             if case .executeActivation(.openDeepLink(let url)) = effect { return url.path }
             return nil
         }
         #expect(activated)
-        #expect(openedPaths == ["/messenger/channel/\(retainDM ? "2021" : "2022")"])
+        #expect(openedPaths == ["/messenger/channel/2022"])
     }
 
     @Test func coreReviewOpeningWokenBannerAttachmentStaysDismissedAcrossModeSwitch() throws {
@@ -226,10 +250,10 @@ struct BoardEngineTests {
         let snoozedID = try #require(engine.snapshot.snoozedCards.first?.id)
         engine.wakeSnoozedCard(cardId: snoozedID)
         try #require(engine.bannerNotifications.map(\.id) == [message.id])
-        let effects = engine.attachmentLinkDidOpen(cardId: message.id)
+        let effects = engine.bannerActivationDidSucceed(notificationId: message.id)
         #expect(effects.contains(.dismissBanner(message.id)))
         #expect(engine.bannerNotifications.isEmpty)
-        #expect(engine.attachmentLinkDidOpen(cardId: message.id).isEmpty)
+        #expect(engine.bannerActivationDidSucceed(notificationId: message.id).isEmpty)
         #expect(engine.snapshot.dailyHandledCount == 1)
         engine.switchDisplayMode()
 
@@ -1871,7 +1895,7 @@ struct BoardEngineTests {
         #expect(wakeEffects.contains(.scheduleNextSnoozeWake(at: nil)))
     }
 
-    @Test("Banner-mode activateCard and openTopPriorityCard dismiss banner, record handled count, and dispatch activation")
+    @Test("Accepted banner activation dismisses the group and records handled count")
     func bannerModeActivationParity() {
         let workspace = StubWorkspace()
         workspace.isRunning = true
@@ -1894,16 +1918,19 @@ struct BoardEngineTests {
         #expect(batchEffects.contains(.showBanner(bot)))
         #expect(batchEffects.contains(.showBanner(dm)))
 
-        let (activated, topEffects) = h.engine.openTopPriorityCard(optionPressed: false)
+        let (activated, topEffects) = h.engine.openTopPriorityCard(topmostBannerId: bot.id)
         #expect(activated)
         let expectedDMURL = URL(string: "dooray-messenger-pubo://example.dooray.com/messenger/channel/7200?memberId=123456")!
-        #expect(topEffects.contains(.executeActivation(.openDeepLink(expectedDMURL))))
-        #expect(topEffects.contains(.notifyActiveCountChanged(1)))
+        #expect(topEffects == [.executeBannerActivation(.openDeepLink(expectedDMURL), notificationId: dm.id)])
+        #expect(h.engine.snapshot.dailyHandledCount == 0)
+        let dmSuccess = h.engine.bannerActivationDidSucceed(notificationId: dm.id)
+        #expect(dmSuccess.contains(.notifyActiveCountChanged(1)))
         #expect(h.engine.snapshot.dailyHandledCount == 1)
 
         let optEffects = h.engine.activateCard(cardId: bot.id, optionPressed: true)
-        #expect(optEffects.contains(.executeActivation(.activateMessenger)))
-        #expect(optEffects.contains(.notifyActiveCountChanged(0)))
+        #expect(optEffects == [.executeBannerActivation(.activateMessenger, notificationId: bot.id)])
+        let botSuccess = h.engine.bannerActivationDidSucceed(notificationId: bot.id)
+        #expect(botSuccess.contains(.notifyActiveCountChanged(0)))
         #expect(h.engine.snapshot.dailyHandledCount == 2)
     }
 
@@ -2116,10 +2143,12 @@ struct BoardEngineTests {
         #expect(readEffects.contains(.dismissBanner(b1.id)))
         #expect(h.engine.visibleCount == 1)
 
-        // openTopPriorityCard (hotkey) emits .dismissBanner(b2.id)
+        // A hotkey activation dismisses the banner only after the workspace accepts it.
         let (activated, topEffects) = h.engine.openTopPriorityCard(optionPressed: false)
         #expect(activated)
-        #expect(topEffects.contains(.dismissBanner(b2.id)))
+        #expect(topEffects == [.executeBannerActivation(.activateMessenger, notificationId: b2.id)])
+        let openEffects = h.engine.bannerActivationDidSucceed(notificationId: b2.id)
+        #expect(openEffects.contains(.dismissBanner(b2.id)))
         #expect(h.engine.visibleCount == 0)
 
         // Lock clears banner and emits .notifyActiveCountChanged(0)
@@ -3199,12 +3228,12 @@ struct BoardEngineTests {
         h.engine.show(banner)
         let bannerEffects = h.engine.activateNotification(notificationId: banner.id)
         #expect(bannerEffects.contains(where: {
-            if case .executeActivation(.openDeepLink(let url)) = $0 {
-                return url.absoluteString.contains("3032")
+            if case .executeBannerActivation(.openDeepLink(let url), banner.id) = $0 {
+                return url.path == "/messenger/channel/3032"
             }
             return false
         }))
-        #expect(bannerEffects.contains(.dismissBanner(banner.id)))
+        #expect(h.engine.bannerActivationDidSucceed(notificationId: banner.id).contains(.dismissBanner(banner.id)))
     }
 
     private func dismissedBannerIds(_ effects: [BoardEffect]) -> Set<UUID> {
@@ -3291,9 +3320,11 @@ struct BoardEngineTests {
         let activateHarness = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
         let activateBurst = threadBurst()
         _ = activateHarness.engine.showBatch(activateBurst, bypassFilter: false)
-        let activateEffects = activateHarness.engine.activateCard(cardId: activateBurst[2].id)
-        #expect(activateEffects.contains { if case .executeActivation = $0 { return true }; return false })
-        #expect(dismissedBannerIds(activateEffects) == Set(activateBurst.map(\.id)))
+        let activateId = activateBurst[2].id
+        let activateEffects = activateHarness.engine.activateCard(cardId: activateId)
+        #expect(activateEffects.contains { if case .executeBannerActivation(_, activateId) = $0 { return true }; return false })
+        let openEffects = activateHarness.engine.bannerActivationDidSucceed(notificationId: activateId)
+        #expect(dismissedBannerIds(openEffects) == Set(activateBurst.map(\.id)))
         #expect(activateHarness.engine.visibleCount == 0)
 
         let readHarness = makeHarness(settings: SettingsSnapshot(displayMode: .banner))

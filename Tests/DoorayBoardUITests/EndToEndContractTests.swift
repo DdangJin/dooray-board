@@ -346,14 +346,6 @@ final class EndToEndContractTests: XCTestCase {
             snoozeOptionsProvider: { ContextualSnoozeHelper.options(now: clock.now(), calendar: cal.calendar) },
             nowProvider: { clock.now() },
             calendar: cal.calendar,
-            onActivationAction: { action in
-                switch action {
-                case .openDeepLink(let url), .openExternalURL(let url):
-                    _ = workspace.openURL(url)
-                case .activateMessenger:
-                    workspace.activateDoorayMessenger()
-                }
-            },
             onPlayHighPrioritySound: {}
         )
         let coordinator = AppSessionCoordinator(
@@ -1329,7 +1321,6 @@ final class EndToEndContractTests: XCTestCase {
             snoozeOptionsProvider: { [] },
             nowProvider: { now },
             calendar: cal.calendar,
-            onActivationAction: { _ in },
             onPlayHighPrioritySound: {}
         )
         let coordinator = AppSessionCoordinator(

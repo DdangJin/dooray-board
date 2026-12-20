@@ -99,6 +99,18 @@ public final class AppSessionCoordinator {
             }
         }
 
+        overlayCoordinator.onActivationAction = { [workspace] action in
+            switch action {
+            case .openDeepLink(let url), .openExternalURL(let url):
+                return workspace.openURL(url)
+            case .activateMessenger:
+                workspace.activateDoorayMessenger()
+                return true
+            }
+        }
+        overlayCoordinator.onBannerActivationSucceeded = { [weak self] id in
+            self?.completeBannerActivation(notificationId: id)
+        }
         overlayCoordinator.onHideBannerStack = { [weak self] in self?.setBannerStackHidden(true) }
         overlayCoordinator.onBannerDismissed = { [weak self] notif in
             guard let self else { return }
@@ -148,7 +160,7 @@ public final class AppSessionCoordinator {
         }
         overlayCoordinator.onCardOpenLink = { [weak self] id, url in
             guard let self, self.workspace.openURL(url) else { return }
-            self.applyEffects(self.engine.attachmentLinkDidOpen(cardId: id))
+            self.completeBannerActivation(notificationId: id)
         }
         overlayCoordinator.onDismissBotCards = { [weak self] in
             guard let self else { return }
@@ -297,6 +309,10 @@ public final class AppSessionCoordinator {
         }
     }
 
+    private func completeBannerActivation(notificationId: UUID) {
+        applyEffects(engine.bannerActivationDidSucceed(notificationId: notificationId))
+    }
+
     public func applyEffects(_ effects: [BoardEffect]) {
         applyEffects(effects, refreshStatus: false)
     }
@@ -343,7 +359,7 @@ public final class AppSessionCoordinator {
                 statusNeedsUpdate = true
             case .renderBoard, .showBanner, .updateBanner, .dismissBanner, .dismissAllBanners:
                 didChangeBoardOrBanners = true
-            case .executeActivation, .playHighPrioritySound, .scheduleNextSnoozeWake:
+            case .executeActivation, .executeBannerActivation, .playHighPrioritySound, .scheduleNextSnoozeWake:
                 break
             }
         }
@@ -478,10 +494,10 @@ public final class AppSessionCoordinator {
 
     public func handleHotKeyAction(_ action: HotKeyAction) {
         guard !engine.snapshot.isScreenLocked else { return }
-        let mode = settingsStore.load().displayMode
+        let settings = settingsStore.load()
         switch action {
         case .toggleHideBoard:
-            if mode == .dedicatedBoard {
+            if settings.displayMode == .dedicatedBoard {
                 toggleHideBoard()
             } else {
                 selectDisplayMode(.dedicatedBoard)
@@ -493,7 +509,11 @@ public final class AppSessionCoordinator {
         case .undoDismissed:
             undoOrRecallLastDisappeared()
         case .openTopPriorityRoom:
-            let (activated, effects) = engine.openTopPriorityCard(optionPressed: false)
+            let (activated, effects) = engine.openTopPriorityCard(
+                topmostBannerId: settings.displayMode == .banner
+                    ? overlayCoordinator.topmostBannerId(position: settings.bannerPosition)
+                    : nil
+            )
             if activated {
                 applyEffects(effects)
                 onStatusIconNeedsUpdate?()

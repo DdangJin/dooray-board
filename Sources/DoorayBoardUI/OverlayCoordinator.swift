@@ -57,7 +57,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     private let nowProvider: () -> Date
     private let calendar: Calendar
 
-    public var onActivationAction: ((ActivationAction) -> Void)?
+    public var onActivationAction: ((ActivationAction) -> Bool)?
+    var onBannerActivationSucceeded: ((UUID) -> Void)?
     public var onPlayHighPrioritySound: (() -> Void)?
     public var onBannerDismissed: ((DoorayNotification) -> Void)?
     var onHideBannerStack: (() -> Void)?
@@ -104,6 +105,13 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public var activeBannerCount: Int { bannerDisplayMissing ? 0 : activeBanners.count }
     var presentedBannerDeliveries: [DoorayNotification] {
         activeBanners.filter(\.isVisible).flatMap(\.groupedNotifications)
+    }
+    func topmostBannerId(position: BannerPosition) -> UUID? {
+        // Match the direction of layoutBanners, independent of in-flight window animations.
+        let panel = position == .bottomRight
+            ? activeBanners.first(where: \.isVisible)
+            : activeBanners.last(where: \.isVisible)
+        return panel?.notification.id
     }
     public func beginBannerNavigation() -> PillActionButton? {
         if navigationPanels.isEmpty {
@@ -179,7 +187,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         snoozeOptionsProvider: (@MainActor () -> [(title: String, duration: TimeInterval)])? = nil,
         nowProvider: @escaping () -> Date = { Date() },
         calendar: Calendar = .autoupdatingCurrent,
-        onActivationAction: ((ActivationAction) -> Void)? = nil,
+        onActivationAction: ((ActivationAction) -> Bool)? = nil,
         onPlayHighPrioritySound: (() -> Void)? = nil
     ) {
         self.displaysProvider = displaysProvider ?? { ScreenBridge.descriptors() }
@@ -249,7 +257,14 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                 needsReconciliation = false
 
             case .executeActivation(let action):
-                onActivationAction?(action)
+                _ = onActivationAction?(action)
+
+            case .executeBannerActivation(let action, let id):
+                guard onActivationAction?(action) == true else { break }
+                if navigationPanels.contains(where: { $0.containsNotification(id: id) }) {
+                    finishNavigation()
+                }
+                onBannerActivationSucceeded?(id)
 
             case .playHighPrioritySound:
                 onPlayHighPrioritySound?()
@@ -763,7 +778,6 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         }
         panel.onActivateRequested = { [weak self] p, optionPressed in
             guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }
-            self.dismissFromUser(p)
             self.onBannerActivated?(p.notification, optionPressed)
         }
         panel.onSnoozeDurationRequested = onCardSnooze != nil ? { [weak self] p, duration in
@@ -790,7 +804,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             if let onCardOpenLink = self.onCardOpenLink {
                 onCardOpenLink(p.notification.id, url)
             } else {
-                self.onActivationAction?(.openExternalURL(url))
+                _ = self.onActivationAction?(.openExternalURL(url))
             }
         }
 

@@ -906,7 +906,8 @@ struct ThreadAndParityContractTests {
 
         let clickEffects = h.engine.activateCard(cardId: clicked.id, optionPressed: false)
         let threadURL = URL(string: "dooray-messenger-pubo://example.dooray.com/messenger/channel/\(ThreadTitles.threadChannelId)?memberId=123456")!
-        #expect(clickEffects.contains(.executeActivation(.openDeepLink(threadURL))))
+        #expect(clickEffects.contains(.executeBannerActivation(.openDeepLink(threadURL), notificationId: clicked.id)))
+        _ = h.engine.bannerActivationDidSucceed(notificationId: clicked.id)
 
         // Shown after the click: activating a banner clears its whole coalesced conversation.
         _ = h.engine.showBatch([pending], bypassFilter: false)

@@ -136,14 +136,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             snoozeOptionsProvider: { ContextualSnoozeHelper.options(now: clock.now(), calendar: calendar.calendar) },
             nowProvider: { clock.now() },
             calendar: calendar.calendar,
-            onActivationAction: { action in
-                switch action {
-                case .openDeepLink(let url), .openExternalURL(let url):
-                    _ = workspace.openURL(url)
-                case .activateMessenger:
-                    workspace.activateDoorayMessenger()
-                }
-            },
             onPlayHighPrioritySound: {
                 workspace.playHighPrioritySound(named: settingsStore.load().alertSoundName)
             }

@@ -37,7 +37,7 @@ extension BoardEngine {
         let channelSeq: Int64?
         let memberId: String?
         let settings: SettingsSnapshot
-        let dismissedBannerIds: [UUID]
+        let bannerNotificationId: UUID?
         let boardCardsMutated: Bool
         let cancelledEffects: [BoardEffect]
         let visibleCountAfter: Int
@@ -53,7 +53,7 @@ extension BoardEngine {
         let cardTitle: String
         let thread: ThreadIdentity?
         let channelSeq: Int64?
-        var dismissedBannerIds: [UUID] = []
+        var bannerNotificationId: UUID?
         var boardCardsMutated = false
         var preEffects: [BoardEffect] = []
 
@@ -83,7 +83,7 @@ extension BoardEngine {
             channelSeq = banner.channelSeq
             cardTitle = banner.title
             channelId = banner.channelId ?? lookupChannelIdForTitleLocked(cardTitle, settings: settings)
-            dismissedBannerIds = retireActivatedBannerLocked(notificationId: cardId)
+            bannerNotificationId = cardId
         } else {
             return nil
         }
@@ -114,7 +114,7 @@ extension BoardEngine {
             channelSeq: channelSeq,
             memberId: memberId,
             settings: settings,
-            dismissedBannerIds: dismissedBannerIds,
+            bannerNotificationId: bannerNotificationId,
             boardCardsMutated: boardCardsMutated,
             cancelledEffects: preEffects,
             visibleCountAfter: visibleCountLocked,
@@ -153,16 +153,16 @@ extension BoardEngine {
         }
 
         var effects = context.cancelledEffects
-        effects.append(.executeActivation(action))
+        if let id = context.bannerNotificationId {
+            effects.append(.executeBannerActivation(action, notificationId: id))
+        } else {
+            effects.append(.executeActivation(action))
+        }
         if context.boardCardsMutated {
             effects.append(.notifyActiveCountChanged(context.visibleCountAfter))
             if context.settings.displayMode == .dedicatedBoard && !context.snapshotAfter.isScreenLocked && !context.settings.isBoardHidden {
                 effects.append(.renderBoard(context.snapshotAfter))
             }
-        }
-        if !context.dismissedBannerIds.isEmpty {
-            effects.append(contentsOf: context.dismissedBannerIds.map { .dismissBanner($0) })
-            effects.append(.notifyActiveCountChanged(context.visibleCountAfter))
         }
         return effects
     }
@@ -220,7 +220,7 @@ extension BoardEngine {
                 channelSeq: recent.channelSeq,
                 memberId: memberId,
                 settings: settings,
-                dismissedBannerIds: [],
+                bannerNotificationId: nil,
                 boardCardsMutated: false,
                 cancelledEffects: [],
                 visibleCountAfter: visibleCountLocked,
@@ -239,7 +239,10 @@ extension BoardEngine {
     }
 
     @discardableResult
-    public func openTopPriorityCard(optionPressed: Bool = false) -> (activated: Bool, effects: [BoardEffect]) {
+    public func openTopPriorityCard(
+        optionPressed: Bool = false,
+        topmostBannerId: UUID? = nil
+    ) -> (activated: Bool, effects: [BoardEffect]) {
         let targetId: UUID? = lock.withLock {
             let topBoard = _snapshot.cards.first { $0.highestPriority == .mention }
                 ?? _snapshot.cards.first { $0.highestPriority == .dm }
@@ -253,28 +256,27 @@ extension BoardEngine {
             if let topBoard, topBoard.highestPriority < (topBanner?.priority ?? .group) {
                 return topBoard.id
             }
-            return (topBanner ?? bannerNotifications.last)?.id
+            if let topBanner { return topBanner.id }
+            if let topmostBannerId, bannerNotifications.contains(where: { $0.id == topmostBannerId }) {
+                return topmostBannerId
+            }
+            return bannerNotifications.last?.id ?? _snapshot.cards.first?.id
         }
 
         guard let targetId else { return (false, []) }
-        return (true, activateCard(cardId: targetId, optionPressed: optionPressed))
+        let effects = activateCard(cardId: targetId, optionPressed: optionPressed)
+        return (!effects.isEmpty, effects)
     }
 
     @discardableResult
-    public func attachmentLinkDidOpen(cardId: UUID) -> [BoardEffect] {
+    public func bannerActivationDidSucceed(notificationId: UUID) -> [BoardEffect] {
         lock.withLock {
-            let ids = retireActivatedBannerLocked(notificationId: cardId)
-            guard !ids.isEmpty else { return [] }
-            return ids.map { .dismissBanner($0) } + [.notifyActiveCountChanged(visibleCountLocked)]
+            let group = removeBannerGroupLocked(containing: notificationId)
+            guard !group.isEmpty else { return [] }
+            removeBoardCopiesLocked(group)
+            recordHandledMessagesLocked(group)
+            return group.map { .dismissBanner($0.id) } + [.notifyActiveCountChanged(visibleCountLocked)]
         }
-    }
-
-    private func retireActivatedBannerLocked(notificationId: UUID) -> [UUID] {
-        let group = removeBannerGroupLocked(containing: notificationId)
-        guard !group.isEmpty else { return [] }
-        removeBoardCopiesLocked(group)
-        recordHandledMessagesLocked(group)
-        return group.map(\.id)
     }
 
     @discardableResult

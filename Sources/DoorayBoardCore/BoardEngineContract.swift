@@ -92,6 +92,7 @@ public enum BoardEffect: Equatable, Sendable {
     case dismissAllBanners
     case requestAttachmentEnrichment(notification: DoorayNotification, channelId: String)
     case executeActivation(ActivationAction)
+    case executeBannerActivation(ActivationAction, notificationId: UUID)
     case playHighPrioritySound
     case scheduleNextSnoozeWake(at: Date?)
     case notifyActiveCountChanged(Int)
@@ -158,10 +159,10 @@ public protocol BoardEngineProtocol: AnyObject {
     @discardableResult
     func activateCard(cardId: UUID, optionPressed: Bool) -> [BoardEffect]
     @discardableResult
-    func openTopPriorityCard(optionPressed: Bool) -> (activated: Bool, effects: [BoardEffect])
-    /// Retire an active banner only after the workspace accepts its attachment URL.
+    func openTopPriorityCard(optionPressed: Bool, topmostBannerId: UUID?) -> (activated: Bool, effects: [BoardEffect])
+    /// Retire an active banner after the workspace accepts room navigation or an attachment URL.
     @discardableResult
-    func attachmentLinkDidOpen(cardId: UUID) -> [BoardEffect]
+    func bannerActivationDidSucceed(notificationId: UUID) -> [BoardEffect]
     @discardableResult
     func switchDisplayMode() -> [BoardEffect]
     @discardableResult

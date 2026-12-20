@@ -505,6 +505,10 @@ final class IntegrationWiringTests: XCTestCase {
             overlay.onBannerActivated = { [weak overlay] note, _ in
                 overlay?.apply(engine.activateCard(cardId: note.id, optionPressed: false))
             }
+            overlay.onActivationAction = { _ in true }
+            overlay.onBannerActivationSucceeded = { [weak overlay] id in
+                overlay?.apply(engine.bannerActivationDidSucceed(notificationId: id))
+            }
             let notes = (1...2).map { id in
                 DoorayNotification(recId: Int64(id), title: "Room \(id)", subtitle: nil, body: "Message",
                                    deliveredDate: now, isTest: false, channelId: String(id))
@@ -709,7 +713,7 @@ final class IntegrationWiringTests: XCTestCase {
 
         coordinator.onCardOpenLink = { [weak coordinator] id, url in
             openedURLs.append(url)
-            coordinator?.apply(engine.attachmentLinkDidOpen(cardId: id))
+            coordinator?.apply(engine.bannerActivationDidSucceed(notificationId: id))
         }
 
         let link = try XCTUnwrap(URL(string: "https://example.invalid/task/77"))

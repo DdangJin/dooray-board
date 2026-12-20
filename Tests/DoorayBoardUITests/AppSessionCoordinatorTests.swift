@@ -53,6 +53,38 @@ final class AppSessionCoordinatorTests: XCTestCase {
         return (h, panel, try XCTUnwrap(panel.notification.attachment?.validLinkURL))
     }
 
+    func testBannerDeepLinkRejectionKeepsExpandedGroupAvailable() throws {
+        for viaHotKey in [false, true] {
+            let (h, panel, _) = try attachmentBannerFixture()
+            defer { h.overlay.stop() }
+            try XCTUnwrap(panel.onToggleExpansionRequested)(panel)
+            XCTAssertTrue(panel.isExpanded)
+            let activatePanel = try XCTUnwrap(panel.onActivateRequested)
+            let hotKey = try XCTUnwrap(h.hotKeys.onAction)
+            let openRoom = {
+                if viaHotKey { hotKey(.openTopPriorityRoom) }
+                else { activatePanel(panel, false) }
+            }
+
+            h.workspace.openURLResult = false
+            openRoom()
+            XCTAssertEqual(h.workspace.openedURLs.map(\.path), ["/messenger/channel/77"])
+            XCTAssertEqual(h.workspace.activateCount, 0)
+            XCTAssertTrue(panel.isExpanded)
+            XCTAssertEqual(h.overlay.activeBannerCount, 1)
+            XCTAssertEqual(h.engine.visibleCount, 1)
+            XCTAssertEqual(panel.groupedNotifications.map(\.recId), [1, 2])
+            XCTAssertEqual(h.engine.snapshot.dailyHandledCount, 0)
+
+            h.workspace.openURLResult = true
+            openRoom()
+            XCTAssertEqual(h.workspace.openedURLs.map(\.path), Array(repeating: "/messenger/channel/77", count: 2))
+            XCTAssertEqual(h.overlay.activeBannerCount, 0)
+            XCTAssertEqual(h.engine.visibleCount, 0)
+            XCTAssertEqual(h.engine.snapshot.dailyHandledCount, 2)
+        }
+    }
+
     func testBannerAttachmentLinkFailureKeepsGroupAvailable() throws {
         let (h, panel, url) = try attachmentBannerFixture()
         defer { h.overlay.stop() }
@@ -484,14 +516,6 @@ final class AppSessionCoordinatorTests: XCTestCase {
             snoozeOptionsProvider: { ContextualSnoozeHelper.options(now: clock.now(), calendar: cal.calendar) },
             nowProvider: { clock.now() },
             calendar: bannerCalendar ?? cal.calendar,
-            onActivationAction: { action in
-                switch action {
-                case .openDeepLink(let url), .openExternalURL(let url):
-                    _ = workspace.openURL(url)
-                case .activateMessenger:
-                    workspace.activateDoorayMessenger()
-                }
-            },
             onPlayHighPrioritySound: {
                 workspace.playHighPrioritySound()
             }
@@ -537,6 +561,28 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
     override func setUp() async throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
+    }
+
+    func testHotKeyOpensPhysicallyTopmostOrdinaryCoalescedBanner() throws {
+        for position in BannerPosition.allCases {
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: .banner, toastDuration: 0, bannerPosition: position
+            ))
+            defer { h.overlay.stop() }
+            h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+            for note in [bannerNote(1, "First", room: "101"),
+                         bannerNote(2, "Second", room: "102"),
+                         bannerNote(3, "Third", room: "101")] {
+                h.coordinator.handleWatcherEvent(.notifications([note]))
+            }
+            let shown = h.overlay.activeBannerPanelsForTesting.filter(\.isVisible)
+            XCTAssertEqual(shown.map(\.notification.recId), [3, 2], "\(position)")
+            let top = try XCTUnwrap(shown.max { $0.frame.maxY < $1.frame.maxY })
+            XCTAssertEqual(top.notification.channelId, position == .bottomRight ? "101" : "102", "\(position)")
+            let expectedRoom = try XCTUnwrap(top.notification.channelId)
+            try XCTUnwrap(h.hotKeys.onAction)(.openTopPriorityRoom)
+            XCTAssertEqual(h.workspace.openedURLs.map(\.path), ["/messenger/channel/\(expectedRoom)"], "\(position)")
+        }
     }
 
     func testWeakerBannerDoesNotReplaceFullPriorityStack() {

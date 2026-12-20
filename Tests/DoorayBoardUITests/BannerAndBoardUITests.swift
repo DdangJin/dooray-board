@@ -545,7 +545,10 @@ final class BannerAndBoardUITests: XCTestCase {
             displaysProvider: { [screenDescriptor] },
             settingsProvider: { bannerSettings },
             motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
-            onActivationAction: { executedActions.append($0) },
+            onActivationAction: {
+                executedActions.append($0)
+                return true
+            },
             onPlayHighPrioritySound: { playedSound += 1 }
         )
         defer { coordinator.stop() }
@@ -2710,7 +2713,10 @@ final class BannerAndBoardUITests: XCTestCase {
             overlay?.apply(notes.map { .dismissBanner($0.id) })
         }
         overlay.onBannerDismissed = { _ in events.append("close") }
-        overlay.onBannerActivated = { _, option in events.append(option ? "option" : "open") }
+        overlay.onBannerActivated = { [weak overlay] _, option in
+            events.append(option ? "option" : "open")
+            overlay?.apply(notes.map { .dismissBanner($0.id) })
+        }
         for (tip, expected) in [("첨부 링크 열기", "link"), ("30분 뒤 다시 알림", "snooze"),
                                 ("배너 닫기 · 좌우로 쓸거나 드래그", "close"), ("", "option")] {
             overlay.apply(notes.map(BoardEffect.showBanner))
