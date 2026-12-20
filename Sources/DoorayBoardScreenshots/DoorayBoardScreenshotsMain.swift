@@ -13,27 +13,12 @@ struct DoorayBoardScreenshotsMain {
             return
         }
 
-        if let iconIdx = args.firstIndex(of: "--generate-icon") {
-            guard iconIdx + 1 < args.count else {
-                fputs("Error: Missing <output.iconset> for --generate-icon\n", stderr)
-                exit(2)
-            }
-            let exitCode = generateIconset(to: args[iconIdx + 1])
-            exit(exitCode)
-        }
-
-        let outputDir: String
-        if let idx = args.firstIndex(of: "--output"), idx + 1 < args.count {
-            outputDir = args[idx + 1]
-        } else if let first = args.first, !first.hasPrefix("-") {
-            outputDir = first
-        } else {
-            fputs("Error: Missing --output <directory>\n", stderr)
+        guard let path = args.last, !path.isEmpty, !path.hasPrefix("-"),
+              args.count == 1 || (args.count == 2 && ["--output", "--generate-icon"].contains(args[0])) else {
+            fputs("Error: Specify --output <directory> or --generate-icon <output.iconset>\n", stderr)
             exit(2)
         }
-
-        let exitCode = renderAll(to: outputDir)
-        exit(exitCode)
+        exit(args.first == "--generate-icon" ? generateIconset(to: path) : renderAll(to: path))
     }
 
     private struct RenderFailure: Error, CustomStringConvertible {

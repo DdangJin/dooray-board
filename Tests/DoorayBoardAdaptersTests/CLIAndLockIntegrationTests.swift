@@ -138,6 +138,26 @@ struct CLIAndLockIntegrationTests {
         #expect(!hasSessionValue)
     }
 
+    @Test("Screenshot modes reject missing paths and conflicting options before creating files")
+    func screenshotModeConflicts() throws {
+        let binary = try Self.locateDoorayBoardBinary().deletingLastPathComponent()
+            .appendingPathComponent("DoorayBoardScreenshots")
+        for args in [["--generate-icon", "--output", "scratch"], ["--output", "example", "--generate-icon", "icons"],
+                     ["--output", "--unknown"], ["--generate-icon"], ["--output", ""]] {
+            try withTempDirectory { directory in
+                let process = Process()
+                process.executableURL = binary
+                process.arguments = args
+                process.currentDirectoryURL = directory
+                process.standardError = FileHandle.nullDevice
+                try process.run()
+                process.waitUntilExit()
+                #expect(process.terminationStatus == 2)
+                #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
+            }
+        }
+    }
+
     @Test("SingleInstanceLock reports contention, reopens after release, and rejects invalid paths")
     func posixSingleInstanceLockInvariants() throws {
         try withTempDirectory { dir in
