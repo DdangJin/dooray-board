@@ -171,7 +171,8 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
     }
 
     /// Only return records in this app's structured format, not legacy free text or stderr.
-    public static func latestEvents(at path: String) -> [String: String] {
+    public static func latestEvents(at path: String, runningPIDs: [Int32]? = nil, launchedAt: Date? = nil) -> [String: String] {
+        if runningPIDs?.isEmpty == true { return [:] }
         guard let file = handle(path, writing: false), let end = try? file.seekToEnd() else { return [:] }
         let limit: UInt64 = 64 * 1024
         if end > limit { try? file.seek(toOffset: end - limit) }
@@ -183,15 +184,29 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
         for line in String(decoding: data[..<newline], as: UTF8.self).split(separator: "\n").reversed() {
             guard let match = line.wholeMatch(of: record) else { continue }
             let category = String(match.1)
-            if category == "app", match.2 == "started" { break }
+            if category == "app", match.2 == "started" {
+                if let runningPIDs, !runningPIDs.contains(where: { line.split(separator: " ").contains("pid=\($0)") }) {
+                    return [:]
+                }
+                return result
+            }
             guard result[category] == nil else { continue }
             switch category {
             case "watcher" where match.2 == "status", "thread-watcher", "thread-socket", "thread-socket-rx", "dooray-log":
                 result[category] = String(line)
             default: break
             }
-            if result.count == 5 { break }
+            if result.count == 5, runningPIDs == nil { break }
         }
-        return result
+        // Rotation can remove the launch marker. Only keep records newer than the running app.
+        guard runningPIDs != nil else { return result }
+        guard let launchedAt else { return [:] }
+        let parser = ISO8601DateFormatter()
+        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return result.filter { _, line in
+            guard let end = line.firstIndex(of: "]"),
+                  let date = parser.date(from: String(line[..<end].dropFirst())) else { return false }
+            return date >= launchedAt
+        }
     }
 }

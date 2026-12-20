@@ -509,13 +509,25 @@ struct DeepLinkAndFocusTests {
         }
     }
 
+    @Test func rotatedStatusUsesRunningAppLaunchTime() throws {
+        try withTempDirectory { dir in
+            let file = dir.appendingPathComponent("board.log")
+            let logger = ConsoleLogger(filePath: file.path)
+            logger.log("thread-socket", "connected")
+            logger.flush()
+            #expect(ConsoleLogger.latestEvents(at: file.path, runningPIDs: []).isEmpty)
+            #expect(ConsoleLogger.latestEvents(at: file.path, runningPIDs: [12], launchedAt: .distantFuture).isEmpty)
+            #expect(ConsoleLogger.latestEvents(at: file.path, runningPIDs: [12], launchedAt: .distantPast)["thread-socket"]?.hasSuffix("event=connected") == true)
+        }
+    }
+
     @Test("Status excludes the previous launch after a startup write failure", arguments: [false, true])
     func logStartupWriteRecovery(shortWrite: Bool) throws {
         try withTempDirectory { dir in
             let file = dir.appendingPathComponent("board.log")
             do {
                 let previous = ConsoleLogger(filePath: file.path)
-                previous.log("app", "started")
+                previous.log("app", "started", fields: ["pid": .number(8101)])
                 previous.log("thread-socket", "connected")
                 previous.flush()
                 try #require(ConsoleLogger.latestEvents(at: file.path)["thread-socket"]?.hasSuffix("event=connected") == true)
@@ -532,21 +544,23 @@ struct DeepLinkAndFocusTests {
                 }
                 try handle.write(contentsOf: data)
             })
-            current.log("app", "started")
+            current.log("app", "started", fields: ["pid": .number(8102)])
             current.flush()
+            #expect(ConsoleLogger.latestEvents(at: file.path, runningPIDs: [8102])["thread-socket"] == nil)
 
             time.value = start + .seconds(30)
             current.log("thread-socket", "retryDropped")
             current.flush()
+            #expect(ConsoleLogger.latestEvents(at: file.path, runningPIDs: [8102])["thread-socket"] == nil)
 
             time.value = start + .seconds(60)
             current.log("watcher", "status", fields: ["state": "watching"])
             current.flush()
-            let recovered = ConsoleLogger.latestEvents(at: file.path)
+            let recovered = ConsoleLogger.latestEvents(at: file.path, runningPIDs: [8102])
             #expect(recovered["watcher"]?.hasSuffix("event=status state=watching") == true)
             #expect(recovered["thread-socket"] == nil)
             let text = try String(contentsOf: file, encoding: .utf8)
-            #expect(text.split(separator: "\n").filter { $0.hasSuffix("event=started") }.count == 2)
+            #expect(text.split(separator: "\n").filter { $0.contains("event=started pid=") }.count == 2)
             #expect(text.split(separator: "\n").filter { $0.hasSuffix("event=recovered") }.count == 1)
         }
     }

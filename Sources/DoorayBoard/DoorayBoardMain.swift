@@ -41,7 +41,8 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     }
 
     let appLogPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.appLogFileRelativePath)
-    let latest = ConsoleLogger.latestEvents(at: appLogPath)
+    let latest = ConsoleLogger.latestEvents(at: appLogPath, runningPIDs: running.map(\.processIdentifier),
+                                            launchedAt: running.compactMap(\.launchDate).min())
     let lastWatcherLine = latest["watcher"] ?? "(no watcher status logged yet)"
     let lastThreadWatcherLine = latest["thread-watcher"] ?? "(no thread-watcher activity logged yet)"
     let lastThreadSocketLine = latest["thread-socket"] ?? "(no thread socket status logged yet)"
