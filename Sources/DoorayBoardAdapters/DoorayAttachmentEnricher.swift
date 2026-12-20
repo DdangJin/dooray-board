@@ -237,8 +237,13 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private let memberNameHitTTL: TimeInterval = 86_400.0
     private let memberNameMissTTL: TimeInterval = 300.0
     private let maxMemberNameCacheEntries = 500
-    private var inFlightIds: Set<UUID> = []
-    private var inFlightByChannel: [String: [(_ logs: [[String: Any]]?, _ hasPrev: Bool, _ didSucceed: Bool) -> Void]] = [:]
+    private struct ChannelLogsRequest: Hashable {
+        let channelId: String
+        let limit: Int
+        let generation: UInt64
+    }
+
+    private var inFlightByChannel: [ChannelLogsRequest: [(_ logs: [[String: Any]]?, _ hasPrev: Bool, _ didSucceed: Bool) -> Void]] = [:]
     private enum ThreadDetail {
         case thread(DoorayThreadChannelSummary)
         case notThread
@@ -306,9 +311,14 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private var purgeGeneration: UInt64 = 0
     private var attemptedIds: [UUID] = []
     private var attemptedIdSet: Set<UUID> = []
-    private var pendingRetryIds: Set<UUID> = []
-    private var pendingRetryTokens: [UUID: any SchedulerToken] = [:]
-    private var pendingCompletions: [UUID: [@Sendable (UUID, NotificationAttachment?) -> Void]] = [:]
+    // A late callback may finish only the flight that owns it, never a replacement for the same ID.
+    private struct EnrichmentFlight {
+        let generation: UInt64
+        var callbacks: [@Sendable (UUID, NotificationAttachment?) -> Void]
+        var retry: (any SchedulerToken)?
+    }
+
+    private var enrichmentFlights: [UUID: EnrichmentFlight] = [:]
     private let maxAttemptedHistory = 300
 
     public var hasCachedCookieForTesting: Bool {
@@ -325,7 +335,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
     public var hasPendingRetryForTesting: Bool {
         enrichQueue.sync {
-            !pendingRetryIds.isEmpty
+            enrichmentFlights.values.contains { $0.retry != nil }
         }
     }
 
@@ -377,24 +387,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         if ownsSession {
             session.invalidateAndCancel()
         }
-        let tokens = cookieLock.withLock {
-            let values = Array(pendingRetryTokens.values)
-            pendingRetryTokens.removeAll()
-            return values
-        }
-        for token in tokens {
-            token.cancel()
-        }
-        let leftover = cookieLock.withLock {
-            let entries = pendingCompletions
-            pendingCompletions.removeAll()
-            return entries
-        }
-        for (id, callbacks) in leftover {
-            for cb in callbacks {
-                Self.deliverCompletion(cb, on: callbackQueue, id: id, attachment: nil)
-            }
-        }
+        cancelEnrichmentFlights()
         let leftoverChannelWaiters = Array(inFlightByChannel.values.joined())
         inFlightByChannel.removeAll()
         for waiter in leftoverChannelWaiters {
@@ -438,165 +431,117 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         bypassAttemptCache: Bool,
         completion: @escaping @Sendable (UUID, NotificationAttachment?) -> Void
     ) {
-        performEnrich(
-            notification: notification,
-            channelId: channelId,
-            attempt: 1,
-            bypassAttemptCache: bypassAttemptCache,
-            completion: completion
-        )
+        let cbQueue = callbackQueue
+        let id = notification.id
+        enrichQueue.async { [weak self] in
+            guard let self else {
+                Self.deliverCompletion(completion, on: cbQueue, id: id, attachment: nil)
+                return
+            }
+            if self.enrichmentFlights[id] != nil {
+                self.enrichmentFlights[id]?.callbacks.append(completion)
+                return
+            }
+            guard (bypassAttemptCache || !self.attemptedIdSet.contains(id)),
+                  DoorayDeepLinkResolver.isStrictAsciiDigits(channelId) else {
+                Self.deliverCompletion(completion, on: cbQueue, id: id, attachment: nil)
+                return
+            }
+
+            let generation = self.purgeGeneration
+            if notification.mediaKind == nil,
+               let cached = self.cachedLogs(channelId: channelId, limit: 0),
+               let attachment = self.matchAttachment(in: cached.logs, for: notification, channelId: channelId) {
+                self.markAttemptedLocked(id)
+                Self.deliverCompletion(completion, on: cbQueue, id: id, attachment: attachment)
+                return
+            }
+
+            self.enrichmentFlights[id] = EnrichmentFlight(generation: generation, callbacks: [completion])
+            self.performEnrichLocked(notification: notification, channelId: channelId, generation: generation, mayRetry: true)
+        }
     }
 
-    private func performEnrich(
+    private func performEnrichLocked(
         notification: DoorayNotification,
         channelId: String,
-        attempt: Int,
-        bypassAttemptCache: Bool,
-        expectedPurgeGeneration: UInt64? = nil,
-        completion: @escaping @Sendable (UUID, NotificationAttachment?) -> Void
+        generation: UInt64,
+        mayRetry: Bool
     ) {
-        let cbQueue = callbackQueue
-        if attempt == 1 {
-            cookieLock.withLock {
-                pendingCompletions[notification.id, default: []].append(completion)
-            }
-        }
-        enrichQueue.async { [weak self] in
+        let id = notification.id
+        fetchChannelLogsOnQueue(channelId: channelId, limit: 10, bypassLogCache: true) { [weak self] logs, didSucceed in
             guard let self else { return }
-            self.pendingRetryIds.remove(notification.id)
-            self.cookieLock.withLock {
-                _ = self.pendingRetryTokens.removeValue(forKey: notification.id)
-            }
-            if let expectedGen = expectedPurgeGeneration, self.purgeGeneration != expectedGen {
-                self.inFlightIds.remove(notification.id)
-                self.deliverPendingCompletions(for: notification.id, on: cbQueue, attachment: nil)
+            guard self.purgeGeneration == generation else {
+                self.finishEnrichment(id, generation: generation, attachment: nil)
                 return
             }
-            if attempt == 1 {
-                if self.inFlightIds.contains(notification.id) {
-                    return
-                }
-                if !bypassAttemptCache && self.attemptedIdSet.contains(notification.id) {
-                    self.deliverPendingCompletions(for: notification.id, on: cbQueue, attachment: nil)
-                    return
-                }
-                self.inFlightIds.insert(notification.id)
-            }
-            guard DoorayDeepLinkResolver.isStrictAsciiDigits(channelId) else {
-                self.inFlightIds.remove(notification.id)
-                self.deliverPendingCompletions(for: notification.id, on: cbQueue, attachment: nil)
-                return
-            }
-
-            let cachedMatch: NotificationAttachment? = {
-                guard notification.mediaKind == nil, attempt == 1,
-                      let cached = self.cachedLogs(channelId: channelId, limit: 0) else {
-                    return nil
-                }
-                return self.matchAttachment(in: cached.logs, for: notification, channelId: channelId)
-            }()
-            if let cachedMatch {
-                self.inFlightIds.remove(notification.id)
-                self.markAttemptedLocked(notification.id)
-                self.deliverPendingCompletions(for: notification.id, on: cbQueue, attachment: cachedMatch)
-                return
-            }
-
-            let attemptStartGen = self.purgeGeneration
-            self.fetchChannelLogsOnQueue(
-                channelId: channelId,
-                limit: 10,
-                bypassLogCache: true
-            ) { [weak self] logs, didSucceed in
-                guard let self else { return }
-                if self.purgeGeneration != attemptStartGen {
-                    self.inFlightIds.remove(notification.id)
-                    self.deliverPendingCompletions(for: notification.id, on: cbQueue, attachment: nil)
-                    return
-                }
-                if let logs, let path = MediaPreview.path(in: logs, for: notification, channelId: channelId) {
-                    let finishDownload = self.logger?.beginMemoryMeasurement(.imageDownload)
-                    self.fetchAuthenticatedWAPIAsync(path: path, operation: .mediaPreview) { [weak self] data, success in
-                        finishDownload?()
-                        guard let self else { return }
-                        self.mediaPreview.prepare(success ? data : nil, logger: self.logger) { [weak self] preview in
+            if let logs, let path = MediaPreview.path(in: logs, for: notification, channelId: channelId) {
+                let finishDownload = self.logger?.beginMemoryMeasurement(.imageDownload)
+                self.fetchAuthenticatedWAPIAsync(path: path, operation: .mediaPreview) { [weak self] data, success in
+                    finishDownload?()
+                    guard let self else { return }
+                    self.mediaPreview.prepare(success ? data : nil, logger: self.logger) { [weak self] preview in
+                        self?.enrichQueue.async { [weak self] in
                             guard let self else { return }
-                            self.enrichQueue.async {
-                                self.inFlightIds.remove(notification.id)
-                                guard self.purgeGeneration == attemptStartGen else {
-                                    self.deliverPendingCompletions(for: notification.id, on: cbQueue, attachment: nil)
-                                    return
-                                }
-                                self.markAttemptedLocked(notification.id)
-                                let attachment = preview.map {
-                                    NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: $0)
-                                }
-                                self.deliverPendingCompletions(for: notification.id, on: cbQueue, attachment: attachment)
+                            guard self.purgeGeneration == generation else {
+                                self.finishEnrichment(id, generation: generation, attachment: nil)
+                                return
                             }
+                            let attachment = preview.map {
+                                NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: $0)
+                            }
+                            self.finishEnrichment(id, generation: generation, attachment: attachment, markAttempted: true)
                         }
                     }
-                    return
                 }
-                if notification.mediaKind == nil, let logs,
-                   let matched = self.matchAttachment(in: logs, for: notification, channelId: channelId) {
-                    self.inFlightIds.remove(notification.id)
-                    self.markAttemptedLocked(notification.id)
-                    self.deliverPendingCompletions(for: notification.id, on: cbQueue, attachment: matched)
-                    return
-                }
-
-                if attempt == 1 && didSucceed {
-                    let capturedPurgeGen = attemptStartGen
-                    self.pendingRetryIds.insert(notification.id)
-                    final class RetryStateBox: @unchecked Sendable {
-                        let lock = NSLock()
-                        var started = false
-                    }
-                    let retryBox = RetryStateBox()
-                    let token = self.scheduler.scheduleOnce(after: 1.0) { [weak self] in
-                        retryBox.lock.withLock { retryBox.started = true }
-                        guard let self else { return }
-                        self.performEnrich(
-                            notification: notification,
-                            channelId: channelId,
-                            attempt: 2,
-                            bypassAttemptCache: false,
-                            expectedPurgeGeneration: capturedPurgeGen,
-                            completion: completion
+                return
+            }
+            if notification.mediaKind == nil, let logs,
+               let attachment = self.matchAttachment(in: logs, for: notification, channelId: channelId) {
+                self.finishEnrichment(id, generation: generation, attachment: attachment, markAttempted: true)
+                return
+            }
+            if mayRetry && didSucceed {
+                let token = self.scheduler.scheduleOnce(after: 1.0) { [weak self] in
+                    self?.enrichQueue.async { [weak self] in
+                        guard let self, self.enrichmentFlights[id]?.generation == generation else { return }
+                        guard self.purgeGeneration == generation else {
+                            self.finishEnrichment(id, generation: generation, attachment: nil)
+                            return
+                        }
+                        self.enrichmentFlights[id]?.retry = nil
+                        self.performEnrichLocked(
+                            notification: notification, channelId: channelId, generation: generation, mayRetry: false
                         )
                     }
-                    let shouldStore = retryBox.lock.withLock { !retryBox.started }
-                    if shouldStore {
-                        self.cookieLock.withLock {
-                            if self.purgeGeneration == capturedPurgeGen {
-                                self.pendingRetryTokens[notification.id] = token
-                            } else {
-                                token.cancel()
-                            }
-                        }
-                    }
-                    return
                 }
-
-                self.inFlightIds.remove(notification.id)
-                if didSucceed {
-                    self.markAttemptedLocked(notification.id)
-                }
-                self.deliverPendingCompletions(for: notification.id, on: cbQueue, attachment: nil)
+                self.enrichmentFlights[id]?.retry = token
+                return
             }
+            self.finishEnrichment(id, generation: generation, attachment: nil, markAttempted: didSucceed)
         }
     }
 
-    private func deliverPendingCompletions(
-        for id: UUID,
-        on callbackQueue: DispatchQueue?,
-        attachment: NotificationAttachment?
+    private func finishEnrichment(
+        _ id: UUID, generation: UInt64, attachment: NotificationAttachment?, markAttempted: Bool = false
     ) {
-        let callbacks = cookieLock.withLock {
-            pendingCompletions.removeValue(forKey: id) ?? []
+        guard enrichmentFlights[id]?.generation == generation,
+              let flight = enrichmentFlights.removeValue(forKey: id) else { return }
+        let isCurrent = purgeGeneration == generation
+        if isCurrent && markAttempted { markAttemptedLocked(id) }
+        for callback in flight.callbacks {
+            Self.deliverCompletion(callback, on: callbackQueue, id: id, attachment: isCurrent ? attachment : nil)
         }
-        for cb in callbacks {
-            Self.deliverCompletion(cb, on: callbackQueue, id: id, attachment: attachment)
+    }
+
+    private func cancelEnrichmentFlights() {
+        let flights = enrichmentFlights
+        enrichmentFlights.removeAll()
+        for (id, flight) in flights {
+            flight.retry?.cancel()
+            for callback in flight.callbacks {
+                Self.deliverCompletion(callback, on: callbackQueue, id: id, attachment: nil)
+            }
         }
     }
 
@@ -642,17 +587,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     }
 
     public func purgeCachesOnMemoryPressure(critical: Bool) {
-        let retryTokensToCancel = cookieLock.withLock { () -> [any SchedulerToken] in
+        cookieLock.withLock {
             cachedCookie = nil
             cachedCookieMiss = nil
             rejectedCookieCache.removeAll()
-            guard critical else { return [] }
-            let tokens = Array(pendingRetryTokens.values)
-            pendingRetryTokens.removeAll()
-            return tokens
-        }
-        for token in retryTokensToCancel {
-            token.cancel()
         }
         enrichQueue.async { [weak self] in
             guard let self else { return }
@@ -663,18 +601,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             self.cachedLogBytes = 0
             if critical {
                 self.memberNameCache.removeAll()
-                let leftoverCompletions = self.cookieLock.withLock {
-                    let entries = self.pendingCompletions
-                    self.pendingCompletions.removeAll()
-                    return entries
-                }
-                self.pendingRetryIds.removeAll()
-                self.inFlightIds.removeAll()
-                for (id, callbacks) in leftoverCompletions {
-                    for cb in callbacks {
-                        Self.deliverCompletion(cb, on: self.callbackQueue, id: id, attachment: nil)
-                    }
-                }
+                self.cancelEnrichmentFlights()
                 if self.attemptedIds.count > 100 {
                     let excess = self.attemptedIds.count - 100
                     for oldId in self.attemptedIds.prefix(excess) {
@@ -1702,13 +1629,12 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             return
         }
 
-        let coalesceKey = "\(channelId)#\(limit)"
+        let coalesceKey = ChannelLogsRequest(channelId: channelId, limit: limit, generation: purgeGeneration)
         if inFlightByChannel[coalesceKey] != nil {
             inFlightByChannel[coalesceKey]?.append(completion)
             return
         }
         inFlightByChannel[coalesceKey] = [completion]
-        let generationAtStart = purgeGeneration
 
         fetchChannelLogsAsync(channelId: channelId, limit: limit) { [weak self] data, didSucceed in
             guard let self else { return }
@@ -1719,7 +1645,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 let parsedLogs = decoded?.logs
                 let hasPrev = decoded?.hasPrev ?? false
                 let resolvedSuccess = didSucceed && (parsedLogs != nil)
-                if let data, resolvedSuccess, self.purgeGeneration == generationAtStart {
+                if let data, resolvedSuccess, self.purgeGeneration == coalesceKey.generation {
                     self.cacheLogs(data, channelId: channelId, limit: limit)
                 } else if didSucceed && data != nil && parsedLogs == nil {
                     self.logWAPIFailure(.channelLogs(channelId), reason: "invalidResponse")

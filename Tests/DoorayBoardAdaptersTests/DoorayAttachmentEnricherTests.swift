@@ -1250,6 +1250,111 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
+    private final class DeferredWAPIResponse: URLProtocol {
+        struct Response: @unchecked Sendable {
+            let transport: DeferredWAPIResponse
+
+            func send(_ body: String) {
+                let response = HTTPURLResponse(url: transport.request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                transport.client?.urlProtocol(transport, didReceive: response, cacheStoragePolicy: .notAllowed)
+                transport.client?.urlProtocol(transport, didLoad: Data(body.utf8))
+                transport.client?.urlProtocolDidFinishLoading(transport)
+            }
+
+            func fail(_ code: URLError.Code) {
+                transport.client?.urlProtocol(transport, didFailWithError: URLError(code))
+            }
+        }
+
+        static let enrichmentHost = "delayed-enrichment.dooray.com"
+        static let offlineHost = "offline-details.dooray.com"
+        static let enrichment = AsyncStream<Response>.makeStream()
+        static let offline = AsyncStream<Response>.makeStream()
+
+        override class func canInit(with request: URLRequest) -> Bool {
+            request.url?.host == enrichmentHost || (request.url?.host == offlineHost && request.url?.lastPathComponent == "30")
+        }
+
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+        override func startLoading() {
+            let pending = request.url?.host == Self.enrichmentHost ? Self.enrichment : Self.offline
+            pending.continuation.yield(Response(transport: self))
+        }
+
+        override func stopLoading() {}
+    }
+
+    @Test("A late attachment response after a critical purge cannot complete a replacement for the same notification",
+          .timeLimit(.minutes(1)))
+    func staleEnrichmentDoesNotCompleteReplacement() async throws {
+        try await withTempDirectoryAsync { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('.dooray.com', 'SESSION', 'test', 100, 100);")
+            }
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [DeferredWAPIResponse.self, StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            defer { session.invalidateAndCancel() }
+            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB,
+                deepLinkResolver: StubDeepLinkResolver(apiHost: DeferredWAPIResponse.enrichmentHost),
+                session: session, clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+            )
+            let notification = NotificationClassifier.makeNotification(
+                recId: 1, title: "Dooray! News", subtitle: nil, body: "업무 등록",
+                deliveredDate: clock.now(), isTest: false, channelId: "700", rule: MentionRule()
+            )
+            func payload(_ title: String) -> String {
+                """
+                {"result":{"content":{"logs":[{"seq":1,"sentAt":1800000000000,"text":"업무 등록",
+                "attachments":[{"title":"\(title)","text":"본문"}]}]}}}
+                """
+            }
+
+            let originalResults = LockedArray<String?>()
+            enricher.enrich(notification: notification, channelId: "700") { _, attachment in
+                originalResults.append(attachment?.title)
+            }
+            var requests = DeferredWAPIResponse.enrichment.stream.makeAsyncIterator()
+            let original = try #require(await requests.next())
+
+            // A coalesced ordinary reader is a barrier for the old response on the enrichment queue.
+            let (oldPages, oldPage) = AsyncStream<DoorayChannelLogsPage?>.makeStream()
+            enricher.fetchRecentChannelLogs(channelId: "700", limit: 10, bypassLogCache: true) {
+                oldPage.yield($0)
+                oldPage.finish()
+            }
+            enricher.purgeCachesOnMemoryPressure(critical: true)
+            _ = enricher.attemptedCountForTesting
+            #expect(originalResults.elements == [nil])
+
+            let replacementResults = LockedArray<String?>()
+            let (results, result) = AsyncStream<String?>.makeStream()
+            enricher.enrich(notification: notification, channelId: "700") { _, attachment in
+                replacementResults.append(attachment?.title)
+                result.yield(attachment?.title)
+            }
+            _ = enricher.attemptedCountForTesting
+            original.send(payload("이전 첨부"))
+            var pages = oldPages.makeAsyncIterator()
+            #expect(await pages.next().flatMap { $0 }?.entries.first?.seq == 1)
+            _ = enricher.attemptedCountForTesting
+            try #require(replacementResults.isEmpty)
+
+            let replacement = try #require(await requests.next())
+            replacement.send(payload("새 첨부"))
+            var completions = results.makeAsyncIterator()
+            #expect(await completions.next().flatMap { $0 } == "새 첨부")
+            _ = enricher.attemptedCountForTesting
+            #expect(originalResults.elements == [nil])
+            #expect(replacementResults.elements == ["새 첨부"])
+        }
+    }
+
     @Test("Thread details parse references and files; member resolution batches and caches")
     func threadChannelsAndMemberResolutionWAPI() async throws {
         try await withTempDirectoryAsync { dir in
@@ -1584,18 +1689,6 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
-    private final class DelayedOfflineDetail: URLProtocol, @unchecked Sendable {
-        static let pending = AsyncStream<DelayedOfflineDetail>.makeStream()
-
-        override class func canInit(with request: URLRequest) -> Bool {
-            request.url?.lastPathComponent == "30"
-        }
-
-        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-        override func startLoading() { Self.pending.continuation.yield(self) }
-        override func stopLoading() {}
-    }
-
     @Test("Offline transport bounds detail fan-out and successful authorization reopens it", .timeLimit(.minutes(1)))
     func offlineThreadDetails() async throws {
         try await withTempDirectoryAsync { dir in
@@ -1604,10 +1697,10 @@ struct DoorayAttachmentEnricherTests {
                 execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
                 execSQLite(db, "INSERT INTO cookies VALUES ('.dooray.com', 'SESSION', 'test', 100, 100);")
             }
-            let host = "offline-details.dooray.com"
+            let host = DeferredWAPIResponse.offlineHost
             let clock = FakeClock()
             let config = URLSessionConfiguration.ephemeral
-            config.protocolClasses = [DelayedOfflineDetail.self, StubURLProtocol.self]
+            config.protocolClasses = [DeferredWAPIResponse.self, StubURLProtocol.self]
             let session = URLSession(configuration: config)
             let requests = LockedArray<String>()
             let online = LockedBox(false)
@@ -1645,10 +1738,10 @@ struct DoorayAttachmentEnricherTests {
 
             let (results, completed) = AsyncStream<DoorayThreadChannelsSnapshot?>.makeStream()
             enricher.fetchThreadChannels(channelIds: ["30"]) { completed.yield($0); completed.finish() }
-            var pending = DelayedOfflineDetail.pending.stream.makeAsyncIterator()
+            var pending = DeferredWAPIResponse.offline.stream.makeAsyncIterator()
             let late = try #require(await pending.next())
             #expect(await enricher.authorizeThreadSocket() != nil)
-            late.client?.urlProtocol(late, didFailWithError: URLError(.notConnectedToInternet))
+            late.fail(.notConnectedToInternet)
             for await result in results { #expect(result == nil) }
             #expect(await fetch(["25"])?.threads.first?.channelId == "25")
         }
