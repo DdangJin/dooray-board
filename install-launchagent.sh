@@ -6,14 +6,19 @@ if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
     exit 1
 fi
 
-source "$(dirname "$0")/launchagent-common.sh"
+case ${BASH_SOURCE[0]} in
+    /*) script_path=${BASH_SOURCE[0]} ;;
+    *) script_path=./${BASH_SOURCE[0]} ;;
+esac
+CDPATH= cd -- "${script_path%/*}/"
+source ./launchagent-common.sh
 
-if [[ ! -f "$APP_BIN" || ! -x "$APP_BIN" ]]; then
-    echo "Error: $APP_BIN not found or not executable. Run build.sh first." >&2
+if [[ ! -f "$APP_BIN" || ! -s "$APP_BIN" || ! -x "$APP_BIN" ]]; then
+    echo "Error: $APP_BIN is missing, empty, or not executable. Run build.sh first." >&2
     exit 1
 fi
 
-mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+mkdir -p "$HOME/Library/Logs"
 
 stage=$(mktemp -d "$PLIST_PATH.XXXXXX")
 staged="$stage/$LABEL.plist"
@@ -45,7 +50,9 @@ cleanup_install() {
         fi
         if (( previously_registered && (publishing || interrupted) && ! rollback_failed )); then
             if read_service_registration; then
-                if (( ! registered )); then launchctl bootstrap "$DOMAIN" "$PLIST_PATH" || rollback_failed=1; fi
+                if (( ! registered )); then
+                    confirm_dooray_board_stopped && launchctl bootstrap "$DOMAIN" "$PLIST_PATH" || rollback_failed=1
+                fi
             else
                 rollback_failed=1
             fi
@@ -108,7 +115,7 @@ fi
 for attempt in 1 2 3; do
     if launchctl bootstrap "$DOMAIN" "$PLIST_PATH"; then
         committed=1
-        echo "Installed and started LaunchAgent: $PLIST_PATH"
+        echo "Installed and registered LaunchAgent: $PLIST_PATH"
         exit 0
     fi
     sleep 0.5

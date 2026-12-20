@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-cd "$SCRIPT_DIR"
+case ${BASH_SOURCE[0]} in
+    /*) script_path=${BASH_SOURCE[0]} ;;
+    *) script_path=./${BASH_SOURCE[0]} ;;
+esac
+CDPATH= cd -- "${script_path%/*}/"
 
 strip_swift_comments() {
     local target=$1 expectation=$2 expression
@@ -113,6 +116,6 @@ do
         exit 1
     fi
 done
-"$SCRIPT_DIR/bump-version.sh" --check
+./bump-version.sh --check
 
 echo "All checks and automated tests passed."

@@ -6,7 +6,12 @@ if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
     exit 1
 fi
 
-source "$(dirname "$0")/launchagent-common.sh"
+case ${BASH_SOURCE[0]} in
+    /*) script_path=${BASH_SOURCE[0]} ;;
+    *) script_path=./${BASH_SOURCE[0]} ;;
+esac
+CDPATH= cd -- "${script_path%/*}/"
+source ./launchagent-common.sh
 stop_dooray_board
 rm -f "$PLIST_PATH"
 rm -rf "$APP_DIR"

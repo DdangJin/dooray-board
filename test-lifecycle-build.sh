@@ -1,7 +1,12 @@
 #!/bin/bash
 set -euo pipefail
 
-ROOT=$(CDPATH= cd -- "$(dirname "$0")" && pwd -P)
+case ${BASH_SOURCE[0]} in
+    /*) script_path=${BASH_SOURCE[0]} ;;
+    *) script_path=./${BASH_SOURCE[0]} ;;
+esac
+CDPATH= cd -P -- "${script_path%/*}/"
+ROOT=$PWD
 sandbox=$(mktemp -d)
 sandbox=$(cd "$sandbox" && pwd -P)
 trap '/bin/rm -rf "$sandbox"' EXIT

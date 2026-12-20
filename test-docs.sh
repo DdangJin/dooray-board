@@ -1,7 +1,12 @@
 #!/bin/bash
 set -euo pipefail
 
-source_dir=$(cd "$(dirname "$0")" && pwd)
+case ${BASH_SOURCE[0]} in
+    /*) script_path=${BASH_SOURCE[0]} ;;
+    *) script_path=./${BASH_SOURCE[0]} ;;
+esac
+CDPATH= cd -- "${script_path%/*}/"
+source_dir=$PWD
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 for name in $(git rev-parse --local-env-vars); do unset "$name"; done
