@@ -29,30 +29,37 @@ struct CLIAndLockIntegrationTests {
         ])
     }
 
-    private static func runCLI(arguments: [String]) throws -> (status: Int32, stdout: String, stderr: String) {
+    static func runCLI(arguments: [String]) throws -> (status: Int32, stdout: String, stderr: String) {
         let bin = try locateDoorayBoardBinary()
         let process = Process()
-        process.executableURL = bin
-        process.arguments = arguments
+        // Even if parsing accepts a bad command, block live IPC, network access, and file writes.
+        let profile = "(version 1) (allow default) (deny mach-lookup) (deny network*) (deny file-write*)"
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+        process.arguments = ["-p", profile, bin.path] + arguments
 
         let outPipe = Pipe()
         let errPipe = Pipe()
         process.standardOutput = outPipe
         process.standardError = errPipe
 
-        try process.run()
-        process.waitUntilExit()
+        try withTempDirectory { home in
+            var environment = ProcessInfo.processInfo.environment
+            environment["HOME"] = home.path
+            environment["CFFIXED_USER_HOME"] = home.path
+            process.environment = environment
+            process.currentDirectoryURL = home
+            try process.run()
+            process.waitUntilExit()
+        }
 
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         return (
             process.terminationStatus,
-            String(decoding: outData, as: UTF8.self),
-            String(decoding: errData, as: UTF8.self)
+            String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self),
+            String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         )
     }
 
-    @Test("CLI supports --version, --help, -psn_* ignore, --status, and rejects unknown or incomplete flags with exit code 2")
+    @Test("CLI supports help, version and status, and rejects invalid or conflicting options with exit code 2")
     func cliFlagsAndExitCodes() throws {
         let ver = try Self.runCLI(arguments: ["--version"])
         #expect(ver.status == 0)
@@ -92,12 +99,42 @@ struct CLIAndLockIntegrationTests {
         #expect(dryRun.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "DRY-RUN remote=[] clear=false simulateRead=none sendTest=true")
         #expect(dryRun.stderr.isEmpty)
 
+        let conflictingReads = try Self.runCLI(arguments: ["--simulate-read-all", "--simulate-read-channel", "demo"])
+        #expect(conflictingReads.status == 2)
+        #expect(conflictingReads.stdout.isEmpty)
+        #expect(conflictingReads.stderr == "Error: --simulate-read-all and --simulate-read-channel cannot be used together.\n")
+
+        let modes = [["--dry-run"], ["--status", "--json"], ["--probe-enrich", "demo"], ["--display", "Demo"]]
+        for (index, mode) in modes.enumerated() {
+            for otherMode in modes.dropFirst(index + 1) {
+                let arguments = mode + otherMode
+                let conflict = try Self.runCLI(arguments: arguments)
+                #expect(conflict.status == 2, "Options: \(arguments)")
+                let hasNoOutput = conflict.stdout.isEmpty
+                #expect(hasNoOutput, "Options: \(arguments)")
+                #expect(conflict.stderr == "Error: --status, --probe-enrich, --display and remote actions are mutually exclusive.\n",
+                        "Options: \(arguments)")
+            }
+        }
+
+        let conflictingRemoteAction = try Self.runCLI(arguments: ["--display", "Demo", "--pause"])
+        #expect(conflictingRemoteAction.status == 2)
+        #expect(conflictingRemoteAction.stdout.isEmpty)
+        #expect(conflictingRemoteAction.stderr == "Error: --status, --probe-enrich, --display and remote actions are mutually exclusive.\n")
+
+        let combinedRemoteActions = try Self.runCLI(arguments: ["--pause", "--hide", "--dry-run"])
+        #expect(combinedRemoteActions.status == 0)
+        #expect(combinedRemoteActions.stdout == "DRY-RUN remote=[\"pause\", \"hide\"] clear=false simulateRead=none sendTest=false\n")
+        #expect(combinedRemoteActions.stderr.isEmpty)
+
         let status = try Self.runCLI(arguments: ["--status"])
         #expect(status.status == 0)
-        #expect(status.stdout.contains("displayStyle:"))
-        #expect(status.stdout.contains("targetDisplay:"))
-        #expect(status.stdout.contains("usernotedReadOnly:"))
-        #expect(!status.stdout.contains("SESSION="))
+        for field in ["displayStyle:", "targetDisplay:", "usernotedReadOnly:"] {
+            let hasField = status.stdout.contains(field)
+            #expect(hasField, "Missing field \(field)")
+        }
+        let hasSessionValue = status.stdout.contains("SESSION=")
+        #expect(!hasSessionValue)
     }
 
     @Test("Single-instance POSIX lock enforces 0o600 permissions, contention exclusion, and O_NOFOLLOW symlink rejection")

@@ -217,14 +217,13 @@ struct DoorayBoardMain {
             remoteCommands.append("privacy:\(privacy.rawValue)")
         }
         let hasSimulateRead = cli.simulateReadAll || cli.simulateReadChannel != nil
-        let hasAnyRemoteAction = !remoteCommands.isEmpty || cli.clear || hasSimulateRead || cli.sendTest
 
         if cli.dryRun {
             print("DRY-RUN remote=\(remoteCommands) clear=\(cli.clear) simulateRead=\(cli.simulateReadAll ? "all" : (cli.simulateReadChannel ?? "none")) sendTest=\(cli.sendTest)")
             exit(0)
         }
 
-        if hasAnyRemoteAction {
+        if cli.hasRemoteAction {
             for cmd in remoteCommands {
                 DistributedNotificationCenter.default().postNotificationName(
                     Notification.Name(AppConstants.remoteControlNotificationName),

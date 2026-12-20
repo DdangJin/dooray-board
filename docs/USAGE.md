@@ -210,6 +210,10 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 
 실행 중인 데몬 인스턴스를 원격 제어하거나, 상태 진단·테스트 알림·첨부 연동을 점검할 수 있습니다.
 
+`--status [--json]`, `--probe-enrich`, `--display`, 원격 제어 중 한 가지 방식만 선택하세요.
+원격 제어 옵션끼리는 함께 쓸 수 있지만 `--simulate-read-all`과 `--simulate-read-channel`은 함께 쓸 수 없습니다.
+`--dry-run`은 원격 제어 전용입니다. 방식이 충돌하면 아무 작업도 하지 않고 종료 코드 2를 반환합니다.
+
 > [!NOTE]
 > `--status` 및 `--status --json` 출력은 `vipRoomsCount`, `privacyMode`, `temporaryMutedRooms`, `hotKeysEnabled`, `summarizerDetail`, `wapiHost`, `sessionCookie` 등의 상태만 보고하며 **쿠키 값·메시지 본문·내부 도메인은 절대 출력하지 않습니다.**
 

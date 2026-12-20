@@ -33,6 +33,11 @@ public struct CLIOptions: Equatable, Sendable {
     public var simulateReadAll = false
     public var probeEnrichChannel: String?
 
+    var hasRemoteAction: Bool {
+        pause || resume || hide || show || privacyAction != nil || clear
+            || simulateReadAll || simulateReadChannel != nil || sendTest
+    }
+
     public init() {}
 }
 
@@ -224,6 +229,16 @@ public enum CLIParser {
             || opts.attachmentLink != nil
         if hasTestPayloadFlag && !opts.sendTest {
             return .failure(.invalidCombination(message: "--title/--subtitle/--body/--channel-id/--attachment-* require --send-test."))
+        }
+        if opts.simulateReadAll && opts.simulateReadChannel != nil {
+            return .failure(.invalidCombination(message: "--simulate-read-all and --simulate-read-channel cannot be used together."))
+        }
+        let modeCount = (opts.showStatus ? 1 : 0)
+            + (opts.probeEnrichChannel != nil ? 1 : 0)
+            + (opts.display != nil ? 1 : 0)
+            + (opts.hasRemoteAction || opts.dryRun ? 1 : 0)
+        if modeCount > 1 {
+            return .failure(.invalidCombination(message: "--status, --probe-enrich, --display and remote actions are mutually exclusive."))
         }
         return .success(opts)
     }
