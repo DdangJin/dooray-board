@@ -660,7 +660,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             sv.reflectScrolledClipView(sv.contentView)
             savedScrollY = targetY
         }
-        cardViewsById[targetId]?.triggerBorderPulse()
+        if !isDisplaySleeping {
+            cardViewsById[targetId]?.triggerBorderPulse()
+        }
     }
 
     public func updateWatcherStatus(_ status: WatcherStatus) {
@@ -1751,6 +1753,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 }
                 let previousFrame = existing.frame
                 let shouldAnimateOriginMove = wasSameSuperview
+                    && !isDisplaySleeping
                     && previousFrame.origin != item.rect.origin
                     && previousFrame.size == item.rect.size
                     && !MotionPolicy.shouldReduceMotion(input: motionInputProvider())
@@ -1791,12 +1794,15 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                     isDense: item.isDense,
                     onToggleExpand: toggleExpandHandler
                 )
+                if isDisplaySleeping {
+                    cardView.setAnimationsPaused(true)
+                }
                 cardViewsById[cardId] = cardView
                 container.addSubview(cardView)
             }
 
             orderedViews.append(cardView)
-            if isTarget {
+            if isTarget && !isDisplaySleeping {
                 animateCardEntrance(cardView)
                 if pulseHighPriority {
                     cardView.triggerBorderPulse()

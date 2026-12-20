@@ -815,8 +815,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 self.onDismissRequested?(self)
             }
             created.onCopy = { [weak self] in
-                guard let self, !self.isClosing else { return }
-                self.copyNotificationPayload()
+                self?.contextCopyPayload()
             }
             created.onHoverChanged = { [weak self] hovered in
                 self?.handleHoverChanged(hovered)

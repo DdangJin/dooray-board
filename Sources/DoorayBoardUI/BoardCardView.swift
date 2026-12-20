@@ -160,15 +160,9 @@ public final class BoardCardView: AccessibleCardContainerView {
         applySwipeVisualOffset(offset, animated: false)
     }
     public func setAnimationsPaused(_ paused: Bool) {
+        guard animationsPaused != paused else { return }
         animationsPaused = paused
-        if paused { mediaViews.forEach { $0.animates = false } }
-        if paused {
-            layer?.removeAnimation(forKey: "priorityPulse")
-            summaryBadgePill?.layer?.removeAnimation(forKey: "summaryShimmer")
-        } else {
-            updateAppearance()
-            updateSummaryStripInPlace()
-        }
+        syncAnimations(motionInput: motionInputProvider())
     }
     public func toggleExpandForTesting() { toggleExpanded() }
     public func simulateSwipeForTesting(deltaX: CGFloat, deltaY: CGFloat) {
@@ -443,8 +437,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     public func triggerBorderPulse() {
-        let motionInput = motionInputProvider()
-        guard !MotionPolicy.shouldReduceMotion(input: motionInput),
+        guard !MotionPolicy.shouldReduceMotion(input: motionInputProvider()),
               let layer else { return }
         let baseWidth: CGFloat = baseBorderWidth()
         let anim = CABasicAnimation(keyPath: "borderWidth")
@@ -564,12 +557,25 @@ public final class BoardCardView: AccessibleCardContainerView {
         onSnooze?(seconds)
     }
 
+    private func allowsAnimations(motionInput: AccessibilityMotionInput) -> Bool {
+        !animationsPaused && !MotionPolicy.shouldReduceMotion(input: motionInput)
+    }
+
+    private func syncAnimations(motionInput: AccessibilityMotionInput) {
+        let allowsAnimation = allowsAnimations(motionInput: motionInput)
+        for preview in mediaViews {
+            preview.animates = allowsAnimation
+        }
+        if !allowsAnimation {
+            layer?.removeAnimation(forKey: "priorityPulse")
+        }
+        syncSummaryShimmer(allowsAnimation: allowsAnimation)
+    }
+
     private func updateAppearance() {
         let prio = card.highestPriority
         let motionInput = motionInputProvider()
-        for preview in mediaViews {
-            preview.animates = !animationsPaused && !MotionPolicy.shouldReduceMotion(input: motionInput)
-        }
+        syncAnimations(motionInput: motionInput)
         let contrastBoost: CGFloat = motionInput.increaseContrast ? 0.15 : 0
         // Eliminate idle double-blended overdraw; cardForegroundView owns background tint.
         layer?.backgroundColor = nil
@@ -889,6 +895,7 @@ public final class BoardCardView: AccessibleCardContainerView {
 
         let persistentSummaryBox = makePersistentSummaryStripView()
         updateSummaryStripInPlace()
+        syncSummaryShimmer(allowsAnimation: allowsAnimations(motionInput: motionInputProvider()))
 
         var verticalViews: [NSView] = [topRow]
         if let threadParts, !privacyModeEnabled {
@@ -1410,17 +1417,33 @@ public final class BoardCardView: AccessibleCardContainerView {
         return container
     }
 
+    private func syncSummaryShimmer(allowsAnimation: Bool) {
+        guard let layer = summaryBadgePill?.layer else { return }
+        guard allowsAnimation, !privacyModeEnabled, card.isSummarizing,
+              (card.summaryText ?? "").isEmpty else {
+            layer.removeAnimation(forKey: "summaryShimmer")
+            return
+        }
+        guard layer.animation(forKey: "summaryShimmer") == nil else { return }
+        let shimmer = CABasicAnimation(keyPath: "opacity")
+        shimmer.fromValue = 0.55
+        shimmer.toValue = 1.0
+        shimmer.duration = 0.95
+        shimmer.autoreverses = true
+        shimmer.repeatCount = .infinity
+        shimmer.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        layer.add(shimmer, forKey: "summaryShimmer")
+    }
+
     private func updateSummaryStripInPlace() {
         guard let container = summaryStripContainer,
-              let label = summaryLabel,
-              let badgePill = summaryBadgePill else {
+              let label = summaryLabel else {
             return
         }
         if privacyModeEnabled {
             container.isHidden = true
             label.stringValue = ""
             label.toolTip = nil
-            badgePill.layer?.removeAnimation(forKey: "summaryShimmer")
             return
         }
         let summary = card.summaryText
@@ -1442,7 +1465,6 @@ public final class BoardCardView: AccessibleCardContainerView {
             let tagPrefix = actionTag.map { "[\($0)] " } ?? ""
             label.toolTip = "AI 요약: \(tagPrefix)\(summary)"
             label.setAccessibilityLabel("AI 요약: \(tagPrefix)\(summary)")
-            badgePill.layer?.removeAnimation(forKey: "summaryShimmer")
         } else if card.isSummarizing {
             label.stringValue = "요약 생성 중…"
             label.font = NSFont.systemFont(ofSize: max(11.5, bodyFontSize - 2.5), weight: .medium)
@@ -1451,20 +1473,8 @@ public final class BoardCardView: AccessibleCardContainerView {
             label.usesSingleLineMode = true
             label.lineBreakMode = .byTruncatingTail
             label.setAccessibilityLabel("AI 요약 생성 중")
-            if !MotionPolicy.shouldReduceMotion(input: motionInputProvider()),
-               badgePill.layer?.animation(forKey: "summaryShimmer") == nil {
-                let shimmer = CABasicAnimation(keyPath: "opacity")
-                shimmer.fromValue = 0.55
-                shimmer.toValue = 1.0
-                shimmer.duration = 0.95
-                shimmer.autoreverses = true
-                shimmer.repeatCount = .infinity
-                shimmer.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                badgePill.layer?.add(shimmer, forKey: "summaryShimmer")
-            }
         } else {
             label.stringValue = ""
-            badgePill.layer?.removeAnimation(forKey: "summaryShimmer")
         }
 
         if let tagPill = summaryActionTagPill, let tagLabel = summaryActionTagLabel {
@@ -1502,7 +1512,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         }
         let height = min(image.size.height, isPrimary ? maxHeight : min(maxHeight, 44))
         let preview = BoardMediaPreviewView(image: image)
-        preview.animates = !animationsPaused && !MotionPolicy.shouldReduceMotion(input: motionInputProvider())
+        preview.animates = allowsAnimations(motionInput: motionInputProvider())
         mediaViews.append(preview)
         preview.translatesAutoresizingMaskIntoConstraints = false
         preview.imageScaling = .scaleProportionallyDown
@@ -1852,7 +1862,8 @@ public final class BoardCardView: AccessibleCardContainerView {
         }
         actions.append(
             NSAccessibilityCustomAction(name: "메시지 복사") { [weak self] in
-                self?.copyLatestPayload()
+                guard let self else { return false }
+                self.contextCopyPayload()
                 return true
             }
         )

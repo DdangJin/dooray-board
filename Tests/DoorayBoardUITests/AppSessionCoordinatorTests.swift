@@ -789,6 +789,30 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertFalse(logger.messages.contains { $0.contains(item.title) || $0.contains(reply.title) || $0.contains(reply.body) })
     }
 
+    func testStatusIconReportsWatcherReadFailureInsteadOfHealthyIdle() {
+        let now = Date(timeIntervalSince1970: 0)
+        let calendar = Calendar(identifier: .gregorian)
+        let settings = SettingsSnapshot(displayMode: .dedicatedBoard)
+        func icon(_ status: WatcherStatus) -> StatusIconViewState {
+            StatusIconPresenter.build(
+                settings: settings, watcherStatus: status, visibleCount: 0,
+                visibleHighPriorityCount: 0, now: now, calendar: calendar
+            )
+        }
+
+        let watching = icon(.watching(appId: 59, lastRecId: 10))
+        XCTAssertEqual(watching.tooltip, "DoorayBoard (감시 중)")
+        XCTAssertEqual(watching.symbolName, "bell")
+        let denied = icon(.permissionDenied(rc: 14))
+        XCTAssertEqual(denied.tooltip, "DoorayBoard (전체 디스크 접근 권한 필요)")
+        XCTAssertEqual(denied.badgeTint, .warning)
+
+        let failed = icon(.error("SQLite rc=11: synthetic read failure"))
+        XCTAssertTrue(failed.tooltip.contains("감시 오류"), "Actual tooltip: \(failed.tooltip)")
+        XCTAssertFalse(failed.tooltip.contains("synthetic read failure"))
+        XCTAssertEqual(failed.badgeTint, .warning)
+    }
+
     func testStatusIconPresenterMatrix() {
         let cal = FixedCalendar().calendar
         let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 10, minute: 0))!
@@ -2154,6 +2178,48 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.coordinator.handleReadSyncEvent(.allRead)
         h.coordinator.handleHotKeyAction(.undoDismissed)
         XCTAssertEqual(h.engine.visibleCount, 1)
+    }
+
+    func testQueuedMentionDoesNotPulseBoardWhileDisplaySleeps() throws {
+        for startsWithCard in [false, true] {
+            let h = makeHarness()
+            defer { h.overlay.stop() }
+
+            func receiveMention(_ recId: Int64) {
+                let item = NotificationClassifier.makeNotification(
+                    recId: recId, title: "Project room", subtitle: nil, body: "Kim: @김개발 Review \(recId)",
+                    deliveredDate: h.clock.now(), isTest: false, channelId: "7001",
+                    rule: h.settings.load().mentionRule
+                )
+                XCTAssertEqual(item.priority, .mention)
+                h.coordinator.handleWatcherEvent(.notifications([item]))
+            }
+
+            func pulse() throws -> Bool {
+                let view = try XCTUnwrap(h.overlay.boardPanelForTesting?.cardViewsForTesting.first)
+                return view.layer?.animation(forKey: "priorityPulse") != nil
+            }
+
+            if startsWithCard {
+                receiveMention(1)
+                XCTAssertTrue(try pulse(), "An awake arrival starts the pulse")
+            }
+
+            h.coordinator.handleDisplaySleeping()
+            XCTAssertTrue(h.engine.snapshot.isDisplaySleeping)
+            if startsWithCard {
+                XCTAssertFalse(try pulse(), "Sleep removes the previous pulse")
+            }
+
+            receiveMention(2)
+            XCTAssertEqual(h.engine.snapshot.cards.first?.messages.count, startsWithCard ? 2 : 1)
+            XCTAssertFalse(try pulse(), "A queued mention must not start a pulse while asleep (existing card: \(startsWithCard))")
+
+            h.coordinator.handleDisplayOrSystemWake()
+            XCTAssertFalse(h.engine.snapshot.isDisplaySleeping)
+            receiveMention(3)
+            XCTAssertTrue(try pulse(), "Fresh arrivals can pulse again after wake")
+        }
     }
 
     func testDisplaySleepDoesNotRearmMaintenanceUntilWake() {

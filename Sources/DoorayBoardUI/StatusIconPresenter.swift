@@ -110,6 +110,15 @@ public enum StatusIconPresenter {
             )
         }
 
+        if case .error = watcherStatus {
+            return StatusIconViewState(
+                symbolName: "exclamationmark.triangle",
+                countTitle: visibleCount > 0 ? " \(visibleCount)" : "",
+                tooltip: "DoorayBoard (감시 오류)",
+                badgeTint: .warning
+            )
+        }
+
         if isBoardMode && settings.isBoardHidden {
             if visibleCount > 0 {
                 return StatusIconViewState(

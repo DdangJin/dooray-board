@@ -452,6 +452,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         defer { finish?() }
         let wasVisible = boardPanel?.isVisible == true
         if let existing = boardPanel {
+            existing.setDisplaySleeping(isDisplaySleeping || snapshot.isDisplaySleeping)
             existing.applyPlacement(placement, alwaysOnTop: settings.boardWindowAlwaysOnTop)
             existing.updateSharingType(hideFromScreenSharing: settings.hideFromScreenSharing)
             existing.update(

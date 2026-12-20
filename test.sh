@@ -17,7 +17,8 @@ strip_swift_comments() {
 
 echo "1/4 Linting shell scripts..."
 scripts=(build.sh install-launchagent.sh launchagent-common.sh setup-signing-cert.sh uninstall.sh
-         test-lifecycle.sh test-lifecycle-build.sh package-dmg.sh bump-version.sh check-docs.sh test-docs.sh .githooks/commit-msg)
+         test-lifecycle.sh test-lifecycle-build.sh package-dmg.sh bump-version.sh check-docs.sh test-docs.sh
+         Tests/test-voiceover-focus.sh .githooks/commit-msg)
 for script in test.sh "${scripts[@]}"; do
     bash -n "$script"
 done
@@ -25,8 +26,9 @@ done
 echo "2/4 Building SwiftPM targets with -warnings-as-errors..."
 swift build -Xswiftc -warnings-as-errors
 
-echo "3/4 Running SwiftPM Full TDD suite (Core, Adapters, UI)..."
+echo "3/4 Running regression tests (Core, Adapters, UI, accessibility focus)..."
 swift test -Xswiftc -warnings-as-errors
+./Tests/test-voiceover-focus.sh
 
 echo "4/4 Checking static & architectural invariants..."
 if find Sources -maxdepth 1 -name '*.swift' -print -quit | grep -q .; then

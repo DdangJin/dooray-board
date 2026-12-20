@@ -1,14 +1,13 @@
 import AppKit
 import DoorayBoardUI
 
-// An accessory app with only non-key panels otherwise reports neither AXFocusedWindow
-// nor AXFocusedUIElement, even after it becomes the frontmost application.
+// Explicit banner exploration redirects accessibility focus without changing the key window.
 @MainActor
 final class DoorayBoardApplication: NSApplication {
     weak var bannerOverlay: OverlayCoordinator?
 
     private var bannerFocus: PillActionButton? {
-        guard isActive, keyWindow == nil, NSWorkspace.shared.isVoiceOverEnabled else { return nil }
+        guard isActive, NSWorkspace.shared.isVoiceOverEnabled else { return nil }
         return bannerOverlay?.bannerAccessibilityFocus
     }
 

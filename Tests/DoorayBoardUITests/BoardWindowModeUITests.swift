@@ -64,6 +64,38 @@ final class BoardWindowModeUITests: XCTestCase {
         )
     }
 
+    func testReduceMotionStopsInFlightSummaryShimmer() throws {
+        @MainActor final class MotionPreference {
+            var reduceMotion = false
+        }
+        let settings = windowSettings(target: displayA)
+        let displays = [displayA]
+        let motion = MotionPreference()
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { displays },
+            settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: motion.reduceMotion) },
+            snoozeOptionsProvider: { [] }
+        )
+        defer { coordinator.stop() }
+
+        var snapshot = boardSnapshot(cardCount: 1)
+        snapshot.cards[0].isSummarizing = true
+        coordinator.apply([.renderBoard(snapshot)])
+        let view = try XCTUnwrap(coordinator.boardPanelForTesting?.cardViewsForTesting.first)
+        XCTAssertTrue(view.hasActiveShimmerAnimationForTesting, "The pending summary should shimmer with motion allowed")
+
+        motion.reduceMotion = true
+        coordinator.refreshAppearance()
+        let reducedView = try XCTUnwrap(coordinator.boardPanelForTesting?.cardViewsForTesting.first)
+        XCTAssertFalse(reducedView.hasActiveShimmerAnimationForTesting, "Enabling Reduce Motion should stop the current summary shimmer")
+
+        motion.reduceMotion = false
+        coordinator.refreshAppearance()
+        let restoredView = try XCTUnwrap(coordinator.boardPanelForTesting?.cardViewsForTesting.first)
+        XCTAssertTrue(restoredView.hasActiveShimmerAnimationForTesting, "Disabling Reduce Motion should restore the pending summary shimmer")
+    }
+
     func testFullScreenAndWindowPlacementFrameLevelAndChrome() throws {
         var settings = SettingsSnapshot(
             displayMode: .dedicatedBoard,

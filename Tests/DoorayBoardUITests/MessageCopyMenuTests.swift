@@ -70,6 +70,13 @@ final class MessageCopyMenuTests: XCTestCase {
         return pasteboard.text
     }
 
+    private func copyUsingVoiceOver(from card: NSView, capturing pasteboard: PasteboardDouble) throws -> String? {
+        pasteboard.text = nil
+        let action = try XCTUnwrap(card.accessibilityCustomActions()?.first { $0.name == "메시지 복사" })
+        XCTAssertTrue(action.handler?() == true)
+        return pasteboard.text
+    }
+
     private func makeBoardCard(link: String?) -> BoardCardView {
         let card = ChannelCard(channelId: "77", title: "Review Room", messages: [notification(link: link)])
         return BoardCardView(
@@ -92,6 +99,9 @@ final class MessageCopyMenuTests: XCTestCase {
 
             let unlinkedCard = makeBoardCard(link: nil)
             XCTAssertEqual(try perform("메시지 복사", in: unlinkedCard.contextMenuForTesting(), capturing: pasteboard), message)
+            XCTAssertEqual(try copyUsingVoiceOver(from: unlinkedCard, capturing: pasteboard), message)
+            XCTAssertEqual(try copyUsingVoiceOver(from: linkedCard, capturing: pasteboard), message,
+                           "VoiceOver's 메시지 복사 must match the same-named menu action")
         }
     }
 
@@ -101,13 +111,19 @@ final class MessageCopyMenuTests: XCTestCase {
             let panel = BannerPanel(notification: notification(link: link))
             defer { panel.close() }
             let menu = panel.contextMenuForTesting()
-            panel.triggerCopyForTesting()
+            let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+            let toolbar = try XCTUnwrap(card.actionButtons.compactMap { $0 as? PillActionButton }
+                .first { $0.toolTip == "첨부 링크 복사" })
+            XCTAssertTrue(toolbar.accessibilityPerformPress())
             XCTAssertEqual(pasteboard.text, link, "Toolbar remains link-first")
             XCTAssertEqual(try perform("첨부 링크 복사", in: menu, capturing: pasteboard), link)
             XCTAssertEqual(try perform("메시지 복사", in: menu, capturing: pasteboard), message)
+            XCTAssertEqual(try copyUsingVoiceOver(from: card, capturing: pasteboard), message,
+                           "VoiceOver's 메시지 복사 must match the same-named menu action")
 
             panel.update(with: notification(link: nil), settings: SettingsSnapshot(displayMode: .banner))
             XCTAssertEqual(try perform("메시지 복사", in: panel.contextMenuForTesting(), capturing: pasteboard), message)
+            XCTAssertEqual(try copyUsingVoiceOver(from: card, capturing: pasteboard), message)
         }
     }
 }

@@ -184,6 +184,48 @@ final class Wave4RenderAndGlassUITests: XCTestCase {
         XCTAssertEqual(panel.attachmentTitleForTesting, "Release #42 ↗")
     }
 
+    func testEnablingReduceMotionStopsActiveBoardPriorityPulse() throws {
+        @MainActor final class MotionFlag {
+            var reduceMotion = false
+        }
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let motion = MotionFlag()
+        let settings = SettingsSnapshot(displayMode: .dedicatedBoard)
+        let board = DedicatedBoardPanel(
+            frame: NSRect(x: -5000, y: -5000, width: 920, height: 640),
+            settings: settings,
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: motion.reduceMotion) },
+            nowProvider: { now }
+        )
+        defer { board.close() }
+
+        let card = ChannelCard(channelId: "pulse", title: "배포방", messages: [
+            DoorayNotification(
+                recId: 1, title: "배포방", subtitle: nil, body: "확인 요청",
+                priority: .mention, deliveredDate: now, isTest: true, channelId: "pulse"
+            )
+        ])
+        board.update(snapshot: BoardSnapshot(cards: [card]), settings: settings)
+        let cardView = try XCTUnwrap(board.cardViewsForTesting.first)
+        board.jumpToFirstHighPriorityCard()
+        XCTAssertNotNil(cardView.layer?.animation(forKey: "priorityPulse"))
+
+        // An ordinary repaint must not interrupt an active pulse.
+        board.refreshAppearance()
+        XCTAssertNotNil(board.cardViewsForTesting.first?.layer?.animation(forKey: "priorityPulse"))
+
+        motion.reduceMotion = true
+        board.refreshAppearance()
+        let refreshedView = try XCTUnwrap(board.cardViewsForTesting.first)
+        XCTAssertNil(refreshedView.layer?.animation(forKey: "priorityPulse"))
+
+        // Verify separately that the preference already blocks new pulses.
+        refreshedView.setAnimationsPaused(true)
+        refreshedView.setAnimationsPaused(false)
+        board.jumpToFirstHighPriorityCard()
+        XCTAssertNil(refreshedView.layer?.animation(forKey: "priorityPulse"))
+    }
+
     func testQuickControlPanelSkipsNoOpUpdatesAndAvoidsNestedScrollViewOnShortScreen() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let cal = Calendar(identifier: .gregorian)
