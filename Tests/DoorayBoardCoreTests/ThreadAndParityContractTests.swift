@@ -831,6 +831,53 @@ struct ThreadAndParityContractTests {
         #expect(!roomA.isSameBannerConversation(as: roomB))
     }
 
+    @Test("Hiding a thread with a literal ellipsis does not hide its siblings")
+    func hidingLiteralEllipsisThreadKeepsSiblingsVisible() {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, filterMode: .priorityAll))
+        let now = h.clock.now()
+        let hidden = makeMsg(
+            recId: 1, title: "개발팀 | 점검…", body: "첫 답글", deliveredDate: now,
+            channelId: "300300", confirmed: true
+        )
+        _ = h.engine.showBatch([hidden], bypassFilter: false)
+        #expect(h.engine.visibleCount == 1)
+        _ = h.engine.hideChannel(title: hidden.title)
+        #expect(h.engine.visibleCount == 0)
+
+        let siblings = ["점검", "점검 결과"].enumerated().map { offset, topic in
+            makeMsg(
+                recId: Int64(offset + 2), title: "개발팀 | \(topic)", body: "다른 글타래 \(offset)",
+                deliveredDate: now.addingTimeInterval(Double(offset + 1)), channelId: String(300301 + offset),
+                confirmed: true
+            )
+        }
+        _ = h.engine.showBatch(siblings, bypassFilter: false)
+        #expect(h.engine.visibleCount == 2)
+    }
+
+    @Test("Feed and OS title cuts require evidence of the source's length limit")
+    func onlyRecognizesSupportedThreadTitleCuts() {
+        let topic = String(repeating: "가", count: 59)
+        #expect(ChannelTitleMatcher.threadTitlesMatch("개발팀 | \(topic)…", "개발팀 | \(topic) 후속"))
+        #expect(!ChannelTitleMatcher.threadTitlesMatch("개발팀 | \(topic)", "개발팀 | \(topic) 후속"))
+
+        let fullTitle = "개발팀 | " + String(repeating: "가", count: 150)
+        let osCut = String(fullTitle.prefix(128))
+        #expect(ChannelTitleMatcher.threadTitlesMatch(osCut, fullTitle))
+        #expect(ChannelTitleMatcher.threadTitlesMatch("[DEMO] \(osCut)", fullTitle))
+        #expect(!ChannelTitleMatcher.threadTitlesMatch(String(fullTitle.prefix(127)), fullTitle))
+        #expect(!ChannelTitleMatcher.threadTitlesMatch(String(fullTitle.prefix(129)), fullTitle))
+    }
+
+    @Test("The OS notification parser preserves the contents of fenced JSON")
+    func osNotificationPreservesFencedJSONContent() {
+        let json = #"{"type":0,"text":"[@팀](dooray://123/members/45)"}"#
+        let parsed = MessageParser.parse(body: "예시: ```json\n{\n  \"text\": \(json)\n}\n```\n[@팀](dooray://123/members/45)")
+        #expect(parsed.sender == "예시")
+        #expect(parsed.cleanBody == "{\n  \"text\": \(json)\n}\n@팀")
+        #expect(MessageParser.parse(body: "예시: [@팀](dooray://123/members/45)").cleanBody == "@팀")
+    }
+
     @Test("Thread banner resolves the thread channelId from the `$`-collapsed log title, so click opens the thread and thread read dismisses it")
     func osThreadBannerResolvesThreadChannelId() {
         let h = makeHarness(

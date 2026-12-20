@@ -113,48 +113,73 @@ public enum MessageParser {
     }
 
     private static func parse(body: String, extractLeadingSender: Bool) -> (sender: String?, cleanBody: String) {
-        let normalizedBody = DoorayTextNormalizer.normalizeMentions(body)
-        let rawLines = normalizedBody
+        let rawLines = body
             .replacingOccurrences(of: "\r\n", with: "\n")
             .components(separatedBy: "\n")
+        return cleanLines(rawLines, extractLeadingSender: extractLeadingSender, keepFences: false,
+                          normalizeProse: DoorayTextNormalizer.normalizeMentions)
+    }
 
+    /// Server log entries keep delimiters until they are turned into notifications. This keeps
+    /// literal code from being normalized as prose when the display body is generated.
+    package static func prepareServerLogText(_ body: String, normalizeMentions: (String) -> String) -> String {
+        let rawLines = body.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        return cleanLines(rawLines, extractLeadingSender: false, keepFences: true) {
+            normalizeMentions($0).replacingOccurrences(of: "\t", with: " ")
+        }.cleanBody
+    }
+
+    private static func cleanLines(
+        _ rawLines: [String], extractLeadingSender: Bool, keepFences: Bool, normalizeProse: (String) -> String
+    ) -> (sender: String?, cleanBody: String) {
         var sender: String?
         var bodyLines: [String] = []
-        var firstLineRemainder: String?
+        var codeStart: Int?
+        var hasCode = false
+        var pendingBlank = false
+
+        func finishCode(at start: Int) {
+            if keepFences || hasCode {
+                pendingBlank = false
+            } else {
+                bodyLines.removeSubrange(start...)
+            }
+            codeStart = nil
+        }
 
         for (index, rawLine) in rawLines.enumerated() {
             var line = rawLine
             if extractLeadingSender, index == 0, let extracted = extractSenderPrefix(from: line) {
                 sender = extracted.sender
                 line = extracted.remainder
-                firstLineRemainder = extracted.remainder
             }
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            // Strip markdown code fence lines such as ``` or ```json (but keep inline code like ```SELECT *```)
-            if trimmed.hasPrefix("```") {
-                let afterTicks = trimmed.dropFirst(3)
-                if !afterTicks.contains("`") {
-                    continue
+            if let start = codeStart {
+                if trimmed == "```" {
+                    if keepFences { bodyLines.append(trimmed) }
+                    finishCode(at: start)
+                } else {
+                    bodyLines.append(line)
+                    hasCode = hasCode || !trimmed.isEmpty
                 }
-            }
-            if trimmed.isEmpty {
-                if let last = bodyLines.last, !last.isEmpty {
-                    bodyLines.append("")
-                }
+            } else if trimmed.hasPrefix("```"), !trimmed.dropFirst(3).contains("`") {
+                codeStart = bodyLines.count
+                if pendingBlank { bodyLines.append("") }
+                if keepFences { bodyLines.append(trimmed) }
+                hasCode = false
             } else {
-                bodyLines.append(line.trimmingCharacters(in: .whitespacesAndNewlines))
+                let prose = normalizeProse(line).trimmingCharacters(in: .whitespacesAndNewlines)
+                if prose.isEmpty {
+                    pendingBlank = !bodyLines.isEmpty
+                } else {
+                    if pendingBlank { bodyLines.append("") }
+                    bodyLines.append(prose)
+                    pendingBlank = false
+                }
             }
         }
-
-        while bodyLines.first?.isEmpty == true { bodyLines.removeFirst() }
-        while bodyLines.last?.isEmpty == true { bodyLines.removeLast() }
-
-        let cleaned = bodyLines.joined(separator: "\n")
-        if let sender {
-            let trimmedFallback = firstLineRemainder?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return (sender, cleaned.isEmpty ? trimmedFallback : cleaned)
-        }
-        return (nil, cleaned.isEmpty ? normalizedBody.trimmingCharacters(in: .whitespacesAndNewlines) : cleaned)
+        if let start = codeStart { finishCode(at: start) }
+        return (sender, bodyLines.joined(separator: "\n"))
     }
 
     private static func extractSenderPrefix(from firstLine: String) -> (sender: String, remainder: String)? {
@@ -1000,16 +1025,19 @@ public enum ChannelTitleMatcher {
     }
 
     private static func threadTopicsMatch(_ lhs: String, in lhsTitle: String, _ rhs: String, in rhsTitle: String) -> Bool {
-        let topicA = comparisonKey(strippingFeedTruncationMarker(lhs))
-        let topicB = comparisonKey(strippingFeedTruncationMarker(rhs))
+        let feedA = feedSnippetPrefix(lhs)
+        let feedB = feedSnippetPrefix(rhs)
+        let topicA = comparisonKey(feedA ?? lhs)
+        let topicB = comparisonKey(feedB ?? rhs)
         if topicA == topicB { return true }
         let aIsShorter = topicA.count <= topicB.count
         let (shortTopic, longTopic) = aIsShorter ? (topicA, topicB) : (topicB, topicA)
         let shortRawTitle = aIsShorter ? lhsTitle : rhsTitle
         // A complete topic that prefixes a sibling is distinct; require evidence of truncation.
-        let isFeedSnippet = (aIsShorter ? lhs : rhs).hasSuffix(threadFeedTruncationMarker)
-        let isOSCut = shortRawTitle.utf16.count >= osTruncatedTitleUTF16Length
-            && shortTopic.count >= minOSTruncatedTopicLength
+        let isFeedSnippet = (aIsShorter ? feedA : feedB) != nil
+        let isOSCut = shortTopic.count >= minOSTruncatedTopicLength
+            && (shortRawTitle.utf16.count == osTruncatedTitleUTF16Length
+                || stripTenantInfo(from: shortRawTitle).stripped.utf16.count == osTruncatedTitleUTF16Length)
         return !shortTopic.isEmpty && (isFeedSnippet || isOSCut) && longTopic.hasPrefix(shortTopic)
     }
 
@@ -1025,16 +1053,19 @@ public enum ChannelTitleMatcher {
     /// Appended to a cut feed snippet so a complete topic of the same length is never mistaken for a cut one.
     public static let threadFeedTruncationMarker = "…"
 
-    private static func strippingFeedTruncationMarker(_ topic: String) -> String {
-        guard topic.hasSuffix(threadFeedTruncationMarker) else { return topic }
-        return String(topic.dropLast(threadFeedTruncationMarker.count)).trimmingCharacters(in: .whitespaces)
+    private static func feedSnippetPrefix(_ topic: String) -> String? {
+        guard topic.hasSuffix(threadFeedTruncationMarker) else { return nil }
+        let prefix = topic.dropLast(threadFeedTruncationMarker.count).trimmingCharacters(in: .whitespaces)
+        // The feed collapses whitespace before cutting and may trim one space from the end of the cut.
+        guard (threadFeedTopicSnippetLength - 1...threadFeedTopicSnippetLength).contains(prefix.count) else { return nil }
+        return prefix
     }
 
     public static func collapseWhitespace(_ text: String) -> String {
         text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
     }
 
-    private static let osTruncatedTitleUTF16Length = 120
+    private static let osTruncatedTitleUTF16Length = 128
     private static let minOSTruncatedTopicLength = 10
 
     public static func titlesMatch(_ lhs: String, _ rhs: String) -> Bool {

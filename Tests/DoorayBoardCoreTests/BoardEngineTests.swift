@@ -486,6 +486,28 @@ struct BoardEngineTests {
         }
     }
 
+    @Test(arguments: [
+        (#"{"type":0,"text":"```swift\n```"}"#, ""),
+        (#"{"type":0,"text":"```swift\n \n```"}"#, ""),
+        (#"{"type":0,"text":"```swift\nlet x = 1\n```"}"#, "let x = 1"),
+        (#"{"type":0,"text":"```SELECT *```"}"#, "```SELECT *```"),
+    ])
+    func confirmedFencesSeparateDisplayBodyFromTransport(envelope: String, display: String) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let identity = ThreadIdentity(channelId: "123", parentRoom: "개발", topic: "공유")
+        let raw = "예시: " + envelope
+        let notification = makeNotif(recId: 47, title: "개발 | 공유", body: raw,
+                                     deliveredDate: h.clock.now(), channelId: identity.channelId)
+        h.engine.show(notification)
+        let unconfirmed = try #require(h.engine.snapshot.cards.first?.messages.first)
+        #expect(unconfirmed.cleanBody == envelope)
+
+        h.engine.confirmThreads([identity])
+        let confirmed = try #require(h.engine.snapshot.cards.first?.messages.first)
+        #expect(confirmed.body == raw)
+        #expect(confirmed.cleanBody == display)
+    }
+
     @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [true, false])
     func wrappedDelivery(mode: DisplayMode, osFirst: Bool) {
         let thread = ThreadIdentity(channelId: "123", parentRoom: "개발", topic: "공유")

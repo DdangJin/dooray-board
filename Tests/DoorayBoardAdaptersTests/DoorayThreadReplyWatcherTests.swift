@@ -168,7 +168,7 @@ struct DoorayThreadReplyWatcherTests {
             id: "m2", channelId: threadId, seq: 2, type: 0, senderId: "2002", senderName: nil,
             sentAt: now, text: "검토: 완료", isBotMessage: false, attachment: nil
         )
-        wrapped.originalEnvelope = wrappedBody
+        wrapped.rawText = wrappedBody
         let plain = DoorayChannelLogEntry(
             id: "m3", channelId: threadId, seq: 3, type: 0, senderId: "2002", senderName: nil,
             sentAt: now, text: "테스트: 완료", isBotMessage: false, attachment: nil

@@ -1165,7 +1165,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             thread: identity,
             channelLogId: entry.channelLogId,
             channelSeq: entry.seq,
-            originalBody: entry.originalEnvelope
+            originalBody: entry.rawText
         )
     }
 

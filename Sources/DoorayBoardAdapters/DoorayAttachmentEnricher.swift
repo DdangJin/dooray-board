@@ -15,7 +15,7 @@ public struct DoorayChannelLogEntry: Equatable, Sendable {
     public let text: String
     public let isBotMessage: Bool
     public let mentionedMemberIds: Set<String>
-    var originalEnvelope: String?
+    var rawText: String?
     public let attachment: NotificationAttachment?
     public let fileName: String?
     public let isImageFile: Bool
@@ -1507,7 +1507,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             envelopeAnomalies.record(issue, source: "server", logType: logType, logger: logger)
         }
         let messageText = envelope.text ?? rawText
-        let text = isEvent ? "" : (type == 5 ? "[스티커]" : (cleanAttachmentText(messageText) ?? ""))
+        let text = isEvent ? "" : (type == 5 ? "[스티커]" : MessageParser.prepareServerLogText(
+            messageText ?? "", normalizeMentions: mentionNormalizer
+        ))
         let embeddedID = log["id"] as? String
         let channelLogId = embeddedID?.isEmpty == false ? embeddedID : referencedLogId
         let id = channelLogId ?? "\(fallbackChannelId):\(seq)"
@@ -1535,7 +1537,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             channelLogId: channelLogId,
             mentionedMemberIds: isEvent ? [] : Self.mentionedMembers(in: messageText)
         )
-        if case .decoded = envelope { entry.originalEnvelope = rawText }
+        if !isEvent { entry.rawText = rawText }
         return entry
     }
 
