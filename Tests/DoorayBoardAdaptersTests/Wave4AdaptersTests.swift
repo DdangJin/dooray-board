@@ -223,6 +223,72 @@ struct Wave4AdaptersTests {
         }
     }
 
+    @Test("Reverting to a cancelled active summary enqueues fresh inference")
+    func summarizerRequeuesCancelledFingerprint() async throws {
+        let (starts, start) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+        let (outcomes, completed) = AsyncStream<(String, CardSummaryOutcome)>.makeStream()
+        let onCancellation = LockedBox<(@Sendable () -> Void)?>(nil)
+        let calls = LockedBox(0)
+        let freshResult = CardSummaryResult(text: "승인 요청")
+        let summarizer = AppleIntelligenceSummarizer(
+            availabilityOverride: .available,
+            structuredInferencer: { request, _ in
+                let call = calls.withLock { value in
+                    value += 1
+                    return value
+                }
+                if call == 1 {
+                    await withTaskCancellationHandler {
+                        await withCheckedContinuation { continuation in start.yield(continuation) }
+                    } onCancel: {
+                        // Submit while cancellation is still propagating, before active work can retire.
+                        let revert = onCancellation.withLock { action in
+                            defer { action = nil }
+                            return action
+                        }
+                        revert?()
+                    }
+                    return CardSummaryResult(text: "이전 결과")
+                }
+                return request.fingerprint == "approval" ? freshResult : CardSummaryResult(text: "취소 요청")
+            }
+        )
+        let message = DoorayNotification(
+            recId: 1, title: "개발팀", subtitle: nil, body: "승인 요청", deliveredDate: Date(), isTest: false
+        )
+        let approval = ChannelCard(channelId: nil, title: message.title, messages: [message])
+        var cancellation = approval
+        cancellation.messages[0].cleanBody = "취소 요청"
+
+        summarizer.summarizeWithOutcome(card: approval, fingerprint: "approval") { _, _, outcome in
+            completed.yield(("original", outcome))
+        }
+        var started = starts.makeAsyncIterator()
+        let release = try #require(await started.next())
+        defer { release.resume() }
+        onCancellation.withLock { action in
+            action = {
+                summarizer.summarizeWithOutcome(card: approval, fingerprint: "approval") { _, _, outcome in
+                    completed.yield(("reverted", outcome))
+                }
+            }
+        }
+        summarizer.summarizeWithOutcome(card: cancellation, fingerprint: "cancellation") { _, _, outcome in
+            completed.yield(("superseded", outcome))
+        }
+
+        var outcomeIterator = outcomes.makeAsyncIterator()
+        var observed: [String: CardSummaryOutcome] = [:]
+        for _ in 0..<3 {
+            let (name, outcome) = try #require(await outcomeIterator.next())
+            observed[name] = outcome
+        }
+        #expect(observed["original"] == .transientSkip)
+        #expect(observed["superseded"] == .transientSkip)
+        #expect(observed["reverted"] == .success(freshResult))
+        #expect(calls.value == 2)
+    }
+
     @Test("Only work started after memory pressure can replenish standby", arguments: [false, true])
     func summarizerDoesNotRewarmAfterMemoryPressure(critical: Bool) async throws {
         let (starts, start) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()

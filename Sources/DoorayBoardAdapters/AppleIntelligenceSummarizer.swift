@@ -369,7 +369,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         var taskToCancel: Task<Void, Never>?
 
         lock.lock()
-        if let active = activeWork, active.cardId == cardId {
+        if let active = activeWork, active.cardId == cardId, !active.cancelled {
             if active.fingerprint == fingerprint {
                 activeWork?.completions.append(completion)
                 lock.unlock()
