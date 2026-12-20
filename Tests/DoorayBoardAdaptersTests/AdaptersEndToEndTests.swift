@@ -1,3 +1,4 @@
+import Darwin
 import DoorayBoardAdapters
 import DoorayBoardCore
 import Foundation
@@ -5,6 +6,65 @@ import Testing
 
 @Suite("Adapters + BoardEngine End-to-End Integration")
 struct AdaptersEndToEndTests {
+    @Test func replacementDatabaseCanReuseVisibleNotificationRowID() throws {
+        try withTempDirectory { dir in
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let engine = BoardEngine(
+                clock: clock,
+                calendar: FakeCalendar(),
+                settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(displayMode: .dedicatedBoard)),
+                scheduler: scheduler
+            )
+            let db = dir.appendingPathComponent("db").path
+            let replacement = dir.appendingPathComponent("db.next").path
+            let watcher = UserNotedWatcher(dbDirPath: dir.path, clock: clock, scheduler: scheduler, callbackQueue: nil)
+            let emitted = LockedArray<DoorayNotification>()
+            watcher.onEvent = { event in
+                if case .notifications(let items) = event {
+                    emitted.append(contentsOf: items)
+                    _ = engine.showBatch(items)
+                }
+            }
+
+            func createDatabase(_ path: String) {
+                withTempSQLiteDB(at: path) { conn in
+                    execSQLite(conn, "CREATE TABLE app (app_id INTEGER PRIMARY KEY, identifier TEXT);")
+                    execSQLite(conn, "CREATE TABLE record (rec_id INTEGER PRIMARY KEY, app_id INTEGER, delivered_date REAL, data BLOB);")
+                    execSQLite(conn, "INSERT INTO app VALUES (1, 'com.dooray.messenger');")
+                }
+            }
+
+            func insertRow3(_ path: String, room: String, body: String) {
+                withTempSQLiteDB(at: path) { conn in
+                    insertTestRecord(conn, recId: 3, appId: 1, deliveredDate: clock.now(), data: makeNotifPlist(title: room, subtitle: "", body: body))
+                }
+            }
+
+            createDatabase(db)
+            watcher.pollOnceForTesting(force: true)
+            insertRow3(db, room: "기존 대화방", body: "김개발: 기존 메시지")
+            watcher.pollOnceForTesting(force: true)
+            try #require(engine.snapshot.cards.map(\.title) == ["기존 대화방"])
+            clock.advance(by: 30)
+
+            createDatabase(replacement)
+            insertRow3(replacement, room: "새 대화방", body: "박개발: 다른 메시지")
+            for suffix in ["-wal", "-shm"] where FileManager.default.fileExists(atPath: db + suffix) {
+                try FileManager.default.removeItem(atPath: db + suffix)
+            }
+            try #require(rename(replacement, db) == 0)
+            watcher.pollOnceForTesting(force: true)
+            watcher.pollOnceForTesting(force: true)
+
+            let notifications = emitted.elements
+            #expect(notifications.map(\.recId) == [3, 3])
+            #expect(notifications.map(\.title) == ["기존 대화방", "새 대화방"])
+            #expect(Set(notifications.map(\.id)).count == 2)
+            #expect(engine.snapshot.cards.map(\.title).sorted() == ["기존 대화방", "새 대화방"].sorted())
+        }
+    }
+
     @Test("DoorayLogWatcher channel backfill + DoorayAttachmentEnricher StubURLProtocol + BoardEngine promotion & read-sync")
     func endToEndBackfillEnrichAndReadSync() async throws {
         try await withTempDirectoryAsync { dir in

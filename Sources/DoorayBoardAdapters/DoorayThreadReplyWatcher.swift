@@ -492,7 +492,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         watchQueue.async { [weak self] in
             guard let self, self.isRunning, !notification.isTest, notification.recId > 0,
                   !self.recentOSNotifications.contains(where: {
-                      $0.id == notification.id || $0.recId == notification.recId
+                      $0.hasSameLocalDelivery(as: notification)
                   }) else { return }
             let hasBody = !notification.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             guard hasBody || notification.channelLogId != nil || notification.channelSeq != nil else { return }

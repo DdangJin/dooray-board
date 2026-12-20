@@ -402,7 +402,7 @@ public final class AppSessionCoordinator {
                         item.channelId = doorayLogWatcher.lookupChannelId(forTitle: item.title)
                     }
                     // A server-first delivery has already consumed this OS sample.
-                    if item.recId > 0, let merged = recent.first(where: { $0.recId == item.recId }) {
+                    if item.recId > 0, let merged = recent.first(where: { $0.hasSameOSRecord(as: item) }) {
                         item.channelSeq = merged.channelSeq
                         item.channelLogId = merged.channelLogId
                     }
@@ -690,7 +690,7 @@ public final class AppSessionCoordinator {
     private var watcherFallbackCandidates: [DoorayNotification] {
         var items = watcher.recentNotifications
         if let latest = watcher.latestNotification,
-           !items.contains(where: { $0.id == latest.id || (latest.recId > 0 && $0.recId == latest.recId) }) {
+           !items.contains(where: { $0.hasSameLocalDelivery(as: latest) }) {
             items.insert(latest, at: 0)
         }
         if let threadItems = threadReplyWatcher?.recentNotifications {

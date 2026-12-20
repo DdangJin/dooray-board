@@ -65,6 +65,8 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
     private var lastSignature: FileSignature?
     private var isUsingKqueueMode = false
     private var lastDbInode: UInt64 = 0
+    private var osDatabaseEpoch = UUID()
+    private let unhealthyRetryInterval: TimeInterval = 3
     private var lastRetryDate: Date = .distantPast
     private var isRunning = false
     private var isDisplaySleeping = false
@@ -209,6 +211,10 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             guard let self, self.isDisplaySleeping != sleeping else { return }
             self.isDisplaySleeping = sleeping
             guard self.isRunning else { return }
+            if !sleeping && self.currentStatus.isPermissionDenied {
+                // The immediate wake check below starts the next permission retry interval.
+                self.lastRetryDate = self.clock.now()
+            }
             self.schedulePollTimerLocked()
             if !sleeping {
                 self.checkNow(force: false)
@@ -249,7 +255,11 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         case .error:
             logger?.log("watcher", "status", level: .error, fields: ["state": "error"])
         }
-        if isRunning && oldValue.isHealthy != newValue.isHealthy {
+        let permissionChanged = oldValue.isPermissionDenied != newValue.isPermissionDenied
+        if permissionChanged && newValue.isPermissionDenied {
+            lastRetryDate = clock.now()
+        }
+        if isRunning && (oldValue.isHealthy != newValue.isHealthy || (permissionChanged && !isDisplaySleeping)) {
             schedulePollTimerLocked()
         }
         emit(.statusChanged(newValue))
@@ -272,10 +282,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
     private func handleDirectoryEvent() {
         guard isRunning else { return }
         if !currentStatus.isHealthy {
-            let now = clock.now()
-            guard now.timeIntervalSince(lastRetryDate) >= 3.0 else { return }
-            lastRetryDate = now
-            checkNow(force: true)
+            retryUnhealthyIfDueLocked()
             return
         }
         if kqueueDebounceWorkItem != nil {
@@ -295,18 +302,13 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         pollToken = nil
         guard isRunning else { return }
         let walExists = StatSnapshot.capture(path: walPath).exists
-        let hasKqueue = currentStatus.isHealthy && dirMonitor.isWatching && (walMonitor.isWatching || !walExists)
+        let status = currentStatus
+        let hasKqueue = status.isHealthy && dirMonitor.isWatching && (walMonitor.isWatching || !walExists)
         isUsingKqueueMode = hasKqueue
         if isDisplaySleeping && hasKqueue {
             return
         }
-        let interval: TimeInterval
-        if hasKqueue {
-            interval = isLowPowerMode ? 30.0 : 15.0
-        } else {
-            interval = isDisplaySleeping ? 6.0 : (isLowPowerMode ? 4.0 : 2.0)
-        }
-        pollToken = scheduler.scheduleRepeating(interval: interval) { [weak self] in
+        let tick: @Sendable () -> Void = { [weak self] in
             guard let self else { return }
             if DispatchQueue.getSpecific(key: self.watchQueueKey) == true {
                 self.timerTick()
@@ -316,20 +318,36 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
                 }
             }
         }
+        if !isDisplaySleeping && status.isPermissionDenied {
+            // Retry at the permission deadline rather than at the next polling tick.
+            let remaining = unhealthyRetryInterval - clock.now().timeIntervalSince(lastRetryDate)
+            pollToken = scheduler.scheduleOnce(after: max(0, remaining), action: tick)
+        } else {
+            let interval = hasKqueue
+                ? (isLowPowerMode ? 30.0 : 15.0)
+                : (isDisplaySleeping ? 6.0 : (isLowPowerMode ? 4.0 : 2.0))
+            pollToken = scheduler.scheduleRepeating(interval: interval, action: tick)
+        }
     }
 
     private func timerTick() {
         guard isRunning else { return }
         if !currentStatus.isHealthy {
-            let now = clock.now()
-            if now.timeIntervalSince(lastRetryDate) >= 3.0 {
-                lastRetryDate = now
-                checkNow(force: true)
+            retryUnhealthyIfDueLocked()
+            if !isDisplaySleeping && currentStatus.isPermissionDenied {
+                schedulePollTimerLocked()
             }
             return
         }
         refreshKqueueMonitorsAndTimerIfNeededLocked()
         checkNow(force: false)
+    }
+
+    private func retryUnhealthyIfDueLocked() {
+        let now = clock.now()
+        guard now.timeIntervalSince(lastRetryDate) >= unhealthyRetryInterval else { return }
+        lastRetryDate = now
+        checkNow(force: true)
     }
 
     private func refreshKqueueMonitorsAndTimerIfNeededLocked() {
@@ -402,6 +420,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         }
         lastDbInode = sig.db.inode
         if inodeChanged || (appId != nil && appId != resolvedAppId) {
+            osDatabaseEpoch = UUID()
             initialized = false
             shouldEmitOnFirstInit = true
             lastSeenRecId = 0
@@ -566,7 +585,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         statusLock.lock()
         for item in newItems {
             _recentNotifications.removeAll { existing in
-                existing.id == item.id || (item.recId > 0 && existing.recId == item.recId)
+                existing.hasSameLocalDelivery(as: item)
             }
             _recentNotifications.insert(item, at: 0)
         }
@@ -623,7 +642,8 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             if stepRC == SQLITE_ROW {
                 let recId = sqlite3_column_int64(stmt, 0)
                 highestRecId = max(highestRecId, recId)
-                if let item = parseNotificationRow(stmt: stmt) {
+                if var item = parseNotificationRow(stmt: stmt) {
+                    item.osDatabaseEpoch = osDatabaseEpoch
                     results.append(item)
                 }
             } else if stepRC == SQLITE_DONE {

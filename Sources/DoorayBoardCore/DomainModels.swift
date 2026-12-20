@@ -192,6 +192,8 @@ public struct ThreadIdentity: Equatable, Sendable {
 public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public let id: UUID
     public private(set) var recId: Int64
+    // SQLite row IDs only identify a delivery within a single database registration.
+    package var osDatabaseEpoch: UUID?
     public let title: String
     public private(set) var subtitle: String?
 
@@ -297,6 +299,7 @@ extension DoorayNotification {
         var result = self
         if recId == 0 && other.recId > 0 {
             result.recId = other.recId
+            result.osDatabaseEpoch = other.osDatabaseEpoch
             result.sourceBody = other.sourceBody
         }
         // Server text includes filenames and canonical sticker labels. A repeated OS delivery
@@ -360,6 +363,14 @@ extension DoorayNotification {
         return ChannelTitleMatcher.titlesMatch(self.title, title)
     }
 
+    package func hasSameOSRecord(as other: DoorayNotification) -> Bool {
+        isTest == other.isTest && recId > 0 && recId == other.recId && osDatabaseEpoch == other.osDatabaseEpoch
+    }
+
+    package func hasSameLocalDelivery(as other: DoorayNotification) -> Bool {
+        isTest == other.isTest && (id == other.id || hasSameOSRecord(as: other))
+    }
+
     public func hasSameDeliveryIdentity(as other: DoorayNotification) -> Bool {
         deliveryIdentity(as: other) == true
     }
@@ -367,7 +378,7 @@ extension DoorayNotification {
     /// Only missing evidence (nil), never a conflict, permits OS-to-server fallback.
     private func deliveryIdentity(as other: DoorayNotification) -> Bool? {
         guard isTest == other.isTest else { return false }
-        if id == other.id || (recId > 0 && recId == other.recId) { return true }
+        if hasSameLocalDelivery(as: other) { return true }
         let isOS = recId > 0
         let otherIsOS = other.recId > 0
         guard !isTest, !isOS || !otherIsOS else { return false }
@@ -491,7 +502,7 @@ extension DoorayNotification {
                 continue
             case .match: break
             }
-            if id == other.id || (recId > 0 && recId == other.recId) { return (index, nil) }
+            if hasSameLocalDelivery(as: other) { return (index, nil) }
             if let channel = conversationChannelId, channel == other.conversationChannelId {
                 if let seq = channelSeq, seq > 0, seq == other.channelSeq { return (index, nil) }
                 if let log = channelLogId, !log.isEmpty, log == other.channelLogId { return (index, nil) }

@@ -183,7 +183,9 @@ struct UserNotedWatcherTests {
             #expect(watcher.currentStatus == .watching(appId: 9, lastRecId: 2))
             #expect(watcher.latestNotification?.title == "다시 등록")
             #expect(watcher.recentNotifications.map(\.title) == ["다시 등록"])
-            #expect(emitted.elements.map(\.title) == ["교체된 등록", "다시 등록"])
+            let notifications = emitted.elements
+            try #require(notifications.map(\.title) == ["교체된 등록", "다시 등록"])
+            #expect(!notifications[0].hasSameDeliveryIdentity(as: notifications[1]))
         }
     }
 
@@ -346,6 +348,48 @@ struct UserNotedWatcherTests {
             watcher.pollOnceForTesting(force: false)
             #expect(emitted.elements.map(\.recId) == Array(Int64(1)...21))
             #expect(watcher.currentStatus == .watching(appId: 1, lastRecId: 21))
+        }
+    }
+
+    @Test("An awake watcher automatically recovers within three seconds of permission being restored")
+    func r4PermissionRecoveryDeadline() throws {
+        try withTempDirectory { dir in
+            let dbPath = dir.appendingPathComponent("db").path
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, schemaSQL)
+                execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (1, 'com.dooray.messenger');")
+            }
+
+            try #require(chmod(dbPath, 0o000) == 0)
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = UserNotedWatcher(dbDirPath: dir.path, clock: clock, scheduler: scheduler, callbackQueue: nil)
+            watcher.setLowPowerMode(false)
+            watcher.setDisplaySleeping(false)
+            watcher.start()
+            watcher.syncForTesting()
+            defer { watcher.stop() }
+            try #require(watcher.currentStatus == .permissionDenied(rc: SQLITE_CANTOPEN))
+
+            // Only the DB file's permissions change; no directory entries or WAL are written.
+            scheduler.advance(by: 0.25, drain: watcher.syncForTesting)
+            try #require(chmod(dbPath, 0o600) == 0)
+            scheduler.advance(by: 3, drain: watcher.syncForTesting)
+            #expect(watcher.currentStatus == .watching(appId: 1, lastRecId: 0))
+            scheduler.advance(by: 0.75, drain: watcher.syncForTesting)
+            #expect(watcher.currentStatus == .watching(appId: 1, lastRecId: 0))
+
+            try #require(chmod(dbPath, 0o000) == 0)
+            watcher.pollOnceForTesting(force: true)
+            scheduler.advance(by: 3.25, drain: watcher.syncForTesting)
+            try #require(watcher.currentStatus == .permissionDenied(rc: SQLITE_CANTOPEN))
+
+            // A failed retry re-arms for another three seconds, even if power mode changes.
+            try #require(chmod(dbPath, 0o600) == 0)
+            watcher.setLowPowerMode(true)
+            watcher.syncForTesting()
+            scheduler.advance(by: 2.75, drain: watcher.syncForTesting)
+            #expect(watcher.currentStatus == .watching(appId: 1, lastRecId: 0))
         }
     }
 

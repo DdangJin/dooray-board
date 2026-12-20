@@ -64,7 +64,7 @@ public struct BoardSnapshot: Equatable, Sendable {
     public func isNotificationVisible(_ notification: DoorayNotification) -> Bool {
         cards.contains { card in
             card.messages.contains { msg in
-                msg.id == notification.id || (notification.recId > 0 && msg.recId == notification.recId)
+                msg.hasSameLocalDelivery(as: notification)
             }
         }
     }

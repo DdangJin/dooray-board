@@ -382,7 +382,7 @@ extension BoardEngine {
             return _snapshot.isNotificationVisible(item)
         }
         return bannerNotifications.contains { banner in
-            banner.id == item.id || (item.recId > 0 && banner.recId == item.recId)
+            banner.hasSameLocalDelivery(as: item)
         }
     }
 
@@ -609,12 +609,14 @@ extension BoardEngine {
                       }) {
                 // Alert-storm calming: fold repeated identical bot alerts within 300s
                 didCoalesce = true
-                var folded = _snapshot.cards[existingIdx].messages[burstIdx]
+                let folded = _snapshot.cards[existingIdx].messages[burstIdx]
                 let latestDate = max(folded.deliveredDate, incoming.deliveredDate)
                 let newRepeatCount = folded.repeatCount + max(1, incoming.repeatCount)
-                folded = DoorayNotification(
+                let useIncomingRow = incoming.recId > 0
+                    && (incoming.osDatabaseEpoch != folded.osDatabaseEpoch || incoming.recId >= folded.recId)
+                var coalesced = DoorayNotification(
                     id: folded.id,
-                    recId: max(folded.recId, incoming.recId),
+                    recId: useIncomingRow ? incoming.recId : folded.recId,
                     title: incoming.title,
                     subtitle: incoming.subtitle ?? folded.subtitle,
                     body: incoming.body,
@@ -628,7 +630,8 @@ extension BoardEngine {
                     repeatCount: newRepeatCount, thread: incoming.thread ?? folded.thread,
                     channelLogId: incoming.channelLogId, channelSeq: incoming.channelSeq
                 )
-                _snapshot.cards[existingIdx].messages[burstIdx] = folded
+                coalesced.osDatabaseEpoch = useIncomingRow ? incoming.osDatabaseEpoch : folded.osDatabaseEpoch
+                _snapshot.cards[existingIdx].messages[burstIdx] = coalesced
             } else {
                 _snapshot.cards[existingIdx].messages.append(incoming)
             }
