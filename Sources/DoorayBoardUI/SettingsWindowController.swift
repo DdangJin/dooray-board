@@ -437,6 +437,9 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         case .installing(let version):
             updateCheckButton.title = "업데이트 설치 중 (v\(version))…"
             updateCheckButton.isEnabled = false
+        case .restartRequired(let installed):
+            updateCheckButton.title = "업데이트 확인 (v\(installed.installedVersion) 재시작 필요)"
+            updateCheckButton.isEnabled = true
         case .idle, .upToDate, .failed:
             updateCheckButton.title = "업데이트 확인…"
             updateCheckButton.isEnabled = true

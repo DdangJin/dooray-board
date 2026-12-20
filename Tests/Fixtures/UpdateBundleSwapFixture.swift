@@ -16,6 +16,8 @@ struct UpdateBundleSwapFixture {
         case "after":
             try UpdateBundleSwap.publish(staged, at: target)
             _exit(75)
+        case "publish":
+            try UpdateBundleSwap.publish(staged, at: target)
         default:
             preconditionFailure("Unknown interruption point")
         }

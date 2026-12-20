@@ -37,7 +37,7 @@ app=${!#}
 if [[ $1 == --verify && $app != */.dooray-board-install.*/DoorayBoard.app ]]; then
     case $scenario:$writer in
         verification:*) exit 1 ;;
-        race:first)
+        race:first|mixed-writers:first|lost-ownership:first)
             # Stop just after the first publication; signal only this fixture shell.
             printf 'swapped\n' >&7
             read -r -t 10 action <&8
@@ -84,7 +84,7 @@ prepare_previous() {
     /usr/bin/plutil -insert CFBundleIdentifier -string io.github.ddangjin.dooray-board "$app/Contents/Info.plist"
 }
 
-cases=(verification cleanup race absolute cdpath newline source-and-release-newline)
+cases=(verification cleanup race mixed-writers lost-ownership absolute cdpath newline source-and-release-newline)
 failed=0
 passed=0
 for case_name in "${cases[@]}"; do
@@ -138,6 +138,53 @@ for case_name in "${cases[@]}"; do
                     printf 'Build race: staged=%s during=%s installed=%s first exit=%s second exit=%s\n' \
                         "$staged" "$during" "$(<"$binary")" "$status" "$second_status" >&2
                     exit 1
+                fi
+                ;;
+            mixed-writers|lost-ownership)
+                prepare_previous "$case_name"
+                if [[ $case_name == mixed-writers ]]; then
+                    /usr/bin/xcrun swiftc -warnings-as-errors -swift-version 6 -o "$sandbox/updater" \
+                        "$ROOT/Sources/DoorayBoardAdapters/UpdateBundleSwap.swift" "$ROOT/Tests/Fixtures/UpdateBundleSwapFixture.swift" || exit 1
+                fi
+                mkfifo first-ready first-release updater-result
+                exec 7<>first-ready 8<>first-release 5<>updater-result
+                writer=first /bin/bash -c 'export FIXTURE_TARGET_PID=$$; exec /bin/bash source-a/build.sh' > first.log 2>&1 &
+                first=$!
+                if ! read -r -t 5 ready <&7 || [[ $ready != swapped || $(<"$binary") != first ]]; then
+                    printf 'interrupt\n' >&8
+                    wait "$first" || true
+                    fail 'fixture did not pause the published build before verification'
+                fi
+                mkdir -p "$APP_PARENT/staged.app/Contents/MacOS"
+                printf 'update\n' > "$APP_PARENT/staged.app/Contents/MacOS/DoorayBoard"
+                if [[ $case_name == mixed-writers ]]; then
+                    (
+                        swap_status=0
+                        "$sandbox/updater" "$APP_PARENT" publish || swap_status=$?
+                        printf '%s\n' "$swap_status" >&5
+                    ) &
+                    updater=$!
+                    completed_while_locked=false
+                    if read -r -t 1 swap_status <&5; then completed_while_locked=true; fi
+                    during=$(<"$binary")
+                else
+                    # A writer outside the locking protocol put a different bundle in place.
+                    mv -h "$app" "$APP_PARENT/displaced.app"
+                    mv -h "$APP_PARENT/staged.app" "$app"
+                fi
+                printf 'interrupt\n' >&8
+                wait "$first" || status=$?
+                if [[ $case_name == mixed-writers ]]; then
+                    wait "$updater"
+                    if ! $completed_while_locked; then read -r -t 1 swap_status <&5; fi
+                    if $completed_while_locked || [[ $during != first || $status != 143 || $swap_status != 0 || $(<"$binary") != update ]]; then
+                        fail "build lock: updater completed early=$completed_while_locked, app during=$during, exit=$status/$swap_status, final=$(<"$binary")"
+                    fi
+                else
+                    [[ $status != 0 && $(<"$binary") == update ]] || fail "rollback clobbered a different bundle (exit $status)"
+                    backups=("$APP_PARENT"/.dooray-board-install.*/Previous.app)
+                    [[ ${#backups[@]} == 1 && $(<"${backups[0]}/Contents/MacOS/DoorayBoard") == previous ]] ||
+                        fail 'rollback did not preserve the original bundle for recovery'
                 fi
                 ;;
             *)

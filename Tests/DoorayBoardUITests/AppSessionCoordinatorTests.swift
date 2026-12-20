@@ -2044,7 +2044,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(failResult, .failure(.checksumMismatch))
         XCTAssertEqual(h.coordinator.updateStatus, .updateAvailable(release))
 
-        // Mode B success transitions to .upToDate
+        // Mode B success leaves a restart pending for the replaced bundle.
         let installed = AppUpdateInstallResult(installedVersion: "1.12.0", bundlePath: "/Applications/DoorayBoard.app")
         h.updater.installResult = .success(installed)
         let okExp = expectation(description: "mode B succeeds")
@@ -2055,7 +2055,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
         wait(for: [okExp], timeout: 2.0)
         XCTAssertEqual(okResult, .success(installed))
-        XCTAssertEqual(h.coordinator.updateStatus, .upToDate(checkedVersion: "1.12.0"))
+        XCTAssertEqual(h.coordinator.updateStatus, .restartRequired(installed))
         XCTAssertEqual(h.updater.installCalls, 2)
     }
 
@@ -2095,6 +2095,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
             let h = makeHarness()
             h.updater.deferCheck = true
             h.updater.deferInstall = true
+            let installed = AppUpdateInstallResult(installedVersion: release.version, bundlePath: "/Applications/DoorayBoard.app")
+            h.updater.installResult = .success(installed)
 
             var checkResults: [AppUpdateStatus] = []
             var installResults: [Result<AppUpdateInstallResult, AppUpdateError>] = []
@@ -2119,11 +2121,59 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 drainUpdateCallbacks()
             }
 
-            XCTAssertEqual(h.coordinator.updateStatus, .upToDate(checkedVersion: release.version))
+            XCTAssertEqual(h.coordinator.updateStatus, .restartRequired(installed))
             XCTAssertEqual(checkResults, [installing])
             XCTAssertEqual(installResults, [h.updater.installResult])
             h.overlay.stop()
         }
+    }
+
+    func testRecheckDoesNotReofferInstalledUpdateWhileOlderVersionIsRunning() throws {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        let baseURL = try XCTUnwrap(URL(string: "https://example.invalid/releases/v1.12.0"))
+        let dmgFilename = "DoorayBoard-1.12.0-universal.dmg"
+        let release = AppReleaseInfo(
+            tagName: "v1.12.0",
+            version: "1.12.0",
+            releasePageURL: baseURL,
+            dmgDownloadURL: baseURL.appendingPathComponent(dmgFilename),
+            dmgFilename: dmgFilename,
+            sha256SumsURL: baseURL.appendingPathComponent("SHA256SUMS.txt")
+        )
+        let installed = AppUpdateInstallResult(
+            installedVersion: release.version,
+            bundlePath: "/Applications/DoorayBoard.app",
+            requiresRelaunch: true
+        )
+        h.updater.currentVersion = "1.11.0"
+        // The release check compares against the running binary, not the replaced bundle.
+        h.updater.checkResult = .success(release)
+        h.updater.installResult = .success(installed)
+
+        h.coordinator.checkForUpdates(userInitiated: true)
+        drainUpdateCallbacks()
+        XCTAssertEqual(h.coordinator.updateStatus, .updateAvailable(release))
+
+        var installResult: Result<AppUpdateInstallResult, AppUpdateError>?
+        h.coordinator.installUpdateInApp(release) { installResult = $0 }
+        drainUpdateCallbacks()
+        XCTAssertEqual(installResult, .success(installed))
+        XCTAssertEqual(h.updater.currentVersion, "1.11.0")
+
+        var results: [AppUpdateStatus] = []
+        h.coordinator.checkForUpdates(userInitiated: true) { results.append($0) }
+        drainUpdateCallbacks()
+        XCTAssertEqual(results, [.restartRequired(installed)])
+        XCTAssertEqual(h.coordinator.updateStatus, .restartRequired(installed))
+        h.coordinator.installUpdateInApp(release) { installResult = $0 }
+        XCTAssertEqual(installResult, .success(installed))
+        XCTAssertEqual(h.updater.installCalls, 1, "A stale offer must not reinstall the same bundle")
+
+        h.updater.checkResult = .failure(.invalidResponse)
+        h.coordinator.checkForUpdates(userInitiated: true) { results.append($0) }
+        drainUpdateCallbacks()
+        XCTAssertEqual(results, [.restartRequired(installed), .restartRequired(installed)])
     }
 
     private func drainUpdateCallbacks() {

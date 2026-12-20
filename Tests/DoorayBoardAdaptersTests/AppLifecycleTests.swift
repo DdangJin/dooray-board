@@ -6,6 +6,10 @@ struct AppLifecycleTests {
         try runFixture("UpdateRelaunch")
     }
 
+    @Test func runAtLoadWithoutKeepAliveDoesNotSuppressRelaunch() throws {
+        try runFixture("UpdateRelaunch", fixtureArguments: ["--restart-policy"])
+    }
+
     @Test func screenLockDismissesQuickControl() throws {
         try runFixture("ScreenLock")
     }
@@ -14,7 +18,11 @@ struct AppLifecycleTests {
         try runFixture("AccessibilityStatusIcon", alongsideDelegate: true)
     }
 
-    private func runFixture(_ name: String, alongsideDelegate: Bool = false) throws {
+    private func runFixture(
+        _ name: String,
+        alongsideDelegate: Bool = false,
+        fixtureArguments: [String] = []
+    ) throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let sources = root.appendingPathComponent("Sources/DoorayBoard")
@@ -58,7 +66,7 @@ struct AppLifecycleTests {
 
             let process = Process()
             process.executableURL = runner
-            process.arguments = [directory.path]
+            process.arguments = [directory.path] + fixtureArguments
             var environment = ProcessInfo.processInfo.environment
             environment["HOME"] = directory.path
             environment["CFFIXED_USER_HOME"] = directory.path

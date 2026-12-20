@@ -143,6 +143,7 @@ public enum AppUpdateStatus: Equatable, Sendable {
     case upToDate(checkedVersion: String)
     case updateAvailable(AppReleaseInfo)
     case installing(version: String)
+    case restartRequired(AppUpdateInstallResult)
     case failed(String)
 }
 

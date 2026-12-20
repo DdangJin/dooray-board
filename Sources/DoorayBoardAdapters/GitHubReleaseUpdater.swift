@@ -402,6 +402,14 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
                 guard copyRes.exitCode == 0 else {
                     throw AppUpdateError.installFailed("앱 복사 실패 (\(copyRes.stderr))")
                 }
+                let plistURL = stagedAppURL.appendingPathComponent("Contents/Info.plist")
+                guard let data = try? Data(contentsOf: plistURL),
+                      let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                      (plist["CFBundleIdentifier"] as? String) == AppConstants.bundleID,
+                      (plist["CFBundleShortVersionString"] as? String) == release.version,
+                      (plist["CFBundleVersion"] as? String) == release.version else {
+                    throw AppUpdateError.installFailed("다운로드한 앱의 식별자 또는 버전이 업데이트 정보와 일치하지 않습니다.")
+                }
                 _ = runProcess("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", stagedAppURL.path])
             }
         } catch let error as AppUpdateError {

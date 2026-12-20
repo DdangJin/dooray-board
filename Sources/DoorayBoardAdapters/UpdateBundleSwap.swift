@@ -18,6 +18,16 @@ enum UpdateBundleSwap {
     }
 
     static func publish(_ staged: URL, at target: URL) throws {
+        // build.sh holds this same directory lock through verification and rollback.
+        let directory = open(target.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard directory >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { close(directory) }
+        guard flock(directory, LOCK_EX) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+
         // If a target exists, publish both names in one syscall. Never move the
         // installed app out of the way first, even if the volume cannot exchange.
         guard renamex_np(staged.path, target.path, UInt32(RENAME_SWAP)) != 0 else { return }

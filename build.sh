@@ -54,6 +54,7 @@ RES_DIR="$STAGED_APP/Contents/Resources"
 TMP_ICONSET_DIR="$WORK_DIR/AppIcon.iconset"
 installing=false
 installed=false
+staged_identity=
 
 cleanup_install() {
     local status=$?
@@ -62,7 +63,11 @@ cleanup_install() {
 
     if ! $installed; then
         # Check the paths as a signal can arrive immediately after either move.
-        if $installing && [[ ! -e "$STAGED_APP" ]]; then
+        if $installing && [[ ! -e "$STAGED_APP" && ( -e "$APP_DIR" || -L "$APP_DIR" ) ]]; then
+            if [[ -L "$APP_DIR" || "$(stat -f '%d:%i' -- "$APP_DIR" 2>/dev/null)" != "$staged_identity" ]]; then
+                echo "Error: Refusing to roll back a different item at $APP_DIR. Installation workspace preserved at $WORK_DIR." >&2
+                exit 1
+            fi
             if ! rm -rf "$APP_DIR"; then
                 echo "Error: Could not remove the failed installation at $APP_DIR." >&2
                 status=1
@@ -144,6 +149,7 @@ else
     echo "Signed with certificate: $SIGN_IDENTITY ($SIGN_HASH)"
 fi
 codesign --verify --deep --strict "$STAGED_APP"
+staged_identity="$(stat -f '%d:%i' -- "$STAGED_APP")"
 
 # All writers lock the destination directory, even from separate source trees.
 # Bash holds the descriptor until EXIT cleanup (including rollback) finishes.

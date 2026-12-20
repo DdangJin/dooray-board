@@ -34,6 +34,7 @@ public final class AppSessionCoordinator {
     private var updateCheckGeneration: UInt64 = 0
     private var updateCheckWaiters: [@MainActor (AppUpdateStatus) -> Void] = []
     private var updateCheckIsUserInitiated = false
+    private var updateAwaitingRestart: AppUpdateInstallResult?
     private var lastFocusActiveLogState: Bool = false
     private var boardSummaryRequests: [UUID: UUID] = [:]
 
@@ -1376,7 +1377,7 @@ public final class AppSessionCoordinator {
         case .installing:
             completion?(updateStatus)
             return
-        case .idle, .upToDate, .updateAvailable, .failed:
+        case .idle, .upToDate, .updateAvailable, .restartRequired, .failed:
             break
         }
 
@@ -1395,16 +1396,20 @@ public final class AppSessionCoordinator {
 
                     let nextStatus: AppUpdateStatus
                     switch result {
-                    case .success(let release?):
+                    case .success(let release?) where self.updateAwaitingRestart.map({
+                        AppUpdatePolicy.isNewer(remoteVersion: release.version, currentVersion: $0.installedVersion)
+                    }) ?? true:
                         nextStatus = .updateAvailable(release)
                         self.logger?.log("updater", "releaseAvailable")
-                    case .success(nil):
-                        nextStatus = .upToDate(checkedVersion: currentVer)
-                        if self.updateCheckIsUserInitiated {
+                    case .success:
+                        nextStatus = self.updateAwaitingRestart.map(AppUpdateStatus.restartRequired)
+                            ?? .upToDate(checkedVersion: currentVer)
+                        if self.updateCheckIsUserInitiated, self.updateAwaitingRestart == nil {
                             self.logger?.log("updater", "upToDate")
                         }
                     case .failure(let error):
-                        nextStatus = .failed(error.userMessage)
+                        nextStatus = self.updateAwaitingRestart.map(AppUpdateStatus.restartRequired)
+                            ?? .failed(error.userMessage)
                         if self.updateCheckIsUserInitiated {
                             self.logger?.log("updater", "checkFailed", level: .warning, fields: ["reason": Self.updateErrorCode(error)])
                         }
@@ -1444,6 +1449,12 @@ public final class AppSessionCoordinator {
             return
         }
 
+        if let installed = updateAwaitingRestart,
+           !AppUpdatePolicy.isNewer(remoteVersion: release.version, currentVersion: installed.installedVersion) {
+            completion(.success(installed))
+            return
+        }
+
         updateCheckGeneration &+= 1
         finishUpdateCheck(with: .installing(version: release.version))
         logger?.log("updater", "installStarted")
@@ -1457,7 +1468,10 @@ public final class AppSessionCoordinator {
                             "requiresRelaunch": .bool(installed.requiresRelaunch),
                             "mayNeedTCCRegrant": .bool(installed.mayNeedTCCRegrant),
                         ])
-                        self.setUpdateStatus(.upToDate(checkedVersion: installed.installedVersion))
+                        self.updateAwaitingRestart = installed.requiresRelaunch ? installed : nil
+                        self.setUpdateStatus(installed.requiresRelaunch
+                            ? .restartRequired(installed)
+                            : .upToDate(checkedVersion: installed.installedVersion))
                     case .failure(let error):
                         self.logger?.log("updater", "installFailed", level: .error, fields: ["reason": Self.updateErrorCode(error)])
                         // Restore .updateAvailable so user can still use Mode A (release page)

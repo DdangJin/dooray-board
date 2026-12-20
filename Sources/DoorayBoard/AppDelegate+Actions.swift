@@ -136,6 +136,8 @@ extension AppDelegate {
             switch status {
             case .updateAvailable(let release):
                 self.presentUpdateChoiceAlert(for: release)
+            case .restartRequired(let installed):
+                self.presentUpdateRestartAlert(for: installed)
             case .upToDate(let version):
                 NSApp.activate(ignoringOtherApps: true)
                 let alert = NSAlert()
@@ -177,7 +179,7 @@ extension AppDelegate {
         let current = updater.currentVersion
         let inAppSupported = updater.canInstallInPlace && release.dmgDownloadURL != nil && release.sha256SumsURL != nil
         if inAppSupported {
-            alert.informativeText = "현재 버전: v\(current) → 새 버전: v\(release.version)\n\n• 기본(권장): GitHub 릴리즈 페이지를 열어 직접 .dmg로 업데이트합니다.\n• 앱 내 업데이트: SHA-256 검증 후 /Applications/DoorayBoard.app을 바로 교체·재실행합니다. (무료 배포본은 교체 후 전체 디스크 접근 권한 재허용이 필요할 수 있음)"
+            alert.informativeText = "현재 버전: v\(current) → 새 버전: v\(release.version)\n\n• 기본(권장): GitHub 릴리즈 페이지를 열어 직접 .dmg로 업데이트합니다.\n• \(Self.inAppUpdateDestinationDescription())"
         } else {
             alert.informativeText = "현재 버전: v\(current) → 새 버전: v\(release.version)\n\nGitHub 릴리즈 페이지에서 최신 .dmg를 내려받아 응용 프로그램 폴더로 덮어써 주세요."
         }
@@ -200,27 +202,7 @@ extension AppDelegate {
             guard let self else { return }
             switch result {
             case .success(let installed):
-                NSApp.activate(ignoringOtherApps: true)
-                let done = NSAlert()
-                done.messageText = "DoorayBoard v\(installed.installedVersion) 설치 완료"
-                done.informativeText = installed.mayNeedTCCRegrant
-                    ? "확인을 누르면 새 버전으로 재시작합니다.\n(무료 배포본 특성상 재시작 후 ⚠️ 권한 필요가 보이면 전체 디스크 접근 권한에서 '-' 제거 후 '+'로 다시 추가해 주세요.)"
-                    : "확인을 누르면 새 버전으로 바로 재시작합니다."
-                done.alertStyle = .informational
-                done.addButton(withTitle: "지금 재시작")
-                done.window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
-                guard done.runModal() == .alertFirstButtonReturn else { return }
-                do {
-                    try self.relaunchAfterInAppUpdate(bundlePath: installed.bundlePath)
-                } catch {
-                    let failed = NSAlert()
-                    failed.messageText = "자동 재시작 실패"
-                    failed.informativeText = "새 버전은 설치되었습니다. DoorayBoard를 종료한 뒤 응용 프로그램에서 다시 열어 주세요."
-                    failed.alertStyle = .warning
-                    failed.addButton(withTitle: "확인")
-                    failed.window.level = done.window.level
-                    failed.runModal()
-                }
+                self.presentUpdateRestartAlert(for: installed)
             case .failure(let err):
                 NSApp.activate(ignoringOtherApps: true)
                 let fail = NSAlert()
@@ -237,13 +219,45 @@ extension AppDelegate {
         }
     }
 
+    static func inAppUpdateDestinationDescription(bundlePath: String = Bundle.main.bundlePath) -> String {
+        "앱 내 업데이트: SHA-256 검증 후 현재 실행 중인 앱(\(bundlePath))을 교체·재실행합니다. (무료 배포본은 교체 후 전체 디스크 접근 권한 재허용이 필요할 수 있음)"
+    }
+
+    private func presentUpdateRestartAlert(for installed: AppUpdateInstallResult) {
+        NSApp.activate(ignoringOtherApps: true)
+        let done = NSAlert()
+        done.messageText = "DoorayBoard v\(installed.installedVersion) 설치 완료"
+        if installed.requiresRelaunch {
+            done.informativeText = installed.mayNeedTCCRegrant
+                ? "새 버전을 사용하려면 앱을 재시작하세요.\n재시작 후 권한이 필요하면 전체 디스크 접근 권한에서 앱을 제거한 뒤 다시 추가해 주세요."
+                : "새 버전을 사용하려면 앱을 재시작하세요."
+            done.addButton(withTitle: "지금 재시작")
+            done.addButton(withTitle: "나중에")
+        } else {
+            done.addButton(withTitle: "확인")
+        }
+        done.window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
+        guard done.runModal() == .alertFirstButtonReturn, installed.requiresRelaunch else { return }
+        do {
+            try relaunchAfterInAppUpdate(bundlePath: installed.bundlePath)
+        } catch {
+            let failed = NSAlert()
+            failed.messageText = "자동 재시작 실패"
+            failed.informativeText = "새 버전은 설치되었습니다. DoorayBoard를 종료한 뒤 다음 위치의 앱을 다시 열어 주세요.\n\n\(installed.bundlePath)"
+            failed.alertStyle = .warning
+            failed.addButton(withTitle: "확인")
+            failed.window.level = done.window.level
+            failed.runModal()
+        }
+    }
+
     func relaunchAfterInAppUpdate(
         bundlePath: String,
         run: (Process) throws -> Void = { try $0.run() },
         terminate: () -> Void = { NSApp.terminate(nil) }
     ) throws {
         let pid = ProcessInfo.processInfo.processIdentifier
-        if !isManagedByLegacyLaunchAgent(pid: pid, run: run) {
+        if !legacyLaunchAgentWillRestart(pid: pid, run: run) {
             let helper = Process()
             helper.executableURL = URL(fileURLWithPath: "/bin/sh")
             helper.arguments = [
@@ -255,7 +269,12 @@ extension AppDelegate {
                     /bin/sleep 0.2
                     i=$((i + 1))
                 done
-                exec /usr/bin/open "$2"
+                /usr/bin/open "$2" && exit 0
+                printf '자동 재시작 실패. 다음 위치의 DoorayBoard를 직접 열어 주세요: %s\\n' "$2" >&2
+                /usr/bin/osascript -e 'on run argv' \
+                    -e 'display alert "DoorayBoard 자동 재시작 실패" message ("새 버전은 설치되었습니다. 다음 위치의 앱을 직접 열어 주세요:" & return & item 1 of argv) as warning giving up after 60' \
+                    -e 'end run' "$2" >/dev/null
+                exit 1
                 """,
                 "_",
                 "\(pid)",
@@ -266,12 +285,13 @@ extension AppDelegate {
         terminate()
     }
 
-    private func isManagedByLegacyLaunchAgent(pid: Int32, run: (Process) throws -> Void) -> Bool {
-        // Only the running job gets KeepAlive; a plist on disk does not establish ownership.
+    private func legacyLaunchAgentWillRestart(pid: Int32, run: (Process) throws -> Void) -> Bool {
+        // A matching PID establishes ownership, not restart policy. If launchctl's
+        // diagnostic format differs, use the helper instead of assuming KeepAlive.
         let lookup = Process()
         let output = Pipe()
         lookup.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        lookup.arguments = ["list"]
+        lookup.arguments = ["print", "gui/\(getuid())/\(AppConstants.bundleID)"]
         lookup.standardOutput = output
         lookup.standardError = FileHandle.nullDevice
         do {
@@ -279,10 +299,21 @@ extension AppDelegate {
             let jobs = output.fileHandleForReading.readDataToEndOfFile()
             lookup.waitUntilExit()
             guard lookup.terminationStatus == 0 else { return false }
-            return String(decoding: jobs, as: UTF8.self).split(whereSeparator: \.isNewline).contains { row in
-                let columns = row.split(whereSeparator: \.isWhitespace)
-                return columns.count == 3 && columns[2] == AppConstants.bundleID && Int32(columns[0]) == pid
+            var ownsProcess = false
+            var keepsAlive = false
+            for row in String(decoding: jobs, as: UTF8.self).split(whereSeparator: \.isNewline) {
+                let pair = row.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+                guard pair.count == 2 else { continue }
+                switch pair[0] {
+                case "pid":
+                    ownsProcess = Int32(pair[1]) == pid
+                case "properties":
+                    keepsAlive = pair[1].split(separator: "|").contains { $0.trimmingCharacters(in: .whitespaces) == "keepalive" }
+                default:
+                    break
+                }
             }
+            return ownsProcess && keepsAlive
         } catch {
             return false
         }

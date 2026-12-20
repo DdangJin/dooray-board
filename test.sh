@@ -43,7 +43,7 @@ check_swift() {
 echo "1/4 Linting shell scripts..."
 scripts=(build.sh install-launchagent.sh launchagent-common.sh setup-signing-cert.sh uninstall.sh
          test-lifecycle.sh test-lifecycle-build.sh package-dmg.sh bump-version.sh check-docs.sh test-docs.sh
-         Tests/test-voiceover-focus.sh .githooks/commit-msg)
+         Tests/test-voiceover-focus.sh Tests/Fixtures/test-updater-bundle-version.sh .githooks/commit-msg)
 for script in test.sh "${scripts[@]}"; do
     bash -n "$script"
 done
@@ -54,6 +54,7 @@ swift build -Xswiftc -warnings-as-errors
 echo "3/4 Running regression tests (Core, Adapters, UI, accessibility focus)..."
 swift test -Xswiftc -warnings-as-errors
 ./Tests/test-voiceover-focus.sh
+/bin/bash Tests/Fixtures/test-updater-bundle-version.sh
 
 echo "4/4 Checking static & architectural invariants..."
 legacy_file=$(find Sources -maxdepth 1 -name '*.swift' -print -quit)
