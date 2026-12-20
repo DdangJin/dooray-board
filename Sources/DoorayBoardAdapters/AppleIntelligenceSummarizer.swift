@@ -102,6 +102,12 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         let task: Task<Void, Never>
         var completions: [@Sendable (_ cardId: UUID, _ fingerprint: String, _ outcome: CardSummaryOutcome) -> Void]
         var cancelled: Bool = false
+
+        func complete(with outcome: CardSummaryOutcome) {
+            for completion in completions {
+                completion(cardId, fingerprint, outcome)
+            }
+        }
     }
 
     private static let tagInstructions = """
@@ -188,6 +194,8 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
 
     deinit {
         purgeCachesOnMemoryPressure(critical: true)
+        // The worker can no longer promote its weak reference to deliver these.
+        activeWork?.complete(with: .transientSkip)
     }
 
     public var isAvailable: Bool {
@@ -305,10 +313,9 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         }
 
         let isBotCard = (card.highestPriority == .bot)
-        let fallbackSender = isBotCard ? "봇" : "참여자"
-        var lines: [String] = ["대화방: \(card.title)", "메시지:"]
+        var lines: [String] = ["대화방: \(CardSummaryPolicy.sanitizeForPrompt(card.title))", "메시지:"]
         for msg in filteredChronological {
-            let sender = (msg.sender?.isEmpty == false) ? msg.sender! : fallbackSender
+            let sender = CardSummaryPolicy.promptSender(msg.sender, isBotCard: isBotCard)
             let rawBody = CardSummaryPolicy.sanitizeForPrompt(msg.cleanBody)
             let clippedBody = rawBody.count > maxBodyChars ? String(rawBody.prefix(maxBodyChars - 1)) + "…" : rawBody
             var entry = "- \(sender): \(clippedBody)"
@@ -519,18 +526,20 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         let timeoutNs = UInt64(max(0.05, timeoutSeconds) * 1_000_000_000)
         let custom = customInferencer
         let structured = structuredInferencer
-        let isBotAlert = (next.card.highestPriority == .bot)
+        let card = next.card
+        let fingerprint = next.fingerprint
+        let isBotAlert = (card.highestPriority == .bot)
         let takenStandby = (!isBotAlert && custom == nil && structured == nil) ? takeStandbySessionLocked() : nil
 
         let task = Task(priority: .utility) { [weak self] in
             let request = InferenceRequest(
-                cardId: next.card.id,
-                fingerprint: next.fingerprint,
-                card: next.card,
-                prompt: Self.buildPrompt(for: next.card, compact: false),
-                compactPrompt: (custom != nil || structured != nil) ? Self.buildPrompt(for: next.card, compact: true) : "",
+                cardId: card.id,
+                fingerprint: fingerprint,
+                card: card,
+                prompt: Self.buildPrompt(for: card, compact: false),
+                compactPrompt: (custom != nil || structured != nil) ? Self.buildPrompt(for: card, compact: true) : "",
                 isBotAlert: isBotAlert,
-                priority: next.card.highestPriority
+                priority: card.highestPriority
             )
 
             var outcome: CardSummaryOutcome = .failed
@@ -566,34 +575,24 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
                 outcome = .failed
             }
 
-            guard let self else {
-                for cb in next.completions {
-                    cb(next.card.id, next.fingerprint, .transientSkip)
-                }
-                return
-            }
-            var shouldReplenishStandby = false
-            let (wasCancelled, completions, throttled) = self.lock.withLock {
-                let matchingActive = (self.activeWork?.fingerprint == next.fingerprint && self.activeWork?.cardId == next.card.id)
-                let cancelled = matchingActive && (self.activeWork?.cancelled == true)
-                let cbs = matchingActive ? (self.activeWork?.completions ?? next.completions) : next.completions
+            guard let self else { return }
+            let (active, throttled, shouldReplenishStandby) = self.lock.withLock {
+                // Only this worker clears its installed active slot while the owner is alive.
+                let active = self.activeWork!
                 self.activeWork = nil
                 let throttled = self.startNextIfIdleLocked(now: Date())
-                shouldReplenishStandby = self.canReplenishStandbyLocked(generation: generation, cancelled: cancelled)
-                return (cancelled, cbs, throttled)
+                let replenish = self.canReplenishStandbyLocked(generation: generation, cancelled: active.cancelled)
+                return (active, throttled, replenish)
             }
             if shouldReplenishStandby {
                 self.prewarm(expectedGeneration: generation)
             }
-            let finalOutcome: CardSummaryOutcome = wasCancelled ? .transientSkip : outcome
-            for cb in completions {
-                cb(next.card.id, next.fingerprint, finalOutcome)
-            }
+            active.complete(with: active.cancelled ? .transientSkip : outcome)
             Self.completeSkipped(throttled)
         }
         activeWork = ActiveWork(
-            cardId: next.card.id,
-            fingerprint: next.fingerprint,
+            cardId: card.id,
+            fingerprint: fingerprint,
             task: task,
             completions: next.completions
         )

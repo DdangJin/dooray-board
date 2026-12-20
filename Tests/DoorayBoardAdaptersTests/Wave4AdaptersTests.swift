@@ -223,6 +223,53 @@ struct Wave4AdaptersTests {
         }
     }
 
+    @Test("Releasing the summarizer completes both callers joined to active inference")
+    func summarizerTeardownCompletesJoinedCallers() async throws {
+        let (starts, start) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+        var summarizer: AppleIntelligenceSummarizer? = AppleIntelligenceSummarizer(
+            availabilityOverride: .available,
+            structuredInferencer: { _, _ in
+                await withCheckedContinuation { continuation in start.yield(continuation) }
+                return CardSummaryResult(text: "Late summary")
+            }
+        )
+        weak let releasedOwner = summarizer
+
+        let message = DoorayNotification(
+            recId: 1, title: "Demo", subtitle: nil, body: "Review release checklist.",
+            deliveredDate: Date(), isTest: false
+        )
+        let card = ChannelCard(channelId: "demo", title: "Demo", messages: [message])
+        let original = LockedArray<CardSummaryOutcome>()
+        let joined = LockedArray<CardSummaryOutcome>()
+        let finished = DispatchSemaphore(value: 0)
+        summarizer?.summarizeWithOutcome(card: card, fingerprint: "shared") { _, _, outcome in
+            original.append(outcome)
+            finished.signal()
+        }
+
+        var started = starts.makeAsyncIterator()
+        let release = try #require(await started.next())
+        defer { release.resume() }
+        summarizer?.summarizeWithOutcome(card: card, fingerprint: "shared") { _, _, outcome in
+            joined.append(outcome)
+            finished.signal()
+        }
+        summarizer = nil
+        try #require(releasedOwner == nil)
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global().async {
+                let deadline = DispatchTime.now() + 1
+                _ = finished.wait(timeout: deadline)
+                _ = finished.wait(timeout: deadline)
+                continuation.resume()
+            }
+        }
+        #expect(original.elements == [.transientSkip])
+        #expect(joined.elements == [.transientSkip])
+    }
+
     @Test("Reverting to a cancelled active summary enqueues fresh inference")
     func summarizerRequeuesCancelledFingerprint() async throws {
         let (starts, start) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()

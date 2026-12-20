@@ -162,6 +162,14 @@ public enum CardSummaryPolicy {
         return ChannelTitleMatcher.normalize(working)
     }
 
+    package static func promptSender(_ sender: String?, isBotCard: Bool) -> String {
+        if let sender {
+            let sanitized = sanitizeForPrompt(sender)
+            if !sanitized.isEmpty { return sanitized }
+        }
+        return isBotCard ? "봇" : "참여자"
+    }
+
     public static func fingerprint(for card: ChannelCard) -> String {
         // Match buildPrompt's newest-first windows and per-window acknowledgment fallback.
         let recent = card.messages.prefix(6)
@@ -169,10 +177,9 @@ public enum CardSummaryPolicy {
         let firstSubstantive = recent.firstIndex(where: isSubstantive)
         let compactHasSubstantive = firstSubstantive.map { $0 < compact.endIndex } ?? false
         let isBotCard = card.highestPriority == .bot
-        let fallbackSender = isBotCard ? "봇" : "참여자"
 
         var hasher = Hasher()
-        hasher.combine(card.title)
+        hasher.combine(sanitizeForPrompt(card.title))
         hasher.combine(isBotCard)
         for index in recent.indices.reversed() {
             let message = recent[index]
@@ -188,7 +195,7 @@ public enum CardSummaryPolicy {
             hasher.combine(message.id)
             hasher.combine(includedInFull)
             hasher.combine(includedInCompact)
-            hasher.combine(message.sender.flatMap { $0.isEmpty ? nil : $0 } ?? fallbackSender)
+            hasher.combine(promptSender(message.sender, isBotCard: isBotCard))
             // The 120-character compact body is determined by the 220-character full body.
             hasher.combine(promptExcerpt(body, limit: includedInFull ? 220 : 120))
             hasher.combine(max(1, message.repeatCount))

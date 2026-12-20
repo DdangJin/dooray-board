@@ -1,4 +1,4 @@
-import DoorayBoardAdapters
+@testable import DoorayBoardAdapters
 import DoorayBoardCore
 import Foundation
 import SQLite3
@@ -198,6 +198,54 @@ struct ThreadAndAdapterResilienceTests {
         func start(_ receive: @escaping @Sendable (ThreadSocketEvent) -> Void) { sinks.append(receive) }
         func stop() { stops.append(true) }
         func send(_ event: ThreadSocketEvent) { sinks.elements.last?(event) }
+    }
+
+    @Test("A root URL used as the untitled thread's topic is masked in both board summary prompts")
+    func r6BoardSummaryMasksThreadRootURL() throws {
+        let h = WatcherHarness()
+        defer { h.watcher.stop() }
+        h.setFeed(0, read: 0)
+        h.start()
+
+        let link = "https://example.invalid/report?key=sample"
+        h.fetcher.setThreadSnapshot(.init(threads: [
+            .init(isFollowing: true, viewerId: nil, channelId: "9101", parentChannelId: "9100",
+                  parentChannelTitle: "개발팀", parentChannelOpponentId: nil, parentChannelLogId: "800",
+                  rootMessageText: link, title: nil, seq: 3, readSeq: 0, unreadCount: 3, updatedAt: h.clock.now(),
+                  recentEntries: [
+                      h.entry(1, body: "Inspect the report."),
+                      h.entry(2, body: "Compare the weekly totals."),
+                      h.entry(3, sender: "김개발 \(link)", body: "Send revisions to the editor."),
+                  ]),
+        ]))
+        h.poll()
+
+        var settings = SettingsSnapshot()
+        settings.enableOnDeviceSummary = true
+        let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(settings), scheduler: h.scheduler)
+        let summaries = board.showBatch(h.emitted.elements).compactMap { effect -> ChannelCard? in
+            if case let .requestCardSummary(card, _) = effect { return card }
+            return nil
+        }
+        let card = try #require(summaries.first)
+        #expect(card.title == "개발팀 | \(link)")
+        let fingerprint = CardSummaryPolicy.fingerprint(for: card)
+        let alternateLink = "https://example.invalid/alternate"
+        var changedTitle = card
+        changedTitle.title = "개발팀 | \(alternateLink)"
+        var changedSender = card
+        let latest = try #require(changedSender.messages.firstIndex { $0.cleanBody == "Send revisions to the editor." })
+        changedSender.messages[latest].sender = "김개발 \(alternateLink)"
+        for compact in [false, true] {
+            let prompt = AppleIntelligenceSummarizer.buildPrompt(for: card, compact: compact)
+            let lines = prompt.split(separator: "\n")
+            #expect(lines.first == "대화방: 개발팀 | [링크]")
+            #expect(lines.contains("- 김개발 [링크]: Send revisions to the editor."))
+            #expect(AppleIntelligenceSummarizer.buildPrompt(for: changedTitle, compact: compact) == prompt)
+            #expect(AppleIntelligenceSummarizer.buildPrompt(for: changedSender, compact: compact) == prompt)
+        }
+        #expect(CardSummaryPolicy.fingerprint(for: changedTitle) == fingerprint)
+        #expect(CardSummaryPolicy.fingerprint(for: changedSender) == fingerprint)
     }
 
     @Test("Unfollowed threads only admit exact direct mentions, never self, unrelated names, or history")
