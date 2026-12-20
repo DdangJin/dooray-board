@@ -1668,7 +1668,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     private func buildSecondaryRecoveryRow(state: QuickControlState) -> NSView {
         var views: [NSView] = []
         if state.settings.displayMode == .dedicatedBoard, let latest = state.dismissedHistory.first {
-            let maskedTitle = ChannelTitleMatcher.displayTitle(latest.title, hidingThreadTopic: state.settings.privacyModeEnabled)
+            let maskedTitle = ConversationLabel.title(latest.title, thread: latest.thread, masked: state.settings.privacyModeEnabled)
             let undoBtn = PillActionButton(
                 title: String(maskedTitle.prefix(14)),
                 leadingSymbol: "arrow.uturn.backward",
@@ -2002,7 +2002,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         let sorted = state.snoozedCards.sorted { $0.wakeAt < $1.wakeAt }
         for entry in sorted {
             let timeStr = ContextualSnoozeHelper.formatWakeTime(entry.wakeAt, relativeTo: state.now, calendar: state.calendar)
-            let displayTitle = ChannelTitleMatcher.displayTitle(entry.card.title, hidingThreadTopic: state.settings.privacyModeEnabled)
+            let displayTitle = ConversationLabel.title(entry.card.title, thread: entry.card.thread, masked: state.settings.privacyModeEnabled)
             let item = NSMenuItem(
                 title: "\(displayTitle) (\(timeStr) 복귀 · 지금 보기)",
                 action: #selector(wakeSnoozedMenuItemSelected(_:)),

@@ -536,6 +536,89 @@ final class IntegrationWiringTests: XCTestCase {
         }
     }
 
+    func testPrivacyProtectsBannerDuringAnimatedDismissal() throws {
+        let screen = try XCTUnwrap(NSScreen.screens.first, "The dismissal animation needs a connected display")
+        let area = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let display = DisplayDescriptor(displayId: 1, name: "Test", frame: area, visibleFrame: area, isPrimary: true)
+        for reduceMotion in [true, false] {
+            let settings = MemorySettings(SettingsSnapshot(displayMode: .banner, toastDuration: 0))
+            let overlay = OverlayCoordinator(
+                displaysProvider: { [display] }, settingsProvider: { settings.load() },
+                motionInputProvider: { AccessibilityMotionInput(reduceMotion: reduceMotion) }
+            )
+            defer { overlay.stop() }
+            let note = DoorayNotification(recId: 1, title: "Synthetic Room", subtitle: nil,
+                                         body: "Synthetic private text", deliveredDate: Date(), isTest: false)
+            overlay.apply([.showBanner(note)])
+            let panel = try XCTUnwrap(overlay.activeBannerPanelsForTesting.first)
+            defer { if panel.isVisible { panel.orderOut(nil) } }
+            panel.setFrameOrigin(NSPoint(x: screen.frame.maxX - 1, y: screen.frame.midY))
+            XCTAssertTrue(panel.frame.intersects(screen.frame))
+            XCTAssertTrue(panel.isVisible)
+            XCTAssertEqual(panel.bodyTextForTesting, note.cleanBody)
+            XCTAssertEqual(panel.sharingType, .readOnly)
+
+            try XCTUnwrap(panel.onDismissRequested)(panel)
+            XCTAssertEqual(overlay.activeBannerCount, 0)
+            XCTAssertEqual(panel.isVisible, !reduceMotion)
+
+            settings.update { $0.hideFromScreenSharing = true }
+            overlay.refreshSharingType()
+            if !reduceMotion { XCTAssertEqual(panel.sharingType, .none) }
+
+            settings.update { $0.privacyModeEnabled = true }
+            overlay.refreshAppearance()
+            XCTAssertFalse(panel.isVisible)
+        }
+    }
+
+    func testCompactedSingleBannerKeepsAttachmentDescriptionAvailableToVoiceOver() throws {
+        final class DisplayFixture {
+            var height = 800.0
+        }
+        let display = DisplayFixture()
+        let settings = MemorySettings(SettingsSnapshot(displayMode: .banner, toastDuration: 0))
+        let overlay = OverlayCoordinator(
+            displaysProvider: {
+                let area = DisplayRect(x: -5000, y: -5000, width: 1280, height: display.height)
+                return [DisplayDescriptor(displayId: 1, name: "Test", frame: area, visibleFrame: area, isPrimary: true)]
+            },
+            settingsProvider: { settings.load() },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) }
+        )
+        defer { overlay.stop() }
+        let attachment = NotificationAttachment(title: "Synthetic report", text: "Synthetic attachment description",
+                                                titleLink: "https://example.invalid/report", colorHex: nil)
+        let note = DoorayNotification(recId: 1, title: "Synthetic Room", subtitle: nil, body: "Synthetic transport payload",
+                                     cleanBody: "", deliveredDate: Date(), isTest: false, channelId: "1",
+                                     attachment: attachment)
+        overlay.apply([.showBanner(note)])
+        let panel = try XCTUnwrap(overlay.activeBannerPanelsForTesting.first)
+        let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+        let normalHeight = panel.cardSize.height
+        func spokenLabels() -> [String] {
+            [card.accessibilityLabel()].compactMap { $0 }
+                + card.attachmentBoxes.filter { !$0.isHiddenOrHasHiddenAncestor }.compactMap { $0.accessibilityLabel() }
+        }
+        XCTAssertTrue(spokenLabels().joined().contains("Synthetic attachment description"))
+        display.height = 160
+        let sibling = DoorayNotification(recId: 2, title: "Other Room", subtitle: nil, body: "Other text",
+                                        deliveredDate: Date(), isTest: false, channelId: "2")
+        overlay.apply([.showBanner(sibling)])
+        XCTAssertEqual(overlay.activeBannerCount, 2)
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertEqual(panel.coalescedMessageCount, 1)
+        XCTAssertLessThan(panel.cardSize.height, normalHeight)
+        let spoken = spokenLabels().joined(separator: " | ")
+        XCTAssertTrue(spoken.contains("Synthetic report"), spoken)
+        XCTAssertTrue(spoken.contains("Synthetic attachment description"), spoken)
+        XCTAssertFalse(spoken.contains(note.body), spoken)
+
+        settings.update { $0.privacyModeEnabled = true }
+        overlay.refreshAppearance()
+        XCTAssertFalse(spokenLabels().joined().contains("Synthetic attachment description"))
+    }
+
     func testBannerAttachmentLinkRoutesThroughEngineAndUpdatesActiveCount() throws {
         let now = Date(timeIntervalSince1970: 1_796_173_200)
         let clock = FixedClock(now)

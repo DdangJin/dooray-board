@@ -674,19 +674,21 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public func refreshHeaderControls() {
         let now = nowProvider()
         let title = Self.resolvedDisplayTitle(settings: settings, displays: displaysProvider())
-        let undoTitle = snapshot.dismissedHistory.first?.title
-        let recallTitle = undoTitle == nil ? snapshot.nextReplayableNotification?.title : nil
+        let undo = snapshot.dismissedHistory.first
+        let recall = undo == nil ? snapshot.nextReplayableNotification : nil
         headerView.update(
             cards: snapshot.cards,
             snoozedCards: snapshot.snoozedCards,
             watcherStatus: snapshot.watcherStatus,
-            undoTitle: undoTitle,
-            recallTitle: recallTitle,
+            undoTitle: undo?.title,
+            recallTitle: recall?.title,
             settings: settings,
             targetDisplayTitle: title,
             boardWidth: frame.width,
             now: now,
-            calendar: calendar
+            calendar: calendar,
+            undoThread: undo?.thread,
+            recallThread: recall?.thread
         )
     }
 
@@ -1809,7 +1811,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public func buildBotTickerMenu(for botCards: [ChannelCard]) -> NSMenu {
         let menu = NSMenu()
         for card in botCards {
-            let displayTitle = ChannelTitleMatcher.displayTitle(card.title, hidingThreadTopic: settings.privacyModeEnabled)
+            let displayTitle = ConversationLabel.title(card.title, thread: card.thread, masked: settings.privacyModeEnabled)
             let snippet: String
             if settings.privacyModeEnabled {
                 snippet = ""
@@ -1835,7 +1837,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         let manageRoot = NSMenuItem(title: "개별 관리 (고정 · 링크 · 숨기기 · 닫기)", action: nil, keyEquivalent: "")
         let manageSub = NSMenu()
         for card in botCards {
-            let displayTitle = ChannelTitleMatcher.displayTitle(card.title, hidingThreadTopic: settings.privacyModeEnabled)
+            let displayTitle = ConversationLabel.title(card.title, thread: card.thread, masked: settings.privacyModeEnabled)
             let subRoot = NSMenuItem(title: "[\(displayTitle)] (\(card.messages.count)건)", action: nil, keyEquivalent: "")
             let sub = NSMenu()
 

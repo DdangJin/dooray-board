@@ -1406,6 +1406,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             persistentAttTitleLabel?.stringValue = ""
             persistentAttTextLabel?.stringValue = ""
         }
+        if compact && !privacyMasked, let text = notification.attachment?.text, !text.isEmpty {
+            // The presenter already includes the title; retain the description when the box is hidden.
+            cardView.accessibilitySummary += ", \(text)"
+        }
         if isExpanded || compact {
             persistentSubtitleLabel?.isHidden = true
             persistentAttBox?.isHidden = true
@@ -1606,29 +1610,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         return min(max(contentHeight, Self.minCardHeight), limit) + stackInset
     }
 
-    private func copyNotificationPayload() {
+    private func copyNotificationPayload(preferAttachmentLink: Bool = true) {
         let item = latestDisplayed
-        let payload: String
-        if let url = item.attachment?.validLinkURL {
-            payload = url.absoluteString
-        } else {
-            var parts: [String] = []
-            let title = ChannelTitleMatcher.displayTitle(item.title)
-            if let sender = item.sender, !sender.isEmpty {
-                parts.append(item.cleanBody.isEmpty ? "[\(title)] \(sender)" : "[\(title)] \(sender): \(item.cleanBody)")
-            } else if !item.cleanBody.isEmpty {
-                parts.append("[\(title)] \(item.cleanBody)")
-            } else {
-                parts.append("[\(title)]")
-            }
-            if let attTitle = item.attachment?.title, !attTitle.isEmpty {
-                parts.append(attTitle)
-            }
-            if let attText = item.attachment?.text, !attText.isEmpty {
-                parts.append(attText)
-            }
-            payload = parts.joined(separator: "\n")
-        }
+        let link = preferAttachmentLink ? item.attachment?.validLinkURL : nil
+        let payload = link?.absoluteString ?? MessageCopy.text(for: item, conversationTitle: item.title)
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(payload, forType: .string)
@@ -1820,7 +1805,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
     @objc private func contextCopyPayload() {
         guard !isClosing else { return }
-        copyNotificationPayload()
+        copyNotificationPayload(preferAttachmentLink: false)
     }
 
     @objc private func contextCopyCoalescedConversation() {

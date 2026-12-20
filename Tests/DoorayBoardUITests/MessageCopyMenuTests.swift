@@ -1,0 +1,113 @@
+import AppKit
+import DoorayBoardCore
+@testable import DoorayBoardUI
+import ObjectiveC
+import XCTest
+
+@MainActor
+private final class PasteboardDouble: NSObject {
+    var text: String?
+
+    @objc func clearContents() -> Int {
+        text = nil
+        return 0
+    }
+
+    @objc(setString:forType:)
+    func setString(_ value: String, forType type: String) -> Bool {
+        guard type == NSPasteboard.PasteboardType.string.rawValue else { return false }
+        text = value
+        return true
+    }
+}
+
+private final class SilentHapticFeedback: NSObject {
+    @objc(performFeedbackPattern:performanceTime:)
+    func perform(_ pattern: Int, performanceTime: Int) {}
+}
+
+@MainActor
+final class MessageCopyMenuTests: XCTestCase {
+    private let link = "https://example.com/review/77"
+    private let message = "[Review Room] Taylor: Please review the draft.\nDraft\nRevision two"
+
+    private func notification(link: String?) -> DoorayNotification {
+        DoorayNotification(
+            recId: 77, title: "Review Room", subtitle: nil, body: "Taylor: Please review the draft.",
+            sender: "Taylor", cleanBody: "Please review the draft.", priority: .group,
+            deliveredDate: Date(timeIntervalSince1970: 1_000), isTest: true, channelId: "77",
+            attachment: NotificationAttachment(title: "Draft", text: "Revision two", titleLink: link, colorHex: nil)
+        )
+    }
+
+    private func withPasteboardDouble(_ test: (PasteboardDouble) throws -> Void) throws {
+        let pasteboard = PasteboardDouble()
+        try substituteClassGetter(on: NSPasteboard.self, selector: "generalPasteboard", returning: pasteboard) {
+            try substituteClassGetter(on: NSHapticFeedbackManager.self, selector: "defaultPerformer", returning: SilentHapticFeedback()) {
+                try test(pasteboard)
+            }
+        }
+    }
+
+    private func substituteClassGetter(on type: AnyClass, selector: String, returning value: AnyObject,
+                                       _ test: () throws -> Void) throws {
+        let getter = try XCTUnwrap(class_getClassMethod(type, NSSelectorFromString(selector)))
+        // The original getter is never invoked, including during setup and restoration.
+        let block: @convention(block) (AnyObject) -> AnyObject = { _ in value }
+        let replacement = imp_implementationWithBlock(block)
+        let original = method_setImplementation(getter, replacement)
+        defer {
+            method_setImplementation(getter, original)
+            imp_removeBlock(replacement)
+        }
+        try test()
+    }
+
+    private func perform(_ title: String, in menu: NSMenu, capturing pasteboard: PasteboardDouble) throws -> String? {
+        pasteboard.text = nil
+        let index = try XCTUnwrap(menu.items.firstIndex { $0.title == title })
+        menu.performActionForItem(at: index)
+        return pasteboard.text
+    }
+
+    private func makeBoardCard(link: String?) -> BoardCardView {
+        let card = ChannelCard(channelId: "77", title: "Review Room", messages: [notification(link: link)])
+        return BoardCardView(
+            frame: NSRect(x: 0, y: 0, width: 420, height: 260), card: card, isHighlighted: false, scale: .medium,
+            onActivate: { _ in }, onDismiss: {}, onMute: {}, onTogglePin: {}, onSnooze: { _ in },
+            onOpenAttachmentLink: { _ in }, onToggleExpand: {}
+        )
+    }
+
+    func testBoardMessageCopyMenuSeparatesTextFromAttachmentLink() async throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        try withPasteboardDouble { pasteboard in
+            let linkedCard = makeBoardCard(link: link)
+            let menu = linkedCard.contextMenuForTesting()
+            let toolbar = try XCTUnwrap(linkedCard.actionButtonsForTesting.first { $0.toolTip == "첨부 링크 복사" })
+            XCTAssertTrue(toolbar.accessibilityPerformPress())
+            XCTAssertEqual(pasteboard.text, link, "Toolbar remains link-first")
+            XCTAssertEqual(try perform("첨부 링크 복사", in: menu, capturing: pasteboard), link)
+            XCTAssertEqual(try perform("메시지 복사", in: menu, capturing: pasteboard), message)
+
+            let unlinkedCard = makeBoardCard(link: nil)
+            XCTAssertEqual(try perform("메시지 복사", in: unlinkedCard.contextMenuForTesting(), capturing: pasteboard), message)
+        }
+    }
+
+    func testBannerMessageCopyMenuSeparatesTextFromAttachmentLink() async throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        try withPasteboardDouble { pasteboard in
+            let panel = BannerPanel(notification: notification(link: link))
+            defer { panel.close() }
+            let menu = panel.contextMenuForTesting()
+            panel.triggerCopyForTesting()
+            XCTAssertEqual(pasteboard.text, link, "Toolbar remains link-first")
+            XCTAssertEqual(try perform("첨부 링크 복사", in: menu, capturing: pasteboard), link)
+            XCTAssertEqual(try perform("메시지 복사", in: menu, capturing: pasteboard), message)
+
+            panel.update(with: notification(link: nil), settings: SettingsSnapshot(displayMode: .banner))
+            XCTAssertEqual(try perform("메시지 복사", in: panel.contextMenuForTesting(), capturing: pasteboard), message)
+        }
+    }
+}

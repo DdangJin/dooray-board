@@ -609,8 +609,10 @@ final class EndToEndContractTests: XCTestCase {
     func testFullSurfacePrivacyModeAndScreenSharingContract() {
         let now = Date(timeIntervalSince1970: 1_796_173_200)
         let h = makeHarness(now: now)
-        let threadTitle = "인프라방 | 비밀 장애 토픽"
-        let thread = ThreadIdentity(channelId: "th-1", parentRoom: "인프라방", topic: "비밀 장애 토픽")
+        let parent = "개발팀 | 운영"
+        let topic = "재시작 일정"
+        let threadTitle = "\(parent) | \(topic)"
+        let thread = ThreadIdentity(channelId: "42", parentRoom: parent, topic: topic)
         let secretSender = "김대외비"
         let secretBody = "비밀본문토큰_XYZ"
         let msg = DoorayNotification(
@@ -622,22 +624,23 @@ final class EndToEndContractTests: XCTestCase {
             priority: .mention,
             deliveredDate: now,
             isTest: false,
-            channelId: "th-1",
+            channelId: thread.channelId,
             attachment: NotificationAttachment(title: "비밀첨부제목", text: "비밀첨부본문", titleLink: nil, colorHex: nil),
             thread: thread
         )
-        let card = ChannelCard(channelId: "th-1", title: threadTitle, messages: [msg], isPinned: false)
+        let card = ChannelCard(channelId: thread.channelId, title: threadTitle, messages: [msg], isPinned: false)
 
         let cardVO = DefaultBoardPresenter.cardAccessibilitySummary(for: card, privacyModeEnabled: true)
         XCTAssertFalse(cardVO.contains(secretBody))
         XCTAssertFalse(cardVO.contains(secretSender))
-        XCTAssertFalse(cardVO.contains("비밀 장애 토픽"))
-        XCTAssertTrue(cardVO.contains("인프라방"))
+        XCTAssertFalse(cardVO.contains(topic))
+        XCTAssertTrue(cardVO.contains(parent))
 
         let bannerVO = DefaultBannerPresenter.accessibilitySummary(for: msg, privacyModeEnabled: true)
         XCTAssertFalse(bannerVO.contains(secretBody))
         XCTAssertFalse(bannerVO.contains(secretSender))
-        XCTAssertFalse(bannerVO.contains("비밀 장애 토픽"))
+        XCTAssertFalse(bannerVO.contains(topic))
+        XCTAssertTrue(bannerVO.contains(parent))
 
         var privSettings = h.settings.load()
         privSettings.privacyModeEnabled = true
@@ -653,7 +656,7 @@ final class EndToEndContractTests: XCTestCase {
             calendar: h.calendar.calendar,
             topUnreadTitles: [threadTitle]
         )
-        XCTAssertFalse(iconState.tooltip.contains("비밀 장애 토픽"))
+        XCTAssertFalse(iconState.tooltip.contains(topic))
         XCTAssertTrue(iconState.tooltip.contains("내용 가림"))
 
         let botTicker = BotTickerBarView(
@@ -665,7 +668,8 @@ final class EndToEndContractTests: XCTestCase {
         )
         XCTAssertFalse(botTicker.summaryTextForTesting.contains(secretBody))
         XCTAssertFalse(botTicker.summaryTextForTesting.contains("비밀첨부제목"))
-        XCTAssertFalse(botTicker.summaryTextForTesting.contains("비밀 장애 토픽"))
+        XCTAssertFalse(botTicker.summaryTextForTesting.contains(topic))
+        XCTAssertTrue(botTicker.summaryTextForTesting.contains(parent))
         XCTAssertTrue(botTicker.summaryTextForTesting.contains("내용 가림"))
 
         let header = BoardHeaderView(boardWidth: 1180, targetDisplayTitle: h.display.name)
@@ -679,12 +683,12 @@ final class EndToEndContractTests: XCTestCase {
             targetDisplayTitle: h.display.name,
             boardWidth: 1180,
             now: now,
-            calendar: h.calendar.calendar
+            calendar: h.calendar.calendar,
+            undoThread: thread
         )
-        XCTAssertFalse(header.undoToolTipForTesting?.contains("비밀 장애 토픽") ?? false)
-        XCTAssertFalse(header.undoToolTipForTesting?.contains("↩ ") ?? false)
+        XCTAssertEqual(header.undoToolTipForTesting, "'\(parent)' 되돌리기")
         let snoozeTitles = header.buildSnoozedMenuForTesting().items.map(\.title)
-        XCTAssertFalse(snoozeTitles.joined(separator: "\n").contains("비밀 장애 토픽"))
+        XCTAssertEqual(snoozeTitles, ["\(parent) (10:30 복귀 · 지금 보기)"])
 
         let boardPanel = DedicatedBoardPanel(
             frame: NSRect(x: -5000, y: -5000, width: 1280, height: 800),
@@ -707,10 +711,11 @@ final class EndToEndContractTests: XCTestCase {
             settings: privSettings
         )
         boardPanel.triggerCardActionForTesting(.mute, cardId: card.id)
-        XCTAssertFalse(boardPanel.undoToastMessageForTesting.contains("비밀 장애 토픽"))
+        XCTAssertFalse(boardPanel.undoToastMessageForTesting.contains(topic))
         let botMenuText = boardPanel.botTickerMenuForTesting(for: [card]).items.map(\.title).joined(separator: "\n")
         XCTAssertFalse(botMenuText.contains(secretBody))
-        XCTAssertFalse(botMenuText.contains("비밀 장애 토픽"))
+        XCTAssertFalse(botMenuText.contains(topic))
+        XCTAssertTrue(botMenuText.contains(parent))
 
         let qcState = QuickControlState(
             settings: privSettings,
@@ -740,10 +745,10 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertEqual(qc.sharingType, .none)
         qc.simulateRecentDrawerToggleForTesting()
         XCTAssertFalse(qc.highPriorityRowLabelsListForTesting.joined(separator: "\n").contains(secretBody))
-        XCTAssertFalse(qc.highPriorityRowLabelsListForTesting.joined(separator: "\n").contains("비밀 장애 토픽"))
+        XCTAssertFalse(qc.highPriorityRowLabelsListForTesting.joined(separator: "\n").contains(topic))
         XCTAssertFalse(qc.recentDrawerRowLabelsListForTesting.joined(separator: "\n").contains(secretBody))
-        XCTAssertFalse(qc.recentDrawerRowLabelsListForTesting.joined(separator: "\n").contains("비밀 장애 토픽"))
-        XCTAssertFalse(qc.undoRecoveryButtonForTesting?.title.contains("비밀 장애 토픽") ?? false)
+        XCTAssertFalse(qc.recentDrawerRowLabelsListForTesting.joined(separator: "\n").contains(topic))
+        XCTAssertEqual(qc.undoRecoveryButtonForTesting?.title, parent)
 
         privSettings.hideFromScreenSharing = false
         qc.update(state: QuickControlState(

@@ -349,6 +349,8 @@ public final class ClickableAttachmentBox: NSView {
 
     public var onTap: (() -> Void)? {
         didSet {
+            // A reused attachment must not complete a press made on its old action.
+            isPressed = false
             if onTap == nil {
                 isHovered = false
             }

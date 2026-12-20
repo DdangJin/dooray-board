@@ -482,32 +482,10 @@ public final class BoardCardView: AccessibleCardContainerView {
         }
     }
 
-    private func copyLatestPayload() {
+    private func copyLatestPayload(preferAttachmentLink: Bool = true) {
         guard let latest = card.messages.first else { return }
-        let copiedLink: Bool
-        let payload: String
-        if let linkURL = latest.attachment?.validLinkURL {
-            payload = linkURL.absoluteString
-            copiedLink = true
-        } else {
-            copiedLink = false
-            var parts: [String] = []
-            let title = ChannelTitleMatcher.displayTitle(card.title)
-            if let sender = latest.sender, !sender.isEmpty {
-                parts.append(latest.cleanBody.isEmpty ? "[\(title)] \(sender)" : "[\(title)] \(sender): \(latest.cleanBody)")
-            } else if !latest.cleanBody.isEmpty {
-                parts.append("[\(title)] \(latest.cleanBody)")
-            } else {
-                parts.append("[\(title)]")
-            }
-            if let attTitle = latest.attachment?.title, !attTitle.isEmpty {
-                parts.append(attTitle)
-            }
-            if let attText = latest.attachment?.text, !attText.isEmpty {
-                parts.append(attText)
-            }
-            payload = parts.joined(separator: "\n")
-        }
+        let link = preferAttachmentLink ? latest.attachment?.validLinkURL : nil
+        let payload = link?.absoluteString ?? MessageCopy.text(for: latest, conversationTitle: card.title)
 
         let pb = NSPasteboard.general
         pb.clearContents()
@@ -518,7 +496,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         let isCompactCopy = (scale == .compact || isDense || bounds.width < 480)
         let animated = !MotionPolicy.shouldReduceMotion(input: motionInputProvider())
         copyButton.setLeadingSymbol("checkmark", animated: animated)
-        copyButton.setTitle(isCompactCopy ? nil : (copiedLink ? "링크 복사됨" : "복사됨"))
+        copyButton.setTitle(isCompactCopy ? nil : (link != nil ? "링크 복사됨" : "복사됨"))
         let restore = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -2217,7 +2195,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     @objc private func contextCopyPayload() {
-        copyLatestPayload()
+        copyLatestPayload(preferAttachmentLink: false)
     }
 
     @objc private func contextCopyFullConversation() {

@@ -144,7 +144,7 @@ public final class BotTickerBarView: AccessibleCardContainerView {
         closeButton.updateHeight(round(22 * mult), iconSize: round(10 * mult))
 
         var summaryParts = botCards.prefix(4).map { card -> String in
-            let displayTitle = ChannelTitleMatcher.displayTitle(card.title, hidingThreadTopic: privacyModeEnabled)
+            let displayTitle = ConversationLabel.title(card.title, thread: card.thread, masked: privacyModeEnabled)
             if privacyModeEnabled {
                 return "[\(displayTitle)] (\(card.messages.count)건 · 내용 가림)"
             }

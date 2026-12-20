@@ -10,6 +10,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     private let gap: CGFloat = 10
 
     private var activeBanners: [BannerPanel] = []
+    private var fadingBanners: [ObjectIdentifier: BannerPanel] = [:]
     var bannerSummarizer: (any MessageSummarizerPort)?
     private var applyingEffects = false
     private weak var expandedBanner: BannerPanel?
@@ -286,6 +287,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
 
     public func refreshAppearance() {
         let settings = settingsProvider()
+        // Don't repaint a window that's already closing; remove its unmasked surface immediately.
+        if settings.privacyModeEnabled { finishFadingBanners() }
         boardPanel?.refreshAppearance(settings: settings)
         for panel in activeBanners {
             panel.updateSettings(settings, updateFrameImmediately: false)
@@ -299,6 +302,12 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         let hide = settingsProvider().hideFromScreenSharing
         boardPanel?.updateSharingType(hideFromScreenSharing: hide)
         for panel in activeBanners {
+            panel.updateSharingType(hideFromScreenSharing: hide)
+        }
+        for panel in fadingBanners.values {
+            panel.updateSharingType(hideFromScreenSharing: hide)
+        }
+        for panel in navigationPanels where !activeBanners.contains(where: { $0 === panel }) {
             panel.updateSharingType(hideFromScreenSharing: hide)
         }
     }
@@ -917,6 +926,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     }
 
     private func dismissAllBanners(animated: Bool) {
+        if !animated { finishFadingBanners() }
         clearExpansion()
         finishNavigation()
         let copy = activeBanners
@@ -933,29 +943,43 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         if expandedBanner === panel { clearExpansion() }
         activeBanners.remove(at: idx)
 
-        let finishClose: @MainActor () -> Void = { [logger] in
-            let finish = logger?.beginMemoryMeasurement(.bannerClose)
-            defer { finish?() }
-            panel.orderOut(nil)
-            panel.close()
-        }
-
         // If siblings will move into this spot, remove the old surface before placing them.
         if animated && panel.isVisible && (!relayout || activeBanners.isEmpty)
             && shouldAnimateBanners(to: [panel.frame]) {
+            let id = ObjectIdentifier(panel)
+            fadingBanners[id] = panel
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.18
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
                 panel.animator().alphaValue = 0
-            }, completionHandler: {
+            }, completionHandler: { [weak self, logger] in
                 MainActor.assumeIsolated {
-                    finishClose()
+                    if let self {
+                        if let panel = self.fadingBanners.removeValue(forKey: id) {
+                            Self.closeBanner(panel, logger: logger)
+                        }
+                    } else {
+                        Self.closeBanner(panel, logger: logger)
+                    }
                 }
             })
         } else {
-            finishClose()
+            Self.closeBanner(panel, logger: logger)
         }
         if relayout { relayoutIfNeeded() }
+    }
+
+    private func finishFadingBanners() {
+        let panels = fadingBanners.values
+        fadingBanners.removeAll()
+        for panel in panels { Self.closeBanner(panel, logger: logger) }
+    }
+
+    private static func closeBanner(_ panel: BannerPanel, logger: (any LoggerPort)?) {
+        let finish = logger?.beginMemoryMeasurement(.bannerClose)
+        defer { finish?() }
+        panel.orderOut(nil)
+        panel.close()
     }
 
     /// Window animations only advance on a connected display, so frames off every screen (an unplugged monitor) are applied directly.

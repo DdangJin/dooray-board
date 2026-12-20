@@ -427,7 +427,9 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         targetDisplayTitle: String,
         boardWidth: CGFloat,
         now: Date,
-        calendar: Calendar = .autoupdatingCurrent
+        calendar: Calendar = .autoupdatingCurrent,
+        undoThread: ThreadIdentity? = nil,
+        recallThread: ThreadIdentity? = nil
     ) {
         self.currentSnoozedSummaries = snoozedCards.sorted { $0.wakeAt < $1.wakeAt }
         self.currentWakeTimeNow = now
@@ -467,15 +469,14 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             )
         }
 
-        let maskTitleForHeader: (String) -> String = { title in
-            ChannelTitleMatcher.displayTitle(title, hidingThreadTopic: settings.privacyModeEnabled)
-        }
         if let undoTitle, !undoTitle.isEmpty {
+            let title = ConversationLabel.title(undoTitle, thread: undoThread, masked: settings.privacyModeEnabled)
             undoButton.isHidden = false
-            undoButton.toolTip = "'\(maskTitleForHeader(undoTitle))' 되돌리기"
+            undoButton.toolTip = "'\(title)' 되돌리기"
         } else if let recallTitle, !recallTitle.isEmpty {
+            let title = ConversationLabel.title(recallTitle, thread: recallThread, masked: settings.privacyModeEnabled)
             undoButton.isHidden = false
-            undoButton.toolTip = "사라진 최근 알림 다시 보기: '\(maskTitleForHeader(recallTitle))' (계속 눌러 이전 알림 불러오기)"
+            undoButton.toolTip = "사라진 최근 알림 다시 보기: '\(title)' (계속 눌러 이전 알림 불러오기)"
         } else {
             undoButton.isHidden = true
             undoButton.toolTip = nil
@@ -784,7 +785,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         let menu = NSMenu()
         for entry in currentSnoozedSummaries {
             let timeStr = BoardFormatters.formatWakeTime(entry.wakeAt, relativeTo: currentWakeTimeNow, calendar: currentCalendar)
-            let displayTitle = ChannelTitleMatcher.displayTitle(entry.card.title, hidingThreadTopic: currentPrivacyModeEnabled)
+            let displayTitle = ConversationLabel.title(entry.card.title, thread: entry.card.thread, masked: currentPrivacyModeEnabled)
             let item = NSMenuItem(
                 title: "\(displayTitle) (\(timeStr) 복귀 · 지금 보기)",
                 action: #selector(wakeSnoozedMenuItemTapped(_:)),

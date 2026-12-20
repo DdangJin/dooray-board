@@ -1,6 +1,29 @@
 import DoorayBoardCore
 import Foundation
 
+enum ConversationLabel {
+    static func title(_ title: String, thread: ThreadIdentity?, masked: Bool) -> String {
+        if masked, let thread {
+            return ChannelTitleMatcher.displayTitle(thread.parentRoom)
+        }
+        return ChannelTitleMatcher.displayTitle(title, hidingThreadTopic: masked)
+    }
+}
+
+enum MessageCopy {
+    static func text(for message: DoorayNotification, conversationTitle: String) -> String {
+        var header = "[\(ChannelTitleMatcher.displayTitle(conversationTitle))]"
+        if let sender = message.sender, !sender.isEmpty {
+            header += " \(sender)"
+            if !message.cleanBody.isEmpty { header += ":" }
+        }
+        if !message.cleanBody.isEmpty { header += " \(message.cleanBody)" }
+        if let title = message.attachment?.title, !title.isEmpty { header += "\n\(title)" }
+        if let text = message.attachment?.text, !text.isEmpty { header += "\n\(text)" }
+        return header
+    }
+}
+
 public struct DefaultBoardPresenter: BoardPresenterProtocol {
     public init() {}
 

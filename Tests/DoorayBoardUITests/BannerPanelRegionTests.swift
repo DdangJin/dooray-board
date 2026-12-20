@@ -29,6 +29,37 @@ final class BannerPanelRegionTests: XCTestCase {
         NSApplication.shared.setActivationPolicy(.prohibited)
     }
 
+    func testInterruptedAttachmentPressCannotOpenReplacementLink() throws {
+        let (panel, root, card, _) = try makePanel(scale: 100, withSummary: false, media: .none)
+        defer { panel.close() }
+        panel.setFrameOrigin(NSPoint(x: -5000, y: -5000))
+        panel.showWithoutActivating()
+        XCTAssertTrue(panel.isVisible)
+        var links: [URL] = []
+        panel.onOpenAttachmentLinkRequested = { _, url in links.append(url) }
+
+        let original = try XCTUnwrap(card.attachmentBoxes.first)
+        let point = rect(of: original, in: card).center
+        let pressed = try XCTUnwrap(hit(at: point, through: root, card: card))
+        XCTAssertTrue(pressed === original || pressed.isDescendant(of: original))
+        try pressed.mouseDown(with: mouse(.leftMouseDown, at: point, card: card))
+
+        let newLink = try XCTUnwrap(URL(string: "https://example.com/replacement"))
+        panel.coalesce(DoorayNotification(
+            recId: 8, title: "Example room", subtitle: nil, body: "A message with a link.",
+            deliveredDate: Date(timeIntervalSince1970: 8), isTest: false, channelId: "region-test",
+            attachment: NotificationAttachment(title: "Example attachment", text: nil,
+                                               titleLink: newLink.absoluteString, colorHex: nil)
+        ))
+        root.layoutSubtreeIfNeeded()
+        let replacement = try XCTUnwrap(card.attachmentBoxes.first)
+        XCTAssertTrue(rect(of: replacement, in: card).contains(point))
+        try pressed.mouseUp(with: mouse(.leftMouseUp, at: point, card: card))
+        XCTAssertTrue(links.isEmpty, "Interrupted press opened \(links)")
+        try click(point, through: root, card: card, owner: replacement)
+        XCTAssertEqual(links, [newLink])
+    }
+
     func testRealPanelClickRegionsAtAllScales() throws {
         for scale in [70, 100, 160] {
             for withSummary in [false, true] {
