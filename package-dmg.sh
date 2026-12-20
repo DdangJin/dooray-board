@@ -57,6 +57,10 @@ cleanup() {
         rm -rf "$PUBLISH_DIR" || status=1
     fi
     rm -rf "$STAGE_PARENT" || status=1
+    # Once committed, a cleanup error cannot turn a published pair into a failed run.
+    if $published; then
+        exit 0
+    fi
     exit "$status"
 }
 trap cleanup EXIT
@@ -241,6 +245,15 @@ hdiutil verify "$STAGED_DMG" >/dev/null
     shasum -a 256 -c "$CHECKSUM_FILENAME" >/dev/null
 )
 
+# Lock the existing output directory, not a replaceable artifact or PID file.
+# flock belongs to the open file description shared with Perl. Bash keeps it
+# through EXIT (including rollback); the kernel releases it on last close.
+exec 9< "$OUTPUT_DIR"
+/usr/bin/perl -MFcntl=:flock -e '
+    open my $directory, "<&=9" or die "Cannot use the output directory handle: $!\n";
+    flock $directory, LOCK_EX or die "Cannot lock the output directory: $!\n";
+'
+
 for name in "$DMG_FILENAME" "$CHECKSUM_FILENAME"; do
     target="$OUTPUT_DIR/$name"
     if [[ -L "$target" || ( -e "$target" && ! -f "$target" ) ]]; then
@@ -260,9 +273,9 @@ done
 for name in "$DMG_FILENAME" "$CHECKSUM_FILENAME"; do
     mv -h "$PUBLISH_DIR/$name" "$OUTPUT_DIR/$name"
 done
-published=true
 
-echo "Created verified DMG:"
-ls -lh "$OUTPUT_DIR/$DMG_FILENAME"
 lipo -info "$MACOS_DIR/DoorayBoard"
+ls -lh "$OUTPUT_DIR/$DMG_FILENAME"
 cat "$OUTPUT_DIR/$CHECKSUM_FILENAME"
+echo "Created verified DMG: $OUTPUT_DIR/$DMG_FILENAME"
+published=true

@@ -117,7 +117,10 @@ set -eu
 case "$1" in
     -archs) printf '%s\n' "${2##*.}" ;;
     -create) printf 'synthetic universal binary\n' > "$5" ;;
-    -info) printf 'arm64 x86_64\n' ;;
+    -info)
+        [[ "$FAIL_PHASE" != diagnostics ]] || exit 1
+        printf 'arm64 x86_64\n'
+        ;;
     *) [[ "$2" == -verify_arch && -f "$1" ]] ;;
 esac
 SH
@@ -131,11 +134,14 @@ SH
 set -eu
 case "$1" in
     create)
-        printf 'new synthetic image\n' > "${!#}"
+        printf '%s synthetic image\n' "$PACKAGE_WRITER" > "${!#}"
         [[ "$FAIL_PHASE" != create ]]
         ;;
     verify)
-        [[ $(<"$2") == 'new synthetic image' && "$FAIL_PHASE" != verify ]]
+        [[ $(<"$2") == "$PACKAGE_WRITER synthetic image" && "$FAIL_PHASE" != verify ]] || exit 1
+        if [[ "$PACKAGE_WRITER" == second ]]; then
+            printf 'staged\n' > "$DMG_FIXTURE/second-ready"
+        fi
         ;;
     *) exit 2 ;;
 esac
@@ -149,6 +155,13 @@ if [[ "$destination" == "$OUTPUT_DIR/SHA256SUMS.txt" && "$source" != */backup/* 
     case "$FAIL_PHASE" in
         replace) exit 1 ;;
         signal) /bin/kill -TERM "$PPID"; exit 1 ;;
+        concurrent)
+            if [[ "$PACKAGE_WRITER" == first ]]; then
+                printf 'publishing\n' > "$DMG_FIXTURE/first-ready"
+                read -r -t 10 release < "$DMG_FIXTURE/first-release"
+                [[ "$release" == continue ]]
+            fi
+            ;;
     esac
 fi
 if [[ "$FAIL_PHASE" == restore && "$destination" == "$OUTPUT_DIR/$DMG_NAME" ]]; then
@@ -160,12 +173,23 @@ fi
 exec /bin/mv "$@"
 SH
     chmod +x "$work/bin/"*
-    fail() { printf 'DMG %s: %s\n' "$case_name" "$*" >&2; cat "$work/log" >&2; exit 1; }
+    fail() {
+        printf 'DMG %s: %s\n' "$case_name" "$*" >&2
+        if [[ "$case_name" == concurrent ]]; then
+            for log in "$work/log-first" "$work/log-second"; do
+                [[ ! -f "$log" ]] || cat "$log" >&2
+            done
+        else
+            cat "$work/log" >&2
+        fi
+        exit 1
+    }
     package() {
-        local status=0
+        local status=0 writer="${3:-new}" log="$work/log${3:+-$3}"
         PATH="$work/bin:$PATH" OUTPUT_DIR="$output" DMG_NAME="$dmg" FAIL_PHASE="$1" SIGN_IDENTITY=- NOTARY_PROFILE='' \
-            "$work/checkout/package-dmg.sh" --from-slices "$work/slices" > "$work/log" 2>&1 || status=$?
-        [[ "$status" == "$2" ]] || fail "expected exit $2, got $status"
+            DMG_FIXTURE="$work" PACKAGE_WRITER="$writer" \
+            "$work/checkout/package-dmg.sh" --from-slices "$work/slices" > "$log" 2>&1 || status=$?
+        [[ "$status" == "$2" ]] || fail "expected exit $2, got $status ($writer)"
     }
     seed_pair() {
         output="$work/$case_name"
@@ -178,12 +202,16 @@ SH
         [[ $(<"$output/$dmg") == "$1 synthetic image" ]] || fail "expected $1 image"
         (cd "$output" && shasum -a 256 -c SHA256SUMS.txt >/dev/null) || fail 'image and checksum do not match'
     }
-    for case_name in create verify replace signal; do
+    for case_name in create verify replace signal diagnostics; do
         seed_pair
         status=1
         [[ "$case_name" != signal ]] || status=143
         package "$case_name" "$status"
         check_pair previous
+        if [[ "$case_name" == signal ]]; then
+            package none 0
+            check_pair new
+        fi
     done
     for case_name in image-only checksum-only neither; do
         seed_pair
@@ -224,7 +252,35 @@ SH
     seed_pair
     package none 0
     check_pair new
-    printf 'DMG publication: 11 cases passed.\n'
+
+    case_name=concurrent
+    seed_pair
+    mkfifo "$work/first-ready" "$work/first-release" "$work/second-ready"
+    exec 7<>"$work/first-ready" 8<>"$work/first-release" 6<>"$work/second-ready"
+    package concurrent 0 first &
+    first=$!
+    read -r -t 5 ready <&7 && [[ "$ready" == publishing ]] || fail 'first writer did not reach its checksum rename'
+
+    # The first image is installed, but its checksum is paused. On an unlocked
+    # implementation finish both of the second writer's renames before resuming
+    # the first. A locked writer must be allowed to finish before we wait.
+    if /usr/bin/perl -MFcntl=:flock -e '
+        open my $dir, "<", $ARGV[0] or die $!;
+        exit(flock($dir, LOCK_EX | LOCK_NB) ? 0 : 1);
+    ' "$output"; then
+        package concurrent 0 second
+        printf 'continue\n' >&8
+        wait "$first"
+    else
+        package concurrent 0 second &
+        second=$!
+        read -r -t 5 ready <&6 && [[ "$ready" == staged ]] || fail 'second writer did not stage while the first was paused'
+        printf 'continue\n' >&8
+        wait "$first"
+        wait "$second"
+    fi
+    check_pair second
+    printf 'DMG publication: 13 cases passed.\n'
 )
 
 # Tag verification tests (run the workflow's actual verification shell block).
