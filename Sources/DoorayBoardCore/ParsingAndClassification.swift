@@ -691,21 +691,22 @@ public enum NotificationClassifier {
         attachment: NotificationAttachment? = nil,
         rule: MentionRule,
         explicitSender: String? = nil,
+        inferSenderFromBody: Bool = true,
         thread: ThreadIdentity? = nil,
         channelLogId: String? = nil,
         channelSeq: Int64? = nil,
         originalBody: String? = nil
     ) -> DoorayNotification {
-        let trimmedExplicitSender = explicitSender?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSender = explicitSender?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let resolvedSender: String?
         let resolvedCleanBody: String
-        if let explicit = trimmedExplicitSender, !explicit.isEmpty {
-            resolvedSender = explicit
-            resolvedCleanBody = MessageParser.cleanBodyPreservingPrefix(body)
-        } else {
+        if inferSenderFromBody && trimmedSender.isEmpty {
             let parsed = MessageParser.parse(body: body)
             resolvedSender = parsed.sender
             resolvedCleanBody = parsed.cleanBody
+        } else {
+            resolvedSender = trimmedSender.isEmpty ? nil : trimmedSender
+            resolvedCleanBody = MessageParser.cleanBodyPreservingPrefix(body)
         }
         var result = DoorayNotification(
             id: id, recId: recId, title: title, subtitle: subtitle, body: originalBody ?? body,

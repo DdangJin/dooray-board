@@ -134,6 +134,63 @@ struct DoorayThreadReplyWatcherTests {
         }()
     }
 
+    @Test("Server replies keep their full body when the sender lookup misses")
+    func unresolvedServerSenderPreservesBody() throws {
+        let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_796_200_000))
+        let scheduler = FakeScheduler(clock: clock)
+        let logsFetcher = StubLogsFetcher()
+        let threadId = "7101001"
+        logsFetcher.setThreadSnapshot(threadWatcherSnapshot(threadId, seq: 1, readSeq: 1, at: clock.now()))
+        let watcher = DoorayThreadReplyWatcher(
+            logsFetcher: logsFetcher,
+            settingsStore: InMemorySettingsStore(),
+            memberIdProvider: { "1001" },
+            activeChannelIdProvider: { nil },
+            clock: clock,
+            calendar: StubCalendar(),
+            scheduler: scheduler,
+            logger: StubLogger(),
+            callbackQueue: nil,
+            unreadCheckDelay: 2,
+            minPollCooldown: 2,
+            initialLowPowerMode: false
+        )
+        let emitted = LockedArray<DoorayNotification>()
+        watcher.onNotifications = { for item in $0 { emitted.append(item) } }
+        watcher.start()
+        defer { watcher.stop() }
+        watcher.flushForTesting()
+
+        clock.advance(by: 5)
+        let now = clock.now()
+        let wrappedBody = #"{"type":0,"text":"검토: 완료"}"#
+        var wrapped = DoorayChannelLogEntry(
+            id: "m2", channelId: threadId, seq: 2, type: 0, senderId: "2002", senderName: nil,
+            sentAt: now, text: "검토: 완료", isBotMessage: false, attachment: nil
+        )
+        wrapped.originalEnvelope = wrappedBody
+        let plain = DoorayChannelLogEntry(
+            id: "m3", channelId: threadId, seq: 3, type: 0, senderId: "2002", senderName: nil,
+            sentAt: now, text: "테스트: 완료", isBotMessage: false, attachment: nil
+        )
+        logsFetcher.setThreadSnapshot(threadWatcherSnapshot(
+            threadId, seq: 3, readSeq: 1, at: now, entries: [wrapped, plain]
+        ))
+        watcher.recordUnreadCountIncreased(activeChannelId: nil)
+        watcher.flushForTesting()
+        scheduler.advance(by: 2)
+        watcher.flushForTesting()
+
+        let wrappedReply = try #require(emitted.elements.first { $0.channelSeq == 2 })
+        #expect(wrappedReply.sender == nil)
+        #expect(wrappedReply.cleanBody == "검토: 완료")
+        #expect(wrappedReply.body == wrappedBody)
+
+        let plainReply = try #require(emitted.elements.first { $0.channelSeq == 3 })
+        #expect(plainReply.sender == nil)
+        #expect(plainReply.cleanBody == "테스트: 완료")
+    }
+
     @Test("Tracks muted alert-room thread, baselines self posts, emits peer reply on unread increase, and avoids OS dupes")
     func tracksMutedThreadEmitsPeerReplyAndDedupsOS() throws {
         let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_796_200_000))

@@ -1157,6 +1157,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             attachment: entry.attachment,
             rule: mentionRule,
             explicitSender: sender,
+            inferSenderFromBody: false,
             thread: identity,
             channelLogId: entry.channelLogId,
             channelSeq: entry.seq,
