@@ -227,6 +227,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         overlayCoordinator.endBannerNavigation()
     }
 
+    func handleScreenLocked() {
+        quickControlPanel?.dismiss()
+        sessionCoordinator.handleScreenLocked()
+    }
+
     public func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         installMainMenu()
@@ -460,7 +465,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.sessionCoordinator.handleScreenLocked()
+                self?.handleScreenLocked()
             }
         }
 
@@ -480,7 +485,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.sessionCoordinator.handleScreenLocked()
+                self?.handleScreenLocked()
             }
         }
 

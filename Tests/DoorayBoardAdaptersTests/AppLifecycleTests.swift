@@ -6,6 +6,10 @@ struct AppLifecycleTests {
         try runFixture("UpdateRelaunch")
     }
 
+    @Test func screenLockDismissesQuickControl() throws {
+        try runFixture("ScreenLock")
+    }
+
     private func runFixture(_ name: String) throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
