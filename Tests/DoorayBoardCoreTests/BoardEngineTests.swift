@@ -234,6 +234,135 @@ struct BoardEngineTests {
         #expect(merged.cleanBody == "확인했습니다.")
     }
 
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], ["plain", "wrapped", "photo", "file", "sticker"])
+    func deliveryTransitions(mode: DisplayMode, kind: String) throws {
+        let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
+        let osText: String
+        let expected: String
+        switch kind {
+        case "plain": osText = "확인"; expected = osText
+        case "wrapped": osText = #"{"type":0,"text":"검토: 완료"}"#; expected = "검토: 완료"
+        case "photo": osText = #"{"type":0,"text":"사진을 보냈습니다."}"#; expected = "[사진] example.png"
+        case "file": osText = #"{"type":0,"text":"파일을 보냈습니다."}"#; expected = "[파일] example.csv"
+        default: osText = "스티커를 보냈습니다."; expected = "[스티커]"
+        }
+        for osFirst in [true, false] {
+            for late in [true, false] {
+                for action in ["reclassify", "snooze", "switch", "read"] {
+                    let context = "\(kind), \(mode), osFirst=\(osFirst), late=\(late), \(action)"
+                    let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, playSoundOnHighPriority: true))
+                    let engine = h.engine
+                    let os = makeNotif(recId: 47, title: "Example | Topic", body: "Example  Sender: \(osText)",
+                                       deliveredDate: h.clock.now(), channelId: "123")
+                    let server = DoorayNotification(
+                        recId: 0, title: os.title, subtitle: nil, body: expected, sender: "Example Sender",
+                        priority: .mention, deliveredDate: os.deliveredDate.addingTimeInterval(-0.2),
+                        isTest: false, channelId: "123", thread: thread, channelLogId: "900", channelSeq: 3
+                    )
+                    if !late { engine.confirmThreads([thread]) }
+                    let first = osFirst ? os : server
+                    engine.show(first)
+                    h.clock.advance(by: 4)
+                    var effects = engine.show(osFirst ? server : os)
+                    if late { effects += engine.confirmThreads([thread]) }
+                    let once = engine.snapshot.recentNotifications
+                    effects += engine.show(server)
+                    effects += engine.show(os)
+                    #expect(engine.snapshot.recentNotifications == once, "\(context)")
+                    #expect(!effects.contains(.playHighPrioritySound), "\(context)")
+                    #expect(presented(effects).isEmpty, "\(context)")
+                    let merged = try #require(engine.snapshot.recentNotifications.first)
+                    #expect(engine.snapshot.recentNotifications.count == 1, "\(context)")
+                    #expect(merged.id == first.id && merged.deliveredDate == first.deliveredDate, "\(context)")
+                    #expect(merged.body == os.body && merged.cleanBody == expected, "\(context)")
+                    #expect(merged.sender == server.sender, "\(context)")
+                    #expect(merged.thread == thread && merged.channelSeq == 3 && merged.channelLogId == "900", "\(context)")
+                    let cardID = try #require(mode == .banner ? first.id : engine.snapshot.cards.first?.id)
+                    switch action {
+                    case "reclassify":
+                        h.store.update { $0.mentionKeywords = [expected] }
+                        #expect(!engine.reclassifyAll().contains(.playHighPrioritySound), "\(context)")
+                    case "snooze", "read":
+                        engine.snoozeCard(cardId: cardID, duration: 60)
+                        let pending = try #require(engine.snapshot.snoozedCards.first)
+                        #expect(pending.card.messages.map(\.cleanBody) == [expected], "\(context)")
+                        engine.reclassifyAll()
+                        if action == "read" { engine.markThreadRead(channelId: "123", through: 3) }
+                        let wake = engine.wakeSnoozedCard(cardId: pending.id)
+                        #expect(engine.snapshot.snoozedCards.isEmpty, "\(context)")
+                        if action == "read" {
+                            #expect(presented(wake).isEmpty && engine.bannerNotifications.isEmpty && engine.snapshot.cards.isEmpty, "\(context)")
+                            let duplicate = engine.show(server) + engine.show(os)
+                            #expect(presented(duplicate).isEmpty && !duplicate.contains(.playHighPrioritySound), "\(context)")
+                            #expect(engine.bannerNotifications.isEmpty && engine.snapshot.cards.isEmpty, "\(context)")
+                            engine.replayNotification(id: first.id)
+                            let replay = mode == .banner ? engine.bannerNotifications : engine.snapshot.cards.flatMap(\.messages)
+                            #expect(replay.map(\.cleanBody) == [expected], "\(context)")
+                            continue
+                        }
+                    default:
+                        // Switching to banners retains board history without replaying notifications.
+                        if mode == .dedicatedBoard {
+                            #expect(presented(engine.setDisplayMode(.banner)).isEmpty, "\(context)")
+                        }
+                        engine.setDisplayMode(.dedicatedBoard)
+                        #expect(engine.bannerNotifications.isEmpty, "\(context)")
+                    }
+                    let visible = engine.snapshot.displayMode == .banner ? engine.bannerNotifications : engine.snapshot.cards.flatMap(\.messages)
+                    #expect(visible.map(\.cleanBody) == [expected], "\(context)")
+                    #expect(visible.first?.id == first.id && visible.first?.channelSeq == 3, "\(context)")
+                    #expect(engine.snapshot.recentNotifications.map(\.cleanBody) == [expected], "\(context)")
+                }
+            }
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func mergedDeliveryRetainsPreviewAndServerMetadata(osFirst: Bool) throws {
+        let h = makeHarness()
+        let preview = Data([1, 2, 3])
+        let os = makeNotif(recId: 71, title: "Example", body: "Sender: 사진을 보냈습니다.",
+                           deliveredDate: h.clock.now(), channelId: "123",
+                           attachment: NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: preview))
+        let server = DoorayNotification(
+            recId: 0, title: os.title, subtitle: nil, body: "[사진] example.png", sender: "Sender",
+            deliveredDate: os.deliveredDate, isTest: false, channelId: "123",
+            attachment: NotificationAttachment(title: "Report", text: nil, titleLink: "https://example.com/report", colorHex: nil),
+            thread: ThreadIdentity(channelId: "123", parentChannelId: "456", parentRoom: "Example", topic: "Topic"),
+            channelSeq: 3
+        )
+        h.engine.show(osFirst ? os : server)
+        h.engine.show(osFirst ? server : os)
+        h.engine.reclassifyAll()
+        let merged = try #require(h.engine.snapshot.cards.first?.messages.first)
+        #expect(merged.attachment?.previewData == preview)
+        #expect(merged.attachment?.titleLink == server.attachment?.titleLink)
+        #expect(merged.attachment?.title == "Report")
+        #expect(merged.thread?.parentChannelId == "456")
+    }
+
+    @Test func wrappedUploadSelectionRequiresUniqueMatchWithAndWithoutDiagnostics() {
+        let h = makeHarness()
+        let os = makeNotif(recId: 1, title: "Example", body: #"Sender: {"type":0,"text":"사진을 보냈습니다."}"#,
+                           deliveredDate: h.clock.now(), channelId: "123")
+        let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
+        let replies = [1, 2].map { index in
+            DoorayNotification(recId: 0, title: os.title, subtitle: nil, body: "[사진] \(index).png",
+                               sender: "Sender", deliveredDate: os.deliveredDate, isTest: false,
+                               channelId: "123", thread: thread, channelSeq: Int64(index))
+        }
+        for diagnose in [true, false] {
+            let forward = os.deliverySelection(in: replies, batch: [os], within: 5, diagnose: diagnose)
+            #expect(forward.index == nil && forward.reason == .ambiguous)
+            for reply in replies {
+                let reverse = reply.deliverySelection(in: [os], batch: replies, within: 5, diagnose: diagnose)
+                #expect(reverse.index == nil && reverse.reason == .ambiguous)
+                let unique = reply.deliverySelection(in: [os], batch: [reply], within: 5, diagnose: diagnose)
+                #expect(unique.index == 0 && unique.reason == nil)
+            }
+        }
+    }
+
     @Test func wrappedThreadTextIsStrictAndSingleLayer() {
         let raw = #"{"type":0,"text":"검토: 완료"}"#
         #expect(MessageParser.threadEnvelope(fromOSBody: "예시: " + raw).text == "검토: 완료")

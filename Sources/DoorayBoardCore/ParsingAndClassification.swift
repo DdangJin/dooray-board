@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - Text Normalization & Message Parsing
 
-package enum MessageEnvelope {
+package enum MessageEnvelope: Equatable, Sendable {
     package enum Source {
         case os
         case server(logType: Int?, isBot: Bool, hasFile: Bool)
@@ -95,7 +95,7 @@ public enum MessageParser {
     }
 
     static func threadEnvelope(fromOSBody body: String) -> MessageEnvelope {
-        guard body.contains("{") else { return .plain }
+        guard body.utf8.contains(0x7B) else { return .plain }
         let first = body.prefix { !$0.isNewline }
         let raw: String
         if let prefix = extractSenderPrefix(from: String(first)) {
@@ -698,7 +698,7 @@ public enum NotificationClassifier {
     ) -> DoorayNotification {
         let trimmedExplicitSender = explicitSender?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedSender: String?
-        var resolvedCleanBody: String
+        let resolvedCleanBody: String
         if let explicit = trimmedExplicitSender, !explicit.isEmpty {
             resolvedSender = explicit
             resolvedCleanBody = MessageParser.cleanBodyPreservingPrefix(body)
@@ -707,12 +707,15 @@ public enum NotificationClassifier {
             resolvedSender = parsed.sender
             resolvedCleanBody = parsed.cleanBody
         }
-        if recId > 0, thread != nil, let text = MessageParser.threadEnvelope(fromOSBody: body).text {
-            resolvedCleanBody = text
-        }
+        var result = DoorayNotification(
+            id: id, recId: recId, title: title, subtitle: subtitle, body: originalBody ?? body,
+            sender: resolvedSender, cleanBody: resolvedCleanBody, deliveredDate: deliveredDate,
+            isTest: isTest, channelId: channelId, attachment: attachment, thread: thread,
+            channelLogId: channelLogId, channelSeq: channelSeq
+        )
         var resolvedPriority = classify(
             title: title,
-            rawBody: resolvedCleanBody,
+            rawBody: result.cleanBody,
             parsedSender: resolvedSender,
             rule: rule,
             isThread: thread != nil
@@ -723,27 +726,12 @@ public enum NotificationClassifier {
                 resolvedPriority = .mention
             } else if resolvedPriority == .dm,
                       resolvedSender == nil,
-                      isStandaloneWebhookBroadcastCandidate(resolvedCleanBody) {
+                      isStandaloneWebhookBroadcastCandidate(result.cleanBody) {
                 resolvedPriority = .bot
             }
         }
-        return DoorayNotification(
-            id: id,
-            recId: recId,
-            title: title,
-            subtitle: subtitle,
-            body: originalBody ?? body,
-            sender: resolvedSender,
-            cleanBody: resolvedCleanBody,
-            priority: resolvedPriority,
-            deliveredDate: deliveredDate,
-            isTest: isTest,
-            channelId: channelId,
-            attachment: attachment,
-            thread: thread,
-            channelLogId: channelLogId,
-            channelSeq: channelSeq
-        )
+        result.priority = resolvedPriority
+        return result
     }
 
     public static func shouldEnrich(_ notification: DoorayNotification) -> Bool {

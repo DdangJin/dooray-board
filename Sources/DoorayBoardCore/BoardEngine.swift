@@ -112,6 +112,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var recentStandaloneBodies: [StandaloneBodyObservation] = []
     var _recentTitles: [String] = []
     var bannerReplayCursor: Int = 0
+    var readRecentIDs: Set<UUID> = []
     var lastSoundDate: Date = .distantPast
     var snoozeWakeToken: (any SchedulerToken)?
 

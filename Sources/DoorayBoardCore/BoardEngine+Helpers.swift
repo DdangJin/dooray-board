@@ -27,8 +27,10 @@ extension BoardEngine {
             copy.channelId = lookupChannelIdForTitleLocked(copy.title, settings: settings)
         }
         if !copy.isTest, let id = copy.channelId, let thread = confirmedThreads[id], copy.thread != thread {
-            copy.thread = thread
-            copy = reclassifyNotification(copy, rule: settings.mentionRule, observeEnvelope: true)
+            if let issue = copy.confirmThread(thread) {
+                envelopeAnomalies.record(issue, source: "os", logger: logger)
+            }
+            copy = reclassifyNotification(copy, rule: settings.mentionRule)
         }
         return copy
     }
@@ -179,24 +181,6 @@ extension BoardEngine {
         }
     }
 
-    private func mergedDelivery(_ existing: DoorayNotification, _ item: DoorayNotification) -> DoorayNotification {
-        let useNamedUpload = item.recId == 0 && item.hasUploadName && !existing.hasUploadName
-        let threadText = existing.osEnvelope(confirmedBy: item).text
-        // Reclassification interprets body as OS text whenever the merged record has an OS recId.
-        let useOSBody = existing.recId == 0 && item.recId > 0
-        return DoorayNotification(
-            id: existing.id, recId: max(existing.recId, item.recId), title: existing.title,
-            subtitle: existing.subtitle ?? item.subtitle, body: useOSBody ? item.body : existing.body,
-            sender: existing.sender ?? item.sender,
-            cleanBody: existing.cleanBody.isEmpty || useNamedUpload ? item.cleanBody : threadText ?? existing.cleanBody,
-            priority: min(existing.priority, item.priority), deliveredDate: existing.deliveredDate,
-            isTest: existing.isTest, channelId: existing.channelId ?? item.channelId,
-            attachment: existing.attachment ?? item.attachment, repeatCount: max(existing.repeatCount, item.repeatCount),
-            thread: existing.thread ?? item.thread, channelLogId: existing.channelLogId ?? item.channelLogId,
-            channelSeq: existing.channelSeq ?? item.channelSeq
-        )
-    }
-
     // A second source enriches an existing delivery; it must not wake a snooze or replay a sound.
     public func correlateReply(_ reply: DoorayNotification, with notificationID: UUID) -> [BoardEffect] {
         lock.lock()
@@ -225,7 +209,7 @@ extension BoardEngine {
             else { index = item.matchingDeliveryIndex(in: messages, batch: batch) }
             guard let index else { return nil }
             matched = true
-            let merged = mergedDelivery(messages[index], item)
+            let merged = messages[index].mergingDelivery(item)
             messages[index] = merged
             if logger != nil, mergedForLog == nil || (mergedForLog?.channelSeq == nil && merged.channelSeq != nil) {
                 mergedForLog = merged
@@ -233,7 +217,7 @@ extension BoardEngine {
             return index
         }
         if let recent {
-            _snapshot.recentNotifications[recent] = mergedDelivery(_snapshot.recentNotifications[recent], item)
+            _snapshot.recentNotifications[recent] = _snapshot.recentNotifications[recent].mergingDelivery(item)
         }
         if let index = merge(&bannerNotifications) { effects.append(.updateBanner(bannerNotifications[index])) }
         if matchedID != nil {
@@ -273,7 +257,9 @@ extension BoardEngine {
         } else if matchedID != nil, let recent {
             logDecisionLocked("app", "deliveryHistoryMerged", item: _snapshot.recentNotifications[recent], reason: "explicitCorrelation")
         }
-        return matched || (_snapshot.isBannerStackHidden && recent != nil)
+        if matched { return true }
+        guard let recent else { return false }
+        return _snapshot.isBannerStackHidden || readRecentIDs.contains(_snapshot.recentNotifications[recent].id)
     }
 
     func recordRecentNotificationLocked(_ notification: DoorayNotification, batch: [DoorayNotification], insertAtFront: Bool) {
@@ -282,7 +268,7 @@ extension BoardEngine {
             copy.attachment = cachedAtt
         }
         if let idx = copy.matchingDeliveryIndex(in: _snapshot.recentNotifications, batch: batch) {
-            copy = mergedDelivery(_snapshot.recentNotifications[idx], copy)
+            copy = _snapshot.recentNotifications[idx].mergingDelivery(copy)
             if insertAtFront {
                 _snapshot.recentNotifications.remove(at: idx)
                 _snapshot.recentNotifications.insert(copy, at: 0)
@@ -320,7 +306,7 @@ extension BoardEngine {
         for raw in fallbackCandidates {
             var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
             if let dupIdx = item.matchingDeliveryIndex(in: _snapshot.recentNotifications, batch: fallbackCandidates) {
-                _snapshot.recentNotifications[dupIdx] = mergedDelivery(_snapshot.recentNotifications[dupIdx], item)
+                _snapshot.recentNotifications[dupIdx] = _snapshot.recentNotifications[dupIdx].mergingDelivery(item)
                 continue
             }
             let isFull = _snapshot.recentNotifications.count >= maxRecentNotifications
@@ -560,7 +546,7 @@ extension BoardEngine {
             var incoming = notification
             var didCoalesce = false
             if let dupIdx = incoming.matchingDeliveryIndex(in: beforeCard.messages, batch: batch) {
-                incoming = mergedDelivery(beforeCard.messages[dupIdx], incoming)
+                incoming = beforeCard.messages[dupIdx].mergingDelivery(incoming)
                 if let att = incoming.attachment {
                     let combined = [att.title, att.text, att.extraSearchableText].compactMap { $0 }.joined(separator: "\n")
                     if NotificationClassifier.containsMentionKeyword(in: combined, rule: rule) { incoming.priority = .mention }
@@ -731,7 +717,7 @@ extension BoardEngine {
         target.isVIP = target.isVIP || source.isVIP
         for var msg in source.messages {
             if let existingIdx = msg.matchingDeliveryIndex(in: target.messages, batch: source.messages) {
-                target.messages[existingIdx] = mergedDelivery(target.messages[existingIdx], msg)
+                target.messages[existingIdx] = target.messages[existingIdx].mergingDelivery(msg)
             } else {
                 if msg.channelId == nil, let chId = target.channelId, !chId.isEmpty {
                     msg.channelId = chId
@@ -863,16 +849,8 @@ extension BoardEngine {
         sortAndCapCardsLocked(effects: &ignored)
     }
 
-    func reclassifyNotification(
-        _ msg: DoorayNotification, rule: MentionRule, observeEnvelope: Bool = false
-    ) -> DoorayNotification {
+    func reclassifyNotification(_ msg: DoorayNotification, rule: MentionRule) -> DoorayNotification {
         var updated = msg
-        switch msg.osEnvelope() {
-        case .decoded(let text): updated.cleanBody = text
-        case .skipped(let issue) where observeEnvelope:
-            envelopeAnomalies.record(issue, source: "os", logger: logger)
-        default: break
-        }
         var prio = NotificationClassifier.classify(
             title: updated.title,
             rawBody: updated.cleanBody,

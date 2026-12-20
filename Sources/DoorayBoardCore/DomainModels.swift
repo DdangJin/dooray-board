@@ -191,10 +191,38 @@ public struct ThreadIdentity: Equatable, Sendable {
 
 public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public let id: UUID
-    public let recId: Int64
+    public private(set) var recId: Int64
     public let title: String
-    public let subtitle: String?
-    public let body: String
+    public private(set) var subtitle: String?
+
+    // Only OS envelopes need a second representation. Copies across history, board and snooze share it.
+    private enum SourceBody: Equatable, Sendable {
+        case plain(String)
+        indirect case inspected(String, MessageEnvelope)
+
+        init(_ raw: String, recId: Int64) {
+            if recId > 0 {
+                let result = MessageParser.threadEnvelope(fromOSBody: raw)
+                if result != .plain {
+                    self = .inspected(raw, result)
+                    return
+                }
+            }
+            self = .plain(raw)
+        }
+
+        var envelope: MessageEnvelope {
+            if case .inspected(_, let result) = self { return result }
+            return .plain
+        }
+    }
+
+    private var sourceBody: SourceBody
+    public var body: String {
+        switch sourceBody {
+        case .plain(let raw), .inspected(let raw, _): raw
+        }
+    }
     public var sender: String?
     public var cleanBody: String
     public var priority: PriorityTier
@@ -237,9 +265,9 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
         self.recId = recId
         self.title = title
         self.subtitle = subtitle
-        self.body = body
+        sourceBody = SourceBody(body, recId: recId)
         self.sender = sender
-        self.cleanBody = cleanBody ?? body
+        self.cleanBody = (thread == nil ? nil : sourceBody.envelope.text) ?? cleanBody ?? body
         self.priority = priority
         self.deliveredDate = deliveredDate
         self.isTest = isTest
@@ -253,9 +281,63 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
 }
 
 extension DoorayNotification {
-    func osEnvelope(confirmedBy reply: DoorayNotification? = nil) -> MessageEnvelope {
-        guard recId > 0, isThread || (reply?.recId == 0 && reply?.isThread == true) else { return .plain }
-        return MessageParser.threadEnvelope(fromOSBody: body)
+    mutating func confirmThread(_ identity: ThreadIdentity) -> MessageAnomaly? {
+        let newlyConfirmed = thread == nil
+        thread = identity
+        guard newlyConfirmed else { return nil }
+        switch sourceBody.envelope {
+        case .decoded(let text): cleanBody = text
+        case .skipped(let issue): return issue
+        default: break
+        }
+        return nil
+    }
+
+    func mergingDelivery(_ other: Self) -> Self {
+        var result = self
+        if recId == 0 && other.recId > 0 {
+            result.recId = other.recId
+            result.sourceBody = other.sourceBody
+        }
+        // Server text includes filenames and canonical sticker labels. A repeated OS delivery
+        // must not replace those with its generic placeholder, even after reclassification.
+        let serverReply = other.recId == 0 && other.isThread
+        if let sender = other.sender, result.sender == nil || serverReply { result.sender = sender }
+        if !other.cleanBody.isEmpty && (cleanBody.isEmpty || (serverReply && (!hasUploadName || other.hasUploadName))) {
+            result.cleanBody = other.cleanBody
+        }
+        result.subtitle = subtitle ?? other.subtitle
+        result.priority = min(priority, other.priority)
+        result.channelId = channelId ?? other.channelId
+        if let incoming = other.attachment {
+            if let current = attachment {
+                let primary = serverReply ? incoming : current
+                let fallback = serverReply ? current : incoming
+                result.attachment = NotificationAttachment(
+                    title: primary.title ?? fallback.title, text: primary.text ?? fallback.text,
+                    titleLink: primary.titleLink ?? fallback.titleLink, colorHex: primary.colorHex ?? fallback.colorHex,
+                    extraCount: max(primary.extraCount, fallback.extraCount),
+                    extraSearchableText: primary.extraSearchableText ?? fallback.extraSearchableText,
+                    previewData: primary.previewData ?? fallback.previewData
+                )
+            } else {
+                result.attachment = incoming
+            }
+        }
+        result.repeatCount = max(repeatCount, other.repeatCount)
+        if thread == nil || (thread?.parentChannelId == nil && other.thread?.parentChannelId != nil) {
+            result.thread = other.thread
+        }
+        result.channelLogId = channelLogId ?? other.channelLogId
+        result.channelSeq = channelSeq ?? other.channelSeq
+        return result
+    }
+
+    private func comparisonBody(against other: Self) -> String {
+        if !isThread, other.isThread, other.recId == 0, let decoded = sourceBody.envelope.text {
+            return decoded
+        }
+        return cleanBody
     }
 
     private var conversationChannelId: String? {
@@ -314,13 +396,28 @@ extension DoorayNotification {
         return nil
     }
 
-    public func matchesDelivery(of other: DoorayNotification, within seconds: TimeInterval = 5) -> Bool {
-        deliveryMismatch(of: other, within: seconds) == nil
+    private enum Comparison {
+        case match, unrelated, nearMiss(MessageAnomaly)
     }
 
-    package func deliveryMismatch(of other: DoorayNotification, within seconds: TimeInterval) -> MessageAnomaly? {
-        if let match = deliveryIdentity(as: other) { return match ? nil : .identityMismatch }
-        guard abs(deliveredDate.timeIntervalSince(other.deliveredDate)) <= seconds else { return .timeMismatch }
+    public func matchesDelivery(of other: DoorayNotification, within seconds: TimeInterval = 5) -> Bool {
+        if case .match = compareDelivery(other, within: seconds, diagnose: false) { return true }
+        return false
+    }
+
+    private func compareDelivery(_ other: Self, within seconds: TimeInterval, diagnose: Bool) -> Comparison {
+        let identity = deliveryIdentity(as: other)
+        if identity == true { return .match }
+        if identity == false {
+            // Only compare conflicting OS metadata for diagnosis, never to override an ID conflict.
+            guard diagnose, recId == 0, other.recId > 0, !isTest, !other.isTest,
+                  other.channelSeq != nil || other.channelLogId != nil else { return .unrelated }
+            if let channel = conversationChannelId, let candidate = other.conversationChannelId,
+               channel != candidate { return .unrelated }
+        }
+        let delta = abs(deliveredDate.timeIntervalSince(other.deliveredDate))
+        let late = delta > seconds
+        if late && (!diagnose || identity == false || delta > 2 * seconds) { return .unrelated }
         if conversationChannelId == nil || other.conversationChannelId == nil {
             guard ChannelTitleMatcher.completeTitlesMatch(title, other.title)
                 || (thread.map {
@@ -328,57 +425,80 @@ extension DoorayNotification {
                 } ?? false)
                 || (other.thread.map {
                     ChannelTitleMatcher.matchesThreadTitleVariant(candidateTitle: other.title, targetTitle: title, thread: $0)
-                } ?? false) else { return .conversationMismatch }
+                } ?? false) else { return .unrelated }
         }
 
-        let lhsBody = cleanBody.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rhsBody = other.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !lhsBody.isEmpty, !rhsBody.isEmpty else { return .bodyMismatch }
-        if lhsBody != rhsBody && !Self.hasEquivalentMedia(lhsBody, rhsBody) {
-            let (os, server) = recId > 0 ? (self, other) : (other, self)
-            guard server.recId == 0, server.isThread,
-                  os.osEnvelope(confirmedBy: server).text == server.cleanBody else { return .bodyMismatch }
+        let lhs = comparisonBody(against: other).trimmingCharacters(in: .whitespacesAndNewlines)
+        let rhs = other.comparisonBody(against: self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !lhs.isEmpty, !rhs.isEmpty else { return .unrelated }
+        let sameBody = lhs == rhs || Self.hasEquivalentMedia(lhs, rhs)
+        if !sameBody {
+            guard diagnose, !late, identity == nil, sender != nil, other.sender != nil,
+                  min(lhs.utf8.count, rhs.utf8.count) >= 8,
+                  lhs.hasPrefix(rhs) || rhs.hasPrefix(lhs) else { return .unrelated }
         }
-
         if let sender, let otherSender = other.sender, sender != otherSender {
-            let lhs = ChannelTitleMatcher.normalize(sender)
-            let rhs = ChannelTitleMatcher.normalize(otherSender)
-            if !lhs.isEmpty, !rhs.isEmpty, lhs != rhs { return .senderMismatch }
+            let a = ChannelTitleMatcher.normalize(sender)
+            let b = ChannelTitleMatcher.normalize(otherSender)
+            if !a.isEmpty, !b.isEmpty, a != b {
+                return diagnose && sameBody && !late && identity == nil ? .nearMiss(.senderMismatch) : .unrelated
+            }
         }
-        return nil
+        if !sameBody { return .nearMiss(.bodyMismatch) }
+        if late { return .nearMiss(.timeMismatch) }
+        if identity == false { return .nearMiss(.identityMismatch) }
+        return .match
     }
 
-    /// A generic OS upload notice does not identify which of several files it belongs to.
     public func matchingDeliveryIndex(
         in candidates: [DoorayNotification], batch: [DoorayNotification] = [], within seconds: TimeInterval = 5
     ) -> Int? {
-        guard let best = deliveryCandidate(in: candidates, within: seconds) else { return nil }
+        deliverySelection(in: candidates, batch: batch, within: seconds, diagnose: false).index
+    }
+
+    package func deliverySelection(
+        in candidates: [Self], batch: [Self], within seconds: TimeInterval, diagnose: Bool
+    ) -> (index: Int?, reason: MessageAnomaly?) {
+        let selection = deliveryCandidate(in: candidates, within: seconds, diagnosticBatch: diagnose ? batch : nil)
+        guard let best = selection.index else { return selection }
         let match = candidates[best]
-        if batch.count > 1, isUpload, (recId > 0) != (match.recId > 0) {
-            // History can contain both sources, including the candidate itself.
-            guard let reverse = match.deliveryCandidate(in: batch, within: seconds, oppositeSourceOnly: true),
-                  batch[reverse].id == id else { return nil }
+        // A generic upload must uniquely identify the same message in both directions.
+        if batch.count > 1, (recId > 0) != (match.recId > 0), isUpload(against: match) {
+            guard let reverse = match.deliveryCandidate(in: batch, within: seconds, oppositeSourceOnly: true).index,
+                  batch[reverse].id == id else { return (nil, .ambiguous) }
         }
-        return best
+        return selection
     }
 
     private func deliveryCandidate(
-        in candidates: [DoorayNotification], within seconds: TimeInterval, oppositeSourceOnly: Bool = false
-    ) -> Int? {
+        in candidates: [Self], within seconds: TimeInterval, oppositeSourceOnly: Bool = false,
+        diagnosticBatch: [Self]? = nil
+    ) -> (index: Int?, reason: MessageAnomaly?) {
         var best: Int?
         var distance = TimeInterval.infinity
         var namedMatch = false
         var ambiguous = false
+        var reason: MessageAnomaly?
         for (index, other) in candidates.enumerated() {
             if oppositeSourceOnly, (recId > 0) == (other.recId > 0) { continue }
-            guard matchesDelivery(of: other, within: seconds) else { continue }
-            if id == other.id || (recId > 0 && recId == other.recId) { return index }
-            if let channel = conversationChannelId, channel == other.conversationChannelId {
-                if let seq = channelSeq, seq > 0, seq == other.channelSeq { return index }
-                if let log = channelLogId, !log.isEmpty, log == other.channelLogId { return index }
+            switch compareDelivery(other, within: seconds, diagnose: diagnosticBatch != nil && best == nil && reason == nil) {
+            case .unrelated: continue
+            case .nearMiss(let issue):
+                if let batch = diagnosticBatch,
+                   !batch.contains(where: { $0.id != id && $0.matchesDelivery(of: other, within: seconds) }) {
+                    reason = issue
+                }
+                continue
+            case .match: break
             }
-            if isUpload {
-                let named = hasUploadName && other.hasUploadName
+            if id == other.id || (recId > 0 && recId == other.recId) { return (index, nil) }
+            if let channel = conversationChannelId, channel == other.conversationChannelId {
+                if let seq = channelSeq, seq > 0, seq == other.channelSeq { return (index, nil) }
+                if let log = channelLogId, !log.isEmpty, log == other.channelLogId { return (index, nil) }
+            }
+            if isUpload(against: other) {
+                let named = Self.hasUploadName(comparisonBody(against: other))
+                    && Self.hasUploadName(other.comparisonBody(against: self))
                 if best != nil && named == namedMatch {
                     ambiguous = true
                 } else if best == nil || named {
@@ -394,15 +514,19 @@ extension DoorayNotification {
                 }
             }
         }
-        return ambiguous ? nil : best
+        if ambiguous { return (nil, .ambiguous) }
+        return (best, best == nil ? reason : nil)
     }
 
-    var hasUploadName: Bool {
-        cleanBody.hasPrefix("[사진] ") || cleanBody.hasPrefix("[파일] ")
+    private var hasUploadName: Bool { Self.hasUploadName(cleanBody) }
+
+    private static func hasUploadName(_ body: String) -> Bool {
+        body.hasPrefix("[사진] ") || body.hasPrefix("[파일] ")
     }
 
-    private var isUpload: Bool {
-        mediaKind == .photo || Self.isFile(cleanBody)
+    private func isUpload(against other: Self) -> Bool {
+        let body = comparisonBody(against: other)
+        return MediaKind(body: body) == .photo || Self.isFile(body)
     }
 
     private static func isFile(_ body: String) -> Bool {

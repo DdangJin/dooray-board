@@ -77,8 +77,10 @@ extension BoardEngine {
             }
             guard let id = message.channelId else { return false }
             if let thread = confirmedThreads[id], thread != message.thread {
-                message.thread = thread
-                message = reclassifyNotification(message, rule: settings.mentionRule, observeEnvelope: observeEnvelope)
+                if let issue = message.confirmThread(thread), observeEnvelope {
+                    envelopeAnomalies.record(issue, source: "os", logger: logger)
+                }
+                message = reclassifyNotification(message, rule: settings.mentionRule)
             } else if !mapped { return false }
             if mapped && enrich && !muted(message) { backfilled.append(message) }
             changed = true

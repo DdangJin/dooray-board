@@ -86,7 +86,7 @@ public extension LoggerPort {
 
 package enum MessageAnomaly: String {
     case malformedEnvelope, unsupportedEnvelope, unsupportedLogType
-    case identityMismatch, timeMismatch, conversationMismatch, bodyMismatch, senderMismatch, ambiguous
+    case identityMismatch, timeMismatch, bodyMismatch, senderMismatch, ambiguous
 }
 
 // Each serial receiver owns its counter. Only fixed reason codes are keys, never payloads or IDs.

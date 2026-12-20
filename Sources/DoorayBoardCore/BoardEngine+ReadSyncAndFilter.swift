@@ -53,6 +53,13 @@ extension BoardEngine {
     ) -> [BoardEffect] {
         var effects: [BoardEffect] = []
         var boardChanged = false
+        // Read sync must not mutate replay history. Bound suppression to IDs in the recent list.
+        if !readRecentIDs.isEmpty {
+            readRecentIDs.formIntersection(_snapshot.recentNotifications.lazy.map(\.id))
+        }
+        for message in _snapshot.recentNotifications where shouldRemove(message) {
+            readRecentIDs.insert(message.id)
+        }
         for idx in _snapshot.cards.indices {
             let removed = _snapshot.cards[idx].messages.filter(shouldRemove)
             guard !removed.isEmpty else { continue }

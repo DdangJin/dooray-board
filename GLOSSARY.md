@@ -14,6 +14,10 @@ _Avoid_: Message Event, Alert Item
 알림 원문에서 발신자와 메신저의 전송용 형식을 분리한 내용. 같은 알림을 화면에 표시하거나 읽어 주고 복사·요약할 때 기준이 되는 본문이다.
 _Avoid_: 수신 원문, 알림 전체
 
+**Delivery Correlation (알림 병합 판정)**:
+macOS 알림과 서버 답글이 같은 메시지를 가리키는지 판단하는 것. 같은 대화방에 사진이 여러 건 오면 어느 사진인지 구분되는 경우에만 한 건으로 합친다.
+_Avoid_: 배너 묶기, 반복 알림 접기
+
 **Channel Card (대화방 카드)**:
 동일한 대화방의 미확인 알림을 하나로 묶어 표시하는 단위.
 _Avoid_: Group, Board Group, Room Card, Toast
