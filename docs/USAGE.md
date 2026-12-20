@@ -223,6 +223,7 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 
 `--channel-id`, `--simulate-read-channel`, `--probe-enrich`에는 공백만으로 된 대화방 ID를 지정할 수 없습니다.
 `--attachment-color` 또는 `--attachment-link`를 쓰려면 `--attachment-title`이나 `--attachment-text`에 표시할 내용을 지정하세요.
+`--attachment-link`에는 호스트가 있는 `http://` 또는 `https://` 주소만 사용할 수 있습니다.
 테스트 알림 본문이 옵션처럼 시작하면 `--body="-- 다음 항목"`처럼 등호로 값을 붙이세요.
 
 > [!NOTE]

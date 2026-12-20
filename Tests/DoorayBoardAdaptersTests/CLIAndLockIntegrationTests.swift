@@ -169,6 +169,12 @@ struct CLIAndLockIntegrationTests {
         #expect(paddedID.stdout == "DRY-RUN remote=[] clear=false simulateRead=demo-dm sendTest=false\n")
         #expect(paddedID.stderr.isEmpty)
 
+        for url in ["ftp://example.invalid/file", "relative/path", "https:///demo"] {
+            let result = try Self.runCLI(arguments: testCommand + ["--attachment-title", "Demo", "--attachment-link", url])
+            #expect(result.status == 2)
+            #expect(result.stdout.isEmpty)
+            #expect(result.stderr.contains("--attachment-link"))
+        }
         let link = ["--attachment-link", "https://example.invalid/task"]
         let color = ["--attachment-color", "#6a7dd0"]
         for payload in [link, color, link + color + ["--attachment-title", " \t", "--attachment-text", "\n"]] {

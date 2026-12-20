@@ -193,7 +193,12 @@ public enum CLIParser {
                 }
             case "--attachment-link":
                 switch requireValue(for: arg) {
-                case .success(let value): opts.attachmentLink = value
+                case .success(let value):
+                    let link = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard NotificationAttachment(title: nil, text: nil, titleLink: link, colorHex: nil).validLinkURL != nil else {
+                        return .failure(.invalidCombination(message: "--attachment-link requires an HTTP or HTTPS URL with a host."))
+                    }
+                    opts.attachmentLink = link
                 case .failure(let err): return .failure(err)
                 }
             case "--display":
