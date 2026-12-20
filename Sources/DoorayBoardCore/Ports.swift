@@ -37,8 +37,18 @@ public protocol SettingsStorePort: Sendable {
     func update(_ mutate: (inout SettingsSnapshot) -> Void) -> SettingsSnapshot
 }
 
+public enum MemoryOperation: String, Sendable {
+    case aiPrewarm, aiInference, imageDownload, imageDecode
+    case boardOpen, boardRender, boardClose, bannerShow, bannerUpdate, bannerClose
+}
+
 public protocol LoggerPort: Sendable {
     func log(_ event: LogEvent)
+    func beginMemoryMeasurement(_ operation: MemoryOperation) -> (@Sendable () -> Void)?
+}
+
+public extension LoggerPort {
+    func beginMemoryMeasurement(_ operation: MemoryOperation) -> (@Sendable () -> Void)? { nil }
 }
 
 // MARK: - OS Watcher & Integration Ports

@@ -290,6 +290,31 @@ codesign -dvvv /Applications/DoorayBoard.app
 ./test.sh                                  # 전체 테스트 & 불변식 점검
 ```
 
+### 작업별 메모리 로그
+
+```bash
+grep -F '[memory]' ~/Library/Logs/dooray-board.log | tail -20
+```
+
+`event=interval` 한 줄은 작업이 끝날 때 기록한 **앱 프로세스 전체**의 메모리 변화입니다.
+같은 `pid`에서 `interval`로 구간을 구분하고, `durationUs`로 실행 시간(마이크로초)을 확인합니다.
+
+| `operation` | 측정 구간 |
+| --- | --- |
+| `aiPrewarm`, `aiInference` | 요약 세션 준비 호출, 실제 추론 작업 |
+| `imageDownload`, `imageDecode` | 사진·스티커 요청부터 응답까지, 전용 큐에서 검증·축소 처리 |
+| `boardOpen`, `boardRender`, `boardClose` | 보드 생성, 갱신, 닫기 |
+| `bannerShow`, `bannerUpdate`, `bannerClose` | 배너 표시·묶기, 내용 갱신, 닫기 |
+
+- `beforeKiB`, `afterKiB`, `deltaKiB`: 시작과 종료 시 Physical Footprint 및 증감량입니다. `rssBeforeKiB`, `rssAfterKiB`는 RSS입니다.
+- `sampleMaxKiB`: 시작·종료와 작업 중 약 100ms 간격으로 읽은 `samples`개 표본의 최대값입니다. 짧은 순간의 증가는 놓칠 수 있습니다.
+- `processPeakBeforeKiB`, `processPeakAfterKiB`: 프로세스 시작 이후 최고 기록입니다. 차이가 나면 이 구간에 최고 기록이 바뀐 것입니다.
+- `overlap=true`: 다른 계측 작업과 겹쳤습니다. `event=unavailable`은 시작 또는 종료 측정에 실패해 증감량을 계산하지 않은 경우입니다.
+
+> [!IMPORTANT]
+> `overlap=false`여도 계측 밖의 작업은 함께 실행될 수 있습니다.
+> 최고값과 현재값의 차이를 개별 작업 할당량으로 해석하거나, 여러 구간의 증감량을 더해 누수로 판정하지 마세요.
+
 <details>
 <summary><b>🛠️ 자주 겪는 문제 해결</b></summary>
 

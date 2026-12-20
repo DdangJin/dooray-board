@@ -211,6 +211,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             case .updateBanner(let notification):
                 guard !isScreenLocked, !latestSnapshot.isScreenLocked,
                       let panel = activeBanners.first(where: { $0.containsNotification(id: notification.id) }) else { continue }
+                let finish = logger?.beginMemoryMeasurement(.bannerUpdate)
+                defer { finish?() }
                 let previousSize = panel.cardSize
                 panel.update(with: notification, settings: settingsProvider(), applyFrame: false)
                 if panel.cardSize != previousSize || expandedBanner?.canExpand == false {
@@ -404,6 +406,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             }
         }
 
+        let finish = logger?.beginMemoryMeasurement(boardPanel == nil ? .boardOpen : .boardRender)
+        defer { finish?() }
         let wasVisible = boardPanel?.isVisible == true
         if let existing = boardPanel {
             existing.applyPlacement(placement, alwaysOnTop: settings.boardWindowAlwaysOnTop)
@@ -537,6 +541,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
 
     private func closeBoardPanel() {
         guard let panel = boardPanel else { return }
+        let finish = logger?.beginMemoryMeasurement(.boardClose)
+        defer { finish?() }
         boardPanel = nil
         panel.orderOut(nil)
         panel.close()
@@ -618,6 +624,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
 
         closeBoardPanel()
 
+        let finish = logger?.beginMemoryMeasurement(.bannerShow)
+        defer { finish?() }
         if let existingPanel = activeBanners.first(where: { $0.containsNotification(id: notification.id) }) {
             existingPanel.update(with: notification, settings: settings, applyFrame: false)
             layoutBanners(in: display, settings: settings)
@@ -919,7 +927,9 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         if expandedBanner === panel { clearExpansion() }
         activeBanners.remove(at: idx)
 
-        let finishClose: @MainActor () -> Void = {
+        let finishClose: @MainActor () -> Void = { [logger] in
+            let finish = logger?.beginMemoryMeasurement(.bannerClose)
+            defer { finish?() }
             panel.orderOut(nil)
             panel.close()
         }

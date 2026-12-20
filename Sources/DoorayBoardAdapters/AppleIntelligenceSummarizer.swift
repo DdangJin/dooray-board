@@ -209,6 +209,8 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             guard startInfo.0 else { return }
             let genAtStart = startInfo.1
             Task(priority: .background) { [weak self] in
+                let finish = self?.logger?.beginMemoryMeasurement(.aiPrewarm)
+                defer { finish?() }
                 let session = LanguageModelSession(instructions: Self.humanInstructions)
                 session.prewarm(promptPrefix: Prompt("대화방:"))
                 guard let self else { return }
@@ -472,7 +474,10 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
 
             var outcome: CardSummaryOutcome = .failed
             do {
-                let rawResult = try await Self.runWithTimeout(nanoseconds: timeoutNs) {
+                // The inference may outlive its timeout; measure the worker, not the waiter.
+                let rawResult = try await Self.runWithTimeout(nanoseconds: timeoutNs) { [logger = self?.logger] in
+                    let finish = logger?.beginMemoryMeasurement(.aiInference)
+                    defer { finish?() }
                     if let structured {
                         return try await structured(request, false)
                     }

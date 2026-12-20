@@ -59,7 +59,7 @@ final class MediaPreview: @unchecked Sendable {
         self.queue = queue
     }
 
-    func prepare(_ data: Data?, completion: @escaping @Sendable (Data?) -> Void) {
+    func prepare(_ data: Data?, logger: (any LoggerPort)? = nil, completion: @escaping @Sendable (Data?) -> Void) {
         // Reserve before enqueueing: a serial queue alone still retains every downloaded original.
         guard let data, data.count <= Self.imageLimit, lock.withLock({
             guard pendingCount < 8, pendingBytes + data.count <= 2 * Self.imageLimit else { return false }
@@ -71,7 +71,9 @@ final class MediaPreview: @unchecked Sendable {
             return
         }
         queue.async { [self] in
+            let finish = logger?.beginMemoryMeasurement(.imageDecode)
             let preview = autoreleasepool { Self.validatedImage(data) }
+            finish?()
             lock.withLock {
                 pendingCount -= 1
                 pendingBytes -= data.count

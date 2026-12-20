@@ -5,6 +5,7 @@ import os
 
 public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
     private let queue = DispatchQueue(label: "io.github.ddangjin.dooray-board.logger", qos: .utility)
+    private let memory = OperationMemoryMeter()
     private let formatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -38,6 +39,10 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
         if let filePath {
             queue.async { self.openFile(filePath) }
         }
+    }
+
+    public func beginMemoryMeasurement(_ operation: MemoryOperation) -> (@Sendable () -> Void)? {
+        memory.begin(operation) { [weak self] event in self?.log(event) }
     }
 
     public func log(_ event: LogEvent) {

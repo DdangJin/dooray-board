@@ -513,8 +513,11 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                     return
                 }
                 if let logs, let path = MediaPreview.path(in: logs, for: notification, channelId: channelId) {
+                    let finishDownload = self.logger?.beginMemoryMeasurement(.imageDownload)
                     self.fetchAuthenticatedWAPIAsync(path: path, operation: .mediaPreview) { [weak self] data, success in
-                        self?.mediaPreview.prepare(success ? data : nil) { [weak self] preview in
+                        finishDownload?()
+                        guard let self else { return }
+                        self.mediaPreview.prepare(success ? data : nil, logger: self.logger) { [weak self] preview in
                             guard let self else { return }
                             self.enrichQueue.async {
                                 self.inFlightIds.remove(notification.id)
