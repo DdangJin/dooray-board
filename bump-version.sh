@@ -119,8 +119,11 @@ apply_bump() {
 Next release steps for v${new_version}:
   1. ./test.sh
   2. (Optional, if UI changed) swift run DoorayBoardScreenshots --output docs/images
-  3. git commit -m "chore(release): bump to v${new_version}"
-  4. git tag "v${new_version}" && git push origin main --tags
+  3. Review ./check-docs.sh --plan "$DOMAIN_MODELS" and stage the version changes with affected docs.
+  4. Commit as "chore(release): bump to v${new_version}". For unchanged targets only,
+     explain each omission in Docs-Skip trailers (see docs/DEVELOPMENT.md).
+  5. ./check-docs.sh --commit HEAD && ./bump-version.sh --check-tag v${new_version}
+  6. git tag "v${new_version}" && git push origin main "v${new_version}"
 EOF
 }
 
