@@ -216,7 +216,8 @@ final class EndToEndContractTests: XCTestCase {
 
     private func makeHarness(
         now: Date = Date(timeIntervalSince1970: 1_796_173_200),
-        initialSettings: SettingsSnapshot? = nil
+        initialSettings: SettingsSnapshot? = nil,
+        loginItem: FakeLoginItemManager = FakeLoginItemManager()
     ) -> Harness {
         let clock = FixedClock(now)
         let cal = FixedCalendar()
@@ -242,7 +243,6 @@ final class EndToEndContractTests: XCTestCase {
         let enricher = FakeAttachmentEnricher()
         let threadReplyWatcher = FakeThreadReplyWatcher()
         let summarizer = FakeMessageSummarizer()
-        let loginItem = FakeLoginItemManager()
         let updater = FakeAppUpdater()
         let hotKeys = FakeHotKeyManager()
         let workspace = FakeWorkspace()
@@ -307,6 +307,31 @@ final class EndToEndContractTests: XCTestCase {
             coordinator: coordinator,
             display: display
         )
+    }
+
+    func testSettingsRefreshReflectsSystemLoginItemApproval() throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let loginItem = FakeLoginItemManager()
+        loginItem.status = .requiresApproval
+        let h = makeHarness(loginItem: loginItem)
+        let controller = SettingsWindowController(
+            state: h.coordinator.buildQuickControlState(displays: [h.display]),
+            callbacks: h.coordinator.buildSettingsWindowCallbacks()
+        )
+        defer { controller.close() }
+        controller.selectTabForTesting(index: 3)
+        let page = try XCTUnwrap(controller.tabViewForTesting.selectedTabViewItem?.view)
+        let checkbox = try XCTUnwrap(allSubviews(in: page).compactMap { $0 as? NSButton }.first {
+            $0.title.hasPrefix("로그인 시 자동 시작")
+        })
+        XCTAssertEqual(checkbox.state, .mixed)
+
+        loginItem.status = .enabled
+        controller.refresh(state: h.coordinator.buildQuickControlState(displays: [h.display]))
+
+        XCTAssertEqual(checkbox.state, .on)
+        XCTAssertFalse(checkbox.allowsMixedState)
+        XCTAssertEqual(checkbox.title, "로그인 시 자동 시작")
     }
 
     private func allSubviews(in root: NSView) -> [NSView] {

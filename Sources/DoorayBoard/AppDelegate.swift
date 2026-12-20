@@ -220,6 +220,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     public func applicationDidBecomeActive(_ notification: Notification) {
         BannerVoiceOverNavigation.didBecomeActive(overlayCoordinator)
+        refreshControlSurfacesIfVisible()
     }
 
     public func applicationDidResignActive(_ notification: Notification) {
