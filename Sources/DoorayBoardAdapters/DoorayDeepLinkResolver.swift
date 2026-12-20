@@ -28,26 +28,27 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
     public func resolveDomain() -> String? {
         let stat = StatSnapshot.capture(path: configPath)
         lock.lock()
-        if stat.exists, let cached = cachedDomain, !cached.isEmpty, cachedConfigStat == stat {
-            lock.unlock()
-            return cached
+        if stat.exists, cachedConfigStat == stat {
+            defer { lock.unlock() }
+            return cachedDomain
         }
         lock.unlock()
 
         guard stat.exists,
               let data = try? Data(contentsOf: URL(fileURLWithPath: configPath)),
-              let resolved = Self.parseDomain(fromConfigData: data),
-              !resolved.isEmpty else {
+              let config = Self.tenantConfig(data) else {
             lock.lock()
             let fallback = cachedDomain
             lock.unlock()
             return fallback
         }
 
+        let resolved = Self.domain(in: config)
         lock.lock()
+        defer { lock.unlock() }
+        guard config.domains.isEmpty || resolved != nil else { return cachedDomain }
         cachedDomain = resolved
         cachedConfigStat = stat
-        lock.unlock()
         return resolved
     }
 
@@ -56,13 +57,19 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
     }
 
     public static func parseDomain(fromConfigData data: Data) -> String? {
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let domains = obj["tenantDomains"] as? [[String: Any]], !domains.isEmpty else {
-            return nil
-        }
+        tenantConfig(data).flatMap(domain)
+    }
 
-        let currentId = (obj["currentTenantId"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+    private typealias TenantConfig = (currentId: String?, domains: [[String: Any]])
+
+    private static func tenantConfig(_ data: Data) -> TenantConfig? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let domains = obj["tenantDomains"] as? [[String: Any]] else { return nil }
+        return ((obj["currentTenantId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), domains)
+    }
+
+    private static func domain(in config: TenantConfig) -> String? {
+        let (currentId, domains) = config
         let preferredEntry: [String: Any]?
         if let currentId, !currentId.isEmpty,
            let matched = domains.first(where: { ($0["id"] as? String) == currentId }) {

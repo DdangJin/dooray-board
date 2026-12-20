@@ -83,6 +83,35 @@ struct DeepLinkAndFocusTests {
         }
     }
 
+    @Test("A valid config with no tenants clears the cached domain, but transient failures do not")
+    func emptyTenantConfigInvalidatesCachedLink() throws {
+        try withTempDirectory { dir in
+            let config = dir.appendingPathComponent("config.json")
+            try #"{"tenantDomains":[{"domain":"alpha.dooray.com"}]}"#
+                .write(to: config, atomically: true, encoding: .utf8)
+            let resolver = DoorayDeepLinkResolver(configPath: config.path)
+            #expect(resolver.buildChannelURL(channelId: "55501", memberId: "998877")?.host == "alpha.dooray.com")
+
+            try FileManager.default.removeItem(at: config)
+            #expect(resolver.apiHost == "alpha.dooray.com")
+            try "{bad".write(to: config, atomically: true, encoding: .utf8)
+            #expect(resolver.apiHost == "alpha.dooray.com")
+            try #"{"tenantDomains":[{"domain":"invalid"}]}"#
+                .write(to: config, atomically: true, encoding: .utf8)
+            #expect(resolver.apiHost == "alpha.dooray.com")
+
+            try #"{"tenantDomains":[]}"#.write(to: config, atomically: true, encoding: .utf8)
+            #expect(resolver.buildChannelURL(channelId: "55501", memberId: "998877") == nil)
+
+            try "{bad".write(to: config, atomically: true, encoding: .utf8)
+            #expect(resolver.apiHost == nil)
+
+            try #"{"tenantDomains":[{"domain":"beta.dooray.com"}]}"#
+                .write(to: config, atomically: true, encoding: .utf8)
+            #expect(resolver.apiHost == "beta.dooray.com")
+        }
+    }
+
     @Test("FocusModeWatcher.parseAssertionsData parses active, expired, indefinite, and malformed JSON")
     func focusAssertionsParser() throws {
         // PARITY_MATRIX §1.5 L256-273 (3 assertions + extra edge cases)
