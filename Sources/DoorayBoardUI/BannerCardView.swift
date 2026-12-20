@@ -73,6 +73,37 @@ public final class BannerCardView: AccessibleCardContainerView {
     private var hideHint: NSTextField?
     var hideHintText: String? { hideHint?.stringValue }
 
+    private enum PointerRegion {
+        case outside, control, scrollbar(BannerMessageListView)
+        case header, headerBand, list(BannerMessageListView), body
+
+        var isCardSurface: Bool {
+            switch self {
+            case .outside, .control, .scrollbar: false
+            case .header, .headerBand, .list, .body: true
+            }
+        }
+
+        var isInHeaderClickBand: Bool {
+            switch self {
+            case .header, .headerBand: true
+            default: false
+            }
+        }
+
+        var isInsideHeader: Bool {
+            if case .header = self { return true }
+            return false
+        }
+
+        var scrollList: BannerMessageListView? {
+            switch self {
+            case let .list(list), let .scrollbar(list): list
+            default: nil
+            }
+        }
+    }
+
     private enum ScrollAxis { case horizontal, vertical }
     private var scrollAxis: ScrollAxis?
     private var scrollOffset: NSPoint?
@@ -195,13 +226,13 @@ public final class BannerCardView: AccessibleCardContainerView {
 
     override public func hitTest(_ point: NSPoint) -> NSView? {
         guard let hit = super.hitTest(point) else { return nil }
-        // Leave the native scrollbar and other controls alone, but drag from message content.
-        return isEventInSubview(convert(point, from: superview), hit: hit) ? hit : self
+        let region = pointerRegion(at: convert(point, from: superview), nativeHit: hit)
+        return region.isCardSurface ? self : hit
     }
 
     override public func mouseDown(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
-        guard bounds.contains(pt), !isEventInSubview(pt) else { return }
+        let region = pointerRegion(at: convert(event.locationInWindow, from: nil))
+        guard region.isCardSurface else { return }
         // VO-Space on a non-actionable child can synthesize a click in a new
         // background banner. VoiceOver must use an explicit accessibility action.
         guard pointerSource(event) != "com.apple.VoiceOver" else {
@@ -213,7 +244,7 @@ public final class BannerCardView: AccessibleCardContainerView {
         resetScrollGesture()
         resetDragVisual(animated: false)
         pressOrigin = event.locationInWindow
-        startedOnHeader = startsOnHeader(pt)
+        startedOnHeader = region.isInsideHeader && onHideBannerStack != nil
         didDrag = false
         alphaValue = 0.88
         if !MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
@@ -248,10 +279,10 @@ public final class BannerCardView: AccessibleCardContainerView {
             return
         }
         resetDragVisual(animated: false)
-        let pt = convert(point, from: nil)
-        guard bounds.contains(pt), !isEventInSubview(pt) else { return }
+        let region = pointerRegion(at: convert(point, from: nil))
+        guard region.isCardSurface else { return }
         let optionPressed = event.modifierFlags.contains(.option)
-        if !optionPressed && messageCount > 1 && (!isExpanded || isInExpansionHeader(pt)) {
+        if !optionPressed && messageCount > 1 && (!isExpanded || region.isInHeaderClickBand) {
             onToggleExpansion?()
             return
         }
@@ -269,7 +300,7 @@ public final class BannerCardView: AccessibleCardContainerView {
             trackSwipe(phase: event.phase, dx: event.scrollingDeltaX, dy: event.scrollingDeltaY,
                        event: event, inverted: event.isDirectionInvertedFromDevice)
         } else if abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX),
-                  let list = messageList(at: convert(event.locationInWindow, from: nil)) {
+                  let list = pointerRegion(at: convert(event.locationInWindow, from: nil)).scrollList {
             forwardScroll(event, to: list)
         } else {
             super.scrollWheel(with: event)
@@ -287,9 +318,9 @@ public final class BannerCardView: AccessibleCardContainerView {
             resetScrollGesture()
             scrollOffset = .zero
             if let event {
-                let point = convert(event.locationInWindow, from: nil)
-                startedOnHeader = startsOnHeader(point)
-                scrollList = messageList(at: point)
+                let region = pointerRegion(at: convert(event.locationInWindow, from: nil))
+                startedOnHeader = region.isInsideHeader && onHideBannerStack != nil
+                scrollList = region.scrollList
             }
         }
         guard var offset = scrollOffset else { return }
@@ -343,11 +374,6 @@ public final class BannerCardView: AccessibleCardContainerView {
             startedOnHeader = false
             // Keep the chosen axis and list for any following momentum events.
         }
-    }
-
-    private func startsOnHeader(_ point: NSPoint) -> Bool {
-        guard onHideBannerStack != nil, let header = expansionHeader, !header.isHiddenOrHasHiddenAncestor else { return false }
-        return convert(header.bounds, from: header).contains(point) && !isEventInSubview(point)
     }
 
     private func showHideHint(dx: CGFloat, up: CGFloat, threshold: CGFloat) {
@@ -464,30 +490,34 @@ public final class BannerCardView: AccessibleCardContainerView {
         return messageList
     }
 
-    private func messageList(at point: NSPoint) -> BannerMessageListView? {
-        guard let list = visibleMessageList, list.bounds.contains(list.convert(point, from: self)) else { return nil }
-        return list
+    private func pointerRegion(at point: NSPoint, nativeHit: NSView? = nil) -> PointerRegion {
+        guard bounds.contains(point) else { return .outside }
+        let list = visibleMessageList
+        if let list, let scroller = list.verticalScroller {
+            var hit = nativeHit
+            // A mouse-up can arrive at the card even when the pointer now hits the scroller.
+            // Ask AppKit only near the scroller; an overlay scroller may not capture hits.
+            if hit == nil, contains(point, in: scroller) {
+                hit = super.hitTest(convert(point, to: superview))
+            }
+            if let hit, hit === scroller || hit.isDescendant(of: scroller) {
+                return .scrollbar(list)
+            }
+        }
+        for button in actionButtons where contains(point, in: button) { return .control }
+        for link in attachmentBoxes where contains(point, in: link) { return .control }
+        if let header = expansionHeader, !header.isHiddenOrHasHiddenAncestor {
+            let headerRect = convert(header.bounds, from: header)
+            if headerRect.contains(point) { return .header }
+            // Clicking also accepts the icon gutter and top padding; hiding by swipe does not.
+            if point.y >= headerRect.minY { return .headerBand }
+        }
+        if let list, list.bounds.contains(list.convert(point, from: self)) { return .list(list) }
+        return .body
     }
 
-    private func isInExpansionHeader(_ point: NSPoint) -> Bool {
-        guard let header = expansionHeader, !header.isHiddenOrHasHiddenAncestor else { return false }
-        return point.y >= convert(header.bounds, from: header).minY
-    }
-
-    private func isEventInSubview(_ pt: NSPoint, hit: NSView? = nil) -> Bool {
-        if let hit, let scroller = visibleMessageList?.verticalScroller,
-           hit === scroller || hit.isDescendant(of: scroller) {
-            return true
-        }
-        for btn in actionButtons where !btn.isHiddenOrHasHiddenAncestor {
-            let btnRect = convert(btn.bounds, from: btn)
-            if btnRect.contains(pt) { return true }
-        }
-        for box in attachmentBoxes where !box.isHiddenOrHasHiddenAncestor {
-            let boxRect = convert(box.bounds, from: box)
-            if boxRect.contains(pt) { return true }
-        }
-        return false
+    private func contains(_ point: NSPoint, in view: NSView) -> Bool {
+        !view.isHiddenOrHasHiddenAncestor && view.bounds.contains(view.convert(point, from: self))
     }
 
     override public func rightMouseDown(with event: NSEvent) {}

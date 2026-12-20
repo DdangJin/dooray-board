@@ -56,11 +56,13 @@ Data-flow and security overview: [ARCHITECTURE.md](ARCHITECTURE.md). User setup 
 
 | Input | Result |
 |---|---|
-| Group click | Expand first. Once expanded, the header collapses; the entire body opens the room, including the summary, icon gutter and footer padding. Keep buttons, links and scrollbars independent. |
+| Group click | Expand first. Once expanded, the header band collapses; the entire body opens the room, including the summary, icon gutter and footer padding. Respect native controls at both press and release. |
 | Horizontal drag or swipe | Dismiss one banner at 64 pt in either direction. Never use distance to escalate to hiding all banners. |
 | Upward motion starting inside the header | Show feedback at 6 pt. On release require 24 pt by mouse or 48 pt by trackpad, and at least 1.5 times the absolute horizontal displacement. |
 | Vertical motion starting in the list | Scroll only. Lock the initial axis; do not reinterpret momentum, a cancelled gesture or an ordinary wheel event as a hide request. |
 
+Use the same pointer regions for hit testing, clicks and gesture starts. The header click band includes top padding, but only the header itself starts a hide gesture.
+`BannerPanelRegionTests` exercises real offscreen panels at 70%, 100% and 160% with and without summaries, photos and stickers.
 Only the header gesture compensates for `isDirectionInvertedFromDevice`. Route it, the context menu and VoiceOver through the same hide request.
 Use explicit hide/reveal commands in the status menu. Ignore callbacks from panels no longer in `activeBanners`, even if a restored panel has the same notification ID.
 

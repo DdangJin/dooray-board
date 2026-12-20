@@ -1,0 +1,268 @@
+import AppKit
+import DoorayBoardCore
+@testable import DoorayBoardUI
+import XCTest
+
+@MainActor
+final class BannerPanelRegionTests: XCTestCase {
+    private enum Media: CaseIterable {
+        case none, photo, sticker
+
+        var body: String {
+            switch self {
+            case .none: "A message with a link."
+            case .photo: "[사진]"
+            case .sticker: "스티커를 보냈습니다"
+            }
+        }
+
+        @MainActor var png: String? {
+            switch self {
+            case .none: nil
+            case .photo: BannerMediaTests.photo
+            case .sticker: "iVBORw0KGgoAAAANSUhEUgAAAEAAAABAAQAAAACCEkxzAAAAEklEQVR4nGP4DwUMo4xRBukMAOPT/hD4qL4fAAAAAElFTkSuQmCC"
+            }
+        }
+    }
+
+    override func setUp() async throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+    }
+
+    func testRealPanelClickRegionsAtAllScales() throws {
+        for scale in [70, 100, 160] {
+            for withSummary in [false, true] {
+                for media in Media.allCases {
+                    try exercisePanel(scale: scale, withSummary: withSummary, media: media)
+                }
+            }
+        }
+    }
+
+    private func exercisePanel(scale: Int, withSummary: Bool, media: Media) throws {
+        let (panel, root, card, link) = try makePanel(scale: scale, withSummary: withSummary, media: media)
+        defer { panel.close() }
+        let context = "scale=\(scale) summary=\(withSummary) media=\(media)"
+        var opened: [Bool] = []
+        var links: [URL] = []
+        panel.onActivateRequested = { _, option in opened.append(option) }
+        panel.onOpenAttachmentLinkRequested = { _, url in links.append(url) }
+
+        let attachment = try XCTUnwrap(card.attachmentBoxes.first)
+        try click(rect(of: attachment, in: card).center, through: root, card: card, owner: attachment)
+        XCTAssertEqual(links, [link], context)
+        XCTAssertFalse(panel.isExpanded, context)
+
+        let preview = firstView(BannerMediaPreviewView.self, in: card)
+        let firstClick: NSPoint
+        if media == .none {
+            XCTAssertNil(preview, context)
+            firstClick = NSPoint(x: 3, y: card.bounds.midY)
+        } else {
+            let preview = try XCTUnwrap(preview, context)
+            XCTAssertNotNil(preview.image, context)
+            firstClick = rect(of: preview, in: card).center
+        }
+        try click(firstClick, through: root, card: card, owner: card)
+        XCTAssertTrue(panel.isExpanded, context)
+        XCTAssertTrue(opened.isEmpty, context)
+        root.layoutSubtreeIfNeeded()
+
+        let list = try XCTUnwrap(card.messageList)
+        let listRect = rect(of: list, in: card)
+        let clip = list.contentView
+        let viewport = rect(of: clip, in: card)
+        let header = try XCTUnwrap(card.expansionHeader)
+        let headerRect = rect(of: header, in: card)
+        let bounds = card.bounds
+        let headerBand = NSPoint(x: bounds.minX + 3, y: (headerRect.maxY + bounds.maxY) / 2)
+        let headerGap = (listRect.maxY + headerRect.minY) / 2
+        let footer = (bounds.minY + listRect.minY) / 2
+        XCTAssertLessThan(listRect.maxY, headerRect.minY, context)
+        XCTAssertLessThan(headerRect.maxY, bounds.maxY, context)
+        let xs = [bounds.minX + 3, viewport.minX + 4, viewport.midX, bounds.maxX - 3]
+        for y in [bounds.minY + 2, viewport.midY, headerGap] {
+            for x in xs {
+                let point = NSPoint(x: x, y: y)
+                let count = opened.count
+                try click(point, through: root, card: card, owner: card)
+                XCTAssertEqual(opened.count, count + 1, "\(context) \(point)")
+                XCTAssertEqual(opened.last, false, context)
+                XCTAssertTrue(panel.isExpanded, context)
+            }
+        }
+        try click(NSPoint(x: bounds.minX + 3, y: footer), through: root, card: card, owner: card)
+        XCTAssertEqual(opened.count, 13, context)
+
+        if withSummary {
+            let document = try XCTUnwrap(list.documentView)
+            clip.scroll(to: .zero)
+            list.reflectScrolledClipView(clip)
+            let summary = try XCTUnwrap(firstView(BannerSummaryView.self, in: document))
+            let visibleSummary = rect(of: summary, in: card).intersection(viewport)
+            XCTAssertFalse(visibleSummary.isEmpty, context)
+            try click(visibleSummary.center, through: root, card: card, owner: card)
+            XCTAssertEqual(opened.count, 14, context)
+            XCTAssertTrue(panel.isExpanded, context)
+        }
+
+        let footerLink = try XCTUnwrap(card.actionButtons.first { $0.toolTip == "첨부 링크 열기" })
+        let countBeforeLink = opened.count
+        try click(rect(of: footerLink, in: card).center, through: root, card: card, owner: footerLink)
+        XCTAssertEqual(links, [link, link], context)
+        XCTAssertEqual(opened.count, countBeforeLink, context)
+        XCTAssertTrue(panel.isExpanded, context)
+
+        try click(headerBand, through: root, card: card, owner: card, flags: .option)
+        XCTAssertEqual(opened.last, true, context)
+        XCTAssertTrue(panel.isExpanded, context)
+        try click(headerBand, through: root, card: card, owner: card)
+        XCTAssertFalse(panel.isExpanded, context)
+        XCTAssertEqual(opened.count, countBeforeLink + 1, context)
+    }
+
+    func testRealPanelPrivacyAndSyntheticVoiceOverClicksRequireExplicitActions() throws {
+        let (panel, root, card, _) = try makePanel(scale: 100, withSummary: true, media: .sticker)
+        defer { panel.close() }
+        var opened: [Bool] = []
+        panel.onActivateRequested = { _, option in opened.append(option) }
+        let body = NSPoint(x: 4, y: 24)
+        card.pointerSource = { _ in "com.apple.VoiceOver" }
+        try click(body, through: root, card: card, owner: card)
+        XCTAssertFalse(panel.isExpanded)
+        XCTAssertTrue(opened.isEmpty)
+        try performAction("메시지 \(card.messageCount)건 펼치기", on: card)
+        XCTAssertTrue(panel.isExpanded)
+        try click(body, through: root, card: card, owner: card, flags: .option)
+        XCTAssertTrue(opened.isEmpty)
+        try performAction("대화방 열기", on: card)
+        XCTAssertEqual(opened, [false])
+
+        panel.updateSettings(SettingsSnapshot(displayMode: .banner, toastDuration: 0, privacyModeEnabled: true))
+        root.layoutSubtreeIfNeeded()
+        card.pointerSource = { _ in nil }
+        XCTAssertFalse(panel.isExpanded)
+        XCTAssertFalse(card.accessibilityCustomActions()?.contains { $0.name.hasSuffix("펼치기") } ?? false)
+        XCTAssertEqual(panel.bodyTextForTesting, "새 알림")
+        try click(body, through: root, card: card, owner: card)
+        XCTAssertEqual(opened, [false])
+        try click(body, through: root, card: card, owner: card, flags: .option)
+        XCTAssertEqual(opened, [false, true])
+    }
+
+    func testRealPanelSeparatesHeaderSwipeListDragAndScrollbar() throws {
+        let (panel, root, card, _) = try makePanel(scale: 100, withSummary: false, media: .photo)
+        defer { panel.close() }
+        var hidden = 0, dismissed = 0, opened = 0
+        panel.onHideBannerStackRequested = { hidden += 1 }
+        panel.onDismissRequested = { _ in dismissed += 1 }
+        panel.onActivateRequested = { _, _ in opened += 1 }
+        panel.setExpanded(true, maxHeight: 220)
+        root.layoutSubtreeIfNeeded()
+        let header = rect(of: try XCTUnwrap(card.expansionHeader), in: card)
+        let headerBand = NSPoint(x: 3, y: header.midY)
+        let headerPoint = NSPoint(x: header.minX + 3, y: header.midY)
+        let list = try XCTUnwrap(card.messageList)
+        let viewport = rect(of: list.contentView, in: card)
+        for point in [headerBand, viewport.center] {
+            try drag(from: point, to: NSPoint(x: point.x, y: point.y + 30), through: root, card: card)
+        }
+        XCTAssertEqual(hidden, 0)
+        try drag(from: headerPoint, to: NSPoint(x: headerPoint.x, y: headerPoint.y + 30), through: root, card: card)
+        XCTAssertEqual(hidden, 1)
+        try drag(from: viewport.center, to: NSPoint(x: viewport.midX - 64, y: viewport.midY), through: root, card: card)
+        XCTAssertEqual(dismissed, 1)
+        XCTAssertEqual(opened, 0)
+
+        XCTAssertGreaterThan(list.contentHeight, list.contentView.bounds.height)
+        list.scrollerStyle = .legacy
+        list.autohidesScrollers = false
+        list.tile()
+        let scroller = try XCTUnwrap(list.verticalScroller)
+        let scrollRect = rect(of: scroller, in: card)
+        let inside = NSPoint(x: scrollRect.minX + 1, y: scrollRect.midY)
+        let outside = NSPoint(x: scrollRect.minX - 1, y: scrollRect.midY)
+        let hit = try XCTUnwrap(hit(at: inside, through: root, card: card))
+        XCTAssertTrue(hit === scroller || hit.isDescendant(of: scroller))
+        let pressTarget = try XCTUnwrap(self.hit(at: outside, through: root, card: card))
+        XCTAssertTrue(pressTarget === card)
+        // AppKit sends mouse-up to the view that received mouse-down. A short slip
+        // into the scrollbar must not open the room or start native tracking.
+        try pressTarget.mouseDown(with: mouse(.leftMouseDown, at: outside, card: card))
+        try pressTarget.mouseUp(with: mouse(.leftMouseUp, at: inside, card: card))
+        XCTAssertEqual(opened, 0)
+        try click(outside, through: root, card: card, owner: card)
+        XCTAssertEqual(opened, 1)
+    }
+
+    private func makePanel(scale: Int, withSummary: Bool, media: Media) throws -> (BannerPanel, NSView, BannerCardView, URL) {
+        func message(_ index: Int, body: String) -> DoorayNotification {
+            DoorayNotification(recId: Int64(index), title: "Example room", subtitle: nil, body: body,
+                               sender: nil, deliveredDate: Date(timeIntervalSince1970: Double(index)),
+                               isTest: false, channelId: "region-test")
+        }
+        let text = String(repeating: "Review the sample message in this room. ", count: 8)
+        let panel = BannerPanel(notification: message(1, body: text),
+                                settings: SettingsSnapshot(displayMode: .banner, toastDuration: 0, fontScalePercent: scale),
+                                motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) })
+        for index in 2...6 { panel.coalesce(message(index, body: text)) }
+        let link = try XCTUnwrap(URL(string: "https://example.com/attachment"))
+        var item = message(7, body: media.body)
+        let previewData = try media.png.map { try XCTUnwrap(Data(base64Encoded: $0)) }
+        item.attachment = NotificationAttachment(title: "Example attachment", text: nil, titleLink: link.absoluteString,
+                                                 colorHex: nil, previewData: previewData)
+        panel.coalesce(item)
+        if withSummary { panel.displaySummary(CardSummaryResult(text: "Review the example attachment.", actionTag: "확인")) }
+        let root = try XCTUnwrap(panel.contentView)
+        root.layoutSubtreeIfNeeded()
+        let card = try XCTUnwrap(firstView(BannerCardView.self, in: root))
+        card.pointerSource = { _ in nil }
+        return (panel, root, card, link)
+    }
+
+    private func performAction(_ name: String, on card: BannerCardView) throws {
+        let action = try XCTUnwrap(card.accessibilityCustomActions()?.first { $0.name == name })
+        XCTAssertTrue(action.handler?() == true)
+    }
+
+    private func firstView<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
+        if let match = view as? T, !match.isHiddenOrHasHiddenAncestor { return match }
+        return view.subviews.lazy.compactMap { self.firstView(type, in: $0) }.first
+    }
+
+    private func rect(of view: NSView, in card: BannerCardView) -> NSRect {
+        card.convert(view.bounds, from: view)
+    }
+
+    private func hit(at point: NSPoint, through root: NSView, card: BannerCardView) -> NSView? {
+        let rootPoint = root.convert(point, from: card)
+        return root.hitTest(root.convert(rootPoint, to: root.superview))
+    }
+
+    private func click(_ point: NSPoint, through root: NSView, card: BannerCardView, owner: NSView,
+                       flags: NSEvent.ModifierFlags = []) throws {
+        let target = try XCTUnwrap(hit(at: point, through: root, card: card), "No hit at \(point)")
+        XCTAssertTrue(target === owner || (owner !== card && target.isDescendant(of: owner)), "Wrong hit at \(point): \(target)")
+        try target.mouseDown(with: mouse(.leftMouseDown, at: point, card: card, flags: flags))
+        try target.mouseUp(with: mouse(.leftMouseUp, at: point, card: card, flags: flags))
+    }
+
+    private func drag(from start: NSPoint, to end: NSPoint, through root: NSView, card: BannerCardView) throws {
+        let target = try XCTUnwrap(hit(at: start, through: root, card: card))
+        XCTAssertTrue(target === card)
+        try target.mouseDown(with: mouse(.leftMouseDown, at: start, card: card))
+        try target.mouseDragged(with: mouse(.leftMouseDragged, at: end, card: card))
+        try target.mouseUp(with: mouse(.leftMouseUp, at: end, card: card))
+    }
+
+    private func mouse(_ type: NSEvent.EventType, at point: NSPoint, card: BannerCardView,
+                       flags: NSEvent.ModifierFlags = []) throws -> NSEvent {
+        try XCTUnwrap(NSEvent.mouseEvent(with: type, location: card.convert(point, to: nil), modifierFlags: flags,
+                                       timestamp: 0, windowNumber: try XCTUnwrap(card.window).windowNumber,
+                                       context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+    }
+}
+
+private extension NSRect {
+    var center: NSPoint { NSPoint(x: midX, y: midY) }
+}
