@@ -125,6 +125,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
     private let customInferencer: (@Sendable (InferenceRequest, Bool) async throws -> String?)?
     private let structuredInferencer: (@Sendable (InferenceRequest, Bool) async throws -> CardSummaryResult?)?
     private let observeStandbyReservation: (@Sendable () -> Void)?
+    private let isInferenceThrottled: @Sendable () -> Bool
     private var pendingQueue: [PendingEntry] = []
     private var activeWork: ActiveWork?
     private var debounceWorkItem: DispatchWorkItem?
@@ -141,6 +142,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         self.customInferencer = nil
         self.structuredInferencer = nil
         self.observeStandbyReservation = nil
+        self.isInferenceThrottled = Self.shouldThrottleInference
     }
 
     public convenience init(
@@ -169,7 +171,8 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         availabilityOverride: SummarizerAvailability? = nil,
         inferencer: (@Sendable (InferenceRequest, Bool) async throws -> String?)? = nil,
         structuredInferencer: (@Sendable (InferenceRequest, Bool) async throws -> CardSummaryResult?)? = nil,
-        observeStandbyReservation: (@Sendable () -> Void)?
+        observeStandbyReservation: (@Sendable () -> Void)? = nil,
+        throttleOverride: (@Sendable () -> Bool)? = nil
     ) {
         self.logger = logger
         self.timeoutSeconds = max(0.05, timeoutSeconds)
@@ -178,6 +181,9 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         self.customInferencer = inferencer
         self.structuredInferencer = structuredInferencer
         self.observeStandbyReservation = observeStandbyReservation
+        self.isInferenceThrottled = throttleOverride ?? {
+            inferencer == nil && structuredInferencer == nil && Self.shouldThrottleInference()
+        }
     }
 
     deinit {
@@ -359,7 +365,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             completion(cardId, fingerprint, .transientSkip)
             return
         }
-        if Self.shouldThrottleInference() && customInferencer == nil && structuredInferencer == nil {
+        if isInferenceThrottled() {
             completion(cardId, fingerprint, .transientSkip)
             return
         }
@@ -414,15 +420,12 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             }
             return lhs.enqueuedAt < rhs.enqueuedAt
         }
-        startNextIfIdleLocked(now: now)
+        let throttled = startNextIfIdleLocked(now: now)
         lock.unlock()
 
         taskToCancel?.cancel()
-        for entry in superseded {
-            for cb in entry.completions {
-                cb(entry.card.id, entry.fingerprint, .transientSkip)
-            }
-        }
+        Self.completeSkipped(superseded)
+        Self.completeSkipped(throttled)
     }
 
     public func cancelSummary(forCardId cardId: UUID) {
@@ -444,11 +447,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         lock.unlock()
 
         activeTaskToCancel?.cancel()
-        for entry in cancelledPending {
-            for cb in entry.completions {
-                cb(entry.card.id, entry.fingerprint, .transientSkip)
-            }
-        }
+        Self.completeSkipped(cancelledPending)
     }
 
     public func purgeCachesOnMemoryPressure(critical: Bool) {
@@ -474,7 +473,11 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
 
         debounceToCancel?.cancel()
         activeTaskToCancel?.cancel()
-        for entry in droppedPending {
+        Self.completeSkipped(droppedPending)
+    }
+
+    private static func completeSkipped(_ entries: [PendingEntry]) {
+        for entry in entries {
             for cb in entry.completions {
                 cb(entry.card.id, entry.fingerprint, .transientSkip)
             }
@@ -490,24 +493,28 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         return thermal == .serious || thermal == .critical
     }
 
-    private func startNextIfIdleLocked(now: Date = Date()) {
-        guard activeWork == nil, !pendingQueue.isEmpty else {
-            if activeWork == nil && pendingQueue.isEmpty {
+    // Detach throttled entries under the lock; their callers must be completed outside it.
+    private func startNextIfIdleLocked(now: Date) -> [PendingEntry] {
+        guard activeWork == nil else { return [] }
+        if !pendingQueue.isEmpty, !isInferenceThrottled() {
+            if let readyIdx = pendingQueue.firstIndex(where: { $0.readyAt <= now }) {
                 debounceWorkItem?.cancel()
                 debounceWorkItem = nil
-            }
-            return
-        }
-        guard let readyIdx = pendingQueue.firstIndex(where: { $0.readyAt <= now }) else {
-            if let earliestReady = pendingQueue.map(\.readyAt).min() {
+                startInferenceLocked(pendingQueue.remove(at: readyIdx))
+            } else if let earliestReady = pendingQueue.map(\.readyAt).min() {
                 scheduleDebounceWakeLocked(at: earliestReady, now: now)
             }
-            return
+            return []
         }
+
         debounceWorkItem?.cancel()
         debounceWorkItem = nil
+        let throttled = pendingQueue
+        pendingQueue = []
+        return throttled
+    }
 
-        let next = pendingQueue.remove(at: readyIdx)
+    private func startInferenceLocked(_ next: PendingEntry) {
         let generation = purgeGeneration
         let timeoutNs = UInt64(max(0.05, timeoutSeconds) * 1_000_000_000)
         let custom = customInferencer
@@ -566,14 +573,14 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
                 return
             }
             var shouldReplenishStandby = false
-            let (wasCancelled, completions): (Bool, [@Sendable (UUID, String, CardSummaryOutcome) -> Void]) = self.lock.withLock {
+            let (wasCancelled, completions, throttled) = self.lock.withLock {
                 let matchingActive = (self.activeWork?.fingerprint == next.fingerprint && self.activeWork?.cardId == next.card.id)
                 let cancelled = matchingActive && (self.activeWork?.cancelled == true)
                 let cbs = matchingActive ? (self.activeWork?.completions ?? next.completions) : next.completions
                 self.activeWork = nil
-                self.startNextIfIdleLocked(now: Date())
+                let throttled = self.startNextIfIdleLocked(now: Date())
                 shouldReplenishStandby = self.canReplenishStandbyLocked(generation: generation, cancelled: cancelled)
-                return (cancelled, cbs)
+                return (cancelled, cbs, throttled)
             }
             if shouldReplenishStandby {
                 self.prewarm(expectedGeneration: generation)
@@ -582,6 +589,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             for cb in completions {
                 cb(next.card.id, next.fingerprint, finalOutcome)
             }
+            Self.completeSkipped(throttled)
         }
         activeWork = ActiveWork(
             cardId: next.card.id,
@@ -596,10 +604,11 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         let delay = max(0.05, targetDate.timeIntervalSince(now))
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.lock.lock()
-            self.debounceWorkItem = nil
-            self.startNextIfIdleLocked(now: Date())
-            self.lock.unlock()
+            let throttled = self.lock.withLock {
+                self.debounceWorkItem = nil
+                return self.startNextIfIdleLocked(now: Date())
+            }
+            Self.completeSkipped(throttled)
         }
         debounceWorkItem = item
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay, execute: item)

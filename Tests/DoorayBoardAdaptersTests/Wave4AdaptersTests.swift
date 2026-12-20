@@ -289,6 +289,64 @@ struct Wave4AdaptersTests {
         #expect(calls.value == 2)
     }
 
+    @Test("Queued summaries skip inference if power or thermal throttling begins")
+    func summarizerSkipsQueuedWorkWhenThrottlingBegins() async throws {
+        let (starts, started) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+        let (results, completed) = AsyncStream<CardSummaryOutcome>.makeStream()
+        let throttled = LockedBox(false)
+        let inferred = LockedArray<String>()
+        let summary = CardSummaryResult(text: "정상 요약")
+        let summarizer = AppleIntelligenceSummarizer(
+            availabilityOverride: .available,
+            structuredInferencer: { request, _ in
+                inferred.append(request.fingerprint)
+                if request.fingerprint == "active" {
+                    await withCheckedContinuation { started.yield($0) }
+                }
+                return summary
+            },
+            throttleOverride: { throttled.value }
+        )
+
+        func card(_ title: String) -> ChannelCard {
+            let message = DoorayNotification(
+                recId: 1, title: title, subtitle: nil, body: "승인 요청", deliveredDate: Date(), isTest: false
+            )
+            return ChannelCard(channelId: title, title: title, messages: [message])
+        }
+        let active = card("Active")
+        let queued = card("Queued")
+        let (activeResults, activeCompleted) = AsyncStream<CardSummaryOutcome>.makeStream()
+        summarizer.summarizeWithOutcome(card: active, fingerprint: "active") { _, _, outcome in
+            activeCompleted.yield(outcome)
+        }
+        var startIterator = starts.makeAsyncIterator()
+        let release = try #require(await startIterator.next())
+        for _ in 0..<2 {
+            summarizer.summarizeWithOutcome(card: queued, fingerprint: "queued") { _, _, outcome in
+                completed.yield(outcome)
+            }
+        }
+        throttled.withLock { $0 = true }
+        release.resume()
+
+        var activeIterator = activeResults.makeAsyncIterator()
+        #expect(await activeIterator.next() == .success(summary))
+        var resultIterator = results.makeAsyncIterator()
+        #expect(await resultIterator.next() == .transientSkip)
+        #expect(await resultIterator.next() == .transientSkip)
+        #expect(inferred.elements == ["active"])
+
+        throttled.withLock { $0 = false }
+        let recovered = await withCheckedContinuation { continuation in
+            summarizer.summarizeWithOutcome(card: queued, fingerprint: "queued") { _, _, outcome in
+                continuation.resume(returning: outcome)
+            }
+        }
+        #expect(recovered == .success(summary))
+        #expect(inferred.elements == ["active", "queued"])
+    }
+
     @Test("Only work started after memory pressure can replenish standby", arguments: [false, true])
     func summarizerDoesNotRewarmAfterMemoryPressure(critical: Bool) async throws {
         let (starts, start) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
