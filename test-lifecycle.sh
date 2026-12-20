@@ -357,10 +357,18 @@ SH
     export TAG_NAME=v1.2.3 EXPECTED_SHA=1111111111111111111111111111111111111111
     export MOVED_SHA=2222222222222222222222222222222222222222
     export ANNOTATED_SHA=3333333333333333333333333333333333333333
-    export GH_TOKEN=fixture-token GH_REPO=fixture/release TMPDIR="$work"
-    dmg="DoorayBoard-${TAG_NAME#v}-universal.dmg"
+    export GH_REPO=fixture/release TMPDIR="$work"
+    export dmg="DoorayBoard-${TAG_NAME#v}-universal.dmg"
+    mkdir remote
     printf 'synthetic release image\n' > "dist/$dmg"
     (cd dist && shasum -a 256 "$dmg" > SHA256SUMS.txt)
+    export original_digest
+    original_digest=$(shasum -a 256 "dist/$dmg" | cut -d ' ' -f 1)
+    jq -n --arg tag "$TAG_NAME" --arg sha "$EXPECTED_SHA" --arg digest "$original_digest" '
+        {id: 42, tag_name: $tag, target_commitish: $sha, draft: true, prerelease: false,
+         author: {login: "github-actions[bot]"},
+         body: ("<!-- dooray-board-release-v1 " + $tag + " " + $sha + " " + $digest + " -->\n\nFixture notes")}
+    ' > owned.json
     cat > bin/sha256sum <<'SH'
 #!/bin/bash
 exec shasum -a 256 "$@"
@@ -373,83 +381,198 @@ echo "$EXPECTED_SHA"
 SH
     cat > bin/gh <<'SH'
 #!/bin/bash
-set -eu
-[[ $GH_TOKEN == fixture-token && $GH_REPO == fixture/release ]]
-case "$1" in
-    api)
+set -euo pipefail
+release="repos/$GH_REPO/releases"
+state=remote/release.json
+case "$1 $2" in
+    "api repos/{owner}/{repo}/git/ref/tags/$TAG_NAME")
         [[ $# == 6 && $3 == --method && $4 == GET && $5 == --jq ]]
-        case "$2" in
-            "repos/{owner}/{repo}/git/ref/tags/$TAG_NAME")
-                echo ref >> events
-                if [[ $CASE == missing ]]; then exit 1; fi
-                if [[ $CASE == annotated || $CASE == moved-during-peel ]]; then
-                    if [[ $CASE == moved-during-peel ]] && grep -qx peel events; then
-                        echo "commit $MOVED_SHA"
-                    else
-                        echo "tag $ANNOTATED_SHA"
-                    fi
-                elif { [[ $CASE == moved-create || $CASE == moved-existing ]] && grep -qx view events; } ||
-                     { [[ $CASE == moved-after-upload ]] && grep -qx upload events; }; then
-                    echo "commit $MOVED_SHA"
-                else
-                    echo "commit $EXPECTED_SHA"
-                fi
-                ;;
-            "repos/{owner}/{repo}/git/tags/$ANNOTATED_SHA")
-                echo peel >> events
-                echo "commit $EXPECTED_SHA"
-                ;;
-            *) exit 99 ;;
-        esac
+        if [[ $CASE == missing ]]; then exit 1; fi
+        if [[ $CASE == annotated || $CASE == moved-during-peel ]]; then
+            if [[ $CASE == moved-during-peel && -f peeled ]]; then
+                echo "commit $MOVED_SHA"
+            else
+                echo "tag $ANNOTATED_SHA"
+            fi
+        elif [[ $CASE == moved-create || $CASE == moved-existing ]] ||
+             { [[ $CASE == moved-after-upload ]] && grep -q '^upload ' mutations; }; then
+            echo "commit $MOVED_SHA"
+        else
+            echo "commit $EXPECTED_SHA"
+        fi
         ;;
-    release)
-        [[ $3 == "$TAG_NAME" ]]
-        case "$2" in
-            view)
-                echo view >> events
-                [[ $CASE == existing || $CASE == moved-existing || $CASE == moved-after-upload ]]
-                ;;
-            create|upload|edit) echo "$2" >> events ;;
-            *) exit 99 ;;
-        esac
+    "api repos/{owner}/{repo}/git/tags/$ANNOTATED_SHA")
+        [[ $# == 6 && $3 == --method && $4 == GET && $5 == --jq ]]
+        touch peeled
+        echo "commit $EXPECTED_SHA"
         ;;
-    *) exit 99 ;;
+    "api $release?per_page=100")
+        [[ $# == 4 && $3 == --paginate && $4 == --slurp ]]
+        if [[ $CASE == lookup-error ]]; then printf '[[]]\n'; exit 1; fi
+        if [[ $CASE == malformed-list ]]; then printf '[{}]\n'; exit 0; fi
+        if [[ $CASE == duplicate ]]; then jq -s 'map([.])' "$state" "$state"
+        elif [[ -f "$state" ]]; then jq -s '[[], .]' "$state"
+        else printf '[[]]\n'; fi
+        ;;
+    "api $release/42/assets?per_page=100")
+        [[ $# == 4 && $3 == --paginate && $4 == --slurp && -f "$state" ]]
+        (
+            for name in "$dmg" SHA256SUMS.txt extra; do
+                [[ -f remote/$name ]] || continue
+                digest=$(shasum -a 256 "remote/$name" | cut -d ' ' -f 1)
+                asset_state=uploaded
+                if [[ $CASE == starter && $name == "$dmg" ]]; then asset_state=starter; fi
+                jq -n --arg name "$name" --arg digest "sha256:$digest" --arg state "$asset_state" \
+                    '{name:$name, digest:$digest, state:$state}'
+            done
+        ) | jq -s '[.]'
+        ;;
+    "api https://uploads.github.com/$release/42/assets?name=$dmg"|"api https://uploads.github.com/$release/42/assets?name=SHA256SUMS.txt")
+        [[ $# == 8 && $3 == --method && $4 == POST && $5 == --header &&
+            $6 == 'Content-Type: application/octet-stream' && $7 == --input ]]
+        name=${2##*=}
+        jq -e '.draft' "$state" >/dev/null
+        printf 'upload %s\n' "$name" >> mutations
+        [[ ! -e remote/$name ]]
+        if [[ $CASE == fail-checksum-upload && $name == SHA256SUMS.txt ]]; then
+            echo 'fixture: checksum upload failed' >&2
+            exit 1
+        fi
+        cp "$8" "remote/$name"
+        ;;
+    "api $release/42")
+        if [[ $# == 2 ]]; then
+            if [[ $CASE == changed-owner ]]; then jq '.author.login = "other-bot"' "$state"
+            else cat "$state"; fi
+        else
+            [[ $# == 6 && $3 == --method && $4 == PATCH ]]
+            jq -e '.draft' "$state" >/dev/null
+            if [[ $5 == -f && $6 == body=* ]]; then
+                printf 'rebind\n' >> mutations
+                [[ ! -e "remote/$dmg" && ! -e remote/SHA256SUMS.txt ]]
+                jq --arg body "${6#body=}" '.body = $body' "$state" > remote/edit.json
+            else
+                [[ $5 == -F && $6 == draft=false ]]
+                printf 'publish\n' >> mutations
+                if [[ $CASE == still-draft ]]; then cat "$state"; exit 0; fi
+                jq '.draft = false' "$state" > remote/edit.json
+            fi
+            mv remote/edit.json "$state"
+            cat "$state"
+        fi
+        ;;
+    'release create')
+        [[ $# == 11 && $3 == "$TAG_NAME" && $4 == --draft && $5 == --verify-tag &&
+           $6 == --target && $7 == "$EXPECTED_SHA" && $8 == --title &&
+           $9 == "DoorayBoard $TAG_NAME" && ${10} == --notes-file && ! -e "$state" ]]
+        echo create >> mutations
+        jq --rawfile notes "${11}" '.body = $notes' owned.json > "$state"
+        ;;
+    *) printf 'Unexpected gh call: %s %s\n' "$1" "$2" >&2; exit 99 ;;
 esac
 SH
-    # The Ubuntu runner calls GNU sed; adapt its in-place flag for macOS fixtures.
-    if [[ $(uname -s) == Darwin ]]; then
-        cat > bin/sed <<'SH'
-#!/bin/bash
-set -eu
-[[ $1 == -i ]]
-shift
-exec /usr/bin/sed -i '' "$@"
-SH
-    fi
     chmod +x bin/*
     export PATH="$work/bin:$PATH"
 
+    seed_release() {
+        rm -f remote/* peeled
+        case "$1" in
+            absent) ;;
+            owned) cp owned.json remote/release.json ;;
+            foreign) jq '.body = "A hand-written draft"' owned.json > remote/release.json ;;
+            foreign-author) jq '.author.login = "maintainer"' owned.json > remote/release.json ;;
+            old-target) jq --arg sha "$MOVED_SHA" '.target_commitish = $sha' owned.json > remote/release.json ;;
+            published)
+                jq '.draft = false | .body = "Published notes must not change"' owned.json > remote/release.json
+                cp "dist/$dmg" dist/SHA256SUMS.txt remote/
+                ;;
+        esac
+    }
     publish_case() {
         local outcome=0
-        : > events
+        : > mutations
         bash -eo pipefail verify.sh > "$work/log" 2>&1
         CASE="$1" bash -eo pipefail publish.sh >> "$work/log" 2>&1 || outcome=$?
         if [[ -z "$2" ]]; then
-            if [[ "$outcome" == 0 && $(<events) == "$3" ]]; then return; fi
-        elif [[ "$outcome" != 0 && $(<events) == "$3" ]] && grep -Fq "$2" "$work/log"; then
+            if [[ "$outcome" == 0 && $(<mutations) == "$3" ]]; then return; fi
+        elif [[ "$outcome" != 0 && $(<mutations) == "$3" ]] &&
+             { [[ "$2" == '-' ]] || grep -Fq "$2" "$work/log"; }; then
             return
         fi
-        printf 'Publish %s: unexpected outcome (exit %s; events: %s)\n' "$1" "$outcome" "$(paste -sd, events)" >&2
+        printf 'Publish %s: unexpected outcome (exit %s; mutations: %s)\n' "$1" "$outcome" "$(paste -sd, mutations)" >&2
         cat "$work/log" >&2
         exit 1
     }
-    publish_case moved-create 'does not match the verified commit' $'view\nref'
-    publish_case moved-existing 'does not match the verified commit' $'view\nref'
-    publish_case moved-after-upload 'does not match the verified commit' $'view\nref\nupload\nref'
-    publish_case missing 'Could not resolve the remote release tag' $'view\nref'
-    publish_case moved-during-peel 'does not match the verified commit' $'view\nref\npeel\nref'
-    publish_case annotated '' $'view\nref\npeel\nref\ncreate'
-    publish_case lightweight '' $'view\nref\ncreate'
-    publish_case existing '' $'view\nref\nupload\nref\nedit'
-    printf 'Release tag publication: 8 cases passed.\n'
+    assert_published_pair() {
+        jq -e '.draft == false' remote/release.json >/dev/null
+        (cd remote && shasum -a 256 -c SHA256SUMS.txt >/dev/null)
+    }
+
+    seed_release absent
+    publish_case moved-create 'does not match the verified commit' ''
+    publish_case missing 'Could not resolve the remote release tag' ''
+    publish_case moved-during-peel 'does not match the verified commit' ''
+    publish_case lookup-error '-' ''
+    publish_case malformed-list 'invalid paginated response' ''
+    all_writes=$(printf 'create\nupload %s\nupload SHA256SUMS.txt\npublish' "$dmg")
+    publish_case annotated '' "$all_writes"
+    assert_published_pair
+    seed_release absent
+    publish_case lightweight '' "$all_writes"
+    assert_published_pair
+
+    seed_release published
+    publish_case moved-existing 'does not match the verified commit' ''
+    printf 'different rebuild\n' > "dist/$dmg"
+    (cd dist && shasum -a 256 "$dmg" > SHA256SUMS.txt)
+    publish_case failed-reupload '' ''
+    assert_published_pair
+    jq -e '.body == "Published notes must not change"' remote/release.json >/dev/null
+    publish_case published-rerun '' ''
+    rm remote/SHA256SUMS.txt
+    publish_case published-incomplete 'has no matching checksum' ''
+    [[ ! -e remote/SHA256SUMS.txt ]]
+    printf '%s  %s\n' "$original_digest" "$dmg" > remote/SHA256SUMS.txt
+    cp "remote/$dmg" "dist/$dmg"
+    cp remote/SHA256SUMS.txt dist/
+    printf 'wrong checksums\n' > remote/SHA256SUMS.txt
+    publish_case published-corrupt 'has no matching checksum' ''
+
+    for kind in foreign foreign-author old-target; do
+        seed_release "$kind"
+        publish_case "$kind" 'Refusing to modify an unrelated draft' ''
+    done
+    seed_release owned
+    publish_case duplicate 'multiple releases match the tag' ''
+    publish_case changed-owner 'is no longer our draft' ''
+    publish_case moved-after-upload 'does not match the verified commit' "upload $dmg"
+    jq -e '.draft' remote/release.json >/dev/null
+    publish_case starter 'asset has no verified digest' ''
+    touch remote/extra
+    publish_case extra-asset 'has unexpected assets' ''
+    rm remote/extra
+    printf 'different rebuild\n' > "dist/$dmg"
+    (cd dist && shasum -a 256 "$dmg" > SHA256SUMS.txt)
+    publish_case draft-retry '' $'upload SHA256SUMS.txt\npublish'
+    assert_published_pair
+    [[ $(shasum -a 256 "remote/$dmg" | cut -d ' ' -f 1) == "$original_digest" ]]
+
+    seed_release owned
+    publish_case draft-retry-empty '' "$(printf 'rebind\nupload %s\nupload SHA256SUMS.txt\npublish' "$dmg")"
+    assert_published_pair
+    cmp -s "remote/$dmg" "dist/$dmg"
+    jq -e '.body | endswith("\n\nFixture notes")' remote/release.json >/dev/null
+    seed_release owned
+    printf '%s  %s\n' "$original_digest" "$dmg" > remote/SHA256SUMS.txt
+    publish_case draft-missing-original 'original DMG for draft' ''
+    rm remote/SHA256SUMS.txt
+    printf 'synthetic release image\n' > "dist/$dmg"
+    (cd dist && shasum -a 256 "$dmg" > SHA256SUMS.txt)
+    publish_case fail-checksum-upload 'fixture: checksum upload failed' "$(printf 'upload %s\nupload SHA256SUMS.txt' "$dmg")"
+    jq -e '.draft' remote/release.json >/dev/null
+    publish_case still-draft '-' $'upload SHA256SUMS.txt\npublish'
+    jq -e '.draft' remote/release.json >/dev/null
+    publish_case draft-retry-complete '' 'publish'
+    assert_published_pair
+    printf 'Release tag publication: 26 cases passed.\n'
 )
