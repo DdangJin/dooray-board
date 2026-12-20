@@ -70,7 +70,8 @@ final class OperationMemoryMeter: @unchecked Sendable {
     private let read: @Sendable () -> Reading?
     private let uptime: @Sendable () -> UInt64
     private let graphics: @Sendable () -> UInt64?
-    private static let placementDuration: UInt64 = 3_000_000_000
+    private static let placementDuration: UInt64 = 10_000_000_000
+    private var recovery: (id: UInt64, timer: any SchedulerToken)?
     private static let lifetime: UInt64 = 60_000_000_000
     private var timer: (any SchedulerToken)?
     private var active: [UInt64: Interval] = [:]
@@ -86,7 +87,10 @@ final class OperationMemoryMeter: @unchecked Sendable {
         self.read = read
     }
 
-    deinit { timer?.cancel() }
+    deinit {
+        timer?.cancel()
+        recovery?.timer.cancel()
+    }
 
     func begin(_ operation: MemoryOperation, emit: @escaping @Sendable (LogEvent) -> Void) -> (@Sendable () -> Void)? {
         let id: UInt64? = lock.withLock {
@@ -96,6 +100,8 @@ final class OperationMemoryMeter: @unchecked Sendable {
             for interval in active.values { interval.overlap = true }
             let interval = Interval(before, overlap: !active.isEmpty, start: uptime(), operation: operation, emit: emit)
             if interval.isPlacement {
+                recovery?.timer.cancel()
+                recovery = nil
                 let value = graphics()
                 interval.graphicsBefore = value
                 interval.graphicsMax = value
@@ -129,7 +135,7 @@ final class OperationMemoryMeter: @unchecked Sendable {
                 return now - interval.start >= duration ? id : nil
             }
         }
-        for id in expired { finish(id) }
+        for id in expired { finish(id, automatic: true) }
     }
 
     private func sampleLocked() -> Reading? {
@@ -150,12 +156,42 @@ final class OperationMemoryMeter: @unchecked Sendable {
         return reading
     }
 
-    private func finish(_ id: UInt64) {
+    private func recordRecovery(_ id: UInt64, operation: MemoryOperation, start: UInt64, emit: @Sendable (LogEvent) -> Void) {
+        let fields: [String: LogValue]? = lock.withLock {
+            guard recovery?.id == id else { return nil }
+            recovery = nil
+            let sample = read()
+            return [
+                "operation": .code(operation.rawValue), "pid": .number(getpid()), "interval": .number(id),
+                "elapsedUs": .number((uptime() - start) / 1000), "overlap": .bool(!active.isEmpty),
+                "footprintKiB": .number(sample?.footprintKiB), "rssKiB": .number(sample?.rssKiB),
+                "graphicsKiB": .number(graphics()),
+            ]
+        }
+        if let fields { emit(LogEvent("memory", "recovery", level: .debug, fields: fields)) }
+    }
+
+    private func finish(_ id: UInt64, automatic: Bool = false) {
         let (interval, after, end): (Interval?, Reading?, UInt64) = lock.withLock {
+            if !automatic, recovery?.id == id {
+                recovery?.timer.cancel()
+                recovery = nil
+            }
             guard active[id] != nil else { return (nil, nil, 0) }
             let after = sampleLocked()
             let end = uptime()
             let interval = active.removeValue(forKey: id)
+            if automatic, let interval, interval.isPlacement, end - interval.start < Self.lifetime {
+                // A one-shot sample avoids keeping the shared 100 ms timer running while idle.
+                let delay = max(0, 30 - Double(end - interval.start) / 1_000_000_000)
+                let operation = interval.operation
+                let start = interval.start
+                let emit = interval.emit
+                let followUp = scheduler.scheduleOnce(after: delay) { [weak self] in
+                    self?.recordRecovery(id, operation: operation, start: start, emit: emit)
+                }
+                recovery = (id, followUp)
+            }
             if active.isEmpty {
                 timer?.cancel()
                 timer = nil

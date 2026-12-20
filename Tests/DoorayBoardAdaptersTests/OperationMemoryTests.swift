@@ -17,15 +17,14 @@ struct OperationMemoryTests {
         })
         let records = LockedArray<String>()
         let stop = meter.begin(.boardFullScreenSettle) { records.append($0.message) }
-        scheduler.advance(by: 0.25)
+        scheduler.advance(by: 6.4)
         graphics.value = 200
         scheduler.advance(by: 0.2)
         graphics.value = 20
-        scheduler.advance(by: 2.45)
+        scheduler.advance(by: 3.3)
         #expect(records.isEmpty)
         scheduler.advance(by: 0.3)
-        stop?()
-        #expect(scheduler.pendingCount == 0)
+        #expect(scheduler.pendingCount == 1)
         #expect(records.count == 1)
         let line = try #require(records.last)
         #expect(line.contains("event=interval ") && line.contains("operation=boardFullScreenSettle"))
@@ -33,6 +32,15 @@ struct OperationMemoryTests {
         #expect(line.contains("graphicsBeforeKiB=10") && line.contains("graphicsAfterKiB=20"))
         #expect(line.contains("graphicsMaxKiB=200") && line.contains("graphicsAtMaxKiB=200"))
         #expect(line.contains("processPeakAfterKiB=900"))
+        graphics.value = 12
+        scheduler.advance(by: 20)
+        stop?()
+        #expect(scheduler.pendingCount == 0)
+        #expect(records.count == 2)
+        #expect(records.last?.contains("event=recovery ") == true)
+        #expect(records.last?.contains("footprintKiB=112") == true)
+        #expect(records.last?.contains("graphicsKiB=12") == true)
+        #expect(records.last?.contains("interval=1 ") == true)
     }
 
     @Test("Local placement records include real graphics ledger readings even when the value is zero")
@@ -60,14 +68,16 @@ struct OperationMemoryTests {
         scheduler.advance(by: 0.5)
         cancel?()
         #expect(records.last?.contains("event=interrupted ") == true)
-        _ = meter.begin(.boardWindowSettle) { records.append($0.message) }
-        scheduler.advance(by: 3.2)
+        let stop = meter.begin(.boardWindowSettle) { records.append($0.message) }
+        scheduler.advance(by: 10.2)
         #expect(records.count == 2)
         #expect(records.last?.contains("operation=boardWindowSettle") == true)
         #expect(records.last?.contains("overlap=true") == true)
         #expect(records.last?.contains("graphicsMaxKiB=") == false)
-        #expect(scheduler.pendingCount == 1)
+        #expect(scheduler.pendingCount == 2)
         ai?()
+        stop?()
+        scheduler.advance(by: 21)
         #expect(scheduler.pendingCount == 0)
         #expect(records.count == 3)
     }

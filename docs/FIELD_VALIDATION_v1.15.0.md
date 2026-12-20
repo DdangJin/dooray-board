@@ -316,7 +316,8 @@ grep -F '[memory]' "$HOME/Library/Logs/dooray-board.log" | tail -30
 #### S02 전체 화면 전환 추가 검증
 
 - 설치본에서 `placementGeometry`와 [전환 후 계측](USAGE.md#작업별-메모리-로그)이 기록되는지 먼저 확인한다.
-- 같은 디스플레이와 카드 구성에서 전체 화면 진입과 창 모드 복귀를 각 5초 이상 유지해 3회 반복한다. 두 방향과 픽셀 크기를 구분한다.
+- 같은 디스플레이와 카드 구성에서 전체 화면 진입과 창 모드 복귀를 각 35초 이상 유지해 3회 반복한다. 두 방향과 픽셀 크기를 구분한다.
+- 10초 구간과 같은 `pid`·`interval`의 30초 `recovery`를 비교한다. 중간에 알림이나 UI 변화가 있었으면 유휴 표본과 분리한다.
 - `overlap=false`인 완료 구간끼리 `sampleMaxKiB`, `sampleMaxAtUs`, `graphicsAtMaxKiB`, `graphicsMaxKiB`와 종료값을 비교한다.
 - 전체 화면을 유지할 때와 창 모드로 돌아온 뒤의 회복을 구분한다. 누적 최고값의 차이로 버퍼 개수를 계산하지 않는다.
 

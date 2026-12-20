@@ -343,7 +343,7 @@ grep -F '[memory]' ~/Library/Logs/dooray-board.log | tail -20
 | `aiPrewarm`, `aiInference` | 요약 세션 준비 호출, 실제 추론 작업 |
 | `imageDownload`, `imageDecode` | 사진·스티커 요청부터 응답까지, 전용 큐에서 검증·축소 처리 |
 | `boardOpen`, `boardRender`, `boardClose` | 보드 생성, 갱신, 닫기 |
-| `boardFullScreenSettle`, `boardWindowSettle` | 전용 보드의 전체 화면 진입 또는 창 모드 복귀 직후 약 3초 |
+| `boardFullScreenSettle`, `boardWindowSettle` | 전용 보드의 전체 화면 진입 또는 창 모드 복귀 직후 약 10초 |
 | `bannerShow`, `bannerUpdate`, `bannerClose` | 배너 표시·묶기, 내용 갱신, 닫기 |
 
 - `beforeKiB`, `afterKiB`, `deltaKiB`: 시작과 종료 시 Physical Footprint 및 증감량입니다. `rssBeforeKiB`, `rssAfterKiB`는 RSS입니다.
@@ -352,7 +352,7 @@ grep -F '[memory]' ~/Library/Logs/dooray-board.log | tail -20
 - `overlap=true`: 다른 계측 작업과 겹쳤습니다. `event=unavailable`은 시작 또는 종료 측정에 실패해 증감량을 계산하지 않은 경우입니다.
 - `event=expired`: 60초가 지나 계측을 종료한 부분 기록입니다. `event=skipped`는 동시 계측 32건을 넘어 새 계측을 생략한 경우입니다. 작업 자체는 중단하지 않습니다.
 
-**화면 전환 비교**: 같은 보드에서 전체 화면과 창 모드를 각각 5초 이상 유지하세요.
+**화면 전환 비교**: 같은 보드에서 전체 화면과 창 모드를 각각 35초 이상 유지하세요.
 `boardRender`는 동기 갱신, `placementGeometry`는 전환 후 크기(`widthPx`, `heightPx`), `*Settle`은 갱신 직후의 별도 구간입니다.
 
 ```bash
@@ -361,7 +361,8 @@ grep -E 'event=placementGeometry|operation=board(FullScreen|Window)Settle' ~/Lib
 
 - `graphicsBeforeKiB`, `graphicsAfterKiB`, `graphicsMaxKiB`: macOS가 앱의 그래픽으로 분류한 메모리의 시작·종료·표본 최대값입니다. 조회에 실패한 값은 생략합니다.
 - `sampleMaxAtUs`: 구간 시작부터 Physical Footprint 최대 표본까지 걸린 시간입니다. 그 표본의 그래픽 값은 `graphicsAtMaxKiB`입니다.
-- `event=interrupted`: 3초 안에 다시 전환하거나 보드를 닫는 등 측정 조건이 바뀐 구간입니다. 완료된 구간과 구분하세요.
+- `event=interrupted`: 10초 안에 다시 전환하거나 보드를 닫는 등 측정 조건이 바뀐 구간입니다. 완료된 구간과 구분하세요.
+- `event=recovery`: 전환 후 약 30초의 `footprintKiB`, `rssKiB`, `graphicsKiB`입니다. 같은 `interval`과 대조하세요. 그 전에 다시 전환하거나 닫으면 취소됩니다. 기록 자체가 메모리 회복을 뜻하지는 않습니다.
 - 그래픽 수치는 화면 버퍼 개수나 시스템 전체 GPU 사용량이 아닙니다. 0이더라도 다른 프로세스의 그래픽 사용량까지 0이라는 뜻은 아닙니다.
 
 > [!IMPORTANT]
