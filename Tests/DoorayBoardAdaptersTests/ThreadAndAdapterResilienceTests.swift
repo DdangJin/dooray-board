@@ -493,6 +493,73 @@ struct ThreadAndAdapterResilienceTests {
         #expect(matches.elements.map(\.1) == [os[0].id, os[1].id, os[3].id])
     }
 
+    @Test("Rejected OS correlations log only plausible mismatches and contain no notification data")
+    func rejectedOSCorrelationDiagnostics() {
+        typealias Sample = (channel: String?, body: String, offset: TimeInterval, seq: Int64?)
+        typealias Reply = (sender: String, body: String)
+        let title = "개발팀 | 첫 댓글"
+        let sender = "김개발"
+        let text = "Synthetic delivery summary"
+
+        func run(_ samples: [Sample], _ replies: [Reply], emitted: [Int64], anomalyFields: [String]) {
+            let h = WatcherHarness()
+            defer { h.watcher.stop() }
+            h.setFeed(0, read: 0)
+            h.start()
+            let now = h.clock.now()
+            for (index, sample) in samples.enumerated() {
+                var os = threadWatcherOSNotification(
+                    sample.channel, title: title, body: sample.body, at: now.addingTimeInterval(sample.offset),
+                    recId: Int64(index + 1)
+                )
+                os.channelSeq = sample.seq
+                h.watcher.recordOSNotificationDelivered(os)
+            }
+            h.setFeed(Int64(replies.count), read: 0, entries: replies.enumerated().map { index, reply in
+                h.entry(Int64(index + 1), sender: reply.sender, body: reply.body, at: now)
+            })
+            h.poll()
+
+            #expect(h.emitted.elements.compactMap(\.channelSeq) == emitted)
+            let fields = h.logger.messages.compactMap { $0.components(separatedBy: " event=messageAnomaly ").dropFirst().first }
+            #expect(fields == anomalyFields)
+        }
+
+        run([("9101", "\(sender): \(text)", 0, nil)], (1...5).map { (sender, "\(text) extended \($0)") },
+            emitted: [1, 2, 3, 4, 5], anomalyFields: [
+                "count=1 reason=bodyMismatch source=correlation",
+                "count=2 reason=bodyMismatch source=correlation",
+                "count=4 reason=bodyMismatch source=correlation",
+            ])
+        run([(nil, "이개발: \(text)", 0, nil)], [(sender, text)], emitted: [1], anomalyFields: [
+            "count=1 reason=senderMismatch source=correlation",
+        ])
+        run([("9101", "\(sender): \(text)", -6, nil)], [(sender, text)], emitted: [1], anomalyFields: [
+            "count=1 reason=timeMismatch source=correlation",
+        ])
+        run([("9101", "\(sender): \(text)", 0, 99)], [(sender, text)], emitted: [1], anomalyFields: [
+            "count=1 reason=identityMismatch source=correlation",
+        ])
+        run([("9101", "\(sender): 사진을 보냈습니다.", 0, nil)], [
+            (sender, "[사진] first.png"), (sender, "[사진] second.png"),
+        ], emitted: [1, 2], anomalyFields: [
+            "count=1 reason=ambiguous source=correlation",
+            "count=2 reason=ambiguous source=correlation",
+        ])
+        run([
+            ("9101", "\(sender): Ordinary unrelated reply", 0, nil),
+            ("9102", "\(sender): \(text)", 0, nil),
+            ("9101", "\(sender): \(text)", -60, nil),
+        ], [(sender, text)], emitted: [1], anomalyFields: [])
+        run([
+            ("9101", "이개발: \(text)", 0, nil),
+            ("9101", "\(sender): \(text)", 0, nil),
+        ], [(sender, text)], emitted: [], anomalyFields: [])
+        run([("9101", "\(sender): \(text)", 0, nil)], [
+            (sender, "\(text) extended"), (sender, text),
+        ], emitted: [1], anomalyFields: [])
+    }
+
     @Test("One anonymous OS photo cannot claim either of two server photos in a single batch")
     func ambiguousOSFirstThreadPhotos() {
         let h = WatcherHarness()

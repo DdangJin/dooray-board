@@ -193,15 +193,33 @@ struct BoardEngineTests {
         #expect(!e.snapshot.isBannerStackHidden)
     }
 
+    @Test(arguments: [true, false])
+    func unrecognizedThreadEnvelopeKeepsTextAndLogsOnlyCounts(late: Bool) {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
+        let payload = #"{"type":77,"text":"private-example"}"#
+        if !late { h.engine.confirmThreads([thread]) }
+        for i in 1...5 {
+            h.engine.show(makeNotif(recId: Int64(i), title: "Example | Topic", body: "Sender: " + payload,
+                                    deliveredDate: h.clock.now(), channelId: "123"))
+        }
+        if late { h.engine.confirmThreads([thread]) }
+        #expect(h.engine.snapshot.recentNotifications.map(\.cleanBody) == Array(repeating: payload, count: 5))
+        let events = h.logger.messages.filter { $0.contains("event=messageAnomaly") }
+        #expect(events == [1, 2, 4].map {
+            "[message] level=warning event=messageAnomaly count=\($0) reason=unsupportedEnvelope source=os"
+        })
+    }
+
     @Test func wrappedThreadTextIsStrictAndSingleLayer() {
         let raw = #"{"type":0,"text":"검토: 완료"}"#
-        #expect(MessageParser.threadText(fromOSBody: "예시: " + raw) == "검토: 완료")
-        #expect(MessageParser.threadText(fromOSBody: "예시: {\n\"type\":0,\"text\":\"답변\"}") == "답변")
-        #expect(DoorayTextNormalizer.wrappedMessageText(#"{"type":0,"text":"{\"type\":0,\"text\":\"검토: 완료\"}"}"#) == raw)
+        #expect(MessageParser.threadEnvelope(fromOSBody: "예시: " + raw).text == "검토: 완료")
+        #expect(MessageParser.threadEnvelope(fromOSBody: "예시: {\n\"type\":0,\"text\":\"답변\"}").text == "답변")
+        #expect(MessageParser.threadEnvelope(fromOSBody: #"{"type":0,"text":"{\"type\":0,\"text\":\"검토: 완료\"}"}"#).text == raw)
         for invalid in [String(raw.dropLast()), "```\n\(raw)\n```", #"{"type":0,"text":" "}"#,
                         #"{"type":0,"text":"a","id":1}"#, #"{"type":false,"text":"a"}"#,
                         #"{"type":"0","text":"a"}"#, #"{"type":1,"text":"a"}"#] {
-            #expect(MessageParser.threadText(fromOSBody: invalid) == nil)
+            #expect(MessageParser.threadEnvelope(fromOSBody: invalid).text == nil)
         }
     }
 

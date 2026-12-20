@@ -10,6 +10,10 @@ Dooray Messenger의 미확인 알림을 포커스 비탈취 상시 보드 또는
 Dooray Messenger에서 도착한 개별 메시지 알림 이벤트.
 _Avoid_: Message Event, Alert Item
 
+**Display Body (표시 본문)**:
+알림 원문에서 발신자와 메신저의 전송용 형식을 분리한 내용. 같은 알림을 화면에 표시하거나 읽어 주고 복사·요약할 때 기준이 되는 본문이다.
+_Avoid_: 수신 원문, 알림 전체
+
 **Channel Card (대화방 카드)**:
 동일한 대화방의 미확인 알림을 하나로 묶어 표시하는 단위.
 _Avoid_: Group, Board Group, Room Card, Toast

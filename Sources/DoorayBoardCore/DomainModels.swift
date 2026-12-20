@@ -253,6 +253,11 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
 }
 
 extension DoorayNotification {
+    func osEnvelope(confirmedBy reply: DoorayNotification? = nil) -> MessageEnvelope {
+        guard recId > 0, isThread || (reply?.recId == 0 && reply?.isThread == true) else { return .plain }
+        return MessageParser.threadEnvelope(fromOSBody: body)
+    }
+
     private var conversationChannelId: String? {
         thread?.channelId ?? channelId.flatMap { $0.isEmpty ? nil : $0 }
     }
@@ -310,8 +315,12 @@ extension DoorayNotification {
     }
 
     public func matchesDelivery(of other: DoorayNotification, within seconds: TimeInterval = 5) -> Bool {
-        if let match = deliveryIdentity(as: other) { return match }
-        guard abs(deliveredDate.timeIntervalSince(other.deliveredDate)) <= seconds else { return false }
+        deliveryMismatch(of: other, within: seconds) == nil
+    }
+
+    package func deliveryMismatch(of other: DoorayNotification, within seconds: TimeInterval) -> MessageAnomaly? {
+        if let match = deliveryIdentity(as: other) { return match ? nil : .identityMismatch }
+        guard abs(deliveredDate.timeIntervalSince(other.deliveredDate)) <= seconds else { return .timeMismatch }
         if conversationChannelId == nil || other.conversationChannelId == nil {
             guard ChannelTitleMatcher.completeTitlesMatch(title, other.title)
                 || (thread.map {
@@ -319,24 +328,24 @@ extension DoorayNotification {
                 } ?? false)
                 || (other.thread.map {
                     ChannelTitleMatcher.matchesThreadTitleVariant(candidateTitle: other.title, targetTitle: title, thread: $0)
-                } ?? false) else { return false }
+                } ?? false) else { return .conversationMismatch }
         }
 
         let lhsBody = cleanBody.trimmingCharacters(in: .whitespacesAndNewlines)
         let rhsBody = other.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !lhsBody.isEmpty, !rhsBody.isEmpty else { return false }
+        guard !lhsBody.isEmpty, !rhsBody.isEmpty else { return .bodyMismatch }
         if lhsBody != rhsBody && !Self.hasEquivalentMedia(lhsBody, rhsBody) {
             let (os, server) = recId > 0 ? (self, other) : (other, self)
-            guard os.recId > 0, server.recId == 0, server.thread != nil,
-                  MessageParser.threadText(fromOSBody: os.body) == server.cleanBody else { return false }
+            guard server.recId == 0, server.isThread,
+                  os.osEnvelope(confirmedBy: server).text == server.cleanBody else { return .bodyMismatch }
         }
 
         if let sender, let otherSender = other.sender, sender != otherSender {
             let lhs = ChannelTitleMatcher.normalize(sender)
             let rhs = ChannelTitleMatcher.normalize(otherSender)
-            if !lhs.isEmpty, !rhs.isEmpty, lhs != rhs { return false }
+            if !lhs.isEmpty, !rhs.isEmpty, lhs != rhs { return .senderMismatch }
         }
-        return true
+        return nil
     }
 
     /// A generic OS upload notice does not identify which of several files it belongs to.

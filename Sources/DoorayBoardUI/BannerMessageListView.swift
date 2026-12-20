@@ -360,7 +360,7 @@ private final class BannerMessageRowView: NSView {
         let attachment = message.attachment
         var title = attachment?.title ?? ""
         let text = attachment?.text ?? ""
-        let original = message.cleanBody.isEmpty ? message.body : message.cleanBody
+        let original = message.cleanBody
         if let attachment, attachment.extraCount > 0 {
             let appendix = "+\(attachment.extraCount)개 첨부"
             title = title.isEmpty ? appendix : "\(title) (\(appendix))"

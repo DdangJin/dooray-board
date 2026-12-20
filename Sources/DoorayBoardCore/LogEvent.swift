@@ -84,6 +84,31 @@ public extension LoggerPort {
     }
 }
 
+package enum MessageAnomaly: String {
+    case malformedEnvelope, unsupportedEnvelope, unsupportedLogType
+    case identityMismatch, timeMismatch, conversationMismatch, bodyMismatch, senderMismatch, ambiguous
+}
+
+// Each serial receiver owns its counter. Only fixed reason codes are keys, never payloads or IDs.
+package struct AnomalyCounter {
+    private var counts: [MessageAnomaly: UInt64] = [:]
+
+    package init() {}
+
+    package mutating func record(
+        _ reason: MessageAnomaly, source: StaticString, logType: Int? = nil, logger: (any LoggerPort)?
+    ) {
+        guard let logger else { return }
+        let count = (counts[reason] ?? 0) &+ 1
+        counts[reason] = count
+        guard count.nonzeroBitCount == 1 else { return }
+        logger.log("message", "messageAnomaly", level: .warning, fields: [
+            "source": .code(source.description), "reason": .code(reason.rawValue),
+            "count": .number(count), "logType": .number(logType.flatMap(UInt16.init(exactly:))),
+        ])
+    }
+}
+
 public extension DoorayNotification {
     var logFields: [String: LogValue] {
         var context: [String: LogValue] = ["source": isTest ? "test" : (recId > 0 ? "os" : "server")]

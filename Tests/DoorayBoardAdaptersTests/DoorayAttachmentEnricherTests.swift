@@ -1262,6 +1262,7 @@ struct DoorayAttachmentEnricherTests {
             let baseTime = Date(timeIntervalSince1970: 1_796_280_000)
             let clock = FakeClock(initialDate: baseTime)
             let host = "threadapi.dooray.com"
+            let diagnosticLog = StubLogger()
             let config = URLSessionConfiguration.ephemeral
             config.protocolClasses = [StubURLProtocol.self]
             let session = URLSession(configuration: config)
@@ -1272,6 +1273,7 @@ struct DoorayAttachmentEnricherTests {
                 session: session,
                 clock: clock,
                 scheduler: FakeScheduler(clock: clock),
+                logger: diagnosticLog,
                 callbackQueue: nil
             )
 
@@ -1356,7 +1358,9 @@ struct DoorayAttachmentEnricherTests {
               {"seq":15,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"{\\\"type\\\":0,\\\"text\\\":\\\"안쪽 본문\\\"}\"}"},
               {"seq":16,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"{\\\"type\\\":\\\"sampleChannel\\\",\\\"sampleChannel\\\":{\\\"host\\\":123}}\"}"},
               {"seq":17,"type":10,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"감사합니다.\"}"},
-              {"seq":18,"type":10,"sentAt":\#(t2Ms),"text":"일반 답글"}
+              {"seq":18,"type":10,"sentAt":\#(t2Ms),"text":"일반 답글"},
+              {"seq":19,"type":97,"sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"private-example\"}"},
+              {"seq":20,"type":"newFormat","sentAt":\#(t2Ms),"text":"{\"type\":0,\"text\":\"unknown format\"}"}
             ]}}}
             """#
             let memberPayload = """
@@ -1448,7 +1452,7 @@ struct DoorayAttachmentEnricherTests {
                 }
             }
             let logEntries = try #require(page?.entries)
-            #expect(logEntries.map(\.seq) == Array(Int64(1)...18))
+            #expect(logEntries.map(\.seq) == Array(Int64(1)...20))
             #expect(logEntries.map(\.displayText) == [
                 "",
                 "@예시 @예시\n\"확인\"",
@@ -1468,7 +1472,20 @@ struct DoorayAttachmentEnricherTests {
                 #"{"type":"sampleChannel","sampleChannel":{"host":123}}"#,
                 "감사합니다.",
                 "일반 답글",
+                #"{"type":0,"text":"private-example"}"#,
+                #"{"type":0,"text":"unknown format"}"#,
             ])
+            let anomalies = diagnosticLog.messages.filter { $0.contains("event=messageAnomaly") }
+            #expect(anomalies.contains { $0.contains("reason=unsupportedLogType") && $0.contains("logType=97") })
+            #expect(anomalies.contains { $0.contains("count=2 reason=unsupportedLogType source=server") })
+            #expect(anomalies.contains { $0.contains("reason=malformedEnvelope") })
+            #expect(anomalies.filter { $0.contains("reason=unsupportedEnvelope") }.map {
+                $0.split(separator: " ").first { $0.hasPrefix("count=") }.map(String.init)
+            } == ["count=1", "count=2", "count=4"])
+            #expect(anomalies.allSatisfy {
+                $0.contains("source=server") && !$0.contains("private-example") && !$0.contains("7001001")
+                    && !$0.contains("9001") && !$0.contains("본문")
+            })
             let recoveredReply = try #require(logEntries.first(where: { $0.seq == 2 }))
             #expect(recoveredReply.mentionedMemberIds == ["9001", "90010"])
             #expect(recoveredReply.channelLogId == "8001007")
@@ -1825,6 +1842,7 @@ struct DoorayAttachmentEnricherTests {
                 try await Task.sleep(nanoseconds: 10_000_000)
             }
             #expect(emitted.elements.map(\.cleanBody) == [reply])
+            #expect(emitted.elements.first?.body == #"{"type":0,"text":"\#(reply)"}"#)
             #expect(emitted.elements.first?.title == "테스트 대화방 | 글타래")
             let recent = watcher.recentNotifications
             #expect(recent.map(\.cleanBody) == [reply, previous])

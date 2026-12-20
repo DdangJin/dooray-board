@@ -128,6 +128,18 @@ final class BannerMessageListViewTests: XCTestCase {
         XCTAssertTrue(visibleDividers(in: oldLast).isEmpty)
     }
 
+    func testEmptyDisplayBodyDoesNotExposeRawPayloadInRowOrVoiceOver() throws {
+        let list = makeList()
+        var messages = makeMessages(count: 1)
+        messages[0].cleanBody = ""
+        messages[0].attachment = NotificationAttachment(title: "Report", text: nil, titleLink: nil, colorHex: nil)
+        update(list, messages)
+        let item = try row(at: 0, in: list)
+        XCTAssertTrue(item.accessibilityLabel()?.contains("Report") == true)
+        XCTAssertFalse(item.accessibilityLabel()?.contains(messages[0].body) == true)
+        XCTAssertFalse(item.subviews.compactMap { $0 as? NSTextField }.contains { $0.stringValue == messages[0].body })
+    }
+
     func testRowsWrapSpeakOriginalAndReleaseMediaWhenCleared() throws {
         let list = makeList()
         let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAUAAAACgAQAAAABV2IgxAAAALklEQVR4nO3KoQEAAAwCIP9/Wl9YWIRMehRRFEVRFEVRFEVRFEVRFEVRFEVRFEXxIw58nuhpBhoosQAAAABJRU5ErkJggg=="))

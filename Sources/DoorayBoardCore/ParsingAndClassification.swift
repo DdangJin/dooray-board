@@ -2,15 +2,67 @@ import Foundation
 
 // MARK: - Text Normalization & Message Parsing
 
-public enum DoorayTextNormalizer {
-    public static func wrappedMessageText(_ raw: String) -> String? {
-        guard raw.first(where: { !$0.isWhitespace }) == "{",
-              let object = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
-              object.count == 2, let type = object["type"] as? NSNumber,
-              CFGetTypeID(type) != CFBooleanGetTypeID(), type == 0,
-              let text = object["text"] as? String, text.contains(where: { !$0.isWhitespace }) else { return nil }
-        return text
+package enum MessageEnvelope {
+    package enum Source {
+        case os
+        case server(logType: Int?, isBot: Bool, hasFile: Bool)
     }
+
+    case plain
+    case channelEvent
+    case decoded(String)
+    case skipped(MessageAnomaly)
+
+    package var isEvent: Bool {
+        if case .channelEvent = self { return true }
+        return false
+    }
+
+    package static func isChannelEvent(_ text: String?) -> Bool {
+        guard let text, text.first(where: { !$0.isWhitespace }) == "{",
+              let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { return false }
+        return isChannelEvent(object)
+    }
+
+    private static func isChannelEvent(_ object: [String: Any]) -> Bool {
+        guard let kind = object["type"] as? String, let payload = object[kind] as? [String: Any],
+              let host = payload["host"] else { return false }
+        if kind == "createChannel" { return true }
+        if kind == "joinMember" { return payload["members"] is [Any] }
+        guard kind.hasSuffix("Member") || kind.hasSuffix("Channel") else { return false }
+        if let id = host as? String { return DeepLinkValidator.isStrictAsciiDigits(id) }
+        guard let id = host as? NSNumber, CFGetTypeID(id) != CFBooleanGetTypeID() else { return false }
+        return DeepLinkValidator.isStrictAsciiDigits(id.stringValue)
+    }
+
+    package var text: String? {
+        if case let .decoded(value) = self { return value }
+        return nil
+    }
+
+    // Only inspect the original transport field. Decoded text can itself be a JSON example.
+    package static func inspect(_ raw: String, source: Source) -> Self {
+        guard raw.first(where: { !$0.isWhitespace }) == "{" else { return .plain }
+        let object = try? JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any]
+        if case let .server(type, bot, file) = source {
+            if let object, isChannelEvent(object) { return .channelEvent }
+            if bot || file || type == 5 { return .plain }
+        }
+        guard let object else {
+            return raw.contains("\"type\"") && raw.contains("\"text\"") ? .skipped(.malformedEnvelope) : .plain
+        }
+        guard let kind = object["type"], let content = object["text"] else { return .plain }
+        if case let .server(type, _, _) = source, type != 0 && type != 10 { return .skipped(.unsupportedLogType) }
+        guard object.count == 2, let type = kind as? NSNumber,
+              CFGetTypeID(type) != CFBooleanGetTypeID(), type == 0,
+              let text = content as? String, text.contains(where: { !$0.isWhitespace }) else {
+            return .skipped(.unsupportedEnvelope)
+        }
+        return .decoded(text)
+    }
+}
+
+public enum DoorayTextNormalizer {
 
     private static let mentionLinkRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"\[(@[^\]]+)\]\(dooray://[^)]+\)"#,
@@ -42,8 +94,8 @@ public enum MessageParser {
         parse(body: body, extractLeadingSender: true)
     }
 
-    static func threadText(fromOSBody body: String) -> String? {
-        guard body.contains("{") else { return nil }
+    static func threadEnvelope(fromOSBody body: String) -> MessageEnvelope {
+        guard body.contains("{") else { return .plain }
         let first = body.prefix { !$0.isNewline }
         let raw: String
         if let prefix = extractSenderPrefix(from: String(first)) {
@@ -51,7 +103,9 @@ public enum MessageParser {
         } else {
             raw = body
         }
-        return DoorayTextNormalizer.wrappedMessageText(raw).map(cleanBodyPreservingPrefix)
+        let envelope = MessageEnvelope.inspect(raw, source: .os)
+        guard let text = envelope.text else { return envelope }
+        return .decoded(cleanBodyPreservingPrefix(text))
     }
 
     public static func cleanBodyPreservingPrefix(_ body: String) -> String {
@@ -639,7 +693,8 @@ public enum NotificationClassifier {
         explicitSender: String? = nil,
         thread: ThreadIdentity? = nil,
         channelLogId: String? = nil,
-        channelSeq: Int64? = nil
+        channelSeq: Int64? = nil,
+        originalBody: String? = nil
     ) -> DoorayNotification {
         let trimmedExplicitSender = explicitSender?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedSender: String?
@@ -652,7 +707,7 @@ public enum NotificationClassifier {
             resolvedSender = parsed.sender
             resolvedCleanBody = parsed.cleanBody
         }
-        if recId > 0, thread != nil, let text = MessageParser.threadText(fromOSBody: body) {
+        if recId > 0, thread != nil, let text = MessageParser.threadEnvelope(fromOSBody: body).text {
             resolvedCleanBody = text
         }
         var resolvedPriority = classify(
@@ -677,7 +732,7 @@ public enum NotificationClassifier {
             recId: recId,
             title: title,
             subtitle: subtitle,
-            body: body,
+            body: originalBody ?? body,
             sender: resolvedSender,
             cleanBody: resolvedCleanBody,
             priority: resolvedPriority,

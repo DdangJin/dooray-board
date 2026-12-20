@@ -84,6 +84,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private let threadTTL: TimeInterval
     private let maxTrackedThreads: Int
     private let osNotificationSuppressionWindow: TimeInterval
+    private var correlationAnomalies = AnomalyCounter()
 
     private let watchQueue = DispatchQueue(label: "io.github.ddangjin.dooray-board.thread-reply", qos: .utility)
     private let watchQueueKey = DispatchSpecificKey<Bool>()
@@ -1064,7 +1065,10 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         let notifications = recentOSNotifications.isEmpty ? batch : batch.filter { item in
             guard let index = item.matchingDeliveryIndex(
                 in: recentOSNotifications, batch: batch, within: osNotificationSuppressionWindow
-            ) else { return true }
+            ) else {
+                recordRejectedCorrelationLocked(for: item, batch: batch)
+                return true
+            }
             let osId = recentOSNotifications.remove(at: index).id
             logger?.log("thread-watcher", "matchedOS", fields: item.logFields)
             if let handler = stateLock.withLock({ _onDeliveryMatched }) {
@@ -1080,6 +1084,57 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         if let handler = stateLock.withLock({ _onNotifications }) {
             let emitted = notifications
             dispatchCallback { handler(emitted) }
+        }
+    }
+
+    private func recordRejectedCorrelationLocked(for item: DoorayNotification, batch: [DoorayNotification]) {
+        guard let logger else { return }
+        let window = osNotificationSuppressionWindow
+        var plausibleMismatch: MessageAnomaly?
+        for sample in recentOSNotifications {
+            if let channel = sample.thread?.channelId ?? sample.channelId, !channel.isEmpty, channel != item.channelId { continue }
+            guard abs(item.deliveredDate.timeIntervalSince(sample.deliveredDate)) <= 2 * window else { continue }
+            guard let mismatch = item.deliveryMismatch(of: sample, within: window) else {
+                correlationAnomalies.record(.ambiguous, source: "correlation", logger: logger)
+                return
+            }
+            if plausibleMismatch == nil,
+               let reason = Self.plausibleCorrelationMismatch(mismatch, item: item, sample: sample, window: window),
+               !batch.contains(where: { $0.id != item.id && $0.matchesDelivery(of: sample, within: window) }) {
+                plausibleMismatch = reason
+            }
+        }
+        if let plausibleMismatch {
+            correlationAnomalies.record(plausibleMismatch, source: "correlation", logger: logger)
+        }
+    }
+
+    private static func plausibleCorrelationMismatch(
+        _ mismatch: MessageAnomaly, item: DoorayNotification, sample: DoorayNotification, window: TimeInterval
+    ) -> MessageAnomaly? {
+        switch mismatch {
+        case .senderMismatch:
+            return mismatch
+        case .timeMismatch:
+            return item.matchesDelivery(of: sample, within: 2 * window) ? mismatch : nil
+        case .identityMismatch:
+            // Count only conflicts that would otherwise pass the existing fallback.
+            var withoutIdentity = sample
+            withoutIdentity.channelSeq = nil
+            withoutIdentity.channelLogId = nil
+            return item.matchesDelivery(of: withoutIdentity, within: window) ? mismatch : nil
+        case .bodyMismatch:
+            // Nearby messages from the same sender are routine unless the bodies also overlap.
+            guard let sender = item.sender, let osSender = sample.sender else { return nil }
+            let normalizedSender = ChannelTitleMatcher.normalize(sender)
+            guard !normalizedSender.isEmpty, normalizedSender == ChannelTitleMatcher.normalize(osSender) else { return nil }
+            let body = item.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines)
+            let osBody = sample.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard min(body.utf8.count, osBody.utf8.count) >= 8,
+                  body.hasPrefix(osBody) || osBody.hasPrefix(body) else { return nil }
+            return mismatch
+        default:
+            return nil
         }
     }
 
@@ -1137,7 +1192,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             explicitSender: sender,
             thread: identity,
             channelLogId: entry.channelLogId,
-            channelSeq: entry.seq
+            channelSeq: entry.seq,
+            originalBody: entry.originalEnvelope
         )
     }
 
