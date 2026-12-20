@@ -163,7 +163,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var onCycleFilterMode: (() -> Void)?
     public var onPauseStateTransition: (() -> Void)?
     public var onUndoDismissed: (() -> Void)?
-    public var onClearAll: (() -> Void)?
+    public var onRestoreDismissedCard: ((UUID) -> Void)?
+    public var onClearAll: ((Bool) -> Void)?
     /// Fired once when a user drag or resize of the window-mode board ends, with the final frame.
     public var onWindowFrameCommitted: ((NSRect) -> Void)?
     /// Window mode only: non-drag recovery and VoiceOver paths for moving/resizing the board window.
@@ -987,7 +988,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         action: String,
         buttonToolTip: String = "방금 확인 처리한 카드 복원",
         duration: TimeInterval = 4.0,
-        customAction: (() -> Void)? = nil
+        customAction: @escaping () -> Void
     ) {
         let visibleTitle = ChannelTitleMatcher.displayTitle(title)
         let maskedTitle = ChannelTitleMatcher.displayTitle(
@@ -1188,8 +1189,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         headerView.onCycleFilterMode = { [weak self] in self?.onCycleFilterMode?() }
         headerView.onUndoDismissed = { [weak self] in self?.onUndoDismissed?() }
         headerView.onClearAll = { [weak self] in
-            guard let self else { return }
-            let unpinnedCount = self.snapshot.cards.filter { !$0.isPinned }.count
+            guard let self, !self.snapshot.cards.isEmpty else { return }
+            let unpinnedCount = self.snapshot.cards.count(where: { !$0.isPinned })
             let toastMsg: String
             if unpinnedCount > 0 && unpinnedCount < self.snapshot.cards.count {
                 toastMsg = "고정 제외 \(unpinnedCount)개 대화방을 확인 처리했습니다"
@@ -1197,7 +1198,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 toastMsg = "대화방 \(self.snapshot.cards.count)개를 확인 처리했습니다"
             }
             self.showUndoToast(message: toastMsg)
-            self.onClearAll?()
+            self.onClearAll?(unpinnedCount == 0)
         }
         headerView.onJumpToHighPriority = { [weak self] in
             self?.jumpToFirstHighPriorityCard()
@@ -1921,7 +1922,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
 
     @objc private func botTickerDismissCard(_ sender: NSMenuItem) {
         guard let str = sender.representedObject as? String, let id = UUID(uuidString: str) else { return }
-        showUndoToast(message: "봇 알림을 확인 처리했습니다")
+        showUndoToast(message: "봇 알림을 확인 처리했습니다", customAction: { [weak self] in
+            self?.onRestoreDismissedCard?(id)
+        })
         onCardDismiss?(id)
     }
 
@@ -2114,7 +2117,10 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 self.showRoomUndoToast(
                     title: current?.title ?? roomTitle,
                     thread: current == nil ? roomThread : current?.thread,
-                    action: "확인 처리했습니다"
+                    action: "확인 처리했습니다",
+                    customAction: { [weak self] in
+                        self?.onRestoreDismissedCard?(cardId)
+                    }
                 )
                 self.onCardDismiss?(cardId)
             },

@@ -123,8 +123,8 @@ extension AppSessionCoordinator {
         callbacks.onReplayAllDisappeared = { [weak self] in
             performAction { self?.replayAllDisappeared() }
         }
-        callbacks.onDismissVisible = { [weak self] in
-            performAction { self?.dismissVisible() }
+        callbacks.onDismissVisible = { [weak self] includePinned in
+            performAction { self?.dismissVisible(includePinned: includePinned) }
         }
         callbacks.onRestoreLastDismissed = { [weak self] in
             performAction { self?.restoreLastDismissed() }

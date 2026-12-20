@@ -88,8 +88,9 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public var onCycleFilterMode: (() -> Void)?
     public var onPauseStateTransition: (() -> Void)?
     public var onUndoDismissed: (() -> Void)?
+    public var onRestoreDismissedCard: ((UUID) -> Void)?
     public var onShowCatchUpArrivals: (() -> Void)?
-    public var onClearAll: (() -> Void)?
+    public var onClearAll: ((Bool) -> Void)?
     /// Window-mode frame to persist, plus the display now holding it when that differs from the target display.
     public var onBoardWindowFrameCommitted: ((DisplayRect, DisplayDescriptor?) -> Void)?
     /// Board menu / VoiceOver requests; the session coordinator answers with `resetBoardWindowFrame()` /
@@ -499,7 +500,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         panel.onCycleFilterMode = { [weak self] in self?.onCycleFilterMode?() }
         panel.onPauseStateTransition = { [weak self] in self?.onPauseStateTransition?() }
         panel.onUndoDismissed = { [weak self] in self?.onUndoDismissed?() }
-        panel.onClearAll = { [weak self] in self?.onClearAll?() }
+        panel.onRestoreDismissedCard = { [weak self] id in self?.onRestoreDismissedCard?(id) }
+        panel.onClearAll = { [weak self] includePinned in self?.onClearAll?(includePinned) }
         panel.onWindowFrameCommitted = { [weak self] frame in self?.handleBoardWindowFrameCommitted(frame) }
         panel.onResetWindowFrame = { [weak self] in self?.onResetBoardWindowFrame?() }
         panel.onStepResizeWindow = { [weak self] grow in self?.onStepResizeBoardWindow?(grow) }

@@ -239,12 +239,13 @@ extension AppDelegate {
         let cards = engine.snapshot.cards
         let hasPinned = cards.contains(where: { $0.isPinned })
         let hasUnpinned = cards.contains(where: { !$0.isPinned })
+        let includePinned = settings.displayMode == .dedicatedBoard && hasPinned && !hasUnpinned
         let clearTitle: String
         let clearSymbol: String
         if settings.displayMode == .dedicatedBoard && hasPinned && hasUnpinned {
             clearTitle = "고정 제외 지우기"
             clearSymbol = "checkmark.circle"
-        } else if settings.displayMode == .dedicatedBoard && hasPinned {
+        } else if includePinned {
             clearTitle = "고정 포함 지우기"
             clearSymbol = "trash"
         } else {
@@ -254,7 +255,7 @@ extension AppDelegate {
         let clearItem = makeSymbolMenuItem(
             title: clearTitle,
             symbolName: clearSymbol,
-            action: #selector(dismissAllToasts)
+            action: includePinned ? #selector(dismissVisibleIncludingPins) : #selector(dismissAllToasts)
         )
         clearItem.isEnabled = engine.visibleCount > 0
         menu.addItem(clearItem)

@@ -37,6 +37,10 @@ extension AppDelegate {
         sessionCoordinator.dismissVisible()
     }
 
+    @objc func dismissVisibleIncludingPins() {
+        sessionCoordinator.dismissVisible(includePinned: true)
+    }
+
     @objc func hideBannerStack() {
         sessionCoordinator.setBannerStackHidden(true)
     }

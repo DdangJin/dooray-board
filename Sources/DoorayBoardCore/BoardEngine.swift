@@ -774,30 +774,22 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     }
 
     private func clearBoardLocked(includePinned: Bool) -> [BoardEffect] {
+        guard includePinned || _snapshot.cards.contains(where: { !$0.isPinned }) else { return [] }
+
         var effects: [BoardEffect] = []
-        let hasUnpinned = _snapshot.cards.contains { !$0.isPinned }
-        if !includePinned && hasUnpinned {
-            for card in _snapshot.cards where !card.isPinned {
-                autoExpireGraceByCardId.removeValue(forKey: card.id)
-                cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
-                recordHandledMessagesLocked(card.messages)
-                logMessagesLocked(card.messages, category: "board", event: "dismissed", reason: "clearBoard")
-            }
-            for card in _snapshot.cards.reversed() where !card.isPinned {
-                archiveDismissedLocked(card)
-            }
-            _snapshot.cards.removeAll { !$0.isPinned }
-        } else {
-            for card in _snapshot.cards {
-                autoExpireGraceByCardId.removeValue(forKey: card.id)
-                cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
-                recordHandledMessagesLocked(card.messages)
-                logMessagesLocked(card.messages, category: "board", event: "dismissed", reason: "clearBoard")
-            }
-            for card in _snapshot.cards.reversed() {
-                archiveDismissedLocked(card)
-            }
+        for card in _snapshot.cards where includePinned || !card.isPinned {
+            autoExpireGraceByCardId.removeValue(forKey: card.id)
+            cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
+            recordHandledMessagesLocked(card.messages)
+            logMessagesLocked(card.messages, category: "board", event: "dismissed", reason: "clearBoard")
+        }
+        for card in _snapshot.cards.reversed() where includePinned || !card.isPinned {
+            archiveDismissedLocked(card)
+        }
+        if includePinned {
             _snapshot.cards.removeAll()
+        } else {
+            _snapshot.cards.removeAll { !$0.isPinned }
         }
         _snapshot.highlightedCardId = nil
         _snapshot.pulseHighPriority = false

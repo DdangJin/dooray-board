@@ -123,7 +123,7 @@ public struct QuickControlCallbacks {
     public var onReplayNotification: (UUID) -> Void = { _ in }
     public var onActivateRecentNotification: (UUID, Bool) -> Void = { _, _ in }
     public var onReplayAllDisappeared: () -> Void = {}
-    public var onDismissVisible: () -> Void = {}
+    public var onDismissVisible: (Bool) -> Void = { _ in }
     public var onRestoreLastDismissed: () -> Void = {}
     public var onWakeSnoozedCard: (UUID) -> Void = { _ in }
     public var onWakeAllSnoozed: () -> Void = {}
@@ -1465,8 +1465,18 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         self.recentDrawerButton = drawerBtn
 
         let canClear = state.visibleCount > 0
-        let isPinnedSelectiveClear = (state.settings.displayMode == .dedicatedBoard && state.hasPinnedCards && state.hasUnpinnedCards)
-        let clearTitle: String = isPinnedSelectiveClear ? "고정 제외" : "비우기"
+        let hasBoardPins = state.settings.displayMode == .dedicatedBoard && state.hasPinnedCards
+        let isPinnedSelectiveClear = hasBoardPins && state.hasUnpinnedCards
+        let includePinned = hasBoardPins && !state.hasUnpinnedCards
+        let clearTitle = isPinnedSelectiveClear ? "고정 제외" : (includePinned ? "고정 포함" : "비우기")
+        let clearToolTip: String
+        if !canClear {
+            clearToolTip = "표시 중인 알림이 없습니다"
+        } else if includePinned {
+            clearToolTip = "남아 있는 고정 카드까지 모두 지웁니다"
+        } else {
+            clearToolTip = "표시 중인 알림 지우기 (⌃⌥⌘C)"
+        }
         let clearBtn = PillActionButton(
             title: clearTitle,
             leadingSymbol: isPinnedSelectiveClear ? "checkmark.circle" : "trash",
@@ -1478,9 +1488,9 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             baseAlpha: canClear ? 0.14 : 0.06,
             hoverAlpha: canClear ? 0.26 : 0.06,
             borderAlpha: canClear ? 0.22 : 0.10,
-            toolTip: canClear ? "표시 중인 알림 지우기 (⌃⌥⌘C)" : "표시 중인 알림이 없습니다",
+            toolTip: clearToolTip,
             onTap: canClear ? { [weak self] in
-                self?.callbacks.onDismissVisible()
+                self?.callbacks.onDismissVisible(includePinned)
             } : nil
         )
         clearBtn.isEnabled = canClear

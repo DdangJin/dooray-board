@@ -207,11 +207,14 @@ public final class AppSessionCoordinator {
         overlayCoordinator.onUndoDismissed = { [weak self] in
             self?.undoOrRecallLastDisappeared()
         }
+        overlayCoordinator.onRestoreDismissedCard = { [weak self] id in
+            self?.restoreDismissed(cardId: id)
+        }
         overlayCoordinator.onShowCatchUpArrivals = { [weak self] in
             self?.showPausedArrivals()
         }
-        overlayCoordinator.onClearAll = { [weak self] in
-            self?.dismissVisible()
+        overlayCoordinator.onClearAll = { [weak self] includePinned in
+            self?.dismissVisible(includePinned: includePinned)
         }
 
         watcher.onEvent = { [weak self] event in
@@ -739,8 +742,12 @@ public final class AppSessionCoordinator {
         }
     }
 
-    public func dismissVisible() {
-        applyEffects(engine.dismissVisible())
+    public func dismissVisible(includePinned: Bool = false) {
+        if includePinned {
+            applyEffects(engine.clearBoard(includePinned: true))
+        } else {
+            applyEffects(engine.dismissVisible())
+        }
     }
 
     public func setBannerStackHidden(_ hidden: Bool) {
@@ -920,6 +927,7 @@ public final class AppSessionCoordinator {
     }
 
     public func restoreDismissed(cardId: UUID) {
+        guard engine.snapshot.dismissedHistory.contains(where: { $0.id == cardId }) else { return }
         unhideBoardIfNeeded()
         let (title, effects) = engine.restoreDismissed(cardId: cardId)
         applyEffects(effects)

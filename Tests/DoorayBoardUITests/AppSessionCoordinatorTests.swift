@@ -777,6 +777,72 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.engine.visibleCount, 0)
     }
 
+    func testRoomDismissalUndoAfterHotKeyClearRestoresNamedRoom() throws {
+        try checkRoomDismissalUndoAfterHotKeyClear(useRoomToast: true, expectedRoom: "Room A")
+    }
+
+    func testRoomDismissalUndoAfterHotKeyClearViaGenericHotKeyRestoresLatestRoom() throws {
+        try checkRoomDismissalUndoAfterHotKeyClear(useRoomToast: false, expectedRoom: "Room B")
+    }
+
+    private func checkRoomDismissalUndoAfterHotKeyClear(
+        useRoomToast: Bool,
+        expectedRoom: String
+    ) throws {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+        let rooms = [(1, "Room A"), (2, "Room B")].map { recId, title in
+            NotificationClassifier.makeNotification(
+                recId: Int64(recId),
+                title: title,
+                subtitle: nil,
+                body: "\(title) discussion",
+                deliveredDate: h.clock.now().addingTimeInterval(Double(recId)),
+                isTest: false,
+                channelId: "100\(recId)",
+                rule: h.settings.load().mentionRule
+            )
+        }
+        h.coordinator.handleWatcherEvent(.notifications(rooms))
+        XCTAssertEqual(Set(h.engine.snapshot.cards.map(\.title)), ["Room A", "Room B"])
+
+        func visibleUndoButton(in view: NSView) -> PillActionButton? {
+            guard !view.isHidden else { return nil }
+            if let button = view as? PillActionButton, button.title == "실행 취소",
+               button.toolTip == "방금 확인 처리한 카드 복원" {
+                return button
+            }
+            for subview in view.subviews {
+                if let button = visibleUndoButton(in: subview) { return button }
+            }
+            return nil
+        }
+
+        let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        let cardA = try XCTUnwrap(panel.cardViewsForTesting.first { $0.displayedTitleTextForTesting == "Room A" })
+        let close = try XCTUnwrap(cardA.actionButtonsForTesting.first {
+            $0.toolTip == "두레이를 열지 않고 카드만 닫기"
+        })
+        XCTAssertTrue(close.accessibilityPerformPress())
+        XCTAssertEqual(h.engine.snapshot.cards.map(\.title), ["Room B"])
+        XCTAssertEqual(panel.undoToastMessageForTesting, "'Room A' 확인 처리했습니다")
+
+        let hotKey = try XCTUnwrap(h.hotKeys.onAction)
+        hotKey(.clearBoard)
+        XCTAssertTrue(h.engine.snapshot.cards.isEmpty)
+
+        if useRoomToast {
+            XCTAssertEqual(panel.undoToastMessageForTesting, "'Room A' 확인 처리했습니다")
+            let content = try XCTUnwrap(panel.contentView)
+            let undo = try XCTUnwrap(visibleUndoButton(in: content))
+            XCTAssertTrue(undo.accessibilityPerformPress())
+        } else {
+            hotKey(.undoDismissed)
+        }
+        XCTAssertEqual(h.engine.snapshot.cards.map(\.title), [expectedRoom])
+    }
+
     func testHotKeyGatingAcrossScreenLockAndDisplayModes() throws {
         let h = makeHarness()
         defer { h.overlay.stop() }
@@ -863,6 +929,70 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
         h.coordinator.handleHotKeyAction(.openTopPriorityRoom)
         XCTAssertEqual(h.workspace.openedURLs.count, 2)
+    }
+
+    private func showOnlyPinnedCard(in h: Harness) throws -> UUID {
+        let notification = bannerNote(901, "Pinned message", room: "9001")
+        h.coordinator.handleWatcherEvent(.notifications([notification]))
+        let cardID = try XCTUnwrap(h.engine.snapshot.cards.first?.id)
+        h.coordinator.applyEffects(h.engine.togglePin(cardId: cardID))
+        XCTAssertEqual(h.engine.snapshot.cards.filter(\.isPinned).map(\.id), [cardID])
+        return cardID
+    }
+
+    func testClearHotKeyPreservesOnlyPinnedCard() throws {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        let cardID = try showOnlyPinnedCard(in: h)
+        let handledBefore = h.engine.snapshot.dailyHandledCount
+
+        h.coordinator.handleHotKeyAction(.clearBoard)
+
+        XCTAssertEqual(h.engine.snapshot.cards.map(\.id), [cardID])
+        XCTAssertTrue(h.engine.snapshot.dismissedHistory.isEmpty)
+        XCTAssertEqual(h.engine.snapshot.dailyHandledCount, handledBefore)
+    }
+
+    func testExplicitQuickMenuClearIncludingPinsDismissesOnlyPinnedCard() throws {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        let cardID = try showOnlyPinnedCard(in: h)
+        let panel = QuickControlPanel(callbacks: h.coordinator.buildQuickControlCallbacks())
+        panel.show(
+            anchoredTo: NSRect(x: -4900, y: -4300, width: 32, height: 24),
+            state: h.coordinator.buildQuickControlState(displays: [])
+        )
+        defer { panel.dismiss() }
+
+        let clear = try XCTUnwrap(panel.clearButtonForTesting)
+        XCTAssertEqual(clear.title, "고정 포함")
+        XCTAssertEqual(clear.toolTip, "남아 있는 고정 카드까지 모두 지웁니다")
+        XCTAssertTrue(clear.accessibilityPerformPress())
+        XCTAssertTrue(h.engine.snapshot.cards.isEmpty)
+        XCTAssertEqual(h.engine.snapshot.dismissedHistory.map(\.id), [cardID])
+    }
+
+    func testExplicitHeaderClearIncludingPinsDismissesOnlyPinnedCard() throws {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        let cardID = try showOnlyPinnedCard(in: h)
+        let header = try XCTUnwrap(h.overlay.boardPanelForTesting?.headerViewForTesting)
+
+        func findClearIncludingPins(in view: NSView) -> PillActionButton? {
+            if let button = view as? PillActionButton, button.toolTip == "남아 있는 고정 카드까지 모두 지웁니다" {
+                return button
+            }
+            for subview in view.subviews {
+                if let button = findClearIncludingPins(in: subview) { return button }
+            }
+            return nil
+        }
+
+        let clear = try XCTUnwrap(findClearIncludingPins(in: header))
+        XCTAssertTrue(clear.accessibilityPerformPress())
+
+        XCTAssertTrue(h.engine.snapshot.cards.isEmpty)
+        XCTAssertEqual(h.engine.snapshot.dismissedHistory.map(\.id), [cardID])
     }
 
     func testReplayLatestFallsBackToWatcherAndUnhidesBoard() throws {
