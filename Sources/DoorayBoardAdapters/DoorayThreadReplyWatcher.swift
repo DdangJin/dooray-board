@@ -104,6 +104,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private var safetyTimerToken: (any SchedulerToken)?
     private var unreadCheckToken: (any SchedulerToken)?
     private var overviewReadCheckToken: (any SchedulerToken)?
+    private var pendingOverviewRead = false
     private var watcherStartedAt: Date?
     private var feedBaselined = false
     private var feedInFlight = false
@@ -249,6 +250,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         unreadCheckToken = nil
         overviewReadCheckToken?.cancel()
         overviewReadCheckToken = nil
+        pendingOverviewRead = false
         stateLock.withLock { generation &+= 1 }
         feedInFlight = false
         feedBaselined = false
@@ -277,7 +279,11 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             self.updateSocketLocked()
             self.scheduleSafetyTimerLocked()
             if !sleeping {
-                self.pollTrackedThreadsLocked(respectCooldown: true)
+                if self.pendingOverviewRead || self.resumeFeedAfterRequest {
+                    self.resumeFeedOrRefreshPendingLocked()
+                } else {
+                    self.pollTrackedThreadsLocked(respectCooldown: true)
+                }
             }
         }
     }
@@ -395,6 +401,17 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         pollThreadFeedLocked(respectCooldown: false, targeted: true)
     }
 
+    private func resumeFeedOrRefreshPendingLocked() {
+        guard !feedInFlight, !isDisplaySleeping else { return }
+        if resumeFeedAfterRequest && !isLowPowerMode {
+            pollThreadFeedLocked(respectCooldown: false)
+        } else if pendingOverviewRead {
+            pollThreadFeedLocked(respectCooldown: false, readSyncOnly: isLowPowerMode)
+        } else {
+            refreshPendingLocked()
+        }
+    }
+
     public func seedRecentTransitions(_ transitions: [ChannelTransitionRecord], activeChannelId: String?) {
         watchQueue.async { [weak self] in
             guard let self else { return }
@@ -454,9 +471,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
 
     public func recordThreadsOverviewUnreadDecreased() {
         watchQueue.async { [weak self] in
-            guard let self,
-                  self.isRunning,
-                  !self.isDisplaySleeping else { return }
+            guard let self, self.isRunning else { return }
             self.overviewReadCheckToken?.cancel()
             let generation = self.generation
             self.overviewReadCheckToken = self.scheduler.scheduleOnce(after: 1.5) { [weak self] in
@@ -464,7 +479,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 self.runOnWatchQueue { [weak self] in
                     guard let self, self.generation == generation else { return }
                     self.overviewReadCheckToken = nil
-                    self.pollThreadFeedLocked(respectCooldown: false, readSyncOnly: self.isLowPowerMode)
+                    self.pendingOverviewRead = true
+                    self.resumeFeedOrRefreshPendingLocked()
                 }
             }
         }
@@ -663,6 +679,10 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         if !targeted {
             ids.formUnion(retryDetails.keys)
             ids.formUnion(feedThreads.keys)
+            pendingOverviewRead = false
+            if !readSyncOnly {
+                resumeFeedAfterRequest = false
+            }
         }
         pendingDetails.removeAll(keepingCapacity: true)
         fetchingDetails = ids
@@ -695,12 +715,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                     self.expectedSequences[id] = nil
                 }
                 afterPoll?()
-                if self.resumeFeedAfterRequest {
-                    self.resumeFeedAfterRequest = false
-                    self.pollThreadFeedLocked(respectCooldown: false)
-                } else {
-                    self.refreshPendingLocked()
-                }
+                self.resumeFeedOrRefreshPendingLocked()
             }
         }
     }

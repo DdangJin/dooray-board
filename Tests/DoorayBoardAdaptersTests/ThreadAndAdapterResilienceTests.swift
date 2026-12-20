@@ -630,6 +630,7 @@ struct ThreadAndAdapterResilienceTests {
         h.fetcher.deferFeed(true)
         h.setFeed(6, read: 5, entries: [h.entry(6)])
         h.poll()
+        h.poll() // The normal follow-up must also satisfy the pending overview read.
         #expect(h.fetcher.feedPollCount() == 2)
         h.watcher.setLowPowerMode(false)
         h.watcher.flushForTesting()
@@ -639,6 +640,67 @@ struct ThreadAndAdapterResilienceTests {
         h.watcher.flushForTesting()
         #expect(h.fetcher.feedPollCount() == 3)
         #expect(h.emitted.elements.compactMap(\.channelSeq) == [6])
+    }
+
+    @Test("Overlapping overview read demands coalesce without consuming unread replies in low power")
+    func overviewReadDemandWhileFeedInFlight() {
+        let h = WatcherHarness()
+        defer { h.watcher.stop() }
+        h.setFeed(5, read: 5)
+        h.start()
+        h.watcher.setLowPowerMode(true)
+        h.fetcher.deferFeed(true)
+        h.setFeed(7, read: 5, entries: [h.entry(6), h.entry(7)])
+        h.poll()
+        h.poll()
+        h.poll()
+        #expect(h.fetcher.feedPollCount() == 2)
+
+        h.fetcher.resolveFeed()
+        h.watcher.flushForTesting()
+        #expect(h.fetcher.feedPollCount() == 3)
+        #expect(h.partialReads.elements.isEmpty)
+        #expect(h.emitted.elements.isEmpty)
+
+        h.setFeed(7, read: 6, entries: [h.entry(6), h.entry(7)])
+        h.fetcher.deferFeed(false)
+        h.fetcher.resolveFeed()
+        h.watcher.flushForTesting()
+        #expect(h.fetcher.feedPollCount() == 3)
+        #expect(h.partialReads.elements == [6])
+        #expect(h.reads.elements.isEmpty)
+        #expect(h.emitted.elements.isEmpty)
+
+        h.watcher.setLowPowerMode(false)
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [7])
+    }
+
+    @Test("A debounced overview read waits for display wake and does not retry on failure")
+    func overviewReadDemandWhileDisplaySleeps() {
+        let h = WatcherHarness()
+        defer { h.watcher.stop() }
+        h.setFeed(5, read: 5)
+        h.start()
+        h.watcher.setLowPowerMode(true)
+        h.watcher.recordThreadsOverviewUnreadDecreased()
+        h.watcher.setDisplaySleeping(true)
+        h.watcher.flushForTesting()
+        h.scheduler.advance(by: 1.5)
+        h.watcher.flushForTesting()
+        #expect(h.fetcher.feedPollCount() == 1)
+
+        h.fetcher.setThreadSnapshot(nil)
+        h.watcher.setDisplaySleeping(false)
+        h.watcher.flushForTesting()
+        #expect(h.fetcher.feedPollCount() == 2)
+        #expect(h.partialReads.elements.isEmpty)
+
+        h.setFeed(7, read: 6, entries: [h.entry(6), h.entry(7)])
+        h.poll()
+        #expect(h.fetcher.feedPollCount() == 3)
+        #expect(h.partialReads.elements == [6])
+        #expect(h.emitted.elements.isEmpty)
     }
 
     @Test("The authoritative feed allows a reply just after a local read")
