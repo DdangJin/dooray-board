@@ -211,6 +211,29 @@ struct BoardEngineTests {
         })
     }
 
+    @Test(arguments: [true, false])
+    func plainOSAndWrappedServerKeepBodyAfterReclassification(osFirst: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let raw = "Sender: 확인했습니다."
+        let os = makeNotif(recId: 47, title: "Example | Topic", body: raw,
+                           deliveredDate: h.clock.now(), channelId: "123")
+        let server = NotificationClassifier.makeNotification(
+            recId: 0, title: os.title, subtitle: nil, body: raw, deliveredDate: os.deliveredDate,
+            isTest: false, channelId: "123", rule: MentionRule(),
+            thread: ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic"),
+            channelSeq: 3, originalBody: #"{"type":0,"text":"Sender: 확인했습니다."}"#
+        )
+        h.engine.show(osFirst ? os : server)
+        h.engine.show(osFirst ? server : os)
+        #expect(h.engine.snapshot.recentNotifications.map(\.cleanBody) == ["확인했습니다."])
+        h.engine.reclassifyAll()
+        let merged = try #require(h.engine.snapshot.recentNotifications.first)
+        #expect(merged.recId == os.recId && merged.channelSeq == 3)
+        #expect(merged.body == raw)
+        #expect(merged.sender == "Sender")
+        #expect(merged.cleanBody == "확인했습니다.")
+    }
+
     @Test func wrappedThreadTextIsStrictAndSingleLayer() {
         let raw = #"{"type":0,"text":"검토: 완료"}"#
         #expect(MessageParser.threadEnvelope(fromOSBody: "예시: " + raw).text == "검토: 완료")

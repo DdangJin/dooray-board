@@ -182,10 +182,11 @@ extension BoardEngine {
     private func mergedDelivery(_ existing: DoorayNotification, _ item: DoorayNotification) -> DoorayNotification {
         let useNamedUpload = item.recId == 0 && item.hasUploadName && !existing.hasUploadName
         let threadText = existing.osEnvelope(confirmedBy: item).text
-        let useOSBody = existing.recId == 0 && item.osEnvelope(confirmedBy: existing).text == existing.cleanBody
+        // Reclassification interprets body as OS text whenever the merged record has an OS recId.
+        let useOSBody = existing.recId == 0 && item.recId > 0
         return DoorayNotification(
             id: existing.id, recId: max(existing.recId, item.recId), title: existing.title,
-            subtitle: existing.subtitle ?? item.subtitle, body: useNamedUpload || useOSBody ? item.body : existing.body,
+            subtitle: existing.subtitle ?? item.subtitle, body: useOSBody ? item.body : existing.body,
             sender: existing.sender ?? item.sender,
             cleanBody: existing.cleanBody.isEmpty || useNamedUpload ? item.cleanBody : threadText ?? existing.cleanBody,
             priority: min(existing.priority, item.priority), deliveredDate: existing.deliveredDate,
