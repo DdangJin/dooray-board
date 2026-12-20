@@ -7,7 +7,7 @@ extension BannerPanel {
               let latest = displayMessages.last, !latest.isTest else { return nil }
         var messages: [DoorayNotification] = []
         for message in displayMessages.reversed() where !message.isTest {
-            let body = message.mediaKind == nil ? Self.summaryText(message.cleanBody) : nil
+            let body = message.hasMediaPlaceholder ? nil : Self.summaryText(message.cleanBody)
             let title = Self.summaryText(message.attachment?.title)
             let text = Self.summaryText(message.attachment?.text)
             guard body != nil || title != nil || text != nil else { continue }

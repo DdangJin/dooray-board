@@ -11,12 +11,18 @@ final class MediaPreview: @unchecked Sendable {
     static func path(in logs: [[String: Any]], for item: DoorayNotification, channelId: String) -> String? {
         guard let kind = item.mediaKind, DeepLinkValidator.isStrictAsciiDigits(channelId) else { return nil }
         var closestSticker: (delta: Double, path: String)?
+        var ambiguousSticker = false
         var photoID: String?
-        let photoName = item.cleanBody.hasPrefix("[사진] ") ? String(item.cleanBody.dropFirst("[사진] ".count)) : nil
+        let logID = item.channelLogId.flatMap { $0.isEmpty ? nil : $0 }
+        let sequence = item.channelSeq.flatMap { $0 > 0 ? $0 : nil }
+        let photoName = item.hasMediaPlaceholder && item.cleanBody.hasPrefix("[사진] ")
+            ? item.cleanBody.dropFirst("[사진] ".count) : nil
         let delivered = item.deliveredDate.timeIntervalSince1970 * 1000
         for log in logs {
             guard let sent = log["sentAt"] as? NSNumber,
                   (log["channelId"] as? String ?? channelId) == channelId else { continue }
+            if let logID, log["id"] as? String != logID { continue }
+            if let sequence, DoorayChannelLogEntry.positiveSequence(in: log) != sequence { continue }
             let delta = abs(sent.doubleValue - delivered)
             guard delta <= 5000 else { continue }
             let member = (log["sender"] as? [String: Any])?["member"] as? [String: Any]
@@ -25,20 +31,23 @@ final class MediaPreview: @unchecked Sendable {
             // Never follow a prefixUrl or file URL supplied by a message with the session cookie.
             switch kind {
             case .sticker:
-                guard delta < (closestSticker?.delta ?? .infinity),
+                guard delta <= (closestSticker?.delta ?? .infinity),
                       log["type"] as? Int == 5, let text = log["text"] as? String,
                       let sticker = try? JSONDecoder().decode(Sticker.self, from: Data(text.utf8)),
                       sticker.stickerPackId >= 0, DeepLinkValidator.isStrictAsciiDigits(sticker.stickerId) else { continue }
-                closestSticker = (delta, "/messenger/v1/api/stickers/\(sticker.stickerPackId)/\(sticker.stickerId)?size=large")
+                let path = "/messenger/v1/api/stickers/\(sticker.stickerPackId)/\(sticker.stickerId)?size=large"
+                if let closestSticker, closestSticker.delta == delta {
+                    ambiguousSticker = ambiguousSticker || closestSticker.path != path
+                } else {
+                    closestSticker = (delta, path)
+                    ambiguousSticker = false
+                }
             case .photo:
                 guard let file = log["file"] as? [String: Any],
                       let mime = file["mimeType"] as? String, mime.lowercased().hasPrefix("image/"),
                       let id = file["id"] as? String, DeepLinkValidator.isStrictAsciiDigits(id) else { continue }
-                if let logID = item.channelLogId, log["id"] as? String != logID { continue }
-                if let seq = item.channelSeq, (log["seq"] as? NSNumber)?.int64Value != seq { continue }
-                if item.channelLogId == nil, item.channelSeq == nil, let photoName {
-                    let name = file["fileName"] as? String ?? file["title"] as? String
-                    guard name == photoName else { continue }
+                if logID == nil, sequence == nil, let photoName {
+                    guard let name = DoorayChannelLogEntry.fileName(in: file), name == photoName else { continue }
                 }
                 // An OS placeholder can stand for either of two nearby photos.
                 if let photoID, photoID != id { return nil }
@@ -46,7 +55,7 @@ final class MediaPreview: @unchecked Sendable {
             }
         }
         if let photoID { return "/messenger/v2/api/channel/\(channelId)/file/\(photoID)" }
-        return closestSticker?.path
+        return ambiguousSticker ? nil : closestSticker?.path
     }
 
     private static let imageLimit = 16 * 1024 * 1024

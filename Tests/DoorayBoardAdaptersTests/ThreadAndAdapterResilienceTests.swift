@@ -362,6 +362,86 @@ struct ThreadAndAdapterResilienceTests {
         #expect(CardSummaryPolicy.fingerprint(for: changedSender) == fingerprint)
     }
 
+    @Test("Same-millisecond thread stickers are enriched by log identity in either response order")
+    func r6ThreadStickerPreviewUsesLogIdentity() {
+        let h = WatcherHarness()
+        defer { h.watcher.stop() }
+        h.setFeed(0, read: 0)
+        h.start()
+
+        let entries = (1...2).map { seq in
+            DoorayChannelLogEntry(
+                id: "80\(seq)", channelId: "9101", seq: Int64(seq), type: 5, senderId: "12",
+                senderName: "김개발", sentAt: h.clock.now(), text: "[스티커]", isBotMessage: false,
+                attachment: nil, channelLogId: "80\(seq)"
+            )
+        }
+        h.setFeed(2, read: 0, entries: entries)
+        h.poll()
+
+        let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(), scheduler: h.scheduler)
+        let requests = board.showBatch(h.emitted.elements).compactMap { effect -> DoorayNotification? in
+            guard case let .requestAttachmentEnrichment(item, channel) = effect, channel == "9101" else { return nil }
+            return item
+        }.sorted { ($0.channelSeq ?? 0) < ($1.channelSeq ?? 0) }
+        #expect(requests.compactMap(\.channelLogId) == ["801", "802"])
+        let logs: [[String: Any]] = (1...2).map { seq in
+            ["id": "80\(seq)", "channelId": "9101", "seq": seq, "senderName": "김개발",
+             "sentAt": 1_800_000_000_000, "type": 5,
+             "text": #"{"stickerPackId":16,"stickerId":"0\#(seq)"}"#]
+        }
+        for response in [logs, Array(logs.reversed())] {
+            let paths = requests.map { MediaPreview.path(in: response, for: $0, channelId: "9101") }
+            #expect(paths == ["/messenger/v1/api/stickers/16/01?size=large", "/messenger/v1/api/stickers/16/02?size=large"])
+            if var ambiguous = requests.first {
+                ambiguous.channelLogId = nil
+                ambiguous.channelSeq = nil
+                #expect(MediaPreview.path(in: response, for: ambiguous, channelId: "9101") == nil)
+            }
+        }
+    }
+
+    @Test("Thread-only image uploads keep their captions and request their own photo previews")
+    func r6CaptionedThreadPhotoRequestsPreview() throws {
+        let h = WatcherHarness()
+        defer { h.watcher.stop() }
+        h.setFeed(0, read: 0)
+        h.start()
+
+        func photo(_ seq: Int64, name: String, text: String) -> DoorayChannelLogEntry {
+            DoorayChannelLogEntry(
+                id: "80\(seq)", channelId: "9101", seq: seq, type: 4, senderId: "12",
+                senderName: "김개발", sentAt: h.clock.now(), text: text, isBotMessage: false,
+                attachment: nil, fileName: name, isImageFile: true, channelLogId: "80\(seq)"
+            )
+        }
+        let caption = "Review this chart"
+        h.setFeed(3, read: 0, entries: [
+            photo(1, name: "chart.png", text: caption),
+            photo(2, name: "other.png", text: "other.png"),
+            h.entry(3, body: caption),
+        ])
+        h.poll()
+
+        let items = h.emitted.elements
+        let captioned = try #require(items.first { $0.channelSeq == 1 })
+        #expect(captioned.cleanBody == caption)
+        let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(), scheduler: h.scheduler)
+        let requests = board.showBatch(items).compactMap { effect -> DoorayNotification? in
+            guard case let .requestAttachmentEnrichment(item, channel) = effect, channel == "9101" else { return nil }
+            return item
+        }.sorted { ($0.channelSeq ?? 0) < ($1.channelSeq ?? 0) }
+        #expect(requests.compactMap(\.channelLogId) == ["801", "802"])
+
+        let logs: [[String: Any]] = [
+            ["id": "801", "seq": 1, "channelId": "9101", "sentAt": 1_800_000_000_000,
+             "type": 4, "text": caption, "file": ["id": "91", "fileName": "chart.png", "mimeType": "image/png"]],
+            ["id": "802", "seq": 2, "channelId": "9101", "sentAt": 1_800_000_000_000,
+             "type": 4, "text": "other.png", "file": ["id": "92", "fileName": "other.png", "mimeType": "image/png"]],
+        ]
+        #expect(MediaPreview.path(in: logs, for: captioned, channelId: "9101") == "/messenger/v2/api/channel/9101/file/91")
+    }
+
     @Test("Unfollowed threads only admit exact direct mentions, never self, unrelated names, or history")
     func nonFollowerMentionsOnly() {
         let h = WatcherHarness()

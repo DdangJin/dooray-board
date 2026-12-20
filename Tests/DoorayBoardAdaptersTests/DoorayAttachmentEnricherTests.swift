@@ -106,6 +106,32 @@ struct DoorayAttachmentEnricherTests {
         #expect(MediaPreview.path(in: logs.reversed(), for: item, channelId: "12") == "/messenger/v2/api/channel/12/file/81")
     }
 
+    @Test("OS photo labels resolve an exact unambiguous filename",
+          arguments: ["도면.png", "도\t면.png", "도면.png\u{00A0}"])
+    func whitespacePhotoPreviewMatching(name: String) {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let channelId = "12"
+        let logs: [[String: Any]] = [[
+            "id": "71", "channelId": channelId, "seq": 1, "type": 4,
+            "sentAt": 1_800_000_000_000,
+            "file": ["id": "81", "fileName": name, "mimeType": "image/png"],
+        ]]
+        var item = threadWatcherOSNotification(channelId, title: "테스트", body: "[사진] \(name)", at: now)
+        let expected = "/messenger/v2/api/channel/12/file/81"
+        #expect(MediaPreview.path(in: logs, for: item, channelId: channelId) == expected)
+        let prefixed = threadWatcherOSNotification(channelId, title: "테스트", body: "발신 예시: [사진] \(name)", at: now)
+        #expect(prefixed.sender == "발신 예시")
+        #expect(MediaPreview.path(in: logs, for: prefixed, channelId: channelId) == expected)
+        let nearMatch: [String: Any] = [
+            "id": "72", "channelId": channelId, "seq": 2, "type": 4,
+            "sentAt": 1_800_000_000_000,
+            "file": ["id": "82", "fileName": name + "\u{00A0}", "mimeType": "image/png"],
+        ]
+        #expect(MediaPreview.path(in: [nearMatch] + logs, for: item, channelId: channelId) == expected)
+        item.channelSeq = 1
+        #expect(MediaPreview.path(in: logs, for: item, channelId: channelId) == expected)
+    }
+
     @Test("Only matching, recent media from the right channel can supply a preview")
     func mediaRoutes() {
         let date = Date(timeIntervalSince1970: 1_800_000_000)
@@ -213,6 +239,127 @@ struct DoorayAttachmentEnricherTests {
         ]
         #expect(enricher.extractAttachment(from: fallbackLog)?.text == "Jenkins Job #99 passed")
         #expect(enricher.extractAttachment(from: ["attachments": [["title": "   ", "text": ""]]]) == nil)
+    }
+
+    @Test("Delayed webhook alerts consume matching rows once per channel", arguments: [false, true])
+    func webhookPairDoesNotReuseRow(reversed: Bool) {
+        let enricher = DoorayAttachmentEnricher()
+        let logs: [[String: Any]] = [
+            ["sentAt": 1_800_000_000_000.0, "text": "Comment", "id": "1", "seq": 1, "attachments": [["title": "@demo"]]],
+            ["sentAt": 1_800_000_001_000.0, "text": "Comment", "id": "2", "seq": 2, "attachments": [["title": "general"]]],
+        ]
+        let response = reversed ? Array(logs.reversed()) : logs
+        func delivery(_ recId: Int64, channel: String = "701") -> DoorayNotification {
+            DoorayNotification(recId: recId, title: "Dooray! News", subtitle: nil, body: "Comment",
+                               priority: .bot, deliveredDate: Date(timeIntervalSince1970: 1_800_000_001 + Double(recId)),
+                               isTest: false, channelId: channel)
+        }
+        let first = delivery(1)
+        let second = delivery(2)
+        #expect(enricher.matchAttachment(in: response, for: first)?.title == "@demo")
+        #expect(enricher.matchAttachment(in: [logs[1]], for: first) == nil)
+        #expect(enricher.matchAttachment(in: response, for: second)?.title == "general")
+        var sequenceOnly = logs[0]
+        sequenceOnly.removeValue(forKey: "id")
+        #expect(enricher.matchAttachment(in: [sequenceOnly, logs[1]], for: delivery(3)) == nil)
+        #expect(enricher.matchAttachment(in: response, for: first)?.title == "@demo")
+        #expect(enricher.matchAttachment(in: response, for: delivery(1, channel: "702"))?.title == "@demo")
+    }
+
+    @Test("A matched attachment promotes a mention even when the keyword is in field five", arguments: [4, 5])
+    func matchedAttachmentPromotesMentionBeyondPreviewFields(fieldIndex: Int) throws {
+        let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+        let board = BoardEngine(clock: clock, calendar: SystemCalendar(),
+                                settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(mentionKeywords: ["@alice"])),
+                                scheduler: FakeScheduler(clock: clock))
+        let item = DoorayNotification(recId: 1, title: "Builds", subtitle: nil, body: "Build finished",
+                                      cleanBody: "Build finished", priority: .bot,
+                                      deliveredDate: clock.now(), isTest: false, channelId: "12")
+        board.showBatch([item], bypassFilter: false)
+        #expect(board.snapshot.cards.first?.highestPriority == .bot)
+
+        let fields = (1...5).map { ["title": "Field \($0)", "value": $0 == fieldIndex ? "@alice" : "OK"] }
+        let log: [String: Any] = [
+            "channelId": "12", "text": "Build finished", "sentAt": clock.now().timeIntervalSince1970 * 1000,
+            "attachments": [["title": "Build details", "fields": fields]],
+        ]
+        let attachment = try #require(DoorayAttachmentEnricher().matchAttachment(in: [log], for: item))
+        #expect(attachment.text?.contains("Field 5") == false)
+        #expect(board.applyAttachment(notificationId: item.id, attachment: attachment).applied)
+        #expect(board.snapshot.cards.first?.highestPriority == .mention)
+    }
+
+    @Test("Captionless server attachments display the filename unchanged",
+          arguments: ["도면.png", "도\t면.png", "도면.png\u{00A0}"])
+    func serverPhotoFilenameFidelity(name: String) async throws {
+        let photo = ["id": "81", "fileName": name, "mimeType": "image/png"]
+        let reply = try await serverReply(wireText: name, file: photo)
+        #expect(reply.cleanBody == "[사진] \(name)")
+    }
+
+    private func serverReply(wireText: String, file: [String: String]? = nil) async throws -> DoorayNotification {
+        var reply: DoorayNotification?
+        try await withTempDirectoryAsync { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('.example.dooray.com', 'SESSION', 'fixture-only', 100, 100);")
+            }
+            let host = "fidelity-\(UUID().uuidString.lowercased()).example.dooray.com"
+            let channelId = "7101"
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            let clock = FakeClock(initialDate: now)
+            let scheduler = FakeScheduler(clock: clock)
+            let ms = Int64(now.timeIntervalSince1970 * 1000)
+            var log: [String: Any] = [
+                "id": "71", "seq": 1, "channelId": channelId, "sentAt": ms,
+                "text": wireText, "type": file == nil ? 0 : 4, "senderName": "발신 예시",
+            ]
+            if let file { log["file"] = file }
+            let payload = try JSONSerialization.data(withJSONObject: ["result": [
+                "content": [
+                    "type": "thread", "channelId": channelId, "parentChannelId": "7100",
+                    "memberId": "9000", "members": ["9000"], "title": "테스트",
+                    "seq": 1, "readSeq": 0, "unreadCount": 1, "updatedAt": ms,
+                ],
+                "references": [
+                    "channelMap": ["7100": ["title": "테스트 대화방"]],
+                    "channelLogMap": ["71": log],
+                ],
+            ]])
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            StubURLProtocol.register(host: host) { request in
+                let url = try #require(request.url)
+                let isDetail = url.path == "/messenger/v1/api/channel/\(channelId)"
+                let response = try #require(HTTPURLResponse(
+                    url: url, statusCode: isDetail ? 200 : 404, httpVersion: nil, headerFields: nil
+                ))
+                return (response, isDetail ? payload : Data())
+            }
+            defer {
+                session.invalidateAndCancel()
+                StubURLProtocol.unregister(host: host)
+            }
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host),
+                session: session, clock: clock, scheduler: scheduler, callbackQueue: nil
+            )
+            let watcher = DoorayThreadReplyWatcher(
+                logsFetcher: enricher, settingsStore: InMemorySettingsStore(), memberIdProvider: { "9000" },
+                activeChannelIdProvider: { nil }, clock: clock, calendar: SystemCalendar(),
+                scheduler: scheduler, callbackQueue: nil, initialLowPowerMode: false
+            )
+            watcher.seedThreadCandidates([channelId])
+            watcher.start()
+            defer { watcher.stop() }
+            for _ in 0..<80 where watcher.recentNotifications.isEmpty {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            reply = watcher.recentNotifications.first { $0.channelSeq == 1 }
+        }
+        return try #require(reply)
     }
 
     @Test("matchAttachment honors 120s window, normalized mention match, 15s empty-text fallback, and mismatch rejection")
@@ -1842,6 +1989,14 @@ struct DoorayAttachmentEnricherTests {
             changeHost.value = true
             #expect(await enricher.authorizeThreadSocket() == nil)
         }
+    }
+
+    @Test("Server-only replies retain raw text separately from display text",
+          arguments: ["if ready:\n    deploy()", #"{"type":0,"text":"if ready:\n    deploy()"}"#])
+    func serverPlainReplyBodyFidelity(wireText: String) async throws {
+        let reply = try await serverReply(wireText: wireText)
+        #expect(reply.body == wireText, "Observed body: \(reply.body.debugDescription)")
+        #expect(reply.cleanBody == "if ready:\ndeploy()")
     }
 
     @Test("System records stay out of watcher output, recent history, and board summaries")

@@ -762,6 +762,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         let activeChannel = activeChannelIdProvider()
         let startedAt = watcherStartedAt ?? now
         let baseline = !feedBaselined && !readSyncOnly && !targeted
+        // The startup snapshot includes the boundary itself, even if a later system record
+        // forces us to inspect the rest of that page for live replies.
+        let firstLiveDate = Date(timeIntervalSinceReferenceDate: startedAt.timeIntervalSinceReferenceDate.nextUp)
         var baselineIds: Set<String> = []
         var confirmed: [ThreadIdentity] = []
         var replies: [PendingReplyCandidate] = []
@@ -785,7 +788,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             var thread = previous ?? TrackedFeedThread(
                 channelId: id, lastSeenSeq: seed ? max(summary.seq, summary.readSeq) : summary.readSeq,
                 lastReadSeq: summary.readSeq, targetSeq: summary.seq,
-                minimumSentAt: seed ? nil : (baseline || readSyncOnly || targeted ? startedAt : startedAt.addingTimeInterval(-15)),
+                minimumSentAt: seed ? nil : (baseline ? firstLiveDate :
+                    (readSyncOnly || targeted ? startedAt : startedAt.addingTimeInterval(-15))),
                 lastActivityAt: now
             )
             if seed { baselineIds.insert(id) }
@@ -1212,7 +1216,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         guard let identity = feedThreads[entry.channelId]?.identity else { return nil }
         let sender = Self.nonempty(entry.senderName) ?? resolvedSender ?? entry.senderId.flatMap { nameMap[$0] }
         let body = entry.displayText
-        return NotificationClassifier.makeNotification(
+        var notification = NotificationClassifier.makeNotification(
             recId: 0,
             title: Self.title(for: identity),
             subtitle: nil,
@@ -1229,6 +1233,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             channelSeq: entry.seq,
             originalBody: entry.rawText
         )
+        notification.isCaptionedPhoto = entry.isImageFile && body == entry.text
+        return notification
     }
 
     private func baselineHistoryEntriesLocked(
@@ -1239,7 +1245,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             guard listedThreadIds.contains(summary.channelId) else { return nil }
             let isInitial = baselineIds.contains(summary.channelId)
             return summary.recentEntries.lazy.filter {
-                $0.channelId == summary.channelId && (isInitial || $0.sentAt < startedAt)
+                $0.channelId == summary.channelId && (isInitial || $0.sentAt <= startedAt)
                     && self.exclusionLocked($0, rule: mentionRule) == nil
             }.max { $0.seq < $1.seq }
         }

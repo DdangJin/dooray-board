@@ -113,6 +113,13 @@ public enum MessageParser {
     }
 
     private static func parse(body: String, extractLeadingSender: Bool) -> (sender: String?, cleanBody: String) {
+        // An upload label wraps a filename, not prose: whitespace and mention-like text are literal.
+        if DoorayNotification.hasUploadName(body) { return (nil, body) }
+        if extractLeadingSender, let colon = body.range(of: ": "),
+           DoorayNotification.hasUploadName(body[colon.upperBound...]),
+           let prefix = extractSenderPrefix(from: body) {
+            return (prefix.sender, prefix.remainder)
+        }
         let rawLines = body
             .replacingOccurrences(of: "\r\n", with: "\n")
             .components(separatedBy: "\n")

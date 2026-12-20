@@ -239,7 +239,9 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public var channelLogId: String?
     public var channelSeq: Int64?
 
-    public var mediaKind: MediaKind? { MediaKind(body: cleanBody) }
+    package var isCaptionedPhoto = false
+    package var hasMediaPlaceholder: Bool { !isCaptionedPhoto && MediaKind(body: cleanBody) != nil }
+    public var mediaKind: MediaKind? { isCaptionedPhoto ? .photo : MediaKind(body: cleanBody) }
 
     public var threadComponents: (parentRoom: String, threadTopic: String)? {
         thread.map { ($0.parentRoom, $0.topic) }
@@ -320,8 +322,10 @@ extension DoorayNotification {
         // must not replace those with its generic placeholder, even after reclassification.
         let serverReply = other.recId == 0 && other.isThread
         if let sender = other.sender, result.sender == nil || serverReply { result.sender = sender }
-        if !other.cleanBody.isEmpty && (cleanBody.isEmpty || (serverReply && (!hasUploadName || other.hasUploadName))) {
+        if !other.cleanBody.isEmpty
+            && (cleanBody.isEmpty || (serverReply && (!hasUploadName || other.hasUploadName || other.isCaptionedPhoto))) {
             result.cleanBody = other.cleanBody
+            result.isCaptionedPhoto = other.isCaptionedPhoto
         }
         result.subtitle = subtitle ?? other.subtitle
         result.priority = min(priority, other.priority)
@@ -453,10 +457,12 @@ extension DoorayNotification {
                 } ?? false) else { return .unrelated }
         }
 
-        let lhs = comparisonBody(against: other).trimmingCharacters(in: .whitespacesAndNewlines)
-        let rhs = other.comparisonBody(against: self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let selfBody = comparisonBody(against: other)
+        let otherBody = other.comparisonBody(against: self)
+        let lhs = Self.hasUploadName(selfBody) ? selfBody : selfBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rhs = Self.hasUploadName(otherBody) ? otherBody : otherBody.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !lhs.isEmpty, !rhs.isEmpty else { return .unrelated }
-        let sameBody = lhs == rhs || Self.hasEquivalentMedia(lhs, rhs)
+        let sameBody = lhs == rhs || (!isCaptionedPhoto && !other.isCaptionedPhoto && Self.hasEquivalentMedia(lhs, rhs))
         if !sameBody {
             guard diagnose, !late, identity == nil, sender != nil, other.sender != nil,
                   min(lhs.utf8.count, rhs.utf8.count) >= 8,
@@ -522,7 +528,8 @@ extension DoorayNotification {
                 if let log = channelLogId, !log.isEmpty, log == other.channelLogId { return (index, nil) }
             }
             if isUpload(against: other) {
-                let named = Self.hasUploadName(comparisonBody(against: other))
+                let named = !isCaptionedPhoto && !other.isCaptionedPhoto
+                    && Self.hasUploadName(comparisonBody(against: other))
                     && Self.hasUploadName(other.comparisonBody(against: self))
                 if best != nil && named == namedMatch {
                     ambiguous = true
@@ -545,13 +552,14 @@ extension DoorayNotification {
 
     private var hasUploadName: Bool { Self.hasUploadName(cleanBody) }
 
-    private static func hasUploadName(_ body: String) -> Bool {
+    static func hasUploadName(_ body: some StringProtocol) -> Bool {
         body.hasPrefix("[사진] ") || body.hasPrefix("[파일] ")
     }
 
     private func isUpload(against other: Self) -> Bool {
         let body = comparisonBody(against: other)
-        return MediaKind(body: body) == .photo || Self.isFile(body)
+        return isCaptionedPhoto || other.isCaptionedPhoto
+            || MediaKind(body: body) == .photo || Self.isFile(body)
     }
 
     private static func isFile(_ body: String) -> Bool {

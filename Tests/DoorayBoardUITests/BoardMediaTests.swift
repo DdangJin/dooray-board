@@ -107,6 +107,11 @@ final class BoardMediaTests: XCTestCase {
             try png.write(to: URL(fileURLWithPath: "/tmp/dooray-board-media.png"), options: .atomic)
         }
 
+        conversation.messages[0].cleanBody = photoPlaceholder
+        conversation.messages[0].isCaptionedPhoto = true
+        update(photoView, card: conversation, dense: false)
+        XCTAssertTrue(hasVisibleText(photoPlaceholder, in: photoView))
+
         conversation.messages[0].cleanBody = "Sample photo caption"
         update(photoView, card: conversation, dense: false)
         XCTAssertTrue(hasVisibleText("Sample photo caption", in: photoView))

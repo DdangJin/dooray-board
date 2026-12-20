@@ -964,7 +964,7 @@ public final class BoardCardView: AccessibleCardContainerView {
                 } else {
                     previewImage = nil
                 }
-                let displayBody = previewImage != nil && msg.mediaKind != nil ? "" : msg.cleanBody
+                let displayBody = previewImage != nil && msg.hasMediaPlaceholder ? "" : msg.cleanBody
                 let richAttachment = attachment.flatMap { attachment -> NotificationAttachment? in
                     guard attachment.hasContent else { return nil }
                     if attachment.previewData == nil || attachment.title?.isEmpty == false
