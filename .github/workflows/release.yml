@@ -47,12 +47,24 @@ jobs:
         id: source
         env:
           TAG_NAME: ${{ steps.release.outputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
         run: |
           HEAD_COMMIT="$(git rev-parse HEAD)"
           TAG_COMMIT="$(git rev-parse --verify "refs/tags/${TAG_NAME}^{commit}")"
           if [[ "$HEAD_COMMIT" != "$TAG_COMMIT" ]]; then
             echo "FAIL: Checked-out commit does not match $TAG_NAME." >&2
             exit 1
+          fi
+          if [[ "$EVENT_NAME" == push ]]; then
+            if ! EVENT_COMMIT="$(git rev-parse --verify --end-of-options "${EVENT_SHA}^{commit}" 2>/dev/null)"; then
+              echo "FAIL: Could not resolve the tag push event SHA to a commit." >&2
+              exit 1
+            fi
+            if [[ "$HEAD_COMMIT" != "$EVENT_COMMIT" ]]; then
+              echo "FAIL: Checked-out commit does not match the tag push event." >&2
+              exit 1
+            fi
           fi
           ./bump-version.sh --check-tag "$TAG_NAME"
           printf 'sha=%s\n' "$HEAD_COMMIT" >> "$GITHUB_OUTPUT"

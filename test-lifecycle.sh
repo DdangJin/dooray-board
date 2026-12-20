@@ -223,3 +223,54 @@ SH
     check_pair new
     printf 'DMG publication: 11 cases passed.\n'
 )
+
+# Tag verification tests (run the workflow's actual verification shell block).
+(
+    set -euo pipefail
+    work="$tmp/tag-verification"
+    mkdir -p "$work/repo"/{docs,Sources/DoorayBoardCore}
+    verify="$work/verify-release-source.sh"
+    awk '
+        /^      - name: Verify release tag & version metadata$/ { step=1; next }
+        step && /^        run: \|$/ { body=1; next }
+        body && /^          / { print substr($0, 11); next }
+        body { exit }
+    ' "$ROOT/.github/workflows/release.yml" > "$verify"
+    [[ -s "$verify" ]] || { echo 'Release verification shell step missing' >&2; exit 1; }
+    cd "$work/repo"
+    cp "$ROOT/"{bump-version.sh,README.md,AGENTS.md,build.sh} .
+    cp "$ROOT/docs/"{PARITY_MATRIX.md,USAGE.md} docs/
+    cp "$ROOT/Sources/DoorayBoardCore/DomainModels.swift" Sources/DoorayBoardCore/
+    version=$(awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' Sources/DoorayBoardCore/DomainModels.swift)
+    export TAG_NAME="v$version" GITHUB_OUTPUT="$work/workflow-output"
+    git init -q
+    original=$(echo original | git commit-tree "$(git write-tree)")
+    git tag "$TAG_NAME" "$original"
+    printf 'same version, different commit\n' > marker
+    git update-index --add --cacheinfo 100644,"$(git hash-object -w marker)",marker
+    replacement=$(echo replacement | git commit-tree "$(git write-tree)" -p "$original")
+    git update-ref HEAD "$replacement"
+    git tag -f "$TAG_NAME" >/dev/null
+    # Current checkout matches the moved tag, not the event that queued the run.
+    verify_case() {
+        local name="$1" event="$2" trigger="$3" outcome=0
+        : > "$GITHUB_OUTPUT"
+        EVENT_NAME="$event" EVENT_SHA="$trigger" bash -e "$verify" > "$work/log" 2>&1 || outcome=$?
+        if [[ "$4" == pass ]]; then
+            if [[ "$outcome" == 0 && $(<"$GITHUB_OUTPUT") == "sha=$replacement" ]]; then return; fi
+        elif [[ "$outcome" != 0 && ! -s "$GITHUB_OUTPUT" ]] && grep -Fq "$4" "$work/log"; then
+            return
+        fi
+        printf 'Tag %s: unexpected verification (exit %s, output %s)\n' "$name" "$outcome" "$(<"$GITHUB_OUTPUT")" >&2
+        cat "$work/log" >&2
+        exit 1
+    }
+    verify_case moved push "$original" 'does not match the tag push event'
+    verify_case matching push "$replacement" pass
+    git tag -fam 'Annotated release tag' "$TAG_NAME" >/dev/null
+    annotated=$(git rev-parse "refs/tags/$TAG_NAME")
+    verify_case annotated push "$annotated" pass
+    verify_case invalid-object push "$(git rev-parse HEAD:marker)" 'resolve the tag push event SHA'
+    verify_case manual workflow_dispatch "$original" pass
+    printf 'Release tag verification: 5 cases passed.\n'
+)
