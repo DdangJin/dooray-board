@@ -395,36 +395,18 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         let infoRes = runProcess("/usr/bin/codesign", arguments: ["-dv", mountedApp.path])
         let mayNeedTCCRegrant = AppUpdatePolicy.isAdHocSignature(codesignOutput: infoRes.stderr)
 
-        // 4. Copy to sibling staging path inside parent directory (atomic rename on same volume)
-        let targetURL = URL(fileURLWithPath: bundlePath)
-        let parentURL = targetURL.deletingLastPathComponent()
-        let pidSuffix = ProcessInfo.processInfo.processIdentifier
-        let stagedAppURL = parentURL.appendingPathComponent(".DoorayBoard.app.new.\(pidSuffix)")
-        let backupAppURL = parentURL.appendingPathComponent(".DoorayBoard.app.old.\(pidSuffix)")
-
-        try? fm.removeItem(at: stagedAppURL)
-        try? fm.removeItem(at: backupAppURL)
-
-        let copyRes = runProcess("/usr/bin/ditto", arguments: [mountedApp.path, stagedAppURL.path])
-        guard copyRes.exitCode == 0 else {
-            try? fm.removeItem(at: stagedAppURL)
-            return .failure(.installFailed("앱 복사 실패 (\(copyRes.stderr))"))
-        }
-        _ = runProcess("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", stagedAppURL.path])
-
+        // 4. Prepare a private sibling copy before replacing the installed path.
         do {
-            if fm.fileExists(atPath: targetURL.path) {
-                try fm.moveItem(at: targetURL, to: backupAppURL)
+            try UpdateBundleSwap.install(at: URL(fileURLWithPath: bundlePath)) { stagedAppURL in
+                let copyRes = runProcess("/usr/bin/ditto", arguments: [mountedApp.path, stagedAppURL.path])
+                guard copyRes.exitCode == 0 else {
+                    throw AppUpdateError.installFailed("앱 복사 실패 (\(copyRes.stderr))")
+                }
+                _ = runProcess("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", stagedAppURL.path])
             }
-            try fm.moveItem(at: stagedAppURL, to: targetURL)
-            if fm.fileExists(atPath: backupAppURL.path) {
-                try? fm.removeItem(at: backupAppURL)
-            }
+        } catch let error as AppUpdateError {
+            return .failure(error)
         } catch {
-            try? fm.removeItem(at: stagedAppURL)
-            if !fm.fileExists(atPath: targetURL.path), fm.fileExists(atPath: backupAppURL.path) {
-                try? fm.moveItem(at: backupAppURL, to: targetURL)
-            }
             return .failure(.installFailed(error.localizedDescription))
         }
 

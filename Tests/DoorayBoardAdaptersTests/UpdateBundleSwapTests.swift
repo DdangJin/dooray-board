@@ -1,0 +1,99 @@
+import Foundation
+import Testing
+@testable import DoorayBoardAdapters
+
+struct UpdateBundleSwapTests {
+    private enum CopyFailure: Error { case interrupted }
+
+    @Test(arguments: [false, true])
+    func failedCopyAndRetryPreserveEarlierRecoveryCopy(installed: Bool) throws {
+        try withTempDirectory { parent in
+            let target = parent.appendingPathComponent("DoorayBoard.app")
+            let pid = ProcessInfo.processInfo.processIdentifier
+            let backup = parent.appendingPathComponent(".DoorayBoard.app.old.\(pid)")
+            try writeBundle("recovery", at: backup)
+            if installed { try writeBundle("old", at: target) }
+
+            #expect(throws: CopyFailure.interrupted) {
+                try UpdateBundleSwap.install(at: target) { staged in
+                    try writeBundle("partial", at: staged)
+                    throw CopyFailure.interrupted
+                }
+            }
+            #expect(try readBundle(at: backup) == script("recovery"))
+            if installed {
+                #expect(try readBundle(at: target) == script("old"))
+            } else {
+                #expect(!FileManager.default.fileExists(atPath: target.path))
+            }
+
+            try UpdateBundleSwap.install(at: target) { staged in
+                try writeBundle("new", at: staged)
+            }
+            #expect(try readBundle(at: target) == script("new"))
+            #expect(try readBundle(at: backup) == script("recovery"))
+        }
+    }
+
+    @Test func processExitAroundExchangeLeavesLaunchableBundle() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        try withTempDirectory { directory in
+            let runner = directory.appendingPathComponent("swap-fixture")
+            let compile = Process()
+            compile.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+            compile.arguments = ["swiftc", "-warnings-as-errors", "-swift-version", "6", "-o", runner.path,
+                                 root.appendingPathComponent("Sources/DoorayBoardAdapters/UpdateBundleSwap.swift").path,
+                                 root.appendingPathComponent("Tests/Fixtures/UpdateBundleSwapFixture.swift").path]
+            try compile.run()
+            compile.waitUntilExit()
+            try #require(compile.terminationStatus == 0)
+
+            for point in ["before", "after"] {
+                let parent = directory.appendingPathComponent(point)
+                let target = parent.appendingPathComponent("DoorayBoard.app")
+                let staged = parent.appendingPathComponent("staged.app")
+                try writeBundle("old", at: target)
+                try writeBundle("new", at: staged)
+                let swap = Process()
+                swap.executableURL = runner
+                swap.arguments = [parent.path, point]
+                try swap.run()
+                swap.waitUntilExit()
+                try #require(swap.terminationStatus == 75)
+
+                let launch = Process()
+                launch.executableURL = executable(in: target)
+                let stdout = Pipe()
+                launch.standardOutput = stdout
+                try launch.run()
+                launch.waitUntilExit()
+                #expect(launch.terminationStatus == 0)
+                let launchedVersion = String(decoding: stdout.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                #expect(launchedVersion == (point == "before" ? "old\n" : "new\n"))
+                if point == "after" {
+                    #expect(try readBundle(at: staged) == script("old"))
+                }
+            }
+        }
+    }
+
+    private func executable(in bundle: URL) -> URL {
+        bundle.appendingPathComponent("Contents/MacOS/DoorayBoard")
+    }
+
+    private func writeBundle(_ version: String, at bundle: URL) throws {
+        let file = executable(in: bundle)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try script(version).write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+    }
+
+    private func script(_ version: String) -> String {
+        "#!/bin/sh\nprintf '%s\\n' '\(version)'\n"
+    }
+
+    private func readBundle(at bundle: URL) throws -> String {
+        try String(contentsOf: executable(in: bundle), encoding: .utf8)
+    }
+}
