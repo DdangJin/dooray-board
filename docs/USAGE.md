@@ -310,6 +310,7 @@ grep -F '[memory]' ~/Library/Logs/dooray-board.log | tail -20
 - `sampleMaxKiB`: 시작·종료와 작업 중 약 100ms 간격으로 읽은 `samples`개 표본의 최대값입니다. 짧은 순간의 증가는 놓칠 수 있습니다.
 - `processPeakBeforeKiB`, `processPeakAfterKiB`: 프로세스 시작 이후 최고 기록입니다. 차이가 나면 이 구간에 최고 기록이 바뀐 것입니다.
 - `overlap=true`: 다른 계측 작업과 겹쳤습니다. `event=unavailable`은 시작 또는 종료 측정에 실패해 증감량을 계산하지 않은 경우입니다.
+- `event=expired`: 60초가 지나 계측을 종료한 부분 기록입니다. `event=skipped`는 동시 계측 32건을 넘어 새 계측을 생략한 경우입니다. 작업 자체는 중단하지 않습니다.
 
 > [!IMPORTANT]
 > `overlap=false`여도 계측 밖의 작업은 함께 실행될 수 있습니다.

@@ -475,8 +475,8 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             var outcome: CardSummaryOutcome = .failed
             do {
                 // The inference may outlive its timeout; measure the worker, not the waiter.
-                let rawResult = try await Self.runWithTimeout(nanoseconds: timeoutNs) { [logger = self?.logger] in
-                    let finish = logger?.beginMemoryMeasurement(.aiInference)
+                let rawResult = try await Self.runWithTimeout(nanoseconds: timeoutNs) { [weak self] in
+                    let finish = self?.logger?.beginMemoryMeasurement(.aiInference)
                     defer { finish?() }
                     if let structured {
                         return try await structured(request, false)
