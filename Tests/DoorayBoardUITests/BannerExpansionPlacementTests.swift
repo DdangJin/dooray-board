@@ -100,6 +100,84 @@ final class BannerExpansionPlacementTests: XCTestCase {
         }
     }
 
+    func testCollapsedOverflowHidesOldestAndRestoresSurvivor() throws {
+        for position in [BannerPosition.topRight, .bottomRight] {
+            let fixture = Fixture(position: position, duration: 30)
+            fixture.width = 640
+            let coordinator = fixture.coordinator
+            defer { coordinator.stop() }
+            let notes = (1...4).map { fixture.message($0, room: "Room \($0)") }
+            coordinator.apply(notes.map(BoardEffect.showBanner))
+            let panels = coordinator.activeBannerPanelsForTesting
+            let oldest = try XCTUnwrap(panels.first)
+            let newest = try XCTUnwrap(panels.last)
+            XCTAssertEqual(panels.map(\.notification.id), notes.map(\.id))
+            XCTAssertTrue(panels.allSatisfy { $0.isVisible && !$0.isExpanded && $0.hasDismissTimerForTesting })
+            assertFrames(panels, fit: fixture.rect)
+
+            fixture.now.addTimeInterval(6)
+            fixture.height = 340
+            coordinator.relayoutIfNeeded()
+            coordinator.bringBannersToFrontIfNeeded()
+
+            let visible = panels.filter(\.isVisible)
+            XCTAssertEqual(visible.map(\.notification.id), notes.dropFirst().map(\.id))
+            XCTAssertTrue(oldest.isSpaceHidden)
+            XCTAssertFalse(oldest.hasDismissTimerForTesting)
+            XCTAssertEqual(coordinator.activeBannerCount, 4)
+            assertFrames(visible, fit: fixture.rect)
+
+            fixture.now.addTimeInterval(4)
+            coordinator.apply([.dismissBanner(newest.notification.id)])
+
+            let survivors = coordinator.activeBannerPanelsForTesting
+            XCTAssertEqual(survivors.map(\.notification.id), notes.dropLast().map(\.id))
+            XCTAssertTrue(survivors.first === oldest)
+            XCTAssertTrue(survivors.allSatisfy { $0.isVisible && !$0.isExpanded })
+            XCTAssertFalse(oldest.isSpaceHidden)
+            XCTAssertTrue(oldest.hasDismissTimerForTesting)
+            XCTAssertEqual(oldest.progressRemainingFractionForTesting, 0.8, accuracy: 0.01)
+            assertFrames(survivors, fit: fixture.rect)
+        }
+    }
+
+    func testVoiceOverAndExpansionRestoreSpaceHiddenBannerWithoutSpendingLifetime() throws {
+        let fixture = Fixture(duration: 30)
+        fixture.width = 640
+        let coordinator = fixture.coordinator
+        defer { coordinator.stop() }
+        coordinator.apply((1...4).map { .showBanner(fixture.message($0, room: "Room \($0)")) })
+        coordinator.apply([.showBanner(fixture.message(5, room: "Room 4"))])
+        let panels = coordinator.activeBannerPanelsForTesting
+        let oldest = try XCTUnwrap(panels.first)
+        let newest = try XCTUnwrap(panels.last)
+
+        fixture.now.addTimeInterval(6)
+        fixture.height = 340
+        coordinator.relayoutIfNeeded()
+        XCTAssertTrue(oldest.isSpaceHidden)
+
+        let button = try XCTUnwrap(coordinator.beginBannerNavigation())
+        XCTAssertTrue(coordinator.takeBannerFocusTarget(applicationActive: true) === button)
+        XCTAssertTrue(button.window === newest)
+        newest.onToggleExpansionRequested?(newest)
+        XCTAssertTrue(newest.isExpanded)
+        XCTAssertTrue(oldest.isSpaceHidden)
+        assertFrames(panels.filter(\.isVisible), fit: fixture.rect)
+
+        fixture.now.addTimeInterval(4)
+        fixture.height = 875
+        coordinator.relayoutIfNeeded()
+        XCTAssertTrue(panels.allSatisfy { $0.isVisible && !$0.isSpaceHidden && !$0.hasDismissTimerForTesting })
+        XCTAssertTrue(coordinator.bannerAccessibilityFocus === button)
+        assertFrames(panels, fit: fixture.rect)
+
+        newest.onToggleExpansionRequested?(newest)
+        coordinator.endBannerNavigation()
+        XCTAssertTrue(panels.allSatisfy(\.hasDismissTimerForTesting))
+        XCTAssertEqual(oldest.progressRemainingFractionForTesting, 0.8, accuracy: 0.01)
+    }
+
     func testSpaceHiddenSiblingsRestoreInOrderWithoutResettingLifetime() throws {
         let fixture = Fixture(scale: 160, duration: 30)
         let coordinator = fixture.coordinator
@@ -322,10 +400,11 @@ final class BannerExpansionPlacementTests: XCTestCase {
     private final class Fixture {
         var settings: SettingsSnapshot
         var now = Date(timeIntervalSince1970: 1_796_173_260)
+        var width: CGFloat = 1280
         var height: CGFloat = 875
         var displayAvailable = true
         var reduced = true
-        var rect: DisplayRect { DisplayRect(x: -5000, y: -5000, width: 1280, height: Double(height)) }
+        var rect: DisplayRect { DisplayRect(x: -5000, y: -5000, width: Double(width), height: Double(height)) }
         lazy var coordinator = OverlayCoordinator(
             displaysProvider: { [unowned self] in
                 guard displayAvailable else { return [] }

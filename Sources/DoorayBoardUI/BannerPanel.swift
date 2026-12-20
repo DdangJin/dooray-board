@@ -214,13 +214,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         return button
     }
 
-    func beginNavigation() -> PillActionButton? {
-        guard let button = navigationButton else { return nil }
-        if !navigating {
-            navigating = true
-            handleHoverChanged(true)
-        }
-        return button
+    func beginNavigation() {
+        guard !navigating else { return }
+        navigating = true
+        handleHoverChanged(true)
     }
 
     func endNavigation() {
@@ -1338,8 +1335,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             if !line.isEmpty { cardView.accessibilitySummary = "\(line), \(cardView.accessibilitySummary)" }
         }
         persistentMediaPreview?.animates = persistentMediaPreview?.image != nil && !MotionPolicy.shouldReduceMotion(input: motionInput)
-        let visibleBody = persistentMediaPreview?.image == nil ? notification.cleanBody : ""
-        let hasBannerBody = !visibleBody.isEmpty || ((!grouped || persistentMediaPreview?.image == nil) && !(notification.sender ?? "").isEmpty)
+        let hasPreview = persistentMediaPreview?.image != nil
+        let visibleBody = hasPreview && !notification.isCaptionedPhoto ? "" : notification.cleanBody
+        let hasBannerBody = !visibleBody.isEmpty || ((!grouped || !hasPreview) && !(notification.sender ?? "").isEmpty)
         if let bodyLabel = persistentBodyLabel {
             bodyLabel.maximumNumberOfLines = compact || grouped ? 1 : 3
             if privacyMasked {

@@ -39,6 +39,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     }
     // VO-Shift-F5 can target any visible banner, not just the one announced by the menu.
     private var navigationPanels: [BannerPanel] = []
+    private weak var navigationTarget: BannerPanel?
     private let pendingFocus = WorkItemBox()
     private var boardPanel: DedicatedBoardPanel?
     private var boardWindowUsedDisplayOverride = false
@@ -106,12 +107,13 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     }
     public func beginBannerNavigation() -> PillActionButton? {
         if navigationPanels.isEmpty {
-            navigationPanels = activeBanners.filter(\.isVisible)
-            for panel in navigationPanels.dropLast() {
-                _ = panel.beginNavigation()
-            }
+            guard let panel = activeBanners.last(where: { $0.navigationButton != nil }) else { return nil }
+            navigationTarget = panel
+            // Include already-presented overflow so it can return during navigation, but defer new arrivals.
+            navigationPanels = activeBanners.filter { !$0.awaitingPresentation }
+            for panel in navigationPanels { panel.beginNavigation() }
         }
-        guard let target = navigationPanels.last?.beginNavigation() else {
+        guard let target = navigationTarget?.navigationButton else {
             endBannerNavigation()
             return nil
         }
@@ -125,7 +127,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     }
 
     public var bannerAccessibilityFocus: PillActionButton? {
-        pendingFocus.isPending ? nil : navigationPanels.last?.navigationButton
+        pendingFocus.isPending ? nil : navigationTarget?.navigationButton
     }
 
     public func takeBannerFocusTarget(applicationActive: Bool) -> PillActionButton? {
@@ -148,6 +150,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         pendingFocus.cancel()
         let panels = navigationPanels
         navigationPanels = []
+        navigationTarget = nil
         for panel in panels { panel.endNavigation() }
     }
 
@@ -699,7 +702,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             newPanels.append(panel)
         }
         for panel in available {
-            if panel.navigating { retireBanner(panel) }
+            if panel.navigating && panel.isVisible { retireBanner(panel) }
             else { dismiss(panel, animated: false, relayout: false) }
         }
 
@@ -878,7 +881,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         }
         let navigating = !navigationPanels.isEmpty
         let candidates = navigating ? navigationPanels : activeBanners
-        let expanded = expandedBanner
+        var expanded = expandedBanner
         let availableHeight = max(1, CGFloat(display.visibleFrame.height) - 2 * margin)
         let heightLimit = 480 * max(1, CGFloat(settings.fontScaleMultiplier))
 
@@ -888,10 +891,10 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         var siblingsHeight = candidates.reduce(CGFloat.zero) { height, panel in
             panel === expanded ? height : height + panel.cardSize.height
         } + gap * CGFloat(max(0, candidates.count - 1))
-        let minimumExpandedHeight = min(heightLimit, expanded?.expansionMinimumHeight ?? 0)
+        var minimumExpandedHeight = min(heightLimit, expanded?.expansionMinimumHeight ?? 0)
 
         if navigating || expanded == nil {
-            // Keep the navigation targets alive and sacrifice decoration/detail before list space.
+            // Sacrifice decoration/detail before hiding a banner or shrinking the expanded list.
             for panel in candidates where panel !== expanded && !panel.groupedNotifications.isEmpty {
                 guard siblingsHeight + minimumExpandedHeight > availableHeight else { break }
                 let naturalHeight = panel.cardSize.height
@@ -900,11 +903,21 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             }
         }
 
+        if let panel = expanded, let target = navigationTarget, target !== panel,
+           target.cardSize.height + gap + minimumExpandedHeight > availableHeight {
+            // The current VoiceOver target takes precedence if it cannot share the display with the list.
+            clearExpansion()
+            expanded = nil
+            minimumExpandedHeight = 0
+            panel.setCompact(true)
+            siblingsHeight += panel.cardSize.height
+        }
+
+        let retainedPanel = navigationTarget ?? expanded ?? candidates.last
         var visible: [BannerPanel] = []
         for panel in candidates {
-            let hide = expanded != nil && !navigating && panel !== expanded
-                && siblingsHeight + minimumExpandedHeight > availableHeight
-            if hide {
+            if panel !== retainedPanel && panel !== expanded
+                && siblingsHeight + minimumExpandedHeight > availableHeight {
                 siblingsHeight -= panel.cardSize.height + gap
                 if !panel.isSpaceHidden {
                     panel.setSpaceHidden(true)
@@ -974,7 +987,10 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
 
     private func dismiss(_ panel: BannerPanel, animated: Bool, relayout: Bool = true) {
         guard let idx = activeBanners.firstIndex(where: { $0 === panel }) else { return }
-        if panel.navigating { finishNavigation() }
+        if panel.navigating {
+            if panel.isSpaceHidden { navigationPanels.removeAll { $0 === panel } }
+            else { finishNavigation() }
+        }
         panel.discardSummary(using: bannerSummarizer, repaint: false)
         panel.markClosing()
         if expandedBanner === panel { clearExpansion() }

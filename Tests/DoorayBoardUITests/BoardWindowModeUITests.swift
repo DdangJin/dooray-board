@@ -234,6 +234,45 @@ final class BoardWindowModeUITests: XCTestCase {
         XCTAssertEqual(panel.frame.maxY, beforeShrink.maxY)
     }
 
+    func testEdgeDragKeepsBoardWithinSmallDisplay() throws {
+        let visible = DisplayRect(x: -5000, y: -5000, width: 600, height: 400)
+        let small = DisplayDescriptor(
+            displayId: 3, name: "Small offscreen display", frame: visible, visibleFrame: visible, isPrimary: true
+        )
+        let settings = windowSettings(target: small)
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { [small] },
+            settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            snoozeOptionsProvider: { [] }
+        )
+        var committedFrames: [DisplayRect] = []
+        coordinator.onBoardWindowFrameCommitted = { frame, _ in committedFrames.append(frame) }
+        defer { coordinator.stop() }
+
+        coordinator.apply([.renderBoard(boardSnapshot())])
+        let panel = try XCTUnwrap(coordinator.boardPanelForTesting)
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), visible)
+
+        panel.simulateWindowInteractionForTesting(
+            resizeEdges: .right, mouseFrom: .zero, to: NSPoint(x: -10, y: 0), finish: false
+        )
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), visible)
+        XCTAssertTrue(committedFrames.isEmpty)
+
+        panel.finishWindowInteractionForTesting()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), visible)
+        XCTAssertEqual(committedFrames, [visible])
+
+        panel.simulateWindowInteractionForTesting(
+            resizeEdges: [.left, .bottom], mouseFrom: .zero, to: NSPoint(x: 10, y: 10), finish: false
+        )
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), visible)
+        panel.finishWindowInteractionForTesting()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), visible)
+        XCTAssertEqual(committedFrames, [visible, visible])
+    }
+
     func testWindowModeOptsIntoBackgroundCursorsOnceAndStillResizesWithoutTheSPI() throws {
         // The board never activates, so resize cursors only show once the background-cursor opt-in ran;
         // a macOS without the SPI must keep the handles working and only lose the cursor.

@@ -136,23 +136,25 @@ public enum BoardWindowGeometry {
         )
     }
 
-    /// Applies a resize drag of (`dx`, `dy`) to `start` on the given edges, pinning the opposite edges
-    /// and never shrinking below the minimum size.
+    /// Applies a resize drag of (`dx`, `dy`) to `start` on the given edges, pinning the opposite edges.
+    /// A frame already below the usual minimum (e.g. fitted to a small display) must not grow on an inward drag.
     public static func resized(_ start: DisplayRect, edges: ResizeEdges, dx: Double, dy: Double) -> DisplayRect {
         var x = start.x
         var y = start.y
         var w = start.width
         var h = start.height
+        let minWidth = min(minimumWidth, start.width)
+        let minHeight = min(minimumHeight, start.height)
         if edges.contains(.right) {
-            w = max(minimumWidth, start.width + dx)
+            w = max(minWidth, start.width + dx)
         } else if edges.contains(.left) {
-            w = max(minimumWidth, start.width - dx)
+            w = max(minWidth, start.width - dx)
             x = start.x + start.width - w
         }
         if edges.contains(.top) {
-            h = max(minimumHeight, start.height + dy)
+            h = max(minHeight, start.height + dy)
         } else if edges.contains(.bottom) {
-            h = max(minimumHeight, start.height - dy)
+            h = max(minHeight, start.height - dy)
             y = start.y + start.height - h
         }
         return DisplayRect(x: x, y: y, width: w, height: h)

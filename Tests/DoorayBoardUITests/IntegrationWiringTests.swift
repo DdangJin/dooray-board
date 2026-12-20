@@ -652,12 +652,18 @@ final class IntegrationWiringTests: XCTestCase {
                 + card.attachmentBoxes.filter { !$0.isHiddenOrHasHiddenAncestor }.compactMap { $0.accessibilityLabel() }
         }
         XCTAssertTrue(spokenLabels().joined().contains("Synthetic attachment description"))
-        display.height = 160
+        // Both banners still fit after compaction; the attachment description must remain accessible.
+        display.height = 205
         let sibling = DoorayNotification(recId: 2, title: "Other Room", subtitle: nil, body: "Other text",
                                         deliveredDate: Date(), isTest: false, channelId: "2")
         overlay.apply([.showBanner(sibling)])
-        XCTAssertEqual(overlay.activeBannerCount, 2)
-        XCTAssertTrue(panel.isVisible)
+        let panels = overlay.activeBannerPanelsForTesting
+        let visibleFrame = NSRect(x: -5000, y: -5000, width: 1280, height: display.height)
+        XCTAssertEqual(panels.count, 2)
+        for banner in panels {
+            XCTAssertTrue(banner.isVisible)
+            XCTAssertTrue(visibleFrame.contains(banner.frame), "\(banner.frame) outside \(visibleFrame)")
+        }
         XCTAssertEqual(panel.coalescedMessageCount, 1)
         XCTAssertLessThan(panel.cardSize.height, normalHeight)
         let spoken = spokenLabels().joined(separator: " | ")

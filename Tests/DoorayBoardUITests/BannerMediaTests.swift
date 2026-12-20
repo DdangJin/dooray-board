@@ -74,6 +74,57 @@ final class BannerMediaTests: XCTestCase {
         XCTAssertTrue(panel.compressedLabelsForTesting.isEmpty)
     }
 
+    func testLateCaptionedThreadPhotoKeepsVisibleBodyInSingleAndGroupedBanners() throws {
+        let caption = "Review draft"
+        let sender = "Photo sender"
+        let expectedBody = "\(sender): \(caption)"
+        let thread = ThreadIdentity(channelId: "demo-media", parentRoom: "Example room", topic: "Draft")
+        var older = makeNotification(body: "An earlier reply", sender: "Another sender")
+        older.thread = thread
+        var photo = makeNotification(body: caption, sender: sender, rec: 2)
+        photo.thread = thread
+        photo.isCaptionedPhoto = true
+        let data = try XCTUnwrap(Data(base64Encoded: Self.photo))
+
+        for grouped in [false, true] {
+            let mode = grouped ? "grouped" : "single"
+            let panel = BannerPanel(
+                notification: grouped ? older : photo,
+                motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) }
+            )
+            defer { panel.close() }
+            if grouped { panel.coalesce(photo) }
+            XCTAssertFalse(panel.isVisible, mode)
+            XCTAssertEqual(panel.bodyTextForTesting, expectedBody, "\(mode), before preview")
+
+            var enriched = photo
+            enriched.attachment = mediaAttachment(Data([0]))
+            panel.update(with: enriched)
+            XCTAssertEqual(panel.bodyTextForTesting, expectedBody, "\(mode), invalid preview")
+
+            enriched.attachment = mediaAttachment(data)
+            panel.update(with: enriched)
+            let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+            card.layoutSubtreeIfNeeded()
+            let preview = try XCTUnwrap(findPreview(in: card))
+            XCTAssertNotNil(preview.image, mode)
+            XCTAssertFalse(preview.isHidden, mode)
+            XCTAssertEqual(panel.bodyTextForTesting, expectedBody, "\(mode), decoded preview")
+            XCTAssertTrue(panel.accessibilitySummaryForTesting?.contains(caption) == true, mode)
+
+            if grouped {
+                panel.setExpanded(true, maxHeight: 480)
+                let rows = try XCTUnwrap(card.messageList?.documentView?.subviews)
+                let captionRow = try XCTUnwrap(rows.first { $0.accessibilityLabel()?.contains(caption) == true })
+                XCTAssertNotNil(findPreview(in: captionRow)?.image)
+                XCTAssertTrue(captionRow.subviews.contains { view in
+                    guard let text = view as? NSTextField else { return false }
+                    return !text.isHidden && text.stringValue == caption
+                })
+            }
+        }
+    }
+
     func testPrivacyClearsExistingImageAndInvalidDataKeepsFallback() throws {
         var notification = makeNotification(body: "스티커를 보냈습니다", sender: "테스트 사용자")
         notification.attachment = mediaAttachment(try XCTUnwrap(Data(base64Encoded: Self.sticker)))
