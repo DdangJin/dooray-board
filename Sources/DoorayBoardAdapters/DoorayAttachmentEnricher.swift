@@ -237,7 +237,13 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
     }
 
-    private var cachedCookie: (host: String, value: String, sig: CookieFileSignature, fetchedAt: Date)?
+    private struct SessionCookie: Equatable {
+        let host: String
+        let value: String
+        let sig: CookieFileSignature
+    }
+
+    private var cachedCookie: (session: SessionCookie, fetchedAt: Date)?
     private var cachedCookieMiss: (host: String, sig: CookieFileSignature, fetchedAt: Date)?
     private var rejectedCookieCache: [String: (cookie: String, sig: CookieFileSignature, failedAt: Date)] = [:]
     private var _cookieSQLiteReadCount: Int = 0
@@ -974,22 +980,23 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
     // Security invariant: never log, print, or persist the SESSION cookie value.
     private func readSessionCookie(forHost rawHost: String?) -> String? {
-        guard let normalizedHost = DoorayDeepLinkResolver.sanitizeDomain(rawHost)?.lowercased() else {
-            return nil
-        }
+        guard let host = DoorayDeepLinkResolver.sanitizeDomain(rawHost)?.lowercased() else { return nil }
+        let sig = CookieFileSignature.capture(dbPath: cookieDBPath)
+        return readSessionCookie(host: host, sig: sig)?.value
+    }
+
+    private func readSessionCookie(host normalizedHost: String, sig currentSig: CookieFileSignature) -> SessionCookie? {
         let hosts = Self.candidateCookieHosts(for: normalizedHost)
         guard !hosts.isEmpty else { return nil }
 
         let now = clock.now()
-        let currentSig = CookieFileSignature.capture(dbPath: cookieDBPath)
         cookieLock.lock()
         if let cached = cachedCookie,
-           cached.host == normalizedHost,
-           cached.sig == currentSig,
+           cached.session.host == normalizedHost,
+           cached.session.sig == currentSig,
            now.timeIntervalSince(cached.fetchedAt) < cookieCacheTTL {
-            let val = cached.value
             cookieLock.unlock()
-            return val
+            return cached.session
         }
         if let miss = cachedCookieMiss,
            miss.host == normalizedHost,
@@ -1088,64 +1095,36 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let value = String(cString: cStr)
         guard !value.isEmpty else { return nil }
 
-        cookieLock.lock()
-        cachedCookieMiss = nil
-        cachedCookie = (host: normalizedHost, value: value, sig: currentSig, fetchedAt: clock.now())
-        if let rejected = rejectedCookieCache[normalizedHost],
-           rejected.cookie != value || rejected.sig != currentSig {
-            rejectedCookieCache.removeValue(forKey: normalizedHost)
-        }
-        cookieLock.unlock()
-        return value
-    }
-
-    private func isRejectedSignatureActive(host rawHost: String?, now: Date) -> Bool {
-        guard let normalizedHost = DoorayDeepLinkResolver.sanitizeDomain(rawHost)?.lowercased() else { return false }
-        let hasRejected = cookieLock.withLock {
-            rejectedCookieCache[normalizedHost] != nil
-        }
-        guard hasRejected else { return false }
-        let currentSig = CookieFileSignature.capture(dbPath: cookieDBPath)
         return cookieLock.withLock {
-            guard let rejected = rejectedCookieCache[normalizedHost] else { return false }
-            return rejected.sig == currentSig
-                && now.timeIntervalSince(rejected.failedAt) < rejectedCookieCooldown
-        }
-    }
-
-    private func isCookieRejected(host rawHost: String?, cookie: String, now: Date) -> Bool {
-        guard let normalizedHost = DoorayDeepLinkResolver.sanitizeDomain(rawHost)?.lowercased() else { return false }
-        let hasRejected = cookieLock.withLock {
-            rejectedCookieCache[normalizedHost] != nil
-        }
-        guard hasRejected else { return false }
-        let currentSig = CookieFileSignature.capture(dbPath: cookieDBPath)
-        return cookieLock.withLock {
-            guard let rejected = rejectedCookieCache[normalizedHost] else { return false }
-            guard rejected.cookie == cookie,
-                  rejected.sig == currentSig,
-                  now.timeIntervalSince(rejected.failedAt) < rejectedCookieCooldown else {
-                return false
+            guard CookieFileSignature.capture(dbPath: cookieDBPath) == currentSig else { return nil }
+            let session = SessionCookie(host: normalizedHost, value: value, sig: currentSig)
+            cachedCookieMiss = nil
+            cachedCookie = (session: session, fetchedAt: clock.now())
+            if let rejected = rejectedCookieCache[normalizedHost],
+               rejected.cookie != value || rejected.sig != currentSig {
+                rejectedCookieCache.removeValue(forKey: normalizedHost)
             }
-            return true
+            return session
         }
     }
 
-    private func recordRejectedCookie(host rawHost: String?, cookie: String, now: Date) {
-        guard let normalizedHost = DoorayDeepLinkResolver.sanitizeDomain(rawHost)?.lowercased() else { return }
-        let currentSig = CookieFileSignature.capture(dbPath: cookieDBPath)
+    private func isRejectedSignatureActive(host: String, sig: CookieFileSignature) -> Bool {
         cookieLock.withLock {
-            rejectedCookieCache[normalizedHost] = (cookie: cookie, sig: currentSig, failedAt: now)
+            guard let rejected = rejectedCookieCache[host] else { return false }
+            return rejected.sig == sig
+                && clock.now().timeIntervalSince(rejected.failedAt) < rejectedCookieCooldown
         }
     }
 
-    private func invalidateCachedCookie(matching cookie: String) {
-        cookieLock.lock()
-        if cachedCookie?.value == cookie {
-            cachedCookie = nil
+    private func recordRejectedCookie(_ session: SessionCookie) {
+        cookieLock.withLock {
+            if cachedCookie?.session == session {
+                cachedCookie = nil
+            }
+            // A late rejection must not replace a cooldown for the current file.
+            guard CookieFileSignature.capture(dbPath: cookieDBPath) == session.sig else { return }
+            rejectedCookieCache[session.host] = (cookie: session.value, sig: session.sig, failedAt: clock.now())
         }
-        cachedCookieMiss = nil
-        cookieLock.unlock()
     }
 
     public func fetchRecentChannelLogs(
@@ -1799,52 +1778,40 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         expectedHost: String? = nil,
         completion: @escaping @Sendable (_ data: Data?, _ didSucceed: Bool) -> Void
     ) {
-        let host = deepLinkResolver.apiHost
-        if let expectedHost, host?.lowercased() != expectedHost {
-            completion(nil, false)
-            return
-        }
-        let now = clock.now()
-        if isRejectedSignatureActive(host: host, now: now) {
+        guard let host = DoorayDeepLinkResolver.sanitizeDomain(deepLinkResolver.apiHost)?.lowercased(),
+              expectedHost == nil || host == expectedHost else {
             completion(nil, false)
             return
         }
         let initialSig = CookieFileSignature.capture(dbPath: cookieDBPath)
-        guard let initialCookie = readSessionCookie(forHost: host) else {
-            completion(nil, false)
-            return
-        }
-        if isCookieRejected(host: host, cookie: initialCookie, now: now) {
-            invalidateCachedCookie(matching: initialCookie)
+        guard !isRejectedSignatureActive(host: host, sig: initialSig),
+              let initialCookie = readSessionCookie(host: host, sig: initialSig),
+              !isRejectedSignatureActive(host: host, sig: initialSig) else {
             completion(nil, false)
             return
         }
 
-        performAuthenticatedWAPIRequestAsync(host: host, path: path, operation: operation, cookie: initialCookie, expectedHost: expectedHost) { [weak self] data, statusCode, didSucceed in
+        performAuthenticatedWAPIRequestAsync(path: path, operation: operation, cookie: initialCookie, expectedHost: expectedHost) { [weak self] data, statusCode, didSucceed in
             guard let self else {
                 completion(nil, false)
                 return
             }
             if Self.authFailureStatusCodes.contains(statusCode) {
-                self.invalidateCachedCookie(matching: initialCookie)
                 self.enrichQueue.async { [weak self] in
                     guard let self else {
                         completion(nil, false)
                         return
                     }
-                    let retryHost = self.deepLinkResolver.apiHost
-                    if let expectedHost, retryHost?.lowercased() != expectedHost {
-                        completion(nil, false)
-                        return
-                    }
                     let currentSig = CookieFileSignature.capture(dbPath: self.cookieDBPath)
-                    if currentSig != initialSig,
-                       let freshCookie = self.readSessionCookie(forHost: retryHost),
-                       freshCookie != initialCookie {
-                        self.performAuthenticatedWAPIRequestAsync(host: retryHost, path: path, operation: operation, cookie: freshCookie, expectedHost: expectedHost) { [weak self] retryData, retryCode, retrySucceed in
+                    if currentSig != initialCookie.sig,
+                       self.deepLinkResolver.apiHost?.lowercased() == host,
+                       !self.isRejectedSignatureActive(host: host, sig: currentSig),
+                       let freshCookie = self.readSessionCookie(host: host, sig: currentSig),
+                       freshCookie.value != initialCookie.value,
+                       !self.isRejectedSignatureActive(host: host, sig: currentSig) {
+                        self.performAuthenticatedWAPIRequestAsync(path: path, operation: operation, cookie: freshCookie, expectedHost: expectedHost) { [weak self] retryData, retryCode, retrySucceed in
                             if Self.authFailureStatusCodes.contains(retryCode) {
-                                self?.invalidateCachedCookie(matching: freshCookie)
-                                self?.recordRejectedCookie(host: retryHost, cookie: freshCookie, now: self?.clock.now() ?? Date())
+                                self?.recordRejectedCookie(freshCookie)
                                 if case .threadDetail = operation {
                                     self?.logWAPIFailure(operation, reason: "authorizationRejected", statusCode: retryCode)
                                 }
@@ -1852,8 +1819,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                             completion(retryData, retrySucceed)
                         }
                     } else {
-                        self.invalidateCachedCookie(matching: initialCookie)
-                        self.recordRejectedCookie(host: retryHost, cookie: initialCookie, now: self.clock.now())
+                        self.recordRejectedCookie(initialCookie)
                         if case .threadDetail = operation {
                             self.logWAPIFailure(operation, reason: "authorizationRejected", statusCode: statusCode)
                         }
@@ -1867,22 +1833,21 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     }
 
     private func performAuthenticatedWAPIRequestAsync(
-        host: String?,
         path: String,
         operation: WAPIOperation,
-        cookie: String,
+        cookie: SessionCookie,
         expectedHost: String?,
         completion: @escaping @Sendable (_ data: Data?, _ statusCode: Int, _ didSucceed: Bool) -> Void
     ) {
-        guard let host, !host.isEmpty,
-              let url = URL(string: "https://\(host)\(path)") else {
+        let host = cookie.host
+        guard let url = URL(string: "https://\(host)\(path)") else {
             completion(nil, 0, false)
             return
         }
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        request.setValue("SESSION=\(cookie)", forHTTPHeaderField: "Cookie")
+        request.setValue("SESSION=\(cookie.value)", forHTTPHeaderField: "Cookie")
         request.setValue("1.1", forHTTPHeaderField: "Dooray-Api-Version")
         request.setValue("WEB", forHTTPHeaderField: "Dooray-Caller")
         request.setValue("https://\(host)", forHTTPHeaderField: "Origin")

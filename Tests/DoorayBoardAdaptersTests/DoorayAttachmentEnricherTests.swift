@@ -1933,6 +1933,109 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
+    @Test("A held member lookup rejection cannot suppress requests to the newly selected tenant")
+    func heldMemberLookupRejectionDoesNotBlockNewTenant() async throws {
+        try await withTempDirectoryAsync { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            let statusFile = dir.appendingPathComponent("config.json")
+            let suffix = UUID().uuidString.lowercased()
+            let hostA = "a-\(suffix).example.invalid"
+            let hostB = "b-\(suffix).example.invalid"
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('\(hostA)', 'SESSION', 'fixture-a', 100, 100);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('\(hostB)', 'SESSION', 'fixture-b', 100, 100);")
+            }
+            func selectTenant(_ host: String) throws {
+                try #"{"tenantDomains":[{"domain":"\#(host)"}]}"#
+                    .write(to: statusFile, atomically: true, encoding: .utf8)
+            }
+
+            let requestStarted = DispatchSemaphore(value: 0)
+            let releaseRejection = DispatchSemaphore(value: 0)
+            let rejectionSent = LockedBox(false)
+            let requestsToA = LockedArray<String>()
+            let requestsToB = LockedArray<String>()
+            StubURLProtocol.register(host: hostA) { request in
+                requestsToA.append(try #require(request.url?.query))
+                if requestsToA.elements.count == 1 {
+                    requestStarted.signal()
+                    guard releaseRejection.wait(timeout: .now() + 3) == .success else {
+                        throw URLError(.timedOut)
+                    }
+                }
+                let response = HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!
+                rejectionSent.value = true
+                return (response, Data())
+            }
+            StubURLProtocol.register(host: hostB) { request in
+                let url = try #require(request.url)
+                let query = try #require(url.query)
+                requestsToB.append(query)
+                let id = String(query.dropFirst("ids=".count))
+                let payload = Data(#"{"result":{"contents":[{"id":"\#(id)","name":"Healthy tenant"}]}}"#.utf8)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, payload)
+            }
+
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            defer {
+                releaseRejection.signal()
+                session.invalidateAndCancel()
+                StubURLProtocol.unregister(host: hostA)
+                StubURLProtocol.unregister(host: hostB)
+            }
+            let resolver = DoorayDeepLinkResolver(configPath: statusFile.path)
+            let clock = FakeClock()
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: resolver, session: session,
+                clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+            )
+            func lookup(_ id: String) async -> [String: String] {
+                await withCheckedContinuation { continuation in
+                    enricher.resolveMemberNames(memberIds: [id]) { continuation.resume(returning: $0) }
+                }
+            }
+
+            try selectTenant(hostB)
+            let baseline = await lookup("901")
+            try #require(baseline == ["901": "Healthy tenant"])
+            try selectTenant(hostA)
+            try #require(resolver.apiHost == hostA)
+            let rejectedLookup = Task { await lookup("801") }
+            let started = await withCheckedContinuation { continuation in
+                DispatchQueue.global().async {
+                    continuation.resume(returning: requestStarted.wait(timeout: .now() + 3) == .success)
+                }
+            }
+            try #require(started)
+
+            try selectTenant(hostB)
+            try #require(resolver.apiHost == hostB)
+            releaseRejection.signal()
+            let rejected = await rejectedLookup.value
+            try #require(rejectionSent.value)
+            #expect(rejected.isEmpty)
+            #expect(requestsToB.elements == ["ids=901"])
+
+            let immediate = await lookup("902")
+            #expect(immediate == ["902": "Healthy tenant"])
+            #expect(requestsToB.elements == ["ids=901", "ids=902"])
+
+            try selectTenant(hostA)
+            let duringCooldown = await lookup("802")
+            #expect(duringCooldown.isEmpty)
+            #expect(requestsToA.elements == ["ids=801"])
+
+            try selectTenant(hostB)
+            clock.advance(by: 61)
+            let afterCooldown = await lookup("903")
+            #expect(afterCooldown == ["903": "Healthy tenant"])
+            #expect(requestsToB.elements.last == "ids=903")
+        }
+    }
+
     @Test("Socket authorization uses the approved host and rejects unsafe URLs and host changes")
     func authorizeThreadSocket() async throws {
         try await withTempDirectoryAsync { dir in

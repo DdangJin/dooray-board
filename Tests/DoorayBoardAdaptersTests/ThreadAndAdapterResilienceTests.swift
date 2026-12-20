@@ -1959,6 +1959,81 @@ struct ThreadAndAdapterResilienceTests {
         #expect(!enricher.hasPendingRetryForTesting)
     }
 
+    @Test("Only a rejection for the current SQLite file starts the cooldown", arguments: [false, true])
+    func staleRetryRejectionCooldown(replaceDuringRetry: Bool) async throws {
+        try await withTempDirectoryAsync { dir in
+            let database = dir.appendingPathComponent("Cookies")
+            let retryDatabase = dir.appendingPathComponent("retry.sqlite")
+            let nextDatabase = dir.appendingPathComponent("next.sqlite")
+            let host = "cooldown-\(UUID().uuidString.lowercased()).example.invalid"
+            Self.makeValidCookiesSQLite(at: database.path, host: host, cookieValue: "fixture-a")
+            Self.makeValidCookiesSQLite(at: retryDatabase.path, host: host, cookieValue: "fixture-b")
+            Self.makeValidCookiesSQLite(at: nextDatabase.path, host: host, cookieValue: "fixture-c")
+
+            let requests = LockedArray<StatSnapshot>()
+            @Sendable func rotate(_ replacement: URL) throws {
+                try FileManager.default.removeItem(at: database)
+                try FileManager.default.moveItem(at: replacement, to: database)
+            }
+            let original = StatSnapshot.capture(path: database.path)
+            let retry = StatSnapshot.capture(path: retryDatabase.path)
+            let next = StatSnapshot.capture(path: nextDatabase.path)
+            try #require(original.exists && retry.exists && next.exists)
+            try #require(original.inode != retry.inode && retry.inode != next.inode)
+
+            StubURLProtocol.register(host: host) { request in
+                requests.append(StatSnapshot.capture(path: database.path))
+                let requestNumber = requests.elements.count
+                if requestNumber == 1 {
+                    try rotate(retryDatabase)
+                } else if requestNumber == 2, replaceDuringRetry {
+                    try rotate(nextDatabase)
+                }
+                let status = requestNumber <= 2 ? 401 : 200
+                let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
+                let body = status == 200 ? Data(#"{"result":{"content":{"logs":[],"hasPrev":false}}}"#.utf8) : Data()
+                return (response, body)
+            }
+            defer { StubURLProtocol.unregister(host: host) }
+
+            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: database.path,
+                deepLinkResolver: StubResolver(apiHost: host),
+                session: Self.makeMockSession(),
+                clock: clock,
+                scheduler: FakeScheduler(clock: clock),
+                callbackQueue: nil
+            )
+            func fetch() async -> DoorayChannelLogsPage? {
+                await withCheckedContinuation { continuation in
+                    enricher.fetchRecentChannelLogs(channelId: "700") { page in
+                        continuation.resume(returning: page)
+                    }
+                }
+            }
+
+            let rejected = await fetch()
+            #expect(rejected == nil)
+            try #require(requests.elements.map(\.inode) == [original.inode, retry.inode])
+            let current = StatSnapshot.capture(path: database.path)
+            try #require(current.inode == (replaceDuringRetry ? next.inode : retry.inode))
+
+            let immediate = await fetch()
+            if replaceDuringRetry {
+                #expect(immediate != nil)
+                #expect(requests.elements.map(\.inode) == [original.inode, retry.inode, next.inode])
+            } else {
+                #expect(immediate == nil)
+                #expect(requests.elements.count == 2)
+                clock.advance(by: 61)
+                let recovered = await fetch()
+                #expect(recovered != nil)
+                #expect(requests.elements.map(\.inode) == [original.inode, retry.inode, retry.inode])
+            }
+        }
+    }
+
     @Test("UserNotedWatcher schedules prompt retry on SQLITE_BUSY and FocusModeWatcher respects setSyncEnabled")
     func userNotedBusyRetryAndFocusSyncToggle() throws {
         try withTempDirectory { dir in
