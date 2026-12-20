@@ -6,8 +6,8 @@ import Testing
 
 @Suite("DoorayBoardAdapters Harness")
 struct AdaptersHarnessTests {
-    @Test("UserDefaultsSettingsStore preserves all 29 keys without touching UserDefaults.standard")
-    func legacy29KeysRoundTrip() {
+    @Test("UserDefaultsSettingsStore round-trips settings without touching UserDefaults.standard")
+    func settingsKeysRoundTrip() {
         let (suiteName, defaults) = makeIsolatedUserDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
@@ -26,6 +26,7 @@ struct AdaptersHarnessTests {
             hiddenChannelTitles: ["잡담방", "알림방"],
             mutedUntilByTitle: ["임시뮤트방": mutedUntilDate],
             cachedTitleToChannelId: ["프로덕션 배포방": "55501"],
+            cachedAmbiguousTitles: ["동명이방"],
             doorayMemberId: "998877",
             targetDisplayName: "DELL U2723QE",
             targetDisplayId: 4242,

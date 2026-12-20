@@ -340,6 +340,7 @@ public enum SettingsKey: String, CaseIterable, Sendable {
     case mutedTitles
     case mutedUntilByTitle
     case cachedTitleToChannelId
+    case cachedAmbiguousTitles
     case doorayMemberId
     case targetDisplayName
     case targetDisplayId
@@ -393,6 +394,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
     public var hiddenChannelTitles: Set<String>
     public var mutedUntilByTitle: [String: Date]
     public var cachedTitleToChannelId: [String: String]
+    public var cachedAmbiguousTitles: Set<String>
     public var doorayMemberId: String?
     public var targetDisplayName: String?
     public var targetDisplayId: UInt32?
@@ -443,6 +445,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
         hiddenChannelTitles: Set<String> = [],
         mutedUntilByTitle: [String: Date] = [:],
         cachedTitleToChannelId: [String: String] = [:],
+        cachedAmbiguousTitles: Set<String> = [],
         doorayMemberId: String? = nil,
         targetDisplayName: String? = nil,
         targetDisplayId: UInt32? = nil,
@@ -485,6 +488,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
         self.hiddenChannelTitles = hiddenChannelTitles
         self.mutedUntilByTitle = mutedUntilByTitle
         self.cachedTitleToChannelId = cachedTitleToChannelId
+        self.cachedAmbiguousTitles = cachedAmbiguousTitles
         self.doorayMemberId = doorayMemberId
         self.targetDisplayName = targetDisplayName
         self.targetDisplayId = targetDisplayId

@@ -103,6 +103,33 @@ struct DoorayLogWatcherRecordLimitTests {
         }
     }
 
+    @Test("Startup only learns room mappings from the last 8 MiB of either log", arguments: [false, true])
+    func startupLimitsRoomMappingsToTail(rotated: Bool) throws {
+        try withTempDirectory { dir in
+            let current = dir.appendingPathComponent("log.log")
+            let file = rotated ? dir.appendingPathComponent("2026-12-01.log") : current
+            var beforeTail = mapping("Before seed window", "94010")
+            beforeTail.append(Data("[info] TenantDataStore.data :: Set\n\"\" -> \"94010\"\n".utf8))
+            try beforeTail.write(to: file)
+            let handle = try FileHandle(forWritingTo: file)
+            try handle.truncate(atOffset: UInt64(beforeTail.count + 8 * 1024 * 1024))
+            try handle.close()
+            try append(Data([0x0A]), to: file)
+            try append(mapping("Inside seed window", "94011"), to: file)
+            if rotated { try Data().write(to: current) }
+
+            let settings = InMemorySettingsStore()
+            let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: current.path,
+                                           settingsStore: settings, callbackQueue: nil)
+            watcher.seedForTesting()
+
+            #expect(watcher.lookupChannelId(forTitle: "Inside seed window") == "94011")
+            #expect(watcher.lookupChannelId(forTitle: "Before seed window") == nil)
+            #expect(settings.load().cachedTitleToChannelId == ["Inside seed window": "94011"])
+            #expect(watcher.activeChannelId == (rotated ? nil : "94010"))
+        }
+    }
+
     @Test("A new file starts at a record boundary even if the old file overflowed", arguments: [false, true])
     func resetsDiscardOnFileChange(replaceInode: Bool) throws {
         try withTempDirectory { dir in

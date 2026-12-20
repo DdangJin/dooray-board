@@ -124,6 +124,7 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             return parsed
         }()
         let cachedTitleToChannelId = (defaults.dictionary(forKey: SettingsKey.cachedTitleToChannelId.rawValue) as? [String: String]) ?? [:]
+        let cachedAmbiguousTitles = Set(defaults.stringArray(forKey: SettingsKey.cachedAmbiguousTitles.rawValue) ?? [])
         let doorayMemberId = defaults.string(forKey: SettingsKey.doorayMemberId.rawValue)
 
         let rawTargetName = defaults.string(forKey: SettingsKey.targetDisplayName.rawValue)
@@ -194,6 +195,7 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             hiddenChannelTitles: hiddenChannelTitles,
             mutedUntilByTitle: mutedUntilByTitle,
             cachedTitleToChannelId: cachedTitleToChannelId,
+            cachedAmbiguousTitles: cachedAmbiguousTitles,
             doorayMemberId: doorayMemberId,
             targetDisplayName: targetDisplayName,
             targetDisplayId: targetDisplayId,
@@ -259,6 +261,9 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         }
         if previous == nil || previous?.cachedTitleToChannelId != snapshot.cachedTitleToChannelId {
             defaults.set(snapshot.cachedTitleToChannelId, forKey: SettingsKey.cachedTitleToChannelId.rawValue)
+        }
+        if previous == nil || previous?.cachedAmbiguousTitles != snapshot.cachedAmbiguousTitles {
+            defaults.set(snapshot.cachedAmbiguousTitles.sorted(), forKey: SettingsKey.cachedAmbiguousTitles.rawValue)
         }
         if previous == nil || previous?.doorayMemberId != snapshot.doorayMemberId {
             writeOptionalString(snapshot.doorayMemberId, forKey: SettingsKey.doorayMemberId.rawValue)

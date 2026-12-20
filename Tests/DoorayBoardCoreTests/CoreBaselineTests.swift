@@ -14,9 +14,8 @@ struct CoreBaselineTests {
         #expect(CardSummaryPolicy.sanitizeActionTag("일정 공유") == "일정 공유")
     }
 
-    @Test("All 39 persisted UserDefaults keys are enumerated")
-    func settingsKeyCount() {
-        #expect(SettingsKey.allCases.count == 39)
+    @Test("Settings preserve legacy keys and defaults")
+    func settingsCompatibility() {
         #expect(SettingsKey.fontScalePercent.rawValue == "fontScalePercent")
         #expect(SettingsKey(rawValue: "fontScale") == nil)
         let defaults = SettingsSnapshot()

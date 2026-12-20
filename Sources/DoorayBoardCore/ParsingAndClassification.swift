@@ -1043,9 +1043,7 @@ public enum ChannelTitleMatcher {
         let shortRawTitle = aIsShorter ? lhsTitle : rhsTitle
         // A complete topic that prefixes a sibling is distinct; require evidence of truncation.
         let isFeedSnippet = (aIsShorter ? feedA : feedB) != nil
-        let isOSCut = shortTopic.count >= minOSTruncatedTopicLength
-            && (shortRawTitle.utf16.count == osTruncatedTitleUTF16Length
-                || stripTenantInfo(from: shortRawTitle).stripped.utf16.count == osTruncatedTitleUTF16Length)
+        let isOSCut = shortTopic.count >= minOSTruncatedTopicLength && isOSTruncatedTitle(shortRawTitle)
         return !shortTopic.isEmpty && (isFeedSnippet || isOSCut) && longTopic.hasPrefix(shortTopic)
     }
 
@@ -1075,6 +1073,12 @@ public enum ChannelTitleMatcher {
 
     private static let osTruncatedTitleUTF16Length = 128
     private static let minOSTruncatedTopicLength = 10
+
+    /// A title at the OS truncation boundary may be either complete or cut.
+    public static func isOSTruncatedTitle(_ title: String) -> Bool {
+        title.utf16.count == osTruncatedTitleUTF16Length
+            || stripTenantInfo(from: title).stripped.utf16.count == osTruncatedTitleUTF16Length
+    }
 
     public static func titlesMatch(_ lhs: String, _ rhs: String) -> Bool {
         if lhs == rhs { return true }
