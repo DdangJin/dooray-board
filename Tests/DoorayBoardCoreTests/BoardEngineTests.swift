@@ -317,6 +317,117 @@ struct BoardEngineTests {
         }
     }
 
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [true, false])
+    func readBetweenSourcesKeepsOlderPhotoRetiredAndNewerReplySnoozed(mode: DisplayMode, explicitCorrelation: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, playSoundOnHighPriority: true))
+        let engine = h.engine
+        let now = h.clock.now()
+        let thread = ThreadIdentity(channelId: "123", parentChannelId: "456", parentRoom: "Example", topic: "Topic")
+        let os = makeNotif(recId: 47, title: "Example | Topic", body: #"Sender: {"type":0,"text":"사진을 보냈습니다."}"#,
+                           deliveredDate: now, channelId: thread.channelId)
+        let photo = DoorayNotification(
+            recId: 0, title: os.title, subtitle: nil, body: "[사진] example.png", sender: "Sender",
+            deliveredDate: now.addingTimeInterval(-0.2), isTest: false, channelId: thread.channelId,
+            attachment: NotificationAttachment(title: "Report", text: nil, titleLink: "https://example.com/report", colorHex: nil),
+            thread: thread, channelLogId: "900", channelSeq: 3
+        )
+        let newer = DoorayNotification(
+            recId: 0, title: os.title, subtitle: nil, body: "확인", sender: "Sender",
+            deliveredDate: now.addingTimeInterval(0.5), isTest: false, channelId: thread.channelId, thread: thread, channelSeq: 4
+        )
+        engine.showBatch([os, newer])
+        let cardID = try #require(mode == .banner ? os.id : engine.snapshot.cards.first?.id)
+        engine.snoozeCard(cardId: cardID, duration: 120)
+        let snooze = try #require(engine.snapshot.snoozedCards.first)
+        let preview = Data([1, 2, 3])
+        #expect(engine.applyAttachment(
+            notificationId: os.id,
+            attachment: NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: preview)
+        ).applied)
+        engine.markThreadRead(channelId: thread.channelId, through: 3)
+        engine.markThreadRead(channelId: thread.channelId, through: 2)
+        #expect(engine.snapshot.snoozedCards.first?.card.messages.contains { $0.id == os.id } == true)
+        #expect(engine.snapshot.dailyHandledCount == 0)
+
+        let mergedEffects = explicitCorrelation ? engine.correlateReply(photo, with: os.id) : engine.show(photo)
+        engine.confirmThreads([thread])
+        engine.reclassifyAll()
+        #expect(presented(mergedEffects).isEmpty && !mergedEffects.contains(.playHighPrioritySound))
+        #expect(engine.snapshot.snoozedCards.first?.wakeAt == snooze.wakeAt)
+        #expect(engine.snapshot.snoozedCards.first?.card.messages.map(\.id) == [newer.id])
+        #expect(engine.snapshot.dailyHandledCount == 1)
+        let history = try #require(engine.snapshot.recentNotifications.first { $0.id == os.id })
+        #expect(history.deliveredDate == os.deliveredDate && history.body == os.body)
+        #expect(history.cleanBody == photo.cleanBody && history.channelSeq == 3 && history.channelLogId == "900")
+        #expect(history.attachment?.previewData == preview && history.attachment?.titleLink == photo.attachment?.titleLink)
+        engine.show(photo)
+        engine.show(os)
+        #expect(engine.snapshot.dailyHandledCount == 1)
+        #expect(engine.snapshot.snoozedCards.first?.card.messages.map(\.id) == [newer.id])
+        #expect(engine.snapshot.cards.isEmpty && engine.bannerNotifications.isEmpty)
+
+        engine.wakeSnoozedCard(cardId: snooze.id)
+        engine.replayNotification(id: os.id)
+        engine.show(photo)
+        let replay = mode == .banner ? engine.bannerNotifications : engine.snapshot.cards.flatMap(\.messages)
+        #expect(Set(replay.map(\.id)) == [os.id, newer.id])
+        #expect(replay.first { $0.id == os.id }?.attachment == history.attachment)
+    }
+
+    @Test(arguments: [true, false])
+    func readBetweenSourcesPreventsLateAttachmentFromRevivingFilteredReply(explicitCorrelation: Bool) {
+        let h = makeHarness(settings: SettingsSnapshot(filterMode: .dmAndMentionOnly, mentionKeywords: ["@담당"]))
+        let engine = h.engine
+        let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
+        let os = makeNotif(recId: 47, title: "Example | Topic", body: "Sender: 사진을 보냈습니다.",
+                           deliveredDate: h.clock.now(), channelId: thread.channelId)
+        let photo = DoorayNotification(
+            recId: 0, title: os.title, subtitle: nil, body: "[사진] example.png", sender: "Sender",
+            deliveredDate: os.deliveredDate, isTest: false, channelId: thread.channelId, thread: thread, channelSeq: 3
+        )
+        #expect(engine.show(os).contains(.requestAttachmentEnrichment(notification: os, channelId: thread.channelId)))
+        engine.markThreadRead(channelId: thread.channelId, through: 3)
+        _ = explicitCorrelation ? engine.correlateReply(photo, with: os.id) : engine.show(photo)
+        let lateMention = NotificationAttachment(title: "@담당 확인", text: nil, titleLink: nil, colorHex: nil)
+        #expect(!engine.applyAttachment(notificationId: os.id, attachment: lateMention).applied)
+        #expect(!engine.applyAttachment(notificationId: photo.id, attachment: lateMention).applied)
+        #expect(engine.snapshot.cards.isEmpty)
+    }
+
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
+    func ambiguousPhotosAndRepeatedTextStaySeparateAcrossSnoozeAndRead(mode: DisplayMode) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
+        let engine = h.engine
+        let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
+        let now = h.clock.now()
+        let os = makeNotif(recId: 47, title: "Example | Topic", body: "Sender: 사진을 보냈습니다.",
+                           deliveredDate: now, channelId: thread.channelId)
+        func reply(_ seq: Int64, _ text: String) -> DoorayNotification {
+            DoorayNotification(recId: 0, title: os.title, subtitle: nil, body: text, sender: "Sender",
+                               deliveredDate: now, isTest: false, channelId: thread.channelId,
+                               thread: thread, channelLogId: String(seq), channelSeq: seq)
+        }
+        let replies = [reply(1, "[사진] first.png"), reply(2, "[사진] second.png"), reply(3, "확인"), reply(4, "확인")]
+        engine.show(os)
+        let cardID = try #require(mode == .banner ? os.id : engine.snapshot.cards.first?.id)
+        engine.snoozeCard(cardId: cardID, duration: 60)
+        engine.showBatch(replies)
+        engine.confirmThreads([thread])
+        engine.show(reply(4, "확인"))
+        engine.markThreadRead(channelId: thread.channelId, through: 3)
+        let visible = mode == .banner ? engine.bannerNotifications : engine.snapshot.cards.flatMap(\.messages)
+        #expect(Set(visible.map(\.id)) == [os.id, replies[3].id])
+        #expect(engine.snapshot.recentNotifications.count == 5)
+        #expect(engine.snapshot.dailyHandledCount == 3)
+        for reply in replies.prefix(2) {
+            let cases = [true, false].map {
+                reply.deliverySelection(in: [os], batch: replies, within: 5, diagnose: $0)
+            }
+            #expect(cases.map(\.index) == [nil, nil])
+            #expect(cases.map(\.reason) == [.ambiguous, .ambiguous])
+        }
+    }
+
     @Test(arguments: [true, false])
     func mergedDeliveryRetainsPreviewAndServerMetadata(osFirst: Bool) throws {
         let h = makeHarness()

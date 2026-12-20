@@ -23,11 +23,25 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
 
+        if seq > threadReadThrough[channelId, default: 0] {
+            threadReadThrough[channelId] = seq
+            threadReadThroughOrder.removeAll { $0 == channelId }
+            threadReadThroughOrder.append(channelId)
+            if threadReadThroughOrder.count > 500 {
+                threadReadThrough.removeValue(forKey: threadReadThroughOrder.removeFirst())
+            }
+        }
         return markReadLocked(reason: "threadRead", preserveOverflow: true) { item in
             guard !item.isTest, (item.thread?.channelId ?? item.channelId) == channelId,
                   let itemSeq = item.channelSeq else { return false }
             return itemSeq <= seq
         }
+    }
+
+    // A receipt can precede the server metadata on an OS delivery. Retire only
+    // the newly resolved copy, not messages the user has already chosen to replay.
+    func retireResolvedThreadReadsLocked(_ ids: Set<UUID>) -> [BoardEffect] {
+        markReadLocked(reason: "threadRead", preserveOverflow: true) { ids.contains($0.id) }
     }
 
     @discardableResult

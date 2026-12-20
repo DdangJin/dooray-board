@@ -203,13 +203,23 @@ extension BoardEngine {
         let identity = matchedID ?? recent.map { _snapshot.recentNotifications[$0].id }
         var matched = false
         var mergedForLog: DoorayNotification?
+        var resolvedReadIDs: Set<UUID> = []
+        func mergeMessage(_ original: DoorayNotification) -> DoorayNotification {
+            let merged = original.mergingDelivery(item)
+            if let thread = merged.thread, let seq = merged.channelSeq, seq > 0,
+               original.channelSeq != seq || (original.thread?.channelId ?? original.channelId) != thread.channelId,
+               let through = threadReadThrough[thread.channelId], seq <= through {
+                resolvedReadIDs.insert(merged.id)
+            }
+            return merged
+        }
         func merge(_ messages: inout [DoorayNotification]) -> Int? {
             let index: Int?
             if let identity { index = messages.firstIndex { $0.id == identity } }
             else { index = item.matchingDeliveryIndex(in: messages, batch: batch) }
             guard let index else { return nil }
             matched = true
-            let merged = messages[index].mergingDelivery(item)
+            let merged = mergeMessage(messages[index])
             messages[index] = merged
             if logger != nil, mergedForLog == nil || (mergedForLog?.channelSeq == nil && merged.channelSeq != nil) {
                 mergedForLog = merged
@@ -217,9 +227,28 @@ extension BoardEngine {
             return index
         }
         if let recent {
-            _snapshot.recentNotifications[recent] = _snapshot.recentNotifications[recent].mergingDelivery(item)
+            _snapshot.recentNotifications[recent] = mergeMessage(_snapshot.recentNotifications[recent])
         }
-        if let index = merge(&bannerNotifications) { effects.append(.updateBanner(bannerNotifications[index])) }
+        if !pendingFilteredForEnrichment.isEmpty, let channel = item.thread?.channelId,
+           let seq = item.channelSeq, seq > 0, let through = threadReadThrough[channel], seq <= through {
+            let pending: DoorayNotification?
+            if let identity {
+                pending = pendingFilteredForEnrichment[identity]
+            } else {
+                let candidates = pendingFilteredOrder.compactMap { pendingFilteredForEnrichment[$0] }
+                pending = item.matchingDeliveryIndex(in: candidates, batch: batch).map { candidates[$0] }
+            }
+            if let pending {
+                let merged = mergeMessage(pending)
+                if resolvedReadIDs.contains(merged.id) {
+                    pendingFilteredForEnrichment[merged.id] = merged
+                    matched = true
+                }
+            }
+        }
+        if let index = merge(&bannerNotifications), !resolvedReadIDs.contains(bannerNotifications[index].id) {
+            effects.append(.updateBanner(bannerNotifications[index]))
+        }
         if matchedID != nil {
             if merge(&pausedArrivals) != nil { updatePausedCatchUpSnapshotLocked() }
         } else if let index = item.matchingDeliveryIndex(in: pausedArrivals, batch: batch) {
@@ -236,7 +265,12 @@ extension BoardEngine {
         }
         for index in _snapshot.cards.indices {
             let before = _snapshot.cards[index]
-            if merge(&_snapshot.cards[index].messages) != nil {
+            if let messageIndex = merge(&_snapshot.cards[index].messages) {
+                if resolvedReadIDs.contains(_snapshot.cards[index].messages[messageIndex].id) {
+                    cancelInFlightSummaryIfNeededLocked(for: before, to: &effects)
+                    _snapshot.cards[index].isSummarizing = false
+                    break
+                }
                 if CardSummaryPolicy.fingerprint(for: before) != CardSummaryPolicy.fingerprint(for: _snapshot.cards[index]) {
                     cancelInFlightSummaryIfNeededLocked(for: before, to: &effects)
                     _snapshot.cards[index].isSummarizing = false
@@ -256,6 +290,9 @@ extension BoardEngine {
             )
         } else if matchedID != nil, let recent {
             logDecisionLocked("app", "deliveryHistoryMerged", item: _snapshot.recentNotifications[recent], reason: "explicitCorrelation")
+        }
+        if !resolvedReadIDs.isEmpty {
+            effects += retireResolvedThreadReadsLocked(resolvedReadIDs)
         }
         if matched { return true }
         guard let recent else { return false }
