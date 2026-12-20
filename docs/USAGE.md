@@ -346,6 +346,9 @@ grep -F '[memory]' ~/Library/Logs/dooray-board.log | tail -20
 
 ## 7. 완전 제거
 
+설치와 제거 스크립트는 `launchagent-common.sh`와 같은 디렉터리에서 사용합니다.
+앱이 종료되지 않으면 등록이나 삭제를 중단합니다. 다른 설치본과 단일 실행 잠금 파일은 지우지 않습니다.
+
 ```bash
 ./uninstall.sh
 # 선택: 저장된 설정과 로그 파일까지 모두 삭제

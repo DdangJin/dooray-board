@@ -6,19 +6,18 @@ if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
     exit 1
 fi
 
-LABEL="io.github.ddangjin.dooray-board"
-PLIST_PATH="$HOME/Library/LaunchAgents/${LABEL}.plist"
-APP_BIN="/Applications/DoorayBoard.app/Contents/MacOS/DoorayBoard"
-UID_NUM="$(id -u)"
+source "$(dirname "$0")/launchagent-common.sh"
 
-if [[ ! -x "$APP_BIN" ]]; then
+if [[ ! -f "$APP_BIN" || ! -x "$APP_BIN" ]]; then
     echo "Error: $APP_BIN not found or not executable. Run build.sh first." >&2
     exit 1
 fi
 
 mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 
-cat > "$PLIST_PATH" <<EOF
+staged=$(mktemp "$PLIST_PATH.XXXXXX")
+trap 'rm -f "$staged"' EXIT
+cat > "$staged" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -43,33 +42,16 @@ cat > "$PLIST_PATH" <<EOF
 </plist>
 EOF
 
-launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
-pkill -u "$UID_NUM" -x DoorayBoard 2>/dev/null || true
-for _ in {1..10}; do
-    pgrep -u "$UID_NUM" -x DoorayBoard >/dev/null || break
-    sleep 0.2
-done
-if pgrep -u "$UID_NUM" -x DoorayBoard >/dev/null; then
-    pkill -KILL -u "$UID_NUM" -x DoorayBoard 2>/dev/null || true
-    for _ in {1..5}; do
-        pgrep -u "$UID_NUM" -x DoorayBoard >/dev/null || break
-        sleep 0.2
-    done
-fi
-
-launchctl enable "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
-
-BOOTSTRAPPED=0
+plutil -lint "$staged" >/dev/null
+stop_dooray_board
+mv -h "$staged" "$PLIST_PATH"
+launchctl enable "$SERVICE"
 for attempt in 1 2 3; do
-    if launchctl bootstrap "gui/${UID_NUM}" "$PLIST_PATH" 2>/dev/null; then
-        BOOTSTRAPPED=1
-        break
+    if launchctl bootstrap "$DOMAIN" "$PLIST_PATH"; then
+        echo "Installed and started LaunchAgent: $PLIST_PATH"
+        exit 0
     fi
     sleep 0.5
 done
-if [[ "$BOOTSTRAPPED" -ne 1 ]]; then
-    launchctl bootstrap "gui/${UID_NUM}" "$PLIST_PATH" 2>/dev/null \
-        || launchctl kickstart -k "gui/${UID_NUM}/${LABEL}"
-fi
-
-echo "Installed and started LaunchAgent: $PLIST_PATH"
+echo "Error: Could not register $SERVICE." >&2
+exit 1

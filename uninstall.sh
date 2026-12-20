@@ -6,31 +6,12 @@ if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
     exit 1
 fi
 
-LABEL="io.github.ddangjin.dooray-board"
-PLIST_PATH="$HOME/Library/LaunchAgents/${LABEL}.plist"
-APP_DIR="/Applications/DoorayBoard.app"
-UID_NUM="$(id -u)"
+source "$(dirname "$0")/launchagent-common.sh"
+stop_dooray_board
+rm -f "$PLIST_PATH"
+rm -rf "$APP_DIR"
 
-echo "Stopping DoorayBoard LaunchAgent..."
-launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
-pkill -u "$UID_NUM" -x DoorayBoard 2>/dev/null || true
-for _ in {1..10}; do
-    pgrep -u "$UID_NUM" -x DoorayBoard >/dev/null || break
-    sleep 0.2
-done
-if pgrep -u "$UID_NUM" -x DoorayBoard >/dev/null; then
-    pkill -KILL -u "$UID_NUM" -x DoorayBoard 2>/dev/null || true
-    for _ in {1..5}; do
-        pgrep -u "$UID_NUM" -x DoorayBoard >/dev/null || break
-        sleep 0.2
-    done
-fi
-
-rm -f "$PLIST_PATH" "/tmp/dooray-board-${UID_NUM}.lock"
-rm -f "/tmp/dooray-board.lock" 2>/dev/null || true
-rm -rf "$APP_DIR" /Applications/.DoorayBoard.app.new.* /Applications/.DoorayBoard.app.old.*
-
-echo "Removed LaunchAgent plist, lock file, and $APP_DIR."
+echo "Removed LaunchAgent plist and $APP_DIR."
 echo ""
 echo "Optional cleanup commands:"
 echo "  defaults delete ${LABEL} 2>/dev/null || true"
