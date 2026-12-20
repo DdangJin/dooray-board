@@ -224,6 +224,7 @@ struct ThreadAndAdapterResilienceTests {
             bypassLogCache: Bool,
             completion: @escaping @Sendable (DoorayChannelLogsPage?) -> Void
         ) {
+            requestedLogChannels.append(channelId)
             let deferred = lock.withLock {
                 guard holdPages else { return false }
                 pages.append((channelId, limit, completion))
@@ -234,6 +235,7 @@ struct ThreadAndAdapterResilienceTests {
             }
         }
 
+        let requestedLogChannels = LockedArray<String>()
         let requestedChannels = LockedArray<[String]>()
         func fetchThreadChannels(channelIds: [String], completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void) {
             requestedChannels.append(channelIds)
@@ -836,6 +838,32 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.emitted.elements.compactMap(\.channelId) == ["9101", "9102"])
     }
 
+    @Test("Disconnected recovery from partial startup detail only delivers post-start replies")
+    func disconnectedPartialStartupDetails() throws {
+        let h = WatcherHarness()
+        defer { h.watcher.stop() }
+        let startedAt = h.clock.now()
+        let earlier = startedAt.addingTimeInterval(-10)
+        let seeded = threadWatcherSnapshot("9101", seq: 1, readSeq: 0, at: earlier, entries: [h.entry(1, at: earlier)])
+        h.fetcher.setThreadSnapshot(.init(threads: seeded.threads, failedChannelIds: ["9102"]))
+        h.watcher.seedThreadCandidates(["9101", "9102"])
+        h.start()
+        try #require(h.fetcher.requestedChannels.elements == [["9101", "9102"]])
+        try #require(h.emitted.isEmpty)
+
+        h.clock.advance(by: 1)
+        let recovered = threadWatcherSnapshot("9102", seq: 3, readSeq: 0, at: h.clock.now(), entries: [
+            h.entry(1, channel: "9102", at: earlier), h.entry(2, channel: "9102", at: startedAt),
+            h.entry(3, channel: "9102"),
+        ])
+        h.fetcher.setThreadSnapshot(.init(threads: seeded.threads + recovered.threads))
+        h.poll()
+        try #require(h.fetcher.requestedChannels.elements == [["9101", "9102"], ["9101", "9102"]])
+        h.poll()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [3])
+        #expect(h.reads.isEmpty && h.partialReads.isEmpty)
+    }
+
     @Test("Reconnection reconciles known threads; sleeping and stopped sockets cannot deliver stale events")
     func socketResume() throws {
         let stream = Events()
@@ -866,6 +894,96 @@ struct ThreadAndAdapterResilienceTests {
         stream.send(.changed(channelId: "9999"))
         h.watcher.flushForTesting()
         #expect(!h.fetcher.requestedChannels.elements.flatMap { $0 }.contains { ["1234", "9999"].contains($0) })
+    }
+
+    @Test("Changing the authenticated member rejects a held detail and discards prior read state")
+    func accountReconnectRejectsPreviousMemberRead() throws {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        let channel = "9101"
+        func snapshot(viewer: String, seq: Int64, read: Int64, entries: [DoorayChannelLogEntry] = []) -> DoorayThreadChannelsSnapshot {
+            threadWatcherSnapshot(channel, seq: seq, readSeq: read, at: h.clock.now(), entries: entries, viewerId: viewer)
+        }
+
+        h.fetcher.setThreadSnapshot(.init(threads: []))
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.fetcher.setThreadSnapshot(snapshot(viewer: "42", seq: 4, read: 4))
+        stream.send(.changed(channelId: channel))
+        h.watcher.flushForTesting()
+        try #require(h.fetcher.requestedChannels.elements.last == [channel])
+        h.watcher.recordChannelRead(channelId: channel, at: h.clock.now())
+        h.watcher.recordAllRead(before: h.clock.now())
+        h.watcher.flushForTesting()
+        let initialReads = h.reads.elements
+        let initialPartialReads = h.partialReads.elements
+
+        h.fetcher.deferFeed(true)
+        h.fetcher.setThreadSnapshot(snapshot(viewer: "42", seq: 7, read: 7))
+        let requestsBefore = h.fetcher.feedPollCount()
+        stream.send(.changed(channelId: channel, seq: 7))
+        h.watcher.flushForTesting()
+        try #require(h.fetcher.feedPollCount() == requestsBefore + 1)
+
+        stream.send(.disconnected)
+        stream.send(.connected(memberId: "43"))
+        h.watcher.flushForTesting()
+        h.fetcher.resolveFeed()
+        h.watcher.flushForTesting()
+
+        #expect(h.reads.elements == initialReads)
+        #expect(h.partialReads.elements == initialPartialReads)
+        try #require(h.fetcher.feedPollCount() == requestsBefore + 2)
+        h.fetcher.deferFeed(false)
+        let unread: [Int64] = Array(2...6)
+        h.fetcher.setThreadSnapshot(snapshot(
+            viewer: "43", seq: 6, read: 1, entries: unread.map { h.entry($0) }
+        ))
+        h.fetcher.resolveFeed()
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == unread)
+        #expect(h.fetcher.requestedLogChannels.isEmpty)
+    }
+
+    @Test("Rediscovered partial read retires the prior sequenced reply but leaves it available for replay")
+    func rediscoveredReadPrefix() throws {
+        let h = WatcherHarness()
+        defer { h.watcher.stop() }
+        let replayBoard = BoardEngine(
+            clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(), scheduler: FakeScheduler(clock: h.clock)
+        )
+        h.watcher.onNotifications = { items in
+            h.emitted.append(contentsOf: items)
+            replayBoard.showBatch(items)
+        }
+        h.watcher.onThreadReadThrough = { id, seq in
+            h.partialReads.append(seq)
+            replayBoard.markThreadRead(channelId: id, through: seq)
+        }
+
+        h.setFeed(4, read: 4)
+        h.start()
+        h.setFeed(5, read: 4, entries: [h.entry(5)])
+        h.poll()
+        let prior = try #require(h.emitted.elements.first)
+        try #require(prior.channelSeq == 5)
+        h.clock.advance(by: 14405)
+        h.watcher.purgeCachesOnMemoryPressure(critical: false)
+        h.watcher.flushForTesting()
+        try #require(h.watcher.trackedThreadCountForTesting == 0)
+        try #require(replayBoard.snapshot.cards.flatMap(\.messages).map(\.id) == [prior.id])
+
+        h.setFeed(6, read: 5, entries: [h.entry(6)])
+        h.watcher.seedThreadCandidates(["9101"])
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [5, 6])
+        #expect(h.partialReads.elements == [5])
+        #expect(h.reads.isEmpty)
+        #expect(replayBoard.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq) == [6])
+        replayBoard.replayNotification(id: prior.id)
+        h.poll()
+        #expect(replayBoard.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq).sorted() == [5, 6])
     }
 
     @Test("Partial remote read preserves new unread replies and rechecks after author lookup")
@@ -1284,6 +1402,43 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.logger.messages.filter { $0.contains("event=gap ") }.count == 1)
     }
 
+    @Test("Replayed socket frames and overview reads respect gap backoff but new replies do not wait")
+    func duplicateSocketFrameRespectsLiveGapBackoff() throws {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        h.setFeed(1, read: 1)
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+
+        func receive(_ seq: Int64) {
+            stream.send(.changed(channelId: "9101", seq: seq))
+            h.watcher.flushForTesting()
+        }
+
+        h.setFeed(3, read: 1, entries: [h.entry(3)])
+        h.fetcher.setPage(.init(entries: [h.entry(3)], hasPrev: false), for: "9101")
+        receive(3)
+        try #require(h.fetcher.requestedLogChannels.elements == ["9101"])
+        try #require(h.emitted.elements.compactMap(\.channelSeq) == [3])
+
+        h.scheduler.advance(by: 1, drain: h.watcher.flushForTesting)
+        receive(3)
+        #expect(h.fetcher.requestedLogChannels.elements == ["9101"])
+        h.poll()
+        #expect(h.fetcher.requestedLogChannels.elements == ["9101"])
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [3])
+
+        let beforeNew = h.fetcher.requestedLogChannels.elements.count
+        h.setFeed(4, read: 1, entries: [h.entry(4)])
+        h.fetcher.setPage(.init(entries: [h.entry(2), h.entry(3), h.entry(4)], hasPrev: false), for: "9101")
+        receive(4)
+        #expect(Array(h.fetcher.requestedLogChannels.elements.dropFirst(beforeNew)) == ["9101"])
+        #expect(h.emitted.elements.compactMap(\.channelSeq).sorted() == [2, 3, 4])
+        #expect(h.reads.isEmpty && h.partialReads.isEmpty)
+    }
+
     @Test("Repeated detail failures report once per outage and reconcile immediately on reconnect")
     func failedDetailRecovery() {
         let stream = Events()
@@ -1400,12 +1555,18 @@ struct ThreadAndAdapterResilienceTests {
 
         h.fetcher.resolvePage(nil, for: "9101")
         h.watcher.flushForTesting()
-        #expect(h.fetcher.pendingPages().isEmpty)
         h.poll()
+        #expect(h.fetcher.pendingPages().isEmpty)
+        h.clock.advance(by: 60)
+        h.poll()
+        #expect(h.fetcher.pendingPages().map(\.0) == ["9101"])
         h.fetcher.resolvePage(DoorayChannelLogsPage(entries: [], hasPrev: true), for: "9101")
         h.watcher.flushForTesting()
-        #expect(h.fetcher.pendingPages().isEmpty)
         h.poll()
+        #expect(h.fetcher.pendingPages().isEmpty)
+        h.clock.advance(by: 120)
+        h.poll()
+        #expect(h.fetcher.pendingPages().map(\.0) == ["9101"])
         h.fetcher.resolvePage(DoorayChannelLogsPage(entries: [h.entry(8), h.entry(7), h.entry(9)], hasPrev: false), for: "9101")
         h.watcher.flushForTesting()
         h.poll()
@@ -1443,6 +1604,7 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.emitted.elements.filter { $0.channelId == sixth }.compactMap(\.channelSeq) == [120])
 
         let readChannel = try #require(remaining.first(where: { $0.0 != sixth })?.0)
+        h.clock.advance(by: 60)
         h.fetcher.setThreadSnapshot(DoorayThreadChannelsSnapshot(threads: channels.flatMap {
             threadWatcherSnapshot($0, seq: 120, readSeq: $0 == readChannel ? 119 : 5, at: h.clock.now()).threads
         }))

@@ -28,7 +28,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         var viewerId: String?
         var needsReadConfirmation = false
         var processedAhead: Set<Int64> = []
-        var gapRetry: (firstMissing: Int64, delay: TimeInterval, due: Date)?
+        var gapRetry: (firstMissing: Int64, through: Int64, delay: TimeInterval, due: Date)?
         var minimumSentAt: Date?
         var lastActivityAt: Date
 
@@ -41,6 +41,12 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 topic: DoorayThreadReplyWatcher.threadTopic(rawThreadTitle, rootMessageText: rootMessageText)
                     ?? (parent == nil ? "새 답글" : "글타래")
             )
+        }
+
+        func canFillGap(at now: Date) -> Bool {
+            guard lastSeenSeq < targetSeq else { return false }
+            guard let gapRetry else { return true }
+            return targetSeq > gapRetry.through || now >= gapRetry.due
         }
 
         mutating func advanceCursor() {
@@ -56,6 +62,11 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 minimumSentAt = nil
             }
         }
+    }
+
+    private struct DetailRetry {
+        let failedAt: Date
+        let isStartup: Bool
     }
 
     private struct PendingReplyCandidate: Sendable {
@@ -74,7 +85,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private var pendingDetails: Set<String> = []
     private var fetchingDetails: Set<String> = []
     private var unfollowedDuringFetch: Set<String> = []
-    private var retryDetails: [String: Date] = [:]
+    private var retryDetails: [String: DetailRetry] = [:]
     private var pendingReads: [String: (seq: Int64, observedAt: Date)] = [:]
     private let maxPendingReads = 200
     private var expectedSequences: [String: Int64] = [:]
@@ -249,6 +260,11 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         isRunning = false
         updateSocketLocked()
         authenticatedMemberId = nil
+        feedBaselined = false
+        resetAccountStateLocked()
+    }
+
+    private func resetAccountStateLocked() {
         pendingDetails.removeAll()
         fetchingDetails.removeAll()
         unfollowedDuringFetch.removeAll()
@@ -265,7 +281,6 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         pendingOverviewRead = false
         stateLock.withLock { generation &+= 1 }
         feedInFlight = false
-        feedBaselined = false
         lastFeedFailureAt = .distantPast
         lastFeedPollAt = .distantPast
         lastPollAt = .distantPast
@@ -348,15 +363,25 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private func handleSocketEventLocked(_ event: ThreadSocketEvent) {
         switch event {
         case .connected(let memberId):
-            socketConnected = true
-            if authenticatedMemberId != memberId { pendingReads.removeAll() }
+            let changedMember = authenticatedMemberId.map { $0 != memberId } ?? feedThreads.values.contains {
+                $0.viewerId.map { $0 != memberId } ?? false
+            }
+            if changedMember {
+                // Carry only IDs into the new member's reconciliation, never read or delivery state.
+                let candidates = pendingDetails.union(fetchingDetails).union(retryDetails.keys).union(feedThreads.keys)
+                resetAccountStateLocked()
+                stateLock.withLock { _recentNotifications.removeAll() }
+                pendingDetails = candidates
+            }
             authenticatedMemberId = memberId
+            socketConnected = true
             // A reconnect does not guarantee replay. Reconcile known IDs, never open the overview.
             if feedInFlight {
                 resumeFeedAfterRequest = true
             } else if !feedThreads.isEmpty || !retryDetails.isEmpty || !pendingDetails.isEmpty {
                 pollThreadFeedLocked(respectCooldown: false)
             }
+            if changedMember { scheduleSafetyTimerLocked() }
         case .disconnected:
             socketConnected = false
         case .changed(let id, let seq):
@@ -596,7 +621,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                     self.pruneThreadsLocked(now: now, keepActiveId: self.activeChannelIdProvider())
                     self.pendingDetails.formUnion(self.retryDetails.keys)
                     for (id, thread) in self.feedThreads where thread.needsReadConfirmation ||
-                        (thread.lastSeenSeq < thread.targetSeq && (thread.gapRetry?.due ?? .distantPast) <= now) {
+                        thread.canFillGap(at: now) {
                         self.enqueueDetailLocked(id)
                     }
                     self.refreshPendingLocked()
@@ -643,7 +668,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             trackedThreads[cid] != nil || cid == keepActiveId || thread.lastActivityAt >= ttlCutoff
         }
         listedThreadIds.formIntersection(feedThreads.keys)
-        for (id, failedAt) in retryDetails where failedAt < ttlCutoff {
+        for (id, retry) in retryDetails where retry.failedAt < ttlCutoff {
             retryDetails[id] = nil
             expectedSequences[id] = nil
         }
@@ -703,6 +728,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             }
         }
         let readOnlyRequest = readSyncOnly
+        let startupRequest = !feedBaselined && !readSyncOnly && !targeted
         var ids = pendingDetails
         if !targeted {
             ids.formUnion(retryDetails.keys)
@@ -723,20 +749,31 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 self.feedInFlight = false
                 let attempted = self.fetchingDetails
                 self.fetchingDetails.removeAll(keepingCapacity: true)
+                var snapshot = snapshot
+                if let memberId = self.authenticatedMemberId, let received = snapshot {
+                    let mismatched = Set(received.threads.lazy.filter {
+                        $0.viewerId.map { $0 != memberId } ?? false
+                    }.map(\.channelId))
+                    if !mismatched.isEmpty {
+                        snapshot = .init(threads: received.threads.filter { !mismatched.contains($0.channelId) },
+                                         failedChannelIds: received.failedChannelIds.union(mismatched))
+                    }
+                }
                 let failed = snapshot?.failedChannelIds ?? attempted
+                var recoveredStartupIds: Set<String> = []
                 for id in attempted {
                     if failed.contains(id) {
                         if self.retryDetails[id] == nil {
-                            self.retryDetails[id] = self.clock.now()
+                            self.retryDetails[id] = DetailRetry(failedAt: self.clock.now(), isStartup: startupRequest)
                             self.logger?.log("thread-watcher", "detailFailed", level: .warning, fields: ["threadId": .id(id)])
                         }
-                    } else {
-                        self.retryDetails[id] = nil
+                    } else if self.retryDetails.removeValue(forKey: id)?.isStartup == true {
+                        recoveredStartupIds.insert(id)
                     }
                 }
                 let readOnly = readOnlyRequest || self.isLowPowerMode || self.isDisplaySleeping
                 self.handleThreadChannelsSnapshotLocked(
-                    snapshot, requestedAt: now, readSyncOnly: readOnly, targeted: targeted, scheduled: respectCooldown
+                    snapshot, requestedAt: now, readSyncOnly: readOnly, targeted: targeted, recoveredStartupIds: recoveredStartupIds
                 )
                 self.unfollowedDuringFetch.removeAll(keepingCapacity: true)
                 for id in attempted where self.feedThreads[id] == nil && !self.pendingDetails.contains(id) && self.retryDetails[id] == nil {
@@ -749,7 +786,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     }
 
     private func handleThreadChannelsSnapshotLocked(
-        _ snapshot: DoorayThreadChannelsSnapshot?, requestedAt: Date, readSyncOnly: Bool, targeted: Bool, scheduled: Bool
+        _ snapshot: DoorayThreadChannelsSnapshot?, requestedAt: Date, readSyncOnly: Bool, targeted: Bool,
+        recoveredStartupIds: Set<String>
     ) {
         let now = clock.now()
         guard let snapshot else {
@@ -780,14 +818,15 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             // The local log seed can arrive after the initial empty detail batch.
             let historical = targeted && summary.updatedAt < startedAt && expectedSequences[id] == nil
                 && !summary.recentEntries.contains { $0.sentAt >= startedAt }
-            // An initial response can contain replies posted while startup was waiting for detail.
-            let liveAtBaseline = baseline && (expectedSequences[id] != nil || summary.updatedAt > startedAt
+            // A partial startup batch may finish later, but its IDs still have the startup boundary.
+            let startup = baseline || recoveredStartupIds.contains(id)
+            let liveAtBaseline = startup && (expectedSequences[id] != nil || summary.updatedAt > startedAt
                 || summary.recentEntries.contains { $0.channelId == id && $0.sentAt > startedAt })
-            let seed = previous == nil && ((baseline && !liveAtBaseline) || historical)
+            let seed = previous == nil && (startup ? !liveAtBaseline : historical)
             var thread = previous ?? TrackedFeedThread(
                 channelId: id, lastSeenSeq: seed ? max(summary.seq, summary.readSeq) : summary.readSeq,
                 lastReadSeq: summary.readSeq, targetSeq: summary.seq,
-                minimumSentAt: seed ? nil : (baseline ? firstLiveDate :
+                minimumSentAt: seed ? nil : (startup ? firstLiveDate :
                     (readSyncOnly || targeted ? startedAt : startedAt.addingTimeInterval(-15))),
                 lastActivityAt: now
             )
@@ -831,17 +870,16 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             let reconcileFirstRead = previous == nil && fullyRead && readSeq > 0 && recentOSNotifications.contains {
                 $0.deliveredDate <= requestedAt && ($0.channelId.map { $0 == id } ?? ChannelTitleMatcher.titlesMatch($0.title, title))
             }
-            if advanced || (fullyRead && (awaiting || reconcileFirstRead)) {
+            // A newly tracked thread may still have sequenced replies on the board after TTL expiry.
+            let reconcileFirstPrefix = previous == nil && !seed && !fullyRead && readSeq > 0
+            if advanced || reconcileFirstPrefix || (fullyRead && (awaiting || reconcileFirstRead)) {
                 readEvents.append((id, thread.lastReadSeq, fullyRead ? title : nil))
             }
             thread.advanceCursor()
 
             if !readSyncOnly && !baselineIds.contains(id) {
                 replies.append(contentsOf: collectRepliesLocked(summary.recentEntries, for: &thread, through: summary.seq, fromFeed: true))
-                let retryDue = (thread.gapRetry?.due ?? .distantPast) <= now
-                if thread.lastSeenSeq < thread.targetSeq,
-                   !scheduled || retryDue || thread.targetSeq != previous?.targetSeq,
-                   !logRequestsInFlight.contains(id), !gapQueue.contains(id) {
+                if thread.canFillGap(at: now), !logRequestsInFlight.contains(id), !gapQueue.contains(id) {
                     gapQueue.append(id)
                 }
             }
@@ -927,7 +965,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             if !gapQueue.isEmpty {
                 id = gapQueue.removeFirst()
                 guard let thread = feedThreads[id], listedThreadIds.contains(id),
-                      thread.lastSeenSeq < thread.targetSeq else { continue }
+                      thread.canFillGap(at: clock.now()) else { continue }
                 through = thread.targetSeq
             } else if !visitedQueue.isEmpty {
                 id = visitedQueue.removeFirst()
@@ -964,6 +1002,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         let replies = collectRepliesLocked(page?.entries ?? [], for: &thread, through: upper, fromFeed: true)
         recordGap(&thread, through: upper)
         feedThreads[channelId] = thread
+        if thread.targetSeq > upper, thread.canFillGap(at: clock.now()), !gapQueue.contains(channelId) {
+            gapQueue.append(channelId)
+        }
         resolveAndEmitRepliesLocked(replies)
     }
 
@@ -972,7 +1013,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         let first = thread.lastSeenSeq + 1
         let previous = thread.gapRetry
         let delay = min(900, (previous?.delay ?? 30) * 2)
-        thread.gapRetry = (first, delay, clock.now().addingTimeInterval(delay))
+        thread.gapRetry = (first, upper, delay, clock.now().addingTimeInterval(delay))
         guard previous == nil, let logger else { return }
         let known = thread.processedAhead.lazy.filter { $0 <= upper }.count
         logger.log("thread-watcher", "gap", level: .warning, fields: [
