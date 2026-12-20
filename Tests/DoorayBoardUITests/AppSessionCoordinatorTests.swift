@@ -1261,6 +1261,44 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertFalse(h.overlay.activeBannerPanelsForTesting.contains { $0 === panel })
     }
 
+    func testRevertedBoardSummaryIgnoresCancelledAttemptWithSameInput() async throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .dedicatedBoard, enableOnDeviceSummary: true))
+        defer { h.overlay.stop() }
+        h.summarizer.deferred = true
+        let approval = NotificationAttachment(title: nil, text: "승인 요청", titleLink: nil, colorHex: nil)
+        let cancellation = NotificationAttachment(title: nil, text: "취소 요청", titleLink: nil, colorHex: nil)
+        let notification = DoorayNotification(
+            recId: 301, title: "개발팀", subtitle: nil, body: String(repeating: "배포 여부를 검토합니다. ", count: 10),
+            sender: "참여자 A", priority: .group, deliveredDate: h.clock.now(), isTest: false,
+            channelId: "50", attachment: approval
+        )
+        h.coordinator.handleWatcherEvent(.notifications([notification]))
+        for attachment in [cancellation, approval] {
+            h.coordinator.applyEffects(h.engine.applyAttachment(notificationId: notification.id, attachment: attachment).effects)
+        }
+
+        let original = try XCTUnwrap(h.summarizer.replies.first)
+        let revised = try XCTUnwrap(h.summarizer.replies.dropFirst().first)
+        let reverted = try XCTUnwrap(h.summarizer.replies.dropFirst(2).first)
+        let id = try XCTUnwrap(h.engine.snapshot.cards.first?.id)
+        XCTAssertEqual(h.summarizer.calls.map(\.cardId), [id, id, id])
+        XCTAssertEqual(h.summarizer.cancelled, [id, id])
+        XCTAssertEqual(h.summarizer.calls.first?.fingerprint, h.summarizer.calls.last?.fingerprint)
+
+        original(.transientSkip)
+        revised(.success(CardSummaryResult(text: "취소 요청")))
+        await drainSummaryCallbacks()
+        XCTAssertEqual(h.engine.snapshot.cards.first?.isSummarizing, true)
+        XCTAssertNil(h.engine.snapshot.cards.first?.summaryText)
+
+        h.coordinator.applyEffects(h.engine.refreshSummariesForSettingsChange())
+        XCTAssertEqual(h.summarizer.calls.count, 3)
+        reverted(.success(CardSummaryResult(text: "승인 요청")))
+        await drainSummaryCallbacks()
+        XCTAssertEqual(h.engine.snapshot.cards.first?.isSummarizing, false)
+        XCTAssertEqual(h.engine.snapshot.cards.first?.summaryText, "승인 요청")
+    }
+
     func testOnDeviceSummaryCoordinatorAndCardStripWiring() throws {
         let baseNow = Date(timeIntervalSince1970: 1_796_173_200)
         let h = makeHarness(

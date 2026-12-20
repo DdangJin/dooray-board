@@ -35,6 +35,7 @@ public final class AppSessionCoordinator {
     private var updateCheckWaiters: [@MainActor (AppUpdateStatus) -> Void] = []
     private var updateCheckIsUserInitiated = false
     private var lastFocusActiveLogState: Bool = false
+    private var boardSummaryRequests: [UUID: UUID] = [:]
 
     public init(
         settingsStore: any SettingsStorePort,
@@ -297,8 +298,7 @@ public final class AppSessionCoordinator {
     public func applyEffects(_ effects: [BoardEffect]) {
         guard !effects.isEmpty else { return }
         overlayCoordinator.apply(effects)
-        var summaryRequestsToMark: [(cardId: UUID, fingerprint: String)] = []
-        var queuedSummaries: [(card: ChannelCard, fingerprint: String)] = []
+        var queuedSummaries: [(card: ChannelCard, fingerprint: String, token: UUID)] = []
         let summarizerAvailable = (summarizer?.isAvailable == true) && !(summarizer?.isThrottled ?? false)
         var didChangeBoardOrBanners = false
 
@@ -317,12 +317,15 @@ public final class AppSessionCoordinator {
                 }
             case .requestCardSummary(let card, let fingerprint):
                 if summarizerAvailable {
-                    summaryRequestsToMark.append((cardId: card.id, fingerprint: fingerprint))
-                    queuedSummaries.append((card: card, fingerprint: fingerprint))
+                    let token = UUID()
+                    boardSummaryRequests[card.id] = token
+                    queuedSummaries.append((card: card, fingerprint: fingerprint, token: token))
                 } else {
+                    boardSummaryRequests.removeValue(forKey: card.id)
                     applyEffects(engine.applyCardSummary(cardId: card.id, fingerprint: fingerprint, summary: nil, isTransientFailure: true))
                 }
             case .cancelCardSummary(let cardId):
+                boardSummaryRequests.removeValue(forKey: cardId)
                 summarizer?.cancelSummary(forCardId: cardId)
             case .notifyActiveCountChanged, .notifyPromotedToMention:
                 onStatusIconNeedsUpdate?()
@@ -336,13 +339,19 @@ public final class AppSessionCoordinator {
             onMaintenanceScheduleNeedsUpdate?()
         }
 
-        if let summarizer, summarizerAvailable, !queuedSummaries.isEmpty {
-            applyEffects(engine.markCardsSummarizing(summaryRequestsToMark))
-            for item in queuedSummaries {
-                summarizer.summarizeWithOutcome(card: item.card, fingerprint: item.fingerprint) { [weak self] cardId, fp, outcome in
+        if let summarizer, !queuedSummaries.isEmpty {
+            let current = queuedSummaries.compactMap { request -> (cardId: UUID, fingerprint: String)? in
+                guard boardSummaryRequests[request.card.id] == request.token else { return nil }
+                return (cardId: request.card.id, fingerprint: request.fingerprint)
+            }
+            applyEffects(engine.markCardsSummarizing(current))
+            for item in queuedSummaries where boardSummaryRequests[item.card.id] == item.token {
+                summarizer.summarizeWithOutcome(card: item.card, fingerprint: item.fingerprint) { [weak self, token = item.token] cardId, fp, outcome in
                     DispatchQueue.main.async { [weak self] in
                         MainActor.assumeIsolated {
-                            guard let self else { return }
+                            // The same input can recur after a cancellation; only its current submission can finish it.
+                            guard let self, self.boardSummaryRequests[cardId] == token else { return }
+                            self.boardSummaryRequests.removeValue(forKey: cardId)
                             let summaryEffects: [BoardEffect]
                             switch outcome {
                             case .success(let res):
