@@ -65,6 +65,7 @@ public struct BoardSnapshot: Equatable, Sendable {
         cards.contains { card in
             card.messages.contains { msg in
                 msg.hasSameLocalDelivery(as: notification)
+                    || msg.foldedReceipts.contains { $0.id == notification.id }
             }
         }
     }

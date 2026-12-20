@@ -331,13 +331,13 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 if !(item.isThread && item.channelSeq != nil), let readSyncWatcher,
                    readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate) {
                     if recordInRecentHistory {
-                        recordRecentNotificationLocked(item, batch: notifications, insertAtFront: true)
+                        recordRecentNotificationLocked(item, batch: notifications)
                     }
                     logDecisionLocked("app", "filtered", item: item, reason: "alreadyRead")
                     continue
                 }
                 if recordInRecentHistory {
-                    recordRecentNotificationLocked(item, batch: notifications, insertAtFront: true)
+                    recordRecentNotificationLocked(item, batch: notifications)
                     if !pausedArrivals.contains(where: { $0.id == item.id }) {
                         pausedArrivals.append(item)
                         if pausedArrivals.count > maxPausedArrivals {
@@ -425,7 +425,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 if !(item.isThread && item.channelSeq != nil), let readSyncWatcher,
                    readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate) {
                     if recordInRecentHistory {
-                        recordRecentNotificationLocked(item, batch: notifications, insertAtFront: true)
+                        recordRecentNotificationLocked(item, batch: notifications)
                     }
                     logDecisionLocked("board", "filtered", item: item, reason: "alreadyRead")
                     continue
@@ -433,14 +433,17 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             }
 
             if recordInRecentHistory {
-                recordRecentNotificationLocked(item, batch: notifications, insertAtFront: true)
+                recordRecentNotificationLocked(item, batch: notifications)
             }
 
             if wakeMatchingSnoozedCardIfNeededLocked(item, to: &effects) {
                 wokeSnoozed = true
             }
 
-            let (cardId, _, wasCoalesced) = upsertBoardNotificationLocked(item, batch: notifications, rule: settings.mentionRule, isVIP: isVIP, effects: &effects)
+            let (cardId, _, wasCoalesced) = upsertBoardNotificationLocked(
+                item, batch: notifications, rule: settings.mentionRule, isVIP: isVIP,
+                replaying: origin == .replay, effects: &effects
+            )
             logger?.log("board", "accepted", fields: item.logFields.merging(["coalesced": .bool(wasCoalesced)], uniquingKeysWith: { _, value in value }))
             acceptedCount += 1
             lastTargetCardId = cardId
@@ -564,7 +567,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 if !(item.isThread && item.channelSeq != nil), let readSyncWatcher,
                    readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate) {
                     if recordInRecentHistory {
-                        recordRecentNotificationLocked(item, batch: notifications, insertAtFront: true)
+                        recordRecentNotificationLocked(item, batch: notifications)
                     }
                     logDecisionLocked("toast", "filtered", item: item, reason: "alreadyRead")
                     continue
@@ -572,7 +575,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             }
 
             if recordInRecentHistory {
-                recordRecentNotificationLocked(item, batch: notifications, insertAtFront: true)
+                recordRecentNotificationLocked(item, batch: notifications)
             }
 
             guard !_snapshot.isScreenLocked else {

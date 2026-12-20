@@ -261,11 +261,23 @@ extension BoardEngine {
             }
             updatePausedCatchUpSnapshotLocked()
         }
+        func wasFoldedOrOverflowed(in card: ChannelCard) -> Bool {
+            let id = identity ?? item.id
+            return card.messages.contains { message in message.foldedReceipts.contains { $0.id == id } }
+                || card.overflowedMessages.contains { $0.represents(id) }
+        }
         for index in _snapshot.snoozedCards.indices {
-            _ = merge(&_snapshot.snoozedCards[index].card.messages)
+            if merge(&_snapshot.snoozedCards[index].card.messages) == nil,
+               wasFoldedOrOverflowed(in: _snapshot.snoozedCards[index].card) {
+                matched = true
+            }
         }
         for index in _snapshot.cards.indices {
             let before = _snapshot.cards[index]
+            if wasFoldedOrOverflowed(in: before) {
+                matched = true
+                break
+            }
             if let messageIndex = merge(&_snapshot.cards[index].messages) {
                 if resolvedReadIDs.contains(_snapshot.cards[index].messages[messageIndex].id) {
                     cancelInFlightSummaryIfNeededLocked(for: before, to: &effects)
@@ -301,29 +313,29 @@ extension BoardEngine {
             || readRecentIDs.contains(_snapshot.recentNotifications[recent].id)
     }
 
-    func recordRecentNotificationLocked(_ notification: DoorayNotification, batch: [DoorayNotification], insertAtFront: Bool) {
+    func recordRecentNotificationLocked(_ notification: DoorayNotification, batch: [DoorayNotification]) {
         var copy = notification
         if copy.attachment == nil, let cachedAtt = attachmentCache[copy.id] {
             copy.attachment = cachedAtt
         }
         if let idx = copy.matchingDeliveryIndex(in: _snapshot.recentNotifications, batch: batch) {
-            copy = _snapshot.recentNotifications[idx].mergingDelivery(copy)
-            if insertAtFront {
-                _snapshot.recentNotifications.remove(at: idx)
-                _snapshot.recentNotifications.insert(copy, at: 0)
-                bannerReplayCursor = 0
-            } else {
-                _snapshot.recentNotifications[idx] = copy
-            }
-        } else if insertAtFront {
-            _snapshot.recentNotifications.insert(copy, at: 0)
+            _snapshot.recentNotifications[idx] = _snapshot.recentNotifications[idx].mergingDelivery(copy)
+        } else if insertRecentNotificationLocked(copy, beforeEqualDates: true) {
             bannerReplayCursor = 0
-        } else {
-            _snapshot.recentNotifications.append(copy)
         }
-        if _snapshot.recentNotifications.count > maxRecentNotifications {
-            _snapshot.recentNotifications = Array(_snapshot.recentNotifications.prefix(maxRecentNotifications))
+    }
+
+    @discardableResult
+    private func insertRecentNotificationLocked(_ item: DoorayNotification, beforeEqualDates: Bool) -> Bool {
+        let index = _snapshot.recentNotifications.firstIndex {
+            item.deliveredDate > $0.deliveredDate || (beforeEqualDates && item.deliveredDate == $0.deliveredDate)
+        } ?? _snapshot.recentNotifications.endIndex
+        guard index < maxRecentNotifications else { return false }
+        if _snapshot.recentNotifications.count == maxRecentNotifications {
+            _snapshot.recentNotifications.removeLast()
         }
+        _snapshot.recentNotifications.insert(item, at: index)
+        return true
     }
 
     func mergedRecentCandidatesLocked(
@@ -365,14 +377,7 @@ extension BoardEngine {
             if isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP) { continue }
             if !isVIP && !settings.filterMode.allows(item.priority) { continue }
 
-            if let insertIdx = _snapshot.recentNotifications.firstIndex(where: { item.deliveredDate > $0.deliveredDate }) {
-                _snapshot.recentNotifications.insert(item, at: insertIdx)
-            } else {
-                _snapshot.recentNotifications.append(item)
-            }
-            if _snapshot.recentNotifications.count > maxRecentNotifications {
-                _snapshot.recentNotifications = Array(_snapshot.recentNotifications.prefix(maxRecentNotifications))
-            }
+            insertRecentNotificationLocked(item, beforeEqualDates: false)
         }
         return _snapshot.recentNotifications
     }
@@ -590,12 +595,18 @@ extension BoardEngine {
         batch: [DoorayNotification] = [],
         rule: MentionRule,
         isVIP: Bool = false,
+        replaying: Bool = false,
         effects: inout [BoardEffect]
     ) -> (cardId: UUID, messageCount: Int, wasCoalesced: Bool) {
         if let existingIdx = findCardIndexLocked(notification) {
             let beforeCard = _snapshot.cards[existingIdx]
             var incoming = notification
             var didCoalesce = false
+            if beforeCard.messages.contains(where: { message in
+                message.foldedReceipts.contains { $0.id == incoming.id }
+            }) {
+                return (beforeCard.id, beforeCard.messages.count, true)
+            }
             if let dupIdx = incoming.matchingDeliveryIndex(in: beforeCard.messages, batch: batch) {
                 incoming = beforeCard.messages[dupIdx].mergingDelivery(incoming)
                 if let att = incoming.attachment {
@@ -603,44 +614,29 @@ extension BoardEngine {
                     if NotificationClassifier.containsMentionKeyword(in: combined, rule: rule) { incoming.priority = .mention }
                 }
                 _snapshot.cards[existingIdx].messages[dupIdx] = incoming
+            } else if let overflowIndex = beforeCard.overflowedMessages.firstIndex(where: { $0.represents(incoming.id) }) {
+                guard replaying else { return (beforeCard.id, beforeCard.messages.count, true) }
+                let overflowed = _snapshot.cards[existingIdx].overflowedMessages.remove(at: overflowIndex)
+                _snapshot.cards[existingIdx].overflowMessageCount -= 1
+                incoming.repeatCount = overflowed.repeatCount
+                incoming.foldedReceipts = overflowed.foldedReceipts.filter { $0.id != incoming.id }
+                if overflowed.receipt.id != incoming.id {
+                    incoming.foldedReceipts.append(overflowed.receipt)
+                    incoming.foldedReceipts.retainNewest(maxRecentNotifications)
+                }
+                _snapshot.cards[existingIdx].messages.append(incoming)
             } else if incoming.priority == .bot,
-                      let burstIdx = _snapshot.cards[existingIdx].messages.firstIndex(where: { existing in
+                      let burstIdx = beforeCard.messages.firstIndex(where: { existing in
                           isCoalescableBotRepeat(existing: existing, incoming: incoming)
                       }) {
-                // Alert-storm calming: fold repeated identical bot alerts within 300s
                 didCoalesce = true
-                let folded = _snapshot.cards[existingIdx].messages[burstIdx]
-                let latestDate = max(folded.deliveredDate, incoming.deliveredDate)
-                let newRepeatCount = folded.repeatCount + max(1, incoming.repeatCount)
-                let useIncomingRow = incoming.recId > 0
-                    && (incoming.osDatabaseEpoch != folded.osDatabaseEpoch || incoming.recId >= folded.recId)
-                var coalesced = DoorayNotification(
-                    id: folded.id,
-                    recId: useIncomingRow ? incoming.recId : folded.recId,
-                    title: incoming.title,
-                    subtitle: incoming.subtitle ?? folded.subtitle,
-                    body: incoming.body,
-                    sender: folded.sender ?? incoming.sender,
-                    cleanBody: folded.cleanBody,
-                    priority: folded.priority,
-                    deliveredDate: latestDate,
-                    isTest: folded.isTest && incoming.isTest,
-                    channelId: folded.channelId ?? incoming.channelId,
-                    attachment: folded.attachment ?? incoming.attachment,
-                    repeatCount: newRepeatCount, thread: incoming.thread ?? folded.thread,
-                    channelLogId: incoming.channelLogId, channelSeq: incoming.channelSeq
-                )
-                coalesced.osDatabaseEpoch = useIncomingRow ? incoming.osDatabaseEpoch : folded.osDatabaseEpoch
-                _snapshot.cards[existingIdx].messages[burstIdx] = coalesced
+                _snapshot.cards[existingIdx].messages[burstIdx].foldBotRepeat(incoming, receiptLimit: maxRecentNotifications)
             } else {
                 _snapshot.cards[existingIdx].messages.append(incoming)
             }
-            _snapshot.cards[existingIdx].messages.sort { $0.deliveredDate > $1.deliveredDate }
-            if _snapshot.cards[existingIdx].messages.count > maxMessagesPerCard {
-                let overflow = _snapshot.cards[existingIdx].messages.count - maxMessagesPerCard
-                _snapshot.cards[existingIdx].overflowMessageCount += overflow
-                _snapshot.cards[existingIdx].messages = Array(_snapshot.cards[existingIdx].messages.prefix(maxMessagesPerCard))
-            }
+            sortAndCapMessagesLocked(
+                in: &_snapshot.cards[existingIdx], replayBatch: replaying ? batch : [], requestedID: replaying ? incoming.id : nil
+            )
             if _snapshot.cards[existingIdx].messages.first?.id == incoming.id {
                 _snapshot.cards[existingIdx].title = incoming.title
             }
@@ -666,8 +662,26 @@ extension BoardEngine {
         }
     }
 
+    private func sortAndCapMessagesLocked(in card: inout ChannelCard, replayBatch: [DoorayNotification] = [], requestedID: UUID? = nil) {
+        card.messages.sort { $0.deliveredDate > $1.deliveredDate }
+        while card.messages.count > maxMessagesPerCard {
+            // Replay changes which rows are visible, not the delivery time or receipt count.
+            let last = card.messages.count - 1
+            let index = card.messages.lastIndex { message in
+                message.id != requestedID && !replayBatch.contains { $0.id == message.id }
+            } ?? (card.messages[last].id == requestedID ? last - 1 : last)
+            card.overflowedMessages.append(OverflowedMessage(card.messages.remove(at: index)))
+            card.overflowMessageCount += 1
+        }
+        if card.overflowedMessages.count > maxRecentNotifications {
+            card.overflowedMessages.sort { $0.receipt.date > $1.receipt.date }
+            card.overflowedMessages.removeLast(card.overflowedMessages.count - maxRecentNotifications)
+        }
+    }
+
     private func isCoalescableBotRepeat(existing: DoorayNotification, incoming: DoorayNotification) -> Bool {
-        guard existing.priority == .bot,
+        guard existing.isTest == incoming.isTest,
+              existing.priority == .bot,
               incoming.priority == .bot,
               abs(incoming.deliveredDate.timeIntervalSince(existing.deliveredDate)) <= 300.0,
               (existing.sender ?? "") == (incoming.sender ?? ""),
@@ -776,7 +790,13 @@ extension BoardEngine {
         target.isVIP = target.isVIP || source.isVIP
         for var msg in source.messages {
             if let existingIdx = msg.matchingDeliveryIndex(in: target.messages, batch: source.messages) {
-                target.messages[existingIdx] = target.messages[existingIdx].mergingDelivery(msg)
+                var merged = target.messages[existingIdx].mergingDelivery(msg)
+                for receipt in msg.foldedReceipts where receipt.id != merged.id
+                    && !merged.foldedReceipts.contains(where: { $0.id == receipt.id }) {
+                    merged.foldedReceipts.append(receipt)
+                }
+                merged.foldedReceipts.retainNewest(maxRecentNotifications)
+                target.messages[existingIdx] = merged
             } else {
                 if msg.channelId == nil, let chId = target.channelId, !chId.isEmpty {
                     msg.channelId = chId
@@ -784,13 +804,9 @@ extension BoardEngine {
                 target.messages.append(msg)
             }
         }
-        target.messages.sort { $0.deliveredDate > $1.deliveredDate }
         target.overflowMessageCount += source.overflowMessageCount
-        if target.messages.count > maxMessagesPerCard {
-            let overflow = target.messages.count - maxMessagesPerCard
-            target.overflowMessageCount += overflow
-            target.messages = Array(target.messages.prefix(maxMessagesPerCard))
-        }
+        target.overflowedMessages.append(contentsOf: source.overflowedMessages)
+        sortAndCapMessagesLocked(in: &target)
         if (target.channelId == nil || target.channelId?.isEmpty == true), let chId = source.channelId, !chId.isEmpty {
             target.channelId = chId
             for j in target.messages.indices where target.messages[j].channelId == nil {
@@ -968,11 +984,7 @@ extension BoardEngine {
         }
 
         if let sender = item.sender?.trimmingCharacters(in: .whitespacesAndNewlines), !sender.isEmpty {
-            let alreadyKnownById = chId.map { knownNonDMChannelIds.contains($0) } ?? false
-            let alreadyKnownByTitle = !normTitle.isEmpty && knownNonDMChannelTitles.contains(normTitle)
-            if alreadyKnownById || alreadyKnownByTitle {
-                return
-            }
+            if isKnownNonDMLocked(channelId: chId, normalizedTitle: normTitle) { return }
             let key = chId.map { "id:\($0)" } ?? "title:\(normTitle)"
             if observedSendersByChannelKey[key] == nil {
                 if observedSendersByChannelKey.count >= 500 {
@@ -1128,12 +1140,14 @@ extension BoardEngine {
         }
     }
 
+    private func isKnownNonDMLocked(channelId: String?, normalizedTitle: @autoclosure () -> String) -> Bool {
+        if let channelId, !channelId.isEmpty { return knownNonDMChannelIds.contains(channelId) }
+        return knownNonDMChannelTitles.contains(normalizedTitle())
+    }
+
     func applyLearnedNonDMClassificationLocked(_ item: DoorayNotification) -> DoorayNotification {
-        guard !item.isTest, item.priority == .dm else { return item }
-        let normTitle = ChannelTitleMatcher.normalize(item.title)
-        let isKnownById = item.channelId.map { !$0.isEmpty && knownNonDMChannelIds.contains($0) } ?? false
-        let isKnownByTitle = !normTitle.isEmpty && knownNonDMChannelTitles.contains(normTitle)
-        guard isKnownById || isKnownByTitle else { return item }
+        guard !item.isTest, item.priority == .dm,
+              isKnownNonDMLocked(channelId: item.channelId, normalizedTitle: ChannelTitleMatcher.normalize(item.title)) else { return item }
         var copy = item
         copy.priority = .group
         return copy

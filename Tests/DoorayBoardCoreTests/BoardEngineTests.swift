@@ -46,6 +46,26 @@ private final class StubReadSyncWatcher: ReadSyncWatcherPort {
 
 @Suite("BoardEngine State Machine")
 struct BoardEngineTests {
+    @Test func replayOverflowDoesNotInventReceipts() throws {
+        let h = makeHarness()
+        let items = (1...9).map { i in
+            DoorayNotification(
+                recId: Int64(i), title: "Demo", subtitle: nil, body: "Notice \(i)",
+                deliveredDate: h.clock.now().addingTimeInterval(Double(i)), isTest: false, channelId: "201"
+            )
+        }
+        h.engine.showBatch(items, bypassFilter: false)
+        for selected in [items[0], items[0], items[1], items[0]] {
+            h.engine.replayNotification(id: selected.id)
+            let card = try #require(h.engine.snapshot.cards.first)
+            #expect(card.messages.count == 8)
+            #expect(card.overflowMessageCount == 1)
+            #expect(card.messages.last?.id == selected.id)
+            #expect(card.messages.last?.deliveredDate == selected.deliveredDate)
+            #expect(h.engine.snapshot.recentNotifications.map(\.id) == items.reversed().map(\.id))
+        }
+    }
+
     @Test(arguments: ["스티커를 전송했습니다.", "이테스트: 이미지를 전송했습니다.", "사진을 보냈습니다."])
     func mediaEnrichmentUpdatesVisibleNotification(body: String) {
         for mode in [DisplayMode.dedicatedBoard, .banner] {
@@ -1516,6 +1536,78 @@ struct BoardEngineTests {
         #expect(h.engine.snapshot.cards.first(where: { $0.channelId == "9400" })?.highestPriority == .bot)
     }
 
+    @Test("A bot room title does not hide a DM from a different known channel",
+          arguments: [DisplayMode.dedicatedBoard, .banner])
+    func sameTitleBotRoomDoesNotHideDM(mode: DisplayMode) {
+        var settings = SettingsSnapshot(displayMode: mode)
+        settings.filterMode = .dmAndMentionOnly
+        let h = makeHarness(settings: settings)
+        let now = h.clock.now()
+        let title = "이디자인"
+        let bot = makeNotif(recId: 306, title: title, body: "Alert Monitor", deliveredDate: now, channelId: "9300")
+        #expect(bot.priority == .bot)
+        h.engine.show(bot)
+
+        func displayedPriorities(for notification: DoorayNotification) -> [PriorityTier] {
+            let effects = h.engine.show(notification)
+            if mode == .banner {
+                return effects.compactMap {
+                    if case .showBanner(let item) = $0, item.id == notification.id { return item.priority }
+                    return nil
+                }
+            }
+            return h.engine.snapshot.cards.flatMap(\.messages)
+                .filter { $0.id == notification.id }.map(\.priority)
+        }
+
+        let sameRoom = makeNotif(recId: 307, title: title, body: "알겠습니다", deliveredDate: now.addingTimeInterval(1), channelId: "9300")
+        let unknownRoom = makeNotif(recId: 308, title: title, body: "다시 볼게요", deliveredDate: now.addingTimeInterval(2))
+        let dm = makeNotif(recId: 309, title: title, body: "네 맞아요", deliveredDate: now.addingTimeInterval(3), channelId: "9200")
+        #expect([sameRoom.priority, unknownRoom.priority, dm.priority] == [.dm, .dm, .dm])
+        #expect(displayedPriorities(for: sameRoom).isEmpty)
+        #expect(displayedPriorities(for: unknownRoom).isEmpty)
+        #expect(displayedPriorities(for: dm) == [.dm])
+    }
+
+    @Test("Replay and redelivery do not inflate a visible bot burst", arguments: [true, false])
+    func foldedBotAlertIsNotCountedAgain(replay: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let now = h.clock.now()
+        let alerts = (0..<3).map { i in
+            makeNotif(
+                recId: Int64(400 + i), title: "Grafana Alerts",
+                body: "Grafana: [FIRING:1] High CPU Usage on api-node-01",
+                deliveredDate: now.addingTimeInterval(TimeInterval(i * 30)), channelId: "400"
+            )
+        }
+        for alert in [alerts[0], alerts[2], alerts[1]] { h.engine.show(alert) }
+        let messages = try #require(h.engine.snapshot.cards.first?.messages)
+        try #require(messages.map(\.repeatCount) == [3])
+        try #require(h.engine.snapshot.recentNotifications.map(\.recId) == [402, 401, 400])
+
+        if replay {
+            #expect(h.engine.recentHistory().filter { !$0.isCurrentlyVisible }.map(\.id) == [])
+            #expect(h.engine.nextDisappearedReplayCandidate()?.recId == nil)
+        }
+
+        var counts: [Int] = []
+        for index in 0..<2 {
+            if replay {
+                if index == 0 {
+                    h.engine.replayLatest()
+                } else {
+                    h.engine.replayNotification(id: alerts[1].id)
+                }
+            } else {
+                h.engine.show(alerts[1])
+            }
+            let folded = try #require(h.engine.snapshot.cards.first?.messages.first)
+            #expect(folded.deliveredDate == alerts[2].deliveredDate)
+            counts.append(folded.repeatCount)
+        }
+        #expect(counts == [3, 3])
+    }
+
     @Test("Repeated replayLatest cycles disappeared alerts, supports banner cursor, fallback candidates, read-skipped capture, and selective replay")
     func repeatedReplayAndRecentHistory() {
         // 1. Dedicated board: Room A (A1), Room B (B1, B2), Room C (C1)
@@ -2096,6 +2188,41 @@ struct BoardEngineTests {
                 return false
             }))
         }
+    }
+
+    @Test func delayedThreadDeliveryKeepsNewerMenuHistory() {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let base = h.clock.now().addingTimeInterval(-600)
+        let osItems = (1...20).map { index in
+            makeNotif(
+                recId: Int64(index),
+                title: "일반방 \(index)",
+                body: "김개발: 메시지 \(index)",
+                deliveredDate: base.addingTimeInterval(Double(index * 10)),
+                channelId: "room-\(index)"
+            )
+        }
+        let reply = NotificationClassifier.makeNotification(
+            recId: 0,
+            title: "배포 | 점검",
+            subtitle: nil,
+            body: "점검 결과입니다.",
+            deliveredDate: base,
+            isTest: false,
+            channelId: "thread-42",
+            rule: MentionRule(),
+            explicitSender: "박개발",
+            thread: ThreadIdentity(channelId: "thread-42", parentRoom: "배포", topic: "점검"),
+            channelSeq: 42
+        )
+        let fallback = osItems + [reply]
+        let expected = osItems.reversed().map(\.title)
+        _ = h.engine.showBatch(osItems)
+        #expect(h.engine.recentHistory(fallbackCandidates: fallback).map(\.title) == expected)
+
+        _ = h.engine.show(reply)
+        #expect(h.engine.snapshot.cards.contains { $0.channelId == "thread-42" })
+        #expect(h.engine.recentHistory(fallbackCandidates: fallback).map(\.title) == expected)
     }
 
     @Test("mergedRecentCandidatesLocked interleaves newer fallback thread replies even when 20 recent items exist and deduplicates safely")

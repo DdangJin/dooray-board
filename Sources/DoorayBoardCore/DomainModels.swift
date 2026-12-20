@@ -228,11 +228,13 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public var sender: String?
     public var cleanBody: String
     public var priority: PriorityTier
-    public let deliveredDate: Date
+    public private(set) var deliveredDate: Date
     public let isTest: Bool
     public var channelId: String?
     public var attachment: NotificationAttachment?
     public var repeatCount: Int
+    // Keep only recent receipt identities, not another copy of the message payload.
+    var foldedReceipts: [NotificationReceipt] = []
     public var thread: ThreadIdentity?
     public var channelLogId: String?
     public var channelSeq: Int64?
@@ -293,6 +295,18 @@ extension DoorayNotification {
         default: break
         }
         return nil
+    }
+
+    mutating func foldBotRepeat(_ incoming: Self, receiptLimit: Int) {
+        foldedReceipts.append(NotificationReceipt(id: incoming.id, date: incoming.deliveredDate))
+        foldedReceipts.retainNewest(receiptLimit)
+        repeatCount += incoming.repeatCount
+        deliveredDate = max(deliveredDate, incoming.deliveredDate)
+        subtitle = incoming.subtitle ?? subtitle
+        sender = sender ?? incoming.sender
+        channelId = channelId ?? incoming.channelId
+        attachment = attachment ?? incoming.attachment
+        thread = incoming.thread ?? thread
     }
 
     func mergingDelivery(_ other: Self) -> Self {
@@ -563,6 +577,35 @@ extension DoorayNotification {
 
 }
 
+struct NotificationReceipt: Equatable, Sendable {
+    let id: UUID
+    let date: Date
+}
+
+extension Array where Element == NotificationReceipt {
+    mutating func retainNewest(_ limit: Int) {
+        while count > limit, let oldest = indices.min(by: { self[$0].date < self[$1].date }) {
+            remove(at: oldest)
+        }
+    }
+}
+
+struct OverflowedMessage: Equatable, Sendable {
+    let receipt: NotificationReceipt
+    let repeatCount: Int
+    let foldedReceipts: [NotificationReceipt]
+
+    init(_ message: DoorayNotification) {
+        receipt = NotificationReceipt(id: message.id, date: message.deliveredDate)
+        repeatCount = message.repeatCount
+        foldedReceipts = message.foldedReceipts
+    }
+
+    func represents(_ id: UUID) -> Bool {
+        receipt.id == id || foldedReceipts.contains { $0.id == id }
+    }
+}
+
 public struct ChannelCard: Equatable, Sendable, Identifiable {
     public let id: UUID
     public var channelId: String?
@@ -572,7 +615,12 @@ public struct ChannelCard: Equatable, Sendable, Identifiable {
     public var summaryText: String?
     public var summaryActionTag: String?
     public var isSummarizing: Bool
-    public var overflowMessageCount: Int
+    public var overflowMessageCount: Int {
+        didSet {
+            if overflowMessageCount == 0 { overflowedMessages.removeAll() }
+        }
+    }
+    var overflowedMessages: [OverflowedMessage] = []
     public var isVIP: Bool
 
     public var thread: ThreadIdentity? { messages.first?.thread }
