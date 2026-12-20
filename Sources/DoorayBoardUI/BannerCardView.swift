@@ -251,15 +251,13 @@ public final class BannerCardView: AccessibleCardContainerView {
         let pt = convert(point, from: nil)
         guard bounds.contains(pt), !isEventInSubview(pt) else { return }
         let optionPressed = event.modifierFlags.contains(.option)
-        if optionPressed || messageCount <= 1 {
-            guard let onActivate else { return }
-            logger?.log("activate", "bannerOpenRequested", fields: ["input": "pointer"])
-            onActivate(optionPressed)
-        } else if !isExpanded || isInExpansionHeader(pt) {
+        if !optionPressed && messageCount > 1 && (!isExpanded || isInExpansionHeader(pt)) {
             onToggleExpansion?()
-        } else if messageList(at: pt) != nil {
-            onActivate?(false)
+            return
         }
+        guard let onActivate else { return }
+        logger?.log("activate", "bannerOpenRequested", fields: ["input": "pointer"])
+        onActivate(optionPressed)
     }
 
     override public func scrollWheel(with event: NSEvent) {

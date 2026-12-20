@@ -36,8 +36,13 @@ final class BannerCardInputTests: XCTestCase {
         try click(body, in: card)
         XCTAssertTrue(card.isExpanded)
         XCTAssertEqual(opened, [false])
-        try click(NSPoint(x: 50, y: 10), in: card)
-        XCTAssertEqual(opened, [false])
+        // The icon gutter, gap below the header and footer padding belong to the expanded body.
+        for point in [NSPoint(x: 10, y: 75), NSPoint(x: 180, y: 135), NSPoint(x: 50, y: 10)] {
+            let previous = opened.count
+            try click(point, in: card)
+            XCTAssertEqual(opened.count, previous + 1, "Expected room activation at \(point)")
+            XCTAssertTrue(card.isExpanded)
+        }
         try click(body, in: card)
         XCTAssertTrue(card.isExpanded)
         try click(aboveHeader, in: card)
@@ -45,7 +50,7 @@ final class BannerCardInputTests: XCTestCase {
         try click(aboveHeader, in: card)
         XCTAssertTrue(card.isExpanded)
         try click(body, in: card, flags: .option)
-        XCTAssertEqual(opened, [false, false, true])
+        XCTAssertEqual(opened, [false, false, false, false, false, true])
         XCTAssertEqual(toggled, 3)
         XCTAssertEqual(dismissed, 0)
     }
