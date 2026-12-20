@@ -60,6 +60,47 @@ final class BannerPanelRegionTests: XCTestCase {
         XCTAssertEqual(links, [newLink])
     }
 
+    func testInterruptedExpandedAttachmentPressCannotOpenReplacementLink() throws {
+        let (panel, root, card, originalLink) = try makePanel(scale: 100, withSummary: false, media: .none)
+        defer { panel.close() }
+        panel.setFrameOrigin(NSPoint(x: -5000, y: -5000))
+        panel.showWithoutActivating()
+        let settings = SettingsSnapshot(displayMode: .banner, toastDuration: 0)
+        panel.setExpanded(true, maxHeight: 220)
+        root.layoutSubtreeIfNeeded()
+        XCTAssertTrue(panel.isExpanded)
+        var links: [URL] = []
+        panel.onOpenAttachmentLinkRequested = { _, url in links.append(url) }
+
+        let original = try XCTUnwrap(card.actionButtons.first { $0.toolTip == "첨부 링크 열기" })
+        let point = rect(of: original, in: card).center
+        try click(point, through: root, card: card, owner: original)
+        XCTAssertEqual(links, [originalLink])
+        links.removeAll()
+
+        let pressed = try XCTUnwrap(hit(at: point, through: root, card: card))
+        XCTAssertTrue(pressed === original || pressed.isDescendant(of: original))
+        try pressed.mouseDown(with: mouse(.leftMouseDown, at: point, card: card))
+
+        let newLink = try XCTUnwrap(URL(string: "https://example.com/replacement"))
+        var group = panel.groupedNotifications
+        let latestIndex = try XCTUnwrap(group.indices.last)
+        group[latestIndex].attachment = NotificationAttachment(
+            title: "Example attachment", text: nil, titleLink: newLink.absoluteString, colorHex: nil
+        )
+        panel.replaceBannerGroup(group, settings: settings, animatingArrival: false)
+        root.layoutSubtreeIfNeeded()
+        XCTAssertTrue(panel.isExpanded)
+        let replacement = try XCTUnwrap(card.actionButtons.first { $0.toolTip == "첨부 링크 열기" })
+        XCTAssertTrue(rect(of: replacement, in: card).contains(point))
+
+        try pressed.mouseUp(with: mouse(.leftMouseUp, at: point, card: card))
+        XCTAssertEqual(links, [], "Interrupted expanded press must not open either URL")
+        links.removeAll()
+        try click(point, through: root, card: card, owner: replacement)
+        XCTAssertEqual(links, [newLink])
+    }
+
     func testRealPanelClickRegionsAtAllScales() throws {
         for scale in [70, 100, 160] {
             for withSummary in [false, true] {

@@ -140,6 +140,11 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var messageList: BannerMessageListView?
     private var footer: NSStackView?
     private var linkButton: PillActionButton?
+    private var expandedAttachmentURL: URL? {
+        didSet {
+            if oldValue != expandedAttachmentURL { linkButton?.cancelPress() }
+        }
+    }
     private var chevron: NSImageView?
     private var layersBehind: [NSView] = []
     var onToggleExpansionRequested: ((BannerPanel) -> Void)?
@@ -194,6 +199,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
     private func clearExpansion() {
         isExpanded = false
+        expandedAttachmentURL = nil
         listHeight?.isActive = false
         messageList?.clear()
         messageList?.removeFromSuperview()
@@ -585,7 +591,6 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             clearExpansion()
             syncPauseState()
         }
-        copyFeedbackWorkItem.cancel()
         var displayed = groupedNotifications[groupedNotifications.count - 1]
         displayed.priority = groupedNotifications.map(\.priority).min() ?? displayed.priority
         self.notification = displayed
@@ -1458,7 +1463,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                         highContrast: motionInput.increaseContrast)
             listHeight?.isActive = true
             list.isHidden = false
-            linkButton?.isHidden = notification.attachment?.validLinkURL == nil
+            expandedAttachmentURL = notification.attachment?.validLinkURL
+            linkButton?.isHidden = expandedAttachmentURL == nil
             footer.isHidden = false
             cardView.actionButtons.append(contentsOf: footer.arrangedSubviews.filter { !$0.isHidden })
         } else {
@@ -1527,6 +1533,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         listHeight = list.heightAnchor.constraint(equalToConstant: 96)
         list.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         if let footer {
+            linkButton?.cancelPress()
             stack.addArrangedSubview(footer)
             return
         }
@@ -1538,7 +1545,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             card?.onActivate?(false)
         }
         let link = PillActionButton(leadingSymbol: "link", toolTip: "첨부 링크 열기") { [weak self] in
-            guard let self, self.isExpanded, let url = self.latestDisplayed.attachment?.validLinkURL else { return }
+            guard let self, let url = self.expandedAttachmentURL else { return }
             self.onOpenAttachmentLinkRequested?(self, url)
         }
         linkButton = link
@@ -1659,6 +1666,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         let restore = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                self.copyFeedbackWorkItem.cancel()
                 let restoreAnimated = !MotionPolicy.shouldReduceMotion(input: self.motionInputProvider())
                 self.copyButton?.setLeadingSymbol("doc.on.doc", animated: restoreAnimated)
             }

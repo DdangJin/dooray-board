@@ -903,6 +903,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         undoToastLabel.maximumNumberOfLines = 1
         undoToastLabel.isSelectable = false
 
+        undoToastButton.isEnabled = false
         undoToastButton.onTap = { [weak self] in
             self?.handleUndoToastTap()
         }
@@ -1018,6 +1019,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         customAction: (() -> Void)? = nil
     ) {
         undoToastWorkItem.cancel()
+        undoToastButton.cancelPress()
+        undoToastButton.isEnabled = true
         undoToastCustomAction = customAction
         let displayedMessage = settings.privacyModeEnabled ? (maskedMessage ?? message) : message
         undoToastMaskedMessage = settings.privacyModeEnabled ? nil : maskedMessage
@@ -1069,7 +1072,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
 
     private func handleUndoToastHoverChanged(_ hovered: Bool) {
         isUndoToastHovered = hovered
-        guard !undoToastBar.isHidden else {
+        guard undoToastButton.isEnabled else {
             hasScheduledUndoDismiss = false
             undoToastWorkItem.cancel()
             return
@@ -1100,6 +1103,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         hasScheduledUndoDismiss = false
         undoToastDismissStartedAt = nil
         undoToastWorkItem.cancel()
+        undoToastButton.isEnabled = false
         undoToastCustomAction = nil
         undoToastMaskedMessage = nil
         undoToastLabel.stringValue = ""
@@ -1127,6 +1131,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
 
     private func handleUndoToastTap() {
+        guard undoToastButton.isEnabled else { return }
         let custom = undoToastCustomAction
         hideUndoToast(animated: false)
         if let custom {

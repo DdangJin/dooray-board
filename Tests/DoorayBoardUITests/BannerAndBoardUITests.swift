@@ -817,6 +817,63 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertEqual(board.undoToastMessageForTesting, "'개발팀' 숨김 처리했습니다")
     }
 
+    func testHeldUndoToastPressDoesNotActivateCatchUpReplacement() throws {
+        let title = "Review room"
+        let note = DoorayNotification(recId: 1, title: title, subtitle: nil, body: "Review requested",
+                                      deliveredDate: Date(timeIntervalSince1970: 1_800_000_000), isTest: true)
+        let card = ChannelCard(channelId: nil, title: title, messages: [note])
+        let settings = SettingsSnapshot(displayMode: .dedicatedBoard)
+        let board = DedicatedBoardPanel(
+            frame: NSRect(x: -5000, y: -5000, width: 1000, height: 600), settings: settings,
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) }
+        )
+        defer { board.close() }
+        board.showWithoutActivating()
+        board.update(snapshot: BoardSnapshot(cards: [card]), settings: settings)
+        let content = try XCTUnwrap(board.contentView)
+        var actions: [String] = []
+        board.onChannelUnmute = { actions.append("undo \($0)") }
+
+        func showUndo() {
+            board.triggerCardActionForTesting(.mute, cardId: card.id)
+        }
+
+        func showCatchUp() {
+            board.showCatchUpToast(count: 2) { actions.append("catch up") }
+        }
+
+        func button(_ label: String) throws -> PillActionButton {
+            content.layoutSubtreeIfNeeded()
+            let result = try XCTUnwrap(collectSubviews(ofType: PillActionButton.self, in: content).first {
+                !$0.isHiddenOrHasHiddenAncestor && $0.accessibilityLabel() == label
+            })
+            XCTAssertFalse(result.bounds.isEmpty)
+            return result
+        }
+
+        func center(_ view: NSView) -> NSPoint {
+            NSPoint(x: view.bounds.midX, y: view.bounds.midY)
+        }
+
+        showUndo()
+        let undo = try button("실행 취소")
+        try performClick(on: undo, in: board, at: center(undo))
+        showCatchUp()
+        let catchUp = try button("보기")
+        try performClick(on: catchUp, in: board, at: center(catchUp))
+        XCTAssertEqual(actions, ["undo \(title)", "catch up"])
+        actions.removeAll()
+
+        showUndo()
+        let pressed = try button("실행 취소")
+        pressed.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, in: board, at: center(pressed), from: pressed))
+        showCatchUp()
+        let replacement = try button("보기")
+        pressed.mouseUp(with: try makeMouseUpEvent(in: board, at: center(replacement), from: replacement))
+
+        XCTAssertEqual(actions, [], "Releasing an interrupted Undo press must not invoke either toast's action.")
+    }
+
     // §2.2: BannerPanel bottomRight upward anchor on update & DedicatedBoardPanel standby pixel shift + scrollable grid
     func testBannerBottomRightUpdateAndBoardStandbyAndScrollableGrid() {
         let bottomSettings = SettingsSnapshot(bannerPosition: .bottomRight)
@@ -1509,6 +1566,98 @@ final class BannerAndBoardUITests: XCTestCase {
 
         cardView.simulateSwipeForTesting(deltaX: 95, deltaY: 5)
         XCTAssertEqual(dismissedCount, 1)
+    }
+
+    func testBoardCardCancelledSwipeDoesNotHideNextSwipeHint() async throws {
+        let frame = NSRect(x: 0, y: 0, width: 460, height: 340)
+        let host = NonActivatingOverlayPanel(contentRect: NSRect(x: -7000, y: -7000, width: 920, height: 340))
+        defer { host.close() }
+
+        let message = DoorayNotification(
+            recId: 1, title: "Swipe test", subtitle: nil, body: "Message",
+            sender: "Sender", cleanBody: "Message", priority: .group,
+            deliveredDate: Date(), isTest: true, channelId: "swipe-test"
+        )
+        let card = ChannelCard(channelId: "swipe-test", title: message.title, messages: [message])
+        var reduceMotion = false
+        func makeCard(x: CGFloat) -> BoardCardView {
+            BoardCardView(
+                frame: frame.offsetBy(dx: x, dy: 0), card: card, isHighlighted: false, scale: .medium,
+                motionInputProvider: { AccessibilityMotionInput(reduceMotion: reduceMotion) },
+                onActivate: { _ in XCTFail("A cancelled swipe must not activate the card") },
+                onDismiss: { XCTFail("A cancelled swipe must not dismiss the card") },
+                onMute: {}, onTogglePin: {},
+                onSnooze: { _ in XCTFail("A cancelled swipe must not snooze the card") },
+                onOpenAttachmentLink: { _ in }
+            )
+        }
+        let active = makeCard(x: 0)
+        let control = makeCard(x: frame.width)
+        let content = try XCTUnwrap(host.contentView)
+        content.addSubview(active)
+        content.addSubview(control)
+        host.showWithoutActivating()
+        host.setFrameOrigin(NSPoint(x: -7000, y: -7000))
+        XCTAssertTrue(host.isVisible, "AppKit must take the animated cancellation path")
+        XCTAssertFalse(NSScreen.screens.contains { $0.frame.intersects(host.frame) })
+        content.layoutSubtreeIfNeeded()
+
+        func hint(_ text: String, in view: BoardCardView) throws -> NSTextField {
+            try XCTUnwrap(collectSubviews(ofType: NSTextField.self, in: view).first { $0.stringValue == text })
+        }
+        let activeDismissHint = try hint("✓ 확인 처리", in: active)
+        let activeSnoozeHint = try hint("30분 뒤 알림", in: active)
+        let controlDismissHint = try hint("✓ 확인 처리", in: control)
+
+        func scroll(_ phase: CGScrollPhase, expecting expected: NSEvent.Phase, dx: Int32 = 0) throws -> NSEvent {
+            let raw = try XCTUnwrap(CGEvent(
+                scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: 0, wheel2: dx, wheel3: 0
+            ))
+            raw.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase.rawValue))
+            let event = try XCTUnwrap(NSEvent(cgEvent: raw))
+            XCTAssertEqual(event.phase, expected)
+            XCTAssertEqual(event.scrollingDeltaX, CGFloat(dx))
+            return event
+        }
+        let began = try scroll(.began, expecting: .began)
+        let right = try scroll(.changed, expecting: .changed, dx: 24)
+        let left = try scroll(.changed, expecting: .changed, dx: -24)
+        let cancelled = try scroll(.cancelled, expecting: .cancelled)
+
+        active.scrollWheel(with: began)
+        active.scrollWheel(with: right)
+        XCTAssertFalse(activeDismissHint.isHiddenOrHasHiddenAncestor)
+        active.scrollWheel(with: cancelled)
+        active.scrollWheel(with: began)
+        active.scrollWheel(with: left)
+        XCTAssertFalse(activeSnoozeHint.isHiddenOrHasHiddenAncestor)
+        XCTAssertGreaterThan(activeSnoozeHint.alphaValue, 0)
+
+        // Start a separate, unrelated snap-back after the overlapping gestures.
+        // Its completion bounds the first cancellation without relying on a fixed delay.
+        control.scrollWheel(with: began)
+        control.scrollWheel(with: right)
+        XCTAssertFalse(controlDismissHint.isHiddenOrHasHiddenAncestor)
+        control.scrollWheel(with: cancelled)
+        XCTAssertFalse(controlDismissHint.isHiddenOrHasHiddenAncestor)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !controlDismissHint.isHiddenOrHasHiddenAncestor && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(controlDismissHint.isHiddenOrHasHiddenAncestor, "A lone animated cancellation should hide its hint")
+        XCTAssertFalse(activeSnoozeHint.isHiddenOrHasHiddenAncestor, "The first cancellation must not hide the active second swipe's hint")
+        XCTAssertGreaterThan(activeSnoozeHint.alphaValue, 0)
+
+        reduceMotion = true
+        active.scrollWheel(with: cancelled)
+        active.scrollWheel(with: began)
+        active.scrollWheel(with: right)
+        active.scrollWheel(with: cancelled)
+        XCTAssertTrue(activeDismissHint.isHiddenOrHasHiddenAncestor, "Reduce Motion cancels immediately")
+        active.scrollWheel(with: began)
+        active.scrollWheel(with: left)
+        XCTAssertFalse(activeSnoozeHint.isHiddenOrHasHiddenAncestor)
+        active.scrollWheel(with: cancelled)
     }
 
     func testAmbientP1PresenceAndStandbySnoozeCountdown() throws {

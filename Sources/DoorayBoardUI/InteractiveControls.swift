@@ -81,6 +81,10 @@ public final class PillActionButton: NSView {
 
     public var onTap: (() -> Void)?
 
+    func cancelPress() {
+        if isPressed { isPressed = false }
+    }
+
     public init(
         title: String? = nil,
         leadingSymbol: String? = nil,

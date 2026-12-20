@@ -2638,6 +2638,57 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertNotNil(h.settings.load().mutedUntilByTitle["정지중방"])
     }
 
+    func testCatchUpToastPressDuringFadeNeverRestoresUnrelatedHistory() throws {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        h.coordinator.onPausedCatchUpAvailable = { [weak overlay = h.overlay] count in
+            overlay?.showCatchUpToast(count: count)
+        }
+
+        let previous = bannerNote(801, "Previously dismissed", room: "801")
+        let arrival = bannerNote(802, "Buffered while paused", room: "802")
+        h.coordinator.handleWatcherEvent(.notifications([previous]))
+        let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        let previousCard = try XCTUnwrap(panel.cardViewsForTesting.first)
+        let dismiss = try XCTUnwrap(previousCard.actionButtonsForTesting.first {
+            $0.toolTip == "두레이를 열지 않고 카드만 닫기"
+        })
+        XCTAssertTrue(dismiss.accessibilityPerformPress())
+        XCTAssertTrue(h.engine.snapshot.cards.isEmpty)
+
+        h.coordinator.togglePause()
+        h.coordinator.handleWatcherEvent(.notifications([arrival]))
+        h.coordinator.resumePause()
+        XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 1)
+        XCTAssertTrue(h.engine.snapshot.cards.isEmpty)
+
+        func catchUpButton(in view: NSView) -> PillActionButton? {
+            guard !view.isHidden else { return nil }
+            if let button = view as? PillActionButton, button.title == "보기" { return button }
+            return view.subviews.lazy.compactMap { catchUpButton(in: $0) }.first
+        }
+
+        let button = try XCTUnwrap(catchUpButton(in: try XCTUnwrap(panel.contentView)))
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertTrue(panel.hasScheduledUndoDismissForTesting)
+        // Shorten the real AppKit toast lifetime with its hover path and the fixture clock.
+        h.clock.current = h.clock.now().addingTimeInterval(6)
+        panel.setUndoToastHoveredForTesting(true)
+        panel.setUndoToastHoveredForTesting(false)
+        let deadline = Date().addingTimeInterval(2)
+        while panel.hasScheduledUndoDismissForTesting && Date() < deadline {
+            _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.005))
+        }
+        XCTAssertFalse(panel.hasScheduledUndoDismissForTesting, "The expiry must run before the press")
+        if button.title == "보기", !button.isHiddenOrHasHiddenAncestor {
+            _ = button.accessibilityPerformPress()
+        }
+
+        let visibleIDs = h.engine.snapshot.cards.flatMap(\.messages).map(\.recId)
+        XCTAssertEqual(visibleIDs, h.engine.snapshot.pausedArrivalCount == 0 ? [arrival.recId] : [],
+                       "A fading catch-up toast must not activate unrelated history")
+    }
+
     @MainActor
     func testDedicatedBoardPanelSnoozeAndMuteUndoToastsUseSpecificActions() {
         let now = Date(timeIntervalSince1970: 1_700_000_000)

@@ -68,6 +68,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     private var swipeDeltaY: CGFloat = 0
     private var swipeLockedHorizontal: Bool?
     private var swipeThresholdHapticFired = false
+    private var swipeVisualGeneration: UInt64 = 0
     private var isBodyPressed = false
     private var currentDecayAlpha: CGFloat = 1.0
     private var lastIncreaseContrast = false
@@ -2004,6 +2005,8 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     private func applySwipeVisualOffset(_ offset: CGFloat, animated: Bool = false) {
+        swipeVisualGeneration &+= 1
+        let generation = swipeVisualGeneration
         let reduceMotion = MotionPolicy.shouldReduceMotion(input: motionInputProvider())
         let targetView = cardForegroundView ?? mainStackView
         if offset == 0 {
@@ -2037,7 +2040,8 @@ public final class BoardCardView: AccessibleCardContainerView {
                     swipeSnoozeLabel?.animator().alphaValue = 0
                 }, completionHandler: { [weak self] in
                     MainActor.assumeIsolated {
-                        self?.swipeUnderlayView?.isHidden = true
+                        guard let self, self.swipeVisualGeneration == generation else { return }
+                        self.swipeUnderlayView?.isHidden = true
                     }
                 })
             } else {
