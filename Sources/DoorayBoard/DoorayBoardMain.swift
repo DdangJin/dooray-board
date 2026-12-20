@@ -112,6 +112,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
             "macOSFocusActive": settings.isMacOSFocusActive,
             "hideFromScreenSharing": settings.hideFromScreenSharing,
             "globalHotKeys": settings.enableGlobalHotKeys,
+            "hotKeysEnabled": settings.enableGlobalHotKeys,
             "useDeepLinkOnCardClick": settings.useDeepLinkOnCardClick,
             "lowPowerMode": ProcessInfo.processInfo.isLowPowerModeEnabled,
             "playSoundOnHighPriority": settings.playSoundOnHighPriority,

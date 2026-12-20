@@ -1,3 +1,4 @@
+import CoreFoundation
 import Darwin
 import DoorayBoardAdapters
 import DoorayBoardCore
@@ -58,52 +59,6 @@ struct Wave5AdaptersAndCLITests {
             lock.unlock()
             completion(page)
         }
-    }
-
-    private static func locateDoorayBoardBinary() throws -> URL {
-        let bundleDir = Bundle.main.bundleURL.deletingLastPathComponent()
-        let sibling = bundleDir.appendingPathComponent("DoorayBoard")
-        if FileManager.default.isExecutableFile(atPath: sibling.path) {
-            return sibling
-        }
-        let packageRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let candidates = [
-            packageRoot.appendingPathComponent(".build/debug/DoorayBoard"),
-            packageRoot.appendingPathComponent(".build/arm64-apple-macosx/debug/DoorayBoard"),
-            packageRoot.appendingPathComponent(".build/x86_64-apple-macosx/debug/DoorayBoard"),
-        ]
-        for candidate in candidates where FileManager.default.isExecutableFile(atPath: candidate.path) {
-            return candidate
-        }
-        throw NSError(domain: "Wave5AdaptersAndCLITests", code: 1, userInfo: [
-            NSLocalizedDescriptionKey: "DoorayBoard executable not found in .build/debug",
-        ])
-    }
-
-    private static func runCLI(arguments: [String]) throws -> (status: Int32, stdout: String, stderr: String) {
-        let bin = try locateDoorayBoardBinary()
-        let process = Process()
-        process.executableURL = bin
-        process.arguments = arguments
-
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = errPipe
-
-        try process.run()
-        process.waitUntilExit()
-
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        return (
-            process.terminationStatus,
-            String(decoding: outData, as: UTF8.self),
-            String(decoding: errData, as: UTF8.self)
-        )
     }
 
     @Test("AppleIntelligenceSummarizer TimeoutRaceState never hangs when inferencer finishes immediately under tight timeout")
@@ -374,7 +329,7 @@ struct Wave5AdaptersAndCLITests {
 
     @Test("CLI remote flags (--pause, --resume, --hide, --show, --privacy, --status --json) parse and validate cleanly")
     func cliRemoteControlAndStatusJSON() throws {
-        let help = try Self.runCLI(arguments: ["--help"])
+        let help = try CLIAndLockIntegrationTests.runCLI(arguments: ["--help"])
         #expect(help.status == 0)
         #expect(help.stdout.contains("--pause"))
         #expect(help.stdout.contains("--resume"))
@@ -383,7 +338,7 @@ struct Wave5AdaptersAndCLITests {
         #expect(help.stdout.contains("--privacy"))
         #expect(help.stdout.contains("--json"))
 
-        let statusJSON = try Self.runCLI(arguments: ["--status", "--json"])
+        let statusJSON = try CLIAndLockIntegrationTests.runCLI(arguments: ["--status", "--json"])
         #expect(statusJSON.status == 0)
         let data = Data(statusJSON.stdout.utf8)
         let jsonObject = try JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -394,18 +349,23 @@ struct Wave5AdaptersAndCLITests {
         #expect(jsonObject?["privacyMode"] != nil)
         #expect(jsonObject?["pauseState"] != nil)
         #expect(jsonObject?["filterMode"] != nil)
+        let globalHotKeys = try #require(jsonObject?["globalHotKeys"] as? NSNumber)
+        let hotKeysEnabled = try #require(jsonObject?["hotKeysEnabled"] as? NSNumber)
+        #expect(CFGetTypeID(globalHotKeys) == CFBooleanGetTypeID())
+        #expect(CFGetTypeID(hotKeysEnabled) == CFBooleanGetTypeID())
+        #expect(globalHotKeys.boolValue == hotKeysEnabled.boolValue)
 
         // Invalid combinations exit with 2
-        let conflictingPause = try Self.runCLI(arguments: ["--pause", "--resume"])
+        let conflictingPause = try CLIAndLockIntegrationTests.runCLI(arguments: ["--pause", "--resume"])
         #expect(conflictingPause.status == 2)
 
-        let conflictingHide = try Self.runCLI(arguments: ["--hide", "--show"])
+        let conflictingHide = try CLIAndLockIntegrationTests.runCLI(arguments: ["--hide", "--show"])
         #expect(conflictingHide.status == 2)
 
-        let strayJSON = try Self.runCLI(arguments: ["--json"])
+        let strayJSON = try CLIAndLockIntegrationTests.runCLI(arguments: ["--json"])
         #expect(strayJSON.status == 2)
 
-        let badPrivacy = try Self.runCLI(arguments: ["--privacy", "invalid"])
+        let badPrivacy = try CLIAndLockIntegrationTests.runCLI(arguments: ["--privacy", "invalid"])
         #expect(badPrivacy.status == 2)
     }
 
