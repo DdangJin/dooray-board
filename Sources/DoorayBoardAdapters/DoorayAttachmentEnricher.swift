@@ -296,7 +296,18 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private var activeThreadDetailCount = 0
     private var detailOfflineUntil: Date = .distantPast
     private var recoveryGeneration: UInt64 = 0
-    private var inFlightMemberWaiters: [String: [@Sendable () -> Void]] = [:]
+    // Like thread details, member-name batches and their waiters are owned by enrichQueue until deinit.
+    private final class MemberNameBatch {
+        var remaining: Int
+        var names: [String: String]
+
+        init(remaining: Int, names: [String: String]) {
+            self.remaining = remaining
+            self.names = names
+        }
+    }
+
+    private var inFlightMemberWaiters: [String: [(String, String?) -> Void]] = [:]
     // Keep wire bytes, not the much larger JSON object graph, between lookups.
     private struct CachedLogs {
         let channelId: String
@@ -398,10 +409,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 waiter(id, .failed)
             }
         }
-        let leftoverMemberWaiters = Array(inFlightMemberWaiters.values.joined())
-        inFlightMemberWaiters.removeAll()
-        for waiter in leftoverMemberWaiters {
-            waiter()
+        for (id, waiters) in inFlightMemberWaiters {
+            for waiter in waiters {
+                waiter(id, nil)
+            }
         }
     }
 
@@ -1224,35 +1235,29 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 return
             }
             let now = self.clock.now()
+            var cachedNames: [String: String] = [:]
             var missingIds: [String] = []
             for id in validIds {
-                if !self.hasFreshMemberCacheEntryLocked(id: id, now: now) {
+                if let cached = self.memberNameCache[id],
+                   now.timeIntervalSince(cached.fetchedAt) < (cached.name == nil ? self.memberNameMissTTL : self.memberNameHitTTL) {
+                    cachedNames[id] = cached.name
+                } else {
                     missingIds.append(id)
                 }
             }
             if missingIds.isEmpty {
-                let resolved = self.collectCachedMemberNamesLocked(for: validIds, now: now)
+                let resolved = cachedNames
                 Self.deliverOnQueue(cbQueue) { completion(resolved) }
                 return
             }
 
-            final class BatchWaiterState: @unchecked Sendable {
-                let lock = NSLock()
-                var remaining: Int
-                init(count: Int) { self.remaining = count }
-            }
-            let batchState = BatchWaiterState(count: missingIds.count)
-            let completeOne: @Sendable () -> Void = { [weak self] in
-                let isDone = batchState.lock.withLock {
-                    batchState.remaining -= 1
-                    return batchState.remaining == 0
-                }
-                guard isDone else { return }
-                guard let self else {
-                    Self.deliverOnQueue(cbQueue) { completion([:]) }
-                    return
-                }
-                let resolved = self.collectCachedMemberNamesLocked(for: validIds, now: self.clock.now())
+            // Eviction limits retention between batches, not the result of an active lookup.
+            let batch = MemberNameBatch(remaining: missingIds.count, names: cachedNames)
+            let completeOne: (String, String?) -> Void = { [weak self] id, name in
+                batch.names[id] = name
+                batch.remaining -= 1
+                guard batch.remaining == 0 else { return }
+                let resolved = self == nil ? [:] : batch.names
                 Self.deliverOnQueue(cbQueue) { completion(resolved) }
             }
 
@@ -1278,51 +1283,29 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                     guard let self else { return }
                     self.enrichQueue.async { [weak self] in
                         guard let self else { return }
-                        if didSucceed,
-                           let decodedNames = self.decodeMemberNamesPayload(from: data),
-                           self.purgeGeneration == generationAtStart {
+                        let decodedNames: [String: String]?
+                        if didSucceed, self.purgeGeneration == generationAtStart {
+                            decodedNames = self.decodeMemberNamesPayload(from: data)
+                        } else {
+                            decodedNames = nil
+                        }
+                        if let decodedNames {
                             let storeNow = self.clock.now()
                             for id in chunk {
-                                if let found = decodedNames[id], !found.isEmpty {
-                                    self.memberNameCache[id] = (name: found, fetchedAt: storeNow)
-                                } else {
-                                    self.memberNameCache[id] = (name: nil, fetchedAt: storeNow)
-                                }
+                                self.memberNameCache[id] = (name: decodedNames[id], fetchedAt: storeNow)
                             }
                             self.trimMemberNameCacheIfNeededLocked()
                         }
-                        var callbacksToRun: [@Sendable () -> Void] = []
                         for id in chunk {
-                            if let waiters = self.inFlightMemberWaiters.removeValue(forKey: id) {
-                                callbacksToRun.append(contentsOf: waiters)
+                            guard let waiters = self.inFlightMemberWaiters.removeValue(forKey: id) else { continue }
+                            for waiter in waiters {
+                                waiter(id, decodedNames?[id])
                             }
-                        }
-                        for cb in callbacksToRun {
-                            cb()
                         }
                     }
                 }
             }
         }
-    }
-
-    private func hasFreshMemberCacheEntryLocked(id: String, now: Date) -> Bool {
-        guard let cached = memberNameCache[id] else { return false }
-        let ttl = cached.name != nil ? memberNameHitTTL : memberNameMissTTL
-        return now.timeIntervalSince(cached.fetchedAt) < ttl
-    }
-
-    private func collectCachedMemberNamesLocked(for ids: Set<String>, now: Date) -> [String: String] {
-        var resolved: [String: String] = [:]
-        for id in ids {
-            if let cached = memberNameCache[id],
-               let name = cached.name,
-               !name.isEmpty,
-               now.timeIntervalSince(cached.fetchedAt) < memberNameHitTTL {
-                resolved[id] = name
-            }
-        }
-        return resolved
     }
 
     private func trimMemberNameCacheIfNeededLocked() {
