@@ -548,8 +548,21 @@ extension BoardEngine {
     }
 
     func cancelInFlightSummaryIfNeededLocked(for card: ChannelCard, to effects: inout [BoardEffect]) {
-        let fp = CardSummaryPolicy.fingerprint(for: card)
-        let wasInFlight = inFlightSummaryFingerprints.remove(fp) != nil
+        guard card.isSummarizing || !inFlightSummaryFingerprints.isEmpty else { return }
+        cancelSummaryLocked(for: card, fingerprint: CardSummaryPolicy.fingerprint(for: card), to: &effects)
+    }
+
+    func invalidateChangedSummaryLocked(for before: ChannelCard, at index: Int, to effects: inout [BoardEffect]) {
+        guard before.isSummarizing || !inFlightSummaryFingerprints.isEmpty else { return }
+        let fingerprint = CardSummaryPolicy.fingerprint(for: before)
+        guard before.isSummarizing || inFlightSummaryFingerprints.contains(fingerprint),
+              fingerprint != CardSummaryPolicy.fingerprint(for: _snapshot.cards[index]) else { return }
+        cancelSummaryLocked(for: before, fingerprint: fingerprint, to: &effects)
+        _snapshot.cards[index].isSummarizing = false
+    }
+
+    private func cancelSummaryLocked(for card: ChannelCard, fingerprint: String, to effects: inout [BoardEffect]) {
+        let wasInFlight = inFlightSummaryFingerprints.remove(fingerprint) != nil
         if wasInFlight || card.isSummarizing {
             effects.append(.cancelCardSummary(cardId: card.id))
         }
@@ -579,7 +592,6 @@ extension BoardEngine {
     ) -> (cardId: UUID, messageCount: Int, wasCoalesced: Bool) {
         if let existingIdx = findCardIndexLocked(notification) {
             let beforeCard = _snapshot.cards[existingIdx]
-            let beforeFP = CardSummaryPolicy.fingerprint(for: beforeCard)
             var incoming = notification
             var didCoalesce = false
             if let dupIdx = incoming.matchingDeliveryIndex(in: beforeCard.messages, batch: batch) {
@@ -634,11 +646,7 @@ extension BoardEngine {
                 }
             }
             _snapshot.cards[existingIdx].isVIP = isVIP
-            let afterFP = CardSummaryPolicy.fingerprint(for: _snapshot.cards[existingIdx])
-            if afterFP != beforeFP {
-                cancelInFlightSummaryIfNeededLocked(for: beforeCard, to: &effects)
-                _snapshot.cards[existingIdx].isSummarizing = false
-            }
+            invalidateChangedSummaryLocked(for: beforeCard, at: existingIdx, to: &effects)
             return (_snapshot.cards[existingIdx].id, _snapshot.cards[existingIdx].messages.count, didCoalesce)
         } else {
             let newCard = ChannelCard(

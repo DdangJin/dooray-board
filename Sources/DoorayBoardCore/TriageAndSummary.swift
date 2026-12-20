@@ -129,10 +129,7 @@ public enum CardSummaryPolicy {
 
     public static func shouldSummarize(_ card: ChannelCard) -> Bool {
         guard !card.messages.isEmpty, !card.containsOnlyTest else { return false }
-        let substantiveMessages = card.messages.filter { msg in
-            let hasAttachment = msg.attachment?.hasContent == true
-            return hasAttachment || !isTrivialAcknowledgment(msg.cleanBody)
-        }
+        let substantiveMessages = card.messages.filter(isSubstantive)
         guard !substantiveMessages.isEmpty else { return false }
         if substantiveMessages.count >= minMessageCount {
             return true
@@ -163,19 +160,62 @@ public enum CardSummaryPolicy {
     }
 
     public static func fingerprint(for card: ChannelCard) -> String {
-        let substantive = card.messages.filter { msg in
-            msg.attachment?.hasContent == true || !isTrivialAcknowledgment(msg.cleanBody)
+        // Match buildPrompt's newest-first windows and per-window acknowledgment fallback.
+        let recent = card.messages.prefix(6)
+        let compact = recent.prefix(3)
+        let firstSubstantive = recent.firstIndex(where: isSubstantive)
+        let compactHasSubstantive = firstSubstantive.map { $0 < compact.endIndex } ?? false
+        let isBotCard = card.highestPriority == .bot
+        let fallbackSender = isBotCard ? "봇" : "참여자"
+
+        var hasher = Hasher()
+        hasher.combine(card.title)
+        hasher.combine(isBotCard)
+        for index in recent.indices.reversed() {
+            let message = recent[index]
+            let substantive = firstSubstantive.map { index == $0 || (index > $0 && isSubstantive(message)) } ?? false
+            let includedInFull = substantive || firstSubstantive == nil
+            let includedInCompact = compact.indices.contains(index) && (substantive || !compactHasSubstantive)
+            guard includedInFull || includedInCompact else { continue }
+
+            let body = sanitizeForPrompt(message.cleanBody)
+            let mention = message.priority == .mention
+            let indicatesIssue = !mention && (body.contains("장애") || body.contains("오류")
+                || body.localizedCaseInsensitiveContains("error") || body.localizedCaseInsensitiveContains("sev1"))
+            hasher.combine(message.id)
+            hasher.combine(includedInFull)
+            hasher.combine(includedInCompact)
+            hasher.combine(message.sender.flatMap { $0.isEmpty ? nil : $0 } ?? fallbackSender)
+            // The 120-character compact body is determined by the 220-character full body.
+            hasher.combine(promptExcerpt(body, limit: includedInFull ? 220 : 120))
+            hasher.combine(max(1, message.repeatCount))
+            hasher.combine(mention)
+            hasher.combine(indicatesIssue)
+
+            if includedInFull, let attachment = message.attachment, attachment.hasContent {
+                let text = [attachment.title, attachment.text]
+                    .compactMap { $0.map(sanitizeForPrompt) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " / ")
+                hasher.combine(text.isEmpty ? nil : promptExcerpt(text, limit: 180))
+                // Compact mode only includes the attachment on a single-message card.
+                hasher.combine(!text.isEmpty && card.messages.count == 1)
+            } else {
+                hasher.combine(nil as String?)
+                hasher.combine(false)
+            }
         }
-        let target = substantive.isEmpty ? card.messages : substantive
-        var parts: [String] = []
-        parts.reserveCapacity(target.count)
-        for msg in target {
-            let attTitleCount = msg.attachment?.title?.count ?? 0
-            let attTextCount = msg.attachment?.text?.count ?? 0
-            let priorityKind = msg.priority == .bot ? "B" : "H"
-            parts.append("\(msg.id.uuidString):\(priorityKind):\(msg.cleanBody.count):\(attTitleCount):\(attTextCount)")
-        }
-        return parts.joined(separator: "|")
+        return String(hasher.finalize(), radix: 16)
+    }
+
+    private static func isSubstantive(_ message: DoorayNotification) -> Bool {
+        message.attachment?.hasContent == true || !isTrivialAcknowledgment(message.cleanBody)
+    }
+
+    private static func promptExcerpt(_ text: String, limit: Int) -> String {
+        guard let end = text.index(text.startIndex, offsetBy: limit, limitedBy: text.endIndex),
+              end != text.endIndex else { return text }
+        return String(text[..<text.index(before: end)]) + "…"
     }
 
     public static func sanitizeSummary(_ raw: String) -> String? {

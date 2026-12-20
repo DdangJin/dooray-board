@@ -324,6 +324,161 @@ struct Wave4CoreTests {
         _ = cardId
     }
 
+    @Test("An equal-length attachment revision replaces its request without applying the old response")
+    func equalLengthAttachmentRevisionRejectsLateSummary() throws {
+        var settings = SettingsSnapshot()
+        settings.enableOnDeviceSummary = true
+        let h = makeHarness(settings: settings)
+        let message = DoorayNotification(
+            recId: 1, title: "개발팀", subtitle: nil,
+            body: String(repeating: "배포 여부를 검토합니다. ", count: 10), sender: "참여자 A",
+            priority: .group, deliveredDate: h.clock.now(), isTest: false, channelId: "50"
+        )
+        func requests(_ effects: [BoardEffect]) -> [String] {
+            effects.compactMap { if case .requestCardSummary(_, let fingerprint) = $0 { fingerprint } else { nil } }
+        }
+        func attach(_ text: String) -> [BoardEffect] {
+            h.engine.applyAttachment(
+                notificationId: message.id,
+                attachment: NotificationAttachment(title: nil, text: text, titleLink: nil, colorHex: nil)
+            ).effects
+        }
+
+        let baseline = try #require(requests(h.engine.show(message)).first)
+        let cardId = try #require(h.engine.snapshot.cards.first?.id)
+        h.engine.applyCardSummary(cardId: cardId, fingerprint: baseline, summary: "배포 검토 중", actionTag: "확인 요청", isTransientFailure: false)
+
+        let approval = try #require(requests(attach("승인 요청")).first)
+        h.engine.markCardSummarizing(cardId: cardId, fingerprint: approval)
+        let revision = attach("취소 요청")
+        #expect(revision.compactMap { effect -> UUID? in
+            if case .cancelCardSummary(let id) = effect { return id }
+            return nil
+        } == [cardId])
+        #expect(requests(revision).count == 1)
+        if let cancellation = requests(revision).first {
+            h.engine.markCardSummarizing(cardId: cardId, fingerprint: cancellation)
+        }
+        #expect(h.engine.snapshot.cards.first?.summaryText == "배포 검토 중")
+        #expect(h.engine.snapshot.cards.first?.summaryActionTag == "확인 요청")
+
+        h.engine.applyCardSummary(cardId: cardId, fingerprint: approval, summary: "승인 필요", actionTag: "승인 요청", isTransientFailure: false)
+        #expect(h.engine.snapshot.cards.first?.summaryText == "배포 검토 중")
+        #expect(h.engine.snapshot.cards.first?.summaryActionTag == "확인 요청")
+
+        let cancellation = try #require(requests(revision).first)
+        #expect(cancellation != approval)
+        #expect(h.engine.snapshot.cards.first?.isSummarizing == true)
+        #expect(requests(attach("취소 요청")).isEmpty)
+        h.engine.applyCardSummary(cardId: cardId, fingerprint: cancellation, summary: "배포 취소 필요", actionTag: "완료", isTransientFailure: false)
+        #expect(h.engine.snapshot.cards.first?.summaryText == "배포 취소 필요")
+        #expect(h.engine.snapshot.cards.first?.summaryActionTag == "완료")
+    }
+
+    @Test("Muting by late attachment cancels the queued summary before removing its card")
+    func lateAttachmentMuteCancelsQueuedSummary() throws {
+        var settings = SettingsSnapshot()
+        settings.enableOnDeviceSummary = true
+        settings.mutedKeywords = ["점검 제외"]
+        let h = makeHarness(settings: settings)
+        let message = DoorayNotification(
+            recId: 1, title: "개발팀", subtitle: nil,
+            body: String(repeating: "배포 여부를 검토합니다. ", count: 10),
+            priority: .group, deliveredDate: h.clock.now(), isTest: false, channelId: "50"
+        )
+        let initial = h.engine.show(message)
+        let queuedCardId = try #require(initial.compactMap { effect -> UUID? in
+            if case .requestCardSummary(let card, _) = effect { return card.id }
+            return nil
+        }.first)
+
+        let result = h.engine.applyAttachment(
+            notificationId: message.id,
+            attachment: NotificationAttachment(title: "점검 제외", text: nil, titleLink: nil, colorHex: nil)
+        )
+        #expect(result.applied)
+        #expect(h.engine.snapshot.cards.isEmpty)
+        #expect(result.effects.compactMap { effect -> UUID? in
+            if case .cancelCardSummary(let id) = effect { return id }
+            return nil
+        } == [queuedCardId])
+        #expect(!result.effects.contains { if case .requestCardSummary = $0 { return true }; return false })
+    }
+
+    @Test("Summary identity includes displayed prompt inputs beyond string lengths")
+    func summaryIdentityTracksDisplayedInputs() {
+        let message = DoorayNotification(
+            recId: 1, title: "개발팀", subtitle: nil, body: "승인 요청", sender: "참여자 A",
+            priority: .group, deliveredDate: Date(timeIntervalSince1970: 1_796_173_200), isTest: false
+        )
+        let card = ChannelCard(channelId: nil, title: message.title, messages: [message])
+        let original = CardSummaryPolicy.fingerprint(for: card)
+        var updated = card
+        updated.messages[0].cleanBody = "취소 요청"
+        #expect(CardSummaryPolicy.fingerprint(for: updated) != original)
+        updated = card
+        updated.messages[0].sender = "참여자 B"
+        #expect(CardSummaryPolicy.fingerprint(for: updated) != original)
+        updated = card
+        updated.messages[0].priority = .mention
+        #expect(CardSummaryPolicy.fingerprint(for: updated) != original)
+        updated = card
+        updated.messages[0].repeatCount = 2
+        #expect(CardSummaryPolicy.fingerprint(for: updated) != original)
+        updated = card
+        updated.title = "운영팀"
+        #expect(CardSummaryPolicy.fingerprint(for: updated) != original)
+    }
+
+    @Test("Compact mode identity tracks attachment omission and its acknowledgment fallback")
+    func compactSummaryIdentityTracksItsOwnInputs() {
+        let date = Date(timeIntervalSince1970: 1_796_173_200)
+        let content = DoorayNotification(
+            recId: 1, title: "개발팀", subtitle: nil, body: "배포 승인 요청",
+            priority: .group, deliveredDate: date, isTest: false,
+            attachment: NotificationAttachment(title: "배포", text: "기존 일정 참조", titleLink: nil, colorHex: nil)
+        )
+        let acknowledgments = (2...4).map { recId in
+            DoorayNotification(
+                recId: Int64(recId), title: content.title, subtitle: nil, body: "확인",
+                priority: .group, deliveredDate: date.addingTimeInterval(Double(recId)), isTest: false
+            )
+        }
+        let card = ChannelCard(channelId: nil, title: content.title, messages: [content])
+        var pair = card
+        pair.messages.insert(acknowledgments[0], at: 0)
+        #expect(CardSummaryPolicy.fingerprint(for: card) != CardSummaryPolicy.fingerprint(for: pair))
+
+        var fallback = card
+        fallback.messages.insert(contentsOf: acknowledgments.reversed(), at: 0)
+        let original = CardSummaryPolicy.fingerprint(for: fallback)
+        fallback.messages[0].cleanBody = "감사"
+        #expect(CardSummaryPolicy.fingerprint(for: fallback) != original)
+    }
+
+    @Test("The summary key ignores text outside both prompts, but keeps issue tags from clipped text")
+    func summaryIdentityLimitsBodyAndWindow() {
+        let date = Date(timeIntervalSince1970: 1_796_173_200)
+        let longPrefix = String(repeating: "업무 검토 ", count: 50)
+        let messages = (1...7).reversed().map { recId in
+            DoorayNotification(
+                recId: Int64(recId), title: "개발팀", subtitle: nil,
+                body: recId == 7 ? longPrefix + "확인" : "배포 검토",
+                priority: .group, deliveredDate: date.addingTimeInterval(Double(recId)), isTest: false
+            )
+        }
+        let card = ChannelCard(channelId: nil, title: "개발팀", messages: messages)
+        let original = CardSummaryPolicy.fingerprint(for: card)
+
+        var updated = card
+        updated.messages[6].cleanBody = "요약 대상보다 이전에 받은 긴 공지"
+        updated.messages[0].cleanBody = longPrefix + "검증 자료"
+        #expect(CardSummaryPolicy.fingerprint(for: updated) == original)
+
+        updated.messages[0].cleanBody = longPrefix + "장애"
+        #expect(CardSummaryPolicy.fingerprint(for: updated) != original)
+    }
+
     @Test("Alert-storm bot repeat coalescing folds identical bot alerts within 300s")
     func alertStormBotCoalescing() {
         let h = makeHarness()

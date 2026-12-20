@@ -177,6 +177,8 @@ extension BoardEngine {
         for cIdx in _snapshot.cards.indices {
             if let mIdx = _snapshot.cards[cIdx].messages.firstIndex(where: { $0.id == notificationId }) {
                 let beforePriority = _snapshot.cards[cIdx].highestPriority
+                let beforeCard = _snapshot.cards[cIdx].isSummarizing || !inFlightSummaryFingerprints.isEmpty
+                    ? _snapshot.cards[cIdx] : nil
                 cacheAttachmentLocked(attachment, for: notificationId)
                 let upgradedToMention = attachAndPromoteLocked(
                     &_snapshot.cards[cIdx].messages[mIdx],
@@ -190,8 +192,7 @@ extension BoardEngine {
                 if !_snapshot.cards[cIdx].isPinned
                     && isNotificationMutedByKeywordLocked(updatedMsg, settings: settings, isVIP: cardIsVIP) {
                     logDecisionLocked("board", "filterRemoved", item: updatedMsg, reason: "mutedKeyword")
-                    let beforeCard = _snapshot.cards[cIdx]
-                    cancelInFlightSummaryIfNeededLocked(for: beforeCard, to: &effects)
+                    if let beforeCard { cancelInFlightSummaryIfNeededLocked(for: beforeCard, to: &effects) }
                     _snapshot.cards[cIdx].messages.remove(at: mIdx)
                     _snapshot.cards[cIdx].summaryText = nil
                     _snapshot.cards[cIdx].summaryActionTag = nil
@@ -212,6 +213,9 @@ extension BoardEngine {
                         effects.append(.renderBoard(_snapshot))
                     }
                     return (true, effects)
+                }
+                if let beforeCard {
+                    invalidateChangedSummaryLocked(for: beforeCard, at: cIdx, to: &effects)
                 }
                 if let bIdx = bannerNotifications.firstIndex(where: { $0.id == notificationId }) {
                     bannerNotifications[bIdx] = updatedMsg
