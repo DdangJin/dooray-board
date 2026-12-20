@@ -5,6 +5,73 @@ import Foundation
 import Testing
 
 struct OperationMemoryTests {
+    @Test("Post-render measurements capture delayed graphics growth and stop without another UI event")
+    func delayedGraphics() throws {
+        let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 0))
+        let scheduler = FakeScheduler(clock: clock)
+        let graphics = LockedBox<UInt64>(10)
+        let meter = OperationMemoryMeter(scheduler: scheduler, uptime: {
+            UInt64(clock.now().timeIntervalSince1970 * 1_000_000_000)
+        }, graphics: { graphics.value }, read: {
+            .init(footprintKiB: 100 + graphics.value, rssKiB: 400, processPeakKiB: 900)
+        })
+        let records = LockedArray<String>()
+        let stop = meter.begin(.boardFullScreenSettle) { records.append($0.message) }
+        scheduler.advance(by: 0.25)
+        graphics.value = 200
+        scheduler.advance(by: 0.2)
+        graphics.value = 20
+        scheduler.advance(by: 2.45)
+        #expect(records.isEmpty)
+        scheduler.advance(by: 0.3)
+        stop?()
+        #expect(scheduler.pendingCount == 0)
+        #expect(records.count == 1)
+        let line = try #require(records.last)
+        #expect(line.contains("event=interval ") && line.contains("operation=boardFullScreenSettle"))
+        #expect(line.contains("sampleMaxKiB=300") && line.contains("afterKiB=120"))
+        #expect(line.contains("graphicsBeforeKiB=10") && line.contains("graphicsAfterKiB=20"))
+        #expect(line.contains("graphicsMaxKiB=200") && line.contains("graphicsAtMaxKiB=200"))
+        #expect(line.contains("processPeakAfterKiB=900"))
+    }
+
+    @Test("Local placement records include real graphics ledger readings even when the value is zero")
+    func placementLedger() throws {
+        let meter = OperationMemoryMeter()
+        let records = LockedArray<String>()
+        let cancel = try #require(meter.begin(.boardWindowSettle) { records.append($0.message) })
+        cancel()
+        let line = try #require(records.last)
+        #expect(line.contains("graphicsBeforeKiB="))
+        #expect(line.contains("graphicsAfterKiB="))
+        #expect(line.contains("sampleMaxAtUs="))
+    }
+
+    @Test("Rapid reversal separates placements and preserves unrelated measurements")
+    func interruptedPlacement() {
+        let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 0))
+        let scheduler = FakeScheduler(clock: clock)
+        let meter = OperationMemoryMeter(scheduler: scheduler, uptime: {
+            UInt64(clock.now().timeIntervalSince1970 * 1_000_000_000)
+        }, graphics: { nil })
+        let records = LockedArray<String>()
+        let ai = meter.begin(.aiInference) { records.append($0.message) }
+        let cancel = meter.begin(.boardFullScreenSettle) { records.append($0.message) }
+        scheduler.advance(by: 0.5)
+        cancel?()
+        #expect(records.last?.contains("event=interrupted ") == true)
+        _ = meter.begin(.boardWindowSettle) { records.append($0.message) }
+        scheduler.advance(by: 3.2)
+        #expect(records.count == 2)
+        #expect(records.last?.contains("operation=boardWindowSettle") == true)
+        #expect(records.last?.contains("overlap=true") == true)
+        #expect(records.last?.contains("graphicsMaxKiB=") == false)
+        #expect(scheduler.pendingCount == 1)
+        ai?()
+        #expect(scheduler.pendingCount == 0)
+        #expect(records.count == 3)
+    }
+
     @Test("A worker that never returns cannot keep diagnostics sampling indefinitely")
     func stalledInference() {
         let clock = FakeClock()

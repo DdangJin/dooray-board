@@ -5,6 +5,7 @@ import Foundation
 @MainActor
 public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     var logger: (any LoggerPort)?
+    private var interruptPlacementMeasurement: (@Sendable () -> Void)?
     private let margin: CGFloat = 16
     private let gap: CGFloat = 10
 
@@ -308,6 +309,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public func setDisplaySleeping(_ sleeping: Bool) {
         guard isDisplaySleeping != sleeping else { return }
         isDisplaySleeping = sleeping
+        if sleeping { interruptPlacementSampling() }
         boardPanel?.setDisplaySleeping(sleeping)
         defer { refreshBannerSummaries() }
         if sleeping, expandedBanner != nil {
@@ -469,8 +471,21 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             }
         }
 
+        let changingPlacement = boardPanel.map { $0.placement != placement } ?? false
+        if changingPlacement || boardPanel?.frame != boardRect { interruptPlacementSampling() }
         let finish = logger?.beginMemoryMeasurement(boardPanel == nil ? .boardOpen : .boardRender)
-        defer { finish?() }
+        defer {
+            finish?()
+            if changingPlacement, !isDisplaySleeping, let panel = boardPanel, panel.placement == placement {
+                let operation: MemoryOperation = placement == .fullScreen ? .boardFullScreenSettle : .boardWindowSettle
+                interruptPlacementMeasurement = logger?.beginMemoryMeasurement(operation)
+                let pixels = panel.convertToBacking(NSRect(origin: .zero, size: panel.frame.size))
+                logger?.log("board", "placementGeometry", level: .debug, fields: [
+                    "placement": .code(placement.rawValue), "widthPx": .number(Int(pixels.width.rounded())),
+                    "heightPx": .number(Int(pixels.height.rounded())),
+                ])
+            }
+        }
         let wasVisible = boardPanel?.isVisible == true
         if let existing = boardPanel {
             existing.setDisplaySleeping(isDisplaySleeping || snapshot.isDisplaySleeping)
@@ -587,11 +602,13 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         let windowPanel = boardPanel.flatMap { $0.placement == .window ? $0 : nil }
         let current = windowPanel.map { DisplayRect(nsRect: $0.frame) } ?? settings.boardWindowFrame
         let frame = makeFrame(current, display.visibleFrame)
+        if current != frame { interruptPlacementSampling() }
         windowPanel?.updateBoardFrame(NSRect(displayRect: frame))
         onBoardWindowFrameCommitted?(frame, nil)
     }
 
     private func handleBoardWindowFrameCommitted(_ frame: NSRect) {
+        interruptPlacementSampling()
         let displays = displaysProvider()
         let rect = DisplayRect(nsRect: frame)
         var movedToDisplay: DisplayDescriptor?
@@ -604,8 +621,14 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         onBoardWindowFrameCommitted?(rect, movedToDisplay)
     }
 
+    private func interruptPlacementSampling() {
+        interruptPlacementMeasurement?()
+        interruptPlacementMeasurement = nil
+    }
+
     private func closeBoardPanel() {
         guard let panel = boardPanel else { return }
+        interruptPlacementSampling()
         let finish = logger?.beginMemoryMeasurement(.boardClose)
         defer { finish?() }
         boardPanel = nil

@@ -124,6 +124,14 @@ final class AppSessionCoordinatorTests: XCTestCase {
     }
 
     private final class RecordingLogger: @unchecked Sendable, LoggerPort {
+        private var started: [String] = []
+        var measurements: [String] { lock.withLock { started } }
+
+        func beginMemoryMeasurement(_ operation: MemoryOperation) -> (@Sendable () -> Void)? {
+            lock.withLock { started.append(operation.rawValue) }
+            return nil
+        }
+
         private let lock = NSLock()
         private var entries: [String] = []
 
@@ -1555,6 +1563,27 @@ final class AppSessionCoordinatorTests: XCTestCase {
         defer { restarted.overlay.stop() }
         restarted.overlay.apply([.renderBoard(restarted.engine.snapshot)])
         XCTAssertEqual(try XCTUnwrap(restarted.overlay.boardPanelForTesting).frame, NSRect(displayRect: reset))
+    }
+
+    func testPlacementSamplesOnlyRealTransitionsAfterSynchronousRender() throws {
+        let logger = RecordingLogger()
+        let h = makeHarness(logger: logger)
+        defer { h.overlay.stop() }
+        h.coordinator.applyEffects(h.engine.show(DoorayNotification(
+            recId: 1, title: "Sample", subtitle: nil, body: "Sample", deliveredDate: h.clock.now(), isTest: true
+        ), bypassFilter: true))
+        let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        XCTAssertEqual(panel.placement, .fullScreen)
+        h.coordinator.selectBoardPlacement(.window)
+        h.overlay.relayoutIfNeeded()
+        h.coordinator.selectBoardPlacement(.fullScreen)
+        h.coordinator.selectBoardPlacement(.fullScreen)
+        XCTAssertEqual(panel.placement, .fullScreen)
+        let events = logger.measurements
+        XCTAssertEqual(events.filter { $0.hasSuffix("Settle") }, ["boardWindowSettle", "boardFullScreenSettle"])
+        for i in events.indices where events[i].hasSuffix("Settle") {
+            XCTAssertEqual(events.prefix(i).last, "boardRender")
+        }
     }
 
     func testBoardWindowPlacementToggleDisplaySelectionAndDragFollowTarget() throws {

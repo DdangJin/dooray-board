@@ -40,6 +40,7 @@ public protocol SettingsStorePort: Sendable {
 public enum MemoryOperation: String, Sendable {
     case aiPrewarm, aiInference, imageDownload, imageDecode
     case boardOpen, boardRender, boardClose, bannerShow, bannerUpdate, bannerClose
+    case boardFullScreenSettle, boardWindowSettle
 }
 
 public protocol LoggerPort: Sendable {
