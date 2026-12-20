@@ -297,6 +297,57 @@ final class IntegrationWiringTests: XCTestCase {
         XCTAssertEqual(engine.snapshot.dailyHandledCount, afterRead.dailyHandledCount)
     }
 
+    func testHiddenBannerStackRestoresWithFirstDisplayedDeliveryAfterReconnect() {
+        @MainActor final class Connection {
+            var isConnected = true
+        }
+        let connection = Connection()
+        let clock = FixedClock(Date(timeIntervalSince1970: 1_796_173_200))
+        let calendar = FixedCalendar()
+        let frame = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let primary = DisplayDescriptor(displayId: 1, name: "Built-in", frame: frame, visibleFrame: frame, isPrimary: true)
+        let external = DisplayDescriptor(displayId: 2, name: "External", frame: frame, visibleFrame: frame, isPrimary: false)
+        let settings = MemorySettings(SettingsSnapshot(
+            displayMode: .banner, filterMode: .priorityAll, targetDisplayName: external.name,
+            targetDisplayId: external.displayId, toastDuration: 60, enableOnDeviceSummary: false
+        ))
+        let engine = BoardEngine(clock: clock, calendar: calendar,
+                                 settingsStore: settings, scheduler: InlineScheduler())
+        let overlay = OverlayCoordinator(
+            displaysProvider: { connection.isConnected ? [primary, external] : [primary] },
+            settingsProvider: { settings.load() },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            nowProvider: { clock.now() }, calendar: calendar.calendar
+        )
+        defer { overlay.stop() }
+
+        func note(_ id: Int64) -> DoorayNotification {
+            DoorayNotification(recId: id, title: "Room \(id)", subtitle: nil, body: "Message \(id)",
+                               cleanBody: "Message \(id)", priority: .dm, deliveredDate: clock.now(),
+                               isTest: false, channelId: "\(id)")
+        }
+        let a = note(101)
+        overlay.apply(engine.show(a))
+        XCTAssertEqual(overlay.activeBannerPanelsForTesting.map(\.notification.id), [a.id])
+        overlay.apply(engine.setBannerStackHidden(true))
+
+        connection.isConnected = false
+        overlay.relayoutIfNeeded()
+        let b = note(102)
+        overlay.apply(engine.show(b))
+        XCTAssertEqual(overlay.activeBannerCount, 0)
+        XCTAssertEqual(engine.visibleCount, 2)
+
+        connection.isConnected = true
+        overlay.relayoutIfNeeded()
+        let c = note(103)
+        overlay.apply(engine.show(c))
+        let panels = overlay.activeBannerPanelsForTesting
+        XCTAssertTrue(panels.contains { $0.containsNotification(id: c.id) }, "C displays on the reconnected screen")
+        XCTAssertTrue(panels.contains { $0.containsNotification(id: a.id) },
+                      "Showing C must restore hidden unread A; displayed rooms: \(panels.compactMap { $0.notification.channelId })")
+    }
+
     func testWrappedThreadDeliveryMergesWhenOSArrivesFirst() throws {
         try assertWrappedThreadDelivery(osFirst: true)
     }

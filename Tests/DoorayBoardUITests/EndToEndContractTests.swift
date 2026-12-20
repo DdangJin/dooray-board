@@ -554,6 +554,63 @@ final class EndToEndContractTests: XCTestCase {
         }
     }
 
+    func testSurfaceProbeCapacityAfterPartialThreadRead() {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
+        defer { h.overlay.stop() }
+        func message(_ id: Int64, room: String, sequence: Int64 = 1) -> DoorayNotification {
+            let thread = ThreadIdentity(channelId: room, parentRoom: "Parent", topic: "Topic \(room)")
+            return DoorayNotification(
+                recId: id, title: "Parent | Topic \(room)", subtitle: nil, body: "Message \(id)",
+                deliveredDate: h.clock.now().addingTimeInterval(Double(id)), isTest: false,
+                channelId: room, thread: thread, channelSeq: sequence
+            )
+        }
+        func displayedRooms() -> [String] {
+            h.overlay.activeBannerPanelsForTesting.compactMap(\.notification.channelId)
+        }
+
+        h.threadReplyWatcher.onNotifications?([
+            message(1, room: "1"), message(2, room: "2"), message(3, room: "3"),
+            message(4, room: "4"), message(5, room: "1", sequence: 2)
+        ])
+        h.threadReplyWatcher.onThreadReadThrough?("1", 1)
+        XCTAssertEqual(displayedRooms(), ["1", "2", "3", "4"])
+        XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.first?.groupedNotifications.map(\.recId), [5])
+
+        h.threadReplyWatcher.onNotifications?([message(6, room: "5")])
+        XCTAssertEqual(displayedRooms(), ["2", "3", "4", "5"])
+
+        h.threadReplyWatcher.onThreadReadThrough?("2", 1)
+        XCTAssertEqual(displayedRooms(), ["3", "4", "5"], "A retained banner must still accept read sync")
+        XCTAssertEqual(h.engine.visibleCount, 3)
+    }
+
+    func testSurfaceProbeLateThreadConfirmationSeparatesBanners() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
+        defer { h.overlay.stop() }
+        let thread = ThreadIdentity(channelId: "110", parentRoom: "Parent", topic: "Topic")
+        let candidate = DoorayNotification(
+            recId: 1, title: "Parent | Topic", subtitle: nil, body: "Thread reply",
+            deliveredDate: h.clock.now(), isTest: false, channelId: thread.channelId
+        )
+        let unmapped = DoorayNotification(
+            recId: 2, title: candidate.title, subtitle: nil, body: "Different conversation",
+            deliveredDate: h.clock.now().addingTimeInterval(1), isTest: false
+        )
+        h.coordinator.handleWatcherEvent(.notifications([candidate, unmapped]))
+        XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map { $0.groupedNotifications.map(\.recId) }, [[1, 2]])
+
+        h.threadReplyWatcher.onThreadsConfirmed?([thread])
+        XCTAssertEqual(h.engine.visibleCount, 2)
+        let panels = h.overlay.activeBannerPanelsForTesting
+        XCTAssertEqual(Set(panels.map { $0.groupedNotifications.map(\.recId) }), [[1], [2]])
+
+        let confirmed = try XCTUnwrap(panels.first { $0.groupedNotifications.contains { $0.thread == thread } })
+        try XCTUnwrap(confirmed.onDismissRequested)(confirmed)
+        XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.recId), [2])
+        XCTAssertEqual(h.engine.visibleCount, h.overlay.activeBannerCount)
+    }
+
     func testConfirmingThreadUpdatesOpenBannerWithoutDeliveringItAgain() throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(
             displayMode: .banner,

@@ -5,12 +5,13 @@ import Foundation
 @MainActor
 public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     var logger: (any LoggerPort)?
-    private let maxVisibleBanners = 4
     private let margin: CGFloat = 16
     private let gap: CGFloat = 10
 
+    private var bannerDeliveries: [DoorayNotification] = []
     private var activeBanners: [BannerPanel] = []
     private var fadingBanners: [ObjectIdentifier: BannerPanel] = [:]
+    private var bannerDisplayMissing = false
     var bannerSummarizer: (any MessageSummarizerPort)?
     private var applyingEffects = false
     private weak var expandedBanner: BannerPanel?
@@ -99,7 +100,10 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public var onResetBoardWindowFrame: (() -> Void)?
     public var onStepResizeBoardWindow: ((_ grow: Bool) -> Void)?
 
-    public var activeBannerCount: Int { activeBanners.count }
+    public var activeBannerCount: Int { bannerDisplayMissing ? 0 : activeBanners.count }
+    var presentedBannerDeliveries: [DoorayNotification] {
+        activeBanners.filter(\.isVisible).flatMap(\.groupedNotifications)
+    }
     public func beginBannerNavigation() -> PillActionButton? {
         if navigationPanels.isEmpty {
             navigationPanels = activeBanners.filter(\.isVisible)
@@ -156,7 +160,6 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             guard panel?.navigating == true else { return }
             self?.endBannerNavigation()
         }
-        if wasExpanded { relayoutIfNeeded() }
     }
 
     public var boardPanelForTesting: DedicatedBoardPanel? { boardPanel }
@@ -196,6 +199,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             applyingEffects = nested
             if !nested { refreshBannerSummaries() }
         }
+        var needsReconciliation = false
+        var needsLayout = false
         let lastRenderIdx = effects.lastIndex {
             if case .renderBoard = $0 { return true }
             return false
@@ -209,32 +214,36 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                 }
 
             case .showBanner(let notification):
-                showBanner(notification)
+                guard !isScreenLocked, !latestSnapshot.isScreenLocked else { continue }
+                closeBoardPanel()
+                let finish = logger?.beginMemoryMeasurement(.bannerShow)
+                defer { finish?() }
+                var arrivingID: UUID?
+                if let idx = bannerDeliveries.firstIndex(where: { $0.id == notification.id }) {
+                    bannerDeliveries[idx] = notification
+                } else {
+                    bannerDeliveries.append(notification)
+                    arrivingID = notification.id
+                }
+                reconcileBanners(arrivingID: arrivingID)
+                needsReconciliation = false
+                needsLayout = true
 
             case .updateBanner(let notification):
                 guard !isScreenLocked, !latestSnapshot.isScreenLocked,
-                      let panel = activeBanners.first(where: { $0.containsNotification(id: notification.id) }) else { continue }
-                let finish = logger?.beginMemoryMeasurement(.bannerUpdate)
-                defer { finish?() }
-                let previousSize = panel.cardSize
-                panel.update(with: notification, settings: settingsProvider(), applyFrame: false)
-                if panel.cardSize != previousSize || expandedBanner?.canExpand == false {
-                    relayoutIfNeeded()
-                }
+                      let idx = bannerDeliveries.firstIndex(where: { $0.id == notification.id }) else { continue }
+                bannerDeliveries[idx] = notification
+                needsReconciliation = true
 
             case .dismissBanner(let id):
-                if let panel = activeBanners.first(where: { $0.containsNotification(id: id) }) {
-                    if panel.removeNotification(id: id, applyFrame: false) {
-                        relayoutIfNeeded()
-                    } else if panel.navigating {
-                        retireBanner(panel)
-                    } else {
-                        dismiss(panel, animated: true)
-                    }
+                if let idx = bannerDeliveries.firstIndex(where: { $0.id == id }) {
+                    bannerDeliveries.remove(at: idx)
+                    needsReconciliation = true
                 }
 
             case .dismissAllBanners:
                 dismissAllBanners(animated: true)
+                needsReconciliation = false
 
             case .executeActivation(let action):
                 onActivationAction?(action)
@@ -251,6 +260,12 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                 break
             }
         }
+        if needsReconciliation {
+            let finish = logger?.beginMemoryMeasurement(.bannerUpdate)
+            reconcileBanners()
+            finish?()
+        }
+        if needsReconciliation || needsLayout { relayoutIfNeeded() }
     }
 
     public func setScreenLocked(_ locked: Bool) {
@@ -354,9 +369,16 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         }
         guard !activeBanners.isEmpty || !navigationPanels.isEmpty else { return }
         guard let display = resolveTargetDisplay(settings: settings) else {
-            dismissAllBanners(animated: false)
+            bannerDisplayMissing = true
+            for panel in activeBanners {
+                panel.setSpaceHidden(true)
+                panel.orderOut(nil)
+            }
+            clearExpansion()
+            finishNavigation()
             return
         }
+        bannerDisplayMissing = false
         layoutBanners(in: display, settings: settings)
     }
 
@@ -636,52 +658,78 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         }
     }
 
-    private func showBanner(_ notification: DoorayNotification) {
-        guard !isScreenLocked, !latestSnapshot.isScreenLocked else { return }
+    private func reconcileBanners(arrivingID: UUID? = nil) {
+        let groups = BoardEngine.groupBanners(bannerDeliveries)
         let settings = settingsProvider()
-        guard let display = resolveTargetDisplay(settings: settings) else {
-            dismissAllBanners(animated: false)
-            return
+        let old = activeBanners
+        var matches = Array<BannerPanel?>(repeating: nil, count: groups.count)
+        var available = old
+
+        // Keep the existing controls, scroll position and timer with the conversation
+        // the panel represented, even when a late identity change splits or merges it.
+        for index in groups.indices {
+            guard let last = groups[index].last,
+                  let match = available.firstIndex(where: { $0.notification.id == last.id }) else { continue }
+            matches[index] = available.remove(at: match)
         }
-
-        closeBoardPanel()
-
-        let finish = logger?.beginMemoryMeasurement(.bannerShow)
-        defer { finish?() }
-        if let existingPanel = activeBanners.first(where: { $0.containsNotification(id: notification.id) }) {
-            existingPanel.update(with: notification, settings: settings, applyFrame: false)
-            layoutBanners(in: display, settings: settings)
-            return
-        }
-
-        if let conversationPanel = activeBanners.first(where: { $0.isSameConversation(as: notification) }) {
-            let previousCount = conversationPanel.coalescedMessageCount
-            conversationPanel.coalesce(notification, settings: settings, applyFrame: false)
-            logger?.log("toast", "coalesced", fields: notification.logFields)
-            layoutBanners(in: display, settings: settings)
-            if conversationPanel.coalescedMessageCount > previousCount {
-                conversationPanel.scheduleDismiss(after: settings.toastDuration)
-            }
-            return
-        }
-
-        while activeBanners.count >= maxVisibleBanners {
-            guard let victim = activeBanners.lazy.filter({ $0.notification.priority >= notification.priority }).max(by: {
-                if $0.navigating != $1.navigating { return $0.navigating }
-                return $0.notification.priority < $1.notification.priority
-            }) else { return }
-            if victim.navigating {
-                retireBanner(victim)
-            } else {
-                dismiss(victim, animated: false, relayout: false)
+        for index in groups.indices where matches[index] == nil {
+            let group = groups[index]
+            if let match = available.firstIndex(where: { panel in
+                group.contains { $0.id == panel.notification.id }
+            }) {
+                matches[index] = available.remove(at: match)
+            } else if let match = available.firstIndex(where: { panel in
+                group.contains { panel.containsNotification(id: $0.id) }
+            }) {
+                matches[index] = available.remove(at: match)
             }
         }
 
-        // A user action can synchronously emit dismissBanner. Detach the panel first
-        // so that feedback isn't mistaken for a read arriving during navigation.
+        // Create split-off panels before updating the source panel's membership.
+        var newPanels: [BannerPanel] = []
+        for index in groups.indices where matches[index] == nil {
+            let group = groups[index]
+            let panel = makeBannerPanel(group[0], settings: settings)
+            panel.awaitingPresentation = true
+            if let source = old.first(where: { panel in group.contains { panel.containsNotification(id: $0.id) } }) {
+                panel.inheritDismissLifetime(from: source)
+            }
+            matches[index] = panel
+            newPanels.append(panel)
+        }
+        for panel in available {
+            if panel.navigating { retireBanner(panel) }
+            else { dismiss(panel, animated: false, relayout: false) }
+        }
+
+        for (group, match) in zip(groups, matches) {
+            guard let panel = match, panel.groupedNotifications != group else { continue }
+            let arrival = group.first { $0.id == arrivingID && !panel.containsNotification(id: $0.id) }
+            let previousCount = panel.coalescedMessageCount
+            panel.replaceBannerGroup(group, settings: settings, animatingArrival: arrival != nil)
+            if let arrival {
+                logger?.log("toast", "coalesced", fields: arrival.logFields)
+                if panel.coalescedMessageCount > previousCount {
+                    panel.scheduleDismiss(after: settings.toastDuration)
+                }
+            }
+        }
+        activeBanners.append(contentsOf: newPanels)
+    }
+
+    private func dismissFromUser(_ panel: BannerPanel) {
+        // Detach before synchronously sending feedback to Core, not as an external read.
+        let ids = Set(panel.groupedNotifications.map(\.id))
+        bannerDeliveries.removeAll { ids.contains($0.id) }
+        dismiss(panel, animated: true, relayout: false)
+        reconcileBanners()
+        relayoutIfNeeded()
+    }
+
+    private func makeBannerPanel(_ notification: DoorayNotification, settings: SettingsSnapshot) -> BannerPanel {
         let snoozeHandler: ((BannerPanel) -> Void)? = onCardSnooze != nil ? { [weak self] p in
             guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }
-            self.dismiss(p, animated: true)
+            self.dismissFromUser(p)
             self.onCardSnooze?(p.notification.id, 30 * 60)
         } : nil
 
@@ -706,17 +754,17 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         }
         panel.onDismissRequested = { [weak self] p in
             guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }
-            self.dismiss(p, animated: true)
+            self.dismissFromUser(p)
             self.onBannerDismissed?(p.notification)
         }
         panel.onActivateRequested = { [weak self] p, optionPressed in
             guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }
-            self.dismiss(p, animated: true)
+            self.dismissFromUser(p)
             self.onBannerActivated?(p.notification, optionPressed)
         }
         panel.onSnoozeDurationRequested = onCardSnooze != nil ? { [weak self] p, duration in
             guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }
-            self.dismiss(p, animated: true)
+            self.dismissFromUser(p)
             self.onCardSnooze?(p.notification.id, duration)
         } : nil
         panel.onMuteChannelRequested = onChannelMute != nil ? { [weak self] p in
@@ -742,15 +790,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             }
         }
 
-        activeBanners.append(panel)
-        // Ordering a new panel on screen redirects VoiceOver's default action even
-        // when the original button has not moved. Keep it off screen until navigation ends.
-        if !navigationPanels.isEmpty {
-            panel.awaitingPresentation = true
-            return
-        }
-
-        layoutBanners(in: display, settings: settings, arriving: panel)
+        return panel
     }
 
     private func toggleBannerExpansion(_ panel: BannerPanel) {
@@ -828,7 +868,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         relayoutIfNeeded()
     }
 
-    private func layoutBanners(in display: DisplayDescriptor, settings: SettingsSnapshot, arriving: BannerPanel? = nil) {
+    private func layoutBanners(in display: DisplayDescriptor, settings: SettingsSnapshot) {
         defer { if !applyingEffects { refreshBannerSummaries() } }
         if let expandedBanner,
            !expandedBanner.canExpand || settings.privacyModeEnabled || settings.displayMode != .banner
@@ -882,21 +922,13 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             panel.applyMeasuredFrame(frame, display: panel.isVisible)
         }
         for panel in visible {
-            if panel === arriving {
-                showArrivingBanner(panel, duration: settings.toastDuration, animated: expanded == nil)
-            } else if panel.awaitingPresentation {
+            if panel.awaitingPresentation {
                 panel.awaitingPresentation = false
-                panel.showWithoutActivating()
-                panel.syncHoverFromCursor()
-                didPresent(panel, duration: settings.toastDuration)
+                showArrivingBanner(panel, duration: settings.toastDuration, animated: expanded == nil)
             } else {
                 if restoring.contains(panel) { panel.showWithoutActivating() }
                 panel.syncHoverFromCursor()
             }
-        }
-        if let arriving, arriving.isSpaceHidden {
-            // New arrivals can start out hidden on a short screen. Their full lifetime is paused.
-            arriving.scheduleDismiss(after: settings.toastDuration)
         }
     }
 
@@ -924,11 +956,13 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                 "seq": .number(notification.channelSeq),
             ])
         }
-        panel.scheduleDismiss(after: duration)
+        panel.startPresentationLifetime(duration: duration)
     }
 
     private func dismissAllBanners(animated: Bool) {
         if !animated { finishFadingBanners() }
+        bannerDeliveries.removeAll()
+        bannerDisplayMissing = false
         clearExpansion()
         finishNavigation()
         let copy = activeBanners

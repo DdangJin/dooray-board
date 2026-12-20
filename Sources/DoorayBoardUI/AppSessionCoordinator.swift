@@ -762,7 +762,8 @@ public final class AppSessionCoordinator {
     }
 
     public func recentNotificationMenuItems() -> [RecentNotificationMenuItem] {
-        engine.recentHistory(fallbackCandidates: watcherFallbackCandidates)
+        engine.recentHistory(fallbackCandidates: watcherFallbackCandidates,
+                             presentedBanners: overlayCoordinator.presentedBannerDeliveries)
     }
 
     public func nextReplayableTitle() -> String? {

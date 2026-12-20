@@ -340,8 +340,13 @@ extension BoardEngine {
 
     private func removeMutedChannelStateLocked(title: String) -> [BoardEffect] {
         var effects: [BoardEffect] = []
-        func matchesMuted(_ item: DoorayNotification) -> Bool {
+        func matchesTitle(_ item: DoorayNotification) -> Bool {
             ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: item.title, targetTitle: title, thread: item.thread)
+        }
+        let mutedGroups = bannerGroupsLocked.filter { $0.contains(where: matchesTitle) }
+        let groupedIDs = Set(mutedGroups.joined().map(\.id))
+        func matchesMuted(_ item: DoorayNotification) -> Bool {
+            groupedIDs.contains(item.id) || matchesTitle(item)
         }
         func matchesMutedCard(_ card: ChannelCard) -> Bool {
             ChannelTitleMatcher.matchesRoomOrParent(
@@ -479,6 +484,7 @@ extension BoardEngine {
                 return true
             }
         }
+        enforceBannerCapacityLocked(to: &effects)
 
         if hasMutedKeywords {
             prunePausedArrivalsLocked { item in

@@ -204,58 +204,6 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertFalse(target.isEnabled)
     }
 
-    func testWeakerBannerDoesNotReplaceFullPriorityStack() {
-        let coordinator = makeBannerCoordinator(settings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
-        defer { coordinator.stop() }
-        func note(_ id: Int64, priority: PriorityTier, room: Int64? = nil) -> DoorayNotification {
-            DoorayNotification(recId: id, title: "Room \(room ?? id)", subtitle: nil, body: "Message \(id)",
-                               priority: priority, deliveredDate: Date(), isTest: true)
-        }
-        let mentions = (1...4).map { note(Int64($0), priority: .mention) }
-        coordinator.apply(mentions.map(BoardEffect.showBanner))
-        coordinator.apply([.showBanner(note(5, priority: .bot))])
-        XCTAssertEqual(coordinator.activeBannerPanelsForTesting.map(\.notification.recId), [1, 2, 3, 4])
-
-        coordinator.apply([.showBanner(note(6, priority: .group, room: 2)),
-                           .showBanner(note(7, priority: .mention))])
-        XCTAssertEqual(coordinator.activeBannerPanelsForTesting.map(\.notification.recId), [6, 3, 4, 7])
-        XCTAssertEqual(coordinator.activeBannerPanelsForTesting.first?.notification.priority, .mention)
-        XCTAssertEqual(coordinator.activeBannerPanelsForTesting.first?.coalescedMessageCount, 2)
-
-        coordinator.apply([.dismissBanner(mentions[2].id), .showBanner(note(5, priority: .bot))])
-        XCTAssertEqual(coordinator.activeBannerPanelsForTesting.map(\.notification.recId), [6, 4, 7, 5])
-    }
-
-    func testVoiceOverPreservesSelectedBannerAtCapacityInEveryCorner() throws {
-        for position in BannerPosition.allCases {
-            let settings = SettingsSnapshot(displayMode: .banner, toastDuration: 0, bannerPosition: position)
-            let coordinator = makeBannerCoordinator(settings: settings)
-            defer { coordinator.stop() }
-            XCTAssertNil(coordinator.beginBannerNavigation())
-            func show(_ index: Int) {
-                coordinator.apply([.showBanner(DoorayNotification(
-                    recId: Int64(index), title: "Room \(index)", subtitle: nil, body: "Message",
-                    priority: index == 2 ? .bot : .mention, deliveredDate: Date(), isTest: true
-                ))])
-            }
-            show(1)
-            show(2)
-            let target = try XCTUnwrap(coordinator.beginBannerNavigation())
-            let window = try XCTUnwrap(target.window)
-            let initialFrame = window.frame
-            for index in 3...6 {
-                show(index)
-                XCTAssertEqual(window.frame, initialFrame)
-                XCTAssertTrue(target.isEnabled)
-                XCTAssertFalse(try XCTUnwrap(coordinator.activeBannerPanelsForTesting.last).isVisible)
-            }
-            XCTAssertTrue(target.accessibilityPerformPress())
-            assertStackedWithoutOverlap(coordinator.activeBannerPanelsForTesting)
-            XCTAssertFalse(target.accessibilityPerformPress())
-            XCTAssertEqual(coordinator.activeBannerCount, 3)
-        }
-    }
-
     func testLeavingBannerNavigationShowsOnlyPendingUnreadBanners() throws {
         let coordinator = makeBannerCoordinator(settings: SettingsSnapshot(displayMode: .banner, toastDuration: 10))
         defer { coordinator.stop() }

@@ -117,6 +117,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var persistentAttTextLabel: NSTextField?
     private var progressTrackView: BannerProgressTrackView?
     private var progressFillView: NSView?
+    private var hasDismissLifetime = false
     private var currentDuration: Double = 0
     private var totalDismissDuration: Double = 0
     private var remainingDismissDuration: Double = 0
@@ -497,9 +498,14 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         groupedNotifications.contains { $0.id == id }
     }
 
-    /// Mirrors Core's banner grouping (`BoardEngine.bannerGroupsLocked`): a group is keyed by its first notification.
-    public func isSameConversation(as notification: DoorayNotification) -> Bool {
-        groupedNotifications.first?.isSameBannerConversation(as: notification) ?? false
+    func replaceBannerGroup(_ group: [DoorayNotification], settings: SettingsSnapshot, animatingArrival: Bool) {
+        self.settings = settings
+        updateSharingType(hideFromScreenSharing: settings.hideFromScreenSharing)
+        let previousCount = coalescedMessageCount
+        groupedNotifications = group
+        rebuildDisplayMessages()
+        render(applyFrame: false)
+        if animatingArrival && coalescedMessageCount > previousCount { animateInPlaceUpdate() }
     }
 
     /// Distinct messages coalesced into this banner; identical re-deliveries count once.
@@ -606,8 +612,24 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
     }
 
+    func inheritDismissLifetime(from source: BannerPanel) {
+        guard source.hasDismissLifetime else { return }
+        hasDismissLifetime = true
+        currentDuration = source.currentDuration
+        totalDismissDuration = source.totalDismissDuration
+        let elapsed = source.dismissStartedAt.map { max(0, source.nowProvider().timeIntervalSince($0)) } ?? 0
+        remainingDismissDuration = max(0, source.remainingDismissDuration - elapsed)
+        pausedProgressFraction = totalDismissDuration > 0 ? remainingDismissDuration / totalDismissDuration : 0
+    }
+
+    func startPresentationLifetime(duration: Double) {
+        if hasDismissLifetime { syncPauseState() }
+        else { scheduleDismiss(after: duration) }
+    }
+
     public func scheduleDismiss(after duration: Double) {
         guard !awaitingPresentation else { return }
+        hasDismissLifetime = true
         dismissTimer.invalidate()
         currentDuration = duration
         totalDismissDuration = max(0, duration)

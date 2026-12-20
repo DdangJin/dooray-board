@@ -256,6 +256,16 @@ final class BannerExpansionPlacementTests: XCTestCase {
             }
             XCTAssertFalse(panel.isExpanded, transition)
             XCTAssertFalse(coordinator.isMonitoringBannerExpansion, transition)
+            if transition == "display gone" {
+                XCTAssertFalse(panel.isVisible)
+                XCTAssertFalse(panel.hasDismissTimerForTesting)
+                fixture.now.addTimeInterval(60)
+                fixture.displayAvailable = true
+                coordinator.relayoutIfNeeded()
+                XCTAssertTrue(panel.isVisible)
+                XCTAssertTrue(panel.hasDismissTimerForTesting)
+                XCTAssertEqual(panel.progressRemainingFractionForTesting, 0.8, accuracy: 0.01)
+            }
         }
     }
 

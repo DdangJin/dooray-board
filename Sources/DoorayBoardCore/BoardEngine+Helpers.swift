@@ -835,32 +835,61 @@ extension BoardEngine {
             bannerNotifications[idx] = notification
             return true
         }
-        var groups = bannerGroupsLocked
-        if groups.count >= maxVisibleBanners,
-           !groups.contains(where: { $0[0].isSameBannerConversation(as: notification) }) {
-            // Stable ordering selects the oldest of the weakest conversations.
-            groups.sort { Self.bannerGroupPriority($0) > Self.bannerGroupPriority($1) }
+        let groups = bannerGroupsLocked
+        let existingGroup = groups.first { $0[0].isSameBannerConversation(as: notification) }
+        if existingGroup == nil, groups.count >= maxVisibleBanners {
+            let victims = groups.sorted(by: bannerEvictsBefore)
             let lastVictimIndex = groups.count - maxVisibleBanners
             let incoming = groupPriority ?? notification.priority
-            guard userRequested || Self.bannerGroupPriority(groups[lastVictimIndex]) >= incoming else { return false }
-            for victim in groups[...lastVictimIndex] {
-                removeBannerNotificationsLocked(victim)
-                // Replay may show a weaker alert, as may the first member of a restored group.
-                // Those cases cannot rely on the overlay's ordinary replacement rule.
-                if !_snapshot.isBannerStackHidden && Self.bannerGroupPriority(victim) < notification.priority {
-                    for message in victim { effects.append(.dismissBanner(message.id)) }
-                }
-            }
+            guard userRequested || Self.bannerGroupPriority(victims[lastVictimIndex]) >= incoming else { return false }
+            for victim in victims[...lastVictimIndex] { evictBannerGroupLocked(victim, to: &effects) }
+        }
+        if bannerAdmissionOrder.count > bannerNotifications.count {
+            let liveIDs = Set(bannerNotifications.lazy.map(\.id))
+            bannerAdmissionOrder = bannerAdmissionOrder.filter { liveIDs.contains($0.key) }
+        }
+        if let existingGroup {
+            bannerAdmissionOrder[notification.id] = bannerGroupAdmissionOrder(existingGroup)
+        } else {
+            bannerAdmissionOrder[notification.id] = nextBannerAdmission
+            nextBannerAdmission += 1
         }
         bannerNotifications.append(notification)
         return true
     }
 
-    /// One entry per visible banner (notifications of one conversation share a banner), each in arrival order,
-    /// ordered by the conversation's first arrival.
-    var bannerGroupsLocked: [[DoorayNotification]] {
+    private func bannerGroupAdmissionOrder(_ group: [DoorayNotification]) -> UInt64 {
+        group.lazy.compactMap { self.bannerAdmissionOrder[$0.id] }.min() ?? .max
+    }
+
+    private func bannerEvictsBefore(_ lhs: [DoorayNotification], _ rhs: [DoorayNotification]) -> Bool {
+        let leftPriority = Self.bannerGroupPriority(lhs)
+        let rightPriority = Self.bannerGroupPriority(rhs)
+        if leftPriority != rightPriority { return leftPriority > rightPriority }
+        return bannerGroupAdmissionOrder(lhs) < bannerGroupAdmissionOrder(rhs)
+    }
+
+    private func evictBannerGroupLocked(_ group: [DoorayNotification], to effects: inout [BoardEffect]) {
+        removeBannerNotificationsLocked(group)
+        if !_snapshot.isBannerStackHidden {
+            effects.append(contentsOf: group.map { .dismissBanner($0.id) })
+        }
+    }
+
+    func enforceBannerCapacityLocked(to effects: inout [BoardEffect]) {
+        let groups = bannerGroupsLocked
+        guard groups.count > maxVisibleBanners else { return }
+        for victim in groups.sorted(by: bannerEvictsBefore).prefix(groups.count - maxVisibleBanners) {
+            evictBannerGroupLocked(victim, to: &effects)
+        }
+    }
+
+    var bannerGroupsLocked: [[DoorayNotification]] { Self.groupBanners(bannerNotifications) }
+
+    /// Groups the admitted deliveries in arrival order, using the first member as the conversation anchor.
+    package static func groupBanners(_ notifications: [DoorayNotification]) -> [[DoorayNotification]] {
         var groups: [[DoorayNotification]] = []
-        for item in bannerNotifications {
+        for item in notifications {
             if let idx = groups.firstIndex(where: { $0[0].isSameBannerConversation(as: item) }) {
                 groups[idx].append(item)
             } else {
@@ -886,14 +915,20 @@ extension BoardEngine {
         bannerNotifications.removeAll { groupIds.contains($0.id) }
     }
 
-    func wakeMatchingSnoozedCardIfNeededLocked(_ item: DoorayNotification, mergeIntoBoard: Bool = true, to effects: inout [BoardEffect]) -> Bool {
+    func wakeMatchingSnoozedCardIfNeededLocked(
+        _ item: DoorayNotification, restoringBanners: Bool = false,
+        userRequested: Bool = false, to effects: inout [BoardEffect]
+    ) -> Bool {
         var wokeAny = false
         while let idx = _snapshot.snoozedCards.firstIndex(where: { $0.card.isSameConversation(as: item) }) {
             let entry = _snapshot.snoozedCards.remove(at: idx)
-            if mergeIntoBoard {
-                _ = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
+            if restoringBanners {
+                restoreBannerGroupLocked(
+                    entry.card, preferredID: nil, groupPriority: min(entry.card.highestPriority, item.priority),
+                    userRequested: userRequested, to: &effects
+                )
             } else {
-                restoreBannerGroupLocked(entry.card, preferredID: nil, to: &effects)
+                _ = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
             }
             wokeAny = true
             logMessagesLocked(entry.card.messages, category: "board", event: "snoozeWoke", reason: "newMessage")

@@ -88,6 +88,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var confirmedThreads: [String: ThreadIdentity] = [:]
     var confirmedThreadOrder: [String] = []
     var bannerNotifications: [DoorayNotification] = []
+    var bannerAdmissionOrder: [UUID: UInt64] = [:]
+    var nextBannerAdmission: UInt64 = 0
     struct PendingFilteredDelivery {
         var item: DoorayNotification
         var awaitingAttachment: Bool
@@ -582,7 +584,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 continue
             }
 
-            if wakeMatchingSnoozedCardIfNeededLocked(item, mergeIntoBoard: false, to: &presentationEffects) {
+            if wakeMatchingSnoozedCardIfNeededLocked(item, restoringBanners: true,
+                                                     userRequested: origin == .replay, to: &presentationEffects) {
                 wokeSnoozed = true
             }
 
@@ -649,10 +652,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     })
                 if reveal { effects.append(contentsOf: revealBannerStackLocked()) }
             } else {
-                // Preserve the order of replacement and coalescing within the batch.
                 for effect in presentationEffects {
-                    if case let .showBanner(item) = effect,
-                       let current = bannerNotifications.first(where: { $0.id == item.id }) {
+                    if case let .showBanner(item) = effect {
+                        guard let current = bannerNotifications.first(where: { $0.id == item.id }) else { continue }
                         effects.append(.showBanner(current))
                     } else {
                         effects.append(effect)

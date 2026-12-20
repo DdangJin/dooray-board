@@ -328,7 +328,10 @@ extension BoardEngine {
         return effects
     }
 
-    public func recentHistory(fallbackCandidates: [DoorayNotification] = []) -> [RecentNotificationMenuItem] {
+    public func recentHistory(
+        fallbackCandidates: [DoorayNotification] = [],
+        presentedBanners: [DoorayNotification]? = nil
+    ) -> [RecentNotificationMenuItem] {
         lock.lock()
         defer { lock.unlock() }
 
@@ -338,6 +341,12 @@ extension BoardEngine {
             let attTitle = item.attachment?.title?.trimmingCharacters(in: .whitespacesAndNewlines)
             let bodyText = item.cleanBody.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
             let snippet = !bodyText.isEmpty ? bodyText : (attTitle ?? "")
+            let isVisible: Bool
+            if settings.displayMode == .banner, !_snapshot.isBannerStackHidden, let presentedBanners {
+                isVisible = presentedBanners.contains { $0.id == item.id || (item.recId > 0 && $0.recId == item.recId) }
+            } else {
+                isVisible = isRecentNotificationVisibleLocked(item, displayMode: settings.displayMode)
+            }
             return RecentNotificationMenuItem(
                 id: item.id,
                 title: item.title,
@@ -345,7 +354,7 @@ extension BoardEngine {
                 snippet: snippet,
                 priority: item.priority,
                 deliveredDate: item.deliveredDate,
-                isCurrentlyVisible: isRecentNotificationVisibleLocked(item, displayMode: settings.displayMode),
+                isCurrentlyVisible: isVisible,
                 thread: item.thread
             )
         }

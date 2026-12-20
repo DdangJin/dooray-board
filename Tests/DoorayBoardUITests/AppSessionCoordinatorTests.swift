@@ -433,6 +433,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         initialSettings: SettingsSnapshot? = nil,
         primaryVisibleFrame: DisplayRect? = nil,
         extraDisplays: [DisplayDescriptor] = [],
+        displaysProvider: (() -> [DisplayDescriptor])? = nil,
         logger: (any LoggerPort)? = nil,
         bannerCalendar: Calendar? = nil
     ) -> Harness {
@@ -475,7 +476,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             readSyncWatcher: readSync
         )
         let overlay = OverlayCoordinator(
-            displaysProvider: { [display] + extraDisplays },
+            displaysProvider: { displaysProvider?() ?? [display] + extraDisplays },
             settingsProvider: { settings.load() },
             motionInputProvider: { workspace.accessibilityMotionInput() },
             mentionMatcher: MentionHighlighter(),
@@ -535,6 +536,175 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
     override func setUp() async throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
+    }
+
+    func testWeakerBannerDoesNotReplaceFullPriorityStack() {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
+        defer { h.overlay.stop() }
+        func note(_ id: Int64, priority: PriorityTier, room: Int64? = nil) -> DoorayNotification {
+            DoorayNotification(recId: id, title: "Room \(room ?? id)", subtitle: nil, body: "Message \(id)",
+                               priority: priority, deliveredDate: h.clock.now(), isTest: false,
+                               channelId: String(room ?? id))
+        }
+        let mentions = (1...4).map { note(Int64($0), priority: .mention) }
+        h.coordinator.handleWatcherEvent(.notifications(mentions))
+        h.coordinator.handleWatcherEvent(.notifications([note(5, priority: .bot)]))
+        XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.recId), [1, 2, 3, 4])
+
+        h.coordinator.handleWatcherEvent(.notifications([note(6, priority: .group, room: 2),
+                                                          note(7, priority: .mention)]))
+        XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.recId), [6, 3, 4, 7])
+        XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.first?.notification.priority, .mention)
+        XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.first?.coalescedMessageCount, 2)
+
+        h.coordinator.handleReadSyncEvent(.channelRead(channelId: "3", knownTitles: [], observedAt: h.clock.now()))
+        h.coordinator.handleWatcherEvent(.notifications([note(8, priority: .bot, room: 5)]))
+        XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.recId), [6, 4, 7, 8])
+    }
+
+    func testVoiceOverPreservesSelectedBannerAtCapacityInEveryCorner() throws {
+        for position in BannerPosition.allCases {
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: .banner, toastDuration: 0, bannerPosition: position
+            ))
+            defer { h.overlay.stop() }
+            h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+            XCTAssertNil(h.overlay.beginBannerNavigation())
+            func show(_ index: Int) {
+                h.coordinator.handleWatcherEvent(.notifications([
+                    DoorayNotification(recId: Int64(index), title: "Room \(index)", subtitle: nil,
+                                       body: "Message \(index)", priority: index == 2 ? .bot : .mention,
+                                       deliveredDate: h.clock.now(), isTest: false, channelId: String(index))
+                ]))
+            }
+            show(1)
+            show(2)
+            let target = try XCTUnwrap(h.overlay.beginBannerNavigation())
+            let window = try XCTUnwrap(target.window)
+            let initialFrame = window.frame
+            for index in 3...6 {
+                show(index)
+                XCTAssertEqual(window.frame, initialFrame)
+                XCTAssertTrue(target.isEnabled)
+                XCTAssertFalse(try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.last).isVisible)
+            }
+            XCTAssertTrue(target.accessibilityPerformPress())
+            XCTAssertFalse(target.accessibilityPerformPress())
+            XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.recId), [3, 4, 5, 6])
+            XCTAssertEqual(h.engine.visibleCount, 4)
+            XCTAssertEqual(h.engine.snapshot.dailyHandledCount, 0)
+        }
+    }
+
+    func testVoiceOverOverflowPresentsTheLatestFourEqualPriorityRooms() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
+        defer { h.overlay.stop() }
+        h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+
+        func deliver(_ number: Int) {
+            h.coordinator.handleWatcherEvent(.notifications([
+                DoorayNotification(recId: Int64(number), title: "Room \(number)", subtitle: nil,
+                                   body: "Message \(number)", priority: .group,
+                                   deliveredDate: h.clock.now().addingTimeInterval(Double(number) - 6),
+                                   isTest: false, channelId: "room-\(number)")
+            ]))
+        }
+
+        for number in 1...4 { deliver(number) }
+        func shown() -> [Int64] {
+            h.overlay.activeBannerPanelsForTesting.filter(\.isVisible).map(\.notification.recId)
+        }
+        XCTAssertEqual(shown(), [1, 2, 3, 4])
+        _ = try XCTUnwrap(h.overlay.beginBannerNavigation())
+        deliver(5)
+        deliver(6)
+        XCTAssertFalse(shown().contains(5))
+        XCTAssertFalse(shown().contains(6))
+
+        h.overlay.endBannerNavigation()
+        XCTAssertEqual(shown(), [3, 4, 5, 6])
+        let markedVisible = h.coordinator.recentNotificationMenuItems()
+            .filter(\.isCurrentlyVisible).map(\.title).sorted()
+        XCTAssertEqual(markedVisible, ["Room 3", "Room 4", "Room 5", "Room 6"])
+    }
+    func testRecentRowRecoversBannerWhenSelectedDisplayReconnects() throws {
+        let frame = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let primary = DisplayDescriptor(displayId: 1, name: "Primary", frame: frame, visibleFrame: frame, isPrimary: true)
+        let target = DisplayDescriptor(displayId: 2, name: "External", frame: frame, visibleFrame: frame, isPrimary: false)
+        var displays = [primary, target]
+        let h = makeHarness(
+            initialSettings: SettingsSnapshot(displayMode: .banner, targetDisplayName: target.name,
+                                              targetDisplayId: target.displayId, toastDuration: 0),
+            displaysProvider: { displays }
+        )
+        defer { h.overlay.stop() }
+        h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+
+        let note = DoorayNotification(recId: 1, title: "Display Test Room", subtitle: nil, body: "Example",
+                                      priority: .group, deliveredDate: h.clock.now(), isTest: false, channelId: "display-test")
+        h.coordinator.handleWatcherEvent(.notifications([note]))
+        let initialBanner = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        XCTAssertTrue(initialBanner.isVisible)
+        displays = [primary]
+        h.overlay.relayoutIfNeeded()
+        XCTAssertFalse(initialBanner.isVisible)
+        XCTAssertEqual(h.coordinator.recentNotificationMenuItems().first?.isCurrentlyVisible, false)
+        displays = [primary, target]
+        h.overlay.relayoutIfNeeded()
+
+        let wasShown = h.overlay.activeBannerPanelsForTesting.contains { $0.isVisible && $0.notification.id == note.id }
+        let quick = QuickControlPanel(callbacks: h.coordinator.buildQuickControlCallbacks())
+        defer { quick.dismiss() }
+        let state = h.coordinator.buildQuickControlState(displays: displays)
+        XCTAssertEqual(state.recentItems.map(\.id), [note.id])
+        XCTAssertEqual(state.recentItems.first?.isCurrentlyVisible, wasShown)
+        quick.show(anchoredTo: NSRect(x: -4000, y: -4240, width: 48, height: 24), state: state,
+                   visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 800))
+        quick.simulateRecentDrawerToggleForTesting()
+        quick.simulateRecentRowTapForTesting(index: 0)
+        let opens = h.workspace.openedURLs.count + h.workspace.activateCount
+        XCTAssertEqual(opens, wasShown ? 1 : 0)
+        if !wasShown {
+            XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.filter(\.isVisible).map(\.notification.id), [note.id])
+        }
+    }
+    func testGroupedBannerMuteAppliesToBothTitlesOfRenamedRoom() throws {
+        for temporarily in [false, true] {
+            for renamed in [false, true] {
+                let h = makeHarness(initialSettings: SettingsSnapshot(
+                    displayMode: .banner, toastDuration: 0, enableOnDeviceSummary: false
+                ))
+                defer { h.overlay.stop() }
+                let oldTitle = "질문방"
+                let currentTitle = renamed ? "질문방 새이름" : oldTitle
+                let first = DoorayNotification(
+                    recId: 911, title: oldTitle, subtitle: nil, body: "첫 번째 질문",
+                    deliveredDate: h.clock.now().addingTimeInterval(-2), isTest: false, channelId: "2201"
+                )
+                let second = DoorayNotification(
+                    recId: 912, title: currentTitle, subtitle: nil, body: "두 번째 질문",
+                    deliveredDate: h.clock.now().addingTimeInterval(-1), isTest: false, channelId: "2201"
+                )
+                let unrelated = bannerNote(913, "다른 대화", room: "2202")
+                h.coordinator.handleWatcherEvent(.notifications([first, second, unrelated]))
+                let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.id == second.id })
+                XCTAssertEqual(panel.groupedNotifications.map(\.recId), [911, 912])
+                let menu = panel.contextMenuForTesting()
+                if temporarily {
+                    let submenu = try XCTUnwrap(menu.items.first { $0.title == "이 대화방 일시 알림 끄기" }?.submenu)
+                    let index = try XCTUnwrap(submenu.items.firstIndex { $0.title == "1시간 동안 알림 끄기" })
+                    submenu.performActionForItem(at: index)
+                    XCTAssertNotNil(h.settings.load().mutedUntilByTitle[currentTitle])
+                } else {
+                    let index = try XCTUnwrap(menu.items.firstIndex { $0.title == "이 대화방 숨기기" })
+                    menu.performActionForItem(at: index)
+                    XCTAssertTrue(h.settings.load().hiddenChannelTitles.contains(currentTitle))
+                }
+                let visible = h.overlay.activeBannerPanelsForTesting
+                    .flatMap(\.groupedNotifications).map(\.recId).sorted()
+                XCTAssertEqual(visible, [913], "renamed=\(renamed), temporary=\(temporarily)")
+            }
+        }
     }
 
     func testOperationalLogsDoNotExposeInputStrings() {
@@ -772,6 +942,37 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
         h.coordinator.selectFontScalePercent(10)
         XCTAssertEqual(h.settings.load().fontScalePercent, FontScale.minPercent)
+    }
+
+    func testLateChannelMappingRegroupsExistingBannerPanels() throws {
+        for mappedID in ["6001", "6002"] {
+            let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner))
+            defer { h.overlay.stop() }
+
+            let older = DoorayNotification(
+                recId: 1, title: "Old room name", subtitle: nil, body: "Review starts after lunch",
+                deliveredDate: h.clock.now(), isTest: false
+            )
+            let newer = DoorayNotification(
+                recId: 2, title: "New room name", subtitle: nil, body: "Bring the latest draft",
+                deliveredDate: h.clock.now().addingTimeInterval(1), isTest: false, channelId: "6001"
+            )
+            h.coordinator.handleWatcherEvent(.notifications([older]))
+            h.coordinator.handleWatcherEvent(.notifications([newer]))
+            XCTAssertEqual(h.engine.visibleCount, 2)
+            XCTAssertEqual(h.overlay.activeBannerCount, 2)
+
+            h.coordinator.handleReadSyncEvent(.channelMappingDiscovered(title: older.title, channelId: mappedID))
+            let sameRoom = mappedID == newer.channelId
+            XCTAssertEqual(h.engine.visibleCount, sameRoom ? 1 : 2)
+            let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.id == newer.id })
+            XCTAssertEqual(panel.groupedNotifications.map(\.recId), sameRoom ? [1, 2] : [2])
+            XCTAssertEqual(h.overlay.activeBannerCount, sameRoom ? 1 : 2)
+
+            let dismiss = try XCTUnwrap(panel.onDismissRequested)
+            dismiss(panel)
+            XCTAssertEqual(h.overlay.activeBannerCount, sameRoom ? 0 : 1)
+        }
     }
 
     func testScreenLockAndUnlockSinglePassAndBannerModeGuard() throws {

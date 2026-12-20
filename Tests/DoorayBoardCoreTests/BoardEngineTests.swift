@@ -605,6 +605,35 @@ struct BoardEngineTests {
         effects.compactMap { if case let .showBanner(item) = $0 { return item.id }; return nil }
     }
 
+    @Test func coreReviewMentionAtCapacityRestoresSnoozedGroup() throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, mentionKeywords: ["@김개발"]))
+        let engine = h.engine
+        let now = h.clock.now()
+        let older = (1...2).map { index in
+            makeNotif(recId: Int64(index), title: "Example", body: "Sender: Message \(index)",
+                      deliveredDate: now.addingTimeInterval(Double(index)), channelId: "123")
+        }
+        engine.showBatch(older)
+        engine.snoozeCard(cardId: older[1].id, duration: 60)
+        try #require(engine.snapshot.snoozedCards.first?.card.messages.map(\.recId) == [2, 1])
+        for index in 3...6 {
+            let dm = makeNotif(recId: Int64(index), title: "Person \(index)", body: "Direct message \(index)",
+                               deliveredDate: now, channelId: String(index))
+            try #require(dm.priority == .dm)
+            engine.show(dm)
+        }
+        try #require(engine.visibleCount == 4)
+
+        let mention = makeNotif(recId: 7, title: "Example", body: "Sender: @김개발 check",
+                                deliveredDate: now.addingTimeInterval(7), channelId: "123")
+        try #require(mention.priority == .mention)
+        engine.show(mention)
+
+        #expect(engine.snapshot.snoozedCards.isEmpty)
+        #expect(engine.bannerNotifications.filter { $0.channelId == "123" }.map(\.recId) == [1, 2, 7])
+        #expect(engine.visibleCount == 4)
+    }
+
     @Test func hiddenStackOnlyRevealsSurvivingDeliveries() {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
         let e = h.engine
@@ -2350,7 +2379,7 @@ struct BoardEngineTests {
         let promoted = makeNotif(recId: 7, title: bot.title, body: "@김개발 확인",
                                  deliveredDate: h.clock.now(), channelId: bot.channelId)
         // The temporary group evicts the bot before its room reappears as a mention.
-        #expect(presented(engine.showBatch([group, promoted])) == [group.id, promoted.id])
+        #expect(presented(engine.showBatch([group, promoted])) == [promoted.id])
         #expect(engine.bannerNotifications.map(\.id) == Array(mentions.dropFirst()).map(\.id) + [promoted.id])
     }
 
