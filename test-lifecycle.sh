@@ -32,9 +32,12 @@ case ${0##*/} in
             *) exit 0 ;;
         esac ;;
     pgrep) [[ $SCENARIO != query ]] || exit 2
-        [[ $SCENARIO == stuck || $SCENARIO == unrelated ]] || exit 1
+        [[ $SCENARIO == stuck || $SCENARIO == relative || $SCENARIO == unrelated ]] || exit 1
         echo 99999999 ;;
+    lsof) [[ $SCENARIO != unrelated ]] || { echo n/other/DoorayBoard; exit; }
+        echo "n$sandbox/DoorayBoard.app/Contents/MacOS/DoorayBoard" ;;
     ps) [[ $SCENARIO != unrelated ]] || { echo /other/DoorayBoard; exit; }
+        [[ $SCENARIO != relative ]] || { echo ./DoorayBoard; exit; }
         echo "$sandbox/DoorayBoard.app/Contents/MacOS/DoorayBoard --display Demo" ;;
     rm) for arg do case $arg in -*|"$sandbox"/*|"$HOME"/*) ;; *) exit 90 ;; esac; done
         exec /bin/rm "$@" ;;
@@ -42,7 +45,7 @@ case ${0##*/} in
 esac
 STUB
 chmod +x bin/stub
-for name in launchctl pgrep pkill ps kill sleep rm; do ln -s stub "bin/$name"; done
+for name in launchctl pgrep pkill ps lsof kill sleep rm; do ln -s stub "bin/$name"; done
 kill() { "$sandbox/bin/kill" "$@"; }
 export -f kill
 label=io.github.ddangjin.dooray-board
@@ -88,7 +91,7 @@ run_case() {
     echo "PASS $command $2"
 }
 for command in install-launchagent uninstall; do
-    for scenario in bootout domain stuck query foreign link; do run_case "$command" "$scenario" 1; done
+    for scenario in bootout domain stuck relative query foreign link; do run_case "$command" "$scenario" 1; done
     for scenario in absent raced unrelated normal; do run_case "$command" "$scenario" 0; done
 done
 run_case uninstall missing 0

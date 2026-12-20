@@ -31,7 +31,7 @@ service_registered() {
 }
 
 collect_app_pids() {
-    local candidates pid command status=0
+    local candidates pid command files status=0
     app_pids=()
     candidates=$(pgrep -u "$UID_NUM" -x DoorayBoard) || status=$?
     if [[ $status == 1 ]]; then return; fi
@@ -41,7 +41,16 @@ collect_app_pids() {
             if kill -0 "$pid" 2>/dev/null; then echo "Error: Cannot inspect PID $pid." >&2; exit 1; fi
             continue
         fi
-        if [[ $command == "$APP_BIN" || $command == "$APP_BIN "* ]]; then app_pids+=("$pid"); fi
+        if [[ $command == "$APP_BIN" || $command == "$APP_BIN "* ]]; then
+            app_pids+=("$pid")
+        elif [[ $command != /* ]]; then
+            # Relative argv[0] alone cannot distinguish this bundle from another checkout.
+            if ! files=$(lsof -nP -a -p "$pid" -d txt -Fn 2>/dev/null); then
+                if kill -0 "$pid" 2>/dev/null; then echo "Error: Cannot resolve PID $pid." >&2; exit 1; fi
+                continue
+            fi
+            if grep -Fxq "n$APP_BIN" <<< "$files"; then app_pids+=("$pid"); fi
+        fi
     done
 }
 
