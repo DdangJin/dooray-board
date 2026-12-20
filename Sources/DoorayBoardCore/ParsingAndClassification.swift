@@ -833,9 +833,23 @@ public enum DeepLinkValidator {
 
 // MARK: - Contextual Snooze Helper
 
+public enum SnoozeSchedule: Equatable, Sendable {
+    case after(TimeInterval)
+    case at(Date)
+
+    public func wakeDate(relativeTo now: Date) -> Date? {
+        switch self {
+        case .after(let duration):
+            return now.addingTimeInterval(max(60, duration))
+        case .at(let wakeAt):
+            return wakeAt > now ? wakeAt : nil
+        }
+    }
+}
+
 public enum ContextualSnoozeHelper {
-    public static func options(now: Date, calendar: Calendar) -> [(title: String, duration: TimeInterval)] {
-        var result: [(title: String, duration: TimeInterval)] = []
+    public static func options(now: Date, calendar: Calendar) -> [(title: String, wakeAt: Date)] {
+        var result: [(title: String, wakeAt: Date)] = []
         let startOfToday = calendar.startOfDay(for: now)
 
         if let today1330 = calendar.date(bySettingHour: 13, minute: 30, second: 0, of: startOfToday),
@@ -843,7 +857,7 @@ public enum ContextualSnoozeHelper {
            now < today1330 {
             let secs = today1400.timeIntervalSince(now)
             if secs >= 60 {
-                result.append(("오늘 오후 2시 (14:00)", secs))
+                result.append(("오늘 오후 2시 (14:00)", today1400))
             }
         }
 
@@ -852,7 +866,7 @@ public enum ContextualSnoozeHelper {
            now < today1730 {
             let secs = today1800.timeIntervalSince(now)
             if secs >= 60 {
-                result.append(("오늘 퇴근 전 (18:00)", secs))
+                result.append(("오늘 퇴근 전 (18:00)", today1800))
             }
         }
 
@@ -872,13 +886,13 @@ public enum ContextualSnoozeHelper {
             let secs = monday0900.timeIntervalSince(now)
             if secs >= 60 {
                 let label = formatWakeTime(monday0900, relativeTo: now, calendar: calendar)
-                result.append(("월요일 오전 9시 (\(label))", secs))
+                result.append(("월요일 오전 9시 (\(label))", monday0900))
             }
         } else if let tomorrow = calendar.date(byAdding: .day, value: 1, to: startOfToday),
                   let tomorrow0900 = calendar.date(bySettingHour: 9, minute: 0, second: 0, of: tomorrow) {
             let secs = tomorrow0900.timeIntervalSince(now)
             if secs >= 60 {
-                result.append(("내일 오전 9시 (내일 09:00)", secs))
+                result.append(("내일 오전 9시 (내일 09:00)", tomorrow0900))
             }
         }
 

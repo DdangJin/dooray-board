@@ -146,9 +146,9 @@ public final class AppSessionCoordinator {
             self.applyEffects(self.engine.togglePin(cardId: id))
             self.onStatusIconNeedsUpdate?()
         }
-        overlayCoordinator.onCardSnooze = { [weak self] id, duration in
+        overlayCoordinator.onCardSnooze = { [weak self] id, schedule in
             guard let self else { return }
-            self.applyEffects(self.engine.snoozeCard(cardId: id, duration: duration))
+            self.applyEffects(self.engine.snoozeCard(cardId: id, schedule: schedule))
         }
         overlayCoordinator.onWakeSnoozedCard = { [weak self] id in
             guard let self else { return }
@@ -585,13 +585,19 @@ public final class AppSessionCoordinator {
     public func handleClockChanged() {
         handlePauseStateTransition()
         applyEffects(engine.wakeDueSnoozedCards())
-        overlayCoordinator.refreshClock()
-        rescheduleMaintenanceIfAwake()
+        refreshCalendarLabels()
     }
 
     public func handleTimeZoneChanged() {
         handlePauseStateTransition()
+        refreshCalendarLabels()
+    }
+
+    private func refreshCalendarLabels() {
         overlayCoordinator.refreshClock()
+        if !settingsStore.load().mutedUntilByTitle.isEmpty {
+            onStatusIconNeedsUpdate?()
+        }
         rescheduleMaintenanceIfAwake()
     }
 
@@ -667,10 +673,9 @@ public final class AppSessionCoordinator {
     }
 
     private func pruneExpiredNotifications() {
-        let muteCount = settingsStore.load().mutedUntilByTitle.count
-        let effects = engine.pruneExpiredNotifications()
-        let mutesChanged = muteCount > 0 && settingsStore.load().mutedUntilByTitle.count != muteCount
-        applyEffects(effects, refreshStatus: mutesChanged)
+        // The displayed expiry can change at midnight even if the mute stays active.
+        let hadTemporaryMutes = !settingsStore.load().mutedUntilByTitle.isEmpty
+        applyEffects(engine.pruneExpiredNotifications(), refreshStatus: hadTemporaryMutes)
     }
 
     public func handleAutoExpireTick() {

@@ -2380,6 +2380,53 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertTrue(maintenanceArmed, "System wake also reschedules when display sleep was not reported")
     }
 
+    func testMidnightMaintenanceRefreshesActiveTemporaryMuteInOpenRoomsTab() throws {
+        let calendar = FixedCalendar().calendar
+        let midnight = try XCTUnwrap(calendar.date(from: DateComponents(year: 2027, month: 1, day: 2)))
+        let before = midnight.addingTimeInterval(-60)
+        let expiry = midnight.addingTimeInterval(3_600)
+        let title = "Temporary mute rollover room"
+        let h = makeHarness(now: before, initialSettings: SettingsSnapshot(
+            displayMode: .banner,
+            mutedUntilByTitle: [title: expiry],
+            autoExpireOption: .off
+        ))
+        defer { h.overlay.stop() }
+        let controller = SettingsWindowController(
+            state: h.coordinator.buildQuickControlState(displays: []),
+            callbacks: SettingsWindowCallbacks()
+        )
+        defer { controller.close() }
+        controller.selectTabForTesting(index: 2)
+        let page = try XCTUnwrap(controller.tabViewForTesting.selectedTabViewItem?.view)
+        func muteLabel(in view: NSView) -> String? {
+            if let field = view as? NSTextField, field.stringValue.hasPrefix("\(title) (") {
+                return field.stringValue
+            }
+            return view.subviews.lazy.compactMap { muteLabel(in: $0) }.first
+        }
+        h.coordinator.onStatusIconNeedsUpdate = { [weak coordinator = h.coordinator] in
+            guard let coordinator else { return }
+            controller.refresh(state: coordinator.buildQuickControlState(displays: []))
+        }
+
+        XCTAssertEqual(muteLabel(in: page), "\(title) (내일 01:00까지)")
+        let delay = h.coordinator.nextMaintenanceWakeDelay()
+        XCTAssertEqual(delay, 61, "Midnight maintenance is due before the mute expires")
+        h.clock.current = before.addingTimeInterval(delay)
+        h.coordinator.handleAutoExpireTick()
+
+        XCTAssertEqual(h.settings.load().mutedUntilByTitle, [title: expiry])
+        XCTAssertEqual(muteLabel(in: page), "\(title) (01:00까지)")
+
+        let expiryDelay = h.coordinator.nextMaintenanceWakeDelay()
+        XCTAssertEqual(expiryDelay, 3_599)
+        h.clock.current = h.clock.now().addingTimeInterval(expiryDelay)
+        h.coordinator.handleAutoExpireTick()
+
+        XCTAssertNil(muteLabel(in: page), "The same maintenance path removes the row at expiry")
+    }
+
     func testMaintenanceTickRemovesExpiredTemporaryMuteFromOpenRoomsTab() throws {
         let calendar = FixedCalendar().calendar
         let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2027, month: 1, day: 2, hour: 12)))
@@ -3396,6 +3443,49 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.coordinator.setBannerStackHidden(true)
         XCTAssertFalse(h.engine.snapshot.isBannerStackHidden)
         XCTAssertFalse(h.engine.snapshot.isBoardHidden)
+    }
+
+    func testLiveBoardUpdatesVisibleReceiptTimesAfterTimeZoneChange() throws {
+        let originalZone = NSTimeZone.default
+        defer { NSTimeZone.default = originalZone }
+        NSTimeZone.default = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let calendar = Calendar.autoupdatingCurrent
+        let now = Date(timeIntervalSince1970: 1_577_837_160) // 00:06 UTC
+        let h = makeHarness(now: now, bannerCalendar: calendar)
+        defer { h.overlay.stop() }
+
+        let first = DoorayNotification(
+            recId: 921, title: "질문방", subtitle: nil, body: "첫 번째 질문",
+            deliveredDate: now.addingTimeInterval(-60), isTest: false, channelId: "2201"
+        )
+        let second = DoorayNotification(
+            recId: 922, title: "질문방", subtitle: nil, body: "두 번째 질문",
+            deliveredDate: now, isTest: false, channelId: "2201"
+        )
+        h.coordinator.handleWatcherEvent(.notifications([first, second]))
+        let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+
+        func visibleText(in view: NSView) -> [String] {
+            guard !view.isHidden else { return [] }
+            if let field = view as? NSTextField { return [field.stringValue] }
+            return view.subviews.flatMap { visibleText(in: $0) }
+        }
+
+        func receiptTimes() throws -> [String] {
+            let card = try XCTUnwrap(panel.cardViewsForTesting.first)
+            return visibleText(in: card).compactMap { text in
+                guard text.contains(first.body) || text.contains(second.body) else { return nil }
+                return String(text.prefix(5))
+            }.sorted()
+        }
+
+        XCTAssertTrue(visibleText(in: panel.headerViewForTesting).contains("00:06"))
+        XCTAssertEqual(try receiptTimes(), ["00:05", "00:06"])
+        NSTimeZone.default = try XCTUnwrap(TimeZone(identifier: "Asia/Seoul"))
+        XCTAssertEqual(BoardFormatters.formatTime(first.deliveredDate, calendar: calendar), "09:05")
+        h.coordinator.handleTimeZoneChanged()
+        XCTAssertTrue(visibleText(in: panel.headerViewForTesting).contains("09:06"))
+        XCTAssertEqual(try receiptTimes(), ["09:05", "09:06"])
     }
 
     func testExpandedBannerUpdatesVisibleReceiptTimesAfterTimeZoneChange() throws {

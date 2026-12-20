@@ -125,6 +125,8 @@ public protocol BoardEngineProtocol: AnyObject {
     @discardableResult
     func snoozeCard(cardId: UUID, duration: TimeInterval) -> [BoardEffect]
     @discardableResult
+    func snoozeCard(cardId: UUID, schedule: SnoozeSchedule) -> [BoardEffect]
+    @discardableResult
     func wakeSnoozedCard(cardId: UUID) -> [BoardEffect]
     @discardableResult
     func wakeAllSnoozedCards() -> [BoardEffect]

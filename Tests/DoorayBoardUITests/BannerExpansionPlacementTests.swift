@@ -115,7 +115,7 @@ final class BannerExpansionPlacementTests: XCTestCase {
             XCTAssertTrue(panels.allSatisfy { $0.isVisible && !$0.isExpanded && $0.hasDismissTimerForTesting })
             assertFrames(panels, fit: fixture.rect)
 
-            fixture.now.addTimeInterval(6)
+            fixture.uptime += 6
             fixture.height = 340
             coordinator.relayoutIfNeeded()
             coordinator.bringBannersToFrontIfNeeded()
@@ -127,7 +127,7 @@ final class BannerExpansionPlacementTests: XCTestCase {
             XCTAssertEqual(coordinator.activeBannerCount, 4)
             assertFrames(visible, fit: fixture.rect)
 
-            fixture.now.addTimeInterval(4)
+            fixture.uptime += 4
             coordinator.apply([.dismissBanner(newest.notification.id)])
 
             let survivors = coordinator.activeBannerPanelsForTesting
@@ -152,7 +152,7 @@ final class BannerExpansionPlacementTests: XCTestCase {
         let oldest = try XCTUnwrap(panels.first)
         let newest = try XCTUnwrap(panels.last)
 
-        fixture.now.addTimeInterval(6)
+        fixture.uptime += 6
         fixture.height = 340
         coordinator.relayoutIfNeeded()
         XCTAssertTrue(oldest.isSpaceHidden)
@@ -165,7 +165,7 @@ final class BannerExpansionPlacementTests: XCTestCase {
         XCTAssertTrue(oldest.isSpaceHidden)
         assertFrames(panels.filter(\.isVisible), fit: fixture.rect)
 
-        fixture.now.addTimeInterval(4)
+        fixture.uptime += 4
         fixture.height = 875
         coordinator.relayoutIfNeeded()
         XCTAssertTrue(panels.allSatisfy { $0.isVisible && !$0.isSpaceHidden && !$0.hasDismissTimerForTesting })
@@ -187,7 +187,7 @@ final class BannerExpansionPlacementTests: XCTestCase {
         let expanded = try XCTUnwrap(panels.last)
         let initialHeight = expanded.expansionMinimumHeight
         fixture.height = initialHeight + 32 + panels[2].cardSize.height + 10
-        fixture.now.addTimeInterval(6)
+        fixture.uptime += 6
         expanded.onToggleExpansionRequested?(expanded)
 
         let hidden = panels.filter(\.isSpaceHidden)
@@ -198,7 +198,7 @@ final class BannerExpansionPlacementTests: XCTestCase {
         XCTAssertTrue(hidden.allSatisfy { !$0.isVisible && !$0.hasDismissTimerForTesting })
         assertFrames(panels.filter(\.isVisible), fit: fixture.rect)
 
-        fixture.now.addTimeInterval(4)
+        fixture.uptime += 4
         fixture.height = 875
         coordinator.relayoutIfNeeded()
         expanded.onToggleExpansionRequested?(expanded)
@@ -308,7 +308,8 @@ final class BannerExpansionPlacementTests: XCTestCase {
             let second = fixture.message(2, room: "Room")
             coordinator.apply([.showBanner(first), .showBanner(second)])
             let panel = try XCTUnwrap(coordinator.activeBannerPanelsForTesting.first)
-            fixture.now.addTimeInterval(6)
+            fixture.now.addTimeInterval(3_606)
+            fixture.uptime += 6
             panel.onToggleExpansionRequested?(panel)
             XCTAssertTrue(coordinator.isMonitoringBannerExpansion)
             var update = second
@@ -337,7 +338,7 @@ final class BannerExpansionPlacementTests: XCTestCase {
             if transition == "display gone" {
                 XCTAssertFalse(panel.isVisible)
                 XCTAssertFalse(panel.hasDismissTimerForTesting)
-                fixture.now.addTimeInterval(60)
+                fixture.uptime += 60
                 fixture.displayAvailable = true
                 coordinator.relayoutIfNeeded()
                 XCTAssertTrue(panel.isVisible)
@@ -355,7 +356,7 @@ final class BannerExpansionPlacementTests: XCTestCase {
         let second = fixture.message(2, room: "Room")
         coordinator.apply([.showBanner(first), .showBanner(second)])
         let panel = try XCTUnwrap(coordinator.activeBannerPanelsForTesting.first)
-        fixture.now.addTimeInterval(6)
+        fixture.uptime += 6
         panel.onToggleExpansionRequested?(panel)
 
         let duplicate = fixture.message(2, room: "Room")
@@ -401,6 +402,7 @@ final class BannerExpansionPlacementTests: XCTestCase {
         var settings: SettingsSnapshot
         var now = Date(timeIntervalSince1970: 1_796_173_260)
         var width: CGFloat = 1280
+        var uptime: TimeInterval = 0
         var height: CGFloat = 875
         var displayAvailable = true
         var reduced = true
@@ -414,7 +416,8 @@ final class BannerExpansionPlacementTests: XCTestCase {
             motionInputProvider: { [unowned self] in
                 AccessibilityMotionInput(reduceMotion: reduced, increaseContrast: reduced, reduceTransparency: reduced)
             },
-            nowProvider: { [unowned self] in now }
+            nowProvider: { [unowned self] in now },
+            bannerUptimeProvider: { [unowned self] in uptime }
         )
 
         init(position: BannerPosition = .topRight, scale: Int = 100, duration: Double = 30) {

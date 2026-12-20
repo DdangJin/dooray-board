@@ -53,8 +53,9 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     private let bannerPresenter: any BannerPresenterProtocol
     private let motionInputProvider: @MainActor () -> AccessibilityMotionInput
     private let mentionMatcher: any MentionRangeMatching
-    private let snoozeOptionsProvider: @MainActor () -> [(title: String, duration: TimeInterval)]
+    private let snoozeOptionsProvider: @MainActor () -> [(title: String, wakeAt: Date)]
     private let nowProvider: () -> Date
+    private let bannerUptimeProvider: () -> TimeInterval
     private let calendar: Calendar
 
     public var onActivationAction: ((ActivationAction) -> Bool)?
@@ -72,7 +73,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public var onChannelUnmute: ((String) -> Void)?
     public var onChannelUnmuteTemporary: ((String) -> Void)?
     public var onCardTogglePin: ((UUID) -> Void)?
-    public var onCardSnooze: ((UUID, TimeInterval) -> Void)?
+    public var onCardSnooze: ((UUID, SnoozeSchedule) -> Void)?
     public var onWakeSnoozedCard: ((UUID) -> Void)?
     public var onWakeAllSnoozed: (() -> Void)?
     public var onCardOpenLink: ((UUID, URL) -> Void)?
@@ -184,8 +185,9 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         bannerPresenter: any BannerPresenterProtocol = DefaultBannerPresenter(),
         motionInputProvider: (@MainActor () -> AccessibilityMotionInput)? = nil,
         mentionMatcher: any MentionRangeMatching = DefaultMentionRangeMatcher(),
-        snoozeOptionsProvider: (@MainActor () -> [(title: String, duration: TimeInterval)])? = nil,
+        snoozeOptionsProvider: (@MainActor () -> [(title: String, wakeAt: Date)])? = nil,
         nowProvider: @escaping () -> Date = { Date() },
+        bannerUptimeProvider: @escaping () -> TimeInterval = { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000 },
         calendar: Calendar = .autoupdatingCurrent,
         onActivationAction: ((ActivationAction) -> Bool)? = nil,
         onPlayHighPrioritySound: (() -> Void)? = nil
@@ -198,6 +200,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         self.mentionMatcher = mentionMatcher
         self.snoozeOptionsProvider = snoozeOptionsProvider ?? { BoardFormatters.contextualSnoozeOptions(now: nowProvider(), calendar: calendar) }
         self.nowProvider = nowProvider
+        self.bannerUptimeProvider = bannerUptimeProvider
         self.calendar = calendar
         self.onActivationAction = onActivationAction
         self.onPlayHighPrioritySound = onPlayHighPrioritySound
@@ -533,7 +536,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         panel.onChannelUnmute = { [weak self] title in self?.onChannelUnmute?(title) }
         panel.onChannelUnmuteTemporary = { [weak self] title in self?.onChannelUnmuteTemporary?(title) }
         panel.onCardTogglePin = { [weak self] id in self?.onCardTogglePin?(id) }
-        panel.onCardSnooze = { [weak self] id, dur in self?.onCardSnooze?(id, dur) }
+        panel.onCardSnooze = { [weak self] id, schedule in self?.onCardSnooze?(id, schedule) }
         panel.onWakeSnoozedCard = { [weak self] id in self?.onWakeSnoozedCard?(id) }
         panel.onWakeAllSnoozed = { [weak self] in self?.onWakeAllSnoozed?() }
         panel.onCardOpenLink = { [weak self] id, url in self?.onCardOpenLink?(id, url) }
@@ -749,7 +752,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         let snoozeHandler: ((BannerPanel) -> Void)? = onCardSnooze != nil ? { [weak self] p in
             guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }
             self.dismissFromUser(p)
-            self.onCardSnooze?(p.notification.id, 30 * 60)
+            self.onCardSnooze?(p.notification.id, .after(30 * 60))
         } : nil
 
         let panel = BannerPanel(
@@ -760,6 +763,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             presenter: bannerPresenter,
             snoozeOptionsProvider: snoozeOptionsProvider,
             nowProvider: nowProvider,
+            uptimeProvider: bannerUptimeProvider,
             calendar: calendar,
             onSnoozeRequested: snoozeHandler
         )
@@ -780,10 +784,10 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }
             self.onBannerActivated?(p.notification, optionPressed)
         }
-        panel.onSnoozeDurationRequested = onCardSnooze != nil ? { [weak self] p, duration in
+        panel.onSnoozeScheduleRequested = onCardSnooze != nil ? { [weak self] p, schedule in
             guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }
             self.dismissFromUser(p)
-            self.onCardSnooze?(p.notification.id, duration)
+            self.onCardSnooze?(p.notification.id, schedule)
         } : nil
         panel.onMuteChannelRequested = onChannelMute != nil ? { [weak self] p in
             guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }

@@ -499,8 +499,8 @@ final class IntegrationWiringTests: XCTestCase {
             let overlay = OverlayCoordinator(displaysProvider: { [display] }, settingsProvider: { settings.load() },
                                              motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) })
             defer { overlay.stop() }
-            overlay.onCardSnooze = { [weak overlay] id, duration in
-                overlay?.apply(engine.snoozeCard(cardId: id, duration: duration))
+            overlay.onCardSnooze = { [weak overlay] id, schedule in
+                overlay?.apply(engine.snoozeCard(cardId: id, schedule: schedule))
             }
             overlay.onBannerActivated = { [weak overlay] note, _ in
                 overlay?.apply(engine.activateCard(cardId: note.id, optionPressed: false))
@@ -523,6 +523,77 @@ final class IntegrationWiringTests: XCTestCase {
             XCTAssertFalse(button.isEnabled)
             XCTAssertEqual(engine.snapshot.snoozedCards.count, snooze ? 1 : 0)
             XCTAssertEqual(overlay.activeBannerPanelsForTesting.filter(\.isVisible).map(\.notification.recId), [2])
+        }
+    }
+
+    func testDelayedSnoozeMenuSelectionHonorsDisplayedTime() throws {
+        let cal = FixedCalendar()
+        func date(_ day: Int, _ hour: Int, _ minute: Int = 0) throws -> Date {
+            try XCTUnwrap(cal.calendar.date(from: DateComponents(
+                year: 2026, month: 12, day: day, hour: hour, minute: minute
+            )))
+        }
+        let weekday = try date(2, 13)
+        let friday = try date(4, 18)
+        let two = "오늘 오후 2시 (14:00)"
+        let six = "오늘 퇴근 전 (18:00)"
+        let tomorrow = "내일 오전 9시 (내일 09:00)"
+        let monday = "월요일 오전 9시 (12/7 09:00)"
+        let relative = ["15분 뒤 다시 알림", "30분 뒤 다시 알림", "1시간 뒤 다시 알림", "3시간 뒤 다시 알림"]
+        let weekdayLabels = relative + [two, six, tomorrow]
+        let cases: [(opened: Date, delay: TimeInterval, title: String, wake: Date?, labels: [String])] = [
+            (weekday, 0, two, try date(2, 14), weekdayLabels),
+            (weekday, 120, relative[2], try date(2, 14, 2), weekdayLabels),
+            (weekday, 120, two, try date(2, 14), weekdayLabels),
+            (weekday, 3_570, two, try date(2, 14), weekdayLabels),
+            (weekday, 3_600, two, nil, weekdayLabels),
+            (weekday, 120, six, try date(2, 18), weekdayLabels),
+            (weekday, 120, tomorrow, try date(3, 9), weekdayLabels),
+            (friday, 120, monday, try date(7, 9), relative + [monday]),
+        ]
+
+        for mode: DisplayMode in [.dedicatedBoard, .banner] {
+            for sample in cases {
+                let clock = FixedClock(sample.opened)
+                let settings = MemorySettings(SettingsSnapshot(displayMode: mode, toastDuration: 0))
+                let engine = BoardEngine(clock: clock, calendar: cal, settingsStore: settings, scheduler: InlineScheduler())
+                let note = DoorayNotification(recId: 1, title: "Room", subtitle: nil, body: "Message",
+                                              deliveredDate: sample.opened, isTest: false, channelId: "1")
+                _ = engine.showBatch([note], bypassFilter: true)
+
+                func select(_ menu: NSMenu) throws {
+                    XCTAssertEqual(menu.items.filter { !$0.isSeparatorItem }.map(\.title), sample.labels)
+                    let index = try XCTUnwrap(menu.items.firstIndex { $0.title == sample.title })
+                    clock.current = sample.opened.addingTimeInterval(sample.delay)
+                    menu.performActionForItem(at: index)
+                }
+
+                if mode == .dedicatedBoard {
+                    let card = try XCTUnwrap(engine.snapshot.cards.first)
+                    let view = BoardCardView(
+                        frame: NSRect(x: 0, y: 0, width: 520, height: 300),
+                        card: card, isHighlighted: false, scale: .large,
+                        nowProvider: { clock.now() }, calendar: cal.calendar,
+                        onActivate: { _ in }, onDismiss: {}, onMute: {}, onTogglePin: {},
+                        onSnooze: { engine.snoozeCard(cardId: card.id, schedule: $0) },
+                        onOpenAttachmentLink: { _ in }
+                    )
+                    try withExtendedLifetime(view) { try select(view.buildSnoozeMenuForTesting()) }
+                } else {
+                    let panel = BannerPanel(notification: note, settings: settings.load(),
+                                            nowProvider: { clock.now() }, calendar: cal.calendar)
+                    defer { panel.markClosing(); panel.close() }
+                    panel.onSnoozeScheduleRequested = { panel, schedule in
+                        engine.snoozeCard(cardId: panel.notification.id, schedule: schedule)
+                    }
+                    let root = panel.contextMenuForTesting()
+                    let menu = try XCTUnwrap(root.items.first { $0.title == "나중에 다시 보기" }?.submenu)
+                    try select(menu)
+                }
+                XCTAssertEqual(engine.snapshot.snoozedCards.first?.wakeAt, sample.wake,
+                               "\(mode): \(sample.title), delay \(sample.delay)s")
+                XCTAssertEqual(engine.visibleCount, sample.wake == nil ? 1 : 0)
+            }
         }
     }
 

@@ -433,7 +433,7 @@ public enum BoardFormatters {
     public static func contextualSnoozeOptions(
         now: Date = Date(),
         calendar: Calendar = .autoupdatingCurrent
-    ) -> [(title: String, duration: TimeInterval)] {
+    ) -> [(title: String, wakeAt: Date)] {
         ContextualSnoozeHelper.options(now: now, calendar: calendar)
     }
 

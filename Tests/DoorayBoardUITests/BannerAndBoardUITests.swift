@@ -699,7 +699,7 @@ final class BannerAndBoardUITests: XCTestCase {
             card: card,
             isHighlighted: true,
             scale: .large,
-            snoozeOptionsProvider: { [("오늘 오후 2시 (14:00)", 3600)] },
+            snoozeOptionsProvider: { [("오늘 오후 2시 (14:00)", Date(timeIntervalSince1970: 3600))] },
             onActivate: { activatedOption = $0 },
             onDismiss: { dismissed = true },
             onMute: { muted = true },
@@ -1520,7 +1520,7 @@ final class BannerAndBoardUITests: XCTestCase {
 
         var activatedCount = 0
         var dismissedCount = 0
-        var snoozedDuration: TimeInterval?
+        var snoozedSchedule: SnoozeSchedule?
 
         let cardView = BoardCardView(
             frame: NSRect(x: 0, y: 0, width: 460, height: 340),
@@ -1531,7 +1531,7 @@ final class BannerAndBoardUITests: XCTestCase {
             onDismiss: { dismissedCount += 1 },
             onMute: {},
             onTogglePin: {},
-            onSnooze: { dur in snoozedDuration = dur },
+            onSnooze: { snoozedSchedule = $0 },
             onOpenAttachmentLink: { _ in }
         )
         host.contentView = cardView
@@ -1562,10 +1562,10 @@ final class BannerAndBoardUITests: XCTestCase {
         // Trackpad swipe triage
         cardView.simulateSwipeForTesting(deltaX: 15, deltaY: 120) // vertical scroll ignored
         XCTAssertEqual(dismissedCount, 0)
-        XCTAssertNil(snoozedDuration)
+        XCTAssertNil(snoozedSchedule)
 
         cardView.simulateSwipeForTesting(deltaX: -95, deltaY: 8)
-        XCTAssertEqual(snoozedDuration, 30 * 60)
+        XCTAssertEqual(snoozedSchedule, .after(30 * 60))
 
         cardView.simulateSwipeForTesting(deltaX: 95, deltaY: 5)
         XCTAssertEqual(dismissedCount, 1)
@@ -2419,11 +2419,13 @@ final class BannerAndBoardUITests: XCTestCase {
             ),
             thread: ThreadIdentity(channelId: "ch-77", parentRoom: "플랫폼개발팀", topic: "배포 스레드")
         )
+        let wakeAt = now.addingTimeInterval(7200)
         let banner = BannerPanel(
             notification: threadNotif,
             settings: SettingsSnapshot(displayMode: .banner, toastDuration: 6.0, useDeepLinkOnCardClick: true),
             motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
-            snoozeOptionsProvider: { [("오늘 오후 4시 (16:00)", 7200)] }
+            snoozeOptionsProvider: { [("오늘 오후 4시 (16:00)", wakeAt)] },
+            nowProvider: { now }
         )
         defer {
             banner.markClosing()
@@ -2431,14 +2433,14 @@ final class BannerAndBoardUITests: XCTestCase {
         }
 
         var activatedOptions: [Bool] = []
-        var snoozedDurations: [TimeInterval] = []
+        var snoozedSchedules: [SnoozeSchedule] = []
         var mutedCount = 0
         var tempMutedDurations: [TimeInterval] = []
         var toggledVIPCount = 0
         var dismissedCount = 0
 
         banner.onActivateRequested = { _, opt in activatedOptions.append(opt) }
-        banner.onSnoozeDurationRequested = { _, dur in snoozedDurations.append(dur) }
+        banner.onSnoozeScheduleRequested = { _, schedule in snoozedSchedules.append(schedule) }
         banner.onMuteChannelRequested = { _ in mutedCount += 1 }
         banner.onMuteChannelTemporarilyRequested = { _, dur in tempMutedDurations.append(dur) }
         banner.onToggleVIPRequested = { _ in toggledVIPCount += 1 }
@@ -2470,7 +2472,7 @@ final class BannerAndBoardUITests: XCTestCase {
            let optIdx = snoozeMenu.items.firstIndex(where: { $0.title == "오늘 오후 4시 (16:00)" }) {
             snoozeMenu.performActionForItem(at: optIdx)
         }
-        XCTAssertEqual(snoozedDurations, [7200])
+        XCTAssertEqual(snoozedSchedules, [.at(wakeAt)])
 
         if let muteIdx = menu.items.firstIndex(where: { $0.title == "이 글타래 숨기기" }) {
             menu.performActionForItem(at: muteIdx)
@@ -2701,9 +2703,9 @@ final class BannerAndBoardUITests: XCTestCase {
                                attachment: NotificationAttachment(title: "문서", text: nil, titleLink: url.absoluteString, colorHex: nil))
         }
         var events: [String] = []
-        overlay.onCardSnooze = { id, duration in
+        overlay.onCardSnooze = { id, schedule in
             XCTAssertEqual(id, notes[1].id)
-            XCTAssertEqual(duration, 1800)
+            XCTAssertEqual(schedule, .after(1800))
             events.append("snooze")
         }
         overlay.onCardOpenLink = { [weak overlay] id, link in
@@ -2743,7 +2745,8 @@ final class BannerAndBoardUITests: XCTestCase {
             DoorayNotification(recId: id, title: "Room", subtitle: nil, body: "private \(id)",
                                deliveredDate: now, isTest: false)
         }
-        let panel = BannerPanel(notification: note(1), settings: settings, nowProvider: { now })
+        let panel = BannerPanel(notification: note(1), settings: settings, nowProvider: { now },
+                                uptimeProvider: { now.timeIntervalSince1970 })
         defer { panel.close() }
         panel.setFrameOrigin(NSPoint(x: -5000, y: -5000))
         panel.coalesce(note(2))

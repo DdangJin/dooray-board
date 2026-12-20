@@ -24,10 +24,15 @@ extension BoardEngine {
 
     @discardableResult
     public func snoozeCard(cardId: UUID, duration: TimeInterval) -> [BoardEffect] {
+        snoozeCard(cardId: cardId, schedule: .after(duration))
+    }
+
+    @discardableResult
+    public func snoozeCard(cardId: UUID, schedule: SnoozeSchedule) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
 
-        let wakeAt = clock.now().addingTimeInterval(max(60, duration))
+        guard let wakeAt = schedule.wakeDate(relativeTo: clock.now()) else { return [] }
 
         if let banner = bannerNotifications.first(where: { $0.id == cardId }) {
             let group = removeBannerGroupLocked(containing: cardId)

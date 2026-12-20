@@ -54,7 +54,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     private let presenter: any BoardPresenterProtocol
     private let mentionMatcher: any MentionRangeMatching
     private let motionInputProvider: @MainActor () -> AccessibilityMotionInput
-    private let snoozeOptionsProvider: @MainActor () -> [(title: String, duration: TimeInterval)]
+    private let snoozeOptionsProvider: @MainActor () -> [(title: String, wakeAt: Date)]
     private let displaysProvider: @MainActor () -> [DisplayDescriptor]
     private let nowProvider: () -> Date
     private let calendar: Calendar
@@ -143,7 +143,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var onChannelUnmute: ((String) -> Void)?
     public var onChannelUnmuteTemporary: ((String) -> Void)?
     public var onCardTogglePin: ((UUID) -> Void)?
-    public var onCardSnooze: ((UUID, TimeInterval) -> Void)?
+    public var onCardSnooze: ((UUID, SnoozeSchedule) -> Void)?
     public var onWakeSnoozedCard: ((UUID) -> Void)?
     public var onWakeAllSnoozed: (() -> Void)?
     public var onCardOpenLink: ((UUID, URL) -> Void)?
@@ -179,7 +179,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         presenter: any BoardPresenterProtocol = DefaultBoardPresenter(),
         mentionMatcher: any MentionRangeMatching = DefaultMentionRangeMatcher(),
         motionInputProvider: (@MainActor () -> AccessibilityMotionInput)? = nil,
-        snoozeOptionsProvider: (@MainActor () -> [(title: String, duration: TimeInterval)])? = nil,
+        snoozeOptionsProvider: (@MainActor () -> [(title: String, wakeAt: Date)])? = nil,
         displaysProvider: (@MainActor () -> [DisplayDescriptor])? = nil,
         nowProvider: @escaping () -> Date = { Date() },
         calendar: Calendar = .autoupdatingCurrent
@@ -707,6 +707,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
 
     public func refreshClock() {
         updateClocks()
+        for cardView in cardViews {
+            cardView.refreshMessageTimestamps()
+        }
     }
 
     public func refreshAppearance(settings: SettingsSnapshot? = nil) {
@@ -2180,11 +2183,11 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 let currentTitle = self.snapshot.cards.first(where: { $0.id == cardId })?.title ?? roomTitle
                 self.onToggleVIPChannel?(currentTitle)
             },
-            onSnooze: { [weak self] duration in
+            onSnooze: { [weak self] schedule in
                 guard let self else { return }
-                let current = self.snapshot.cards.first { $0.id == cardId }
                 let now = self.nowProvider()
-                let wakeAt = now.addingTimeInterval(max(60, duration))
+                guard let wakeAt = schedule.wakeDate(relativeTo: now) else { return }
+                let current = self.snapshot.cards.first { $0.id == cardId }
                 let wakeText = BoardFormatters.formatWakeTime(wakeAt, relativeTo: now, calendar: self.calendar)
                 self.showRoomUndoToast(
                     title: current?.title ?? roomTitle,
@@ -2196,7 +2199,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                         self?.onWakeSnoozedCard?(cardId)
                     }
                 )
-                self.onCardSnooze?(cardId, duration)
+                self.onCardSnooze?(cardId, schedule)
             },
             onOpenAttachmentLink: { [weak self] url in
                 self?.onCardOpenLink?(cardId, url)

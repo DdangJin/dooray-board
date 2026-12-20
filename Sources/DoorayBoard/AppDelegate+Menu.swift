@@ -131,6 +131,7 @@ extension AppDelegate {
         if quickControlPanel == nil {
             quickControlPanel = QuickControlPanel(
                 callbacks: buildQuickControlCallbacks(),
+                nowProvider: { [clock] in clock.now() },
                 registerEscapeDismiss: { [weak self] onEscape in
                     guard let self else { return {} }
                     return self.hotKeyManager.registerTransientEscape {

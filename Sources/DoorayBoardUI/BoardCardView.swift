@@ -15,7 +15,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     private var mentionRule: MentionRule
     private var mentionBuilder: MentionAttributedTextBuilder
     private let motionInputProvider: @MainActor () -> AccessibilityMotionInput
-    private let snoozeOptionsProvider: @MainActor () -> [(title: String, duration: TimeInterval)]
+    private let snoozeOptionsProvider: @MainActor () -> [(title: String, wakeAt: Date)]
     private let nowProvider: () -> Date
     private let calendar: Calendar
 
@@ -27,7 +27,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     private var onToggleVIP: (() -> Void)?
     var vipThreadActionTitle: String?
     private var vipActionTitle: String { vipThreadActionTitle ?? (card.isVIP ? "VIP 해제" : "VIP 지정") }
-    private let onSnooze: ((TimeInterval) -> Void)?
+    private let onSnooze: ((SnoozeSchedule) -> Void)?
     private let onOpenAttachmentLink: (URL) -> Void
     private var onToggleExpand: (() -> Void)?
 
@@ -97,6 +97,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         let timeZoneIdentifier: String
     }
     private var formattedMessageCache: [MessageTextCacheKey: NSAttributedString] = [:]
+    private var messageTimeLabels: [(label: NSTextField, deliveredDate: Date)] = []
     public private(set) var contentRebuildCountForTesting: Int = 0
     public let timeLabel = NSTextField(labelWithString: "")
 
@@ -198,7 +199,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         mentionMatcher: any MentionRangeMatching = DefaultMentionRangeMatcher(),
         mentionRule: MentionRule = MentionRule(),
         motionInputProvider: (@MainActor () -> AccessibilityMotionInput)? = nil,
-        snoozeOptionsProvider: (@MainActor () -> [(title: String, duration: TimeInterval)])? = nil,
+        snoozeOptionsProvider: (@MainActor () -> [(title: String, wakeAt: Date)])? = nil,
         nowProvider: @escaping () -> Date = { Date() },
         calendar: Calendar = .autoupdatingCurrent,
         onActivate: @escaping (Bool) -> Void,
@@ -207,7 +208,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         onMuteTemporarily: ((TimeInterval) -> Void)? = nil,
         onTogglePin: @escaping () -> Void,
         onToggleVIP: (() -> Void)? = nil,
-        onSnooze: ((TimeInterval) -> Void)? = nil,
+        onSnooze: ((SnoozeSchedule) -> Void)? = nil,
         onOpenAttachmentLink: @escaping (URL) -> Void,
         onToggleExpand: (() -> Void)? = nil
     ) {
@@ -367,6 +368,17 @@ public final class BoardCardView: AccessibleCardContainerView {
         copyFeedbackWorkItem.cancel()
     }
 
+    func refreshMessageTimestamps() {
+        for (label, deliveredDate) in messageTimeLabels {
+            let time = BoardFormatters.formatTime(deliveredDate, calendar: calendar)
+            guard !label.stringValue.hasPrefix(time) else { continue }
+            let text = NSMutableAttributedString(attributedString: label.attributedStringValue)
+            // BoardFormatters.formatTime renders a fixed-width HH:mm prefix.
+            text.replaceCharacters(in: NSRange(location: 0, length: time.utf16.count), with: time)
+            label.attributedStringValue = text
+        }
+    }
+
     public func updateRelativeTime(now: Date? = nil, calendar: Calendar? = nil) {
         let resolvedNow = now ?? nowProvider()
         let resolvedCalendar = calendar ?? self.calendar
@@ -520,7 +532,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         for (title, sec) in presets {
             let item = NSMenuItem(title: title, action: #selector(cardSnoozeOptionSelected(_:)), keyEquivalent: "")
             item.target = self
-            item.representedObject = sec
+            item.representedObject = SnoozeSchedule.after(sec)
             menu.addItem(item)
         }
         let contextual = snoozeOptionsProvider()
@@ -529,7 +541,7 @@ public final class BoardCardView: AccessibleCardContainerView {
             for entry in contextual {
                 let item = NSMenuItem(title: entry.title, action: #selector(cardSnoozeOptionSelected(_:)), keyEquivalent: "")
                 item.target = self
-                item.representedObject = entry.duration
+                item.representedObject = SnoozeSchedule.at(entry.wakeAt)
                 menu.addItem(item)
             }
         }
@@ -556,8 +568,8 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     @objc private func cardSnoozeOptionSelected(_ sender: NSMenuItem) {
-        guard let seconds = sender.representedObject as? TimeInterval, seconds > 0 else { return }
-        onSnooze?(seconds)
+        guard let schedule = sender.representedObject as? SnoozeSchedule else { return }
+        onSnooze?(schedule)
     }
 
     private func allowsAnimations(motionInput: AccessibilityMotionInput) -> Bool {
@@ -664,6 +676,7 @@ public final class BoardCardView: AccessibleCardContainerView {
 
     private func rebuildContent() {
         contentRebuildCountForTesting += 1
+        messageTimeLabels.removeAll(keepingCapacity: true)
         clickableAttachmentBoxes.removeAll()
         mediaViews.forEach { $0.animates = false }
         mediaViews.removeAll(keepingCapacity: true)
@@ -1007,6 +1020,9 @@ public final class BoardCardView: AccessibleCardContainerView {
                         isBotCard: prio == .bot,
                         showTimeCue: visibleMessages.count > 1
                     )
+                    if visibleMessages.count > 1 {
+                        messageTimeLabels.append((msgLabel, msg.deliveredDate))
+                    }
                     msgLabel.usesSingleLineMode = false
                     msgLabel.lineBreakMode = .byTruncatingTail
                     msgLabel.maximumNumberOfLines = hasAttachment ? min(maxLines, 2) : maxLines
@@ -1842,7 +1858,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         if onSnooze != nil {
             actions.append(
                 NSAccessibilityCustomAction(name: "30분 뒤 다시 알림") { [weak self] in
-                    self?.onSnooze?(SwipeTriagePolicy.defaultSnoozeDuration)
+                    self?.onSnooze?(.after(SwipeTriagePolicy.defaultSnoozeDuration))
                     return true
                 }
             )
@@ -2088,7 +2104,7 @@ public final class BoardCardView: AccessibleCardContainerView {
             onDismiss()
         case .snooze(let duration):
             NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
-            onSnooze?(duration)
+            onSnooze?(.after(duration))
         }
     }
 
@@ -2291,7 +2307,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     public func performSnoozeForTesting(_ duration: TimeInterval) {
-        onSnooze?(duration)
+        onSnooze?(.after(duration))
     }
 }
 

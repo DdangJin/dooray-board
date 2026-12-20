@@ -1,6 +1,7 @@
 import AppKit
 import DoorayBoardCore
 import DoorayBoardUI
+import ObjectiveC
 import XCTest
 
 @MainActor
@@ -224,6 +225,71 @@ final class Wave4RenderAndGlassUITests: XCTestCase {
         refreshedView.setAnimationsPaused(false)
         board.jumpToFirstHighPriorityCard()
         XCTAssertNil(refreshedView.layer?.animation(forKey: "priorityPulse"))
+    }
+
+    func testQuickControlSnoozeMenuUsesCurrentDayWithoutStateUpdate() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2027, month: 1, day: 2, hour: 4)))
+        let beforeMidnight = calendar.startOfDay(for: now).addingTimeInterval(-60)
+        let wakeAt = try XCTUnwrap(calendar.date(bySettingHour: 9, minute: 0, second: 0, of: now))
+        let card = ChannelCard(channelId: "review", title: "업무방", messages: [
+            DoorayNotification(
+                recId: 1, title: "업무방", subtitle: nil, body: "확인 요청",
+                priority: .group, deliveredDate: beforeMidnight, isTest: true, channelId: "review"
+            )
+        ])
+        let state = QuickControlState(
+            settings: SettingsSnapshot(),
+            watcherStatus: .watching(appId: 1, lastRecId: 1),
+            displays: [], resolvedDisplay: nil, targetDisplayName: "기본 화면",
+            highPriorityItems: [], recentItems: [], dismissedHistory: [],
+            snoozedCards: [SnoozedCard(card: card, wakeAt: wakeAt)], recentTitles: [],
+            visibleCount: 0, pausedArrivalCount: 0, hasPinnedCards: false, hasUnpinnedCards: false,
+            isSummarizerAvailable: false, updateStatus: .idle, loginItemState: nil,
+            appVersion: "1.15.0", now: beforeMidnight, calendar: calendar
+        )
+        var current = beforeMidnight
+        let panel = QuickControlPanel(
+            callbacks: QuickControlCallbacks(),
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            nowProvider: { current }
+        )
+        let visibleFrame = NSRect(x: -5000, y: -5000, width: 960, height: 640)
+        panel.show(
+            anchoredTo: NSRect(x: -4100, y: -4420, width: 40, height: 24),
+            state: state, visibleFrameOverride: visibleFrame
+        )
+        defer { panel.dismiss() }
+
+        // Capture the real button's menu without starting AppKit tracking or posting events.
+        let selector = #selector(NSMenu.popUp(positioning:at:in:))
+        let method = try XCTUnwrap(class_getInstanceMethod(NSMenu.self, selector))
+        var titles: [String] = []
+        let capture: @convention(block) (NSMenu, NSMenuItem?, NSPoint, NSView?) -> Bool = { menu, _, _, _ in
+            titles = menu.items.map(\.title)
+            return false
+        }
+        let replacement = imp_implementationWithBlock(capture)
+        let original = method_setImplementation(method, replacement)
+        defer {
+            method_setImplementation(method, original)
+            imp_removeBlock(replacement)
+        }
+
+        func openSnoozeMenu() throws -> [String] {
+            titles = []
+            let root = try XCTUnwrap(panel.contentView)
+            let button = try XCTUnwrap(collectSubviews(ofType: PillActionButton.self, in: root).first {
+                $0.toolTip == "보류 중인 카드 목록 열기"
+            })
+            XCTAssertTrue(button.accessibilityPerformPress())
+            return titles
+        }
+
+        XCTAssertEqual(try openSnoozeMenu(), ["업무방 (내일 09:00 복귀 · 지금 보기)"])
+        current = now
+        XCTAssertEqual(try openSnoozeMenu(), ["업무방 (09:00 복귀 · 지금 보기)"])
     }
 
     func testQuickControlPanelSkipsNoOpUpdatesAndAvoidsNestedScrollViewOnShortScreen() {

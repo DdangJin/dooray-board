@@ -50,8 +50,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private let mentionMatcher: any MentionRangeMatching
     private let motionInputProvider: @MainActor () -> AccessibilityMotionInput
     private let presenter: any BannerPresenterProtocol
-    private let snoozeOptionsProvider: @MainActor () -> [(title: String, duration: TimeInterval)]
+    private let snoozeOptionsProvider: @MainActor () -> [(title: String, wakeAt: Date)]
     private let nowProvider: () -> Date
+    private let uptimeProvider: () -> TimeInterval
     private let calendar: Calendar
 
     private let dismissTimer = MainActorTimerBox()
@@ -121,7 +122,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var currentDuration: Double = 0
     private var totalDismissDuration: Double = 0
     private var remainingDismissDuration: Double = 0
-    private var dismissStartedAt: Date?
+    private var dismissStartedAt: TimeInterval?
     private var pausedProgressFraction: Double = 1.0
     private let copyFeedbackWorkItem = WorkItemBox()
     private var isHovered = false
@@ -371,7 +372,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     public var onActivateRequested: ((BannerPanel, Bool) -> Void)?
     public var onOpenAttachmentLinkRequested: ((BannerPanel, URL) -> Void)?
     public var onSnoozeRequested: ((BannerPanel) -> Void)?
-    public var onSnoozeDurationRequested: ((BannerPanel, TimeInterval) -> Void)?
+    public var onSnoozeScheduleRequested: ((BannerPanel, SnoozeSchedule) -> Void)?
     public var onMuteChannelRequested: ((BannerPanel) -> Void)?
     public var onMuteChannelTemporarilyRequested: ((BannerPanel, TimeInterval) -> Void)?
     public var onToggleVIPRequested: ((BannerPanel) -> Void)?
@@ -394,8 +395,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         mentionMatcher: any MentionRangeMatching = DefaultMentionRangeMatcher(),
         motionInputProvider: (@MainActor () -> AccessibilityMotionInput)? = nil,
         presenter: any BannerPresenterProtocol = DefaultBannerPresenter(),
-        snoozeOptionsProvider: (@MainActor () -> [(title: String, duration: TimeInterval)])? = nil,
+        snoozeOptionsProvider: (@MainActor () -> [(title: String, wakeAt: Date)])? = nil,
         nowProvider: @escaping () -> Date = { Date() },
+        uptimeProvider: @escaping () -> TimeInterval = { Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000 },
         calendar: Calendar = .autoupdatingCurrent,
         onSnoozeRequested: ((BannerPanel) -> Void)? = nil
     ) {
@@ -408,6 +410,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         self.presenter = presenter
         self.snoozeOptionsProvider = snoozeOptionsProvider ?? { BoardFormatters.contextualSnoozeOptions(now: nowProvider(), calendar: calendar) }
         self.nowProvider = nowProvider
+        self.uptimeProvider = uptimeProvider
         self.calendar = calendar
         self.onSnoozeRequested = onSnoozeRequested
         self.cardSize = NSSize(width: BannerPanel.cardWidth, height: BannerPanel.minCardHeight)
@@ -463,12 +466,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
     public func updateSettings(_ newSettings: SettingsSnapshot, updateFrameImmediately: Bool = true) {
         let previousDuration = self.settings.toastDuration
-        if !dismissPaused, let started = dismissStartedAt, totalDismissDuration > 0 {
-            let elapsed = max(0, nowProvider().timeIntervalSince(started))
-            let nextRemaining = max(0.25, remainingDismissDuration - elapsed)
-            remainingDismissDuration = nextRemaining
-            pausedProgressFraction = min(1.0, max(0.05, nextRemaining / totalDismissDuration))
-        }
+        if !dismissPaused { captureRemainingDismissTime() }
         self.settings = newSettings
         updateSharingType(hideFromScreenSharing: newSettings.hideFromScreenSharing)
         render(applyFrame: updateFrameImmediately)
@@ -619,8 +617,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         hasDismissLifetime = true
         currentDuration = source.currentDuration
         totalDismissDuration = source.totalDismissDuration
-        let elapsed = source.dismissStartedAt.map { max(0, source.nowProvider().timeIntervalSince($0)) } ?? 0
-        remainingDismissDuration = max(0, source.remainingDismissDuration - elapsed)
+        remainingDismissDuration = max(0, source.remainingDismissDuration - source.elapsedDismissTime)
         pausedProgressFraction = totalDismissDuration > 0 ? remainingDismissDuration / totalDismissDuration : 0
     }
 
@@ -651,7 +648,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             updateProgressBarForState(duration: totalDismissDuration, pausedOrDisabled: true)
             return
         }
-        dismissStartedAt = nowProvider()
+        dismissStartedAt = uptimeProvider()
         remainingDismissDuration = duration
         pausedProgressFraction = min(1.0, max(0.0, fromFraction))
         startProgressAnimation(duration: duration, fromFraction: pausedProgressFraction)
@@ -1686,14 +1683,20 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         isHovered || isContextMenuOpen || navigating || isExpanded || isSpaceHidden || isClosing || awaitingPresentation
     }
 
+    private var elapsedDismissTime: TimeInterval {
+        guard let started = dismissStartedAt else { return 0 }
+        return uptimeProvider() - started
+    }
+
+    private func captureRemainingDismissTime() {
+        guard dismissStartedAt != nil, totalDismissDuration > 0 else { return }
+        remainingDismissDuration = max(0.25, remainingDismissDuration - elapsedDismissTime)
+        pausedProgressFraction = min(1.0, max(0.05, remainingDismissDuration / totalDismissDuration))
+    }
+
     private func syncPauseState() {
         if dismissPaused {
-            if let started = dismissStartedAt, totalDismissDuration > 0 {
-                let elapsed = max(0, nowProvider().timeIntervalSince(started))
-                let nextRemaining = max(0.25, remainingDismissDuration - elapsed)
-                remainingDismissDuration = nextRemaining
-                pausedProgressFraction = min(1.0, max(0.05, nextRemaining / totalDismissDuration))
-            }
+            captureRemainingDismissTime()
             cancelDismissTimer()
         } else {
             if totalDismissDuration > 0 && !isClosing {
@@ -1766,7 +1769,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             menu.addItem(vipItem)
         }
 
-        if onSnoozeDurationRequested != nil || onSnoozeRequested != nil {
+        if onSnoozeScheduleRequested != nil || onSnoozeRequested != nil {
             let snoozeRoot = NSMenuItem(title: "나중에 다시 보기", action: nil, keyEquivalent: "")
             let sub = NSMenu()
             let presets: [(String, TimeInterval)] = [
@@ -1776,18 +1779,18 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 ("3시간 뒤 다시 알림", 3 * 60 * 60),
             ]
             for (title, sec) in presets {
-                let item = NSMenuItem(title: title, action: #selector(contextSnoozeDurationSelected(_:)), keyEquivalent: "")
+                let item = NSMenuItem(title: title, action: #selector(contextSnoozeScheduleSelected(_:)), keyEquivalent: "")
                 item.target = self
-                item.representedObject = sec
+                item.representedObject = SnoozeSchedule.after(sec)
                 sub.addItem(item)
             }
             let contextual = snoozeOptionsProvider()
             if !contextual.isEmpty {
                 sub.addItem(.separator())
                 for entry in contextual {
-                    let item = NSMenuItem(title: entry.title, action: #selector(contextSnoozeDurationSelected(_:)), keyEquivalent: "")
+                    let item = NSMenuItem(title: entry.title, action: #selector(contextSnoozeScheduleSelected(_:)), keyEquivalent: "")
                     item.target = self
-                    item.representedObject = entry.duration
+                    item.representedObject = SnoozeSchedule.at(entry.wakeAt)
                     sub.addItem(item)
                 }
             }
@@ -1887,11 +1890,12 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         onToggleVIPRequested?(self)
     }
 
-    @objc private func contextSnoozeDurationSelected(_ sender: NSMenuItem) {
-        guard !isClosing, let seconds = sender.representedObject as? TimeInterval, seconds > 0 else { return }
-        if let onSnoozeDurationRequested {
-            onSnoozeDurationRequested(self, seconds)
-        } else if abs(seconds - 30 * 60) < 1 {
+    @objc private func contextSnoozeScheduleSelected(_ sender: NSMenuItem) {
+        guard !isClosing, let schedule = sender.representedObject as? SnoozeSchedule,
+              schedule.wakeDate(relativeTo: nowProvider()) != nil else { return }
+        if let onSnoozeScheduleRequested {
+            onSnoozeScheduleRequested(self, schedule)
+        } else if schedule == .after(30 * 60) {
             onSnoozeRequested?(self)
         }
     }

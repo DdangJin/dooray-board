@@ -202,6 +202,7 @@ private final class EscapeCancelBox: @unchecked Sendable {
 public final class QuickControlPanel: NonActivatingOverlayPanel {
     private var callbacks: QuickControlCallbacks
     private let motionInputProvider: @MainActor () -> AccessibilityMotionInput
+    private let nowProvider: () -> Date
     private let registerEscapeDismiss: ((@escaping @MainActor () -> Void) -> (() -> Void))?
     private let onDismissCallback: (() -> Void)?
 
@@ -387,11 +388,13 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     public init(
         callbacks: QuickControlCallbacks,
         motionInputProvider: (@MainActor () -> AccessibilityMotionInput)? = nil,
+        nowProvider: @escaping () -> Date = { Date() },
         registerEscapeDismiss: ((@escaping @MainActor () -> Void) -> (() -> Void))? = nil,
         onDismiss: (() -> Void)? = nil
     ) {
         self.callbacks = callbacks
         self.motionInputProvider = motionInputProvider ?? { SystemAccessibilityMotionReader.current() }
+        self.nowProvider = nowProvider
         self.registerEscapeDismiss = registerEscapeDismiss
         self.onDismissCallback = onDismiss
         super.init(contentRect: NSRect(x: 0, y: 0, width: QuickControlLayout.defaultPanelWidth, height: 320))
@@ -2004,8 +2007,9 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     private func showSnoozedMenu(state: QuickControlState) {
         let menu = NSMenu()
         let sorted = state.snoozedCards.sorted { $0.wakeAt < $1.wakeAt }
+        let now = nowProvider()
         for entry in sorted {
-            let timeStr = ContextualSnoozeHelper.formatWakeTime(entry.wakeAt, relativeTo: state.now, calendar: state.calendar)
+            let timeStr = ContextualSnoozeHelper.formatWakeTime(entry.wakeAt, relativeTo: now, calendar: state.calendar)
             let displayTitle = ConversationLabel.title(entry.card.title, thread: entry.card.thread, masked: state.settings.privacyModeEnabled)
             let item = NSMenuItem(
                 title: "\(displayTitle) (\(timeStr) 복귀 · 지금 보기)",
