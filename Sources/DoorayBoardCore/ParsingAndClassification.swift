@@ -117,6 +117,7 @@ public enum MessageParser {
         if DoorayNotification.hasUploadName(body) { return (nil, body) }
         if extractLeadingSender, let colon = body.range(of: ": "),
            DoorayNotification.hasUploadName(body[colon.upperBound...]),
+           !body[..<colon.lowerBound].contains(where: \.isNewline),
            let prefix = extractSenderPrefix(from: body) {
             return (prefix.sender, prefix.remainder)
         }

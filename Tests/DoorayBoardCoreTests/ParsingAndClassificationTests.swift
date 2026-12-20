@@ -43,6 +43,29 @@ struct ParsingAndClassificationTests {
         #expect(fenceParse.cleanBody == "let x = 1")
     }
 
+    @Test("MessageParser keeps an introduction before an upload line in the body",
+          arguments: ["Intro\nAlex: [사진] a.png", "Intro\nAlex: [사진] a.png\nCaption"])
+    func uploadLineAfterIntroductionIsBody(body: String) {
+        let parsed = MessageParser.parse(body: body)
+        #expect(parsed.sender == nil)
+        #expect(parsed.cleanBody == body)
+    }
+
+    @Test("MessageParser extracts only the first-line sender and keeps later body lines")
+    func firstLineSenderAndUploadControls() {
+        let prose = MessageParser.parse(body: "Intro\nAlex: Plain text\nCaption")
+        #expect(prose.sender == nil)
+        #expect(prose.cleanBody == "Intro\nAlex: Plain text\nCaption")
+
+        let group = MessageParser.parse(body: "Alex: Intro\nSam: [사진] a.png\nCaption")
+        #expect(group.sender == "Alex")
+        #expect(group.cleanBody == "Intro\nSam: [사진] a.png\nCaption")
+
+        let namedUpload = MessageParser.parse(body: "Alex: [사진] a  b.png ")
+        #expect(namedUpload.sender == "Alex")
+        #expect(namedUpload.cleanBody == "[사진] a  b.png ")
+    }
+
     // MARK: - §1.2 Priority Classification & MentionHighlighter
 
     @Test("NotificationClassifier classifies bot, dm, group, and keyword-promoted mention")
