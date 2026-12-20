@@ -23,6 +23,7 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
     private let write: @Sendable (FileHandle, Data) throws -> Void
     private static let retrySeconds = 30
     private var retryAfter: DispatchTime?
+    private var pendingLaunch: (LogEvent, Date)?
 
     public convenience init(filePath: String? = nil, maxBytes: UInt64 = 5 * 1024 * 1024, keepBytes: Int = 256 * 1024) {
         self.init(filePath: filePath, maxBytes: maxBytes, keepBytes: keepBytes, retryClock: { .now() })
@@ -52,9 +53,16 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
             if let deadline = self.retryAfter, let path = self.filePath, self.retryClock() >= deadline {
                 self.openFile(path)
             }
+            let isLaunch = event.category == "app" && event.name == "started"
+            if isLaunch { self.pendingLaunch = (event, timestamp) }
             guard let file = self.file else { return }
             do {
-                try self.append(event, at: timestamp, to: file)
+                // Keep the launch boundary across failed writes, not an unbounded event backlog.
+                if let (launch, date) = self.pendingLaunch {
+                    try self.append(launch, at: date, to: file)
+                    self.pendingLaunch = nil
+                }
+                if !isLaunch { try self.append(event, at: timestamp, to: file) }
                 if self.retryAfter != nil {
                     // Opening can succeed while the disk is still full. Confirm an actual write first.
                     let recovered = LogEvent("logging", "recovered")
@@ -116,13 +124,23 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
         }
         do {
             size = try handle.seekToEnd()
-            if retryAfter != nil, size > 0 {
-                // A short write may have left an incomplete record before the disk filled.
-                try handle.seek(toOffset: size - 1)
-                if try handle.read(upToCount: 1)?.first != 0x0a {
-                    try handle.write(contentsOf: Data([0x0a]))
-                    size += 1
+            // A truncated identifier can still parse as a different, valid identifier.
+            var end = size
+            while end > 0 {
+                let count = Int(min(end, 4096))
+                end -= UInt64(count)
+                try handle.seek(toOffset: end)
+                guard let bytes = try handle.read(upToCount: count), bytes.count == count else {
+                    throw CocoaError(.fileReadUnknown)
                 }
+                if let newline = bytes.lastIndex(of: 0x0a) {
+                    end += UInt64(newline + 1)
+                    break
+                }
+            }
+            if end != size {
+                try handle.truncate(atOffset: end)
+                size = end
             }
             try rotateIfNeeded(handle)
             file = handle
@@ -158,10 +176,11 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
         let limit: UInt64 = 64 * 1024
         if end > limit { try? file.seek(toOffset: end - limit) }
         else { try? file.seek(toOffset: 0) }
-        guard let data = try? file.read(upToCount: Int(limit)) else { return [:] }
+        guard let data = try? file.read(upToCount: Int(limit)),
+              let newline = data.lastIndex(of: 0x0a) else { return [:] }
         let record = #/^\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{12}(?:Z|[+-][0-9]{2}:[0-9]{2})\] \[([a-z-]+)\] level=(?:debug|info|warning|error) event=([a-zA-Z0-9_-]+)(?: [A-Za-z0-9_-]+=[a-zA-Z0-9_.-]+)*$/#
         var result: [String: String] = [:]
-        for line in String(decoding: data, as: UTF8.self).split(separator: "\n").reversed() {
+        for line in String(decoding: data[..<newline], as: UTF8.self).split(separator: "\n").reversed() {
             guard let match = line.wholeMatch(of: record) else { continue }
             let category = String(match.1)
             if category == "app", match.2 == "started" { break }

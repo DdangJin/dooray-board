@@ -360,6 +360,34 @@ struct DeepLinkAndFocusTests {
         }
     }
 
+    @Test("Status does not report a prior launch's socket state after a partial log write")
+    func statusAfterPriorPartialLogLine() throws {
+        try withTempDirectory { dir in
+            let file = dir.appendingPathComponent("history.log")
+            let oldLaunch = ConsoleLogger(filePath: file.path)
+            oldLaunch.log("app", "started")
+            oldLaunch.log("thread-socket", "connected")
+            oldLaunch.flush()
+
+            let tail = try FileHandle(forWritingTo: file)
+            try tail.seekToEnd()
+            let fragment = "[2026-01-01T12:00" + String(repeating: "0", count: 8192)
+            try tail.write(contentsOf: Data(fragment.utf8))
+            try tail.close()
+
+            let newLaunch = ConsoleLogger(filePath: file.path)
+            newLaunch.log("app", "started")
+            newLaunch.log("watcher", "status", fields: ["state": "watching"])
+            newLaunch.flush()
+
+            let latest = ConsoleLogger.latestEvents(at: file.path)
+            #expect(latest["watcher"]?.hasSuffix("event=status state=watching") == true)
+            #expect(latest["thread-socket"] == nil)
+            #expect(try !String(contentsOf: file, encoding: .utf8).contains(fragment))
+        }
+    }
+
+
     @Test("Log rotation under load keeps the latest complete record and limits file growth")
     func activeLogRotation() throws {
         try withTempDirectory { dir in
@@ -445,6 +473,81 @@ struct DeepLinkAndFocusTests {
             #expect(!text.contains("threadId=111") && !text.contains("threadId=222"))
             #expect(text.split(separator: "\n").filter { $0.contains("event=recovered") }.count == 1)
             #expect(ConsoleLogger.latestEvents(at: file.path)["thread-socket-rx"]?.hasSuffix("seq=4 threadId=333") == true)
+        }
+    }
+
+    @Test("Status never uses a partial thread ID, even after logging recovers")
+    func logPartialThreadID() throws {
+        try withTempDirectory { dir in
+            let file = dir.appendingPathComponent("board.log")
+            let start = DispatchTime.now()
+            let time = LockedBox(start)
+            let logger = ConsoleLogger(filePath: file.path, retryClock: { time.value }, write: { handle, data in
+                if String(decoding: data, as: UTF8.self).hasSuffix("threadId=123456\n") {
+                    try handle.write(contentsOf: data.dropLast("456\n".utf8.count))
+                    throw CocoaError(.fileWriteOutOfSpace)
+                }
+                try handle.write(contentsOf: data)
+            })
+
+            logger.log("app", "started")
+            logger.log("thread-socket-rx", "channelLogCreate", fields: ["threadId": .id("789"), "seq": .number(3)])
+            logger.flush()
+            let complete = try #require(ConsoleLogger.latestEvents(at: file.path)["thread-socket-rx"])
+
+            logger.log("thread-socket-rx", "channelLogCreate", fields: ["threadId": .id("123456"), "seq": .number(4)])
+            logger.flush()
+            #expect(ConsoleLogger.latestEvents(at: file.path)["thread-socket-rx"] == complete)
+
+            time.value = start + .seconds(30)
+            logger.log("watcher", "status", fields: ["state": "watching"])
+            logger.flush()
+            let recovered = ConsoleLogger.latestEvents(at: file.path)
+            #expect(recovered["watcher"]?.hasSuffix("event=status state=watching") == true)
+            #expect(recovered["thread-socket-rx"] == complete)
+            #expect(try !String(contentsOf: file, encoding: .utf8).contains("threadId=123\n"))
+        }
+    }
+
+    @Test("Status excludes the previous launch after a startup write failure", arguments: [false, true])
+    func logStartupWriteRecovery(shortWrite: Bool) throws {
+        try withTempDirectory { dir in
+            let file = dir.appendingPathComponent("board.log")
+            do {
+                let previous = ConsoleLogger(filePath: file.path)
+                previous.log("app", "started")
+                previous.log("thread-socket", "connected")
+                previous.flush()
+                try #require(ConsoleLogger.latestEvents(at: file.path)["thread-socket"]?.hasSuffix("event=connected") == true)
+            }
+
+            let start = DispatchTime.now()
+            let time = LockedBox(start)
+            let writes = LockedBox(0)
+            let current = ConsoleLogger(filePath: file.path, retryClock: { time.value }, write: { handle, data in
+                let attempt = writes.withLock { $0 += 1; return $0 }
+                if attempt <= 2 {
+                    if shortWrite { try handle.write(contentsOf: data.dropLast()) }
+                    throw CocoaError(.fileWriteOutOfSpace)
+                }
+                try handle.write(contentsOf: data)
+            })
+            current.log("app", "started")
+            current.flush()
+
+            time.value = start + .seconds(30)
+            current.log("thread-socket", "retryDropped")
+            current.flush()
+
+            time.value = start + .seconds(60)
+            current.log("watcher", "status", fields: ["state": "watching"])
+            current.flush()
+            let recovered = ConsoleLogger.latestEvents(at: file.path)
+            #expect(recovered["watcher"]?.hasSuffix("event=status state=watching") == true)
+            #expect(recovered["thread-socket"] == nil)
+            let text = try String(contentsOf: file, encoding: .utf8)
+            #expect(text.split(separator: "\n").filter { $0.hasSuffix("event=started") }.count == 2)
+            #expect(text.split(separator: "\n").filter { $0.hasSuffix("event=recovered") }.count == 1)
         }
     }
 

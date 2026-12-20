@@ -47,7 +47,7 @@ public struct LogValue: Sendable, ExpressibleByStringLiteral {
 public struct LogEvent: Sendable {
     public let category: String
     public let level: LogLevel
-    private let name: String
+    package let name: String
     private let fields: [String: LogValue]
 
     public init(_ category: StaticString, _ event: StaticString, level: LogLevel = .info, fields: [String: LogValue] = [:]) {
