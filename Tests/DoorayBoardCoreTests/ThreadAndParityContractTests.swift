@@ -423,6 +423,23 @@ struct ThreadAndParityContractTests {
         #expect(nextFromSat == monMidnight)
     }
 
+    @Test("Equal custom quiet hours endpoints leave weekend-only transitions")
+    func customQuietHoursEqualEndpointsWeekendTransitions() throws {
+        let calendar = FakeCalendar().calendar
+        let quietHours = QuietHoursOption.custom
+        let noon = 12 * 60
+        let friday = try #require(calendar.date(from: DateComponents(year: 2026, month: 11, day: 27, hour: 14)))
+        let saturday = try #require(calendar.date(from: DateComponents(year: 2026, month: 11, day: 28, second: 1)))
+        let monday = try #require(calendar.date(from: DateComponents(year: 2026, month: 11, day: 30, second: 1)))
+
+        #expect(!quietHours.isQuiet(at: friday, calendar: calendar, customStartMinute: noon, customEndMinute: noon, customWeekdaysOnly: true))
+        #expect(quietHours.isQuiet(at: saturday, calendar: calendar, customStartMinute: noon, customEndMinute: noon, customWeekdaysOnly: true))
+        #expect(!quietHours.isQuiet(at: monday, calendar: calendar, customStartMinute: noon, customEndMinute: noon, customWeekdaysOnly: true))
+        #expect(quietHours.nextTransitionDate(after: friday, calendar: calendar, customStartMinute: noon, customEndMinute: noon, customWeekdaysOnly: true) == saturday)
+        #expect(quietHours.nextTransitionDate(after: saturday, calendar: calendar, customStartMinute: noon, customEndMinute: noon, customWeekdaysOnly: true) == monday)
+        #expect(quietHours.nextTransitionDate(after: friday, calendar: calendar, customStartMinute: noon, customEndMinute: noon) == nil)
+    }
+
     @Test("mutedKeywords immediately prunes existing cards in priorityAll, evaluates on WAPI attachment, and filters paused catch-up & recent history")
     func mutedKeywordsFullParity() {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll))

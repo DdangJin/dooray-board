@@ -239,34 +239,34 @@ public enum QuietHoursOption: String, CaseIterable, Sendable {
         if self == .off { return nil }
         let boundaryMinutes: [(Int, Int)]
         let weekdaysOnly: Bool
-        let customRange: (start: Int, end: Int)?
+        var includesWeekendMidnight = false
         switch self {
         case .off:
             return nil
         case .weekdays9to18:
             boundaryMinutes = [(9, 0), (18, 0)]
             weekdaysOnly = true
-            customRange = nil
         case .weekdays9to19:
             boundaryMinutes = [(9, 0), (19, 0)]
             weekdaysOnly = true
-            customRange = nil
         case .weekdays10to19:
             boundaryMinutes = [(10, 0), (19, 0)]
             weekdaysOnly = true
-            customRange = nil
         case .nightOnly22to08:
             boundaryMinutes = [(8, 0), (22, 0)]
             weekdaysOnly = false
-            customRange = nil
         case .custom:
             let s = max(0, min(1439, customStartMinute))
             let e = max(0, min(1439, customEndMinute))
-            if s == e { return nil }
-            let pair = [(s / 60, s % 60), (e / 60, e % 60)].sorted { ($0.0 * 60 + $0.1) < ($1.0 * 60 + $1.1) }
-            boundaryMinutes = pair
+            if s == e {
+                guard customWeekdaysOnly else { return nil }
+                boundaryMinutes = []
+            } else {
+                boundaryMinutes = [(s / 60, s % 60), (e / 60, e % 60)].sorted { ($0.0 * 60 + $0.1) < ($1.0 * 60 + $1.1) }
+            }
             weekdaysOnly = customWeekdaysOnly
-            customRange = (s, e)
+            // Daytime and empty quiet windows can be active just before or after a quiet weekend.
+            includesWeekendMidnight = weekdaysOnly && s <= e
         }
 
         let startOfToday = calendar.startOfDay(for: now)
@@ -282,13 +282,12 @@ public enum QuietHoursOption: String, CaseIterable, Sendable {
             let wd = calendar.component(.weekday, from: dayDate)
             var candidates = boundaryMinutes
             if weekdaysOnly && !(2...6).contains(wd) {
-                // Weekend midnight (Sat 00:00) enters quiet hours when custom weekdaysOnly uses a daytime window (start < end).
-                if wd == 7, let customRange, customRange.start < customRange.end {
+                if wd == 7, includesWeekendMidnight {
                     candidates = [(0, 0)]
                 } else {
                     continue
                 }
-            } else if weekdaysOnly, wd == 2, let customRange, customRange.start < customRange.end, !candidates.contains(where: { $0 == (0, 0) }) {
+            } else if wd == 2, includesWeekendMidnight, !candidates.contains(where: { $0 == (0, 0) }) {
                 candidates.insert((0, 0), at: 0)
             }
             for (hour, minute) in candidates {
