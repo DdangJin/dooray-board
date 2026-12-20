@@ -343,7 +343,7 @@ extension BoardEngine {
             let snippet = !bodyText.isEmpty ? bodyText : (attTitle ?? "")
             let isVisible: Bool
             if settings.displayMode == .banner, !_snapshot.isBannerStackHidden, let presentedBanners {
-                isVisible = presentedBanners.contains { $0.id == item.id || (item.recId > 0 && $0.recId == item.recId) }
+                isVisible = presentedBanners.contains { $0.hasSameLocalDelivery(as: item) }
             } else {
                 isVisible = isRecentNotificationVisibleLocked(item, displayMode: settings.displayMode)
             }

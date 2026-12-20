@@ -75,6 +75,8 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
     private var shouldEmitOnFirstInit = false
     private var appId: Int64?
     private var lastSeenRecId: Int64 = 0
+    private var lastScanStartedAt: TimeInterval?
+    private var rewindDeliveryCutoff: TimeInterval?
     private let settingsStore: (any SettingsStorePort)?
     private var currentBatchMentionRule: MentionRule?
 
@@ -162,8 +164,12 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
     }
 
     public func pollOnceForTesting(force: Bool = true) {
+        pollOnceForTesting(force: force, afterSignatureCapture: {})
+    }
+
+    func pollOnceForTesting(force: Bool = true, afterSignatureCapture: () -> Void) {
         watchQueue.sync {
-            self.checkNow(force: force)
+            self.checkNow(force: force, afterSignatureCapture: afterSignatureCapture)
         }
     }
 
@@ -364,12 +370,14 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         }
     }
 
-    private func checkNow(force: Bool) {
+    private func checkNow(force: Bool, afterSignatureCapture: () -> Void = {}) {
         refreshKqueueMonitorsAndTimerIfNeededLocked()
         let sig = FileSignature.capture(dbPath: dbPath, walPath: walPath)
         if !force, let lastSignature, sig == lastSignature {
             return
         }
+
+        afterSignatureCapture()
 
         // Pre-check POSIX readability to distinguish TCC denial cleanly without bypassing TCC.
         if access(dbPath, R_OK) != 0 {
@@ -402,6 +410,14 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             return
         }
         defer { sqlite3_close(db) }
+
+        // Do not apply a cursor or epoch from a path snapshot taken before a replacement.
+        let openedPath = StatSnapshot.capture(path: dbPath)
+        guard sig.db.exists, openedPath.exists, sig.db.inode == openedPath.inode else {
+            lastSignature = nil
+            return
+        }
+
         sqlite3_busy_timeout(db, busyTimeoutMs)
 
         let resolvedAppId: Int64?
@@ -424,6 +440,8 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             initialized = false
             shouldEmitOnFirstInit = true
             lastSeenRecId = 0
+            lastScanStartedAt = nil
+            rewindDeliveryCutoff = nil
             statusLock.lock()
             _recentNotifications.removeAll()
             _latestNotification = nil
@@ -437,6 +455,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             return
         }
 
+        let scanStartedAt = clock.now().timeIntervalSinceReferenceDate
         let maxId: Int64
         switch queryMaxRecId(db: db, appId: resolvedAppId) {
         case .success(let found):
@@ -472,7 +491,11 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             logger?.log("watcher", "cursorReset", level: .warning, fields: [
                 "previousRecId": .number(lastSeenRecId), "lastRecId": .number(maxId),
             ])
-            lastSeenRecId = maxId
+            // Row IDs can now refer to different deliveries. Revisit the surviving range,
+            // but emit only rows delivered since the previous observation, not retained history.
+            osDatabaseEpoch = UUID()
+            rewindDeliveryCutoff = lastScanStartedAt
+            lastSeenRecId = 0
         }
 
         pages: while lastSeenRecId < maxId {
@@ -481,6 +504,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             case .success(let result):
                 guard result.highestRecId > lastSeenRecId else { break pages }
                 lastSeenRecId = result.highestRecId
+                lastScanStartedAt = scanStartedAt
                 setStatus(.watching(appId: resolvedAppId, lastRecId: lastSeenRecId))
                 if !result.items.isEmpty {
                     logger?.log("watcher", "notificationsDetected", level: .debug, fields: ["count": .number(result.items.count)])
@@ -492,6 +516,8 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
                 return
             }
         }
+        rewindDeliveryCutoff = nil
+        lastScanStartedAt = scanStartedAt
         finishCheck(signature: sig)
         setStatus(.watching(appId: resolvedAppId, lastRecId: lastSeenRecId))
     }
@@ -613,13 +639,15 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         throughRecId: Int64
     ) -> Result<(items: [DoorayNotification], highestRecId: Int64), SQLiteQueryError> {
         let sql = "SELECT rec_id, delivered_date, data FROM record WHERE app_id = ? AND rec_id > ? AND rec_id <= ? ORDER BY rec_id ASC LIMIT 20"
-        return queryNotifications(db: db, sql: sql, bindings: (appId, afterRecId, throughRecId))
+        return queryNotifications(db: db, sql: sql, bindings: (appId, afterRecId, throughRecId),
+                                  deliveredAfter: rewindDeliveryCutoff)
     }
 
     private func queryNotifications(
         db: OpaquePointer,
         sql: String,
-        bindings: (Int64, Int64, Int64)
+        bindings: (Int64, Int64, Int64),
+        deliveredAfter: TimeInterval? = nil
     ) -> Result<(items: [DoorayNotification], highestRecId: Int64), SQLiteQueryError> {
         var stmt: OpaquePointer?
         let prepRC = sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
@@ -642,7 +670,9 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             if stepRC == SQLITE_ROW {
                 let recId = sqlite3_column_int64(stmt, 0)
                 highestRecId = max(highestRecId, recId)
-                if var item = parseNotificationRow(stmt: stmt) {
+                let deliveredSec = sqlite3_column_double(stmt, 1)
+                if let deliveredAfter, deliveredSec <= deliveredAfter { continue }
+                if var item = parseNotificationRow(stmt: stmt, recId: recId, deliveredSec: deliveredSec) {
                     item.osDatabaseEpoch = osDatabaseEpoch
                     results.append(item)
                 }
@@ -655,9 +685,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         return .success((items: results, highestRecId: highestRecId))
     }
 
-    private func parseNotificationRow(stmt: OpaquePointer) -> DoorayNotification? {
-        let recId = sqlite3_column_int64(stmt, 0)
-        let deliveredSec = sqlite3_column_double(stmt, 1)
+    private func parseNotificationRow(stmt: OpaquePointer, recId: Int64, deliveredSec: TimeInterval) -> DoorayNotification? {
         let deliveredDate = deliveredSec > 0 ? Date(timeIntervalSinceReferenceDate: deliveredSec) : clock.now()
 
         guard let blobPtr = sqlite3_column_blob(stmt, 2) else {

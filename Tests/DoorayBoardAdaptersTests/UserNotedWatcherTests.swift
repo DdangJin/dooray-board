@@ -1,5 +1,5 @@
 import Darwin
-import DoorayBoardAdapters
+@testable import DoorayBoardAdapters
 import DoorayBoardCore
 import Foundation
 import SQLite3
@@ -11,6 +11,93 @@ struct UserNotedWatcherTests {
     CREATE TABLE IF NOT EXISTS app (app_id INTEGER PRIMARY KEY, identifier TEXT);
     CREATE TABLE IF NOT EXISTS record (rec_id INTEGER PRIMARY KEY, app_id INTEGER, delivered_date REAL, data BLOB);
     """
+
+    @Test("Delivers a reused record ID written before the first poll after an in-place reset")
+    func deliversReusedIDBeforeFirstPollAfterCursorReset() throws {
+        try withTempDirectory { dir in
+            let dbPath = dir.appendingPathComponent("db").path
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, schemaSQL)
+                execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (1, 'com.dooray.messenger');")
+                for id: Int64 in [1, 30] {
+                    insertTestRecord(db, recId: id, appId: 1, deliveredDate: clock.now(),
+                                     data: makeNotifPlist(title: "History", subtitle: "", body: "Old notification"))
+                }
+            }
+            let watcher = UserNotedWatcher(dbDirPath: dir.path, clock: clock, scheduler: scheduler, callbackQueue: nil)
+            let titles = LockedArray<String>()
+            watcher.onEvent = { event in
+                if case .notifications(let batch) = event {
+                    for item in batch { titles.append(item.title) }
+                }
+            }
+            watcher.pollOnceForTesting(force: true)
+            try #require(watcher.currentStatus == .watching(appId: 1, lastRecId: 30))
+            try #require(titles.isEmpty)
+
+            clock.advance(by: 1)
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, "BEGIN; DELETE FROM record WHERE rec_id > 1;")
+                insertTestRecord(db, recId: 2, appId: 1, deliveredDate: clock.now(),
+                                 data: makeNotifPlist(title: "Fresh", subtitle: "", body: "New notification"))
+                execSQLite(db, "COMMIT;")
+            }
+            watcher.pollOnceForTesting(force: true)
+            #expect(watcher.currentStatus == .watching(appId: 1, lastRecId: 2))
+            #expect(titles.elements == ["Fresh"])
+
+            clock.advance(by: 1)
+            withTempSQLiteDB(at: dbPath) { db in
+                insertTestRecord(db, recId: 3, appId: 1, deliveredDate: clock.now(),
+                                 data: makeNotifPlist(title: "Later", subtitle: "", body: "Next notification"))
+            }
+            watcher.pollOnceForTesting(force: true)
+            watcher.pollOnceForTesting(force: true)
+            #expect(titles.elements == ["Fresh", "Later"])
+        }
+    }
+
+    @Test("A database replaced between stat and open delivers its new row only once")
+    func replacementBetweenStatAndOpen() throws {
+        try withTempDirectory { dir in
+            let dbPath = dir.appendingPathComponent("db").path
+            let nextPath = dir.appendingPathComponent("db.next").path
+            let clock = FakeClock()
+            for (path, recId) in [(dbPath, Int64(10)), (nextPath, Int64(11))] {
+                withTempSQLiteDB(at: path) { db in
+                    execSQLite(db, schemaSQL)
+                    execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (1, 'com.dooray.messenger');")
+                    insertTestRecord(db, recId: recId, appId: 1, deliveredDate: clock.now(),
+                                     data: makeNotifPlist(title: "Fixture", subtitle: "", body: "Row \(recId)"))
+                }
+            }
+            let watcher = UserNotedWatcher(
+                dbDirPath: dir.path, clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+            )
+            let emitted = LockedArray<DoorayNotification>()
+            watcher.onEvent = { event in
+                if case .notifications(let batch) = event { emitted.append(contentsOf: batch) }
+            }
+            watcher.pollOnceForTesting()
+            try #require(watcher.currentStatus == .watching(appId: 1, lastRecId: 10))
+            let oldEpoch = try #require(watcher.latestNotification?.osDatabaseEpoch)
+            try #require(emitted.isEmpty)
+
+            let inode = StatSnapshot.capture(path: dbPath).inode
+            watcher.pollOnceForTesting(afterSignatureCapture: {
+                #expect(rename(nextPath, dbPath) == 0)
+            })
+            try #require(StatSnapshot.capture(path: dbPath).inode != inode)
+            watcher.pollOnceForTesting(force: false)
+            watcher.pollOnceForTesting()
+
+            #expect(emitted.elements.map(\.recId) == [11])
+            #expect(!emitted.elements.contains { $0.osDatabaseEpoch == oldEpoch })
+            #expect(watcher.currentStatus == .watching(appId: 1, lastRecId: 11))
+        }
+    }
 
     @Test("Cold start, corrupt plist skip, no-duplicate advance, compaction reset, inode recreation, and appNotFound recovery")
     func fullUserNotedParityLifecycle() throws {

@@ -95,6 +95,34 @@ struct BoardEngineTests {
         #expect(h.engine.snapshot.isBannerStackHidden == (hideStack && !dismissOlder))
     }
 
+    @Test func recentPresentedBannerVisibilityDistinguishesDatabaseEpochs() throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let now = h.clock.now()
+        var older = makeNotif(recId: 1, title: "Older", body: "Sender: first", deliveredDate: now, channelId: "100")
+        older.osDatabaseEpoch = UUID()
+        var newer = makeNotif(recId: 1, title: "Newer", body: "Sender: second", deliveredDate: now.addingTimeInterval(1), channelId: "200")
+        newer.osDatabaseEpoch = UUID()
+        h.engine.show(older)
+        h.engine.dismissBanner(notificationId: older.id)
+        h.engine.show(newer)
+
+        try #require(h.engine.bannerNotifications.map(\.id) == [newer.id])
+        let localHistory = h.engine.recentHistory()
+        try #require(localHistory.map(\.id) == [newer.id, older.id])
+        #expect(localHistory.map(\.isCurrentlyVisible) == [true, false])
+        #expect(h.engine.recentHistory(presentedBanners: []).map(\.isCurrentlyVisible) == [false, false])
+
+        var presentedCopy = makeNotif(recId: newer.recId, title: newer.title, body: newer.body,
+                                     deliveredDate: newer.deliveredDate, channelId: newer.channelId)
+        presentedCopy.osDatabaseEpoch = newer.osDatabaseEpoch
+        for presentedBanner in [newer, presentedCopy] {
+            let history = h.engine.recentHistory(presentedBanners: [presentedBanner])
+            #expect(history.map(\.isCurrentlyVisible) == [true, false])
+        }
+        #expect(h.engine.nextDisappearedReplayCandidate()?.id == older.id)
+        #expect(presented(h.engine.replayNotification(id: older.id)) == [older.id])
+    }
+
     @Test(arguments: [true, false])
     func openTopPriorityInBannerModePrefersUnreadBoardDM(retainDM: Bool) throws {
         let h = makeHarness(

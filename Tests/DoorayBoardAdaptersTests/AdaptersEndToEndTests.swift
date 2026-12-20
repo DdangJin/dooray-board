@@ -6,7 +6,8 @@ import Testing
 
 @Suite("Adapters + BoardEngine End-to-End Integration")
 struct AdaptersEndToEndTests {
-    @Test func replacementDatabaseCanReuseVisibleNotificationRowID() throws {
+    @Test(arguments: [false, true])
+    func databaseCanReuseVisibleNotificationRowID(replaceFile: Bool) throws {
         try withTempDirectory { dir in
             let clock = FakeClock()
             let scheduler = FakeScheduler(clock: clock)
@@ -48,12 +49,21 @@ struct AdaptersEndToEndTests {
             try #require(engine.snapshot.cards.map(\.title) == ["기존 대화방"])
             clock.advance(by: 30)
 
-            createDatabase(replacement)
-            insertRow3(replacement, room: "새 대화방", body: "박개발: 다른 메시지")
-            for suffix in ["-wal", "-shm"] where FileManager.default.fileExists(atPath: db + suffix) {
-                try FileManager.default.removeItem(atPath: db + suffix)
+            if replaceFile {
+                createDatabase(replacement)
+                insertRow3(replacement, room: "새 대화방", body: "박개발: 다른 메시지")
+                for suffix in ["-wal", "-shm"] where FileManager.default.fileExists(atPath: db + suffix) {
+                    try FileManager.default.removeItem(atPath: db + suffix)
+                }
+                try #require(rename(replacement, db) == 0)
+            } else {
+                withTempSQLiteDB(at: db) { conn in
+                    execSQLite(conn, "DELETE FROM record WHERE rec_id = 3;")
+                }
+                watcher.pollOnceForTesting(force: true)
+                try #require(watcher.currentStatus == .watching(appId: 1, lastRecId: 0))
+                insertRow3(db, room: "새 대화방", body: "박개발: 다른 메시지")
             }
-            try #require(rename(replacement, db) == 0)
             watcher.pollOnceForTesting(force: true)
             watcher.pollOnceForTesting(force: true)
 
