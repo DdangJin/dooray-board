@@ -16,7 +16,9 @@ strip_swift_comments() {
 }
 
 echo "1/4 Linting shell scripts..."
-for script in build.sh install-launchagent.sh launchagent-common.sh setup-signing-cert.sh uninstall.sh test.sh test-lifecycle.sh package-dmg.sh bump-version.sh; do
+scripts=(build.sh install-launchagent.sh launchagent-common.sh setup-signing-cert.sh uninstall.sh
+         test-lifecycle.sh package-dmg.sh bump-version.sh check-docs.sh test-docs.sh .githooks/commit-msg)
+for script in test.sh "${scripts[@]}"; do
     bash -n "$script"
 done
 
@@ -40,19 +42,29 @@ if strip_swift_comments Sources | grep -n "makeKeyAndOrderFront" >/dev/null 2>&1
     echo "FAIL: Forbidden makeKeyAndOrderFront found in Sources/" >&2
     exit 1
 fi
-if grep -rnE "홍동진|nhnent|nhn\.com|payco|toast\.com" Sources Tests Package.swift README.md docs AGENTS.md GLOSSARY.md build.sh install-launchagent.sh setup-signing-cert.sh uninstall.sh package-dmg.sh bump-version.sh >/dev/null 2>&1; then
-    echo "FAIL: Potential PII or internal domain leaked" >&2
+# A failed read is not evidence of a clean input. Never echo rejected content into CI.
+check_tree() {
+    local pattern=$1 message=$2 result=0
+    grep -rE "$pattern" Sources Tests Package.swift README.md docs AGENTS.md GLOSSARY.md \
+        "${scripts[@]}" .github/workflows >/dev/null || result=$?
+    case $result in
+        1) return 0 ;;
+        0) echo "FAIL: $message" >&2 ;;
+        *) echo "FAIL: Could not read all inputs for $message" >&2 ;;
+    esac
     exit 1
-fi
-bad_urls="$(grep -rohE "https?://[A-Za-z0-9._-]+" Sources Tests | grep -viE "^https?://([a-z0-9-]+\.)*(example\.dooray\.com|example\.com|example\.invalid|localhost|github\.com|api\.github\.com|objects\.githubusercontent\.com|release-assets\.githubusercontent\.com)$" || true)"
-if [[ -n "$bad_urls" ]]; then
-    echo "FAIL: Non-placeholder URL host found in Sources/ or Tests/:" >&2
-    echo "$bad_urls" >&2
-    exit 1
-fi
-if grep -rnE "[0-9]+방|누적 방" Sources Tests Package.swift README.md docs AGENTS.md GLOSSARY.md build.sh install-launchagent.sh setup-signing-cert.sh uninstall.sh package-dmg.sh bump-version.sh >/dev/null 2>&1; then
-    echo "FAIL: Awkward Korean counter copy detected" >&2
-    exit 1
+}
+check_tree '홍동진|nhnent|nhn\.com|payco|toast\.com' 'Potential PII or internal domain leaked'
+check_tree '[0-9]+방|누적 방' 'Awkward Korean counter copy detected'
+
+hosts=$(grep -rohE 'https?://[A-Za-z0-9._-]+' Sources Tests || [[ $? == 1 ]])
+if [[ -n $hosts ]]; then
+    status=0
+    grep -viE '^https?://([a-z0-9-]+\.)*(example\.dooray\.com|example\.com|example\.invalid|localhost|github\.com|api\.github\.com|objects\.githubusercontent\.com|release-assets\.githubusercontent\.com)$' <<< "$hosts" >/dev/null || status=$?
+    if [[ $status != 1 ]]; then
+        echo "FAIL: URL host validation failed in Sources/ or Tests/" >&2
+        exit 1
+    fi
 fi
 if strip_swift_comments Package.swift | grep -nE "\.package\(" >/dev/null 2>&1; then
     echo "FAIL: External SwiftPM dependencies are forbidden in Package.swift" >&2
