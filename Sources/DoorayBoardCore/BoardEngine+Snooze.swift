@@ -5,16 +5,19 @@ import Foundation
 extension BoardEngine {
     func restoreBannerGroupLocked(
         _ card: ChannelCard, preferredID: UUID?, groupPriority: PriorityTier? = nil,
-        userRequested: Bool = false, to effects: inout [BoardEffect]
+        userRequested: Bool = false, preserving protectedIDs: Set<UUID> = [],
+        to effects: inout [BoardEffect]
     ) {
         guard !_snapshot.isScreenLocked else { return }
         let priority = groupPriority ?? card.highestPriority
         for message in card.messages.reversed() where message.id != preferredID {
-            guard upsertBannerLocked(message, groupPriority: priority, userRequested: userRequested, to: &effects) else { return }
+            guard upsertBannerLocked(message, groupPriority: priority, userRequested: userRequested,
+                                     preserving: protectedIDs, to: &effects) else { return }
             appendBannerPresentationLocked(message, to: &effects)
         }
         if let preferredID, let message = card.messages.first(where: { $0.id == preferredID }),
-           upsertBannerLocked(message, groupPriority: priority, userRequested: userRequested, to: &effects) {
+           upsertBannerLocked(message, groupPriority: priority, userRequested: userRequested,
+                              preserving: protectedIDs, to: &effects) {
             appendBannerPresentationLocked(message, to: &effects)
         }
     }

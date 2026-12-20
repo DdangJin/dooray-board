@@ -3255,6 +3255,37 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.engine.visibleCount, 4)
     }
 
+    func testBannerDrawerShowsHowManyAlertsCanActuallyBeReplayed() throws {
+        func buttons(in view: NSView) -> [PillActionButton] {
+            (view as? PillActionButton).map { [$0] } ?? view.subviews.flatMap(buttons(in:))
+        }
+        for roomCount in [4, 5] {
+            let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
+            defer { h.overlay.stop() }
+            let notes = (1...5).map { bannerNote(Int64($0), "Update \($0)", room: String($0 % roomCount)) }
+            for note in notes {
+                h.coordinator.handleWatcherEvent(.notifications([note]))
+                h.overlay.apply(h.engine.dismissBanner(notificationId: note.id) + [.dismissBanner(note.id)])
+            }
+            let panel = QuickControlPanel(callbacks: h.coordinator.buildQuickControlCallbacks())
+            panel.show(
+                anchoredTo: NSRect(x: -4900, y: -4300, width: 32, height: 24),
+                state: h.coordinator.buildQuickControlState(displays: [])
+            )
+            defer { panel.dismiss() }
+            panel.simulateRecentDrawerToggleForTesting()
+
+            let recall = try XCTUnwrap(buttons(in: XCTUnwrap(panel.contentView)).first {
+                $0.title.contains("사라진 최근 알림") && $0.title.contains("다시 보기")
+            })
+            let expected = roomCount == 4 ? 5 : 4
+            XCTAssertTrue(recall.title.contains("(\(expected)건)"), recall.title)
+            XCTAssertTrue(recall.accessibilityPerformPress())
+            XCTAssertEqual(h.overlay.activeBannerCount, 4)
+            XCTAssertEqual(Set(h.overlay.presentedBannerDeliveries.map(\.id)), Set(notes.suffix(expected).map(\.id)))
+        }
+    }
+
     func testOnlyAnAcceptedReplayRevealsHiddenBanners() {
         let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
         defer { h.overlay.stop() }

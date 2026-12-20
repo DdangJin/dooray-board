@@ -44,6 +44,7 @@ public struct QuickControlState: Sendable {
     public var targetDisplayName: String
     public var highPriorityItems: [HighPriorityMenuItem]
     public var recentItems: [RecentNotificationMenuItem]
+    var bannerReplayAllCount = 0
     public var dismissedHistory: [ChannelCard]
     public var snoozedCards: [SnoozedCard]
     public var recentTitles: [String]
@@ -235,6 +236,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         var targetDisplayName: String
         var highPriorityItems: [HighPriorityMenuItem]
         var recentItems: [RecentNotificationMenuItem]
+        var bannerReplayAllCount: Int
         var dismissedHistory: [ChannelCard]
         var snoozedCards: [SnoozedCard]
         var recentTitles: [String]
@@ -274,6 +276,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             self.targetDisplayName = state.targetDisplayName
             self.highPriorityItems = state.highPriorityItems
             self.recentItems = state.recentItems
+            self.bannerReplayAllCount = state.bannerReplayAllCount
             self.dismissedHistory = state.dismissedHistory
             self.snoozedCards = state.snoozedCards
             self.recentTitles = state.recentTitles
@@ -1633,9 +1636,10 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             scroll.heightAnchor.constraint(equalToConstant: contentHeight).isActive = true
         }
 
-        let disappearedCount = state.recentItems.filter { !$0.isCurrentlyVisible }.count
-        if disappearedCount >= 2 {
-            let recallAllCount = min(disappearedCount, 5)
+        let recallAllCount = state.settings.displayMode == .banner
+            ? state.bannerReplayAllCount
+            : min(state.recentItems.lazy.filter { !$0.isCurrentlyVisible }.count, 5)
+        if recallAllCount >= 2 {
             let allBtn = PillActionButton(
                 title: "사라진 최근 알림 모두 다시 보기 (\(recallAllCount)건)",
                 leadingSymbol: "tray.and.arrow.up",

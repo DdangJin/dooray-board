@@ -29,6 +29,7 @@ private final class StubReadSyncWatcher: ReadSyncWatcherPort {
     var activeChannelId: String?
     var onEvent: (@Sendable (ReadSyncEvent) -> Void)?
     var titleToChannelId: [String: String] = [:]
+    var ambiguousTitles: Set<String> = []
     var alreadyReadHandler: ((String?, String, Date) -> Bool)?
 
     func start() {}
@@ -37,6 +38,9 @@ private final class StubReadSyncWatcher: ReadSyncWatcherPort {
     func setLowPowerMode(_ enabled: Bool) {}
     func lookupChannelId(forTitle title: String) -> String? {
         ChannelTitleMatcher.lookupChannelId(forTitle: title, in: titleToChannelId)
+    }
+    func isTitleMappingAmbiguous(_ title: String) -> Bool {
+        ambiguousTitles.contains(title)
     }
     func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date) -> Bool {
         alreadyReadHandler?(channelId, title, deliveredDate) ?? false
@@ -88,6 +92,44 @@ struct BoardEngineTests {
         #expect(h.engine.snapshot.cards.isEmpty)
     }
 
+    @Test(arguments: [false, true])
+    func bannerCapacitySurvivesCorrelatedConversationSplit(hidden: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let time = h.clock.now()
+        let thread = ThreadIdentity(channelId: "9101", parentRoom: "Example", topic: "Thread")
+        let first = makeNotif(recId: 1, title: "Example | Thread", body: "Sender: First message",
+                              deliveredDate: time)
+        let second = makeNotif(recId: 2, title: first.title, body: "Sender: Second message",
+                               deliveredDate: time.addingTimeInterval(1))
+        let others = (3...5).map { index in
+            makeNotif(recId: Int64(index), title: "Room \(index)", body: "Sender: Message \(index)",
+                      deliveredDate: time.addingTimeInterval(Double(index)), channelId: String(index))
+        }
+        h.engine.showBatch([first, second] + others)
+        try #require(h.engine.visibleCount == 4)
+        try #require(h.engine.bannerNotifications.count == 5)
+        if hidden { _ = h.engine.setBannerStackHidden(true) }
+
+        let reply = NotificationClassifier.makeNotification(
+            recId: 0, title: first.title, subtitle: nil, body: "First message",
+            deliveredDate: time, isTest: false, channelId: thread.channelId, rule: MentionRule(),
+            explicitSender: "Sender", inferSenderFromBody: false, thread: thread, channelSeq: 1
+        )
+        let effects = h.engine.correlateReply(reply, with: first.id)
+
+        #expect(h.engine.snapshot.recentNotifications.first { $0.id == first.id }?.thread == thread)
+        #expect(h.engine.visibleCount == 4)
+        #expect(effects.contains { if case .dismissBanner = $0 { return true }; return false } == !hidden)
+        if !hidden { _ = h.engine.setBannerStackHidden(true) }
+        let revealed = h.engine.setBannerStackHidden(false).compactMap { effect -> DoorayNotification? in
+            if case let .showBanner(notification) = effect { return notification }
+            return nil
+        }
+        #expect(BoardEngine.groupBanners(revealed).count == 4)
+
+        _ = h.engine.applyFilterChanges()
+        #expect(h.engine.visibleCount == 4)
+    }
 
     @Test(arguments: [false, true], [false, true])
     func bannerRecallOnlyShowsDisappearedAlerts(dismissOlder: Bool, hideStack: Bool) throws {
@@ -787,6 +829,28 @@ struct BoardEngineTests {
         #expect(engine.snapshot.snoozedCards.isEmpty)
         #expect(engine.bannerNotifications.filter { $0.channelId == "123" }.map(\.recId) == [1, 2, 7])
         #expect(engine.visibleCount == 4)
+    }
+
+    @Test(arguments: [true, false])
+    func idlessBannerDismissalRespectsKnownTitleAmbiguity(knownAmbiguous: Bool) {
+        let title = "Weekly Updates"
+        let watcher = StubReadSyncWatcher()
+        if knownAmbiguous { watcher.ambiguousTitles.insert(title) }
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner), readSyncWatcher: watcher)
+        let first = makeNotif(recId: 1, title: title, body: "Alex: Schedule posted", deliveredDate: h.clock.now())
+        let second = makeNotif(recId: 2, title: title, body: "Blair: Notes published",
+                               deliveredDate: h.clock.now().addingTimeInterval(1))
+
+        h.engine.showBatch([first, second])
+        #expect(h.engine.bannerNotifications.map(\.recId) == [1, 2])
+        #expect(h.engine.bannerNotifications.allSatisfy { $0.channelId == nil && $0.thread == nil })
+        #expect(h.engine.visibleCount == (knownAmbiguous ? 2 : 1))
+        #expect(BoardEngine.groupBanners(h.engine.bannerNotifications).map { $0.map(\.recId) }
+                == (knownAmbiguous ? [[1], [2]] : [[1, 2]]))
+
+        h.engine.dismissBanner(notificationId: second.id)
+        #expect(h.engine.recentHistory().filter(\.isCurrentlyVisible).map(\.id) == (knownAmbiguous ? [first.id] : []))
+        #expect(h.engine.snapshot.dailyHandledCount == (knownAmbiguous ? 1 : 2))
     }
 
     @Test func hiddenStackOnlyRevealsSurvivingDeliveries() {
@@ -3150,6 +3214,37 @@ struct BoardEngineTests {
     }
 
     private static let threadTitle = "질문방 | 공지 첫 줄\n둘째 줄 안내\n☞ https://example.com"
+
+    @Test(arguments: [false, true])
+    func bannerDismissalKeepsOtherTenantRoomWhenTitlesOverlap(hasUnresolvedAnchor: Bool) throws {
+        let watcher = StubReadSyncWatcher()
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner), readSyncWatcher: watcher)
+        let now = h.clock.now()
+        let unresolved = makeNotif(recId: 1, title: "Ops", body: "Alice: First", deliveredDate: now)
+        let roomA = makeNotif(recId: 2, title: "[A] Ops", body: "Bob: Second", deliveredDate: now.addingTimeInterval(1))
+        let roomB = makeNotif(recId: 3, title: "[B] Ops", body: "Carol: Third", deliveredDate: now.addingTimeInterval(2))
+        if hasUnresolvedAnchor {
+            h.engine.show(unresolved)
+        }
+        watcher.titleToChannelId = [roomA.title: "101", roomB.title: "102"]
+        h.engine.show(roomA)
+        h.engine.show(roomB)
+
+        let live = h.engine.bannerNotifications
+        try #require(live.count == (hasUnresolvedAnchor ? 3 : 2))
+        if hasUnresolvedAnchor {
+            #expect(live.first?.id == unresolved.id)
+            #expect(live.first?.channelId == nil)
+        }
+        try #require(live.first { $0.id == roomA.id }?.channelId == "101")
+        try #require(live.first { $0.id == roomB.id }?.channelId == "102")
+        #expect(h.engine.visibleCount >= 2)
+
+        let dismissed = dismissedBannerIds(h.engine.dismissBanner(notificationId: roomB.id))
+        #expect(!dismissed.contains(roomA.id))
+        let remainingKnownRooms = h.engine.bannerNotifications.compactMap(\.channelId)
+        #expect(remainingKnownRooms == ["101"])
+    }
 
     @Test("banner mode counts one banner per conversation; a thread is separate from its parent room")
     func bannerConversationsCoalesce() {

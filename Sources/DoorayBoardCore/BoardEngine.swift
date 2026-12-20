@@ -278,7 +278,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     func showBatchLocked(
         _ notifications: [DoorayNotification],
         bypassFilter: Bool,
-        origin: BatchOrigin
+        origin: BatchOrigin,
+        keepReplayBatch: Bool = false
     ) -> [BoardEffect] {
         let recordInRecentHistory = origin != .replay
         guard !notifications.isEmpty else { return [] }
@@ -376,7 +377,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 settings: settings,
                 now: now,
                 bypassFilter: bypassFilter,
-                origin: origin
+                origin: origin,
+                keepReplayBatch: keepReplayBatch
             )
         }
 
@@ -513,7 +515,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         settings: SettingsSnapshot,
         now: Date,
         bypassFilter: Bool,
-        origin: BatchOrigin
+        origin: BatchOrigin,
+        keepReplayBatch: Bool
     ) -> [BoardEffect] {
         let recordInRecentHistory = origin != .replay
         var effects: [BoardEffect] = []
@@ -526,7 +529,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
         for raw in notifications {
             recordRecentTitleLocked(raw.title)
-            var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
+            var item = keepReplayBatch ? raw : resolveChannelIdIfMissingLocked(raw, settings: settings)
             if origin == .delivery || origin == .enrichment {
                 if mergeDeliveredLocked(
                     item, batch: notifications, suppressHiddenHistoryDuplicate: origin != .enrichment, effects: &effects
@@ -584,12 +587,15 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 continue
             }
 
-            if wakeMatchingSnoozedCardIfNeededLocked(item, restoringBanners: true,
-                                                     userRequested: origin == .replay, to: &presentationEffects) {
+            if !keepReplayBatch, wakeMatchingSnoozedCardIfNeededLocked(
+                item, restoringBanners: true, userRequested: origin == .replay, to: &presentationEffects
+            ) {
                 wokeSnoozed = true
             }
 
-            let admitted = upsertBannerLocked(item, userRequested: origin == .replay, to: &presentationEffects)
+            let admitted = upsertBannerLocked(
+                item, userRequested: origin == .replay, deferCapacity: keepReplayBatch, to: &presentationEffects
+            )
             let isWAPIParsedThread = (item.recId == 0 && item.isThread && item.mediaKind == nil)
             if !isWAPIParsedThread, NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
                 if !admitted && origin == .delivery {
@@ -611,6 +617,18 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             filterEffects = pruneStateForFilterLocked()
         }
         guard !_snapshot.isScreenLocked else { return filterEffects }
+
+        if keepReplayBatch {
+            let replayIDs = Set(notifications.map(\.id))
+            enforceBannerCapacityLocked(preserving: replayIDs, to: &effects)
+            for item in notifications {
+                if wakeMatchingSnoozedCardIfNeededLocked(
+                    item, restoringBanners: true, userRequested: true, preserving: replayIDs, to: &presentationEffects
+                ) {
+                    wokeSnoozed = true
+                }
+            }
+        }
 
         if wokeSnoozed {
             let nextWake = rescheduleSnoozeWakeLocked()

@@ -772,6 +772,12 @@ public final class AppSessionCoordinator {
         }
     }
 
+    func recentHistoryForControls() -> (items: [RecentNotificationMenuItem], bannerReplayAllCount: Int) {
+        engine.recentHistoryForControls(
+            fallbackCandidates: watcherFallbackCandidates, presentedBanners: overlayCoordinator.presentedBannerDeliveries
+        )
+    }
+
     public func recentNotificationMenuItems() -> [RecentNotificationMenuItem] {
         engine.recentHistory(fallbackCandidates: watcherFallbackCandidates,
                              presentedBanners: overlayCoordinator.presentedBannerDeliveries)

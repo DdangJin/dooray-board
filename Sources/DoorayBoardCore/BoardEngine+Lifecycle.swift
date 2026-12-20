@@ -337,15 +337,36 @@ extension BoardEngine {
 
         let settings = settingsStore.load()
         let candidates = mergedRecentCandidatesLocked(fallbackCandidates: fallbackCandidates, settings: settings)
-        return candidates.map { item in
+        return recentHistoryItemsLocked(candidates, displayMode: settings.displayMode, presentedBanners: presentedBanners)
+    }
+
+    package func recentHistoryForControls(
+        fallbackCandidates: [DoorayNotification], presentedBanners: [DoorayNotification]
+    ) -> (items: [RecentNotificationMenuItem], bannerReplayAllCount: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let settings = settingsStore.load()
+        let candidates = mergedRecentCandidatesLocked(fallbackCandidates: fallbackCandidates, settings: settings)
+        let items = recentHistoryItemsLocked(candidates, displayMode: settings.displayMode, presentedBanners: presentedBanners)
+        let replayCount = settings.displayMode == .banner && !_snapshot.isScreenLocked
+            ? preparedDisappearedReplayLocked(candidates, maxCount: 5, settings: settings).count
+            : 0
+        return (items, replayCount)
+    }
+
+    private func recentHistoryItemsLocked(
+        _ candidates: [DoorayNotification], displayMode: DisplayMode, presentedBanners: [DoorayNotification]?
+    ) -> [RecentNotificationMenuItem] {
+        candidates.map { item in
             let attTitle = item.attachment?.title?.trimmingCharacters(in: .whitespacesAndNewlines)
             let bodyText = item.cleanBody.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
             let snippet = !bodyText.isEmpty ? bodyText : (attTitle ?? "")
             let isVisible: Bool
-            if settings.displayMode == .banner, !_snapshot.isBannerStackHidden, let presentedBanners {
+            if displayMode == .banner, !_snapshot.isBannerStackHidden, let presentedBanners {
                 isVisible = presentedBanners.contains { $0.hasSameLocalDelivery(as: item) }
             } else {
-                isVisible = isRecentNotificationVisibleLocked(item, displayMode: settings.displayMode)
+                isVisible = isRecentNotificationVisibleLocked(item, displayMode: displayMode)
             }
             return RecentNotificationMenuItem(
                 id: item.id,
@@ -439,6 +460,28 @@ extension BoardEngine {
         return effects
     }
 
+    private func preparedDisappearedReplayLocked(
+        _ candidates: [DoorayNotification], maxCount: Int, settings: SettingsSnapshot
+    ) -> [DoorayNotification] {
+        if settings.displayMode == .dedicatedBoard {
+            let missingRooms = candidates.filter { !_snapshot.isRoomVisible(for: $0) }
+            let missing = missingRooms.isEmpty ? candidates.filter { !_snapshot.isNotificationVisible($0) } : missingRooms
+            return missing.prefix(maxCount).reversed().map { prepareForReplayLocked($0, settings: settings) }
+        }
+
+        let missing = candidates.lazy.filter { !self.isRecentNotificationVisibleLocked($0, displayMode: .banner) }
+        var prepared = missing.prefix(maxCount).reversed().map { self.prepareForReplayLocked($0, settings: settings) }[...]
+        // The stack can evict existing groups, but must have space for every requested group.
+        while prepared.count > maxVisibleBanners {
+            let replayIDs = Set(prepared.map(\.id))
+            let groups = Self.groupBanners(bannerNotifications + prepared)
+            let replayGroupCount = groups.lazy.filter { $0.contains { replayIDs.contains($0.id) } }.count
+            guard replayGroupCount > maxVisibleBanners else { break }
+            prepared.removeFirst()
+        }
+        return Array(prepared)
+    }
+
     @discardableResult
     public func replayAllDisappeared(maxCount: Int = 5, fallbackCandidates: [DoorayNotification] = []) -> [BoardEffect] {
         lock.lock()
@@ -447,20 +490,8 @@ extension BoardEngine {
         guard maxCount > 0, !_snapshot.isScreenLocked else { return [] }
         let initialSettings = settingsStore.load()
         let candidates = mergedRecentCandidatesLocked(fallbackCandidates: fallbackCandidates, settings: initialSettings)
-        guard !candidates.isEmpty else { return [] }
-
-        let missing: [DoorayNotification]
-        if initialSettings.displayMode == .dedicatedBoard {
-            let missingRooms = candidates.filter { !_snapshot.isRoomVisible(for: $0) }
-            if !missingRooms.isEmpty {
-                missing = Array(missingRooms.prefix(maxCount))
-            } else {
-                missing = Array(candidates.filter { !_snapshot.isNotificationVisible($0) }.prefix(maxCount))
-            }
-        } else {
-            missing = Array(candidates.filter { !isRecentNotificationVisibleLocked($0, displayMode: initialSettings.displayMode) }.prefix(maxCount))
-        }
-        guard !missing.isEmpty else { return [] }
+        let prepared = preparedDisappearedReplayLocked(candidates, maxCount: maxCount, settings: initialSettings)
+        guard !prepared.isEmpty else { return [] }
 
         let settings = settingsStore.update { current in
             if current.displayMode == .dedicatedBoard && current.isBoardHidden {
@@ -470,8 +501,7 @@ extension BoardEngine {
         _snapshot.displayMode = settings.displayMode
         _snapshot.isBoardHidden = settings.isBoardHidden
 
-        let prepared = missing.map { prepareForReplayLocked($0, settings: settings) }
-        var effects = showBatchLocked(Array(prepared.reversed()), bypassFilter: true, origin: .replay)
+        var effects = showBatchLocked(prepared, bypassFilter: true, origin: .replay, keepReplayBatch: true)
         if !pausedArrivals.isEmpty {
             let restored = Set(prepared.filter { isRecentNotificationVisibleLocked($0, displayMode: settings.displayMode) }.map(\.id))
             prunePausedArrivalsLocked { restored.contains($0.id) }

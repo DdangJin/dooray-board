@@ -55,14 +55,15 @@ extension AppSessionCoordinator {
         )
         let summarizerAvailability = summarizer?.availability ?? .unsupportedOS
 
-        return QuickControlState(
+        let recent = recentHistoryForControls()
+        var state = QuickControlState(
             settings: settings,
             watcherStatus: snapshot.watcherStatus,
             displays: displays,
             resolvedDisplay: resolvedDisplay,
             targetDisplayName: targetName,
             highPriorityItems: engine.activeHighPriorityItems,
-            recentItems: recentNotificationMenuItems(),
+            recentItems: recent.items,
             dismissedHistory: snapshot.dismissedHistory,
             snoozedCards: snapshot.snoozedCards.sorted { $0.wakeAt < $1.wakeAt },
             recentTitles: engine.recentTitles,
@@ -79,6 +80,8 @@ extension AppSessionCoordinator {
             now: now,
             calendar: cal
         )
+        state.bannerReplayAllCount = recent.bannerReplayAllCount
+        return state
     }
 
     /// Builds canonical `QuickControlCallbacks` directly wired to this coordinator so production and E2E tests execute the same graph.

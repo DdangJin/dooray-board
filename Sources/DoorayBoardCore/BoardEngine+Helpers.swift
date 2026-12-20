@@ -23,10 +23,15 @@ extension BoardEngine {
 
     func resolveChannelIdIfMissingLocked(_ notification: DoorayNotification, settings: SettingsSnapshot) -> DoorayNotification {
         var copy = notification
-        if copy.channelId == nil, copy.thread == nil,
-           let id = lookupChannelIdForTitleLocked(copy.title, settings: settings) {
-            copy.channelId = id
-            copy.channelIdInferredFromTitle = true
+        if copy.channelId == nil, copy.thread == nil {
+            let mapping = channelMappingForTitleLocked(copy.title, settings: settings)
+            if let id = mapping.id {
+                copy.channelId = id
+                copy.channelIdInferredFromTitle = true
+                copy.hasAmbiguousBannerTitle = false
+            } else if mapping.ambiguous {
+                copy.hasAmbiguousBannerTitle = true
+            }
         }
         if !copy.isTest, let id = copy.channelId, let thread = confirmedThreads[id], copy.thread != thread {
             if let issue = copy.confirmThread(thread) {
@@ -38,9 +43,15 @@ extension BoardEngine {
     }
 
     func lookupChannelIdForTitleLocked(_ title: String, settings: SettingsSnapshot) -> String? {
-        if let id = readSyncWatcher?.lookupChannelId(forTitle: title) { return id }
-        guard readSyncWatcher?.isTitleMappingAmbiguous(title) != true else { return nil }
-        return ChannelTitleMatcher.lookupChannelId(forTitle: title, in: settings.cachedTitleToChannelId)
+        channelMappingForTitleLocked(title, settings: settings).id
+    }
+
+    private func channelMappingForTitleLocked(
+        _ title: String, settings: SettingsSnapshot
+    ) -> (id: String?, ambiguous: Bool) {
+        if let id = readSyncWatcher?.lookupChannelId(forTitle: title) { return (id, false) }
+        if readSyncWatcher?.isTitleMappingAmbiguous(title) == true { return (nil, true) }
+        return (ChannelTitleMatcher.lookupChannelId(forTitle: title, in: settings.cachedTitleToChannelId), false)
     }
 
     func matchesChannelMappingLocked(_ title: String, channelId: String, knownTitles: Set<String>) -> Bool {
@@ -272,14 +283,15 @@ extension BoardEngine {
         }
 
         var countChanged = false
+        var updatedBannerID: UUID?
         if let (index, changed) = merge(&bannerNotifications), changed {
             let message = bannerNotifications[index]
             if !resolvedReadIDs.contains(message.id) {
                 if excluded(message, category: "toast") {
                     bannerNotifications.remove(at: index)
                     effects.append(.dismissBanner(message.id))
-                } else if !_snapshot.isScreenLocked && !_snapshot.isBannerStackHidden {
-                    effects.append(.updateBanner(message))
+                } else {
+                    updatedBannerID = message.id
                 }
                 countChanged = true
             }
@@ -367,6 +379,13 @@ extension BoardEngine {
         }
 
         if !resolvedReadIDs.isEmpty { effects += retireResolvedThreadReadsLocked(resolvedReadIDs) }
+        if countChanged {
+            enforceBannerCapacityLocked(to: &effects)
+            if let updatedBannerID, !_snapshot.isScreenLocked, !_snapshot.isBannerStackHidden,
+               let message = bannerNotifications.first(where: { $0.id == updatedBannerID }) {
+                effects.append(.updateBanner(message))
+            }
+        }
         if boardChanged || routingChanged {
             if routingChanged { repartitionBoardCardsLocked(settings: settings, to: &effects) }
             sortAndCapCardsLocked(effects: &effects)
@@ -848,19 +867,24 @@ extension BoardEngine {
 
     func upsertBannerLocked(
         _ notification: DoorayNotification, groupPriority: PriorityTier? = nil,
-        userRequested: Bool = false, to effects: inout [BoardEffect]
+        userRequested: Bool = false, preserving protectedIDs: Set<UUID> = [],
+        deferCapacity: Bool = false, to effects: inout [BoardEffect]
     ) -> Bool {
         if let idx = bannerNotifications.firstIndex(where: { $0.id == notification.id }) {
             bannerNotifications[idx] = notification
-            return true
+            if deferCapacity { return true }
+            enforceBannerCapacityLocked(preserving: protectedIDs, to: &effects)
+            return bannerNotifications.contains { $0.id == notification.id }
         }
         let groups = bannerGroupsLocked
-        let existingGroup = groups.first { $0[0].isSameBannerConversation(as: notification) }
-        if existingGroup == nil, groups.count >= maxVisibleBanners {
-            let victims = groups.sorted(by: bannerEvictsBefore)
+        let existingGroup = Self.matchingBannerGroupIndex(in: groups, for: notification).map { groups[$0] }
+        if !deferCapacity, existingGroup == nil, groups.count >= maxVisibleBanners {
+            let victims = groups.filter { group in !group.contains { protectedIDs.contains($0.id) } }
+                .sorted(by: bannerEvictsBefore)
             let lastVictimIndex = groups.count - maxVisibleBanners
             let incoming = groupPriority ?? notification.priority
-            guard userRequested || Self.bannerGroupPriority(victims[lastVictimIndex]) >= incoming else { return false }
+            guard victims.indices.contains(lastVictimIndex),
+                  userRequested || Self.bannerGroupPriority(victims[lastVictimIndex]) >= incoming else { return false }
             for victim in victims[...lastVictimIndex] { evictBannerGroupLocked(victim, to: &effects) }
         }
         if bannerAdmissionOrder.count > bannerNotifications.count {
@@ -895,27 +919,48 @@ extension BoardEngine {
         }
     }
 
-    func enforceBannerCapacityLocked(to effects: inout [BoardEffect]) {
+    func enforceBannerCapacityLocked(preserving protectedIDs: Set<UUID> = [], to effects: inout [BoardEffect]) {
         let groups = bannerGroupsLocked
         guard groups.count > maxVisibleBanners else { return }
-        for victim in groups.sorted(by: bannerEvictsBefore).prefix(groups.count - maxVisibleBanners) {
+        let victims = groups.sorted {
+            if !protectedIDs.isEmpty {
+                let leftProtected = $0.contains { protectedIDs.contains($0.id) }
+                let rightProtected = $1.contains { protectedIDs.contains($0.id) }
+                if leftProtected != rightProtected { return !leftProtected }
+            }
+            return bannerEvictsBefore($0, $1)
+        }
+        for victim in victims.prefix(groups.count - maxVisibleBanners) {
             evictBannerGroupLocked(victim, to: &effects)
         }
     }
 
     var bannerGroupsLocked: [[DoorayNotification]] { Self.groupBanners(bannerNotifications) }
 
-    /// Groups the admitted deliveries in arrival order, using the first member as the conversation anchor.
+    /// Groups deliveries in arrival order. A title-only anchor must not connect conflicting known IDs.
     package static func groupBanners(_ notifications: [DoorayNotification]) -> [[DoorayNotification]] {
         var groups: [[DoorayNotification]] = []
         for item in notifications {
-            if let idx = groups.firstIndex(where: { $0[0].isSameBannerConversation(as: item) }) {
+            if let idx = matchingBannerGroupIndex(in: groups, for: item) {
                 groups[idx].append(item)
             } else {
                 groups.append([item])
             }
         }
         return groups
+    }
+
+    static func matchingBannerGroupIndex(in groups: [[DoorayNotification]], for item: DoorayNotification) -> Int? {
+        let incomingID = item.conversationChannelId
+        var titleMatch: Int?
+        for (index, group) in groups.enumerated() where group[0].isTest == item.isTest {
+            if let incomingID, let knownID = group.lazy.compactMap(\.conversationChannelId).first {
+                if knownID == incomingID { return index }
+            } else if titleMatch == nil, group[0].isSameBannerConversation(as: item) {
+                titleMatch = index
+            }
+        }
+        return titleMatch
     }
 
     static func bannerGroupPriority(_ group: [DoorayNotification]) -> PriorityTier {
@@ -936,15 +981,21 @@ extension BoardEngine {
 
     func wakeMatchingSnoozedCardIfNeededLocked(
         _ item: DoorayNotification, restoringBanners: Bool = false,
-        userRequested: Bool = false, to effects: inout [BoardEffect]
+        userRequested: Bool = false, preserving protectedIDs: Set<UUID> = [],
+        to effects: inout [BoardEffect]
     ) -> Bool {
         var wokeAny = false
-        while let idx = _snapshot.snoozedCards.firstIndex(where: { $0.card.isSameConversation(as: item) }) {
+        while let idx = _snapshot.snoozedCards.firstIndex(where: { entry in
+            if restoringBanners {
+                return Self.matchingBannerGroupIndex(in: [Array(entry.card.messages.reversed())], for: item) != nil
+            }
+            return entry.card.isSameConversation(as: item)
+        }) {
             let entry = _snapshot.snoozedCards.remove(at: idx)
             if restoringBanners {
                 restoreBannerGroupLocked(
                     entry.card, preferredID: nil, groupPriority: min(entry.card.highestPriority, item.priority),
-                    userRequested: userRequested, to: &effects
+                    userRequested: userRequested, preserving: protectedIDs, to: &effects
                 )
             } else {
                 _ = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)

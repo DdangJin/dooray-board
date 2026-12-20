@@ -232,6 +232,7 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public let isTest: Bool
     public var channelId: String?
     package var channelIdInferredFromTitle = false
+    var hasAmbiguousBannerTitle = false
     public var attachment: NotificationAttachment?
     public var repeatCount: Int
     // Keep only recent receipt identities, not another copy of the message payload.
@@ -339,6 +340,11 @@ extension DoorayNotification {
             result.channelId = other.channelId ?? other.thread?.channelId
             result.channelIdInferredFromTitle = other.channelIdInferredFromTitle
         }
+        if result.conversationChannelId == nil {
+            result.hasAmbiguousBannerTitle = hasAmbiguousBannerTitle || other.hasAmbiguousBannerTitle
+        } else {
+            result.hasAmbiguousBannerTitle = false
+        }
         if let incoming = other.attachment {
             if let current = attachment {
                 let primary = serverReply ? incoming : current
@@ -371,13 +377,15 @@ extension DoorayNotification {
         return cleanBody
     }
 
-    private var conversationChannelId: String? {
+    var conversationChannelId: String? {
         thread?.channelId ?? channelId.flatMap { $0.isEmpty ? nil : $0 }
     }
 
     /// The same conversation may arrive under different titles. A known channel ID takes precedence.
     public func isSameBannerConversation(as other: DoorayNotification) -> Bool {
-        isSameConversation(
+        guard !(hasAmbiguousBannerTitle && conversationChannelId == nil),
+              !(other.hasAmbiguousBannerTitle && other.conversationChannelId == nil) else { return false }
+        return isSameConversation(
             channelId: other.conversationChannelId, title: other.title, thread: other.thread, isTest: other.isTest
         )
     }
