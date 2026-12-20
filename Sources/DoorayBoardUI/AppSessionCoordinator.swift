@@ -31,6 +31,9 @@ public final class AppSessionCoordinator {
 
     public private(set) var lastEffectivePauseState: Bool = false
     public private(set) var updateStatus: AppUpdateStatus = .idle
+    private var updateCheckGeneration: UInt64 = 0
+    private var updateCheckWaiters: [@MainActor (AppUpdateStatus) -> Void] = []
+    private var updateCheckIsUserInitiated = false
     private var lastFocusActiveLogState: Bool = false
 
     public init(
@@ -1304,21 +1307,30 @@ public final class AppSessionCoordinator {
             return
         }
         switch updateStatus {
-        case .checking, .installing:
-            if userInitiated {
-                completion?(updateStatus)
-            }
+        case .checking:
+            if let completion { updateCheckWaiters.append(completion) }
+            updateCheckIsUserInitiated = updateCheckIsUserInitiated || userInitiated
+            return
+        case .installing:
+            completion?(updateStatus)
             return
         case .idle, .upToDate, .updateAvailable, .failed:
             break
         }
 
+        updateCheckGeneration &+= 1
+        let generation = updateCheckGeneration
         let currentVer = updater.currentVersion
+        if let completion { updateCheckWaiters.append(completion) }
+        updateCheckIsUserInitiated = userInitiated
         setUpdateStatus(.checking)
+        guard generation == updateCheckGeneration else { return }
         updater.checkLatestRelease { [weak self] result in
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
-                    guard let self else { return }
+                    guard let self, self.updateCheckGeneration == generation,
+                          case .checking = self.updateStatus else { return }
+
                     let nextStatus: AppUpdateStatus
                     switch result {
                     case .success(let release?):
@@ -1326,20 +1338,26 @@ public final class AppSessionCoordinator {
                         self.logger?.log("updater", "releaseAvailable")
                     case .success(nil):
                         nextStatus = .upToDate(checkedVersion: currentVer)
-                        if userInitiated {
+                        if self.updateCheckIsUserInitiated {
                             self.logger?.log("updater", "upToDate")
                         }
                     case .failure(let error):
                         nextStatus = .failed(error.userMessage)
-                        if userInitiated {
+                        if self.updateCheckIsUserInitiated {
                             self.logger?.log("updater", "checkFailed", level: .warning, fields: ["reason": Self.updateErrorCode(error)])
                         }
                     }
-                    self.setUpdateStatus(nextStatus)
-                    completion?(nextStatus)
+                    self.finishUpdateCheck(with: nextStatus)
                 }
             }
         }
+    }
+
+    private func finishUpdateCheck(with status: AppUpdateStatus) {
+        let waiters = updateCheckWaiters
+        updateCheckWaiters = []
+        setUpdateStatus(status)
+        for waiter in waiters { waiter(status) }
     }
 
     @discardableResult
@@ -1359,7 +1377,13 @@ public final class AppSessionCoordinator {
             completion(.failure(err))
             return
         }
-        setUpdateStatus(.installing(version: release.version))
+        if case .installing = updateStatus {
+            completion(.failure(.installFailed("이미 업데이트가 진행 중입니다.")))
+            return
+        }
+
+        updateCheckGeneration &+= 1
+        finishUpdateCheck(with: .installing(version: release.version))
         logger?.log("updater", "installStarted")
         updater.installUpdate(release: release) { [weak self] result in
             DispatchQueue.main.async { [weak self] in

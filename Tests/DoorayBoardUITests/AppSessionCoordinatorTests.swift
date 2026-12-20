@@ -256,12 +256,20 @@ final class AppSessionCoordinatorTests: XCTestCase {
         )
         var checkCalls = 0
         var installCalls = 0
+        var deferCheck = false
+        var deferInstall = false
+        private var pendingChecks: [@Sendable (Result<AppReleaseInfo?, AppUpdateError>) -> Void] = []
+        private var pendingInstalls: [@Sendable (Result<AppUpdateInstallResult, AppUpdateError>) -> Void] = []
 
         func checkLatestRelease(
             completion: @escaping @Sendable (Result<AppReleaseInfo?, AppUpdateError>) -> Void
         ) {
             checkCalls += 1
-            completion(checkResult)
+            if deferCheck {
+                pendingChecks.append(completion)
+            } else {
+                completion(checkResult)
+            }
         }
 
         func installUpdate(
@@ -269,8 +277,15 @@ final class AppSessionCoordinatorTests: XCTestCase {
             completion: @escaping @Sendable (Result<AppUpdateInstallResult, AppUpdateError>) -> Void
         ) {
             installCalls += 1
-            completion(installResult)
+            if deferInstall {
+                pendingInstalls.append(completion)
+            } else {
+                completion(installResult)
+            }
         }
+
+        func finishCheck() { pendingChecks.removeFirst()(checkResult) }
+        func finishInstall() { pendingInstalls.removeFirst()(installResult) }
     }
 
     private final class FakeHotKeyManager: @unchecked Sendable, HotKeyPort {
@@ -1413,6 +1428,79 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(okResult, .success(installed))
         XCTAssertEqual(h.coordinator.updateStatus, .upToDate(checkedVersion: "1.12.0"))
         XCTAssertEqual(h.updater.installCalls, 2)
+    }
+
+    func testManualUpdateCheckJoinsAutomaticCheck() {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        h.updater.deferCheck = true
+
+        var automaticResults: [AppUpdateStatus] = []
+        var manualResults: [AppUpdateStatus] = []
+        h.coordinator.checkForUpdates { automaticResults.append($0) }
+        h.coordinator.checkForUpdates(userInitiated: true) { manualResults.append($0) }
+
+        XCTAssertEqual(h.updater.checkCalls, 1)
+        XCTAssertTrue(manualResults.isEmpty)
+        h.updater.finishCheck()
+        drainUpdateCallbacks()
+
+        let current = AppUpdateStatus.upToDate(checkedVersion: h.updater.currentVersion)
+        XCTAssertEqual(automaticResults, [current])
+        XCTAssertEqual(manualResults, [current])
+        XCTAssertEqual(h.coordinator.updateStatus, current)
+    }
+
+    func testInstallSupersedesPendingUpdateCheckAndRejectsDuplicateInstall() {
+        let release = AppReleaseInfo(
+            tagName: "v1.12.0",
+            version: "1.12.0",
+            releasePageURL: URL(string: "https://github.com/DdangJin/dooray-board/releases/tag/v1.12.0")!,
+            dmgDownloadURL: nil,
+            dmgFilename: nil,
+            sha256SumsURL: nil
+        )
+        let installing = AppUpdateStatus.installing(version: release.version)
+
+        for checkFinishesBeforeInstall in [true, false] {
+            let h = makeHarness()
+            h.updater.deferCheck = true
+            h.updater.deferInstall = true
+
+            var checkResults: [AppUpdateStatus] = []
+            var installResults: [Result<AppUpdateInstallResult, AppUpdateError>] = []
+            var duplicateResults: [Result<AppUpdateInstallResult, AppUpdateError>] = []
+            h.coordinator.checkForUpdates { checkResults.append($0) }
+            h.coordinator.installUpdateInApp(release) { installResults.append($0) }
+            h.coordinator.installUpdateInApp(release) { duplicateResults.append($0) }
+            XCTAssertEqual(checkResults, [installing])
+            XCTAssertEqual(duplicateResults, [.failure(.installFailed("이미 업데이트가 진행 중입니다."))])
+            XCTAssertEqual(h.updater.installCalls, 1)
+            XCTAssertEqual(h.coordinator.updateStatus, installing)
+
+            if checkFinishesBeforeInstall {
+                h.updater.finishCheck()
+                drainUpdateCallbacks()
+                XCTAssertEqual(h.coordinator.updateStatus, installing)
+            }
+            h.updater.finishInstall()
+            drainUpdateCallbacks()
+            if !checkFinishesBeforeInstall {
+                h.updater.finishCheck()
+                drainUpdateCallbacks()
+            }
+
+            XCTAssertEqual(h.coordinator.updateStatus, .upToDate(checkedVersion: release.version))
+            XCTAssertEqual(checkResults, [installing])
+            XCTAssertEqual(installResults, [h.updater.installResult])
+            h.overlay.stop()
+        }
+    }
+
+    private func drainUpdateCallbacks() {
+        let drained = expectation(description: "queued update callbacks drained")
+        DispatchQueue.main.async { drained.fulfill() }
+        wait(for: [drained], timeout: 2)
     }
 
     func testRepeatedReplayHistoryMenuAndUndoFallbackInCoordinator() throws {

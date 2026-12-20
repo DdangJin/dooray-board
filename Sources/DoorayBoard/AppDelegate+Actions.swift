@@ -124,8 +124,11 @@ extension AppDelegate {
     }
 
     func checkForUpdatesManually() {
+        guard !isPresentingManualUpdateResult else { return }
+        isPresentingManualUpdateResult = true
         sessionCoordinator.checkForUpdates(userInitiated: true) { [weak self] status in
             guard let self else { return }
+            defer { self.isPresentingManualUpdateResult = false }
             switch status {
             case .updateAvailable(let release):
                 self.presentUpdateChoiceAlert(for: release)
