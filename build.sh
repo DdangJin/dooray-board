@@ -6,7 +6,18 @@ if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
     exit 1
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+physical_dir() {
+    case "$1" in /*) ;; *) set -- "./$1" ;; esac
+    # The suffix prevents command substitution from stripping path newlines.
+    CDPATH= cd -P -- "$1" && printf '%s.' "$PWD"
+}
+
+case "${BASH_SOURCE[0]}" in
+    */*) SCRIPT_DIR="${BASH_SOURCE[0]%/*}"; SCRIPT_DIR="${SCRIPT_DIR:-/}" ;;
+    *) SCRIPT_DIR=. ;;
+esac
+SCRIPT_DIR="$(physical_dir "$SCRIPT_DIR")"
+SCRIPT_DIR="${SCRIPT_DIR%.}"
 VERSION="$(
     awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' "$SCRIPT_DIR/Sources/DoorayBoardCore/DomainModels.swift"
 )"
@@ -30,8 +41,9 @@ if [[ "$SIGN_IDENTITY" != "-" ]]; then
 fi
 
 APP_PARENT="${APP_PARENT:-/Applications}"
-mkdir -p "$APP_PARENT"
-APP_PARENT="$(cd "$APP_PARENT" && pwd -P)"
+mkdir -p -- "$APP_PARENT"
+APP_PARENT="$(physical_dir "$APP_PARENT")"
+APP_PARENT="${APP_PARENT%.}"
 APP_DIR="$APP_PARENT/DoorayBoard.app"
 BUNDLE_ID="io.github.ddangjin.dooray-board"
 WORK_DIR="$(mktemp -d "$APP_PARENT/.dooray-board-install.XXXXXX")"
@@ -63,7 +75,9 @@ cleanup_install() {
             fi
         fi
     fi
-    rm -rf "$WORK_DIR"
+    if ! rm -rf "$WORK_DIR"; then
+        echo "Warning: Could not clean up the installation workspace at $WORK_DIR." >&2
+    fi
     exit "$status"
 }
 trap cleanup_install EXIT
@@ -75,7 +89,9 @@ mkdir -p "$MACOS_DIR" "$RES_DIR"
 
 echo "Compiling DoorayBoard (SwiftPM release)..."
 swift build --package-path "$SCRIPT_DIR" -c release -Xswiftc -warnings-as-errors
-RELEASE_BIN_DIR="$(swift build --package-path "$SCRIPT_DIR" -c release --show-bin-path)"
+RELEASE_BIN_DIR="$(swift build --package-path "$SCRIPT_DIR" -c release --show-bin-path && printf '.')"
+RELEASE_BIN_DIR="${RELEASE_BIN_DIR%.}"
+RELEASE_BIN_DIR="${RELEASE_BIN_DIR%$'\n'}"
 cp "$RELEASE_BIN_DIR/DoorayBoard" "$MACOS_DIR/DoorayBoard"
 chmod +x "$MACOS_DIR/DoorayBoard"
 
@@ -128,6 +144,14 @@ else
     echo "Signed with certificate: $SIGN_IDENTITY ($SIGN_HASH)"
 fi
 codesign --verify --deep --strict "$STAGED_APP"
+
+# All writers lock the destination directory, even from separate source trees.
+# Bash holds the descriptor until EXIT cleanup (including rollback) finishes.
+exec 9< "$APP_PARENT"
+/usr/bin/perl -MFcntl=:flock -e '
+    open my $directory, "<&=9" or die "Cannot use the installation directory handle: $!\n";
+    flock $directory, LOCK_EX or die "Cannot lock the installation directory: $!\n";
+'
 
 if [[ -e "$APP_DIR" || -L "$APP_DIR" ]]; then
     if [[ -L "$APP_DIR" || ! -d "$APP_DIR" ]] ||

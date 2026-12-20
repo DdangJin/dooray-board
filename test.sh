@@ -17,7 +17,7 @@ strip_swift_comments() {
 
 echo "1/4 Linting shell scripts..."
 scripts=(build.sh install-launchagent.sh launchagent-common.sh setup-signing-cert.sh uninstall.sh
-         test-lifecycle.sh package-dmg.sh bump-version.sh check-docs.sh test-docs.sh .githooks/commit-msg)
+         test-lifecycle.sh test-lifecycle-build.sh package-dmg.sh bump-version.sh check-docs.sh test-docs.sh .githooks/commit-msg)
 for script in test.sh "${scripts[@]}"; do
     bash -n "$script"
 done

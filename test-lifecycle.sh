@@ -7,6 +7,7 @@ for name in $(git rev-parse --local-env-vars); do unset "$name"; done
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TEMPLATE_DIR=
 export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.com
 export GIT_COMMITTER_NAME=$GIT_AUTHOR_NAME GIT_COMMITTER_EMAIL=$GIT_AUTHOR_EMAIL
+"$ROOT/test-lifecycle-build.sh"
 (
 export sandbox="$tmp/launch" HOME="$tmp/home"
 export PATH="$sandbox/bin:$PATH"
