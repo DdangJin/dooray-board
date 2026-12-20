@@ -9,6 +9,21 @@ final class BannerSummaryTests: XCTestCase {
         NSApplication.shared.setActivationPolicy(.prohibited)
     }
 
+    func testActionTagKeepsLabelInsideCollapsedBounds() throws {
+        let tag = BannerActionTagView(frame: .zero)
+        tag.configure("완료", scale: 1, highContrast: true)
+        let label = try XCTUnwrap(tag.subviews.first as? NSTextField)
+        for size in [NSSize.zero, NSSize(width: 8, height: 1), tag.intrinsicContentSize] {
+            tag.setFrameSize(size)
+            tag.layout()
+            XCTAssertTrue(label.frame.origin.x.isFinite && label.frame.origin.y.isFinite)
+            XCTAssertGreaterThanOrEqual(label.frame.minX, 0)
+            XCTAssertLessThanOrEqual(label.frame.maxX, size.width)
+            XCTAssertLessThanOrEqual(label.frame.maxY, size.height)
+        }
+        XCTAssertEqual(label.frame, tag.bounds.insetBy(dx: 6, dy: 1))
+    }
+
     func testLongSummaryKeepsTagBesideTitleAndWrapsAcrossFullWidth() throws {
         let summary = BannerSummaryView()
         let text = String(repeating: "Review the draft with the team. ", count: 10)

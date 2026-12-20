@@ -27,7 +27,8 @@ final class BannerActionTagView: NSView {
 
     override func layout() {
         super.layout()
-        label.frame = bounds.insetBy(dx: 6, dy: 1)
+        let content = bounds.insetBy(dx: 6, dy: 1)
+        label.frame = content.isNull ? .zero : content
     }
 
     func configure(_ tag: String?, scale: CGFloat, highContrast: Bool) {
