@@ -53,7 +53,7 @@ collect() {
         Sources/*.swift|Package.swift) required+=' architecture development ' ;;
         build.sh|install-launchagent.sh|launchagent-common.sh|uninstall.sh|setup-signing-cert.sh|package-dmg.sh|bump-version.sh|.github/workflows/release.yml)
             required+=' usage development ' ;;
-        test.sh|test-lifecycle.sh|.github/workflows/ci.yml|check-docs.sh|test-docs.sh|.githooks/commit-msg)
+        test.sh|test-*.sh|.github/workflows/ci.yml|check-docs.sh|.githooks/commit-msg)
             required+=' development ' ;;
     esac
 }
@@ -157,7 +157,6 @@ parse_skips() {
 check_changes() {
     local required='' provided='' missing='' missing_images='' skipped='' invalid=0 key image
     scan_changes
-    [[ -n $required ]] || return 0
     for key in "${keys[@]}"; do
         [[ $required == *" $key "* ]] || continue
         if [[ $key == images ]]; then

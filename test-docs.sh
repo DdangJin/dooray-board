@@ -197,6 +197,10 @@ git read-tree "$root"
 expect 0 check
 put Tests/Fixture.swift test
 expect 0 check
+message 'Test change' '' "Docs-Skip: usage — $reason"
+expect 1 check
+contains 'only missing keys'
+message 'Test change'
 git read-tree "$partial"
 put README.md later
 put docs/DEVELOPMENT.md later
