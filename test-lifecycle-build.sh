@@ -111,7 +111,7 @@ for case_name in "${cases[@]}"; do
             race)
                 prepare_previous "$case_name"
                 ln -s "$APP_PARENT" "$sandbox/race-alias"
-                mkfifo first-ready first-release second-ready second-result
+                mkfifo first-ready first-release second-ready second-result || fail 'cannot create race pipes'
                 exec 7<>first-ready 8<>first-release 6<>second-ready 5<>second-result
                 writer=first /bin/bash -c 'export FIXTURE_TARGET_PID=$$; exec /bin/bash source-a/build.sh' > first.log 2>&1 &
                 first=$!
@@ -146,8 +146,8 @@ for case_name in "${cases[@]}"; do
                     /usr/bin/xcrun swiftc -warnings-as-errors -swift-version 6 -o "$sandbox/updater" \
                         "$ROOT/Sources/DoorayBoardAdapters/UpdateBundleSwap.swift" "$ROOT/Tests/Fixtures/UpdateBundleSwapFixture.swift" || exit 1
                 fi
-                mkfifo first-ready first-release updater-result
-                exec 7<>first-ready 8<>first-release 5<>updater-result
+                mkfifo "$case_name-ready" "$case_name-release" "$case_name-result" || fail 'cannot create update pipes'
+                exec 7<>"$case_name-ready" 8<>"$case_name-release" 5<>"$case_name-result"
                 writer=first /bin/bash -c 'export FIXTURE_TARGET_PID=$$; exec /bin/bash source-a/build.sh' > first.log 2>&1 &
                 first=$!
                 if ! read -r -t 5 ready <&7 || [[ $ready != swapped || $(<"$binary") != first ]]; then
