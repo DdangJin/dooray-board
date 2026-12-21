@@ -1524,10 +1524,10 @@ extension BoardEngine {
         return copy
     }
 
-    func rescheduleSnoozeWakeLocked() -> Date? {
+    func rescheduleSnoozeWakeLocked(after cutoff: Date = .distantPast) -> Date? {
         snoozeWakeToken?.cancel()
         snoozeWakeToken = nil
-        guard let earliest = _snapshot.snoozedCards.map(\.wakeAt).min() else {
+        guard let earliest = _snapshot.snoozedCards.first(where: { $0.wakeAt > cutoff })?.wakeAt else {
             return nil
         }
         let delay = max(0.5, earliest.timeIntervalSince(clock.now()))

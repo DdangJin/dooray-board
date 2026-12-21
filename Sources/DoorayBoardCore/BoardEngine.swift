@@ -785,6 +785,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         var effects: [BoardEffect] = []
         removeBoardCopiesLocked(removed, to: &effects)
         effects.append(contentsOf: removed.filter { $0.id != notificationId }.map { .dismissBanner($0.id) })
+        retryDueBannerSnoozesLocked(to: &effects)
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         return effects
     }
@@ -827,7 +828,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         removeBoardCopiesLocked(bannerNotifications, to: &effects)
         bannerNotifications.removeAll()
         _snapshot.isBannerStackHidden = false
-        effects.append(contentsOf: [.dismissAllBanners, .notifyActiveCountChanged(0)])
+        effects.append(.dismissAllBanners)
+        retryDueBannerSnoozesLocked(to: &effects)
+        effects.append(.notifyActiveCountChanged(visibleCountLocked))
         return effects
     }
 

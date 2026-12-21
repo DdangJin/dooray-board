@@ -54,7 +54,7 @@ extension BoardEngine {
     // A receipt can precede the server metadata on an OS delivery. Retire only
     // the newly resolved copy, not messages the user has already chosen to replay.
     func retireResolvedThreadReadsLocked(_ ids: Set<UUID>) -> [BoardEffect] {
-        markReadLocked(reason: "threadRead") { ids.contains($0.receipt.id) }
+        markReadLocked(reason: "threadRead", retrySnoozes: false) { ids.contains($0.receipt.id) }
     }
 
     @discardableResult
@@ -75,6 +75,7 @@ extension BoardEngine {
 
     private func markReadLocked(
         reason: LogValue,
+        retrySnoozes: Bool = true,
         where matchesRead: (NotificationReadMetadata) -> Bool
     ) -> [BoardEffect] {
         func shouldRemove(_ item: DoorayNotification) -> Bool {
@@ -176,6 +177,7 @@ extension BoardEngine {
             for removedBanner in matchingBanners {
                 effects.append(.dismissBanner(removedBanner.id))
             }
+            if retrySnoozes && !matchingBanners.isEmpty { retryDueBannerSnoozesLocked(to: &effects) }
         }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         if settings.displayMode == .dedicatedBoard {
@@ -499,6 +501,7 @@ extension BoardEngine {
         for removedBanner in removedBanners {
             effects.append(.dismissBanner(removedBanner.id))
         }
+        if !removedBanners.isEmpty { retryDueBannerSnoozesLocked(to: &effects) }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         effects.append(.renderBoard(_snapshot))
         return effects
@@ -617,6 +620,7 @@ extension BoardEngine {
     func applyFilterChangesLocked() -> [BoardEffect] {
         let settings = settingsStore.load()
         var effects = pruneStateForFilterLocked()
+        retryDueBannerSnoozesLocked(to: &effects)
 
         sortAndCapCardsLocked()
         _snapshot.highlightedCardId = nil

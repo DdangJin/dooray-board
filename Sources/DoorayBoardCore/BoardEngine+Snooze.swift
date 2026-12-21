@@ -61,13 +61,11 @@ extension BoardEngine {
             // Card messages are newest-first; the snoozed card keeps every message coalesced into the banner.
             var card = ChannelCard(channelId: banner.channelId, title: banner.title, messages: group.reversed(), isPinned: false, isVIP: isVIP)
             mergeIntoSnoozedCardsLocked(&card, wakeAt: wakeAt)
-            let nextWake = rescheduleSnoozeWakeLocked()
             effects.append(.dismissBanner(banner.id))
             effects.append(contentsOf: group.map(\.id).filter { $0 != banner.id }.map { .dismissBanner($0) })
-            effects.append(contentsOf: [
-                .notifyActiveCountChanged(visibleCountLocked),
-                .scheduleNextSnoozeWake(at: nextWake),
-            ])
+            effects.append(.scheduleNextSnoozeWake(at: rescheduleSnoozeWakeLocked()))
+            retryDueBannerSnoozesLocked(to: &effects)
+            effects.append(.notifyActiveCountChanged(visibleCountLocked))
             return effects
         }
 
@@ -113,14 +111,18 @@ extension BoardEngine {
         guard let idx = _snapshot.snoozedCards.firstIndex(where: { $0.id == cardId || $0.card.id == cardId }) else {
             return []
         }
-        let entry = _snapshot.snoozedCards.remove(at: idx)
-        logMessagesLocked(entry.card.retainedMessages, category: "board", event: "snoozeWoke", reason: "user")
+        let entry = _snapshot.snoozedCards[idx]
+        let settings = settingsStore.load()
         var effects: [BoardEffect] = []
+        if settings.displayMode == .banner {
+            guard restoreBannerGroupLocked(entry.card, preferredID: nil, userRequested: true, to: &effects) else { return [] }
+        }
+        _snapshot.snoozedCards.remove(at: idx)
+        logMessagesLocked(entry.card.retainedMessages, category: "board", event: "snoozeWoke", reason: "user")
         let targetId = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
         let nextWake = rescheduleSnoozeWakeLocked()
         sortAndCapCardsLocked(effects: &effects)
 
-        let settings = settingsStore.load()
         _snapshot.displayMode = settings.displayMode
         effects.append(.scheduleNextSnoozeWake(at: nextWake))
 
@@ -133,7 +135,6 @@ extension BoardEngine {
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
             effects.append(.renderBoard(_snapshot))
         } else {
-            restoreBannerGroupLocked(entry.card, preferredID: nil, userRequested: true, to: &effects)
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
         }
         return effects
@@ -181,6 +182,12 @@ extension BoardEngine {
         return wakeDueSnoozedCardsLocked()
     }
 
+    func retryDueBannerSnoozesLocked(to effects: inout [BoardEffect]) {
+        guard _snapshot.displayMode == .banner,
+              let first = _snapshot.snoozedCards.first, first.wakeAt <= clock.now() else { return }
+        effects.append(contentsOf: wakeDueSnoozedCardsLocked())
+    }
+
     func wakeDueSnoozedCardsLocked() -> [BoardEffect] {
         guard !_snapshot.isScreenLocked else { return [] }
         let now = clock.now()
@@ -188,43 +195,41 @@ extension BoardEngine {
         guard !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) else {
             return []
         }
-        guard !_snapshot.snoozedCards.isEmpty else {
-            _ = rescheduleSnoozeWakeLocked()
-            return []
-        }
-        let due = _snapshot.snoozedCards.filter { $0.wakeAt <= now }
-        guard !due.isEmpty else {
-            _ = rescheduleSnoozeWakeLocked()
-            return []
-        }
-        _snapshot.snoozedCards.removeAll { $0.wakeAt <= now }
-        let nextWake = rescheduleSnoozeWakeLocked()
-
+        let due = _snapshot.snoozedCards.prefix { $0.wakeAt <= now }
+        var admitted: Set<UUID> = []
+        var admittedBanners: Set<UUID> = []
         var lastId: UUID?
         var anyHighPriority = false
         var effects: [BoardEffect] = []
         for entry in due {
+            if settings.displayMode == .banner {
+                guard restoreBannerGroupLocked(entry.card, preferredID: nil,
+                                               preserving: admittedBanners, to: &effects) else { continue }
+                admittedBanners.formUnion(entry.card.retainedMessages.lazy.map(\.id))
+            }
+            admitted.insert(entry.id)
             logMessagesLocked(entry.card.retainedMessages, category: "board", event: "snoozeWoke", reason: "due")
             lastId = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
-            if entry.card.highestPriority.isHighPriority {
-                anyHighPriority = true
-            }
+            anyHighPriority = anyHighPriority || entry.card.highestPriority.isHighPriority
         }
-        sortAndCapCardsLocked(effects: &effects)
+        if !admitted.isEmpty { _snapshot.snoozedCards.removeAll { admitted.contains($0.id) } }
+        // A capacity-blocked card keeps its deadline but only retries on an admission opportunity.
+        let nextWake = rescheduleSnoozeWakeLocked(after: now)
+        guard !admitted.isEmpty else { return [] }
 
+        sortAndCapCardsLocked(effects: &effects)
         _snapshot.displayMode = settings.displayMode
         effects.append(.scheduleNextSnoozeWake(at: nextWake))
 
         if settings.displayMode == .dedicatedBoard {
             _snapshot.highlightedCardId = lastId
             _snapshot.pulseHighPriority = anyHighPriority
-            if !_snapshot.isScreenLocked && !settings.isBoardHidden {
+            if !settings.isBoardHidden {
                 syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
             }
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
             effects.append(.renderBoard(_snapshot))
         } else {
-            for entry in due { restoreBannerGroupLocked(entry.card, preferredID: nil, to: &effects) }
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
         }
         return effects

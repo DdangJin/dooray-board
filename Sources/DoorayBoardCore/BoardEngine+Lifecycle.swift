@@ -298,6 +298,7 @@ extension BoardEngine {
             removeBoardCopiesLocked(group, to: &effects)
             recordHandledMessagesLocked(group)
             effects.append(contentsOf: group.map { .dismissBanner($0.id) })
+            retryDueBannerSnoozesLocked(to: &effects)
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
             return effects
         }
@@ -321,6 +322,7 @@ extension BoardEngine {
     }
 
     func setDisplayModeLocked(_ mode: DisplayMode) -> [BoardEffect] {
+        let previousMode = _snapshot.displayMode
         let updatedSettings = settingsStore.update { settings in
             settings.displayMode = mode
             settings.isBoardHidden = false
@@ -345,6 +347,11 @@ extension BoardEngine {
                 bannerNotifications.removeAll()
             }
             effects.append(.dismissAllBanners)
+            if previousMode == .banner,
+               let first = _snapshot.snoozedCards.first, first.wakeAt <= clock.now() {
+                let wakeEffects = wakeDueSnoozedCardsLocked()
+                if !wakeEffects.isEmpty { return effects + wakeEffects }
+            }
             if !_snapshot.isScreenLocked && !updatedSettings.isBoardHidden {
                 syncSummaryAndAppendRequestsLocked(settings: updatedSettings, to: &effects)
             }

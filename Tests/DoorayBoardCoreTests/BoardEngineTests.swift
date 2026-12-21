@@ -1229,6 +1229,103 @@ struct BoardEngineTests {
         #expect(requests.count == (mode == .dedicatedBoard && substantive ? 1 : 0))
     }
 
+    @Test(arguments: ["free slot", "dismiss", "read", "manual", "early manual", "mode", "lock", "pause"])
+    func snoozedBotWakeAtCapacity(trigger: String) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let bot = makeNotif(recId: 1, title: "Grafana Alerts", body: "Grafana: [FIRING:1] Alert",
+                            deliveredDate: h.clock.now(), channelId: "123")
+        try #require(bot.priority == .bot)
+        h.engine.show(bot)
+        h.engine.snoozeCard(cardId: bot.id, duration: 60)
+        let snooze = try #require(h.engine.snapshot.snoozedCards.first)
+        let dms = (1...(trigger == "free slot" ? 3 : 4)).map { index in
+            makeNotif(recId: Int64(10 + index), title: "Person \(index)", body: "Direct message \(index)",
+                      deliveredDate: h.clock.now(), channelId: String(index))
+        }
+        h.engine.showBatch(dms)
+        try #require(h.engine.bannerNotifications.map(\.id) == dms.map(\.id))
+        h.scheduler.advance(by: 59)
+        try #require(h.engine.snapshot.snoozedCards.map(\.id) == [snooze.id])
+        if trigger == "lock" { h.engine.setScreenLocked(true) }
+        if trigger == "pause" { h.store.update { $0.isPaused = true } }
+        if trigger == "early manual" {
+            #expect(h.engine.wakeSnoozedCard(cardId: snooze.id).filter { $0 == .showBanner(bot) }.count == 1)
+        }
+
+        h.scheduler.advance(by: 1)
+        if trigger != "free slot" && trigger != "early manual" {
+            #expect(h.engine.snapshot.snoozedCards == [snooze])
+            #expect(h.engine.bannerNotifications.map(\.id) == (trigger == "lock" ? [] : dms.map(\.id)))
+            #expect(h.scheduler.pendingCount == 0)
+            h.scheduler.advance(by: 60)
+        }
+
+        let effects: [BoardEffect]
+        switch trigger {
+        case "dismiss":
+            effects = h.engine.dismissBanner(notificationId: dms[0].id)
+        case "read":
+            effects = h.engine.markChannelRead(channelId: "1", knownTitles: [])
+        case "mode":
+            h.engine.switchDisplayMode()
+            #expect(h.engine.snapshot.snoozedCards.isEmpty)
+            #expect(h.engine.snapshot.cards.flatMap(\.messages).filter { $0.id == bot.id }.count == 1)
+            #expect(h.engine.wakeDueSnoozedCards().isEmpty)
+            #expect(h.scheduler.pendingCount == 0)
+            return
+        case "manual":
+            effects = h.engine.wakeSnoozedCard(cardId: snooze.id)
+        case "lock":
+            #expect(h.engine.wakeSnoozedCard(cardId: snooze.id).isEmpty)
+            #expect(h.engine.snapshot.snoozedCards == [snooze])
+            effects = h.engine.setScreenLocked(false)
+        case "pause":
+            #expect(!h.engine.dismissBanner(notificationId: dms[0].id).contains(.showBanner(bot)))
+            #expect(h.engine.snapshot.snoozedCards == [snooze])
+            #expect(!h.engine.bannerNotifications.contains { $0.id == bot.id })
+            h.store.update { $0.isPaused = false }
+            effects = h.engine.wakeDueSnoozedCards()
+        default:
+            effects = []
+        }
+        if trigger != "free slot" && trigger != "early manual" {
+            #expect(effects.filter { $0 == .showBanner(bot) }.count == 1)
+        }
+        #expect(h.engine.snapshot.snoozedCards.isEmpty)
+        #expect(h.engine.bannerNotifications.filter { $0.id == bot.id }.count == 1)
+        #expect(!h.engine.wakeDueSnoozedCards().contains(.showBanner(bot)))
+        #expect(h.scheduler.pendingCount == 0)
+        #expect(h.engine.bannerNotifications.filter { $0.id == bot.id }.count == 1)
+    }
+
+    @Test
+    func blockedSnoozeDoesNotDelayLaterWake() throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let bot = makeNotif(recId: 1, title: "Grafana Alerts", body: "Grafana: [FIRING:1] Alert",
+                            deliveredDate: h.clock.now(), channelId: "123")
+        let later = makeNotif(recId: 2, title: "Later", body: "Direct message",
+                              deliveredDate: h.clock.now(), channelId: "124")
+        try #require(bot.priority == .bot && later.priority == .dm)
+        h.engine.showBatch([bot, later])
+        h.engine.snoozeCard(cardId: bot.id, duration: 60)
+        h.engine.snoozeCard(cardId: later.id, duration: 90)
+        let dms = (1...4).map { index in
+            makeNotif(recId: Int64(10 + index), title: "Person \(index)", body: "Direct message \(index)",
+                      deliveredDate: h.clock.now(), channelId: String(index))
+        }
+        h.engine.showBatch(dms)
+        try #require(h.engine.bannerNotifications.map(\.id) == dms.map(\.id))
+
+        h.scheduler.advance(by: 89)
+        #expect(h.engine.snapshot.snoozedCards.flatMap(\.card.messages).map(\.id) == [bot.id, later.id])
+        #expect(h.engine.bannerNotifications.map(\.id) == dms.map(\.id))
+        #expect(h.scheduler.pendingCount == 1)
+        h.scheduler.advance(by: 1)
+        #expect(h.engine.snapshot.snoozedCards.flatMap(\.card.messages).map(\.id) == [bot.id])
+        #expect(h.engine.bannerNotifications.map(\.id) == Array(dms.dropFirst()).map(\.id) + [later.id])
+        #expect(h.scheduler.pendingCount == 0)
+    }
+
     private func makeHarness(
         settings: SettingsSnapshot = SettingsSnapshot(mentionKeywords: ["@김개발"]),
         deepLinkResolver: (any DeepLinkResolverPort)? = StubDeepLinkResolver(),
