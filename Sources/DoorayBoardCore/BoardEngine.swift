@@ -101,7 +101,11 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var pendingFilteredOrder: [UUID] = []
     var autoExpireGraceByCardId: [UUID: Date] = [:]
     var pausedArrivals: [DoorayNotification] = []
-    var mutedCardRestoreBuffer: [ChannelCard] = []
+    struct MutedCardRecovery {
+        var card: ChannelCard
+        var undoRequested = false
+    }
+    var mutedCardRestoreBuffer: [MutedCardRecovery] = []
     var mutedTitleAliases: [(title: String, channelId: String?, tenantHost: String?, tenantDiscriminator: String?, thread: ThreadIdentity?)] = []
     struct LearnedRoomKey: Hashable {
         enum Room: Hashable {
@@ -335,6 +339,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
         let settings = settingsStore.load()
         let now = clock.now()
+        let boardCountBeforeBatch = _snapshot.cards.count
         _ = rolloverDailyCountIfNeededLocked(now: now)
         _snapshot.displayMode = settings.displayMode
         _snapshot.isBoardHidden = settings.isBoardHidden
@@ -423,6 +428,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     }
                 }
             }
+            if _snapshot.cards.count < boardCountBeforeBatch { retryBoardRecoveriesLocked(to: &pausedEffects) }
             return pausedEffects
         }
 
@@ -534,16 +540,16 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         guard acceptedCount > 0 else {
             if boardDirty {
                 if settings.filterMode != .priorityAll {
-                    effects.append(contentsOf: applyFilterChangesLocked())
-                } else {
-                    sortAndCapCardsLocked(effects: &effects)
-                    effects.append(.notifyActiveCountChanged(visibleCountLocked))
-                    if !_snapshot.isScreenLocked && !settings.isBoardHidden {
-                        syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
-                        effects.append(.renderBoard(_snapshot))
-                    }
+                    return effects + applyFilterChangesLocked(retryBoardRecoveries: _snapshot.cards.count < boardCountBeforeBatch)
+                }
+                sortAndCapCardsLocked(effects: &effects)
+                effects.append(.notifyActiveCountChanged(visibleCountLocked))
+                if !_snapshot.isScreenLocked && !settings.isBoardHidden {
+                    syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
+                    effects.append(.renderBoard(_snapshot))
                 }
             }
+            if _snapshot.cards.count < boardCountBeforeBatch { retryBoardRecoveriesLocked(to: &effects) }
             return effects
         }
 
@@ -592,6 +598,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             logger?.log("board", "renderRequested", level: .debug, fields: ["cardCount": .number(_snapshot.cards.count), "acceptedCount": .number(acceptedCount)])
             effects.append(.renderBoard(_snapshot))
         }
+        // A correlated delivery can free a slot. Wait until all arrivals in the batch have settled.
+        if _snapshot.cards.count < boardCountBeforeBatch { retryBoardRecoveriesLocked(to: &effects) }
         return effects
     }
 
@@ -809,7 +817,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
         guard let idx = _snapshot.cards.firstIndex(where: { $0.id == cardId }) else { return [] }
         _snapshot.cards[idx].isPinned.toggle()
-        if !_snapshot.cards[idx].isPinned { return applyFilterChangesLocked(retryBoardSnoozes: true) }
+        if !_snapshot.cards[idx].isPinned { return applyFilterChangesLocked(retryBoardRecoveries: true) }
         sortAndCapCardsLocked()
         _snapshot.highlightedCardId = nil
         _snapshot.pulseHighPriority = false
@@ -833,7 +841,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         cancelInFlightSummaryIfNeededLocked(for: removed, to: &effects)
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         effects.append(.renderBoard(_snapshot))
-        retryDueBoardSnoozesLocked(to: &effects)
+        retryBoardRecoveriesLocked(to: &effects)
         return effects
     }
 
@@ -907,7 +915,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
     private func clearVisibleBoardLocked(includePinned: Bool) -> [BoardEffect] {
         var effects = clearBoardLocked(includePinned: includePinned)
-        if !effects.isEmpty { retryDueBoardSnoozesLocked(to: &effects) }
+        if !effects.isEmpty { retryBoardRecoveriesLocked(to: &effects) }
         return effects
     }
 
@@ -1003,7 +1011,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         _snapshot.pulseHighPriority = false
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         effects.append(.renderBoard(_snapshot))
-        retryDueBoardSnoozesLocked(to: &effects)
+        retryBoardRecoveriesLocked(to: &effects)
         return effects
     }
 

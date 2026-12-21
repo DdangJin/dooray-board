@@ -60,7 +60,7 @@ extension BoardEngine {
     // A receipt can precede the server metadata on an OS delivery. Retire only
     // the newly resolved copy, not messages the user has already chosen to replay.
     func retireResolvedThreadReadsLocked(_ ids: Set<UUID>) -> [BoardEffect] {
-        markReadLocked(reason: "threadRead", retrySnoozes: false) { ids.contains($0.receipt.id) }
+        markReadLocked(reason: "threadRead", retryRecoveries: false) { ids.contains($0.receipt.id) }
     }
 
     @discardableResult
@@ -82,7 +82,7 @@ extension BoardEngine {
 
     private func markReadLocked(
         reason: LogValue,
-        retrySnoozes: Bool = true,
+        retryRecoveries: Bool = true,
         where matchesRead: (NotificationReadMetadata) -> Bool
     ) -> [BoardEffect] {
         func shouldRemove(_ item: DoorayNotification) -> Bool {
@@ -146,10 +146,10 @@ extension BoardEngine {
 
         var muteUndoPruned = false
         for idx in mutedCardRestoreBuffer.indices.reversed() {
-            guard let updated = removingReadReceipts(from: mutedCardRestoreBuffer[idx]) else { continue }
+            guard let updated = removingReadReceipts(from: mutedCardRestoreBuffer[idx].card) else { continue }
             muteUndoPruned = true
             if updated.retainedMessages.isEmpty { mutedCardRestoreBuffer.remove(at: idx) }
-            else { mutedCardRestoreBuffer[idx] = updated }
+            else { mutedCardRestoreBuffer[idx].card = updated }
         }
 
         let matchingBanners = bannerNotifications.filter(shouldRemove)
@@ -185,9 +185,9 @@ extension BoardEngine {
             for removedBanner in matchingBanners {
                 effects.append(.dismissBanner(removedBanner.id))
             }
-            if retrySnoozes {
+            if retryRecoveries {
                 if !matchingBanners.isEmpty { retryDueBannerSnoozesLocked(to: &effects) }
-                if _snapshot.cards.count < boardCountBeforeRead { retryDueBoardSnoozesLocked(to: &effects) }
+                if _snapshot.cards.count < boardCountBeforeRead { retryBoardRecoveriesLocked(to: &effects) }
             }
         }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
@@ -264,7 +264,7 @@ extension BoardEngine {
         for alias in mutedTitleAliases {
             if let thread = alias.thread { parents[alias.title] = thread.parentRoom }
         }
-        for cards in [_snapshot.cards, _snapshot.dismissedHistory, mutedCardRestoreBuffer] {
+        for cards in [_snapshot.cards, _snapshot.dismissedHistory, mutedCardRestoreBuffer.map(\.card)] {
             for card in cards { card.retainedMessages.forEach(record) }
         }
         for entry in _snapshot.snoozedCards { entry.card.retainedMessages.forEach(record) }
@@ -444,7 +444,7 @@ extension BoardEngine {
                 guard record(item.thread) else { return nil }
             }
         }
-        for cards in [_snapshot.cards, _snapshot.dismissedHistory, mutedCardRestoreBuffer] {
+        for cards in [_snapshot.cards, _snapshot.dismissedHistory, mutedCardRestoreBuffer.map(\.card)] {
             for card in cards where card.title == title {
                 if let item = card.retainedMessages.first, !item.isTest, !record(item.thread) { return nil }
             }
@@ -491,6 +491,16 @@ extension BoardEngine {
         }
         func matchesMuted(_ item: DoorayNotification) -> Bool {
             groupedIDs.contains(item.id) || target.matches(item)
+        }
+        for index in mutedCardRestoreBuffer.indices.reversed() where mutedCardRestoreBuffer[index].undoRequested {
+            let (removed, remaining) = splitCardForMuteLocked(mutedCardRestoreBuffer[index].card, target: target)
+            guard let removed else { continue }
+            if let remaining {
+                mutedCardRestoreBuffer[index].card = remaining
+                mutedCardRestoreBuffer.insert(MutedCardRecovery(card: removed), at: index + 1)
+            } else {
+                mutedCardRestoreBuffer[index].undoRequested = false
+            }
         }
         for index in _snapshot.cards.indices.reversed() {
             let card = _snapshot.cards[index]
@@ -560,7 +570,7 @@ extension BoardEngine {
         if !removedBanners.isEmpty { retryDueBannerSnoozesLocked(to: &effects) }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         effects.append(.renderBoard(_snapshot))
-        if _snapshot.cards.count < boardCountBeforeMute { retryDueBoardSnoozesLocked(to: &effects) }
+        if _snapshot.cards.count < boardCountBeforeMute { retryBoardRecoveriesLocked(to: &effects) }
         return effects
     }
 
@@ -674,7 +684,7 @@ extension BoardEngine {
         return effects
     }
 
-    func applyFilterChangesLocked(retryBoardSnoozes: Bool = false) -> [BoardEffect] {
+    func applyFilterChangesLocked(retryBoardRecoveries: Bool = false) -> [BoardEffect] {
         let settings = settingsStore.load()
         let boardCountBeforeFilter = _snapshot.cards.count
         var effects = pruneStateForFilterLocked()
@@ -688,8 +698,8 @@ extension BoardEngine {
         }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         effects.append(.renderBoard(_snapshot))
-        if retryBoardSnoozes || _snapshot.cards.count < boardCountBeforeFilter {
-            retryDueBoardSnoozesLocked(to: &effects)
+        if retryBoardRecoveries || _snapshot.cards.count < boardCountBeforeFilter {
+            retryBoardRecoveriesLocked(to: &effects)
         }
         return effects
     }
@@ -745,15 +755,15 @@ extension BoardEngine {
         }
         for cIdx in mutedCardRestoreBuffer.indices {
             var changed = false
-            for mIdx in mutedCardRestoreBuffer[cIdx].retainedMessages.indices {
-                let previous = mutedCardRestoreBuffer[cIdx].retainedMessages[mIdx]
+            for mIdx in mutedCardRestoreBuffer[cIdx].card.retainedMessages.indices {
+                let previous = mutedCardRestoreBuffer[cIdx].card.retainedMessages[mIdx]
                 let updated = reclassifyNotification(previous, rule: rule)
                 if updated.priority != previous.priority {
-                    mutedCardRestoreBuffer[cIdx].retainedMessages[mIdx] = updated
+                    mutedCardRestoreBuffer[cIdx].card.retainedMessages[mIdx] = updated
                     changed = true
                 }
             }
-            if changed { clearCardSummary(&mutedCardRestoreBuffer[cIdx]) }
+            if changed { clearCardSummary(&mutedCardRestoreBuffer[cIdx].card) }
         }
         for rIdx in _snapshot.recentNotifications.indices {
             _snapshot.recentNotifications[rIdx] = reclassifyNotification(
@@ -860,7 +870,7 @@ extension BoardEngine {
             syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
         }
         effects.append(.renderBoard(_snapshot))
-        if removedCards > 0 { retryDueBoardSnoozesLocked(to: &effects) }
+        if removedCards > 0 { retryBoardRecoveriesLocked(to: &effects) }
         return effects
     }
 }

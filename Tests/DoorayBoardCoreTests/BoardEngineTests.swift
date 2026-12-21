@@ -1817,6 +1817,123 @@ struct BoardEngineTests {
         #expect(!engine.snapshot.dismissedHistory.contains { $0.id == card.id })
     }
 
+    @Test(arguments: [false, true], ["unread", "read", "muted again"])
+    func muteUndoRetriesWhenPinnedBoardOpens(temporary: Bool, stateBeforeOpening: String) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let item = makeNotif(recId: 1, title: "Muted room", body: "Sender: Pending work",
+                             deliveredDate: h.clock.now(), channelId: "1")
+        engine.show(item)
+        let card = try #require(engine.snapshot.cards.first)
+        let target = try #require(engine.roomMuteTarget(for: item))
+        _ = engine.muteRoom(target, duration: temporary ? 600 : nil)
+        let pinned = try fillPinnedBoard(engine, now: h.clock.now())
+
+        _ = engine.undoRoomMute(target, temporarily: temporary)
+        #expect(Set(engine.snapshot.cards.map(\.id)) == pinned)
+        #expect(engine.snapshot.highlightedCardId == nil)
+        #expect(h.scheduler.pendingCount == 0)
+        if stateBeforeOpening == "read" { engine.markChannelRead(channelId: "1", knownTitles: []) }
+        if stateBeforeOpening == "muted again" {
+            _ = engine.muteRoom(target, duration: 60)
+            h.scheduler.advance(by: 61)
+        }
+
+        let first = try #require(engine.snapshot.cards.first)
+        engine.dismissCard(cardId: first.id)
+        if stateBeforeOpening == "unread" {
+            #expect(engine.snapshot.cards.first { $0.id == card.id }?.messages.map(\.id) == [item.id])
+        } else {
+            #expect(!engine.snapshot.cards.contains { $0.id == card.id })
+        }
+        let second = try #require(engine.snapshot.cards.first { $0.isPinned })
+        engine.dismissCard(cardId: second.id)
+        #expect(engine.snapshot.cards.flatMap(\.messages).filter { $0.id == item.id }.count == (stateBeforeOpening == "unread" ? 1 : 0))
+        #expect(h.scheduler.pendingCount == 0)
+    }
+
+    @Test func overdueSnoozeDoesNotDisplaceMuteUndoFromSameOpening() throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let muted = makeNotif(recId: 1, title: "Muted room", body: "Sender: An ordinary message",
+                              deliveredDate: h.clock.now(), channelId: "1")
+        let snoozed = makeNotif(recId: 2, title: "Deferred", body: "Direct message",
+                                deliveredDate: h.clock.now(), channelId: "2")
+        engine.show(muted)
+        let target = try #require(engine.roomMuteTarget(for: muted))
+        _ = engine.muteRoom(target)
+        engine.show(snoozed)
+        engine.snoozeCard(cardId: try #require(engine.snapshot.cards.first?.id), duration: 60)
+        _ = try fillPinnedBoard(engine, now: h.clock.now())
+        _ = engine.undoRoomMute(target, temporarily: false)
+        h.scheduler.advance(by: 60)
+
+        engine.dismissCard(cardId: try #require(engine.snapshot.cards.first?.id))
+        #expect(engine.snapshot.cards.flatMap(\.messages).filter { $0.id == muted.id }.count == 1)
+        #expect(engine.snapshot.snoozedCards.flatMap(\.card.messages).map(\.id) == [snoozed.id])
+        #expect(h.scheduler.pendingCount == 0)
+
+        engine.dismissCard(cardId: try #require(engine.snapshot.cards.first { $0.isPinned }?.id))
+        #expect(engine.snapshot.cards.flatMap(\.messages).filter { $0.id == muted.id || $0.id == snoozed.id }.count == 2)
+        #expect(engine.snapshot.snoozedCards.isEmpty)
+    }
+
+    @Test(arguments: ["attachment", "confirmed thread", "correlated reply", "partial attachment"])
+    func overdueBoardSnoozeRetriesWhenLateFilteringOpensSlot(change: String) throws {
+        let title = "Room | Topic"
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, mutedKeywords: ["private marker"]))
+        let engine = h.engine
+        let deferred = makeNotif(recId: 1, title: "Deferred", body: "Sender: Earlier note",
+                                 deliveredDate: h.clock.now().addingTimeInterval(-10), channelId: "1")
+        engine.show(deferred)
+        engine.snoozeCard(cardId: try #require(engine.snapshot.cards.first?.id), duration: 60)
+        let pinned = try fillPinnedBoard(engine, now: h.clock.now(), count: 29)
+        let late = makeNotif(recId: 2, title: title, body: "Sender: Photo",
+                             deliveredDate: h.clock.now(), channelId: change == "correlated reply" ? nil : "2")
+        let survivor = makeNotif(recId: 3, title: title, body: "Other: Keep this message",
+                                 deliveredDate: h.clock.now(), channelId: "2")
+        if change == "confirmed thread" || change == "correlated reply" { engine.hideChannel(title: "Room") }
+        engine.show(late)
+        if change == "partial attachment" { engine.show(survivor) }
+        try #require(engine.snapshot.cards.count == 30)
+        h.scheduler.advance(by: 60)
+        try #require(engine.snapshot.snoozedCards.count == 1)
+        #expect(h.scheduler.pendingCount == 0)
+
+        let effects: [BoardEffect]
+        switch change {
+        case "confirmed thread":
+            effects = engine.confirmThreads([ThreadIdentity(channelId: "2", parentRoom: "Room", topic: "Topic")])
+        case "correlated reply":
+            let thread = ThreadIdentity(channelId: "2", parentRoom: "Room", topic: "Topic")
+            let reply = DoorayNotification(recId: 0, title: title, subtitle: nil, body: late.cleanBody,
+                                           sender: "Sender", deliveredDate: late.deliveredDate, isTest: false,
+                                           channelId: "2", thread: thread, channelSeq: 5)
+            effects = engine.correlateReply(reply, with: late.id)
+        default:
+            let attachment = NotificationAttachment(title: "private marker", text: nil, titleLink: nil, colorHex: nil)
+            let result = engine.applyAttachment(notificationId: late.id, channelId: "2", attachment: attachment)
+            #expect(result.applied)
+            effects = result.effects
+        }
+        #expect(engine.snapshot.cards.count == 30)
+        #expect(pinned.isSubset(of: Set(engine.snapshot.cards.map(\.id))))
+        let active = engine.snapshot.cards.flatMap(\.messages).map(\.id)
+        #expect(!active.contains(late.id))
+        if change == "partial attachment" {
+            #expect(active.contains(survivor.id))
+            #expect(!active.contains(deferred.id))
+            #expect(engine.snapshot.snoozedCards.count == 1)
+        } else {
+            #expect(active.filter { $0 == deferred.id }.count == 1)
+            #expect(engine.snapshot.snoozedCards.isEmpty)
+            #expect(effects.contains(.scheduleNextSnoozeWake(at: nil)))
+        }
+        h.scheduler.advance(by: 120)
+        #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == active)
+        #expect(h.scheduler.pendingCount == 0)
+    }
+
     @Test(arguments: ["manual", "due", "bulk", "mention", "new delivery"])
     func wakeOnPinnedBoardRetainsSnoozeUntilRoomOpens(action: String) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, mentionKeywords: ["@Demo"]))

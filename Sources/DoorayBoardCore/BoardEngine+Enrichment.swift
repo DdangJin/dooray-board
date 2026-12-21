@@ -134,7 +134,7 @@ extension BoardEngine {
             }
         }
         for i in mutedCardRestoreBuffer.indices {
-            if updateCard(&mutedCardRestoreBuffer[i]) { clearIneligibleSummary(&mutedCardRestoreBuffer[i]) }
+            if updateCard(&mutedCardRestoreBuffer[i].card) { clearIneligibleSummary(&mutedCardRestoreBuffer[i].card) }
         }
         for i in _snapshot.dismissedHistory.indices.reversed() {
             guard updateCard(&_snapshot.dismissedHistory[i]) else { continue }
@@ -199,6 +199,7 @@ extension BoardEngine {
         }
         guard changed else { return ([], []) }
         updatePausedCatchUpSnapshotLocked()
+        let boardCountBeforeReconcile = _snapshot.cards.count
         repartitionBoardCardsLocked(settings: settings, to: &effects)
         for i in _snapshot.cards.indices.reversed() {
             guard let latest = _snapshot.cards[i].retainedMessages.first, muted(latest) else { continue }
@@ -208,7 +209,7 @@ extension BoardEngine {
             recordMutedCardForUndoLocked(card)
             autoExpireGraceByCardId.removeValue(forKey: card.id)
         }
-        effects += applyFilterChangesLocked()
+        effects += applyFilterChangesLocked(retryBoardRecoveries: _snapshot.cards.count < boardCountBeforeReconcile)
         for item in bannerNotifications where changedBanners.contains(item.id) { effects.append(.updateBanner(item)) }
         if let mapping {
             for item in backfilled where NotificationClassifier.shouldEnrich(item) {
@@ -260,8 +261,8 @@ extension BoardEngine {
             }
         }
         for index in mutedCardRestoreBuffer.indices {
-            if updateStoredCopy(&mutedCardRestoreBuffer[index].retainedMessages) {
-                boundCardRetentionLocked(&mutedCardRestoreBuffer[index])
+            if updateStoredCopy(&mutedCardRestoreBuffer[index].card.retainedMessages) {
+                boundCardRetentionLocked(&mutedCardRestoreBuffer[index].card)
             }
         }
         updateStoredCopy(&_snapshot.recentNotifications)
@@ -313,7 +314,8 @@ extension BoardEngine {
                     _snapshot.cards[cIdx].summaryText = nil
                     _snapshot.cards[cIdx].summaryActionTag = nil
                     _snapshot.cards[cIdx].isSummarizing = false
-                    if _snapshot.cards[cIdx].retainedMessages.isEmpty {
+                    let removedCard = _snapshot.cards[cIdx].retainedMessages.isEmpty
+                    if removedCard {
                         _snapshot.cards.remove(at: cIdx)
                         autoExpireGraceByCardId.removeValue(forKey: cardId)
                     }
@@ -331,6 +333,7 @@ extension BoardEngine {
                         syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
                         effects.append(.renderBoard(_snapshot))
                     }
+                    if removedCard { retryBoardRecoveriesLocked(to: &effects) }
                     return result(true, effects)
                 }
                 let beforeRetentionCount = _snapshot.cards[cIdx].totalMessageCount

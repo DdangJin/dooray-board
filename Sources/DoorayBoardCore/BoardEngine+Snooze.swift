@@ -86,7 +86,7 @@ extension BoardEngine {
             .scheduleNextSnoozeWake(at: nextWake),
             .renderBoard(_snapshot),
         ])
-        retryDueBoardSnoozesLocked(to: &effects)
+        retryBoardRecoveriesLocked(to: &effects)
         return effects
     }
 
@@ -190,9 +190,10 @@ extension BoardEngine {
         return wakeDueSnoozedCardsLocked()
     }
 
-    func retryDueBoardSnoozesLocked(to effects: inout [BoardEffect]) {
+    func retryBoardRecoveriesLocked(to effects: inout [BoardEffect]) {
         guard _snapshot.displayMode == .dedicatedBoard else { return }
-        retryDueSnoozesLocked(to: &effects)
+        let recovered = restoreMutedCardsFromBufferLocked(to: &effects)
+        retryDueSnoozesLocked(preserving: recovered, to: &effects)
     }
 
     func retryDueBannerSnoozesLocked(to effects: inout [BoardEffect]) {
@@ -200,9 +201,9 @@ extension BoardEngine {
         retryDueSnoozesLocked(to: &effects)
     }
 
-    private func retryDueSnoozesLocked(to effects: inout [BoardEffect]) {
+    private func retryDueSnoozesLocked(preserving recovered: Set<UUID> = [], to effects: inout [BoardEffect]) {
         guard let first = _snapshot.snoozedCards.first, first.wakeAt <= clock.now() else { return }
-        effects.append(contentsOf: wakeDueSnoozedCardsLocked())
+        effects.append(contentsOf: wakeDueSnoozedCardsLocked(preserving: recovered))
     }
 
     func restoreSnoozedCardLocked(
@@ -223,7 +224,7 @@ extension BoardEngine {
         else { recovered.insert(targetId) }
     }
 
-    func wakeDueSnoozedCardsLocked() -> [BoardEffect] {
+    func wakeDueSnoozedCardsLocked(preserving previouslyRecovered: Set<UUID> = []) -> [BoardEffect] {
         guard !_snapshot.isScreenLocked else { return [] }
         let now = clock.now()
         let settings = settingsStore.load()
@@ -232,7 +233,7 @@ extension BoardEngine {
         }
         let due = _snapshot.snoozedCards.prefix { $0.wakeAt <= now }
         var admitted: Set<UUID> = []
-        var recovered: Set<UUID> = []
+        var recovered = previouslyRecovered
         var lastId: UUID?
         var anyHighPriority = false
         var effects: [BoardEffect] = []

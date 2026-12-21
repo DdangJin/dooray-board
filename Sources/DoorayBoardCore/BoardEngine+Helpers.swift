@@ -227,8 +227,12 @@ extension BoardEngine {
     public func correlateReply(_ reply: DoorayNotification, with notificationID: UUID) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
+        let boardCountBeforeMerge = _snapshot.cards.count
         var effects: [BoardEffect] = []
         _ = mergeDeliveredLocked(reply, matchedID: notificationID, effects: &effects)
+        if _snapshot.cards.count < boardCountBeforeMerge {
+            retryBoardRecoveriesLocked(to: &effects)
+        }
         return effects
     }
 
@@ -319,8 +323,8 @@ extension BoardEngine {
             }
         }
         for index in mutedCardRestoreBuffer.indices {
-            if merge(&mutedCardRestoreBuffer[index].retainedMessages)?.changed == true {
-                boundCardRetentionLocked(&mutedCardRestoreBuffer[index])
+            if merge(&mutedCardRestoreBuffer[index].card.retainedMessages)?.changed == true {
+                boundCardRetentionLocked(&mutedCardRestoreBuffer[index].card)
             }
         }
 
@@ -729,11 +733,11 @@ extension BoardEngine {
     func recordMutedCardForUndoLocked(_ card: ChannelCard) {
         var accumulated = card
         if let message = card.conversationAnchor,
-           let index = mutedCardRestoreBuffer.firstIndex(where: { matchesCardConversationLocked($0, item: message) }) {
+           let index = mutedCardRestoreBuffer.firstIndex(where: { matchesCardConversationLocked($0.card, item: message) }) {
             let existing = mutedCardRestoreBuffer.remove(at: index)
-            mergeCardData(into: &accumulated, from: existing, updateTitleFromLatest: true)
+            mergeCardData(into: &accumulated, from: existing.card, updateTitleFromLatest: true)
         }
-        mutedCardRestoreBuffer.insert(accumulated, at: 0)
+        mutedCardRestoreBuffer.insert(MutedCardRecovery(card: accumulated), at: 0)
         if mutedCardRestoreBuffer.count > 10 {
             mutedCardRestoreBuffer = Array(mutedCardRestoreBuffer.prefix(10))
         }
@@ -750,30 +754,43 @@ extension BoardEngine {
         if card.retainedMessages.count != count { clearCardSummary(&card) }
     }
 
-    func restoreMutedCardsFromBufferLocked(matching target: RoomMuteTarget, to effects: inout [BoardEffect]) -> Bool {
+    func restoreMutedCardsFromBufferLocked(matching target: RoomMuteTarget? = nil,
+                                           to effects: inout [BoardEffect]) -> Set<UUID> {
+        guard !mutedCardRestoreBuffer.isEmpty,
+              target != nil || mutedCardRestoreBuffer.contains(where: \.undoRequested) else { return [] }
         let settings = settingsStore.load()
         let now = clock.now()
-        var matching: [ChannelCard] = []
-        var remaining: [ChannelCard] = []
-        for var card in mutedCardRestoreBuffer {
+        var remaining: [MutedCardRecovery] = []
+        var recovered: Set<UUID> = []
+        var restoredId: UUID?
+        for entry in mutedCardRestoreBuffer.reversed() {
+            guard target != nil || entry.undoRequested else {
+                remaining.append(entry)
+                continue
+            }
+            var card = entry.card
             let separated = repartitionCardLocked(&card, settings: settings)
-            for partition in [card] + separated {
-                if let item = partition.retainedMessages.first, target.matches(item), !settings.isChannelMuted(item, at: now) {
-                    matching.append(partition)
-                } else {
-                    remaining.append(partition)
+            for var partition in ([card] + separated).reversed() {
+                guard let item = partition.retainedMessages.first else { continue }
+                let requested = target.map { $0.matches(item) } ?? entry.undoRequested
+                guard requested, !settings.isChannelMuted(item, at: now) else {
+                    remaining.append(MutedCardRecovery(card: partition, undoRequested: !requested && entry.undoRequested))
+                    continue
                 }
+                filterCardForUndoLocked(&partition, settings: settings)
+                guard !partition.retainedMessages.isEmpty else { continue }
+                guard let id = admitBoardRecoveryLocked(partition, preserving: recovered, to: &effects) else {
+                    remaining.append(MutedCardRecovery(card: partition, undoRequested: true))
+                    continue
+                }
+                recovered.insert(id)
+                restoredId = id
             }
         }
-        guard !matching.isEmpty else { return false }
-        mutedCardRestoreBuffer = Array(remaining.prefix(10))
-        var restoredId: UUID?
-        for var card in matching.reversed() {
-            filterCardForUndoLocked(&card, settings: settings)
-            guard !card.retainedMessages.isEmpty else { continue }
-            restoredId = mergeRestoredOrWokenCardLocked(card, to: &effects)
-        }
-        guard let restoredId else { return false }
+        // A reassigned room can split a buffered card. Keep its blocked partitions
+        // until another admission opportunity instead of discarding them here.
+        mutedCardRestoreBuffer = Array(remaining.reversed())
+        guard let restoredId else { return [] }
         sortAndCapCardsLocked(effects: &effects)
         _snapshot.highlightedCardId = restoredId
         _snapshot.pulseHighPriority = false
@@ -782,7 +799,7 @@ extension BoardEngine {
         }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         effects.append(.renderBoard(_snapshot))
-        return true
+        return recovered
     }
 
     func cancelInFlightSummaryIfNeededLocked(for card: ChannelCard, to effects: inout [BoardEffect]) {

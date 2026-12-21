@@ -383,10 +383,10 @@ extension BoardEngine {
                 bannerNotifications.removeAll()
             }
             effects.append(.dismissAllBanners)
-            if previousMode == .banner,
-               let first = _snapshot.snoozedCards.first, first.wakeAt <= clock.now() {
-                let wakeEffects = wakeDueSnoozedCardsLocked()
-                if !wakeEffects.isEmpty { return effects + wakeEffects }
+            if previousMode == .banner {
+                let effectCountBeforeRecovery = effects.count
+                retryBoardRecoveriesLocked(to: &effects)
+                if effects.count > effectCountBeforeRecovery { return effects }
             }
             if !_snapshot.isScreenLocked && !updatedSettings.isBoardHidden {
                 syncSummaryAndAppendRequestsLocked(settings: updatedSettings, to: &effects)
