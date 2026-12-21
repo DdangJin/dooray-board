@@ -45,6 +45,9 @@ strip_swift_comments() {
                     push @context, ")" if $context[-1] eq ")";
                 } elsif ($$source =~ /\G\)/gc) {
                     pop @context if $context[-1] eq ")";
+                } elsif ($$source =~ m{\G(?<=[a-zA-Z0-9_)\]])/}gc) {
+                    # An unspaced slash immediately following an operand is division.
+                    next;
                 } elsif ($$source =~ m{\G(?:#+/|/(?=\S))}gc) {
                     # A slash may start a regex literal, not Swift code.
                     # Keep the unclassified suffix for the existing checks.

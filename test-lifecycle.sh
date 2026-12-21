@@ -951,6 +951,7 @@ SH
     rm "$fixture"
     cat > "$fixture" <<'SWIFT'
 /* Date() */
+let ratio = 1/2 /* Date() */
 let value = /* outside
     /* nested */ Date()
     // Date() */ 0
@@ -973,9 +974,11 @@ SWIFT
     printf '%s\n' '// Readable Swift source' > "$fixture"
     printf '%s\n' '/* sharingType must be set by the panel. */' > "$work/Sources/DoorayBoardUI/QuickControlPanel.swift"
     expect_static_rejection 'QuickControlPanel.swift must enforce window sharingType' || failed=1
+    printf '%s\n' 'let ratio = 1/2 /* sharingType */' > "$work/Sources/DoorayBoardUI/QuickControlPanel.swift"
+    expect_static_rejection 'QuickControlPanel.swift must enforce window sharingType' || failed=1
 
     [[ $failed == 0 ]] || exit 1
-    printf 'Static scanner: 9 cases passed.\n'
+    printf 'Static scanner: 10 cases passed.\n'
 )
 
 # Exercise the actual publish verification shell and both onboarding surfaces.
