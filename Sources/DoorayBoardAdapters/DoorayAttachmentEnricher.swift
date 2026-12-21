@@ -325,7 +325,12 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
     }
 
-    private var inFlightMemberWaiters: [String: [(String, String?) -> Void]] = [:]
+    private struct MemberNameRequest: Hashable {
+        let id: String
+        let generation: UInt64
+    }
+
+    private var inFlightMemberWaiters: [MemberNameRequest: [(String, String?) -> Void]] = [:]
     // Keep wire bytes, not the much larger JSON object graph, between lookups.
     private struct CachedLogs {
         let channelId: String
@@ -338,6 +343,15 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private var logExpiryToken: (any SchedulerToken)?
     private var memberNameCache: [String: (name: String?, fetchedAt: Date)] = [:]
     private var purgeGeneration: UInt64 = 0
+    private struct Tenant: Equatable, Sendable {
+        var host: String?
+        var generation: UInt64 = 0
+    }
+
+    // Tenant changes end result ownership; memory pressure only invalidates cache generations.
+    private let tenantLock = NSLock()
+    private var observedTenant = Tenant()
+    private var tenant = Tenant() // Last generation applied to state on enrichQueue.
     private struct EnrichmentKey: Hashable {
         let notificationId: UUID
         let channelId: String
@@ -449,9 +463,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 waiter(id, .failed)
             }
         }
-        for (id, waiters) in inFlightMemberWaiters {
+        for (request, waiters) in inFlightMemberWaiters {
             for waiter in waiters {
-                waiter(id, nil)
+                waiter(request.id, nil)
             }
         }
     }
@@ -489,11 +503,12 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 Self.deliverCompletion(completion, on: cbQueue, id: key.notificationId, attachment: nil)
                 return
             }
+            let tenant = self.currentTenant()
             if self.enrichmentFlights[key] != nil {
                 self.enrichmentFlights[key]?.callbacks.append(completion)
                 return
             }
-            guard (bypassAttemptCache || !self.attemptedKeySet.contains(key)),
+            guard tenant.host != nil, (bypassAttemptCache || !self.attemptedKeySet.contains(key)),
                   DoorayDeepLinkResolver.isStrictAsciiDigits(channelId) else {
                 Self.deliverCompletion(completion, on: cbQueue, id: key.notificationId, attachment: nil)
                 return
@@ -512,18 +527,19 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 return
             }
 
-            self.performEnrichLocked(notification: notification, key: key, generation: generation, mayRetry: true)
+            self.performEnrichLocked(notification: notification, key: key, tenant: tenant, generation: generation, mayRetry: true)
         }
     }
 
     private func performEnrichLocked(
         notification: DoorayNotification,
         key: EnrichmentKey,
+        tenant: Tenant,
         generation: UInt64,
         mayRetry: Bool
     ) {
         let channelId = key.channelId
-        fetchChannelLogsOnQueue(channelId: channelId, limit: Self.enrichmentLogLimit, bypassLogCache: true) { [weak self] logs, didSucceed in
+        fetchChannelLogsOnQueue(channelId: channelId, limit: Self.enrichmentLogLimit, bypassLogCache: true, tenant: tenant) { [weak self] logs, didSucceed in
             guard let self else { return }
             guard self.purgeGeneration == generation else {
                 self.finishEnrichment(key, generation: generation, attachment: nil)
@@ -531,13 +547,14 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             }
             if let logs, let path = MediaPreview.path(in: logs, for: notification, channelId: channelId) {
                 let finishDownload = self.logger?.beginMemoryMeasurement(.imageDownload)
-                self.fetchAuthenticatedWAPIAsync(path: path, operation: .mediaPreview) { [weak self] data, success in
+                self.fetchAuthenticatedWAPIAsync(path: path, operation: .mediaPreview, tenant: tenant) { [weak self] data, success in
                     finishDownload?()
                     guard let self else { return }
-                    self.mediaPreview.prepare(success ? data : nil, logger: self.logger) { [weak self] preview in
+                    let currentData = success && self.observeTenant() == tenant ? data : nil
+                    self.mediaPreview.prepare(currentData, logger: self.logger) { [weak self] preview in
                         self?.enrichQueue.async { [weak self] in
                             guard let self else { return }
-                            guard self.purgeGeneration == generation else {
+                            guard self.currentTenant() == tenant, self.purgeGeneration == generation else {
                                 self.finishEnrichment(key, generation: generation, attachment: nil)
                                 return
                             }
@@ -561,13 +578,13 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 let token = self.scheduler.scheduleOnce(after: 1.0) { [weak self] in
                     self?.enrichQueue.async { [weak self] in
                         guard let self, self.enrichmentFlights[key]?.retry?.serial == serial else { return }
-                        guard self.purgeGeneration == generation else {
+                        guard self.currentTenant() == tenant, self.purgeGeneration == generation else {
                             self.finishEnrichment(key, generation: generation, attachment: nil)
                             return
                         }
                         self.enrichmentFlights[key]?.retry = nil
                         self.performEnrichLocked(
-                            notification: notification, key: key, generation: generation, mayRetry: false
+                            notification: notification, key: key, tenant: tenant, generation: generation, mayRetry: false
                         )
                     }
                 }
@@ -621,7 +638,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let isCurrent = purgeGeneration == generation
         if isCurrent && markAttempted { markAttemptedLocked(key) }
         for callback in flight.callbacks {
-            Self.deliverCompletion(callback, on: callbackQueue, id: key.notificationId, attachment: isCurrent ? attachment : nil)
+            deliverTenantResult(isCurrent ? attachment : nil, fallback: nil, tenant: tenant) {
+                callback(key.notificationId, $0)
+            }
         }
     }
 
@@ -650,7 +669,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 semaphore.signal()
                 return
             }
-            self.fetchChannelLogsOnQueue(channelId: channelId, limit: 5, bypassLogCache: true) { [weak self] logs, _ in
+            let tenant = self.currentTenant()
+            self.fetchChannelLogsOnQueue(channelId: channelId, limit: 5, bypassLogCache: true, tenant: tenant) { [weak self] logs, _ in
                 if let self, let logs {
                     for log in logs.reversed() {
                         let rawText = log["text"] as? String
@@ -685,11 +705,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
         enrichQueue.async { [weak self] in
             guard let self else { return }
-            self.purgeGeneration &+= 1
-            self.logExpiryToken?.cancel()
-            self.logExpiryToken = nil
-            self.channelLogsCache.removeAll()
-            self.cachedLogBytes = 0
+            self.invalidateLogCache()
             if critical {
                 self.memberNameCache.removeAll()
                 self.cancelEnrichmentFlights()
@@ -701,6 +717,65 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                     self.attemptedKeys.removeFirst(excess)
                 }
             }
+        }
+    }
+
+    private func invalidateLogCache() {
+        purgeGeneration &+= 1
+        logExpiryToken?.cancel()
+        logExpiryToken = nil
+        channelLogsCache.removeAll()
+        cachedLogBytes = 0
+    }
+
+    // Observe changes even when an old request is the first to finish, or a result has
+    // already been queued for delivery. An observed A → B → A has three distinct owners.
+    private func observeTenant() -> Tenant {
+        tenantLock.withLock {
+            let host = DoorayDeepLinkResolver.sanitizeDomain(deepLinkResolver.apiHost)?.lowercased()
+            if host != observedTenant.host {
+                observedTenant = Tenant(host: host, generation: observedTenant.generation &+ 1)
+            }
+            return observedTenant
+        }
+    }
+
+    private func currentTenant() -> Tenant {
+        let observed = observeTenant()
+        guard observed != tenant else { return tenant }
+        tenant = observed
+
+        invalidateLogCache()
+        memberNameCache.removeAll()
+        attemptedKeys.removeAll()
+        attemptedKeySet.removeAll()
+        attachmentClaimLock.withLock {
+            attachmentClaims.removeAll()
+            attachmentClaimOrder.removeAll()
+            attachmentRowsByDelivery.removeAll()
+            retiredAttachmentSentAt.removeAll()
+            retiredAttachmentChannels.removeAll()
+        }
+        detailOfflineUntil = .distantPast
+        let oldDetails = threadDetailWaiters
+        threadDetailWaiters.removeAll()
+        pendingThreadDetails.removeAll()
+        cancelEnrichmentFlights()
+        for (id, waiters) in oldDetails {
+            for waiter in waiters { waiter(id, .failed) }
+        }
+        return tenant
+    }
+
+    private func deliverTenantResult<Result: Sendable>(
+        _ result: Result, fallback: Result, tenant: Tenant, completion: @escaping @Sendable (Result) -> Void
+    ) {
+        if let callbackQueue {
+            callbackQueue.async { [weak self] in
+                completion(self?.observeTenant() == tenant ? result : fallback)
+            }
+        } else {
+            completion(observeTenant() == tenant ? result : fallback)
         }
     }
 
@@ -1232,7 +1307,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 }
                 return
             }
-            self.fetchChannelLogsPayloadOnQueue(channelId: channelId, limit: limit, bypassLogCache: bypassLogCache) { [weak self] logs, hasPrev, didSucceed in
+            let tenant = self.currentTenant()
+            self.fetchChannelLogsPayloadOnQueue(channelId: channelId, limit: limit, bypassLogCache: bypassLogCache, tenant: tenant) { [weak self] logs, hasPrev, didSucceed in
                 guard let self, didSucceed, let logs else {
                     if let cbQueue {
                         cbQueue.async { completion(nil) }
@@ -1243,11 +1319,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 }
                 let entries = logs.compactMap { self.parseChannelLogEntry($0, fallbackChannelId: channelId) }
                 let page = DoorayChannelLogsPage(entries: entries, hasPrev: hasPrev)
-                if let cbQueue {
-                    cbQueue.async { completion(page) }
-                } else {
-                    completion(page)
-                }
+                self.deliverTenantResult(page, fallback: nil, tenant: tenant, completion: completion)
             }
         }
     }
@@ -1280,8 +1352,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 Self.deliverOnQueue(cbQueue) { completion(nil) }
                 return
             }
+            let tenant = self.currentTenant()
             let batch = ThreadDetailBatch(remaining: validIds.count, failedChannelIds: invalidIds)
-            let collect: (String, ThreadDetail) -> Void = { id, result in
+            let collect: (String, ThreadDetail) -> Void = { [weak self] id, result in
                 switch result {
                 case .thread(let summary): batch.summaries.append(summary)
                 case .notThread: break
@@ -1301,7 +1374,11 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                     }
                     snapshot = DoorayThreadChannelsSnapshot(threads: batch.summaries, failedChannelIds: batch.failedChannelIds)
                 }
-                Self.deliverOnQueue(cbQueue) { completion(snapshot) }
+                if let self {
+                    self.deliverTenantResult(snapshot, fallback: nil, tenant: tenant, completion: completion)
+                } else {
+                    Self.deliverOnQueue(cbQueue) { completion(nil) }
+                }
             }
             for id in validIds {
                 if self.threadDetailWaiters[id] == nil {
@@ -1314,6 +1391,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     }
 
     private func startPendingThreadDetails() {
+        let tenant = currentTenant()
         guard !pendingThreadDetails.isEmpty else { return }
         // Fail queued waiters together; socket authorization can still probe for recovery.
         if clock.now() < detailOfflineUntil {
@@ -1324,17 +1402,18 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
         while activeThreadDetailCount < 4, let id = pendingThreadDetails.popFirst() {
             activeThreadDetailCount += 1
-            fetchAuthenticatedWAPIAsync(path: "/messenger/v1/api/channel/\(id)", operation: .threadDetail(id)) { [weak self] data, didSucceed in
+            fetchAuthenticatedWAPIAsync(path: "/messenger/v1/api/channel/\(id)", operation: .threadDetail(id), tenant: tenant) { [weak self] data, didSucceed in
                 self?.enrichQueue.async { [weak self] in
                     guard let self else { return }
+                    self.activeThreadDetailCount -= 1
+                    defer { self.startPendingThreadDetails() }
+                    guard self.currentTenant() == tenant else { return }
                     let result = didSucceed ? self.decodeThreadDetail(from: data, channelId: id) : .failed
                     if didSucceed, case .failed = result {
                         self.logWAPIFailure(.threadDetail(id), reason: "invalidResponse")
                     }
                     let waiters = self.threadDetailWaiters.removeValue(forKey: id)
-                    self.activeThreadDetailCount -= 1
                     waiters?.forEach { $0(id, result) }
-                    self.startPendingThreadDetails()
                 }
             }
         }
@@ -1349,15 +1428,19 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let authorization: (request: URLRequest, memberId: String)? = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 enrichQueue.async { [weak self] in
-                    guard !cancellation.isCancelled, let self,
-                          let host = DoorayDeepLinkResolver.sanitizeDomain(self.deepLinkResolver.apiHost)?.lowercased() else {
+                    guard !cancellation.isCancelled, let self else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    let tenant = self.currentTenant()
+                    guard let host = tenant.host else {
                         continuation.resume(returning: nil)
                         return
                     }
                     self.fetchAuthenticatedWAPIAsync(
                         path: "/messenger/v1/api/members/me?v=0.2.0",
                         operation: .socketAuthorization,
-                        expectedHost: host,
+                        expectedHost: host, tenant: tenant,
                         cancellation: cancellation
                     ) { [weak self] data, didSucceed in
                         guard let queue = self?.enrichQueue, didSucceed else {
@@ -1366,7 +1449,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                         }
                         queue.async { [weak self] in
                             guard !cancellation.isCancelled,
-                                  let self, let authorization = self.makeThreadSocketAuthorization(from: data, host: host),
+                                  let self, self.currentTenant() == tenant,
+                                  let authorization = self.makeThreadSocketAuthorization(from: data, host: host),
                                   !cancellation.isCancelled else {
                                 continuation.resume(returning: nil)
                                 return
@@ -1433,6 +1517,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 Self.deliverOnQueue(cbQueue) { completion([:]) }
                 return
             }
+            let tenant = self.currentTenant()
             let now = self.clock.now()
             var cachedNames: [String: String] = [:]
             var missingIds: [String] = []
@@ -1445,8 +1530,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 }
             }
             if missingIds.isEmpty {
-                let resolved = cachedNames
-                Self.deliverOnQueue(cbQueue) { completion(resolved) }
+                self.deliverTenantResult(cachedNames, fallback: [:], tenant: tenant, completion: completion)
                 return
             }
 
@@ -1456,34 +1540,39 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 batch.names[id] = name
                 batch.remaining -= 1
                 guard batch.remaining == 0 else { return }
-                let resolved = self == nil ? [:] : batch.names
-                Self.deliverOnQueue(cbQueue) { completion(resolved) }
+                if let self {
+                    self.deliverTenantResult(batch.names, fallback: [:], tenant: tenant, completion: completion)
+                } else {
+                    Self.deliverOnQueue(cbQueue) { completion([:]) }
+                }
             }
 
+            let generationAtStart = self.purgeGeneration
             var idsToFetch: [String] = []
             for id in missingIds {
-                self.inFlightMemberWaiters[id, default: []].append(completeOne)
-                if self.inFlightMemberWaiters[id]?.count == 1 {
+                let request = MemberNameRequest(id: id, generation: generationAtStart)
+                self.inFlightMemberWaiters[request, default: []].append(completeOne)
+                if self.inFlightMemberWaiters[request]?.count == 1 {
                     idsToFetch.append(id)
                 }
             }
             guard !idsToFetch.isEmpty else { return }
 
             let sortedFetchIds = idsToFetch.sorted()
-            let generationAtStart = self.purgeGeneration
             let chunkSize = 50
             for start in stride(from: 0, to: sortedFetchIds.count, by: chunkSize) {
                 let chunk = Array(sortedFetchIds[start..<min(start + chunkSize, sortedFetchIds.count)])
                 let queryIds = chunk.joined(separator: ",")
                 self.fetchAuthenticatedWAPIAsync(
                     path: "/v2/wapi/members?ids=\(queryIds)",
-                    operation: .members
+                    operation: .members,
+                    tenant: tenant
                 ) { [weak self] data, didSucceed in
                     guard let self else { return }
                     self.enrichQueue.async { [weak self] in
                         guard let self else { return }
                         let decodedNames: [String: String]?
-                        if didSucceed, self.purgeGeneration == generationAtStart {
+                        if self.currentTenant() == tenant, didSucceed, self.purgeGeneration == generationAtStart {
                             decodedNames = self.decodeMemberNamesPayload(from: data)
                         } else {
                             decodedNames = nil
@@ -1496,7 +1585,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                             self.trimMemberNameCacheIfNeededLocked()
                         }
                         for id in chunk {
-                            guard let waiters = self.inFlightMemberWaiters.removeValue(forKey: id) else { continue }
+                            let request = MemberNameRequest(id: id, generation: generationAtStart)
+                            guard let waiters = self.inFlightMemberWaiters.removeValue(forKey: request) else { continue }
                             for waiter in waiters {
                                 waiter(id, decodedNames?[id])
                             }
@@ -1754,7 +1844,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private func cachedLogs(channelId: String, limit: Int) -> (logs: [[String: Any]], hasPrev: Bool)? {
         guard let entry = channelLogsCache.last(where: { $0.channelId == channelId }),
               entry.limit >= limit, entry.expiresAt > clock.now() else { return nil }
-        return Self.decodeLogsPayload(from: entry.data)
+        guard let page = Self.decodeLogsPayload(from: entry.data) else { return nil }
+        guard limit > 0, page.logs.count > limit else { return page }
+        return (Array(page.logs.suffix(limit)), true)
     }
 
     private func cacheLogs(_ data: Data, channelId: String, limit: Int) {
@@ -1794,9 +1886,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         channelId: String,
         limit: Int,
         bypassLogCache: Bool,
+        tenant: Tenant,
         completion: @escaping (_ logs: [[String: Any]]?, _ didSucceed: Bool) -> Void
     ) {
-        fetchChannelLogsPayloadOnQueue(channelId: channelId, limit: limit, bypassLogCache: bypassLogCache) { logs, _, didSucceed in
+        fetchChannelLogsPayloadOnQueue(channelId: channelId, limit: limit, bypassLogCache: bypassLogCache, tenant: tenant) { logs, _, didSucceed in
             completion(logs, didSucceed)
         }
     }
@@ -1805,6 +1898,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         channelId: String,
         limit: Int,
         bypassLogCache: Bool,
+        tenant: Tenant,
         completion: @escaping (_ logs: [[String: Any]]?, _ hasPrev: Bool, _ didSucceed: Bool) -> Void
     ) {
         if !bypassLogCache, let cached = cachedLogs(channelId: channelId, limit: limit) {
@@ -1819,11 +1913,19 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
         inFlightByChannel[coalesceKey] = [completion]
 
-        fetchChannelLogsAsync(channelId: channelId, limit: limit) { [weak self] data, didSucceed in
+        fetchAuthenticatedWAPIAsync(
+            path: "/messenger/v1/api/channel/\(channelId)/logs?limit=\(limit)",
+            operation: .channelLogs(channelId),
+            tenant: tenant
+        ) { [weak self] data, didSucceed in
             guard let self else { return }
             self.enrichQueue.async { [weak self] in
                 guard let self else { return }
                 let waiters = self.inFlightByChannel.removeValue(forKey: coalesceKey) ?? []
+                guard self.currentTenant() == tenant else {
+                    for waiter in waiters { waiter(nil, false, false) }
+                    return
+                }
                 let decoded = didSucceed ? Self.decodeLogsPayload(from: data) : nil
                 let parsedLogs = decoded?.logs
                 let hasPrev = decoded?.hasPrev ?? false
@@ -1838,18 +1940,6 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 }
             }
         }
-    }
-
-    private func fetchChannelLogsAsync(
-        channelId: String,
-        limit: Int,
-        completion: @escaping @Sendable (_ data: Data?, _ didSucceed: Bool) -> Void
-    ) {
-        fetchAuthenticatedWAPIAsync(
-            path: "/messenger/v1/api/channel/\(channelId)/logs?limit=\(limit)",
-            operation: .channelLogs(channelId),
-            completion: completion
-        )
     }
 
     private func logWAPIFailure(
@@ -1898,11 +1988,12 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         path: String,
         operation: WAPIOperation,
         expectedHost: String? = nil,
+        tenant: Tenant,
         cancellation: WAPIRequestCancellation? = nil,
         completion: @escaping @Sendable (_ data: Data?, _ didSucceed: Bool) -> Void
     ) {
         guard cancellation?.isCancelled != true,
-              let host = DoorayDeepLinkResolver.sanitizeDomain(deepLinkResolver.apiHost)?.lowercased(),
+              let host = tenant.host, observeTenant() == tenant,
               expectedHost == nil || host == expectedHost else {
             completion(nil, false)
             return
@@ -1916,7 +2007,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
 
         performAuthenticatedWAPIRequestAsync(
-            path: path, operation: operation, cookie: initialCookie, expectedHost: expectedHost, cancellation: cancellation
+            path: path, operation: operation, cookie: initialCookie, expectedHost: expectedHost, tenant: tenant,
+            cancellation: cancellation
         ) { [weak self] data, statusCode, didSucceed in
             guard let self, cancellation?.isCancelled != true else {
                 completion(nil, false)
@@ -1929,14 +2021,15 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                         return
                     }
                     let currentSig = CookieFileSignature.capture(dbPath: self.cookieDBPath)
-                    if currentSig != initialCookie.sig,
-                       self.deepLinkResolver.apiHost?.lowercased() == host,
+                    if self.currentTenant() == tenant,
+                       currentSig != initialCookie.sig,
                        !self.isRejectedSignatureActive(host: host, sig: currentSig),
                        let freshCookie = self.readSessionCookie(host: host, sig: currentSig),
                        freshCookie.value != initialCookie.value,
                        !self.isRejectedSignatureActive(host: host, sig: currentSig) {
                         self.performAuthenticatedWAPIRequestAsync(
-                            path: path, operation: operation, cookie: freshCookie, expectedHost: expectedHost, cancellation: cancellation
+                            path: path, operation: operation, cookie: freshCookie, expectedHost: expectedHost, tenant: tenant,
+                            cancellation: cancellation
                         ) { [weak self] retryData, retryCode, retrySucceed in
                             guard cancellation?.isCancelled != true else {
                                 completion(nil, false)
@@ -1971,11 +2064,12 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         operation: WAPIOperation,
         cookie: SessionCookie,
         expectedHost: String?,
+        tenant: Tenant,
         cancellation: WAPIRequestCancellation?,
         completion: @escaping @Sendable (_ data: Data?, _ statusCode: Int, _ didSucceed: Bool) -> Void
     ) {
         let host = cookie.host
-        guard cancellation?.isCancelled != true, let url = URL(string: "https://\(host)\(path)") else {
+        guard cancellation?.isCancelled != true, observeTenant() == tenant, let url = URL(string: "https://\(host)\(path)") else {
             completion(nil, 0, false)
             return
         }
@@ -2026,7 +2120,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 if nsErr.domain == NSURLErrorDomain, nsErr.code == NSURLErrorNotConnectedToInternet, let self {
                     self.enrichQueue.async { [weak self] in
                         // An older request can finish after successful socket reauthorization.
-                        guard let self, self.recoveryGeneration == recoveryAtStart,
+                        guard let self, self.currentTenant() == tenant,
+                              self.recoveryGeneration == recoveryAtStart,
                               cancellation?.isCancelled != true else { return }
                         self.detailOfflineUntil = self.clock.now().addingTimeInterval(60)
                     }

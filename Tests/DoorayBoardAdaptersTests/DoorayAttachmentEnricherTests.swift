@@ -1460,6 +1460,59 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
+    @Test("A cached channel-log page honors a subsequent smaller limit")
+    func cachedChannelLogsHonorSmallerLimit() async throws {
+        try await withTempDirectoryAsync { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('.dooray.com', 'SESSION', 'test', 100, 100);")
+            }
+            let host = "smaller-log-limit.dooray.com"
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            let requests = LockedArray<Int>()
+            StubURLProtocol.register(host: host) { request in
+                let url = request.url!
+                let limit = url.query.flatMap { Int($0.dropFirst("limit=".count)) } ?? 0
+                requests.append(limit)
+                let logs = (1...10).suffix(limit).map { seq -> [String: Any] in
+                    ["seq": seq, "sentAt": 1_800_000_000_000, "text": "Reply \(seq)"]
+                }
+                let payload = ["result": ["content": ["hasPrev": limit < 10, "logs": logs]]]
+                let data = try! JSONSerialization.data(withJSONObject: payload)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
+            }
+            defer { session.invalidateAndCancel(); StubURLProtocol.unregister(host: host) }
+            let clock = FakeClock()
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host),
+                session: session, clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+            )
+            func fetch(_ limit: Int, bypass: Bool) async -> DoorayChannelLogsPage? {
+                await withCheckedContinuation { continuation in
+                    enricher.fetchRecentChannelLogs(channelId: "1", limit: limit, bypassLogCache: bypass) {
+                        continuation.resume(returning: $0)
+                    }
+                }
+            }
+
+            let original = try #require(await fetch(10, bypass: false))
+            try #require(original.entries.map(\.seq) == Array(1...10))
+            #expect(await fetch(10, bypass: false) == original)
+            #expect(requests.elements == [10])
+            let cached = try #require(await fetch(5, bypass: false))
+            let uncached = try #require(await fetch(5, bypass: true))
+            let uncachedSequences = uncached.entries.map(\.seq)
+            #expect(requests.elements.last == 5)
+            #expect(uncachedSequences == Array(6...10))
+            #expect(cached.entries.map(\.seq) == uncachedSequences)
+            #expect(!original.hasPrev)
+            #expect(cached.hasPrev)
+        }
+    }
+
     @Test("Channel logs expire while idle, cap retained bytes, and still deliver oversized pages")
     func boundedChannelLogs() async throws {
         try await withTempDirectoryAsync { dir in
@@ -1625,10 +1678,12 @@ struct DoorayAttachmentEnricherTests {
         struct Response: @unchecked Sendable {
             let transport: DeferredWAPIResponse
 
-            func send(_ body: String) {
+            func send(_ body: String) { send(Data(body.utf8)) }
+
+            func send(_ data: Data) {
                 let response = HTTPURLResponse(url: transport.request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
                 transport.client?.urlProtocol(transport, didReceive: response, cacheStoragePolicy: .notAllowed)
-                transport.client?.urlProtocol(transport, didLoad: Data(body.utf8))
+                transport.client?.urlProtocol(transport, didLoad: data)
                 transport.client?.urlProtocolDidFinishLoading(transport)
             }
 
@@ -1639,18 +1694,25 @@ struct DoorayAttachmentEnricherTests {
 
         static let enrichmentHost = "delayed-enrichment.dooray.com"
         static let offlineHost = "offline-details.dooray.com"
+        static let formerTenantHost = "former-detail-tenant.example.invalid"
         static let enrichment = AsyncStream<Response>.makeStream()
         static let offline = AsyncStream<Response>.makeStream()
+        static let formerTenant = AsyncStream<Response>.makeStream()
 
         override class func canInit(with request: URLRequest) -> Bool {
-            request.url?.host == enrichmentHost || (request.url?.host == offlineHost && request.url?.lastPathComponent == "30")
+            request.url?.host == enrichmentHost || request.url?.host == formerTenantHost
+                || (request.url?.host == offlineHost && request.url?.lastPathComponent == "30")
         }
 
         override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
         override func startLoading() {
-            let pending = request.url?.host == Self.enrichmentHost ? Self.enrichment : Self.offline
-            pending.continuation.yield(Response(transport: self))
+            let response = Response(transport: self)
+            switch request.url?.host {
+            case Self.enrichmentHost: Self.enrichment.continuation.yield(response)
+            case Self.formerTenantHost: Self.formerTenant.continuation.yield(response)
+            default: Self.offline.continuation.yield(response)
+            }
         }
 
         override func stopLoading() {}
@@ -2118,6 +2180,122 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
+    @Test("Late responses cannot slow a new tenant or expose a removed tenant's results", .timeLimit(.minutes(1)))
+    func lateOfflineThreadDetailDoesNotBackOffNewTenant() async throws {
+        try await withTempDirectoryAsync { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            let statusFile = dir.appendingPathComponent("config.json")
+            let formerHost = DeferredWAPIResponse.formerTenantHost
+            let currentHost = "current-detail-tenant.example.invalid"
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('\(formerHost)', 'SESSION', 'fixture-a', 100, 100);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('\(currentHost)', 'SESSION', 'fixture-b', 100, 100);")
+            }
+            func selectTenant(_ host: String) throws {
+                try #"{"tenantDomains":[{"domain":"\#(host)"}]}"#
+                    .write(to: statusFile, atomically: true, encoding: .utf8)
+            }
+
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [DeferredWAPIResponse.self, StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            let requests = LockedArray<String>()
+            StubURLProtocol.register(host: currentHost) { request in
+                let url = try #require(request.url)
+                let channelId = url.lastPathComponent
+                requests.append(channelId)
+                let payload = Data(#"{"result":{"content":{"type":"thread","channelId":"\#(channelId)","parentChannelId":"90"}}}"#.utf8)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, payload)
+            }
+            defer {
+                session.invalidateAndCancel()
+                StubURLProtocol.unregister(host: currentHost)
+            }
+            let clock = FakeClock()
+            let resolver = DoorayDeepLinkResolver(configPath: statusFile.path)
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: resolver,
+                session: session, clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+            )
+            func fetch(_ id: String) async -> String? {
+                await withCheckedContinuation { continuation in
+                    enricher.fetchThreadChannels(channelIds: [id]) { snapshot in
+                        continuation.resume(returning: snapshot?.threads.first?.channelId)
+                    }
+                }
+            }
+
+            try selectTenant(formerHost)
+            let (results, completed) = AsyncStream<DoorayThreadChannelsSnapshot?>.makeStream()
+            enricher.fetchThreadChannels(channelIds: ["31"]) { completed.yield($0); completed.finish() }
+            var pending = DeferredWAPIResponse.formerTenant.stream.makeAsyncIterator()
+            let late = try #require(await pending.next())
+            try #require(late.transport.request.url?.lastPathComponent == "31")
+
+            try selectTenant(currentHost)
+            let (replacements, replacement) = AsyncStream<DoorayThreadChannelsSnapshot?>.makeStream()
+            enricher.fetchThreadChannels(channelIds: ["31"]) { replacement.yield($0); replacement.finish() }
+            _ = enricher.attemptedCountForTesting
+            late.fail(.notConnectedToInternet)
+            var newResult = replacements.makeAsyncIterator()
+            #expect(await newResult.next()?.flatMap { $0.threads.first?.channelId } == "31")
+            var oldResult = results.makeAsyncIterator()
+            let failed = try #require(await oldResult.next())
+            #expect(failed == nil)
+
+            let immediate = await fetch("33")
+            #expect(immediate == "33")
+            #expect(requests.elements == ["31", "33"])
+
+            clock.advance(by: 61)
+            #expect(await fetch("34") == "34")
+            #expect(requests.elements.last == "34")
+
+            // Old responses are still obsolete until observed by a completion, even if no request
+            // has been made with the new configuration.
+            try selectTenant(formerHost)
+            let (details, detail) = AsyncStream<DoorayThreadChannelsSnapshot?>.makeStream()
+            let (pages, page) = AsyncStream<DoorayChannelLogsPage?>.makeStream()
+            let (names, name) = AsyncStream<[String: String]>.makeStream()
+            let (previews, preview) = AsyncStream<NotificationAttachment?>.makeStream()
+            enricher.fetchThreadChannels(channelIds: ["31"]) { detail.yield($0); detail.finish() }
+            let oldDetail = try #require(await pending.next())
+            enricher.fetchRecentChannelLogs(channelId: "31", limit: 5) { page.yield($0); page.finish() }
+            let oldPage = try #require(await pending.next())
+            enricher.resolveMemberNames(memberIds: ["31"]) { name.yield($0); name.finish() }
+            let oldNames = try #require(await pending.next())
+            let notification = NotificationClassifier.makeNotification(
+                recId: 1, title: "Synthetic", subtitle: nil, body: "스티커를 전송했습니다.",
+                deliveredDate: clock.now(), isTest: false, channelId: "31", rule: MentionRule()
+            )
+            enricher.enrich(notification: notification, channelId: "31") { _, result in
+                preview.yield(result); preview.finish()
+            }
+            let mediaLogs = try #require(await pending.next())
+            let sentAt = Int64(clock.now().timeIntervalSince1970 * 1000)
+            mediaLogs.send(#"{"result":{"content":{"logs":[{"seq":1,"type":5,"sentAt":\#(sentAt),"text":"{\"stickerPackId\":16,\"stickerId\":\"01\"}"}]}}}"#)
+            let media = try #require(await pending.next())
+            try #require(media.transport.request.url?.path == "/messenger/v1/api/stickers/16/01")
+
+            try #"{"tenantDomains":[]}"#.write(to: statusFile, atomically: true, encoding: .utf8)
+            try #require(resolver.apiHost == nil)
+            oldDetail.send(#"{"result":{"content":{"type":"thread","channelId":"31","parentChannelId":"90"}}}"#)
+            oldPage.send(#"{"result":{"content":{"logs":[{"seq":1,"sentAt":1800000000000,"text":"Previous"}]}}}"#)
+            oldNames.send(#"{"result":{"contents":[{"id":"31","name":"Previous"}]}}"#)
+            media.send(try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAEAAAABAAQAAAACCEkxzAAAAEklEQVR4nGP4DwUMo4xRBukMAOPT/hD4qL4fAAAAAElFTkSuQmCC")))
+
+            var detailResults = details.makeAsyncIterator()
+            var pageResults = pages.makeAsyncIterator()
+            var nameResults = names.makeAsyncIterator()
+            var previewResults = previews.makeAsyncIterator()
+            #expect(try #require(await detailResults.next()) == nil)
+            #expect(try #require(await pageResults.next()) == nil)
+            #expect(await nameResults.next() == [:])
+            #expect(try #require(await previewResults.next()) == nil)
+        }
+    }
+
     @Test("Thread details cap active requests and complete pending batches on deinit")
     func threadDetailsBoundedAndCompleteOnDeinit() async throws {
         try await withTempDirectoryAsync { dir in
@@ -2154,6 +2332,247 @@ struct DoorayAttachmentEnricherTests {
             #expect(scheduler.pendingCount == 4)
             enricher = nil
             #expect(snapshots.elements == [nil])
+        }
+    }
+
+    private func withHeldFirstWAPIResponse(
+        path: String,
+        responseBody: @escaping @Sendable (Int) -> String,
+        run: (DoorayAttachmentEnricher, AsyncStream<Void>, DispatchSemaphore, LockedBox<[String]>) async throws -> Void
+    ) async throws {
+        try await withTempDirectoryAsync { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('.dooray.com', 'SESSION', 'test', 100, 100);")
+            }
+            let host = "held-\(UUID().uuidString.lowercased()).dooray.com"
+            let (started, start) = AsyncStream<Void>.makeStream()
+            let release = DispatchSemaphore(value: 0)
+            let requests = LockedBox<[String]>([])
+            StubURLProtocol.register(host: host) { request in
+                let url = try #require(request.url)
+                let pathAndQuery = url.path + (url.query.map { "?\($0)" } ?? "")
+                let number = requests.withLock {
+                    $0.append(pathAndQuery)
+                    return $0.count
+                }
+                #expect(pathAndQuery == path)
+                if number == 1 {
+                    start.yield(())
+                    start.finish()
+                    guard release.wait(timeout: .now() + 4) == .success else {
+                        Issue.record("The test did not release the first WAPI response")
+                        throw URLError(.timedOut)
+                    }
+                }
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data(responseBody(number).utf8))
+            }
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            defer {
+                release.signal()
+                session.invalidateAndCancel()
+                StubURLProtocol.unregister(host: host)
+            }
+            let clock = FakeClock()
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host),
+                session: session, clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+            )
+            try await run(enricher, started, release, requests)
+        }
+    }
+
+    @Test("Member lookups only coalesce within the same purge generation",
+          .timeLimit(.minutes(1)), arguments: [Bool?.none, .some(false), .some(true)])
+    func memberLookupAcrossPurge(critical: Bool?) async throws {
+        let path = "/v2/wapi/members?ids=901"
+        try await withHeldFirstWAPIResponse(path: path, responseBody: { number in
+            #"{"result":{"contents":[{"id":"901","name":"\#(number == 1 ? "Original" : "Fresh")"}]}}"#
+        }) { enricher, started, release, requests in
+            func lookup() -> AsyncStream<[String: String]> {
+                let (results, result) = AsyncStream<[String: String]>.makeStream()
+                enricher.resolveMemberNames(memberIds: ["901"]) {
+                    result.yield($0)
+                    result.finish()
+                }
+                return results
+            }
+            var original = lookup().makeAsyncIterator()
+            var transport = started.makeAsyncIterator()
+            try #require(await transport.next() != nil)
+
+            if let critical { enricher.purgeCachesOnMemoryPressure(critical: critical) }
+            var concurrent = lookup().makeAsyncIterator()
+            _ = enricher.attemptedCountForTesting
+            release.signal()
+
+            let expected = ["901": critical == nil ? "Original" : "Fresh"]
+            let concurrentNames = await concurrent.next()
+            let expectedRequests = critical == nil ? [path] : [path, path]
+            #expect(concurrentNames == expected)
+            #expect(requests.value == expectedRequests)
+            if critical == nil {
+                #expect(await original.next() == expected)
+            } else {
+                // Completion of the old lookup must not supply the fresh caller's result.
+                _ = await original.next()
+            }
+
+            var subsequent = lookup().makeAsyncIterator()
+            #expect(await subsequent.next() == expected)
+            #expect(requests.value == expectedRequests)
+        }
+    }
+
+    @Test("Cache purge leaves uncached thread-detail replies deliverable",
+          .timeLimit(.minutes(1)), arguments: [false, true])
+    func threadDetailsAcrossCachePurge(critical: Bool) async throws {
+        let path = "/messenger/v1/api/channel/25"
+        try await withHeldFirstWAPIResponse(path: path, responseBody: { number in
+            #"{"result":{"content":{"type":"thread","channelId":"25","parentChannelId":"\#(number == 1 ? "90" : "91")"}}}"#
+        }) { enricher, started, release, requests in
+            func fetchParent() -> AsyncStream<String?> {
+                let (results, result) = AsyncStream<String?>.makeStream()
+                enricher.fetchThreadChannels(channelIds: ["25"]) {
+                    result.yield($0?.threads.first?.parentChannelId)
+                    result.finish()
+                }
+                return results
+            }
+            var original = fetchParent().makeAsyncIterator()
+            var transport = started.makeAsyncIterator()
+            try #require(await transport.next() != nil)
+
+            enricher.purgeCachesOnMemoryPressure(critical: critical)
+            var concurrent = fetchParent().makeAsyncIterator()
+            _ = enricher.attemptedCountForTesting
+            release.signal()
+
+            #expect(await original.next().flatMap { $0 } == "90")
+            #expect(await concurrent.next().flatMap { $0 } == "90")
+            #expect(requests.value == [path])
+
+            var subsequent = fetchParent().makeAsyncIterator()
+            #expect(await subsequent.next().flatMap { $0 } == "91")
+            #expect(requests.value == [path, path])
+        }
+    }
+
+    @Test("Switching API hosts isolates cached member names and channel logs with the same ID")
+    func sameIDsAcrossTenantHosts() async throws {
+        try await withTempDirectoryAsync { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            let configFile = dir.appendingPathComponent("config.json")
+            let suffix = UUID().uuidString.lowercased()
+            let hostA = "a-\(suffix).example.invalid"
+            let hostB = "b-\(suffix).example.invalid"
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                for host in [hostA, hostB] {
+                    execSQLite(db, "INSERT INTO cookies VALUES ('\(host)', 'SESSION', 'fixture', 100, 100);")
+                }
+            }
+            func selectHost(_ host: String) throws {
+                try #"{"tenantDomains":[{"domain":"\#(host)"}]}"#
+                    .write(to: configFile, atomically: true, encoding: .utf8)
+            }
+            let requests = LockedArray<String>()
+            for (host, label) in [(hostA, "Alpha"), (hostB, "Beta")] {
+                StubURLProtocol.register(host: host) { request in
+                    let url = try #require(request.url)
+                    let payload: String
+                    switch url.path {
+                    case "/v2/wapi/members":
+                        let query = try #require(url.query)
+                        requests.append("\(label) \(query)")
+                        let id = String(query.dropFirst("ids=".count))
+                        payload = #"{"result":{"contents":[{"id":"\#(id)","name":"\#(label) member"}]}}"#
+                    case "/messenger/v1/api/channel/901/logs", "/messenger/v1/api/channel/902/logs":
+                        requests.append("\(label) \(url.deletingLastPathComponent().lastPathComponent)")
+                        payload = #"{"result":{"content":{"logs":[{"seq":3,"sentAt":1800000000000,"text":"\#(label) message"}]}}}"#
+                    case "/messenger/v1/api/channel/903/logs":
+                        payload = #"{"result":{"content":{"logs":[{"seq":3,"sentAt":1800000000000,"text":"Synthetic body","attachments":[{"title":"\#(label) attachment"}]}]}}}"#
+                    default:
+                        throw URLError(.unsupportedURL)
+                    }
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                            Data(payload.utf8))
+                }
+            }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: configuration)
+            defer {
+                session.invalidateAndCancel()
+                StubURLProtocol.unregister(host: hostA)
+                StubURLProtocol.unregister(host: hostB)
+            }
+            let resolver = DoorayDeepLinkResolver(configPath: configFile.path)
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: resolver, session: session,
+                clock: clock, scheduler: scheduler, callbackQueue: nil
+            )
+            func member(_ id: String) async -> String? {
+                await withCheckedContinuation { continuation in
+                    enricher.resolveMemberNames(memberIds: [id]) { continuation.resume(returning: $0[id]) }
+                }
+            }
+            func message(_ id: String) async -> String? {
+                await withCheckedContinuation { continuation in
+                    enricher.fetchRecentChannelLogs(channelId: id, limit: 5, bypassLogCache: false) {
+                        continuation.resume(returning: $0?.entries.first?.text)
+                    }
+                }
+            }
+
+            func attachment(_ recId: Int64) async -> String? {
+                let notification = NotificationClassifier.makeNotification(
+                    recId: recId, title: "Synthetic", subtitle: nil, body: "Synthetic body",
+                    deliveredDate: Date(timeIntervalSince1970: 1_800_000_000),
+                    isTest: false, channelId: "903", rule: MentionRule()
+                )
+                return await withCheckedContinuation { continuation in
+                    enricher.enrich(notification: notification, channelId: "903") { _, result in
+                        continuation.resume(returning: result?.title)
+                    }
+                    // The page callback runs after the enrichment waiter has decided whether to retry.
+                    enricher.fetchRecentChannelLogs(channelId: "903", limit: 10) { _ in
+                        scheduler.advance(by: 1)
+                    }
+                }
+            }
+
+            try selectHost(hostA)
+            try #require(resolver.apiHost == hostA)
+            try #require(await member("901") == "Alpha member")
+            try #require(await message("901") == "Alpha message")
+            try #require(await attachment(1) == "Alpha attachment")
+            #expect(await member("901") == "Alpha member")
+            #expect(await message("901") == "Alpha message")
+            #expect(requests.elements == ["Alpha ids=901", "Alpha 901"])
+
+            try selectHost(hostB)
+            try #require(resolver.apiHost == hostB)
+            let reusedMember = await member("901")
+            let reusedMessage = await message("901")
+            #expect(reusedMember == "Beta member")
+            #expect(reusedMessage == "Beta message")
+            #expect(await member("902") == "Beta member")
+            #expect(await message("902") == "Beta message")
+            #expect(await attachment(2) == "Beta attachment")
+            #expect(requests.elements == ["Alpha ids=901", "Alpha 901", "Beta ids=901", "Beta 901",
+                                          "Beta ids=902", "Beta 902"])
+
+            try #"{"tenantDomains":[]}"#.write(to: configFile, atomically: true, encoding: .utf8)
+            try #require(resolver.apiHost == nil)
+            #expect(await member("901") == nil)
+            #expect(await message("901") == nil)
         }
     }
 
