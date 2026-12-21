@@ -1,5 +1,4 @@
 import Darwin
-import Foundation
 
 public enum LockAcquireResult: Equatable, Sendable {
     case acquired
@@ -32,7 +31,7 @@ public final class SingleInstanceLock {
             return .failed(errno)
         }
         var st = stat()
-        if fstat(fd, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG || st.st_uid != getuid() {
+        if fstat(fd, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG || st.st_uid != getuid() || st.st_nlink != 1 {
             close(fd)
             return .failed(EPERM)
         }
@@ -46,9 +45,6 @@ public final class SingleInstanceLock {
             return .failed(err)
         }
         lockFD = fd
-        let pidStr = "\(getpid())\n"
-        ftruncate(fd, 0)
-        _ = pidStr.withCString { write(fd, $0, strlen($0)) }
         return .acquired
     }
 

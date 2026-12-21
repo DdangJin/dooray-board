@@ -447,7 +447,7 @@ struct CLIAndLockIntegrationTests {
         }
     }
 
-    @Test("SingleInstanceLock reports contention, reopens after release, and rejects invalid paths")
+    @Test("SingleInstanceLock reports contention, reopens after release, and rejects unsafe paths without modifying their targets")
     func posixSingleInstanceLockInvariants() throws {
         try withTempDirectory { dir in
             let main = dir.appendingPathComponent("main.swift")
@@ -479,6 +479,21 @@ struct CLIAndLockIntegrationTests {
                 check(symlink(lockPath, symlinkPath) == 0, "symlink fixture")
                 check(SingleInstanceLock(lockPath: symlinkPath).acquire() == .failed(ELOOP), "symlink rejection")
                 check(SingleInstanceLock(lockPath: lockPath + "/child").acquire() == .failed(ENOTDIR), "invalid path")
+
+                let originalFile = URL(fileURLWithPath: lockPath + ".unrelated")
+                let originalContents = Data("unrelated fixture contents".utf8)
+                try originalContents.write(to: originalFile)
+                check(chmod(originalFile.path, 0o640) == 0, "unrelated file permissions fixture")
+                let linkedLockPath = lockPath + ".linked"
+                check(link(originalFile.path, linkedLockPath) == 0, "hard link fixture")
+
+                let linkedLockResult = SingleInstanceLock(lockPath: linkedLockPath).acquire()
+                try check(Data(contentsOf: originalFile) == originalContents, "hard link target contents changed")
+                try check(
+                    FileManager.default.attributesOfItem(atPath: originalFile.path)[.posixPermissions] as? Int == 0o640,
+                    "hard link target permissions changed"
+                )
+                check(linkedLockResult == .failed(EPERM), "hard link rejection")
                 """.write(to: main, atomically: true, encoding: .utf8)
 
             let compile = Process()
