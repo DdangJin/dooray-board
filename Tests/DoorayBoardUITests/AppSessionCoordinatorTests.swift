@@ -1748,6 +1748,49 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    func testEnablingFocusSyncQueuesDeliveryAheadOfWatcherCallback() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let assertions = directory.appendingPathComponent("Assertions.json")
+        try Data(#"{"data":[{"storeAssertionRecords":[{}]}]}"#.utf8).write(to: assertions)
+
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0),
+                            makeFocusWatcher: { clock in
+            FocusModeWatcher(dndDirPath: directory.path, assertionsPath: assertions.path,
+                             clock: clock, scheduler: InlineScheduler())
+        })
+        defer {
+            h.coordinator.focusWatcher.stop()
+            h.overlay.stop()
+        }
+        h.coordinator.initializeFocusState()
+        let deliver = try XCTUnwrap(h.watcher.onEvent)
+        let reportFocus = try XCTUnwrap(h.coordinator.focusWatcher.onFocusStateChanged)
+        let toggleFocusSync = h.coordinator.buildSettingsWindowCallbacks().onToggleFocusSync
+        let queued = bannerNote(1, "Queued before enabling sync", room: "101")
+        let optedOut = bannerNote(2, "Delivered after disabling sync", room: "102")
+
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                // An older inactive observation may precede the fresh active callback.
+                reportFocus(false)
+                deliver(.notifications([queued]))
+                XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty)
+                XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 1)
+
+                toggleFocusSync()
+                // A late active notification cannot re-enable an opted-out pause.
+                reportFocus(true)
+                deliver(.notifications([optedOut]))
+                XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), [optedOut.id])
+                XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 1)
+                continuation.resume()
+            }
+            toggleFocusSync()
+        }
+    }
+
     func testClockJumpPastTimedFocusExpiryResumesBannerDelivery() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)

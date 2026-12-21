@@ -935,9 +935,8 @@ public final class AppSessionCoordinator {
             }
         }
         focusWatcher.setSyncEnabled(updated.syncWithMacOSFocus)
-        if updated.syncWithMacOSFocus {
-            focusWatcher.checkNow()
-        }
+        // Deliveries can already be queued ahead of the watcher's callback.
+        refreshSyncedFocusState()
         handlePauseStateTransition()
         logger?.log("app", "focusSyncChanged", fields: ["enabled": .bool(updated.syncWithMacOSFocus)])
     }
