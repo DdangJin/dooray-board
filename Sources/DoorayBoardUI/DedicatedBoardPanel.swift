@@ -1214,17 +1214,16 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         headerView.onResetFilterToAll = { [weak self] in self?.onResetFilterToAll?() }
         headerView.onCycleFilterMode = { [weak self] in self?.onCycleFilterMode?() }
         headerView.onUndoDismissed = { [weak self] in self?.onUndoDismissed?() }
-        headerView.onClearAll = { [weak self] in
-            guard let self, !self.snapshot.cards.isEmpty else { return }
-            let unpinnedCount = self.snapshot.cards.count(where: { !$0.isPinned })
-            let toastMsg: String
-            if unpinnedCount > 0 && unpinnedCount < self.snapshot.cards.count {
-                toastMsg = "고정 제외 \(unpinnedCount)개 대화방을 확인 처리했습니다"
-            } else {
-                toastMsg = "대화방 \(self.snapshot.cards.count)개를 확인 처리했습니다"
-            }
+        headerView.onClearAll = { [weak self] includePinned in
+            guard let self else { return }
+            let cards = self.snapshot.cards
+            let count = includePinned ? cards.count : cards.count(where: { !$0.isPinned })
+            guard count > 0 else { return }
+            let toastMsg = count < cards.count
+                ? "고정 제외 \(count)개 대화방을 확인 처리했습니다"
+                : "대화방 \(count)개를 확인 처리했습니다"
             self.showUndoToast(message: toastMsg)
-            self.onClearAll?(unpinnedCount == 0)
+            self.onClearAll?(includePinned)
         }
         headerView.onJumpToHighPriority = { [weak self] in
             self?.jumpToFirstHighPriorityCard()

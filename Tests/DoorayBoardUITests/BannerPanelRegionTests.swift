@@ -267,6 +267,87 @@ final class BannerPanelRegionTests: XCTestCase {
         XCTAssertEqual(opened, 1)
     }
 
+    func testTrackpadSwipeStartingOnScrollbarDoesNotDismissBanner() throws {
+        let (panel, root, card, _) = try makePanel(scale: 100, withSummary: false, media: .none)
+        defer { panel.close() }
+        panel.setExpanded(true, maxHeight: 220)
+        root.layoutSubtreeIfNeeded()
+        let list = try XCTUnwrap(card.messageList)
+        XCTAssertGreaterThan(list.contentHeight, list.contentView.bounds.height)
+        list.scrollerStyle = .legacy
+        list.autohidesScrollers = false
+        list.tile()
+        let scroller = try XCTUnwrap(list.verticalScroller)
+        let scrollbarPoint = rect(of: scroller, in: card).center
+        let viewportPoint = rect(of: list.contentView, in: card).center
+        let scrollbarHit = try XCTUnwrap(hit(at: scrollbarPoint, through: root, card: card))
+        XCTAssertTrue(scrollbarHit === scroller || scrollbarHit.isDescendant(of: scroller))
+
+        var dismissed = 0
+        panel.onDismissRequested = { _ in dismissed += 1 }
+        func swipe(at point: NSPoint, responder: NSView) throws {
+            let windowPoint = card.convert(point, to: nil)
+            // These events are never posted. A windowless event reports a screen point,
+            // so encode the desired window-local numbers in Quartz screen coordinates.
+            let screenHeight = CGDisplayBounds(CGMainDisplayID()).height
+            for (phase, delta, expected): (CGScrollPhase, Int32, NSEvent.Phase) in [
+                (.began, 0, .began), (.changed, -80, .changed), (.ended, 0, .ended)
+            ] {
+                let raw = try XCTUnwrap(CGEvent(
+                    scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+                    wheel1: 0, wheel2: delta, wheel3: 0
+                ))
+                raw.location = CGPoint(x: windowPoint.x, y: screenHeight - windowPoint.y)
+                raw.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase.rawValue))
+                let event = try XCTUnwrap(NSEvent(cgEvent: raw))
+                XCTAssertEqual(event.phase, expected)
+                XCTAssertEqual(event.scrollingDeltaX, CGFloat(delta))
+                XCTAssertEqual(event.locationInWindow.x, windowPoint.x, accuracy: 1)
+                XCTAssertEqual(event.locationInWindow.y, windowPoint.y, accuracy: 1)
+                responder.scrollWheel(with: event)
+            }
+        }
+
+        try MessageCopyMenuTests.withSilentHaptics {
+            try swipe(at: viewportPoint, responder: list)
+            XCTAssertEqual(dismissed, 1, "Horizontal gestures in the message viewport still dismiss")
+            dismissed = 0
+            try swipe(at: scrollbarPoint, responder: scrollbarHit)
+            XCTAssertEqual(dismissed, 0, "A gesture beginning on the native scrollbar must not dismiss")
+        }
+    }
+
+    func testTrackpadSwipeFromNativeCloseButtonDoesNotDismissBanner() throws {
+        let (panel, root, card, _) = try makePanel(scale: 100, withSummary: false, media: .photo)
+        defer { panel.close() }
+        var dismissed = 0
+        panel.onDismissRequested = { _ in dismissed += 1 }
+        let close = try XCTUnwrap(card.actionButtons.first { $0.toolTip?.hasPrefix("배너 닫기") == true })
+        let start = rect(of: close, in: card).center
+        let nativeHit = try XCTUnwrap(hit(at: start, through: root, card: card))
+        XCTAssertTrue(nativeHit === close || nativeHit.isDescendant(of: close))
+
+        let surface = NSPoint(x: card.bounds.midX, y: start.y)
+        XCTAssertTrue(hit(at: surface, through: root, card: card) === card)
+        func swipe(from point: NSPoint, finishingAt end: NSPoint) throws {
+            let startEvent = try mouse(.leftMouseDown, at: point, card: card)
+            let endEvent = try mouse(.leftMouseUp, at: end, card: card)
+            card.trackSwipe(phase: .began, dx: 0, dy: 0, event: startEvent)
+            card.trackSwipe(phase: .changed, dx: -64, dy: 0, event: endEvent)
+            card.trackSwipe(phase: .ended, dx: 0, dy: 0, event: endEvent)
+        }
+
+        try MessageCopyMenuTests.withSilentHaptics {
+            try swipe(from: surface, finishingAt: start)
+            XCTAssertEqual(dismissed, 1, "A card-owned gesture may pass over a control")
+            try swipe(from: start, finishingAt: surface)
+            XCTAssertEqual(dismissed, 1, "A native control does not start a card gesture")
+        }
+        let beforePress = dismissed
+        XCTAssertTrue(close.accessibilityPerformPress())
+        XCTAssertEqual(dismissed - beforePress, 1, "The native close action remains available")
+    }
+
     private func makePanel(scale: Int, withSummary: Bool, media: Media) throws -> (BannerPanel, NSView, BannerCardView, URL) {
         func message(_ index: Int, body: String) -> DoorayNotification {
             DoorayNotification(recId: Int64(index), title: "Example room", subtitle: nil, body: body,

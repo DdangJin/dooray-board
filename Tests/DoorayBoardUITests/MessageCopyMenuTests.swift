@@ -51,11 +51,14 @@ final class MessageCopyMenuTests: XCTestCase {
 
     private static func withPasteboardDouble(_ test: (PasteboardDouble) throws -> Void) throws {
         let pasteboard = PasteboardDouble()
-        try substituteClassGetter(on: NSPasteboard.self, selector: "generalPasteboard", returning: pasteboard) {
-            try substituteClassGetter(on: NSHapticFeedbackManager.self, selector: "defaultPerformer", returning: SilentHapticFeedback()) {
-                try test(pasteboard)
-            }
+        try Self.substituteClassGetter(on: NSPasteboard.self, selector: "generalPasteboard", returning: pasteboard) {
+            try Self.withSilentHaptics { try test(pasteboard) }
         }
+    }
+
+    static func withSilentHaptics(_ test: () throws -> Void) throws {
+        try substituteClassGetter(on: NSHapticFeedbackManager.self, selector: "defaultPerformer",
+                                  returning: SilentHapticFeedback(), test)
     }
 
     private static func substituteClassGetter(on type: AnyClass, selector: String, returning value: AnyObject,

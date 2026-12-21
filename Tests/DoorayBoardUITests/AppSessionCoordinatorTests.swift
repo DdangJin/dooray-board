@@ -1514,6 +1514,76 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.engine.snapshot.dismissedHistory.map(\.id), [cardID])
     }
 
+    func testHeldHeaderClearDoesNotExpandToIncludePinsAfterReadSync() throws {
+        try exerciseHeaderClearAfterReadSync(pressBeforeReadSync: true)
+    }
+
+    func testFreshHeaderClearIncludesPinsAfterReadSync() throws {
+        try exerciseHeaderClearAfterReadSync(pressBeforeReadSync: false)
+    }
+
+    private func exerciseHeaderClearAfterReadSync(pressBeforeReadSync: Bool) throws {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+        let pinnedID = try showOnlyPinnedCard(in: h)
+        h.coordinator.handleWatcherEvent(.notifications([bannerNote(902, "Unread message", room: "9002")]))
+        XCTAssertEqual(h.engine.snapshot.cards.count, 2)
+        let board = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        let header = board.headerViewForTesting
+        board.contentView?.layoutSubtreeIfNeeded()
+
+        func findButton(in view: NSView, help: String) -> PillActionButton? {
+            if let button = view as? PillActionButton, button.accessibilityHelp() == help {
+                return button
+            }
+            for subview in view.subviews {
+                if let button = findButton(in: subview, help: help) { return button }
+            }
+            return nil
+        }
+
+        let excluding = try XCTUnwrap(findButton(in: header, help: "고정된 카드는 유지하고 나머지 알림만 지웁니다"))
+        XCTAssertFalse(excluding.isHidden)
+        XCTAssertTrue(excluding.isEnabled)
+        let heldPoint = excluding.convert(NSPoint(x: excluding.bounds.midX, y: excluding.bounds.midY), to: nil)
+
+        func mouse(_ type: NSEvent.EventType, at point: NSPoint) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(
+                with: type, location: point, modifierFlags: [], timestamp: 0,
+                windowNumber: board.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+            ))
+        }
+        if pressBeforeReadSync {
+            excluding.mouseDown(with: try mouse(.leftMouseDown, at: heldPoint))
+        }
+        h.coordinator.handleReadSyncEvent(.channelRead(
+            channelId: "9002", knownTitles: [], observedAt: h.clock.now().addingTimeInterval(903)
+        ))
+        XCTAssertEqual(h.engine.snapshot.cards.map(\.id), [pinnedID])
+        XCTAssertTrue(h.engine.snapshot.dismissedHistory.isEmpty)
+        XCTAssertEqual(board.cardViewsForTesting.count, 1)
+
+        board.contentView?.layoutSubtreeIfNeeded()
+        let including = try XCTUnwrap(findButton(in: header, help: "남아 있는 고정 카드까지 모두 지웁니다"))
+        XCTAssertFalse(including.isHidden)
+        XCTAssertTrue(including.isEnabled)
+        let releasePoint: NSPoint
+        if pressBeforeReadSync {
+            releasePoint = heldPoint
+            XCTAssertTrue(including.bounds.contains(including.convert(releasePoint, from: nil)),
+                          "Release must still be over the clear control")
+        } else {
+            releasePoint = including.convert(NSPoint(x: including.bounds.midX, y: including.bounds.midY), to: nil)
+            including.mouseDown(with: try mouse(.leftMouseDown, at: releasePoint))
+        }
+        (pressBeforeReadSync ? excluding : including).mouseUp(with: try mouse(.leftMouseUp, at: releasePoint))
+
+        XCTAssertEqual(h.engine.snapshot.cards.map(\.id), pressBeforeReadSync ? [pinnedID] : [])
+        XCTAssertEqual(h.engine.snapshot.dismissedHistory.map(\.id), pressBeforeReadSync ? [] : [pinnedID])
+        XCTAssertEqual(board.cardViewsForTesting.count, pressBeforeReadSync ? 1 : 0)
+    }
+
     func testReplayLatestFallsBackToWatcherAndUnhidesBoard() throws {
         let initial = SettingsSnapshot(
             displayMode: .dedicatedBoard,

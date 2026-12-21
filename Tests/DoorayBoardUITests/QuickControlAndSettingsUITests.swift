@@ -900,6 +900,47 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         XCTAssertEqual(cancelCalls, 2)
     }
 
+    func testQueuedEscapeCannotDismissAReopenedQuickControlPanel() async throws {
+        var registeredEscape: (@MainActor () -> Void)?
+        let panel = QuickControlPanel(
+            callbacks: QuickControlCallbacks(),
+            motionInputProvider: { AccessibilityMotionInput() },
+            registerEscapeDismiss: { handler in
+                registeredEscape = handler
+                return { registeredEscape = nil }
+            }
+        )
+        defer { panel.dismiss() }
+
+        let state = makeFontScaleState(percent: 100)
+        let anchor = NSRect(x: -4000, y: -4240, width: 48, height: 24)
+        let visibleFrame = NSRect(x: -5000, y: -5000, width: 1280, height: 775)
+        func showPanel() {
+            panel.show(anchoredTo: anchor, state: state, visibleFrameOverride: visibleFrame)
+        }
+
+        showPanel()
+        XCTAssertTrue(panel.isPanelVisibleForTesting)
+        let currentEscape = try XCTUnwrap(registeredEscape)
+        currentEscape()
+        XCTAssertFalse(panel.isPanelVisibleForTesting, "The active Escape callback must dismiss its panel")
+
+        showPanel()
+        let acceptedEscape = try XCTUnwrap(registeredEscape)
+        await withCheckedContinuation { (delivered: CheckedContinuation<Void, Never>) in
+            // Match the app's main-queue handoff after the hotkey has already been accepted.
+            DispatchQueue.main.async {
+                acceptedEscape()
+                delivered.resume()
+            }
+            panel.dismiss()
+            showPanel()
+            XCTAssertTrue(panel.isPanelVisibleForTesting, "Reopening must succeed before queued Escape delivery")
+        }
+
+        XCTAssertTrue(panel.isPanelVisibleForTesting, "An Escape accepted for the previous presentation must not dismiss its replacement")
+    }
+
     private func makeFontScaleState(percent: Int, displayMode: DisplayMode = .dedicatedBoard) -> QuickControlState {
         let display = DisplayDescriptor(
             displayId: 31,

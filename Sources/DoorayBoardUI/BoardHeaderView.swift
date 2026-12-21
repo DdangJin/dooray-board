@@ -37,6 +37,11 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     private var settingsButton: PillActionButton!
     private var undoButton: PillActionButton!
     private var clearAllButton: PillActionButton!
+    private var clearIncludesPinned = false {
+        didSet {
+            if clearIncludesPinned != oldValue { clearAllButton.cancelPress() }
+        }
+    }
 
     private var currentSnoozedSummaries: [SnoozedCard] = []
     private var currentWakeTimeNow: Date = Date()
@@ -72,7 +77,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     public var onResetFilterToAll: (() -> Void)?
     public var onCycleFilterMode: (() -> Void)?
     public var onUndoDismissed: (() -> Void)?
-    public var onClearAll: (() -> Void)?
+    public var onClearAll: ((Bool) -> Void)?
     public var onJumpToHighPriority: (() -> Void)?
     public var onWakeSnoozedCard: ((UUID) -> Void)?
     public var onWakeAllSnoozed: (() -> Void)?
@@ -286,7 +291,8 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             borderAlpha: 0.18,
             toolTip: "보드에 표시 중인 알림 모두 지우기",
             onTap: { [weak self] in
-                self?.onClearAll?()
+                guard let self else { return }
+                self.onClearAll?(self.clearIncludesPinned)
             }
         )
 
@@ -578,6 +584,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             clearAllButton.isHidden = false
             let hasPinned = cards.contains { $0.isPinned }
             let hasUnpinned = cards.contains { !$0.isPinned }
+            clearIncludesPinned = hasPinned && !hasUnpinned
             if hasPinned && hasUnpinned {
                 clearAllButton.setLeadingSymbol("checkmark.circle")
                 clearAllButton.setTitle(

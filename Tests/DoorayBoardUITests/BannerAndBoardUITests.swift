@@ -662,6 +662,46 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertEqual(coordinator.bannerReassertCountForTesting, 1)
     }
 
+    func testBoardCardDragInsideBodyDoesNotOpenRoom() throws {
+        let card = ChannelCard(
+            channelId: "501", title: "플랫폼팀",
+            messages: [DoorayNotification(
+                recId: 30, title: "플랫폼팀", subtitle: nil, body: "배포 확인 요청", sender: "김개발",
+                cleanBody: "배포 확인 요청", priority: .mention, deliveredDate: Date(),
+                isTest: true, channelId: "501"
+            )]
+        )
+        let panel = NonActivatingOverlayPanel(contentRect: NSRect(x: -5000, y: -5000, width: 520, height: 300))
+        defer { panel.close() }
+        var activations: [Bool] = []
+        let view = BoardCardView(
+            frame: NSRect(x: 0, y: 0, width: 520, height: 300), card: card, isHighlighted: true, scale: .large,
+            onActivate: { activations.append($0) }, onDismiss: {}, onMute: {}, onTogglePin: {},
+            onSnooze: { _ in }, onOpenAttachmentLink: { _ in }
+        )
+        panel.contentView = view
+        view.layoutSubtreeIfNeeded()
+        let start = NSPoint(x: 40, y: 150)
+        let end = NSPoint(x: 120, y: 150)
+        try performClick(on: view, in: panel, at: start)
+        try performClick(on: view, in: panel, at: end, optionPressed: true)
+        XCTAssertEqual(activations, [false, true], "both endpoints are ordinary room click targets")
+
+        for release in [end, start] {
+            activations.removeAll()
+            view.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, in: panel, at: start, from: view))
+            view.mouseDragged(with: try makeMouseEvent(type: .leftMouseDragged, in: panel, at: end, from: view))
+            view.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, in: panel, at: release, from: view))
+            XCTAssertEqual(activations, [], "A drag must not activate, even if it returns to the start")
+        }
+        activations.removeAll()
+        let nearby = NSPoint(x: start.x + 2, y: start.y + 2)
+        view.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, in: panel, at: start, from: view))
+        view.mouseDragged(with: try makeMouseEvent(type: .leftMouseDragged, in: panel, at: nearby, from: view))
+        view.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, in: panel, at: nearby, from: view))
+        XCTAssertEqual(activations, [false], "Small pointer jitter still counts as a click")
+    }
+
     // §2.2: BoardCardView action button bounds guard before onActivate + snooze options provider + attachment click
     func testBoardCardViewActionButtonsBlockOnActivateAndSnoozeProviderWorks() throws {
         var activatedOption: Bool?
@@ -1569,6 +1609,51 @@ final class BannerAndBoardUITests: XCTestCase {
 
         cardView.simulateSwipeForTesting(deltaX: 95, deltaY: 5)
         XCTAssertEqual(dismissedCount, 1)
+    }
+
+    func testBoardSwipeTracksInitialAndFinalMotionAndRejectsOrphans() throws {
+        let frame = NSRect(x: 0, y: 0, width: 460, height: 340)
+
+        let message = DoorayNotification(
+            recId: 1, title: "Swipe test", subtitle: nil, body: "Message",
+            sender: "Sender", cleanBody: "Message", priority: .group,
+            deliveredDate: Date(), isTest: true, channelId: "swipe-test"
+        )
+        let card = ChannelCard(channelId: "swipe-test", title: message.title, messages: [message])
+        var dismissals = 0
+        let view = BoardCardView(
+            frame: frame, card: card, isHighlighted: false, scale: .medium,
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            onActivate: { _ in XCTFail("A trackpad swipe must not activate the card") },
+            onDismiss: { dismissals += 1 },
+            onMute: {}, onTogglePin: {},
+            onSnooze: { _ in XCTFail("A rightward swipe must not snooze the card") },
+            onOpenAttachmentLink: { _ in }
+        )
+        func scroll(_ phase: CGScrollPhase, expecting expected: NSEvent.Phase, dx: Int32 = 0) throws -> NSEvent {
+            let raw = try XCTUnwrap(CGEvent(
+                scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: 0, wheel2: dx, wheel3: 0
+            ))
+            raw.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase.rawValue))
+            let event = try XCTUnwrap(NSEvent(cgEvent: raw))
+            XCTAssertEqual(event.phase, expected)
+            XCTAssertEqual(event.scrollingDeltaX, CGFloat(dx))
+            return event
+        }
+        try MessageCopyMenuTests.withSilentHaptics {
+            let deltas: [(Int32, Int32, Int32)] = [(0, 72, 0), (24, 48, 0), (0, 48, 24), (0, 0, 72)]
+            for (start, middle, end) in deltas {
+                let before = dismissals
+                view.scrollWheel(with: try scroll(.began, expecting: .began, dx: start))
+                if middle != 0 { view.scrollWheel(with: try scroll(.changed, expecting: .changed, dx: middle)) }
+                view.scrollWheel(with: try scroll(.ended, expecting: .ended, dx: end))
+                XCTAssertEqual(dismissals - before, 1, "Deltas in all phases count: \(start), \(middle), \(end)")
+            }
+            let before = dismissals
+            view.scrollWheel(with: try scroll(.changed, expecting: .changed, dx: 72))
+            view.scrollWheel(with: try scroll(.ended, expecting: .ended, dx: 72))
+            XCTAssertEqual(dismissals, before, "Phases without a matching begin do not dismiss")
+        }
     }
 
     func testBoardCardCancelledSwipeDoesNotHideNextSwipeHint() async throws {

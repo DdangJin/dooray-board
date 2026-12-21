@@ -66,12 +66,15 @@ public final class BoardCardView: AccessibleCardContainerView {
     private var swipeSnoozeLabel: NSTextField?
     private var clickableAttachmentBoxes: [ClickableAttachmentBox] = []
     private var accentStripeView: NSView?
-    private var swipeDeltaX: CGFloat = 0
-    private var swipeDeltaY: CGFloat = 0
-    private var swipeLockedHorizontal: Bool?
-    private var swipeThresholdHapticFired = false
+    private struct SwipeGesture {
+        var delta = NSPoint.zero
+        var isHorizontal: Bool?
+        var thresholdHapticFired = false
+    }
+
+    private var swipeGesture: SwipeGesture?
     private var swipeVisualGeneration: UInt64 = 0
-    private var isBodyPressed = false
+    private var bodyPressOrigin: NSPoint?
     private var currentDecayAlpha: CGFloat = 1.0
     private var lastIncreaseContrast = false
     private var lastReduceTransparency = false
@@ -1828,11 +1831,8 @@ public final class BoardCardView: AccessibleCardContainerView {
     override public func viewDidHide() {
         super.viewDidHide()
         isHovered = false
-        isBodyPressed = false
-        swipeDeltaX = 0
-        swipeDeltaY = 0
-        swipeLockedHorizontal = nil
-        swipeThresholdHapticFired = false
+        bodyPressOrigin = nil
+        swipeGesture = nil
         applySwipeVisualOffset(0, animated: false)
     }
 
@@ -1923,107 +1923,94 @@ public final class BoardCardView: AccessibleCardContainerView {
     override public func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         guard bounds.contains(pt), !isInteractiveSubviewPoint(pt) else { return }
-        isBodyPressed = true
+        bodyPressOrigin = event.locationInWindow
         if !MotionPolicy.shouldReduceMotion(input: motionInputProvider()) {
             mainStackView?.alphaValue = currentDecayAlpha * 0.88
         }
     }
 
+    override public func mouseDragged(with event: NSEvent) {
+        guard let origin = bodyPressOrigin, movedBeyondClickSlop(from: origin, to: event.locationInWindow) else { return }
+        bodyPressOrigin = nil
+        applyVisualDecay(now: nowProvider())
+    }
+
     override public func mouseUp(with event: NSEvent) {
-        let wasPressed = isBodyPressed
-        isBodyPressed = false
-        if wasPressed {
-            applyVisualDecay(now: nowProvider())
-        }
-        guard wasPressed else { return }
-        let pt = convert(event.locationInWindow, from: nil)
-        if isInteractiveSubviewPoint(pt) {
-            return
-        }
-        if bounds.contains(pt) {
-            onActivate(event.modifierFlags.contains(.option))
-        }
+        guard let origin = bodyPressOrigin else { return }
+        bodyPressOrigin = nil
+        applyVisualDecay(now: nowProvider())
+        let location = event.locationInWindow
+        let pt = convert(location, from: nil)
+        guard !movedBeyondClickSlop(from: origin, to: location), bounds.contains(pt),
+              !isInteractiveSubviewPoint(pt) else { return }
+        onActivate(event.modifierFlags.contains(.option))
+    }
+
+    private func movedBeyondClickSlop(from origin: NSPoint, to point: NSPoint) -> Bool {
+        max(abs(point.x - origin.x), abs(point.y - origin.y)) >= 5
     }
 
     override public func scrollWheel(with event: NSEvent) {
-        if !event.momentumPhase.isEmpty {
-            super.scrollWheel(with: event)
-            return
-        }
-        if event.phase.isEmpty {
+        guard event.momentumPhase.isEmpty else {
             super.scrollWheel(with: event)
             return
         }
 
-        switch event.phase {
+        let phase = event.phase
+        switch phase {
         case .began:
-            swipeDeltaX = 0
-            swipeDeltaY = 0
-            swipeLockedHorizontal = nil
-            swipeThresholdHapticFired = false
-            super.scrollWheel(with: event)
-        case .changed:
-            swipeDeltaX += event.scrollingDeltaX
-            swipeDeltaY += event.scrollingDeltaY
-            if swipeLockedHorizontal == nil && (abs(swipeDeltaX) + abs(swipeDeltaY)) > 6 {
-                swipeLockedHorizontal = abs(swipeDeltaX) > abs(swipeDeltaY)
-            }
-            if swipeLockedHorizontal == false || (swipeLockedHorizontal == nil && abs(swipeDeltaY) >= abs(swipeDeltaX)) {
-                applySwipeVisualOffset(0, animated: false)
-                super.scrollWheel(with: event)
-                return
-            }
-            guard swipeLockedHorizontal == true else {
-                super.scrollWheel(with: event)
-                return
-            }
-            let offset = SwipeTriagePolicy.clampedVisualOffset(for: Double(swipeDeltaX), maxOffset: 76.0)
-            applySwipeVisualOffset(CGFloat(offset), animated: false)
-            if !swipeThresholdHapticFired {
-                let candidate = SwipeTriagePolicy.evaluate(
-                    accumulatedDeltaX: Double(swipeDeltaX),
-                    accumulatedDeltaY: Double(swipeDeltaY),
-                    allowSnooze: onSnooze != nil
-                )
-                if candidate != .none {
-                    swipeThresholdHapticFired = true
-                    NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
-                }
-            }
-        case .ended:
-            if swipeLockedHorizontal != true {
-                swipeDeltaX = 0
-                swipeDeltaY = 0
-                swipeLockedHorizontal = nil
-                swipeThresholdHapticFired = false
-                applySwipeVisualOffset(0, animated: false)
-                super.scrollWheel(with: event)
-                return
-            }
-            let action = SwipeTriagePolicy.evaluate(
-                accumulatedDeltaX: Double(swipeDeltaX),
-                accumulatedDeltaY: Double(swipeDeltaY),
-                allowSnooze: onSnooze != nil
-            )
-            swipeDeltaX = 0
-            swipeDeltaY = 0
-            swipeLockedHorizontal = nil
-            swipeThresholdHapticFired = false
-            applySwipeVisualOffset(0, animated: true)
-            dispatchSwipeAction(action)
+            if swipeGesture?.isHorizontal == true { applySwipeVisualOffset(0, animated: false) }
+            swipeGesture = SwipeGesture()
+        case .changed, .ended:
+            break
         case .cancelled:
-            let wasHorizontal = (swipeLockedHorizontal == true)
-            swipeDeltaX = 0
-            swipeDeltaY = 0
-            swipeLockedHorizontal = nil
-            swipeThresholdHapticFired = false
-            applySwipeVisualOffset(0, animated: wasHorizontal)
-            if !wasHorizontal {
+            let wasHorizontal = swipeGesture?.isHorizontal == true
+            swipeGesture = nil
+            if wasHorizontal {
+                applySwipeVisualOffset(0, animated: true)
+            } else {
                 super.scrollWheel(with: event)
             }
+            return
         default:
             super.scrollWheel(with: event)
+            return
         }
+
+        guard var gesture = swipeGesture else {
+            super.scrollWheel(with: event)
+            return
+        }
+        gesture.delta.x += event.scrollingDeltaX
+        gesture.delta.y += event.scrollingDeltaY
+        if gesture.isHorizontal == nil, abs(gesture.delta.x) + abs(gesture.delta.y) > 6 {
+            gesture.isHorizontal = abs(gesture.delta.x) > abs(gesture.delta.y)
+        }
+        swipeGesture = phase == .ended ? nil : gesture
+
+        guard gesture.isHorizontal == true else {
+            super.scrollWheel(with: event)
+            return
+        }
+
+        if phase == .ended || !gesture.thresholdHapticFired {
+            let action = SwipeTriagePolicy.evaluate(
+                accumulatedDeltaX: Double(gesture.delta.x),
+                accumulatedDeltaY: Double(gesture.delta.y),
+                allowSnooze: onSnooze != nil
+            )
+            if phase == .ended {
+                applySwipeVisualOffset(0, animated: true)
+                dispatchSwipeAction(action)
+                return
+            }
+            if action != .none {
+                swipeGesture?.thresholdHapticFired = true
+                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+            }
+        }
+        let offset = SwipeTriagePolicy.clampedVisualOffset(for: Double(gesture.delta.x), maxOffset: 76.0)
+        applySwipeVisualOffset(CGFloat(offset), animated: false)
     }
 
     private func applySwipeVisualOffset(_ offset: CGFloat, animated: Bool = false) {

@@ -320,12 +320,17 @@ public final class BannerCardView: AccessibleCardContainerView {
         guard pressOrigin == nil else { return }
         if phase.contains(.began) {
             resetScrollGesture()
-            scrollOffset = .zero
             if let event {
                 let region = pointerRegion(at: convert(event.locationInWindow, from: nil))
-                startedOnHeader = region.isInsideHeader && onHideBannerStack != nil
                 scrollList = region.scrollList
+                if !region.isCardSurface {
+                    // Keep scrollbar input with AppKit, even if the gesture is horizontal.
+                    guard scrollList != nil else { return }
+                    scrollAxis = .vertical
+                }
+                startedOnHeader = region.isInsideHeader && onHideBannerStack != nil
             }
+            scrollOffset = .zero
         }
         guard var offset = scrollOffset else { return }
         if phase.contains(.cancelled) {

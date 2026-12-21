@@ -223,6 +223,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
     private let monitorBox = EventMonitorBox()
     private let escapeCancelBox = EscapeCancelBox()
+    private var escapeDismissGeneration: UInt64 = 0
 
     private var persistentShellView: NSView?
     private var persistentSurfaceContainer: NSView?
@@ -438,7 +439,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
 
     public func dismiss() {
         removeDismissMonitors()
-        escapeCancelBox.clear()
+        removeEscapeDismiss()
         savedRecentDrawerScrollY = 0
         savedPanelScrollY = 0
         recentDrawerScrollView = nil
@@ -451,14 +452,20 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     }
 
     private func installEscapeDismiss() {
-        guard isShown, let registerEscapeDismiss else {
-            escapeCancelBox.clear()
-            return
-        }
+        removeEscapeDismiss()
+        guard isShown, let registerEscapeDismiss else { return }
+        let generation = escapeDismissGeneration
         let cancel = registerEscapeDismiss { [weak self] in
-            self?.dismiss()
+            // A hotkey accepted before cancellation can still reach the main queue.
+            guard let self, self.escapeDismissGeneration == generation else { return }
+            self.dismiss()
         }
         escapeCancelBox.replace(with: cancel)
+    }
+
+    private func removeEscapeDismiss() {
+        escapeDismissGeneration &+= 1
+        escapeCancelBox.clear()
     }
 
     // MARK: - Layout & Rendering
@@ -1992,7 +1999,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         menu.addItem(customItem)
 
         isPopupMenuOpen = true
-        escapeCancelBox.clear()
+        removeEscapeDismiss()
         if let btn = monitorButton {
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: btn)
             btn.syncHoverFromCursor()
@@ -2027,7 +2034,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             menu.addItem(allItem)
         }
         isPopupMenuOpen = true
-        escapeCancelBox.clear()
+        removeEscapeDismiss()
         if let btn = snoozedMenuButton {
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: btn)
             btn.syncHoverFromCursor()
