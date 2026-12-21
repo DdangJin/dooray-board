@@ -283,7 +283,7 @@ struct CoreBaselineTests {
         #expect(MotionPolicy.shouldReduceMotion(input: input) == expected)
     }
 
-    @Test("ScreenMatcher prioritizes displayId+name, then exact name, then partial match")
+    @Test("ScreenMatcher uses ID and name together, or exact then partial name without an ID")
     func screenMatcherPriority() {
         let rect = DisplayRect(x: 0, y: 0, width: 1920, height: 1080)
         let displays = [
@@ -295,11 +295,28 @@ struct CoreBaselineTests {
         let idMatched = ScreenMatcher.resolveTargetDisplay(named: "DELL U2723QE", preferredDisplayId: 20, in: displays)
         #expect(idMatched?.displayId == 20)
 
+        let exactMatched = ScreenMatcher.resolveTargetDisplay(named: "DELL U2723QE", preferredDisplayId: nil, in: displays)
+        #expect(exactMatched?.displayId == 10)
+
         let partialMatched = ScreenMatcher.resolveTargetDisplay(named: "type-c", preferredDisplayId: nil, in: displays)
         #expect(partialMatched?.displayId == 30)
 
         #expect(ScreenMatcher.resolveTargetDisplay(named: "Missing", preferredDisplayId: nil, in: displays) == nil)
         #expect(ScreenMatcher.defaultDisplayName(from: displays) == "DELL U2723QE")
+    }
+
+    @Test(arguments: [nil, "External", "Desk external"] as [String?])
+    func screenMatcherRejectsConflictingSavedIdentity(otherDisplayName: String?) {
+        let rect = DisplayRect(x: 0, y: 0, width: 1920, height: 1080)
+        let reusedID = DisplayDescriptor(displayId: 20, name: "Studio", frame: rect, visibleFrame: rect, isPrimary: false)
+        var displays = [reusedID]
+        if let otherDisplayName {
+            displays.append(DisplayDescriptor(
+                displayId: 10, name: otherDisplayName, frame: rect, visibleFrame: rect, isPrimary: true
+            ))
+        }
+
+        #expect(ScreenMatcher.resolveTargetDisplay(named: "External", preferredDisplayId: 20, in: displays) == nil)
     }
 
     @Test("SettingsSnapshot pause state and quiet overrides advance deterministically with FakeClock")

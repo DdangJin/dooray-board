@@ -369,14 +369,22 @@ final class IntegrationWiringTests: XCTestCase {
     }
 
     func testBoardStaysOffSameNamedMonitorWhenTargetDisconnects() throws {
-        try assertDisplayOwnershipAfterDisconnect(mode: .dedicatedBoard)
+        try assertDisplayOwnership(mode: .dedicatedBoard)
     }
 
     func testBannerStaysOffSameNamedMonitorWhenTargetDisconnects() throws {
-        try assertDisplayOwnershipAfterDisconnect(mode: .banner)
+        try assertDisplayOwnership(mode: .banner)
     }
 
-    private func assertDisplayOwnershipAfterDisconnect(mode: DisplayMode) throws {
+    func testBoardClosesWhenSavedDisplayIDAndNameDisagree() throws {
+        try assertDisplayOwnership(mode: .dedicatedBoard, conflictingName: "Studio")
+    }
+
+    func testBannerHidesWhenSavedDisplayIDAndNameDisagree() throws {
+        try assertDisplayOwnership(mode: .banner, conflictingName: "Studio")
+    }
+
+    private func assertDisplayOwnership(mode: DisplayMode, conflictingName: String? = nil) throws {
         let now = Date(timeIntervalSince1970: 1_796_173_200)
         let primaryFrame = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
         let targetFrame = DisplayRect(x: -3720, y: -5000, width: 1280, height: 800)
@@ -395,6 +403,13 @@ final class IntegrationWiringTests: XCTestCase {
             init(_ displays: [DisplayDescriptor]) { self.displays = displays }
         }
         let connection = Connection([primary, target])
+        var unresolvedDisplays = [primary]
+        if let conflictingName {
+            unresolvedDisplays.append(DisplayDescriptor(
+                displayId: target.displayId, name: conflictingName,
+                frame: targetFrame, visibleFrame: targetFrame, isPrimary: false
+            ))
+        }
         let settings = SettingsSnapshot(
             displayMode: mode, targetDisplayName: target.name, targetDisplayId: target.displayId,
             toastDuration: 0, enableOnDeviceSummary: false
@@ -417,9 +432,9 @@ final class IntegrationWiringTests: XCTestCase {
             overlay.apply([.renderBoard(BoardSnapshot(cards: [card], displayMode: mode))])
             XCTAssertEqual(try XCTUnwrap(overlay.boardPanelForTesting).frame, bounds)
 
-            connection.displays = [primary]
+            connection.displays = unresolvedDisplays
             overlay.relayoutIfNeeded()
-            XCTAssertNil(overlay.boardPanelForTesting, "The board must close, not move to the same-named primary.")
+            XCTAssertNil(overlay.boardPanelForTesting, "The board must close, not move to an unconfirmed display.")
 
             connection.displays = [primary, reconnected]
             overlay.relayoutIfNeeded()
@@ -432,9 +447,9 @@ final class IntegrationWiringTests: XCTestCase {
             XCTAssertTrue(panel.isVisible)
             XCTAssertTrue(bounds.contains(panel.frame))
 
-            connection.displays = [primary]
+            connection.displays = unresolvedDisplays
             overlay.relayoutIfNeeded()
-            XCTAssertFalse(panel.isVisible, "The banner must hide, not move to the same-named primary.")
+            XCTAssertFalse(panel.isVisible, "The banner must hide, not move to an unconfirmed display.")
 
             connection.displays = [primary, reconnected]
             overlay.relayoutIfNeeded()

@@ -1028,11 +1028,10 @@ public enum ScreenMatcher {
         in displays: [DisplayDescriptor]
     ) -> DisplayDescriptor? {
         if let preferredDisplayId {
-            // A disconnected selection must not move notifications to a different monitor with the same name.
-            guard let preferred = displays.first(where: { $0.displayId == preferredDisplayId }) else { return nil }
-            if preferred.name.hasPrefix(targetName) || targetName.hasPrefix(preferred.name) {
-                return preferred
-            }
+            // Neither a reused ID nor another display with the saved name confirms a saved selection.
+            guard let preferred = displays.first(where: { $0.displayId == preferredDisplayId }),
+                  preferred.name.hasPrefix(targetName) || targetName.hasPrefix(preferred.name) else { return nil }
+            return preferred
         }
         if let exact = displays.first(where: { $0.name == targetName }) {
             return exact
