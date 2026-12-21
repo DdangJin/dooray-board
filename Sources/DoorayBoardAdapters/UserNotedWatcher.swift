@@ -111,6 +111,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
     private var scanBoundary: [Int64: RecordCursor] = [:]
     private var rewind: Rewind?
     private let settingsStore: (any SettingsStorePort)?
+    private let apiHostProvider: (@Sendable () -> String?)?
     private var currentBatchMentionRule: MentionRule?
 
     private let maxRecentNotifications = 20
@@ -159,6 +160,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         callbackQueue: DispatchQueue? = .main,
         settingsStore: (any SettingsStorePort)? = nil,
         busyTimeoutMs: Int32 = 500,
+        apiHostProvider: (@Sendable () -> String?)? = nil,
         notificationFactory: NotificationFactory? = nil
     ) {
         self.dbDirPath = dbDirPath
@@ -168,6 +170,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         self.logger = logger
         self.callbackQueue = callbackQueue
         self.settingsStore = settingsStore
+        self.apiHostProvider = apiHostProvider
         self.busyTimeoutMs = max(1, busyTimeoutMs)
         self.watchQueue.setSpecific(key: watchQueueKey, value: true)
         if let notificationFactory {
@@ -790,6 +793,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             }
         }
 
+        let tenantHost = apiHostProvider?()?.lowercased()
         currentBatchMentionRule = usesCustomFactory ? nil : (settingsStore?.load().mentionRule ?? MentionRule())
         defer { currentBatchMentionRule = nil }
 
@@ -814,6 +818,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
                 remainingSeedRows -= 1
                 if var item = parseNotificationRow(stmt: stmt, recId: recId, deliveredSec: deliveredSec) {
                     item.osDatabaseEpoch = osDatabaseEpoch
+                    item.tenantHost = tenantHost
                     results.append(item)
                 }
             } else if stepRC == SQLITE_DONE {

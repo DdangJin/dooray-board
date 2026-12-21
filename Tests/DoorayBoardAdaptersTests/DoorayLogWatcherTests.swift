@@ -222,8 +222,8 @@ struct DoorayLogWatcherTests {
             let allReads = LockedArray<Date>()
             watcher.onEvent = { event in
                 switch event {
-                case .channelRead(let id, _, _): reads.append(id)
-                case .allReadBefore(let date): allReads.append(date)
+                case .channelRead(let id, _, _, _): reads.append(id)
+                case .allReadBefore(let date, _): allReads.append(date)
                 default: break
                 }
             }
@@ -256,6 +256,74 @@ struct DoorayLogWatcherTests {
         }
     }
 
+    @Test("Local CountStore reads affect only the tenant that reported them", arguments: [false, true])
+    func localReadPreservesOtherTenantReplies(allRead: Bool) throws {
+        try withTempDirectory { dir in
+            let log = dir.appendingPathComponent("log.log")
+            let config = dir.appendingPathComponent("config.json")
+            try Data().write(to: log)
+            try writeTenant("alpha", to: config)
+            let resolver = DoorayDeepLinkResolver(configPath: config.path)
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler,
+                callbackQueue: nil, apiHostProvider: { resolver.apiHost }
+            )
+            watcher.seedForTesting()
+            let engine = BoardEngine(
+                clock: clock, calendar: SystemCalendar(), settingsStore: InMemorySettingsStore(),
+                scheduler: scheduler, readSyncWatcher: watcher
+            )
+            watcher.onEvent = { event in
+                switch event {
+                case .channelRead(let id, let titles, let observedAt, let tenantHost):
+                    engine.markChannelRead(channelId: id, knownTitles: titles,
+                                           before: observedAt.addingTimeInterval(AppConstants.readSuppressionWindowSeconds),
+                                           tenantHost: tenantHost)
+                case .allReadBefore(let before, let tenantHost):
+                    engine.markAllRead(includeTest: false, before: before, tenantHost: tenantHost)
+                default: break
+                }
+            }
+            let channel = "201"
+            let title = "Shared Room | Shared Topic"
+            func reply(_ body: String, host: String?, channelId: String = "201") -> DoorayNotification {
+                var item = DoorayNotification(recId: 0, title: title, subtitle: nil, body: body,
+                                              deliveredDate: clock.now(), isTest: false, channelId: channelId,
+                                              thread: ThreadIdentity(channelId: channelId, parentRoom: "Shared Room", topic: "Shared Topic"))
+                item.tenantHost = host
+                return item
+            }
+            func visibleIDs() -> Set<UUID> { Set(engine.snapshot.cards.flatMap(\.messages).map(\.id)) }
+            let alpha = reply("alpha", host: resolver.apiHost)
+            engine.show(alpha)
+            try writeTenant("beta", to: config)
+            watcher.readIncrementalForTesting()
+            try #require(resolver.apiHost == "beta.dooray.com")
+            try append("[info] ViewUrlStore.data :: Set\n[info] TenantDataStore.data :: Set\n\"\" -> \"\(channel)\"\n", to: log.path)
+            watcher.readIncrementalForTesting()
+            try #require(watcher.activeChannelId == channel)
+            let beta = reply("beta", host: resolver.apiHost)
+            let betaOther = reply("beta other room", host: resolver.apiHost, channelId: "202")
+            engine.showBatch([beta, betaOther])
+            try #require(visibleIDs() == [alpha.id, beta.id, betaOther.id])
+            let lateAlpha = reply("late alpha", host: alpha.tenantHost)
+            let lateBeta = reply("late beta", host: beta.tenantHost)
+
+            try append("[info] CountStore.data :: Set\n3 -> \(allRead ? 0 : 2)\n", to: log.path)
+            watcher.readIncrementalForTesting()
+            if allRead { scheduler.advance(by: 3, drain: watcher.syncForTesting) }
+            let expected: Set<UUID> = allRead ? [alpha.id] : [alpha.id, betaOther.id]
+            #expect(visibleIDs() == expected, "A local read removes only matching Beta alerts")
+
+            engine.showBatch([lateAlpha, lateBeta])
+            #expect(visibleIDs() == expected.union([lateAlpha.id]), "Read suppression also follows the original tenant")
+            engine.markAllRead(includeTest: true)
+            #expect(visibleIDs().isEmpty, "Explicit read-all is not scoped to the current tenant")
+        }
+    }
+
     @Test
     func queuedReadCannotCrossTenantSwitch() throws {
         try withTempDirectory { dir in
@@ -273,7 +341,7 @@ struct DoorayLogWatcherTests {
             )
             let receipts = LockedArray<Date>()
             watcher.onEvent = { event in
-                if case .allReadBefore(let date) = event { receipts.append(date) }
+                if case .allReadBefore(let date, _) = event { receipts.append(date) }
             }
             watcher.seedForTesting()
 
@@ -362,7 +430,7 @@ struct DoorayLogWatcherTests {
             )
             let observed = LockedArray<Date>()
             watcher.onEvent = { event in
-                if case .allReadBefore(let date) = event {
+                if case .allReadBefore(let date, _) = event {
                     observed.append(date)
                 }
             }
@@ -392,7 +460,7 @@ struct DoorayLogWatcherTests {
             )
             let observed = LockedArray<Date>()
             watcher.onEvent = { event in
-                if case .allReadBefore(let date) = event {
+                if case .allReadBefore(let date, _) = event {
                     observed.append(date)
                 }
             }
@@ -418,7 +486,7 @@ struct DoorayLogWatcherTests {
             let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: file.path, logger: logger, callbackQueue: nil)
             let readChannels = LockedArray<String>()
             watcher.onEvent = { event in
-                if case .channelRead(let channelId, _, _) = event {
+                if case .channelRead(let channelId, _, _, _) = event {
                     readChannels.append(channelId)
                 }
             }
@@ -464,8 +532,8 @@ struct DoorayLogWatcherTests {
             let allReads = LockedArray<Date>()
             watcher.onEvent = { event in
                 switch event {
-                case .channelRead(let channelId, _, _): reads.append(channelId)
-                case .allReadBefore(let at): allReads.append(at)
+                case .channelRead(let channelId, _, _, _): reads.append(channelId)
+                case .allReadBefore(let at, _): allReads.append(at)
                 default: break
                 }
             }
@@ -560,7 +628,7 @@ struct DoorayLogWatcherTests {
 
             let readChannels = LockedArray<String>()
             watcher.onEvent = { event in
-                if case .channelRead(let chId, _, _) = event {
+                if case .channelRead(let chId, _, _, _) = event {
                     readChannels.append(chId)
                 }
             }
@@ -659,7 +727,7 @@ struct DoorayLogWatcherTests {
                 switch event {
                 case .channelMappingDiscovered:
                     break
-                case .channelRead(let chId, _, _):
+                case .channelRead(let chId, _, _, _):
                     readChannels.append(chId)
                 case .allRead, .allReadBefore:
                     allReadCount.withLock { $0 += 1 }
@@ -748,7 +816,7 @@ struct DoorayLogWatcherTests {
             let restoredCounts = LockedArray<Int>()
             watcher.onEvent = { event in
                 switch event {
-                case .allReadBefore(let date): confirmations.append(date)
+                case .allReadBefore(let date, _): confirmations.append(date)
                 case .allRead: confirmations.append(clock.now())
                 case .unreadCountIncreased(_, let newCount): restoredCounts.append(newCount)
                 default: break
@@ -799,7 +867,7 @@ struct DoorayLogWatcherTests {
             )
             let reads = LockedArray<String>()
             watcher.onEvent = { event in
-                if case .channelRead(let channelID, _, _) = event { reads.append(channelID) }
+                if case .channelRead(let channelID, _, _, _) = event { reads.append(channelID) }
             }
             watcher.seedForTesting()
             try #require(watcher.activeChannelId == "55501")
@@ -847,7 +915,7 @@ struct DoorayLogWatcherTests {
             let restoredCounts = LockedArray<Int>()
             watcher.onEvent = { event in
                 switch event {
-                case .allReadBefore(let date): confirmations.append(date)
+                case .allReadBefore(let date, _): confirmations.append(date)
                 case .allRead: confirmations.append(clock.now())
                 case .unreadCountIncreased(_, let newCount): restoredCounts.append(newCount)
                 default: break
@@ -1301,7 +1369,7 @@ struct DoorayLogWatcherTests {
                     break
                 case .threadsOverviewUnreadDecreased:
                     overviewDecreasedCount.withLock { $0 += 1 }
-                case .channelRead(let chId, _, _):
+                case .channelRead(let chId, _, _, _):
                     readChannels.append(chId)
                 case .channelTransition(let tr):
                     transitions.append(tr)

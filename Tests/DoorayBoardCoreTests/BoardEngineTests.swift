@@ -42,7 +42,7 @@ private final class StubReadSyncWatcher: ReadSyncWatcherPort {
     func isTitleMappingAmbiguous(_ title: String) -> Bool {
         ambiguousTitles.contains(title)
     }
-    func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date) -> Bool {
+    func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date, tenantHost: String?) -> Bool {
         alreadyReadHandler?(channelId, title, deliveredDate) ?? false
     }
     func recordSimulatedRead(channelId: String?) {}

@@ -122,8 +122,12 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var _recentTitles: [String] = []
     var bannerReplayCursor: Int = 0
     var readRecentIDs: Set<UUID> = []
-    var threadReadThrough: [String: Int64] = [:]
-    var threadReadThroughOrder: [String] = []
+    struct ThreadReadKey: Hashable {
+        let tenantHost: String?
+        let channelId: String
+    }
+    var threadReadThrough: [ThreadReadKey: Int64] = [:]
+    var threadReadThroughOrder: [ThreadReadKey] = []
     var lastSoundDate: Date = .distantPast
     var snoozeWakeToken: (any SchedulerToken)?
 
@@ -340,7 +344,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     continue
                 }
                 if !(item.isThread && item.channelSeq != nil), let readSyncWatcher,
-                   readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate) {
+                   readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate,
+                                                 tenantHost: item.tenantHost) {
                     if recordInRecentHistory {
                         recordRecentNotificationLocked(item, batch: notifications)
                     }
@@ -444,7 +449,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     continue
                 }
                 if !(item.isThread && item.channelSeq != nil), let readSyncWatcher,
-                   readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate) {
+                   readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate,
+                                                 tenantHost: item.tenantHost) {
                     if recordInRecentHistory {
                         recordRecentNotificationLocked(item, batch: notifications)
                     }
@@ -622,7 +628,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     continue
                 }
                 if !(item.isThread && item.channelSeq != nil), let readSyncWatcher,
-                   readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate) {
+                   readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate,
+                                                 tenantHost: item.tenantHost) {
                     if recordInRecentHistory {
                         recordRecentNotificationLocked(item, batch: notifications)
                     }

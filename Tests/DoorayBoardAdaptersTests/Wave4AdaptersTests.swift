@@ -677,7 +677,7 @@ struct Wave4AdaptersTests {
 
             // Must NOT emit channelRead for AppConstants.doorayThreadsOverviewChannelId on 2 -> 1
             let overviewRead = events.elements.contains {
-                if case .channelRead(let chId, _, _) = $0 {
+                if case .channelRead(let chId, _, _, _) = $0 {
                     return chId == AppConstants.doorayThreadsOverviewChannelId
                 }
                 return false
@@ -686,7 +686,7 @@ struct Wave4AdaptersTests {
 
             scheduler.advance(by: 5.0)
             let allReadBefore = events.elements.compactMap { event -> Date? in
-                if case .allReadBefore(let before) = event { return before }
+                if case .allReadBefore(let before, _) = event { return before }
                 return nil
             }.first
             #expect(allReadBefore == tZero)

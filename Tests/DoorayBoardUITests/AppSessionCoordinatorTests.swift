@@ -357,7 +357,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         func setDisplaySleeping(_ sleeping: Bool) { _ = sleeping }
         func setLowPowerMode(_ enabled: Bool) { _ = enabled }
         func lookupChannelId(forTitle title: String) -> String? { titleToChannelId[title] }
-        func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date) -> Bool {
+        func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date, tenantHost: String?) -> Bool {
             _ = (channelId, title, deliveredDate)
             return false
         }
@@ -419,8 +419,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
     private final class FakeThreadReplyWatcher: @unchecked Sendable, ThreadReplyWatcherPort {
         var recentNotifications: [DoorayNotification] = []
         var onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
-        var onThreadRead: (@Sendable (String, Int64, Set<String>, Date) -> Void)?
-        var onThreadReadThrough: (@Sendable (String, Int64) -> Void)?
+        var onThreadRead: (@Sendable (String, Int64, Set<String>, Date, String?) -> Void)?
+        var onThreadReadThrough: (@Sendable (String, Int64, String?) -> Void)?
         var onThreadsConfirmed: (@Sendable ([ThreadIdentity]) -> Void)?
         var onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)?
         var transitions: [ChannelTransitionRecord] = []
@@ -455,11 +455,11 @@ final class AppSessionCoordinatorTests: XCTestCase {
         func recordOSNotificationDelivered(_ notification: DoorayNotification) {
             deliveredOSNotifications.append(notification)
         }
-        func recordChannelRead(channelId: String, at observedAt: Date) {
+        func recordChannelRead(channelId: String, at observedAt: Date, tenantHost: String?) {
             readChannelIds.append(channelId)
             channelReadTimes.append(observedAt)
         }
-        func recordAllRead(before cutoff: Date) {
+        func recordAllRead(before cutoff: Date, tenantHost: String?) {
             allReadCutoffs.append(cutoff)
         }
         func purgeCachesOnMemoryPressure(critical: Bool) {
@@ -3332,7 +3332,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
         let thread = ThreadIdentity(channelId: "44830001", parentChannelId: "32520001", parentRoom: "Monitor Alerts", topic: "메모리 오류")
         let title = "Monitor Alerts | 메모리 오류"
-        let reply5 = NotificationClassifier.makeNotification(
+        let tenantHost = "fixture.dooray.com"
+        func scoped(_ notification: DoorayNotification) -> DoorayNotification {
+            var notification = notification
+            notification.tenantHost = tenantHost
+            return notification
+        }
+        let reply5 = scoped(NotificationClassifier.makeNotification(
             recId: 0,
             title: title,
             subtitle: nil,
@@ -3344,8 +3350,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
             thread: thread,
             channelLogId: "log-5",
             channelSeq: 5
-        )
-        let reply6 = NotificationClassifier.makeNotification(
+        ))
+        let reply6 = scoped(NotificationClassifier.makeNotification(
             recId: 0,
             title: title,
             subtitle: nil,
@@ -3357,8 +3363,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
             thread: thread,
             channelLogId: "log-6",
             channelSeq: 6
-        )
-        let unknownSeq = NotificationClassifier.makeNotification(
+        ))
+        let unknownSeq = scoped(NotificationClassifier.makeNotification(
             recId: 501,
             title: title,
             subtitle: nil,
@@ -3367,7 +3373,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             isTest: false,
             channelId: thread.channelId,
             rule: h.settings.load().mentionRule
-        )
+        ))
         h.coordinator.handleWatcherEvent(.notifications([unknownSeq]))
         let engine = h.engine
         var confirmedBeforeFirstReply: Bool?
@@ -3387,7 +3393,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         Thread.detachNewThread {
             watcher.onThreadsConfirmed?([thread])
             watcher.onNotifications?([reply5])
-            watcher.onThreadReadThrough?(thread.channelId, 5)
+            watcher.onThreadReadThrough?(thread.channelId, 5, tenantHost)
             watcher.onNotifications?([reply6])
             DispatchQueue.main.async { drain.fulfill() }
         }
@@ -3407,12 +3413,12 @@ final class AppSessionCoordinatorTests: XCTestCase {
         correlated.channelLogId = "matched"
         correlated.thread = thread
         watcher.onDeliveryMatched?(correlated, unknownSeq.id)
-        watcher.onThreadReadThrough?(thread.channelId, 5)
+        watcher.onThreadReadThrough?(thread.channelId, 5, tenantHost)
         XCTAssertEqual(h.engine.snapshot.cards.first { $0.channelId == thread.channelId }?.messages.map(\.id), [reply6.id])
 
-        watcher.onThreadRead?(thread.channelId, 5, [title], reply6.deliveredDate)
+        watcher.onThreadRead?(thread.channelId, 5, [title], reply6.deliveredDate, tenantHost)
         XCTAssertEqual(h.engine.snapshot.cards.first { $0.channelId == thread.channelId }?.messages.map(\.id), [reply6.id])
-        watcher.onThreadRead?(thread.channelId, 6, [title], reply6.deliveredDate)
+        watcher.onThreadRead?(thread.channelId, 6, [title], reply6.deliveredDate, tenantHost)
         XCTAssertFalse(h.engine.snapshot.cards.contains(where: { $0.channelId == thread.channelId }))
         XCTAssertTrue(h.readSyncWatcher.recordedSimulatedReads.isEmpty)
     }

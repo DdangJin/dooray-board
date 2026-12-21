@@ -394,9 +394,9 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         return nil
     }
 
-    public func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date) -> Bool {
+    public func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date, tenantHost: String? = nil) -> Bool {
         mapLock.lock()
-        guard hasCurrentTenantLocked else {
+        guard hasCurrentTenantLocked, tenantHost == nil || tenantHost == appliedHost else {
             mapLock.unlock()
             return false
         }
@@ -606,7 +606,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
         guard isZero else { return }
         logger?.log("dooray-log", "allReadConfirmed")
-        emit(.allReadBefore(observedAt))
+        emit(.allReadBefore(observedAt, tenantHost: mapLock.withLock { appliedHost }))
     }
 
     private func recordChannelReadTime(_ channelId: String, at observedAt: Date) {
@@ -1195,7 +1195,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                             } else {
                                 recordChannelReadTime(unquoted, at: observedAt)
                                 logger?.log("dooray-log", "channelOpened", level: .debug)
-                                emit(.channelRead(channelId: unquoted, knownTitles: toKnownTitles, observedAt: observedAt))
+                                emit(.channelRead(channelId: unquoted, knownTitles: toKnownTitles, observedAt: observedAt,
+                                                  tenantHost: mapLock.withLock { appliedHost }))
                             }
                         }
                     }
@@ -1235,7 +1236,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                         logger?.log("dooray-log", "unreadDecreased", level: .debug, fields: [
                             "previousCount": .number(oldCount), "count": .number(newCount), "view": "channel",
                         ])
-                        emit(.channelRead(channelId: active, knownTitles: titles, observedAt: observedAt))
+                        emit(.channelRead(channelId: active, knownTitles: titles, observedAt: observedAt,
+                                          tenantHost: mapLock.withLock { appliedHost }))
                     }
                 } else if emitEvents && newCount > oldCount {
                     emit(.unreadCountIncreased(oldCount: oldCount, newCount: newCount))

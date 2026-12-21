@@ -259,6 +259,8 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public var thread: ThreadIdentity?
     public var channelLogId: String?
     public var channelSeq: Int64?
+    // The host at ingestion, never looked up again when a read or replay is applied.
+    package var tenantHost: String?
 
     package var isCaptionedPhoto = false
     package var hasMediaPlaceholder: Bool { !isCaptionedPhoto && MediaKind(body: cleanBody) != nil }
@@ -537,6 +539,7 @@ extension DoorayNotification {
     private func deliveryIdentity(as other: DoorayNotification) -> Bool? {
         guard isTest == other.isTest else { return false }
         if hasSameLocalDelivery(as: other) { return true }
+        guard tenantHost == other.tenantHost else { return false }
         let isOS = recId > 0
         let otherIsOS = other.recId > 0
         guard !isTest, !isOS || !otherIsOS else { return false }
@@ -581,7 +584,7 @@ extension DoorayNotification {
         if identity == true { return .match }
         if identity == false {
             // Only compare conflicting OS metadata for diagnosis, never to override an ID conflict.
-            guard diagnose, recId == 0, other.recId > 0, !isTest, !other.isTest,
+            guard diagnose, tenantHost == other.tenantHost, recId == 0, other.recId > 0, !isTest, !other.isTest,
                   other.channelSeq != nil || other.channelLogId != nil else { return .unrelated }
             if let channel = conversationChannelId, let candidate = other.conversationChannelId,
                channel != candidate { return .unrelated }
@@ -733,6 +736,7 @@ struct NotificationReceipt: Equatable, Sendable {
     let id: UUID
     let date: Date
     let count: Int
+    let tenantHost: String?
     private let recId: Int64
     private let epoch: UUID?
 
@@ -740,6 +744,7 @@ struct NotificationReceipt: Equatable, Sendable {
         id = message.id
         date = message.deliveredDate
         count = message.repeatCount
+        tenantHost = message.tenantHost
         recId = message.recId
         epoch = message.osDatabaseEpoch
     }

@@ -255,8 +255,9 @@ extension BoardEngine {
             }
         }
         func alreadyRead(_ message: DoorayNotification) -> Bool {
-            guard let channel = message.thread?.channelId ?? message.channelId,
-                  let seq = message.channelSeq, seq > 0, let through = threadReadThrough[channel] else { return false }
+            guard let channel = message.conversationChannelId, let seq = message.channelSeq, seq > 0,
+                  let through = threadReadThrough[ThreadReadKey(tenantHost: message.tenantHost, channelId: channel)]
+            else { return false }
             return seq <= through
         }
         func mergeMessage(_ original: DoorayNotification) -> DoorayNotification {

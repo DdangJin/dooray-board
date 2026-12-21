@@ -114,8 +114,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private let watchQueueKey = DispatchSpecificKey<Bool>()
     private let stateLock = NSLock()
     private var _onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
-    private var _onThreadRead: (@Sendable (String, Int64, Set<String>, Date) -> Void)?
-    private var _onThreadReadThrough: (@Sendable (String, Int64) -> Void)?
+    private var _onThreadRead: (@Sendable (String, Int64, Set<String>, Date, String?) -> Void)?
+    private var _onThreadReadThrough: (@Sendable (String, Int64, String?) -> Void)?
     private var _onThreadsConfirmed: (@Sendable ([ThreadIdentity]) -> Void)?
     private var _onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)?
     private var generation: UInt64 = 0
@@ -168,7 +168,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         }
     }
 
-    public var onThreadRead: (@Sendable (_ channelId: String, _ seq: Int64, _ knownTitles: Set<String>, _ unsequencedCutoff: Date) -> Void)? {
+    public var onThreadRead: (@Sendable (_ channelId: String, _ seq: Int64, _ knownTitles: Set<String>, _ unsequencedCutoff: Date, _ tenantHost: String?) -> Void)? {
         get {
             stateLock.withLock { _onThreadRead }
         }
@@ -177,7 +177,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         }
     }
 
-    public var onThreadReadThrough: (@Sendable (String, Int64) -> Void)? {
+    public var onThreadReadThrough: (@Sendable (String, Int64, String?) -> Void)? {
         get { stateLock.withLock { _onThreadReadThrough } }
         set { stateLock.withLock { _onThreadReadThrough = newValue } }
     }
@@ -476,9 +476,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             thread.needsReadConfirmation = seq >= thread.targetSeq
             thread.advanceCursor()
             feedThreads[id] = thread
-            if let handler = stateLock.withLock({ _onThreadReadThrough }) {
-                dispatchCallback { handler(id, seq) }
-            }
+            emitThreadReadThrough(channelId: id, through: seq)
             if thread.needsReadConfirmation {
                 enqueueDetailLocked(id)
                 refreshPendingLocked()
@@ -589,7 +587,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
 
     public func recordOSNotificationDelivered(_ notification: DoorayNotification) {
         watchQueue.async { [weak self] in
-            guard let self, self.isRunning, !notification.isTest, notification.recId > 0,
+            guard let self, self.isRunning, !notification.isTest, notification.recId > 0 else { return }
+            _ = self.updateTenantLocked()
+            guard notification.tenantHost == self.tenantHost,
                   !self.recentOSNotifications.contains(where: {
                       $0.hasSameLocalDelivery(as: notification)
                   }) else { return }
@@ -620,9 +620,11 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         }
     }
 
-    public func recordChannelRead(channelId: String, at observedAt: Date) {
+    public func recordChannelRead(channelId: String, at observedAt: Date, tenantHost: String? = nil) {
         watchQueue.async { [weak self] in
             guard let self else { return }
+            _ = self.updateTenantLocked()
+            guard tenantHost == nil || tenantHost == self.tenantHost else { return }
             self.lastReadAtByChannel[channelId] = max(self.lastReadAtByChannel[channelId] ?? observedAt, observedAt)
             if self.lastReadAtByChannel.count > 200 {
                 let staleCutoff = self.clock.now().addingTimeInterval(-43_200)
@@ -631,9 +633,11 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         }
     }
 
-    public func recordAllRead(before cutoff: Date) {
+    public func recordAllRead(before cutoff: Date, tenantHost: String? = nil) {
         watchQueue.async { [weak self] in
             guard let self else { return }
+            _ = self.updateTenantLocked()
+            guard tenantHost == nil || tenantHost == self.tenantHost else { return }
             self.lastAllReadBefore = max(self.lastAllReadBefore ?? cutoff, cutoff)
         }
     }
@@ -1010,8 +1014,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             if let title = event.title {
                 // A reply delivered after the detail request began may not be in its snapshot.
                 emitThreadRead(channelId: event.id, through: event.seq, knownTitles: [title], unsequencedThrough: requestedAt)
-            } else if let handler = stateLock.withLock({ _onThreadReadThrough }) {
-                dispatchCallback { handler(event.id, event.seq) }
+            } else {
+                emitThreadReadThrough(channelId: event.id, through: event.seq)
             }
         }
 
@@ -1392,6 +1396,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             notification.hasDirectMemberMention = true
             notification.priority = .mention
         }
+        notification.tenantHost = tenantHost
         notification.isCaptionedPhoto = entry.isImageFile && body == entry.text
         return notification
     }
@@ -1448,7 +1453,15 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
 
     private func emitThreadRead(channelId: String, through seq: Int64, knownTitles: Set<String>, unsequencedThrough cutoff: Date) {
         if let handler = stateLock.withLock({ _onThreadRead }) {
-            dispatchCallback { handler(channelId, seq, knownTitles, cutoff) }
+            let host = tenantHost
+            dispatchCallback { handler(channelId, seq, knownTitles, cutoff, host) }
+        }
+    }
+
+    private func emitThreadReadThrough(channelId: String, through seq: Int64) {
+        if let handler = stateLock.withLock({ _onThreadReadThrough }) {
+            let host = tenantHost
+            dispatchCallback { handler(channelId, seq, host) }
         }
     }
 

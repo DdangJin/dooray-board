@@ -570,7 +570,8 @@ extension BoardEngine {
                 return nil
             }
             if !(item.isThread && item.channelSeq != nil), let readSyncWatcher,
-               readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate) {
+               readSyncWatcher.isAlreadyRead(channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate,
+                                             tenantHost: item.tenantHost) {
                 return nil
             }
             return item

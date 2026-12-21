@@ -274,18 +274,23 @@ public final class AppSessionCoordinator {
                 self.applyNotificationEffects { self.engine.showBatch(items, bypassFilter: false) }
             }
         }
-        threadReplyWatcher?.onThreadRead = { [weak self] channelId, seq, knownTitles, cutoff in
+        threadReplyWatcher?.onThreadRead = { [weak self] channelId, seq, knownTitles, cutoff, tenantHost in
             Self.dispatchToMain { [weak self] in
                 guard let self else { return }
                 self.applyNotificationEffects {
-                    self.engine.markThreadRead(channelId: channelId, through: seq, knownTitles: knownTitles, unsequencedThrough: cutoff)
+                    self.engine.markThreadRead(
+                        channelId: channelId, through: seq, knownTitles: knownTitles,
+                        unsequencedThrough: cutoff, tenantHost: tenantHost
+                    )
                 }
             }
         }
-        threadReplyWatcher?.onThreadReadThrough = { [weak self] channelId, seq in
+        threadReplyWatcher?.onThreadReadThrough = { [weak self] channelId, seq, tenantHost in
             Self.dispatchToMain { [weak self] in
                 guard let self else { return }
-                self.applyNotificationEffects { self.engine.markThreadRead(channelId: channelId, through: seq) }
+                self.applyNotificationEffects {
+                    self.engine.markThreadRead(channelId: channelId, through: seq, tenantHost: tenantHost)
+                }
             }
         }
     }
@@ -456,18 +461,18 @@ public final class AppSessionCoordinator {
         case .channelMappingDiscovered(let title, let channelId):
             applyNotificationEffects { engine.backfillChannelId(title: title, channelId: channelId).effects }
             overlayCoordinator.refreshBannerOpenActionTitle()
-        case .channelRead(let channelId, let knownTitles, let observedAt):
-            threadReplyWatcher?.recordChannelRead(channelId: channelId, at: observedAt)
+        case .channelRead(let channelId, let knownTitles, let observedAt, let tenantHost):
+            threadReplyWatcher?.recordChannelRead(channelId: channelId, at: observedAt, tenantHost: tenantHost)
             applyEffects(engine.markChannelRead(
                 channelId: channelId, knownTitles: knownTitles,
-                before: observedAt.addingTimeInterval(AppConstants.readSuppressionWindowSeconds)
+                before: observedAt.addingTimeInterval(AppConstants.readSuppressionWindowSeconds), tenantHost: tenantHost
             ))
         case .allRead:
-            threadReplyWatcher?.recordAllRead(before: clock.now())
+            threadReplyWatcher?.recordAllRead(before: clock.now(), tenantHost: nil)
             applyEffects(engine.markAllRead(includeTest: false))
-        case .allReadBefore(let before):
-            threadReplyWatcher?.recordAllRead(before: before)
-            applyEffects(engine.markAllRead(includeTest: false, before: before))
+        case .allReadBefore(let before, let tenantHost):
+            threadReplyWatcher?.recordAllRead(before: before, tenantHost: tenantHost)
+            applyEffects(engine.markAllRead(includeTest: false, before: before, tenantHost: tenantHost))
         case .channelTransition(let transition):
             threadReplyWatcher?.recordChannelTransition(transition, activeChannelId: doorayLogWatcher.activeChannelId)
             overlayCoordinator.refreshBannerOpenActionTitle()
@@ -1588,12 +1593,12 @@ public final class AppSessionCoordinator {
         if all {
             logger?.log("cli", "simulateReadReceived", fields: ["scope": "all"])
             doorayLogWatcher.recordSimulatedRead(channelId: nil)
-            threadReplyWatcher?.recordAllRead(before: clock.now())
+            threadReplyWatcher?.recordAllRead(before: clock.now(), tenantHost: nil)
             applyEffects(engine.markAllRead(includeTest: true))
         } else if let channelId, !channelId.isEmpty {
             logger?.log("cli", "simulateReadReceived", fields: ["scope": "channel"])
             doorayLogWatcher.recordSimulatedRead(channelId: channelId)
-            threadReplyWatcher?.recordChannelRead(channelId: channelId, at: clock.now())
+            threadReplyWatcher?.recordChannelRead(channelId: channelId, at: clock.now(), tenantHost: nil)
             applyEffects(engine.markChannelRead(channelId: channelId, knownTitles: [], before: nil))
         }
     }

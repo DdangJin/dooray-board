@@ -76,7 +76,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let watcher = UserNotedWatcher(
             clock: clock,
             logger: logger,
-            settingsStore: settingsStore
+            settingsStore: settingsStore,
+            apiHostProvider: { deepLinkResolver.apiHost }
         )
         let focusWatcher = FocusModeWatcher(clock: clock, logger: logger)
         let attachmentEnricher = DoorayAttachmentEnricher(

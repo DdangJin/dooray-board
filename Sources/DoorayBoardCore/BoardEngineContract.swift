@@ -137,11 +137,11 @@ public protocol BoardEngineProtocol: AnyObject {
     @discardableResult
     func applyAttachment(notificationId: UUID, channelId: String?, attachment: NotificationAttachment) -> (applied: Bool, effects: [BoardEffect])
     @discardableResult
-    func markChannelRead(channelId: String, knownTitles: Set<String>, before cutoffDate: Date?) -> [BoardEffect]
+    func markChannelRead(channelId: String, knownTitles: Set<String>, before cutoffDate: Date?, tenantHost: String?) -> [BoardEffect]
     @discardableResult
     func markAllRead(includeTest: Bool) -> [BoardEffect]
     @discardableResult
-    func markAllRead(includeTest: Bool, before: Date?) -> [BoardEffect]
+    func markAllRead(includeTest: Bool, before: Date?, tenantHost: String?) -> [BoardEffect]
     @discardableResult
     func hideChannel(title: String) -> [BoardEffect]
     @discardableResult

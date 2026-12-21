@@ -182,7 +182,7 @@ final class EndToEndContractTests: XCTestCase {
         func setDisplaySleeping(_ sleeping: Bool) { _ = sleeping }
         func setLowPowerMode(_ enabled: Bool) { _ = enabled }
         func lookupChannelId(forTitle title: String) -> String? { titleToChannelId[title] }
-        func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date) -> Bool {
+        func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date, tenantHost: String?) -> Bool {
             _ = (channelId, title, deliveredDate)
             return false
         }
@@ -225,8 +225,8 @@ final class EndToEndContractTests: XCTestCase {
     private final class FakeThreadReplyWatcher: @unchecked Sendable, ThreadReplyWatcherPort {
         var recentNotifications: [DoorayNotification] = []
         var onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
-        var onThreadRead: (@Sendable (String, Int64, Set<String>, Date) -> Void)?
-        var onThreadReadThrough: (@Sendable (String, Int64) -> Void)?
+        var onThreadRead: (@Sendable (String, Int64, Set<String>, Date, String?) -> Void)?
+        var onThreadReadThrough: (@Sendable (String, Int64, String?) -> Void)?
         var onThreadsConfirmed: (@Sendable ([ThreadIdentity]) -> Void)?
         var onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)?
         func start() {}
@@ -243,8 +243,8 @@ final class EndToEndContractTests: XCTestCase {
         func recordUnreadCountIncreased(delta: Int, activeChannelId: String?) { _ = (delta, activeChannelId) }
         func recordThreadsOverviewUnreadDecreased() {}
         func recordOSNotificationDelivered(_ notification: DoorayNotification) { _ = notification }
-        func recordChannelRead(channelId: String, at observedAt: Date) { _ = (channelId, observedAt) }
-        func recordAllRead(before cutoff: Date) {}
+        func recordChannelRead(channelId: String, at observedAt: Date, tenantHost: String?) { _ = (channelId, observedAt) }
+        func recordAllRead(before cutoff: Date, tenantHost: String?) {}
         func purgeCachesOnMemoryPressure(critical: Bool) { _ = critical }
     }
     private final class FakeMessageSummarizer: @unchecked Sendable, MessageSummarizerPort {
@@ -663,14 +663,14 @@ final class EndToEndContractTests: XCTestCase {
             message(1, room: "1"), message(2, room: "2"), message(3, room: "3"),
             message(4, room: "4"), message(5, room: "1", sequence: 2)
         ])
-        h.threadReplyWatcher.onThreadReadThrough?("1", 1)
+        h.threadReplyWatcher.onThreadReadThrough?("1", 1, nil)
         XCTAssertEqual(displayedRooms(), ["1", "2", "3", "4"])
         XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.first?.groupedNotifications.map(\.recId), [5])
 
         h.threadReplyWatcher.onNotifications?([message(6, room: "5")])
         XCTAssertEqual(displayedRooms(), ["2", "3", "4", "5"])
 
-        h.threadReplyWatcher.onThreadReadThrough?("2", 1)
+        h.threadReplyWatcher.onThreadReadThrough?("2", 1, nil)
         XCTAssertEqual(displayedRooms(), ["3", "4", "5"], "A retained banner must still accept read sync")
         XCTAssertEqual(h.engine.visibleCount, 3)
     }
