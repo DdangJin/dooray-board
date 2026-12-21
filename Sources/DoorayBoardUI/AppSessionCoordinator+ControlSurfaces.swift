@@ -82,6 +82,7 @@ extension AppSessionCoordinator {
             calendar: cal
         )
         state.bannerReplayAllCount = recent.bannerReplayAllCount
+        state.settingsThreadParents = engine.settingsThreadParents
         if !settings.privacyModeEnabled && (!settings.hiddenChannelIds.isEmpty || !settings.mutedUntilByChannelId.isEmpty) {
             state.mutedConversationTitles = engine.mutedConversationTitles
         }
@@ -297,7 +298,7 @@ extension AppSessionCoordinator {
             performAction { self?.addVIPRoom(title: title) }
         }
         callbacks.onToggleVIPRoom = { [weak self] title in
-            performAction { self?.toggleVIPRoom(title: title) }
+            performAction { self?.removeVIPRule(title: title) }
         }
         callbacks.onToggleGlobalHotKeys = { [weak self] in
             performAction { self?.toggleEnableGlobalHotKeys() }

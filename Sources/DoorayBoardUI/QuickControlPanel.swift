@@ -50,6 +50,7 @@ public struct QuickControlState: Sendable {
     public var dismissedHistory: [ChannelCard]
     public var snoozedCards: [SnoozedCard]
     public var recentTitles: [String]
+    var settingsThreadParents: [String: String] = [:]
     var mutedConversationTitles: [String: String] = [:]
     public var visibleCount: Int
     public var pausedArrivalCount: Int

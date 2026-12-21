@@ -1237,6 +1237,164 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertTrue(h.workspace.openedURLs.last?.absoluteString.contains("5501") ?? false)
     }
 
+    func testSettingsRecentRoomsMaskConfirmedThreadTopicInPrivacyMode() throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        let parent = "Room | Operations"
+        let topic = "private topic"
+        let title = "\(parent) | \(topic)"
+        let thread = ThreadIdentity(channelId: "42", parentRoom: parent, topic: topic)
+        let notification = DoorayNotification(
+            recId: 1, title: title, subtitle: nil, body: "Example reply",
+            deliveredDate: h.clock.now(), isTest: false, channelId: thread.channelId, thread: thread
+        )
+        let secondTitle = "\(parent) | second topic"
+        let secondThread = ThreadIdentity(channelId: "43", parentRoom: parent, topic: "second topic")
+        let secondNotification = DoorayNotification(
+            recId: 2, title: secondTitle, subtitle: nil, body: "Another reply",
+            deliveredDate: h.clock.now(), isTest: false, channelId: secondThread.channelId, thread: secondThread
+        )
+        h.coordinator.handleWatcherEvent(.notifications([notification, secondNotification]))
+        let refreshState = { h.coordinator.buildQuickControlState(displays: [h.display]) }
+        let controller = SettingsWindowController(
+            state: refreshState(), callbacks: h.coordinator.buildSettingsWindowCallbacks()
+        )
+        defer { controller.close() }
+        controller.selectTabForTesting(index: 2)
+        let page = try XCTUnwrap(controller.tabViewForTesting.selectedTabViewItem?.view)
+
+        func visibleLabels() -> [String] {
+            allSubviews(in: page).compactMap { ($0 as? NSTextField)?.stringValue }
+        }
+        func buttons(_ title: String) -> [NSButton] {
+            allSubviews(in: page).compactMap { $0 as? NSButton }.filter { $0.title == title }
+        }
+        func assertTopicsAreNotExposed() {
+            let exposed = allSubviews(in: page).filter { $0 !== controller.roomsSearchFieldForTesting }.flatMap { view in
+                [view.toolTip, view.accessibilityLabel(), view.accessibilityHelp(),
+                 view.accessibilityValue() as? String, (view as? NSTextField)?.stringValue]
+                    .compactMap { $0 }
+            }
+            XCTAssertFalse(exposed.contains { $0.contains(topic) || $0.contains(secondThread.topic) })
+        }
+
+        XCTAssertTrue(visibleLabels().contains(title), "The recent thread row is present before masking")
+        controller.setRoomsSearchQueryForTesting(topic)
+        h.settings.update { $0.privacyModeEnabled = true }
+        controller.refresh(state: refreshState())
+        XCTAssertTrue(controller.roomsSearchFieldForTesting.stringValue.isEmpty)
+
+        XCTAssertFalse(DefaultBannerPresenter.accessibilitySummary(
+            for: notification, privacyModeEnabled: true
+        ).contains(topic), "The banner masks the same confirmed thread topic")
+        assertTopicsAreNotExposed()
+
+        controller.setRoomsSearchQueryForTesting(topic)
+        XCTAssertTrue(buttons("숨기기").isEmpty, "A private topic must not match a room row")
+        controller.setRoomsSearchQueryForTesting(parent)
+        let muteButtons = buttons("숨기기")
+        let vipButtons = buttons("VIP 지정")
+        XCTAssertEqual(muteButtons.count, 2)
+        XCTAssertEqual(vipButtons.count, 2)
+        XCTAssertEqual(Set(muteButtons.compactMap { $0.accessibilityLabel() }).count, 2)
+        try XCTUnwrap(vipButtons.first).performClick(nil)
+        let configuredVIP = try XCTUnwrap(h.settings.load().vipChannelTitles.first)
+        XCTAssertTrue([title, secondTitle].contains(configuredVIP))
+        try XCTUnwrap(muteButtons.last).performClick(nil)
+        let configuredHidden = try XCTUnwrap(h.settings.load().hiddenChannelTitles.first)
+        XCTAssertEqual(Set([configuredVIP, configuredHidden]), Set([title, secondTitle]))
+    }
+
+    func testSettingsMasksConfiguredThreadRulesWithoutChangingTheirKeys() throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let first = "Room | private topic"
+        let alias = "[TEST] \(first)"
+        let other = "Room | second topic"
+        let literal = "Literal room"
+        let literalWithSeparator = "Other | Literal title"
+        let now = Date(timeIntervalSince1970: 1_796_173_200)
+        let expiry = now.addingTimeInterval(600)
+        let h = makeHarness(now: now)
+        defer { h.overlay.stop() }
+        for (recId, id, title, topic) in [(1, "100", first, "private topic"), (2, "101", other, "second topic")] {
+            let thread = ThreadIdentity(channelId: id, parentRoom: "Room", topic: topic)
+            h.coordinator.handleWatcherEvent(.notifications([DoorayNotification(
+                recId: Int64(recId), title: title, subtitle: nil, body: "Example reply",
+                deliveredDate: now, isTest: false, channelId: id, thread: thread
+            )]))
+        }
+        _ = h.engine.muteRoom(.conversation("100"))
+        _ = h.engine.muteRoom(.conversation("101"), duration: expiry.timeIntervalSince(now))
+        let rules: Set<String> = [first, alias, other, literal, literalWithSeparator]
+        h.settings.update {
+            $0.hiddenChannelTitles = rules
+            $0.mutedUntilByTitle = Dictionary(uniqueKeysWithValues: rules.map { ($0, expiry) })
+            $0.vipChannelTitles = rules
+        }
+        let refreshState = { h.coordinator.buildQuickControlState(displays: [h.display]) }
+        var state = refreshState()
+        let controller = SettingsWindowController(
+            state: state, callbacks: h.coordinator.buildSettingsWindowCallbacks()
+        )
+        defer { controller.close() }
+        controller.selectTabForTesting(index: 2)
+        let page = try XCTUnwrap(controller.tabViewForTesting.selectedTabViewItem?.view)
+        func buttons(_ title: String) -> [NSButton] {
+            allSubviews(in: page).compactMap { $0 as? NSButton }.filter { $0.title == title }
+        }
+
+        XCTAssertTrue(allSubviews(in: page).compactMap { ($0 as? NSTextField)?.stringValue }
+            .contains { $0.contains(first) && $0.contains("개별 대화방") })
+        h.settings.update { $0.privacyModeEnabled = true }
+        state.settings.privacyModeEnabled = true
+        controller.refresh(state: state)
+        let exposed = allSubviews(in: page).flatMap { view in
+            [view.toolTip, view.accessibilityLabel(), view.accessibilityHelp(),
+             view.accessibilityValue() as? String, (view as? NSTextField)?.stringValue].compactMap { $0 }
+        }
+        XCTAssertFalse(exposed.contains { $0.contains("private topic") || $0.contains("second topic") })
+        XCTAssertTrue(exposed.contains(literal))
+
+        controller.setRoomsSearchQueryForTesting("private topic")
+        for action in ["VIP 해제", "해제", "일시 해제"] {
+            XCTAssertTrue(buttons(action).isEmpty, "Private topic matched action \(action)")
+        }
+        controller.setRoomsSearchQueryForTesting("Room")
+        // Search does not change the underlying keys or collapse equivalent-looking rules.
+        for action in ["VIP 해제", "해제", "일시 해제"] {
+            let controls = buttons(action)
+            XCTAssertEqual(controls.count, 4)
+            XCTAssertEqual(Set(controls.compactMap { $0.accessibilityLabel() }).count, 4)
+        }
+
+        controller.setRoomsSearchQueryForTesting("[TEST]")
+        for action in ["VIP 해제", "해제", "일시 해제"] {
+            XCTAssertEqual(buttons(action).count, 1)
+            try XCTUnwrap(buttons(action).first).performClick(nil)
+            controller.refresh(state: refreshState())
+            XCTAssertTrue(buttons(action).isEmpty)
+        }
+        XCTAssertEqual(h.settings.load().vipChannelTitles, rules.subtracting([alias]))
+        XCTAssertEqual(h.settings.load().hiddenChannelTitles, rules.subtracting([alias]))
+        XCTAssertEqual(Set(h.settings.load().mutedUntilByTitle.keys), rules.subtracting([alias]))
+
+        controller.setRoomsSearchQueryForTesting("개별 대화방")
+        try XCTUnwrap(buttons("해제").first).performClick(nil)
+        XCTAssertTrue(h.settings.load().hiddenChannelIds.isEmpty)
+        XCTAssertEqual(h.settings.load().mutedUntilByChannelId, ["101": expiry])
+        controller.refresh(state: refreshState())
+        try XCTUnwrap(buttons("일시 해제").first).performClick(nil)
+        XCTAssertTrue(h.settings.load().mutedUntilByChannelId.isEmpty)
+
+        controller.setRoomsSearchQueryForTesting("")
+        h.settings.update { $0.privacyModeEnabled = false }
+        controller.refresh(state: refreshState())
+        let labels = allSubviews(in: page).compactMap { ($0 as? NSTextField)?.stringValue }
+        XCTAssertTrue(labels.contains(other))
+        XCTAssertTrue(labels.contains(literalWithSeparator))
+    }
+
     // 4. Production-wired SettingsWindowController 4-tab E2E loop
     func testProductionSettingsWindowFourTabE2ELoop() throws {
         let now = Date(timeIntervalSince1970: 1_796_173_200)

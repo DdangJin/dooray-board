@@ -238,6 +238,26 @@ extension BoardEngine {
         return id.map(RoomMuteTarget.conversation)
     }
 
+    package var settingsThreadParents: [String: String] {
+        lock.lock()
+        defer { lock.unlock() }
+        var parents: [String: String] = [:]
+        func record(_ item: DoorayNotification) {
+            if let thread = item.thread { parents[item.title] = thread.parentRoom }
+        }
+        for alias in mutedTitleAliases {
+            if let thread = alias.thread { parents[alias.title] = thread.parentRoom }
+        }
+        for cards in [_snapshot.cards, _snapshot.dismissedHistory, mutedCardRestoreBuffer] {
+            for card in cards { card.retainedMessages.forEach(record) }
+        }
+        for entry in _snapshot.snoozedCards { entry.card.retainedMessages.forEach(record) }
+        pausedArrivals.forEach(record)
+        bannerNotifications.forEach(record)
+        _snapshot.recentNotifications.forEach(record)
+        return parents
+    }
+
     package var mutedConversationTitles: [String: String] {
         lock.lock()
         defer { lock.unlock() }
@@ -351,6 +371,15 @@ extension BoardEngine {
         changeVIPChannel(title: title, toggle: false)
     }
 
+    package func removeVIPRule(title: String) -> [BoardEffect] {
+        lock.lock()
+        defer { lock.unlock() }
+        var removed = false
+        _ = settingsStore.update { removed = $0.vipChannelTitles.remove(title) != nil }
+        guard removed else { return [] }
+        return applyVIPRuleChangeLocked()
+    }
+
     private func changeVIPChannel(title: String, toggle: Bool) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
@@ -373,6 +402,10 @@ extension BoardEngine {
             changed = settings.vipChannelTitles.insert(title).inserted
         }
         guard changed else { return [] }
+        return applyVIPRuleChangeLocked()
+    }
+
+    private func applyVIPRuleChangeLocked() -> [BoardEffect] {
         updatePausedCatchUpSnapshotLocked()
         return applyFilterChangesLocked()
     }

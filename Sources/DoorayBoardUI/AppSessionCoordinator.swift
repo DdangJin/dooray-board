@@ -878,6 +878,12 @@ public final class AppSessionCoordinator {
         onStatusIconNeedsUpdate?()
     }
 
+    func removeVIPRule(title: String) {
+        applyEffects(engine.removeVIPRule(title: title))
+        overlayCoordinator.refreshAppearance()
+        onStatusIconNeedsUpdate?()
+    }
+
     public func toggleVIPRoom(title: String) {
         applyEffects(engine.toggleVIPChannel(title: title))
         overlayCoordinator.refreshAppearance()
@@ -1282,9 +1288,10 @@ public final class AppSessionCoordinator {
     }
 
     public func unmuteTemporaryRoom(title: String) {
-        applyEffects(engine.unmuteTemporaryChannel(title: title))
+        settingsStore.update { $0.mutedUntilByTitle.removeValue(forKey: title) }
         overlayCoordinator.refreshAppearance()
         onStatusIconNeedsUpdate?()
+        rescheduleMaintenanceIfAwake()
     }
 
     public func unmuteAllRooms() {

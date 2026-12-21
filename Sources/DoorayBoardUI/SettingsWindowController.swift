@@ -104,6 +104,10 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private static let tabIdentifiers = Page.allCases.map(\.identifier)
 
     private struct RoomsRenderKey: Equatable {
+        struct TitleRow: Equatable {
+            let key: String
+            let label: String
+        }
         struct Rule: Equatable {
             let title: String
             let target: RoomMuteTarget
@@ -113,7 +117,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             let remaining: String
         }
         struct RecentRoom: Equatable {
-            let title: String
+            let room: TitleRow
             let canMarkVIP: Bool
         }
 
@@ -121,7 +125,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         let vipCount: Int
         let tempMuteCount: Int
         let hidden: [Rule]
-        let vip: [String]
+        let vip: [TitleRow]
         let tempMutes: [TempMute]
         let recent: [RecentRoom]
         let isSearching: Bool
@@ -313,6 +317,10 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     }
 
     public func refresh(state: QuickControlState) {
+        if state.settings.privacyModeEnabled && !self.state.settings.privacyModeEnabled {
+            roomsSearchField.abortEditing()
+            roomsSearchField.stringValue = ""
+        }
         if pendingFontScalePercent != nil && self.state.settings.fontScalePercent != state.settings.fontScalePercent {
             fontScaleCommitWorkItem.cancel()
             pendingFontScalePercent = nil
@@ -1368,19 +1376,51 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         }
 
         func titleOrder(_ lhs: String, _ rhs: String) -> Bool {
-            lhs.localizedStandardCompare(rhs) == .orderedAscending
+            let order = lhs.localizedStandardCompare(rhs)
+            return order == .orderedAscending || (order == .orderedSame && lhs < rhs)
         }
 
-        var hidden = settings.hiddenChannelTitles.map { RoomsRenderKey.Rule(title: $0, target: .title($0)) }
-        var activeTempMutes = settings.mutedUntilByTitle.compactMap { title, until -> (rule: RoomsRenderKey.Rule, until: Date)? in
-            guard until > now else { return nil }
-            return (RoomsRenderKey.Rule(title: title, target: .title(title)), until)
+        let masked = settings.privacyModeEnabled
+        func titleRows(_ keys: some Sequence<String>) -> [RoomsRenderKey.TitleRow] {
+            let rows = keys.map { key in
+                let label: String
+                if masked, let parent = state.settingsThreadParents[key] {
+                    label = ChannelTitleMatcher.displayTitle(parent)
+                } else {
+                    label = ChannelTitleMatcher.displayTitle(key, hidingThreadTopic: masked)
+                }
+                return RoomsRenderKey.TitleRow(key: key, label: label)
+            }.sorted { lhs, rhs in
+                lhs.label == rhs.label ? titleOrder(lhs.key, rhs.key) : titleOrder(lhs.label, rhs.label)
+            }
+            guard masked else { return rows }
+            // Disambiguate before filtering so search does not rename a control.
+            var index = 0
+            return rows.indices.map { i in
+                let row = rows[i]
+                let previousMatches = i > 0 && rows[i - 1].label == row.label
+                let nextMatches = i + 1 < rows.count && rows[i + 1].label == row.label
+                guard previousMatches || nextMatches else { return row }
+                index = previousMatches ? index + 1 : 1
+                return RoomsRenderKey.TitleRow(key: row.key, label: "\(row.label) (\(index))")
+            }
+        }
+
+        var hidden = titleRows(settings.hiddenChannelTitles).map {
+            RoomsRenderKey.Rule(title: $0.label, target: .title($0.key))
+        }
+        let activeTitleKeys = settings.mutedUntilByTitle.lazy.filter { $0.value > now }.map(\.key)
+        var activeTempMutes = titleRows(activeTitleKeys).compactMap { room in
+            settings.mutedUntilByTitle[room.key].map {
+                (rule: RoomsRenderKey.Rule(title: room.label, target: .title(room.key)), until: $0)
+            }
         }
         let activeIdMutes = settings.mutedUntilByChannelId.filter { $0.value > now }
         let targetedIds = settings.hiddenChannelIds.union(activeIdMutes.keys).sorted()
         for (index, id) in targetedIds.enumerated() {
             let scope = "개별 대화방 \(index + 1)"
-            let label = state.mutedConversationTitles[id].map { "\($0) (\(scope))" } ?? scope
+            let label = (!masked ? state.mutedConversationTitles[id] : nil)
+                .map { "\(ChannelTitleMatcher.displayTitle($0)) (\(scope))" } ?? scope
             let rule = RoomsRenderKey.Rule(title: label, target: .conversation(id))
             if settings.hiddenChannelIds.contains(id) { hidden.append(rule) }
             if let until = activeIdMutes[id] { activeTempMutes.append((rule, until)) }
@@ -1393,19 +1433,18 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
                     remaining: BoardFormatters.formatWakeTime($0.until, relativeTo: now, calendar: calendar)
                 )
             }
-        let recent = state.recentTitles.lazy.filter { title in
-            matchesQuery(title) && !settings.isChannelMuted(title, at: now)
-        }.sorted(by: titleOrder).map {
-            RoomsRenderKey.RecentRoom(title: $0, canMarkVIP: !settings.isVIPChannel(title: $0))
-        }
+        let recent = titleRows(state.recentTitles.lazy.filter { !settings.isChannelMuted($0, at: now) })
+            .lazy.filter { matchesQuery($0.label) }.map {
+                RoomsRenderKey.RecentRoom(room: $0, canMarkVIP: !settings.isVIPChannel(title: $0.key))
+            }
         let renderKey = RoomsRenderKey(
             hiddenCount: hidden.count,
             vipCount: settings.vipChannelTitles.count,
             tempMuteCount: tempMutes.isEmpty ? 0 : activeTempMutes.count,
             hidden: hidden.lazy.filter { matchesQuery($0.title) }.sorted { titleOrder($0.title, $1.title) },
-            vip: settings.vipChannelTitles.lazy.filter(matchesQuery).sorted(by: titleOrder),
+            vip: titleRows(settings.vipChannelTitles).filter { matchesQuery($0.label) },
             tempMutes: tempMutes,
-            recent: recent,
+            recent: Array(recent),
             isSearching: !query.isEmpty
         )
         if let lastRoomsRenderKey, lastRoomsRenderKey == renderKey {
@@ -1430,10 +1469,10 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             emptyVIP.textColor = .secondaryLabelColor
             roomsStackView.addArrangedSubview(emptyVIP)
         } else {
-            for title in renderKey.vip {
-                let row = makeRoomRow(title: title, buttonTitle: "VIP 해제", action: #selector(vipRoomToggleClicked(_:)))
+            for room in renderKey.vip {
+                let row = makeRoomRow(title: room.label, buttonTitle: "VIP 해제", action: #selector(vipRoomToggleClicked(_:)))
                 if let btn = row.arrangedSubviews.last as? NSButton {
-                    vipTitleByButtonId[ObjectIdentifier(btn)] = title
+                    vipTitleByButtonId[ObjectIdentifier(btn)] = room.key
                 }
                 roomsStackView.addArrangedSubview(row)
                 row.widthAnchor.constraint(equalTo: roomsStackView.widthAnchor).isActive = true
@@ -1488,15 +1527,14 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             emptyLabel.textColor = .secondaryLabelColor
             roomsStackView.addArrangedSubview(emptyLabel)
         } else {
-            for room in renderKey.recent {
-                let row = makeRoomRow(title: room.title, buttonTitle: "숨기기", action: #selector(muteRoomClicked(_:)))
+            for recent in renderKey.recent {
+                let room = recent.room
+                let row = makeRoomRow(title: room.label, buttonTitle: "숨기기", action: #selector(muteRoomClicked(_:)))
                 if let muteBtn = row.arrangedSubviews.last as? NSButton {
-                    muteTitleByButtonId[ObjectIdentifier(muteBtn)] = room.title
-                    if room.canMarkVIP {
-                        let vipBtn = NSButton(title: "VIP 지정", target: self, action: #selector(vipRecentRoomAddClicked(_:)))
-                        vipBtn.bezelStyle = .rounded
-                        vipBtn.controlSize = .small
-                        vipTitleByButtonId[ObjectIdentifier(vipBtn)] = room.title
+                    muteTitleByButtonId[ObjectIdentifier(muteBtn)] = room.key
+                    if recent.canMarkVIP {
+                        let vipBtn = makeRoomButton(title: "VIP 지정", roomLabel: room.label, action: #selector(vipRecentRoomAddClicked(_:)))
+                        vipTitleByButtonId[ObjectIdentifier(vipBtn)] = room.key
                         row.insertArrangedSubview(vipBtn, at: max(0, row.arrangedSubviews.count - 1))
                     }
                 }
@@ -1513,7 +1551,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         row.spacing = 8
         row.translatesAutoresizingMaskIntoConstraints = false
 
-        let label = NSTextField(labelWithString: ChannelTitleMatcher.displayTitle(title))
+        let label = NSTextField(labelWithString: title)
         label.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
         label.lineBreakMode = .byTruncatingMiddle
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -1521,14 +1559,18 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        let button = NSButton(title: buttonTitle, target: self, action: action)
-        button.bezelStyle = .rounded
-        button.controlSize = .small
-
         row.addArrangedSubview(label)
         row.addArrangedSubview(spacer)
-        row.addArrangedSubview(button)
+        row.addArrangedSubview(makeRoomButton(title: buttonTitle, roomLabel: title, action: action))
         return row
+    }
+
+    private func makeRoomButton(title: String, roomLabel: String, action: Selector) -> NSButton {
+        let button = NSButton(title: title, target: self, action: action)
+        button.bezelStyle = .rounded
+        button.controlSize = .small
+        button.setAccessibilityLabel("\(roomLabel), \(title)")
+        return button
     }
 
     private func saveMentionKeywords(onlyIfChanged: Bool = false) {
