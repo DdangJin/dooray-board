@@ -58,14 +58,18 @@ case ${0##*/} in
                         elif [[ -f registered-argument-zero ]]; then
                             printf '\targuments = {\n\t\t%s\n\t\t--quiet\n\t}\n' "$(<registered-argument-zero)"
                         fi
+                        if [[ -f registered-policy-evidence ]]; then cat registered-policy-evidence; fi
+                        if [[ -f registered-properties ]]; then
+                            printf '\tproperties = %s\n' "$(<registered-properties)"
+                        fi
                     else
-                        printf '\targuments = {\n\t\t%s\n\t}\n' "$sandbox/DoorayBoard.app/Contents/MacOS/DoorayBoard"
+                        printf '\targuments = {\n\t\t%s\n\t}\n\tproperties = keepalive | runatload | inferred program\n' "$sandbox/DoorayBoard.app/Contents/MacOS/DoorayBoard"
                     fi
                     printf '}\n'
                 fi ;;
             bootout) [[ $2 == "gui/$(id -u)/io.github.ddangjin.dooray-board" ]] || exit 90
                 [[ $SCENARIO != bootout ]] || exit 5
-                rm -f "$sandbox/registered" "$sandbox/registered-arguments"
+                rm -f "$sandbox/registered" "$sandbox/registered-arguments" "$sandbox/registered-properties" "$sandbox/registered-policy-evidence"
                 if [[ $SCENARIO == signal-bootout* ]]; then
                     [[ $PPID == "${FIXTURE_TARGET_PID:-}" ]] || exit 90
                     /bin/kill -HUP "$PPID"
@@ -98,6 +102,15 @@ case ${0##*/} in
                             for ((index=0; index<count; index++)); do
                                 plutil -extract "ProgramArguments.$index" raw -expect string -o - "$3"
                             done > "$sandbox/registered-arguments" ;;
+                        bootstrap-policy-*)
+                            properties=
+                            if [[ $(plutil -extract KeepAlive raw -expect bool -o - "$3" 2>/dev/null) == true ]]; then
+                                properties=keepalive
+                            fi
+                            if [[ $(plutil -extract RunAtLoad raw -expect bool -o - "$3" 2>/dev/null) == true ]]; then
+                                properties="${properties:+$properties | }runatload"
+                            fi
+                            printf '%s\n' "$properties" > registered-properties ;;
                     esac
                 else
                     case $SCENARIO in
@@ -159,11 +172,12 @@ seed_launch_case() {
     printf '%s\n' "$plist" > registered-path
     printf '%s\n' "$app/Contents/MacOS/DoorayBoard" > registered-program
     printf 'unrelated\n' > other-agent
-    /bin/rm -f absolute-alias disabled lookup-error registered-argument-zero registered-arguments
+    /bin/rm -f absolute-alias disabled lookup-error registered-argument-zero registered-arguments registered-policy-evidence
+    : > registered-properties
     : > events
 }
 run_case() {
-    local command=$1 expected=$3 result=0 script="$1.sh"
+    local command=$1 expected=$3 result=0 script="$1.sh" keepalive=false runatload=false
     export SCENARIO=$2
     seed_launch_case
     case $SCENARIO in
@@ -181,6 +195,29 @@ run_case() {
             cp "$plist" original.plist
             printf '%s\n' "$app/Contents/MacOS/DoorayBoard" '--display' "$live_display" > original-arguments
             cp original-arguments registered-arguments ;;
+        bootstrap-policy-*)
+            case $SCENARIO in
+                bootstrap-policy-keepalive-off) printf 'keepalive | runatload\n' > registered-properties; runatload=true ;;
+                bootstrap-policy-keepalive-on) printf 'runatload\n' > registered-properties; keepalive=true; runatload=true ;;
+                bootstrap-policy-run-at-load-off) printf 'runatload\n' > registered-properties ;;
+                bootstrap-policy-run-at-load-on) runatload=true ;;
+                bootstrap-policy-match) printf 'keepalive | runatload\n' > registered-properties; keepalive=true; runatload=true ;;
+                bootstrap-policy-missing) /bin/rm -f registered-properties ;;
+                bootstrap-policy-conditional-live)
+                    printf 'runatload\n' > registered-properties
+                    printf '\tsemaphores = {\n\t\tsuccessful exit => 1\n\t}\n' > registered-policy-evidence
+                    runatload=true ;;
+                bootstrap-policy-pathstate-live)
+                    printf '\tevent triggers = {\n\t\tcom.apple.launchd.PathState => {\n\t\t\tkeepalive = 1\n\t\t\tstream = com.apple.fsevents.matching\n\t\t}\n\t}\n' > registered-policy-evidence ;;
+            esac
+            if [[ $SCENARIO == bootstrap-policy-conditional-saved ]]; then
+                plutil -insert KeepAlive -dictionary "$plist"
+                plutil -insert KeepAlive.Crashed -bool YES "$plist"
+            else
+                plutil -insert KeepAlive -bool "$keepalive" "$plist"
+            fi
+            plutil -insert RunAtLoad -bool "$runatload" "$plist"
+            cp "$plist" original.plist ;;
         alias) ln -s "$app/Contents/MacOS/DoorayBoard" absolute-alias ;;
         other-registration) printf '%s\n' "$HOME/Library/LaunchAgents/other.plist" > registered-path ;;
         other-registered-program)
@@ -262,6 +299,22 @@ run_case() {
                     echo "$SCENARIO: expected the matching prior job to be restored after bootstrap failure" >&2
                     exit 1
                 fi ;;
+            bootstrap-policy-match)
+                if ! cmp -s "$plist" original.plist || [[ $(<registered) != original ||
+                   $(<registered-properties) != 'keepalive | runatload' ]] ||
+                   ! grep -q '^launchctl bootout ' events || ! grep -q '^launchctl bootstrap ' events; then
+                    echo "$SCENARIO: expected the matching prior startup policy to be restored" >&2
+                    cat output events >&2
+                    exit 1
+                fi ;;
+            bootstrap-policy-*)
+                if ! cmp -s "$plist" original.plist || [[ $(<registered) != original ]] ||
+                   grep -Eq '^(launchctl (bootout|bootstrap|enable|disable) |p?kill )' events ||
+                   ! grep -Fq 'Cannot verify the previous LaunchAgent startup policy' output; then
+                    echo "$SCENARIO: expected refusal before changing the installed startup policy" >&2
+                    cat output events >&2
+                    exit 1
+                fi ;;
             bootstrap-disabled)
                 cmp "$plist" original.plist && [[ ! -e registered && -e disabled ]] || exit 1
                 grep -q '^launchctl disable ' events ;;
@@ -339,6 +392,9 @@ run_case uninstall missing 0
 run_case install-launchagent bootstrap 1
 run_case install-launchagent bootstrap-arguments-mismatch 1
 run_case install-launchagent bootstrap-arguments-match 1
+for policy in keepalive-off keepalive-on run-at-load-off run-at-load-on match missing conditional-live conditional-saved pathstate-live; do
+    run_case install-launchagent "bootstrap-policy-$policy" 1
+done
 run_case install-launchagent bootstrap-unloaded 1
 run_case install-launchagent bootstrap-fresh 1
 run_case install-launchagent bootstrap-disabled 1

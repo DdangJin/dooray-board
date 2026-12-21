@@ -88,9 +88,31 @@ launchagent_arguments_match() {
     done
 }
 
+launchagent_startup_matches() {
+    local plist=$1 properties=$2 flag key live saved
+    local token='[[:alnum:]]+([-/ ][[:alnum:]]+)*'
+    # An empty properties row represents no flags; a different format does not.
+    [[ -z $properties || $properties =~ ^$token(\ \|\ $token)*$ ]] || return 1
+    for key in KeepAlive RunAtLoad; do
+        case $key in
+            KeepAlive) flag=keepalive ;;
+            RunAtLoad) flag=runatload ;;
+        esac
+        live=false
+        if [[ " | $properties | " == *" | $flag | "* ]]; then live=true; fi
+        saved=false
+        if plutil -type "$key" "$plist" >/dev/null 2>&1; then
+            # A conditional KeepAlive cannot be verified by the Boolean flag.
+            saved=$(plutil -extract "$key" raw -expect bool -o - "$plist" 2>/dev/null) || return 1
+        fi
+        [[ $saved == "$live" ]] || return 1
+    done
+}
+
 read_service_registration() {
     local rollback_plist=${1-} info line path= program= has_program=0 status=0
     local has_arguments=0 in_arguments=0 malformed_arguments=0
+    local properties= property_rows=0 conditional_startup=0 in_event_triggers=0
     local -a arguments=()
     registered=0
     info=$(launchctl print "$SERVICE" 2>/dev/null) || status=$?
@@ -114,6 +136,14 @@ read_service_registration() {
                     has_arguments=1
                     in_arguments=1 ;;
                 $'\targuments = '*) malformed_arguments=1 ;;
+                $'\tproperties = '*)
+                    property_rows=$((property_rows + 1))
+                    properties=${line#$'\tproperties = '} ;;
+                $'\tsemaphores = {') conditional_startup=1 ;;
+                $'\tevent triggers = {') in_event_triggers=1 ;;
+                $'\t}') in_event_triggers=0 ;;
+                $'\t\tcom.apple.launchd.PathState => {')
+                    if (( in_event_triggers )); then conditional_startup=1; fi ;;
             esac
         done <<< "$info"
         if [[ $path != "$PLIST_PATH" && ! $path -ef "$PLIST_PATH" ]]; then
@@ -138,6 +168,13 @@ read_service_registration() {
             if (( in_arguments || malformed_arguments || ${#arguments[@]} == 0 )) ||
                ! launchagent_arguments_match "$rollback_plist" "${arguments[@]}"; then
                 echo "Error: Cannot verify the previous LaunchAgent arguments against $PLIST_PATH. No registration changes were made." >&2
+                return 1
+            fi
+            # launchctl print exposes independent Boolean flags, not a restorable
+            # definition of conditional KeepAlive. Do not infer it from job state.
+            if (( property_rows != 1 || conditional_startup )) ||
+               ! launchagent_startup_matches "$rollback_plist" "$properties"; then
+                echo "Error: Cannot verify the previous LaunchAgent startup policy against $PLIST_PATH. No registration changes were made." >&2
                 return 1
             fi
         fi
