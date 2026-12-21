@@ -157,7 +157,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     }
 
     /// Number displayed by status controls: board conversations or individual banner notifications.
-    package var visibleStatusCount: Int {
+    public var visibleStatusCount: Int {
         lock.lock()
         defer { lock.unlock() }
         return _snapshot.displayMode == .dedicatedBoard ? _snapshot.cards.count : bannerNotifications.count

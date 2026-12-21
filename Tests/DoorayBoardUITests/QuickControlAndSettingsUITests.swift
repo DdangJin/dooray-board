@@ -603,7 +603,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         XCTAssertFalse(clearBtn.isEnabled)
 
         let texts = collectSubviews(ofType: NSTextField.self, in: content).map(\.stringValue)
-        XCTAssertTrue(texts.contains(where: { $0.contains("+ 2건 더") || $0.contains("+2건 더") }))
+        XCTAssertTrue(texts.contains("대화방 2개 더"))
         XCTAssertEqual(panel.segmentedRowLabelsForTesting, ["표시 방식", "표시 시간", "글자 크기", "표시 위치"])
 
         let allViews = collectSubviews(ofType: NSView.self, in: content)
