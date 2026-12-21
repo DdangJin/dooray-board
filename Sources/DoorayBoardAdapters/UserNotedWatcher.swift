@@ -509,7 +509,10 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
 
         if !initialized {
             if !shouldEmitOnFirstInit {
-                switch queryRecentNotifications(db: db, appId: resolvedAppId, throughRecId: maxId, scanStartedAt: scanStartedAt) {
+                switch queryRecentNotifications(
+                    db: db, appId: resolvedAppId, throughRecId: maxId, scanStartedAt: scanStartedAt,
+                    limit: maxRecentNotifications
+                ) {
                 case .success(let recent):
                     statusLock.lock()
                     _recentNotifications = recent.items
@@ -551,6 +554,22 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
                 rewind = lastScanStartedAt.map { Rewind(previous: cursor, cutoff: $0, boundary: scanBoundary) }
                 scanBoundary.removeAll()
                 self.cursor = nil
+            } else if let lastScanStartedAt, scanStartedAt < lastScanStartedAt {
+                // The verified snapshot can widen the replay boundary after a clock rollback.
+                // Relearn the newly eligible history before a replacement can reuse its IDs.
+                switch queryRecentNotifications(
+                    db: db, appId: resolvedAppId, throughRecId: cursor.recId, scanStartedAt: scanStartedAt,
+                    limit: 0, expectedCursor: cursor
+                ) {
+                case .success(let history):
+                    recordScanBoundary(at: scanStartedAt, rows: history.boundary)
+                    if cursor.deliveredSec >= scanStartedAt {
+                        scanBoundary[cursor.recId] = cursor
+                    }
+                case .failure(let err):
+                    handleSQLiteError(err)
+                    return
+                }
             }
         }
 
@@ -718,9 +737,11 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         db: OpaquePointer,
         appId: Int64,
         throughRecId: Int64,
-        scanStartedAt: TimeInterval
+        scanStartedAt: TimeInterval,
+        limit: Int,
+        expectedCursor: RecordCursor? = nil
     ) -> Result<NotificationPage, SQLiteQueryError> {
-        // Capture identities at the cutoff even outside the 20 rows parsed for recent history.
+        // Include the expected checkpoint as the first row even if it predates the cutoff.
         let sql = """
             SELECT rec_id, delivered_date, data FROM record
             WHERE app_id = ?1 AND rec_id <= ?2
@@ -730,8 +751,8 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             ORDER BY rec_id DESC
             """
         return queryNotifications(
-            db: db, sql: sql, bindings: (appId, throughRecId, Int64(maxRecentNotifications)),
-            scanStartedAt: scanStartedAt, seedLimit: maxRecentNotifications
+            db: db, sql: sql, bindings: (appId, throughRecId, Int64(limit) + (expectedCursor == nil ? 0 : 1)),
+            scanStartedAt: scanStartedAt, seedLimit: limit, expectedCursor: expectedCursor
         )
     }
 

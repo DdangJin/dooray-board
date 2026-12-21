@@ -199,6 +199,65 @@ struct UserNotedWatcherTests {
         }
     }
 
+    @Test("A lower-ID replacement after clock rollback emits only rows newer than the last observed snapshot",
+          arguments: [false, true])
+    func replacementAfterClockRollback(observedRollback: Bool) throws {
+        try withTempDirectory { dir in
+            let dbPath = dir.appendingPathComponent("db").path
+            let nextPath = dir.appendingPathComponent("db.next").path
+            let clock = FakeClock()
+            let arrival = clock.now()
+            let history = makeNotifPlist(title: "History", subtitle: "", body: "Retained notification")
+            for path in [dbPath, nextPath] {
+                withTempSQLiteDB(at: path) { db in
+                    execSQLite(db, schemaSQL)
+                    execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (1, 'com.dooray.messenger');")
+                }
+            }
+            let watcher = UserNotedWatcher(
+                dbDirPath: dir.path, clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+            )
+            let titles = LockedArray<String>()
+            watcher.onEvent = { event in
+                if case .notifications(let batch) = event {
+                    titles.append(contentsOf: batch.map(\.title))
+                }
+            }
+            withTempSQLiteDB(at: dbPath) { db in
+                // Row 1 remains outside the 20 rows available for explicit recall.
+                for id in Int64(1)...30 {
+                    insertTestRecord(db, recId: id, appId: 1, deliveredDate: arrival, data: history)
+                }
+            }
+            watcher.pollOnceForTesting()
+            try #require(watcher.currentStatus == .watching(appId: 1, lastRecId: 30))
+            try #require(titles.isEmpty)
+            clock.advance(by: 60)
+            watcher.pollOnceForTesting()
+
+            clock.set(arrival)
+            if observedRollback {
+                watcher.pollOnceForTesting()
+                try #require(titles.isEmpty)
+            }
+            withTempSQLiteDB(at: nextPath) { db in
+                insertTestRecord(db, recId: 1, appId: 1, deliveredDate: arrival, data: history)
+                insertTestRecord(db, recId: 2, appId: 1, deliveredDate: arrival,
+                                 data: makeNotifPlist(title: "Fresh", subtitle: "", body: "New delivery"))
+                insertTestRecord(db, recId: 3, appId: 1, deliveredDate: arrival.addingTimeInterval(-1),
+                                 data: makeNotifPlist(title: "Older snapshot", subtitle: "", body: "Unseen history"))
+            }
+            let inode = StatSnapshot.capture(path: dbPath).inode
+            try #require(rename(nextPath, dbPath) == 0)
+            try #require(StatSnapshot.capture(path: dbPath).inode != inode)
+            watcher.pollOnceForTesting()
+            watcher.pollOnceForTesting()
+
+            #expect(watcher.currentStatus == .watching(appId: 1, lastRecId: 3))
+            #expect(titles.elements == (observedRollback ? ["Fresh"] : []))
+        }
+    }
+
     @Test("A replacement snapshot does not replay an already delivered row", arguments: [false, true])
     func replacementRetainingDeliveredRow(retainsRow: Bool) throws {
         try withTempDirectory { dir in
