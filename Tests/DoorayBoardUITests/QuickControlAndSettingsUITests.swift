@@ -13,7 +13,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         let panelSize = NSSize(width: 352, height: 420)
         let mainVisible = NSRect(x: 0, y: 0, width: 1440, height: 875)
 
-        // 1. Anchored below status bar item near top-right -> drops below anchor and clamps within 8pt margin
+        // 1. A status item flush with the screen's top edge leaves the full 8pt screen margin.
         let topRightAnchor = NSRect(x: 1360, y: 875, width: 48, height: 24)
         let placed = QuickControlLayout.panelFrame(
             anchorRect: topRightAnchor,
@@ -21,9 +21,17 @@ final class QuickControlAndSettingsUITests: XCTestCase {
             visibleFrame: mainVisible
         )
         XCTAssertEqual(placed.size, panelSize)
-        XCTAssertEqual(placed.maxY, topRightAnchor.minY - 6, accuracy: 0.5)
+        XCTAssertEqual(placed.maxY, mainVisible.maxY - 8, accuracy: 0.5)
         XCTAssertLessThanOrEqual(placed.maxX, mainVisible.maxX - 8 + 0.5)
         XCTAssertGreaterThanOrEqual(placed.minX, mainVisible.minX + 8 - 0.5)
+
+        let insetAnchor = topRightAnchor.offsetBy(dx: 0, dy: -10)
+        let placedBelow = QuickControlLayout.panelFrame(
+            anchorRect: insetAnchor,
+            panelSize: panelSize,
+            visibleFrame: mainVisible
+        )
+        XCTAssertEqual(placedBelow.maxY, insetAnchor.minY - 6, accuracy: 0.5)
 
         // 2. Anchored near bottom of a portrait/secondary display with negative origin -> flips above anchor & clamps
         let portraitVisible = NSRect(x: -1200, y: -400, width: 720, height: 1255)
@@ -36,6 +44,63 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         XCTAssertEqual(flipped.minX, portraitVisible.minX + 8, accuracy: 0.5)
         XCTAssertGreaterThanOrEqual(flipped.minY, portraitVisible.minY + 8 - 0.5)
         XCTAssertEqual(flipped.minY, lowAnchor.maxY + 6, accuracy: 0.5)
+    }
+
+    func testQuickControlLayoutClampsDetachedAnchorsOnAllSides() {
+        let visible = NSRect(x: -1000, y: -500, width: 800, height: 600)
+        let safe = visible.insetBy(dx: 8, dy: 8)
+        let size = NSSize(width: 352, height: 420)
+        let centerX = visible.midX
+        let centerY = visible.midY
+
+        let left = NSRect(x: visible.minX - 40, y: centerY, width: 32, height: 24)
+        let right = NSRect(x: visible.maxX + 40, y: centerY, width: 32, height: 24)
+        let above = NSRect(x: centerX, y: visible.maxY + 700, width: 32, height: 24)
+        let below = NSRect(x: centerX, y: visible.minY - 700, width: 32, height: 24)
+
+        let leftFrame = QuickControlLayout.panelFrame(anchorRect: left, panelSize: size, visibleFrame: visible)
+        XCTAssertEqual(leftFrame.minX, safe.minX)
+        XCTAssertTrue(safe.contains(leftFrame))
+        let rightFrame = QuickControlLayout.panelFrame(anchorRect: right, panelSize: size, visibleFrame: visible)
+        XCTAssertEqual(rightFrame.maxX, safe.maxX)
+        XCTAssertTrue(safe.contains(rightFrame))
+        let upperFrame = QuickControlLayout.panelFrame(anchorRect: above, panelSize: size, visibleFrame: visible)
+        XCTAssertEqual(upperFrame.maxY, safe.maxY)
+        let lowerFrame = QuickControlLayout.panelFrame(anchorRect: below, panelSize: size, visibleFrame: visible)
+        XCTAssertEqual(lowerFrame.minY, safe.minY)
+    }
+
+    func testQuickControlLayoutPinsOversizedFrameToSafeOriginWithoutResizing() {
+        let visible = NSRect(x: -1000, y: -500, width: 300, height: 220)
+        let size = NSSize(width: 352, height: 260)
+        let anchor = NSRect(x: -600, y: 400, width: 32, height: 24)
+
+        let frame = QuickControlLayout.panelFrame(anchorRect: anchor, panelSize: size, visibleFrame: visible)
+
+        XCTAssertEqual(frame.origin, visible.insetBy(dx: 8, dy: 8).origin)
+        XCTAssertEqual(frame.size, size)
+    }
+
+    func testQuickControlPanelMovesToRemainingDisplayWithStaleAnchor() {
+        let panel = QuickControlPanel(
+            callbacks: QuickControlCallbacks(),
+            motionInputProvider: { AccessibilityMotionInput() }
+        )
+        defer { panel.dismiss() }
+        let remaining = NSRect(x: -5000, y: -5000, width: 1280, height: 775)
+        let upper = remaining.offsetBy(dx: 0, dy: 800)
+        let anchor = NSRect(x: -4000, y: upper.maxY - 2, width: 48, height: 24)
+        let state = makeFontScaleState(percent: 100)
+        panel.show(anchoredTo: anchor, state: state, visibleFrameOverride: upper)
+        let initialFrame = panel.frame
+        XCTAssertTrue(upper.insetBy(dx: 8, dy: 8).contains(initialFrame))
+
+        // Replace only the resolved visible frame, as a screen refresh does when the anchor's screen is gone.
+        panel.show(anchoredTo: anchor, state: state, visibleFrameOverride: remaining)
+
+        XCTAssertLessThan(panel.frame.minY, initialFrame.minY)
+        XCTAssertEqual(panel.frame.maxY, remaining.maxY - 8, accuracy: 0.5)
+        XCTAssertTrue(remaining.insetBy(dx: 8, dy: 8).contains(panel.frame))
     }
 
     func testQuickControlPanelNonActivatingAdaptiveModesAndStayOpenActions() throws {

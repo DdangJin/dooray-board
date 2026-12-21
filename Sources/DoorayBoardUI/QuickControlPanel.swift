@@ -22,17 +22,12 @@ public enum QuickControlLayout {
 
         let belowY = anchorRect.minY - panelSize.height - 6
         let aboveY = anchorRect.maxY + 6
-        let resolvedY: CGFloat
-        if belowY >= safe.minY {
-            resolvedY = belowY
-        } else if aboveY + panelSize.height <= safe.maxY {
-            resolvedY = aboveY
-        } else {
-            let maxY = max(safe.minY, safe.maxY - panelSize.height)
-            resolvedY = min(maxY, max(safe.minY, belowY))
-        }
+        let minY = safe.minY
+        let maxY = max(minY, safe.maxY - panelSize.height)
+        let preferredY = belowY < minY && aboveY <= maxY ? aboveY : belowY
+        let clampedY = min(maxY, max(minY, preferredY))
 
-        return NSRect(x: clampedX, y: resolvedY, width: panelSize.width, height: panelSize.height)
+        return NSRect(x: clampedX, y: clampedY, width: panelSize.width, height: panelSize.height)
     }
 }
 
