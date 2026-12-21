@@ -146,19 +146,33 @@ extension BoardEngine {
         defer { lock.unlock() }
 
         guard !_snapshot.snoozedCards.isEmpty else { return [] }
-        let all = _snapshot.snoozedCards
-        _snapshot.snoozedCards.removeAll()
-        let nextWake = rescheduleSnoozeWakeLocked()
+        let settings = settingsStore.load()
+        let isBanner = settings.displayMode == .banner
+        guard !isBanner || !_snapshot.isScreenLocked else { return [] }
+
+        var remaining: [SnoozedCard] = []
+        var admittedBanners: Set<UUID> = []
         var effects: [BoardEffect] = []
-        for entry in all {
+        for entry in _snapshot.snoozedCards {
+            if isBanner {
+                // Do not evict a group admitted by this same request.
+                guard restoreBannerGroupLocked(entry.card, preferredID: nil, userRequested: true,
+                                               preserving: admittedBanners, to: &effects) else {
+                    remaining.append(entry)
+                    continue
+                }
+                admittedBanners.formUnion(entry.card.retainedMessages.lazy.map(\.id))
+            }
             logMessagesLocked(entry.card.retainedMessages, category: "board", event: "snoozeWoke", reason: "wakeAll")
             _ = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
         }
+        guard remaining.count < _snapshot.snoozedCards.count else { return [] }
+        _snapshot.snoozedCards = remaining
+        let nextWake = rescheduleSnoozeWakeLocked(after: isBanner ? clock.now() : .distantPast)
         sortAndCapCardsLocked(effects: &effects)
         _snapshot.highlightedCardId = nil
         _snapshot.pulseHighPriority = false
 
-        let settings = settingsStore.load()
         _snapshot.displayMode = settings.displayMode
         effects.append(.scheduleNextSnoozeWake(at: nextWake))
 
@@ -169,7 +183,6 @@ extension BoardEngine {
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
             effects.append(.renderBoard(_snapshot))
         } else {
-            for entry in all { restoreBannerGroupLocked(entry.card, preferredID: nil, userRequested: true, to: &effects) }
             effects.append(.notifyActiveCountChanged(visibleCountLocked))
         }
         return effects

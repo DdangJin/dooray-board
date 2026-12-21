@@ -305,12 +305,16 @@ extension BoardEngine {
                         _snapshot.cards.remove(at: cIdx)
                         autoExpireGraceByCardId.removeValue(forKey: cardId)
                     }
-                    if let bannerIndex = bannerNotifications.firstIndex(where: matchesRequest) {
+                    let bannerIndex = bannerNotifications.firstIndex(where: matchesRequest)
+                    if let bannerIndex {
                         bannerNotifications.remove(at: bannerIndex)
                         effects.append(.dismissBanner(notificationId))
                     }
                     sortAndCapCardsLocked(effects: &effects)
-                    effects.append(.notifyActiveCountChanged(visibleCountLocked))
+                    if bannerIndex != nil { retryDueBannerSnoozesLocked(to: &effects) }
+                    if !effects.contains(.notifyActiveCountChanged(visibleCountLocked)) {
+                        effects.append(.notifyActiveCountChanged(visibleCountLocked))
+                    }
                     if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
                         syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
                         effects.append(.renderBoard(_snapshot))
@@ -381,6 +385,12 @@ extension BoardEngine {
                 }
                 boundCardRetentionLocked(&_snapshot.snoozedCards[sIdx].card)
                 if upgradedToMention && !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) {
+                    if settings.displayMode == .banner {
+                        guard restoreBannerGroupLocked(_snapshot.snoozedCards[sIdx].card,
+                                                       preferredID: promotedMsg.id, to: &effects) else {
+                            return result(true, effects)
+                        }
+                    }
                     let entry = _snapshot.snoozedCards.remove(at: sIdx)
                     logMessagesLocked(entry.card.retainedMessages, category: "board", event: "snoozeWoke", reason: "mentionPromotion")
                     let nextWake = rescheduleSnoozeWakeLocked()
@@ -394,8 +404,6 @@ extension BoardEngine {
                             syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
                             effects.append(.renderBoard(_snapshot))
                         }
-                    } else if !_snapshot.isScreenLocked {
-                        restoreBannerGroupLocked(entry.card, preferredID: promotedMsg.id, to: &effects)
                     }
                     effects.append(.notifyActiveCountChanged(visibleCountLocked))
                     effects.append(.notifyPromotedToMention)
@@ -422,7 +430,10 @@ extension BoardEngine {
                 logDecisionLocked("toast", "filterRemoved", item: updated, reason: mutedByKeyword ? "mutedKeyword" : "priority")
                 bannerNotifications.remove(at: bIdx)
                 effects.append(.dismissBanner(updated.id))
-                effects.append(.notifyActiveCountChanged(visibleCountLocked))
+                retryDueBannerSnoozesLocked(to: &effects)
+                if !effects.contains(.notifyActiveCountChanged(visibleCountLocked)) {
+                    effects.append(.notifyActiveCountChanged(visibleCountLocked))
+                }
                 return result(true, effects)
             }
             if beforePriority != updated.priority {

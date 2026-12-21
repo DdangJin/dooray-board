@@ -1229,20 +1229,38 @@ struct BoardEngineTests {
         #expect(requests.count == (mode == .dedicatedBoard && substantive ? 1 : 0))
     }
 
-    @Test(arguments: ["free slot", "dismiss", "read", "manual", "early manual", "mode", "lock", "pause"])
+    @Test(arguments: ["free slot", "dismiss", "read", "manual", "early manual", "mode", "lock", "pause",
+                      "attachment", "attachment with board copy"])
     func snoozedBotWakeAtCapacity(trigger: String) throws {
-        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, mutedKeywords: ["[ad]"]))
         let bot = makeNotif(recId: 1, title: "Grafana Alerts", body: "Grafana: [FIRING:1] Alert",
                             deliveredDate: h.clock.now(), channelId: "123")
         try #require(bot.priority == .bot)
         h.engine.show(bot)
         h.engine.snoozeCard(cardId: bot.id, duration: 60)
         let snooze = try #require(h.engine.snapshot.snoozedCards.first)
-        let dms = (1...(trigger == "free slot" ? 3 : 4)).map { index in
-            makeNotif(recId: Int64(10 + index), title: "Person \(index)", body: "Direct message \(index)",
-                      deliveredDate: h.clock.now(), channelId: String(index))
+        let usesAttachment = trigger.hasPrefix("attachment")
+        let dmCount = trigger == "free slot" ? 3 : 4
+        let dms = (1...dmCount).map { index -> DoorayNotification in
+            let body = index == 1 && usesAttachment ? "사진을 보냈습니다." : "Direct message \(index)"
+            return makeNotif(recId: Int64(10 + index), title: "Person \(index)", body: body,
+                             deliveredDate: h.clock.now(), channelId: String(index))
         }
-        h.engine.showBatch(dms)
+        let firstDM = dms[0]
+        if trigger == "attachment with board copy" {
+            let delivery = h.engine.show(firstDM)
+            try #require(delivery.contains(.requestAttachmentEnrichment(notification: firstDM, channelId: "1")))
+            h.engine.snoozeCard(cardId: firstDM.id, duration: 120)
+            let dmSnooze = try #require(h.engine.snapshot.snoozedCards.last)
+            try #require(presented(h.engine.wakeSnoozedCard(cardId: dmSnooze.id)) == [firstDM.id])
+            try #require(h.engine.snapshot.cards.flatMap(\.messages).contains { $0.id == firstDM.id })
+            h.engine.showBatch(Array(dms.dropFirst()))
+        } else {
+            let delivery = h.engine.showBatch(dms)
+            if trigger == "attachment" {
+                try #require(delivery.contains(.requestAttachmentEnrichment(notification: firstDM, channelId: "1")))
+            }
+        }
         try #require(h.engine.bannerNotifications.map(\.id) == dms.map(\.id))
         h.scheduler.advance(by: 59)
         try #require(h.engine.snapshot.snoozedCards.map(\.id) == [snooze.id])
@@ -1266,6 +1284,15 @@ struct BoardEngineTests {
             effects = h.engine.dismissBanner(notificationId: dms[0].id)
         case "read":
             effects = h.engine.markChannelRead(channelId: "1", knownTitles: [])
+        case "attachment", "attachment with board copy":
+            let attachment = NotificationAttachment(title: "[ad] Notice", text: nil, titleLink: nil, colorHex: nil)
+            let result = h.engine.applyAttachment(notificationId: firstDM.id, channelId: "1", attachment: attachment)
+            #expect(result.applied)
+            #expect(result.effects.contains(.dismissBanner(firstDM.id)))
+            #expect(h.engine.bannerNotifications.map(\.id) == Array(dms.dropFirst()).map(\.id) + [bot.id])
+            #expect(!h.engine.snapshot.cards.flatMap(\.messages).contains { $0.id == firstDM.id })
+            #expect(presented(h.engine.applyAttachment(notificationId: firstDM.id, channelId: "1", attachment: attachment).effects).isEmpty)
+            effects = result.effects
         case "mode":
             h.engine.switchDisplayMode()
             #expect(h.engine.snapshot.snoozedCards.isEmpty)
@@ -1296,6 +1323,114 @@ struct BoardEngineTests {
         #expect(!h.engine.wakeDueSnoozedCards().contains(.showBanner(bot)))
         #expect(h.scheduler.pendingCount == 0)
         #expect(h.engine.bannerNotifications.filter { $0.id == bot.id }.count == 1)
+    }
+
+    @Test(arguments: [false, true])
+    func lockedAttachmentPromotionPreservesBannerSnooze(unlockAfterDeadline: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, mentionKeywords: ["@Demo"]))
+        let item = makeNotif(recId: 1, title: "Dooray! News", body: "사진을 보냈습니다.",
+                             deliveredDate: h.clock.now(), channelId: "1")
+        let delivery = h.engine.show(item)
+        try #require(delivery.contains(.requestAttachmentEnrichment(notification: item, channelId: "1")))
+        h.engine.snoozeCard(cardId: item.id, duration: 60)
+        let original = try #require(h.engine.snapshot.snoozedCards.first)
+        h.engine.setScreenLocked(true)
+        let attachment = NotificationAttachment(title: "@Demo Review", text: nil, titleLink: nil, colorHex: nil)
+
+        let result = h.engine.applyAttachment(notificationId: item.id, channelId: "1", attachment: attachment)
+        #expect(result.applied)
+        #expect(presented(result.effects).isEmpty)
+        #expect(!result.effects.contains(.notifyPromotedToMention))
+        #expect(h.engine.snapshot.cards.isEmpty)
+        let queued = try #require(h.engine.snapshot.snoozedCards.first)
+        #expect(queued.id == original.id)
+        #expect(queued.wakeAt == original.wakeAt)
+        #expect(queued.card.messages.first?.priority == .mention)
+        #expect(queued.card.messages.first?.attachment == attachment)
+        #expect(h.scheduler.pendingCount == 1)
+
+        if unlockAfterDeadline { h.scheduler.advance(by: 60) }
+        let unlock = h.engine.setScreenLocked(false)
+        if unlockAfterDeadline {
+            #expect(presented(unlock) == [item.id])
+        } else {
+            #expect(presented(unlock).isEmpty)
+            #expect(h.engine.snapshot.snoozedCards == [queued])
+            h.scheduler.advance(by: 60)
+        }
+
+        #expect(h.engine.snapshot.snoozedCards.isEmpty)
+        #expect(h.engine.bannerNotifications.map(\.id) == [item.id])
+        #expect(h.engine.bannerNotifications.first?.priority == .mention)
+        #expect(h.engine.bannerNotifications.first?.attachment == attachment)
+        #expect(h.scheduler.pendingCount == 0)
+        #expect(h.engine.wakeDueSnoozedCards().isEmpty)
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func wakeAllKeepsOverflowInSnooze(hidden: Bool, overdue: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let items = (1...5).map { index in
+            makeNotif(recId: Int64(index), title: "Grafana Alerts \(index)", body: "Grafana: [FIRING:1] Alert",
+                      deliveredDate: h.clock.now(), channelId: String(index))
+        }
+        for (index, item) in items.enumerated() {
+            h.engine.show(item)
+            h.engine.snoozeCard(cardId: item.id, duration: Double(60 + index))
+        }
+        let all = h.engine.snapshot.snoozedCards
+        try #require(all.flatMap(\.card.messages).map(\.id) == items.map(\.id))
+        let dms = (10...13).map { index in
+            makeNotif(recId: Int64(index), title: "Person \(index)", body: "Direct message \(index)",
+                      deliveredDate: h.clock.now(), channelId: String(index))
+        }
+        h.engine.showBatch(dms)
+        if overdue {
+            h.scheduler.advance(by: 64)
+            try #require(h.engine.snapshot.snoozedCards == all)
+            try #require(h.scheduler.pendingCount == 0)
+        }
+        if hidden { h.engine.setBannerStackHidden(true) }
+        try #require(h.engine.snapshot.isBannerStackHidden == hidden)
+
+        let effects = h.engine.wakeAllSnoozedCards()
+        let firstFour = items.prefix(4).map(\.id)
+        #expect(presented(effects) == (hidden ? [] : firstFour))
+        #expect(h.engine.bannerNotifications.map(\.id) == firstFour)
+        #expect(h.engine.snapshot.snoozedCards == Array(all.suffix(1)))
+        #expect(h.scheduler.pendingCount == (overdue ? 0 : 1))
+        if hidden { #expect(presented(h.engine.setBannerStackHidden(false)) == firstFour) }
+
+        let fifth = items[4]
+        let dismiss = h.engine.dismissBanner(notificationId: items[0].id)
+        #expect(presented(dismiss) == (overdue ? [fifth.id] : []))
+        if !overdue { h.scheduler.advance(by: 64) }
+        #expect(h.engine.snapshot.snoozedCards.isEmpty)
+        #expect(h.engine.bannerNotifications.map(\.id) == items.dropFirst().map(\.id))
+        #expect(h.engine.wakeDueSnoozedCards().isEmpty)
+        #expect(h.scheduler.pendingCount == 0)
+    }
+
+    @Test func wakeAllWhileLockedPreservesSnoozeUntilDue() throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let item = makeNotif(recId: 1, title: "Person", body: "Direct message",
+                             deliveredDate: h.clock.now(), channelId: "1")
+        h.engine.show(item)
+        h.engine.snoozeCard(cardId: item.id, duration: 60)
+        let snooze = try #require(h.engine.snapshot.snoozedCards.first)
+        h.engine.setScreenLocked(true)
+
+        #expect(h.engine.wakeAllSnoozedCards().isEmpty)
+        #expect(h.engine.snapshot.snoozedCards == [snooze])
+        #expect(h.engine.snapshot.cards.isEmpty)
+        #expect(h.scheduler.pendingCount == 1)
+        h.scheduler.advance(by: 60)
+
+        #expect(presented(h.engine.setScreenLocked(false)) == [item.id])
+        #expect(h.engine.snapshot.snoozedCards.isEmpty)
+        #expect(h.engine.bannerNotifications.map(\.id) == [item.id])
+        #expect(h.engine.wakeDueSnoozedCards().isEmpty)
+        #expect(h.scheduler.pendingCount == 0)
     }
 
     @Test
