@@ -529,7 +529,7 @@ extension BoardEngine {
         let now = clock.now()
         let prepared = pausedArrivals.compactMap { bufferedItem -> DoorayNotification? in
             let item = prepareForReplayLocked(bufferedItem, settings: settings)
-            if isChannelMutedLocked(item.title, settings: settings, now: now, thread: item.thread) {
+            if settings.isChannelMuted(item, at: now) {
                 return nil
             }
             let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)

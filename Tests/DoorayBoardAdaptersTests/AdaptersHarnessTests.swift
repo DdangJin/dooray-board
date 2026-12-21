@@ -25,6 +25,8 @@ struct AdaptersHarnessTests {
             mentionKeywords: ["@김개발", "긴급"],
             hiddenChannelTitles: ["잡담방", "알림방"],
             mutedUntilByTitle: ["임시뮤트방": mutedUntilDate],
+            hiddenChannelIds: ["55502"],
+            mutedUntilByChannelId: ["55503": mutedUntilDate],
             cachedTitleToChannelId: ["프로덕션 배포방": "55501"],
             cachedAmbiguousTitles: ["동명이방"],
             doorayMemberId: "998877",
@@ -67,6 +69,8 @@ struct AdaptersHarnessTests {
             #expect(defaults.object(forKey: key.rawValue) != nil, "Expected raw key \(key.rawValue) to be written")
         }
         #expect(defaults.stringArray(forKey: "mutedTitles") == ["알림방", "잡담방"])
+        #expect(defaults.stringArray(forKey: SettingsKey.mutedChannelIds.rawValue) == ["55502"])
+        #expect(defaults.dictionary(forKey: SettingsKey.mutedUntilByChannelId.rawValue)?.keys.sorted() == ["55503"])
 
         let loaded = store.load()
         #expect(loaded == input)

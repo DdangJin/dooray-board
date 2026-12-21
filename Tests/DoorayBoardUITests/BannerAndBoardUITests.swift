@@ -834,7 +834,7 @@ final class BannerAndBoardUITests: XCTestCase {
         )
         defer { board.close() }
         var restoredTitles: [String] = []
-        board.onChannelUnmute = { restoredTitles.append($0) }
+        board.onChannelUnmute = { if case .title(let title) = $0 { restoredTitles.append(title) } }
         let applySettings: [(SettingsSnapshot) -> Void] = [
             { board.update(snapshot: snapshot, settings: $0) },
             { board.refreshAppearance(settings: $0) },
@@ -875,7 +875,7 @@ final class BannerAndBoardUITests: XCTestCase {
         board.update(snapshot: BoardSnapshot(cards: [card]), settings: settings)
         let content = try XCTUnwrap(board.contentView)
         var actions: [String] = []
-        board.onChannelUnmute = { actions.append("undo \($0)") }
+        board.onChannelUnmute = { if case .title(let title) = $0 { actions.append("undo \(title)") } }
 
         func showUndo() {
             board.triggerCardActionForTesting(.mute, cardId: card.id)
@@ -3013,7 +3013,7 @@ final class BannerAndBoardUITests: XCTestCase {
             nowProvider: { now }
         )
         var mutedTitles: [String] = []
-        boardPanel.onChannelMute = { mutedTitles.append($0) }
+        boardPanel.onChannelMute = { if case .title(let title) = $0 { mutedTitles.append(title) } }
         boardPanel.update(
             snapshot: BoardSnapshot(cards: [card], snoozedCards: [], dismissedHistory: [], watcherStatus: .watching(appId: 59, lastRecId: 101), displayMode: .dedicatedBoard),
             settings: SettingsSnapshot()

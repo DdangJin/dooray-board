@@ -2,6 +2,17 @@ import AppKit
 import DoorayBoardCore
 import Foundation
 
+extension RoomMuteTarget {
+    func actionTitle(isThread: Bool, temporarily: Bool = false) -> String {
+        let subject = isThread ? "이 글타래" : "이 대화방"
+        let action = temporarily ? "일시 알림 끄기" : "숨기기"
+        switch self {
+        case .title: return "\(subject) \(action)"
+        case .conversation: return "\(subject)만 \(action)"
+        }
+    }
+}
+
 @MainActor
 public final class BoardCardView: AccessibleCardContainerView {
     private var card: ChannelCard
@@ -29,6 +40,9 @@ public final class BoardCardView: AccessibleCardContainerView {
 
     private let onActivate: (Bool) -> Void
     private let onDismiss: () -> Void
+    var resolveRoomMuteTarget: (DoorayNotification) -> RoomMuteTarget? = { .title($0.title) }
+    private var roomMuteTarget: RoomMuteTarget? { card.messages.first.flatMap(resolveRoomMuteTarget) }
+
     private let onMute: () -> Void
     private let onMuteTemporarily: ((TimeInterval) -> Void)?
     private let onTogglePin: () -> Void
@@ -1898,12 +1912,15 @@ public final class BoardCardView: AccessibleCardContainerView {
                 return true
             }
         )
-        actions.append(
-            NSAccessibilityCustomAction(name: card.isThread ? "이 글타래 숨기기" : "이 대화방 숨기기") { [weak self] in
-                self?.onMute()
-                return true
-            }
-        )
+        if let target = roomMuteTarget {
+            actions.append(
+                NSAccessibilityCustomAction(name: target.actionTitle(isThread: card.isThread)) { [weak self] in
+                    guard let self, self.roomMuteTarget != nil else { return false }
+                    self.onMute()
+                    return true
+                }
+            )
+        }
         actions.append(
             NSAccessibilityCustomAction(name: "확인 처리") { [weak self] in
                 self?.onDismiss()
@@ -2185,17 +2202,20 @@ public final class BoardCardView: AccessibleCardContainerView {
             menu.addItem(snoozeRoot)
         }
 
-        let muteItem = NSMenuItem(
-            title: card.isThread ? "이 글타래 숨기기" : "이 대화방 숨기기",
-            action: #selector(contextMuteChannel),
-            keyEquivalent: ""
-        )
-        muteItem.target = self
-        menu.addItem(muteItem)
+        let muteTarget = roomMuteTarget
+        if let muteTarget {
+            let muteItem = NSMenuItem(
+                title: muteTarget.actionTitle(isThread: card.isThread),
+                action: #selector(contextMuteChannel),
+                keyEquivalent: ""
+            )
+            muteItem.target = self
+            menu.addItem(muteItem)
+        }
 
-        if let onMuteTemporarily {
+        if let muteTarget, onMuteTemporarily != nil {
             let muteRoot = NSMenuItem(
-                title: card.isThread ? "이 글타래 일시 알림 끄기" : "이 대화방 일시 알림 끄기",
+                title: muteTarget.actionTitle(isThread: card.isThread, temporarily: true),
                 action: nil,
                 keyEquivalent: ""
             )
@@ -2210,7 +2230,6 @@ public final class BoardCardView: AccessibleCardContainerView {
 
             muteRoot.submenu = muteSub
             menu.addItem(muteRoot)
-            _ = onMuteTemporarily
         }
 
         menu.addItem(.separator())

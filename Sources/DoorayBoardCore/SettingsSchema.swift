@@ -339,6 +339,8 @@ public enum SettingsKey: String, CaseIterable, Sendable {
     case mentionKeywords
     case mutedTitles
     case mutedUntilByTitle
+    case mutedChannelIds
+    case mutedUntilByChannelId
     case cachedTitleToChannelId
     case cachedAmbiguousTitles
     case doorayMemberId
@@ -393,6 +395,8 @@ public struct SettingsSnapshot: Equatable, Sendable {
     /// Canonical domain name for the legacy `"mutedTitles"` UserDefaults key.
     public var hiddenChannelTitles: Set<String>
     public var mutedUntilByTitle: [String: Date]
+    public var hiddenChannelIds: Set<String>
+    public var mutedUntilByChannelId: [String: Date]
     public var cachedTitleToChannelId: [String: String]
     public var cachedAmbiguousTitles: Set<String>
     public var doorayMemberId: String?
@@ -444,6 +448,8 @@ public struct SettingsSnapshot: Equatable, Sendable {
         mentionKeywords: [String] = [],
         hiddenChannelTitles: Set<String> = [],
         mutedUntilByTitle: [String: Date] = [:],
+        hiddenChannelIds: Set<String> = [],
+        mutedUntilByChannelId: [String: Date] = [:],
         cachedTitleToChannelId: [String: String] = [:],
         cachedAmbiguousTitles: Set<String> = [],
         doorayMemberId: String? = nil,
@@ -487,6 +493,8 @@ public struct SettingsSnapshot: Equatable, Sendable {
         self.mentionKeywords = mentionKeywords
         self.hiddenChannelTitles = hiddenChannelTitles
         self.mutedUntilByTitle = mutedUntilByTitle
+        self.hiddenChannelIds = hiddenChannelIds
+        self.mutedUntilByChannelId = mutedUntilByChannelId
         self.cachedTitleToChannelId = cachedTitleToChannelId
         self.cachedAmbiguousTitles = cachedAmbiguousTitles
         self.doorayMemberId = doorayMemberId
@@ -637,6 +645,30 @@ public struct SettingsSnapshot: Equatable, Sendable {
         }
     }
 
+    func isChannelMuted(_ item: DoorayNotification, at now: Date) -> Bool {
+        if !hiddenChannelIds.isEmpty || !mutedUntilByChannelId.isEmpty {
+            func muted(_ id: String) -> Bool {
+                hiddenChannelIds.contains(id) || (mutedUntilByChannelId[id].map { $0 > now } ?? false)
+            }
+            if let id = item.verifiedMuteChannelId, muted(id) { return true }
+            if let parent = item.verifiedMuteParentId, muted(parent) { return true }
+        }
+        return isChannelMuted(item.title, at: now, thread: item.thread)
+    }
+
+    public var hiddenRoomRuleCount: Int { hiddenChannelTitles.count + hiddenChannelIds.count }
+
+    package var nextTemporaryMuteExpiry: Date? {
+        switch (mutedUntilByTitle.values.min(), mutedUntilByChannelId.values.min()) {
+        case let (lhs?, rhs?): min(lhs, rhs)
+        case let (lhs, rhs): lhs ?? rhs
+        }
+    }
+
+    public func activeTemporaryMuteCount(at now: Date) -> Int {
+        mutedUntilByTitle.values.count(where: { $0 > now }) + mutedUntilByChannelId.values.count(where: { $0 > now })
+    }
+
     public func matchesMutedKeyword(text: String) -> Bool {
         guard !mutedKeywords.isEmpty, !text.isEmpty else { return false }
         for raw in mutedKeywords {
@@ -661,6 +693,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
 
     public mutating func pruneExpiredTemporaryMutes(at now: Date) {
         mutedUntilByTitle = mutedUntilByTitle.filter { $0.value > now }
+        mutedUntilByChannelId = mutedUntilByChannelId.filter { $0.value > now }
     }
 
     public func isVIPChannel(title: String, thread: ThreadIdentity? = nil) -> Bool {

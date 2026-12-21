@@ -7,10 +7,6 @@ extension BoardEngine {
         _snapshot.displayMode == .dedicatedBoard ? _snapshot.cards.count : bannerGroupsLocked.count
     }
 
-    func isChannelMutedLocked(_ title: String, settings: SettingsSnapshot, now: Date, thread: ThreadIdentity? = nil) -> Bool {
-        settings.isChannelMuted(title, at: now, thread: thread)
-    }
-
     func recordFailedSummaryLocked(_ fingerprint: String) {
         guard !failedSummaryFingerprints.contains(fingerprint) else { return }
         if failedSummaryFingerprints.count >= 100, !failedSummaryFingerprintOrder.isEmpty {
@@ -288,7 +284,7 @@ extension BoardEngine {
             return (index, true, previousRoom)
         }
         func mutedChannel(_ message: DoorayNotification) -> Bool {
-            isChannelMutedLocked(message.title, settings: settings, now: now, thread: message.thread)
+            settings.isChannelMuted(message, at: now)
         }
         func excluded(_ message: DoorayNotification, pinned: Bool = false, category: StaticString) -> Bool {
             mutedChannel(message) || (!pinned && shouldRemoveMessageLocked(
@@ -516,7 +512,7 @@ extension BoardEngine {
     ) -> [DoorayNotification] {
         let now = clock.now()
         func excluded(_ item: DoorayNotification, applyPriorityFilter: Bool) -> Bool {
-            if isChannelMutedLocked(item.title, settings: settings, now: now, thread: item.thread) { return true }
+            if settings.isChannelMuted(item, at: now) { return true }
             let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
             return isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP)
                 || (applyPriorityFilter && !isVIP && !settings.filterMode.allows(item.priority))
@@ -710,7 +706,7 @@ extension BoardEngine {
         }
     }
 
-    func restoreMutedCardsFromBufferLocked(matchingTitle title: String, to effects: inout [BoardEffect]) -> Bool {
+    func restoreMutedCardsFromBufferLocked(matching target: RoomMuteTarget, to effects: inout [BoardEffect]) -> Bool {
         let settings = settingsStore.load()
         let now = clock.now()
         var matching: [ChannelCard] = []
@@ -718,8 +714,7 @@ extension BoardEngine {
         for var card in mutedCardRestoreBuffer {
             let separated = repartitionCardLocked(&card, settings: settings)
             for partition in [card] + separated {
-                if !settings.isChannelMuted(partition.title, at: now, thread: partition.thread) &&
-                    ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: partition.title, targetTitle: title, thread: partition.thread) {
+                if let item = partition.messages.first, target.matches(item), !settings.isChannelMuted(item, at: now) {
                     matching.append(partition)
                 } else {
                     remaining.append(partition)

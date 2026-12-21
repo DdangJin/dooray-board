@@ -375,6 +375,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     var opensRoomOnActivation: ((UUID) -> Bool)?
     public var onSnoozeRequested: ((BannerPanel) -> Void)?
     public var onSnoozeScheduleRequested: ((BannerPanel, SnoozeSchedule) -> Void)?
+    var resolveRoomMuteTarget: (DoorayNotification) -> RoomMuteTarget? = { .title($0.title) }
     public var onMuteChannelRequested: ((BannerPanel) -> Void)?
     public var onMuteChannelTemporarilyRequested: ((BannerPanel, TimeInterval) -> Void)?
     public var onToggleVIPRequested: ((BannerPanel) -> Void)?
@@ -1816,9 +1817,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             menu.addItem(snoozeRoot)
         }
 
-        if onMuteChannelRequested != nil {
+        let muteTarget = resolveRoomMuteTarget(notification)
+        if let muteTarget, onMuteChannelRequested != nil {
             let muteItem = NSMenuItem(
-                title: notification.isThread ? "이 글타래 숨기기" : "이 대화방 숨기기",
+                title: muteTarget.actionTitle(isThread: notification.isThread),
                 action: #selector(contextMuteChannel),
                 keyEquivalent: ""
             )
@@ -1826,9 +1828,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             menu.addItem(muteItem)
         }
 
-        if onMuteChannelTemporarilyRequested != nil {
+        if let muteTarget, onMuteChannelTemporarilyRequested != nil {
             let muteRoot = NSMenuItem(
-                title: notification.isThread ? "이 글타래 일시 알림 끄기" : "이 대화방 일시 알림 끄기",
+                title: muteTarget.actionTitle(isThread: notification.isThread, temporarily: true),
                 action: nil,
                 keyEquivalent: ""
             )

@@ -205,29 +205,93 @@ extension BoardEngine {
         card.isSummarizing = false
     }
 
-    @discardableResult
-    public func hideChannel(title: String) -> [BoardEffect] {
+    package func roomMuteTarget(for item: DoorayNotification) -> RoomMuteTarget? {
         lock.lock()
         defer { lock.unlock() }
 
-        let thread = threadForTitleActionLocked(title)
-        _ = settingsStore.update { settings in
-            settings.hiddenChannelTitles.insert(title)
-            removeTemporaryMuteKeys(title: title, thread: thread, settings: &settings)
+        let title = item.title
+        let id = item.verifiedMuteChannelId
+        var firstId = id
+        func isDistinct(_ candidate: String) -> Bool {
+            if let firstId { return firstId != candidate }
+            firstId = candidate
+            return false
         }
-        return removeMutedChannelStateLocked(title: title)
+        func competingRoom(_ otherTitle: String, _ otherId: String, _ thread: ThreadIdentity?) -> Bool {
+            if ChannelTitleMatcher.matchesTitleSettingKey(title, title: otherTitle, thread: thread), isDistinct(otherId) {
+                return true
+            }
+            guard !item.isThread, let thread, let parentId = thread.parentChannelId,
+                  DeepLinkValidator.isStrictAsciiDigits(parentId),
+                  ChannelTitleMatcher.completeTitlesMatch(title, thread.parentRoom) else { return false }
+            return isDistinct(parentId)
+        }
+        func competingDelivery(_ other: DoorayNotification) -> Bool {
+            guard other.id != item.id, let otherId = other.verifiedMuteChannelId else { return false }
+            return competingRoom(other.title, otherId, other.thread)
+        }
+        let settings = settingsStore.load()
+        let ambiguous = readSyncWatcher?.isTitleMappingAmbiguous(title) == true
+            || settings.cachedAmbiguousTitles.contains { ChannelTitleMatcher.completeTitlesMatch(title, $0) }
+            || _snapshot.recentNotifications.contains(where: competingDelivery)
+            || bannerNotifications.contains(where: competingDelivery)
+            || pausedArrivals.contains(where: competingDelivery)
+            || _snapshot.cards.contains { $0.messages.contains(where: competingDelivery) }
+            || _snapshot.snoozedCards.contains { $0.card.messages.contains(where: competingDelivery) }
+            || _snapshot.dismissedHistory.contains { $0.messages.contains(where: competingDelivery) }
+            || mutedTitleAliases.contains {
+                guard let otherId = $0.channelId else { return false }
+                return competingRoom($0.title, otherId, $0.thread)
+            }
+        if !ambiguous { return .title(title) }
+        // An inferred or missing ID cannot choose between verified same-name rooms.
+        return id.map(RoomMuteTarget.conversation)
+    }
+
+    package var mutedConversationTitles: [String: String] {
+        lock.lock()
+        defer { lock.unlock() }
+        var result: [String: String] = [:]
+        for alias in mutedTitleAliases {
+            if let id = alias.channelId { result[id] = alias.title }
+        }
+        return result
+    }
+
+    @discardableResult
+    public func hideChannel(title: String) -> [BoardEffect] {
+        muteRoom(.title(title))
     }
 
     @discardableResult
     public func muteChannelTemporarily(title: String, duration: TimeInterval) -> [BoardEffect] {
+        muteRoom(.title(title), duration: duration)
+    }
+
+    package func muteRoom(_ target: RoomMuteTarget, duration: TimeInterval? = nil) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
 
-        let until = clock.now().addingTimeInterval(max(60, duration))
+        let until = duration.map { clock.now().addingTimeInterval(max(60, $0)) }
         _ = settingsStore.update { settings in
-            settings.mutedUntilByTitle[title] = until
+            switch target {
+            case .title(let title):
+                if let until {
+                    settings.mutedUntilByTitle[title] = until
+                } else {
+                    settings.hiddenChannelTitles.insert(title)
+                    removeTemporaryMuteKeys(title: title, thread: threadForTitleActionLocked(title), settings: &settings)
+                }
+            case .conversation(let id):
+                if let until {
+                    settings.mutedUntilByChannelId[id] = until
+                } else {
+                    settings.hiddenChannelIds.insert(id)
+                    settings.mutedUntilByChannelId.removeValue(forKey: id)
+                }
+            }
         }
-        return removeMutedChannelStateLocked(title: title)
+        return removeMutedChannelStateLocked(target)
     }
 
     @discardableResult
@@ -244,31 +308,36 @@ extension BoardEngine {
 
     @discardableResult
     public func undoMuteChannel(title: String) -> [BoardEffect] {
-        lock.lock()
-        defer { lock.unlock() }
-
-        let thread = threadForTitleActionLocked(title)
-        _ = settingsStore.update { settings in
-            settings.hiddenChannelTitles = settings.hiddenChannelTitles.filter {
-                !ChannelTitleMatcher.matchesTitleSettingKey($0, title: title, thread: thread)
-            }
-        }
-        var effects: [BoardEffect] = []
-        _ = restoreMutedCardsFromBufferLocked(matchingTitle: title, to: &effects)
-        return effects
+        undoRoomMute(.title(title), temporarily: false)
     }
 
     @discardableResult
     public func undoTemporaryMuteChannel(title: String) -> [BoardEffect] {
+        undoRoomMute(.title(title), temporarily: true)
+    }
+
+    package func undoRoomMute(_ target: RoomMuteTarget, temporarily: Bool) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
 
-        let thread = threadForTitleActionLocked(title)
         _ = settingsStore.update { settings in
-            removeTemporaryMuteKeys(title: title, thread: thread, settings: &settings)
+            switch target {
+            case .title(let title):
+                let thread = threadForTitleActionLocked(title)
+                if temporarily {
+                    removeTemporaryMuteKeys(title: title, thread: thread, settings: &settings)
+                } else {
+                    settings.hiddenChannelTitles = settings.hiddenChannelTitles.filter {
+                        !ChannelTitleMatcher.matchesTitleSettingKey($0, title: title, thread: thread)
+                    }
+                }
+            case .conversation(let id):
+                if temporarily { settings.mutedUntilByChannelId.removeValue(forKey: id) }
+                else { settings.hiddenChannelIds.remove(id) }
+            }
         }
         var effects: [BoardEffect] = []
-        _ = restoreMutedCardsFromBufferLocked(matchingTitle: title, to: &effects)
+        _ = restoreMutedCardsFromBufferLocked(matching: target, to: &effects)
         return effects
     }
 
@@ -277,6 +346,8 @@ extension BoardEngine {
         _ = settingsStore.update { settings in
             settings.hiddenChannelTitles.removeAll()
             settings.mutedUntilByTitle.removeAll()
+            settings.hiddenChannelIds.removeAll()
+            settings.mutedUntilByChannelId.removeAll()
         }
         return []
     }
@@ -338,7 +409,7 @@ extension BoardEngine {
             if let item = entry.card.messages.first, !item.isTest, !record(item.thread) { return nil }
         }
         if thread == nil {
-            for alias in mutedTitleThreadAliases where alias.title == title {
+            for alias in mutedTitleAliases where alias.title == title {
                 guard record(alias.thread) else { return nil }
             }
         }
@@ -353,54 +424,63 @@ extension BoardEngine {
 
     private func rememberMutedTitleAliasLocked(_ title: String, item: DoorayNotification?) {
         guard let item, !item.isTest else { return }
-        let channelId = item.thread?.channelId
-        mutedTitleThreadAliases.removeAll { $0.title == title && $0.thread?.channelId == channelId }
-        mutedTitleThreadAliases.append((title, item.thread))
-        if mutedTitleThreadAliases.count > 100 {
-            mutedTitleThreadAliases.removeFirst()
+        let channelId = item.verifiedMuteChannelId
+        mutedTitleAliases.removeAll {
+            $0.title == title && $0.channelId == channelId && $0.thread?.channelId == item.thread?.channelId
+        }
+        mutedTitleAliases.append((title, channelId, item.thread))
+        if mutedTitleAliases.count > 100 {
+            mutedTitleAliases.removeFirst()
         }
     }
 
-    private func removeMutedChannelStateLocked(title: String) -> [BoardEffect] {
+    private func removeMutedChannelStateLocked(_ target: RoomMuteTarget) -> [BoardEffect] {
         var effects: [BoardEffect] = []
-        func matchesTitle(_ item: DoorayNotification) -> Bool {
-            ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: item.title, targetTitle: title, thread: item.thread)
+        let groupedIDs: Set<UUID>
+        switch target {
+        case .title:
+            groupedIDs = Set(bannerGroupsLocked.lazy.filter { $0.contains(where: target.matches) }.joined().map(\.id))
+        case .conversation:
+            groupedIDs = []
         }
-        let mutedGroups = bannerGroupsLocked.filter { $0.contains(where: matchesTitle) }
-        let groupedIDs = Set(mutedGroups.joined().map(\.id))
         func matchesMuted(_ item: DoorayNotification) -> Bool {
-            groupedIDs.contains(item.id) || matchesTitle(item)
+            groupedIDs.contains(item.id) || target.matches(item)
         }
-        func matchesMutedCard(_ card: ChannelCard) -> Bool {
-            ChannelTitleMatcher.matchesRoomOrParent(
-                candidateTitle: card.title, targetTitle: title, thread: card.messages.first?.thread
-            )
-        }
-        for card in _snapshot.cards where matchesMutedCard(card) {
-            logMessagesLocked(card.messages, category: "board", event: "filterRemoved", reason: "mutedChannel")
-            rememberMutedTitleAliasLocked(card.title, item: card.messages.first)
-            recordMutedCardForUndoLocked(card)
+        for index in _snapshot.cards.indices.reversed() {
+            let card = _snapshot.cards[index]
+            let (removed, remaining) = splitCardForMuteLocked(card, target: target)
+            guard let removed else { continue }
+            logMessagesLocked(removed.messages, category: "board", event: "filterRemoved", reason: "mutedChannel")
+            rememberMutedTitleAliasLocked(removed.title, item: removed.messages.first)
+            recordMutedCardForUndoLocked(removed)
             cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
+            if let remaining {
+                _snapshot.cards[index] = remaining
+            } else {
+                _snapshot.cards.remove(at: index)
+                autoExpireGraceByCardId.removeValue(forKey: card.id)
+            }
         }
-        _snapshot.cards.removeAll(where: matchesMutedCard)
-        let liveIds = Set(_snapshot.cards.map(\.id))
-        autoExpireGraceByCardId = autoExpireGraceByCardId.filter { liveIds.contains($0.key) }
 
         let beforeSnoozed = _snapshot.snoozedCards.count
-        _snapshot.snoozedCards.removeAll { entry in
-            guard matchesMutedCard(entry.card) else { return false }
-            logMessagesLocked(entry.card.messages, category: "board", event: "filterRemoved", reason: "mutedChannel")
-            rememberMutedTitleAliasLocked(entry.card.title, item: entry.card.messages.first)
-            return true
+        for index in _snapshot.snoozedCards.indices.reversed() {
+            let (removed, remaining) = splitCardForMuteLocked(_snapshot.snoozedCards[index].card, target: target)
+            guard let removed else { continue }
+            logMessagesLocked(removed.messages, category: "board", event: "filterRemoved", reason: "mutedChannel")
+            rememberMutedTitleAliasLocked(removed.title, item: removed.messages.first)
+            if let remaining { _snapshot.snoozedCards[index].card = remaining }
+            else { _snapshot.snoozedCards.remove(at: index) }
         }
         let snoozedChanged = _snapshot.snoozedCards.count != beforeSnoozed
 
         let removedBanners = bannerNotifications.filter(matchesMuted)
         bannerNotifications.removeAll(where: matchesMuted)
-        _snapshot.dismissedHistory.removeAll { card in
-            guard matchesMutedCard(card) else { return false }
-            rememberMutedTitleAliasLocked(card.title, item: card.messages.first)
-            return true
+        for index in _snapshot.dismissedHistory.indices.reversed() {
+            let (removed, remaining) = splitCardForMuteLocked(_snapshot.dismissedHistory[index], target: target)
+            guard let removed else { continue }
+            rememberMutedTitleAliasLocked(removed.title, item: removed.messages.first)
+            if let remaining { _snapshot.dismissedHistory[index] = remaining }
+            else { _snapshot.dismissedHistory.remove(at: index) }
         }
         func rememberIfMuted(_ item: DoorayNotification) -> Bool {
             guard matchesMuted(item) else { return false }
@@ -434,6 +514,38 @@ extension BoardEngine {
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         effects.append(.renderBoard(_snapshot))
         return effects
+    }
+
+    private func splitCardForMuteLocked(_ card: ChannelCard, target: RoomMuteTarget) -> (removed: ChannelCard?, remaining: ChannelCard?) {
+        switch target {
+        case .title(let title):
+            return ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: card.title, targetTitle: title, thread: card.thread)
+                ? (card, nil) : (nil, card)
+        case .conversation(let id):
+            guard card.messages.contains(where: target.matches) else { return (nil, card) }
+            // Grouping can include title-inferred messages. Never remove those as part of an ID rule.
+            let retained = card.messages.filter { !target.matches($0) }
+            guard let latest = retained.first else { return (card, nil) }
+            let removedMessages = card.messages.filter(target.matches)
+            let removedLatest = removedMessages[0]
+            var removed = ChannelCard(channelId: removedLatest.conversationChannelId, title: removedLatest.title,
+                                      messages: removedMessages, isPinned: card.isPinned, isVIP: card.isVIP)
+            var remaining = card
+            remaining.messages = retained
+            remaining.channelId = latest.verifiedMuteChannelId
+            remaining.title = latest.title
+            clearCardSummary(&remaining)
+            func matchesOverflow(_ overflow: OverflowedMessage) -> Bool {
+                let metadata = overflow.readMetadata
+                return !metadata.isTest && !metadata.channelIdInferredFromTitle
+                    && (metadata.channelId == id || metadata.verifiedMuteParentId == id)
+            }
+            removed.overflowedMessages = card.overflowedMessages.filter(matchesOverflow)
+            removed.overflowMessageCount = removed.overflowedMessages.count
+            remaining.overflowMessageCount -= removed.overflowMessageCount
+            remaining.overflowedMessages.removeAll(where: matchesOverflow)
+            return (removed, remaining)
+        }
     }
 
     @discardableResult
@@ -653,7 +765,7 @@ extension BoardEngine {
         let now = clock.now()
         let rolledOver = rolloverDailyCountIfNeededLocked(now: now)
         var settings = settingsStore.load()
-        if settings.mutedUntilByTitle.values.contains(where: { $0 <= now }) {
+        if let expiry = settings.nextTemporaryMuteExpiry, expiry <= now {
             settings = settingsStore.update { $0.pruneExpiredTemporaryMutes(at: now) }
         }
         let expireOpt = settings.autoExpireOption

@@ -1281,7 +1281,7 @@ final class EndToEndContractTests: XCTestCase {
             calendar: FixedCalendar().calendar
         )
         var mutedTitles: [String] = []
-        panel.onChannelMute = { mutedTitles.append($0) }
+        panel.onChannelMute = { if case .title(let title) = $0 { mutedTitles.append(title) } }
 
         panel.update(
             snapshot: BoardSnapshot(

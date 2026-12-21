@@ -34,6 +34,7 @@ public struct SettingsWindowCallbacks {
     public var onMuteRoom: (String) -> Void = { _ in }
     public var onUnmuteRoom: (String) -> Void = { _ in }
     public var onUnmuteTemporaryRoom: (String) -> Void = { _ in }
+    var onUnmuteConversation: (String, Bool) -> Void = { _, _ in }
     public var onUnmuteAllRooms: () -> Void = {}
     public var onAddVIPRoom: (String) -> Void = { _ in }
     public var onToggleVIPRoom: (String) -> Void = { _ in }
@@ -103,8 +104,12 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private static let tabIdentifiers = Page.allCases.map(\.identifier)
 
     private struct RoomsRenderKey: Equatable {
-        struct TempMute: Equatable {
+        struct Rule: Equatable {
             let title: String
+            let target: RoomMuteTarget
+        }
+        struct TempMute: Equatable {
+            let rule: Rule
             let remaining: String
         }
         struct RecentRoom: Equatable {
@@ -115,7 +120,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         let hiddenCount: Int
         let vipCount: Int
         let tempMuteCount: Int
-        let hidden: [String]
+        let hidden: [Rule]
         let vip: [String]
         let tempMutes: [TempMute]
         let recent: [RecentRoom]
@@ -226,8 +231,8 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private let roomsScrollView = NSScrollView()
     private let roomsDocumentView = FlippedView()
     private let roomsStackView = NSStackView()
-    private var unmuteTitleByButtonId: [ObjectIdentifier: String] = [:]
-    private var unmuteTempTitleByButtonId: [ObjectIdentifier: String] = [:]
+    private var unmuteRuleByButtonId: [ObjectIdentifier: RoomMuteTarget] = [:]
+    private var unmuteTempRuleByButtonId: [ObjectIdentifier: RoomMuteTarget] = [:]
     private var muteTitleByButtonId: [ObjectIdentifier: String] = [:]
     private var vipTitleByButtonId: [ObjectIdentifier: String] = [:]
     private let addVIPField = NSTextField()
@@ -454,7 +459,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             fdaStatusLabel.textColor = .systemRed
         }
 
-        let hasAnyMuted = !s.hiddenChannelTitles.isEmpty || !s.activeTemporaryMutes(at: state.now).isEmpty
+        let hasAnyMuted = s.hiddenRoomRuleCount > 0 || s.activeTemporaryMuteCount(at: state.now) > 0
         unmuteAllButton.isEnabled = hasAnyMuted
 
         let watcherText = state.watcherStatus.menuDescription
@@ -1126,7 +1131,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private func buildHiddenRoomsTab() -> NSView {
         let container = NSView()
 
-        let intro = NSTextField(wrappingLabelWithString: "숨긴 대화방은 보드와 배너에 표시되지 않습니다. 이름을 직접 추가하거나 일시/영구 숨김을 관리할 수 있습니다.")
+        let intro = NSTextField(wrappingLabelWithString: "이름으로 숨기면 이름이 같은 모든 대화방에 적용됩니다. 카드나 배너에서 이 대화방만 숨긴 경우 여기에서 개별 해제할 수 있습니다.")
         intro.font = NSFont.systemFont(ofSize: 12, weight: .regular)
         intro.textColor = .secondaryLabelColor
         intro.preferredMaxLayoutWidth = 500
@@ -1366,12 +1371,25 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             lhs.localizedStandardCompare(rhs) == .orderedAscending
         }
 
-        let activeTempMutes = settings.activeTemporaryMutes(at: now)
-        let tempMutes = activeTempMutes.lazy.filter { matchesQuery($0.title) }
-            .sorted { titleOrder($0.title, $1.title) }
+        var hidden = settings.hiddenChannelTitles.map { RoomsRenderKey.Rule(title: $0, target: .title($0)) }
+        var activeTempMutes = settings.mutedUntilByTitle.compactMap { title, until -> (rule: RoomsRenderKey.Rule, until: Date)? in
+            guard until > now else { return nil }
+            return (RoomsRenderKey.Rule(title: title, target: .title(title)), until)
+        }
+        let activeIdMutes = settings.mutedUntilByChannelId.filter { $0.value > now }
+        let targetedIds = settings.hiddenChannelIds.union(activeIdMutes.keys).sorted()
+        for (index, id) in targetedIds.enumerated() {
+            let scope = "개별 대화방 \(index + 1)"
+            let label = state.mutedConversationTitles[id].map { "\($0) (\(scope))" } ?? scope
+            let rule = RoomsRenderKey.Rule(title: label, target: .conversation(id))
+            if settings.hiddenChannelIds.contains(id) { hidden.append(rule) }
+            if let until = activeIdMutes[id] { activeTempMutes.append((rule, until)) }
+        }
+        let tempMutes = activeTempMutes.lazy.filter { matchesQuery($0.rule.title) }
+            .sorted { titleOrder($0.rule.title, $1.rule.title) }
             .map {
                 RoomsRenderKey.TempMute(
-                    title: $0.title,
+                    rule: $0.rule,
                     remaining: BoardFormatters.formatWakeTime($0.until, relativeTo: now, calendar: calendar)
                 )
             }
@@ -1381,10 +1399,10 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             RoomsRenderKey.RecentRoom(title: $0, canMarkVIP: !settings.isVIPChannel(title: $0))
         }
         let renderKey = RoomsRenderKey(
-            hiddenCount: settings.hiddenChannelTitles.count,
+            hiddenCount: hidden.count,
             vipCount: settings.vipChannelTitles.count,
             tempMuteCount: tempMutes.isEmpty ? 0 : activeTempMutes.count,
-            hidden: settings.hiddenChannelTitles.lazy.filter(matchesQuery).sorted(by: titleOrder),
+            hidden: hidden.lazy.filter { matchesQuery($0.title) }.sorted { titleOrder($0.title, $1.title) },
             vip: settings.vipChannelTitles.lazy.filter(matchesQuery).sorted(by: titleOrder),
             tempMutes: tempMutes,
             recent: recent,
@@ -1399,8 +1417,8 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             roomsStackView.removeArrangedSubview(arranged)
             arranged.removeFromSuperview()
         }
-        unmuteTitleByButtonId.removeAll()
-        unmuteTempTitleByButtonId.removeAll()
+        unmuteRuleByButtonId.removeAll()
+        unmuteTempRuleByButtonId.removeAll()
         muteTitleByButtonId.removeAll()
         vipTitleByButtonId.removeAll()
 
@@ -1432,10 +1450,10 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             emptyLabel.textColor = .secondaryLabelColor
             roomsStackView.addArrangedSubview(emptyLabel)
         } else {
-            for title in renderKey.hidden {
-                let row = makeRoomRow(title: title, buttonTitle: "해제", action: #selector(unmuteRoomClicked(_:)))
+            for rule in renderKey.hidden {
+                let row = makeRoomRow(title: rule.title, buttonTitle: "해제", action: #selector(unmuteRoomClicked(_:)))
                 if let btn = row.arrangedSubviews.last as? NSButton {
-                    unmuteTitleByButtonId[ObjectIdentifier(btn)] = title
+                    unmuteRuleByButtonId[ObjectIdentifier(btn)] = rule.target
                 }
                 roomsStackView.addArrangedSubview(row)
                 row.widthAnchor.constraint(equalTo: roomsStackView.widthAnchor).isActive = true
@@ -1447,12 +1465,12 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             roomsStackView.addArrangedSubview(makeSectionHeader("일시 알림 끄기 (\(renderKey.tempMuteCount)개)"))
             for mute in renderKey.tempMutes {
                 let row = makeRoomRow(
-                    title: "\(mute.title) (\(mute.remaining)까지)",
+                    title: "\(mute.rule.title) (\(mute.remaining)까지)",
                     buttonTitle: "일시 해제",
                     action: #selector(unmuteTempRoomClicked(_:))
                 )
                 if let btn = row.arrangedSubviews.last as? NSButton {
-                    unmuteTempTitleByButtonId[ObjectIdentifier(btn)] = mute.title
+                    unmuteTempRuleByButtonId[ObjectIdentifier(btn)] = mute.rule.target
                 }
                 roomsStackView.addArrangedSubview(row)
                 row.widthAnchor.constraint(equalTo: roomsStackView.widthAnchor).isActive = true
@@ -1461,7 +1479,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
 
         addDivider(to: roomsStackView)
 
-        let recentHeader = makeSectionHeader("최근 대화방 바로 숨기기")
+        let recentHeader = makeSectionHeader("최근 대화방 이름으로 숨기기")
         roomsStackView.addArrangedSubview(recentHeader)
 
         if renderKey.recent.isEmpty {
@@ -1868,13 +1886,19 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     }
 
     @objc private func unmuteRoomClicked(_ sender: NSButton) {
-        guard let title = unmuteTitleByButtonId[ObjectIdentifier(sender)] else { return }
-        callbacks.onUnmuteRoom(title)
+        switch unmuteRuleByButtonId[ObjectIdentifier(sender)] {
+        case .title(let title): callbacks.onUnmuteRoom(title)
+        case .conversation(let id): callbacks.onUnmuteConversation(id, false)
+        case nil: break
+        }
     }
 
     @objc private func unmuteTempRoomClicked(_ sender: NSButton) {
-        guard let title = unmuteTempTitleByButtonId[ObjectIdentifier(sender)] else { return }
-        callbacks.onUnmuteTemporaryRoom(title)
+        switch unmuteTempRuleByButtonId[ObjectIdentifier(sender)] {
+        case .title(let title): callbacks.onUnmuteTemporaryRoom(title)
+        case .conversation(let id): callbacks.onUnmuteConversation(id, true)
+        case nil: break
+        }
     }
 
     @objc private func muteRoomClicked(_ sender: NSButton) {

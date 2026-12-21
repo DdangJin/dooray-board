@@ -189,6 +189,20 @@ public struct ThreadIdentity: Equatable, Sendable {
     }
 }
 
+public enum RoomMuteTarget: Hashable, Sendable {
+    case title(String)
+    case conversation(String)
+
+    func matches(_ item: DoorayNotification) -> Bool {
+        switch self {
+        case .title(let title):
+            return ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: item.title, targetTitle: title, thread: item.thread)
+        case .conversation(let id):
+            return item.verifiedMuteChannelId == id || item.verifiedMuteParentId == id
+        }
+    }
+}
+
 public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public let id: UUID
     public private(set) var recId: Int64
@@ -389,6 +403,15 @@ extension DoorayNotification {
 
     var conversationChannelId: String? {
         thread?.channelId ?? channelId.flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    var verifiedMuteChannelId: String? {
+        guard !isTest, !channelIdInferredFromTitle, DeepLinkValidator.isStrictAsciiDigits(conversationChannelId) else { return nil }
+        return conversationChannelId
+    }
+
+    var verifiedMuteParentId: String? {
+        verifiedMuteChannelId == nil ? nil : thread?.parentChannelId
     }
 
     /// The same conversation may arrive under different titles. A known channel ID takes precedence.
@@ -638,6 +661,7 @@ struct NotificationReadMetadata: Equatable, Sendable {
     let channelId: String?
     let channelSeq: Int64?
     let channelIdInferredFromTitle: Bool
+    let verifiedMuteParentId: String?
     let title: String
     let isTest: Bool
 
@@ -646,6 +670,7 @@ struct NotificationReadMetadata: Equatable, Sendable {
         channelId = message.thread?.channelId ?? message.channelId
         channelSeq = message.channelSeq
         channelIdInferredFromTitle = message.channelIdInferredFromTitle
+        verifiedMuteParentId = message.verifiedMuteParentId
         title = message.title
         isTest = message.isTest
     }

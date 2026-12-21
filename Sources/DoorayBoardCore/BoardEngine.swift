@@ -99,7 +99,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var autoExpireGraceByCardId: [UUID: Date] = [:]
     var pausedArrivals: [DoorayNotification] = []
     var mutedCardRestoreBuffer: [ChannelCard] = []
-    var mutedTitleThreadAliases: [(title: String, thread: ThreadIdentity?)] = []
+    var mutedTitleAliases: [(title: String, channelId: String?, thread: ThreadIdentity?)] = []
     struct StandaloneBodyObservation {
         let body: String
         let channelKey: String
@@ -323,7 +323,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 } else if let att = item.attachment {
                     cacheAttachmentLocked(att, for: item.id)
                 }
-                if isChannelMutedLocked(item.title, settings: settings, now: now, thread: item.thread) {
+                if settings.isChannelMuted(item, at: now) {
                     logDecisionLocked("app", "filtered", item: item, reason: "mutedChannel")
                     continue
                 }
@@ -423,7 +423,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
             let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
             if !bypassFilter {
-                if isChannelMutedLocked(item.title, settings: settings, now: now, thread: item.thread) {
+                if settings.isChannelMuted(item, at: now) {
                     logDecisionLocked("board", "filtered", item: item, reason: "mutedChannel")
                     continue
                 }
@@ -584,7 +584,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
             let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
             if !bypassFilter {
-                if isChannelMutedLocked(item.title, settings: settings, now: now, thread: item.thread) {
+                if settings.isChannelMuted(item, at: now) {
                     logDecisionLocked("toast", "filtered", item: item, reason: "mutedChannel")
                     continue
                 }

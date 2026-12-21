@@ -130,18 +130,20 @@ public final class AppSessionCoordinator {
             guard let self else { return }
             self.applyEffects(self.engine.dismissCard(cardId: id))
         }
-        overlayCoordinator.onChannelMute = { [weak self] title in
-            guard let self else { return }
-            self.applyEffects(self.engine.hideChannel(title: title))
+        overlayCoordinator.resolveRoomMuteTarget = { [weak self] item in
+            self?.engine.roomMuteTarget(for: item)
         }
-        overlayCoordinator.onChannelMuteTemporarily = { [weak self] title, duration in
-            self?.muteRoomTemporarily(title: title, duration: duration)
+        overlayCoordinator.onChannelMute = { [weak self] target in
+            self?.applyRoomMute(target)
         }
-        overlayCoordinator.onChannelUnmute = { [weak self] title in
-            self?.undoMuteRoom(title: title)
+        overlayCoordinator.onChannelMuteTemporarily = { [weak self] target, duration in
+            self?.applyRoomMute(target, duration: duration)
         }
-        overlayCoordinator.onChannelUnmuteTemporary = { [weak self] title in
-            self?.undoTemporaryMuteRoom(title: title)
+        overlayCoordinator.onChannelUnmute = { [weak self] target in
+            self?.undoRoomMute(target, temporarily: false)
+        }
+        overlayCoordinator.onChannelUnmuteTemporary = { [weak self] target in
+            self?.undoRoomMute(target, temporarily: true)
         }
         overlayCoordinator.onCardTogglePin = { [weak self] id in
             guard let self else { return }
@@ -602,7 +604,7 @@ public final class AppSessionCoordinator {
 
     private func refreshCalendarLabels() {
         overlayCoordinator.refreshClock()
-        if !settingsStore.load().mutedUntilByTitle.isEmpty {
+        if settingsStore.load().nextTemporaryMuteExpiry != nil {
             onStatusIconNeedsUpdate?()
         }
         rescheduleMaintenanceIfAwake()
@@ -659,7 +661,7 @@ public final class AppSessionCoordinator {
         if let autoExpireDate = engine.nextAutoExpireDate(settings: settings, now: current) {
             candidates.append(autoExpireDate.addingTimeInterval(1.0))
         }
-        for until in settings.mutedUntilByTitle.values {
+        if let until = settings.nextTemporaryMuteExpiry {
             candidates.append(until)
         }
         if let tomorrow = cal.date(byAdding: .day, value: 1, to: cal.startOfDay(for: current)) {
@@ -682,7 +684,7 @@ public final class AppSessionCoordinator {
 
     private func pruneExpiredNotifications() {
         // The displayed expiry can change at midnight even if the mute stays active.
-        let hadTemporaryMutes = !settingsStore.load().mutedUntilByTitle.isEmpty
+        let hadTemporaryMutes = settingsStore.load().nextTemporaryMuteExpiry != nil
         applyEffects(engine.pruneExpiredNotifications(), refreshStatus: hadTemporaryMutes)
     }
 
@@ -1267,15 +1269,16 @@ public final class AppSessionCoordinator {
     }
 
     public func muteRoom(title: String) {
-        applyEffects(engine.hideChannel(title: title))
-        overlayCoordinator.relayoutIfNeeded()
-        onStatusIconNeedsUpdate?()
+        applyRoomMute(.title(title))
     }
 
     public func muteRoomTemporarily(title: String, duration: TimeInterval) {
-        applyEffects(engine.muteChannelTemporarily(title: title, duration: duration))
+        applyRoomMute(.title(title), duration: duration)
+    }
+
+    private func applyRoomMute(_ target: RoomMuteTarget, duration: TimeInterval? = nil) {
+        applyEffects(engine.muteRoom(target, duration: duration))
         overlayCoordinator.relayoutIfNeeded()
-        onStatusIconNeedsUpdate?()
     }
 
     public func unmuteTemporaryRoom(title: String) {
@@ -1297,18 +1300,20 @@ public final class AppSessionCoordinator {
         logger?.log("app", "roomUnmuted")
     }
 
-    public func undoMuteRoom(title: String) {
-        applyEffects(engine.undoMuteChannel(title: title))
-        overlayCoordinator.relayoutIfNeeded()
+    func unmuteConversation(_ id: String, temporarily: Bool) {
+        settingsStore.update {
+            if temporarily { $0.mutedUntilByChannelId.removeValue(forKey: id) }
+            else { $0.hiddenChannelIds.remove(id) }
+        }
+        overlayCoordinator.refreshAppearance()
         onStatusIconNeedsUpdate?()
-        logger?.log("app", "roomMuteUndone", fields: ["temporary": .bool(false)])
+        if temporarily { rescheduleMaintenanceIfAwake() }
     }
 
-    public func undoTemporaryMuteRoom(title: String) {
-        applyEffects(engine.undoTemporaryMuteChannel(title: title))
+    private func undoRoomMute(_ target: RoomMuteTarget, temporarily: Bool) {
+        applyEffects(engine.undoRoomMute(target, temporarily: temporarily), refreshStatus: true)
         overlayCoordinator.relayoutIfNeeded()
-        onStatusIconNeedsUpdate?()
-        logger?.log("app", "roomMuteUndone", fields: ["temporary": .bool(true)])
+        logger?.log("app", "roomMuteUndone", fields: ["temporary": .bool(temporarily)])
     }
 
     public func selectDisplayMode(_ mode: DisplayMode) {

@@ -468,7 +468,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             displayButton.setTitle(targetDisplayTitle, toolTip: "알림 보드를 표시할 모니터 변경")
         }
 
-        let hiddenCount = settings.hiddenChannelTitles.count
+        let hiddenCount = settings.hiddenRoomRuleCount
         if isNarrowHeader {
             settingsButton.setTitle(
                 showsPrimaryActionTitles ? "설정" : (hiddenCount > 0 ? "\(hiddenCount)" : nil),

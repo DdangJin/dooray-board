@@ -997,6 +997,208 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    func testRoomMenuMuteKeepsVerifiedSameTitleSibling() throws {
+        for mode in [DisplayMode.banner, .dedicatedBoard] {
+            for temporarily in [false, true] {
+                for duplicateTitle in [false, true] {
+                    let h = makeHarness(initialSettings: SettingsSnapshot(
+                        displayMode: mode, toastDuration: 0, enableOnDeviceSummary: false
+                    ))
+                    defer { h.overlay.stop() }
+                    h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+                    func note(_ index: Int, _ title: String, _ channel: String) -> DoorayNotification {
+                        DoorayNotification(
+                            recId: Int64(index), title: title, subtitle: nil, body: "Message \(index)",
+                            deliveredDate: h.clock.now().addingTimeInterval(Double(index - 10)),
+                            isTest: false, channelId: channel
+                        )
+                    }
+                    let notes = [note(1, "Room", "2201"), note(2, "Room", "2201"),
+                                 note(3, duplicateTitle ? "Room" : "Other", "2202")]
+                    h.coordinator.handleWatcherEvent(.notifications(notes))
+                    let board = h.overlay.boardPanelForTesting
+                    func visible() -> [Int64] {
+                        if mode == .dedicatedBoard {
+                            return h.engine.snapshot.cards.flatMap(\.messages).map(\.recId).sorted()
+                        }
+                        return h.overlay.activeBannerPanelsForTesting.flatMap(\.groupedNotifications).map(\.recId).sorted()
+                    }
+                    XCTAssertEqual(visible(), [1, 2, 3])
+                    let menu: NSMenu
+                    if mode == .dedicatedBoard {
+                        let index = try XCTUnwrap(h.engine.snapshot.cards.firstIndex { $0.channelId == "2201" })
+                        menu = try XCTUnwrap(board?.cardViewsForTesting[index]).contextMenuForTesting()
+                    } else {
+                        let target = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.channelId == "2201" })
+                        menu = target.contextMenuForTesting()
+                    }
+                    let subject = duplicateTitle ? "이 대화방만" : "이 대화방"
+                    if temporarily {
+                        let item = try XCTUnwrap(menu.items.first { $0.title == "\(subject) 일시 알림 끄기" })
+                        let submenu = try XCTUnwrap(item.submenu)
+                        let index = try XCTUnwrap(submenu.items.firstIndex { $0.title == "1시간 동안 알림 끄기" })
+                        submenu.performActionForItem(at: index)
+                    } else {
+                        let index = try XCTUnwrap(menu.items.firstIndex { $0.title == "\(subject) 숨기기" })
+                        menu.performActionForItem(at: index)
+                    }
+                    let context = "mode=\(mode), duplicateTitle=\(duplicateTitle), temporary=\(temporarily)"
+                    XCTAssertEqual(visible(), [3], context)
+                    h.coordinator.handleWatcherEvent(.notifications([
+                        note(4, duplicateTitle ? "Renamed" : "Room", "2201"),
+                        note(5, duplicateTitle ? "Room" : "Other", "2202")
+                    ]))
+                    XCTAssertEqual(visible(), [3, 5], context)
+                    if mode == .dedicatedBoard {
+                        board?.triggerUndoToastTapForTesting()
+                        XCTAssertEqual(visible(), [1, 2, 3, 5], context)
+                    }
+                }
+            }
+        }
+    }
+
+    func testSettingsSeparatesSameTitleTemporaryMutesAndKeepsExplicitNameRules() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .banner, toastDuration: 0, enableOnDeviceSummary: false
+        ))
+        defer { h.overlay.stop() }
+        h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+
+        func deliveries(_ first: Int64) -> [DoorayNotification] {
+            ["2201", "2202", "2203"].enumerated().map { offset, channel in
+                let index = first + Int64(offset)
+                return DoorayNotification(
+                    recId: index, title: offset == 2 ? "Other" : "Room", subtitle: nil,
+                    body: "Message \(index)", deliveredDate: h.clock.now().addingTimeInterval(Double(index - 20)),
+                    isTest: false, channelId: channel
+                )
+            }
+        }
+        func mute(_ channel: String, preset: String) throws {
+            let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.channelId == channel })
+            let menu = try XCTUnwrap(panel.contextMenuForTesting().items.first {
+                $0.title == "이 대화방만 일시 알림 끄기"
+            }?.submenu)
+            let index = try XCTUnwrap(menu.items.firstIndex { $0.title == preset })
+            menu.performActionForItem(at: index)
+        }
+        func visibleIDs() -> [Int64] {
+            h.overlay.activeBannerPanelsForTesting.flatMap(\.groupedNotifications).map(\.recId).sorted()
+        }
+        h.coordinator.handleWatcherEvent(.notifications(deliveries(1)))
+        try mute("2201", preset: "1시간 동안 알림 끄기")
+        XCTAssertEqual(visibleIDs(), [2, 3])
+        // The first room is now gone from the UI. Its verified sibling must still be targeted.
+        try mute("2202", preset: "오늘 하루 알림 끄기 (8시간)")
+        XCTAssertEqual(visibleIDs(), [3])
+        XCTAssertTrue(h.settings.load().mutedUntilByTitle.isEmpty)
+
+        let controller = SettingsWindowController(
+            state: h.coordinator.buildQuickControlState(displays: []),
+            callbacks: h.coordinator.buildSettingsWindowCallbacks()
+        )
+        defer { controller.close() }
+        controller.selectTabForTesting(index: 2)
+        let page = try XCTUnwrap(controller.tabViewForTesting.selectedTabViewItem?.view)
+        func rows(_ view: NSView) -> [NSStackView] {
+            let current = (view as? NSStackView).map { [$0] } ?? []
+            return current + view.subviews.flatMap(rows)
+        }
+        let firstRow = try XCTUnwrap(rows(page).first {
+            ($0.arrangedSubviews.first as? NSTextField)?.stringValue.hasPrefix("Room (개별 대화방 1) (") == true
+                && ($0.arrangedSubviews.last as? NSButton)?.title == "일시 해제"
+        })
+        try XCTUnwrap(firstRow.arrangedSubviews.last as? NSButton).performClick(nil)
+        XCTAssertEqual(h.settings.load().mutedUntilByChannelId, ["2202": h.clock.now().addingTimeInterval(8 * 3600)])
+        h.coordinator.handleWatcherEvent(.notifications(Array(deliveries(4).prefix(2))))
+        XCTAssertEqual(visibleIDs(), [3, 4])
+
+        let remainingRoom = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.channelId == "2201" })
+        let hideMenu = remainingRoom.contextMenuForTesting()
+        let hideIndex = try XCTUnwrap(hideMenu.items.firstIndex { $0.title == "이 대화방만 숨기기" })
+        hideMenu.performActionForItem(at: hideIndex)
+        XCTAssertEqual(visibleIDs(), [3])
+        controller.refresh(state: h.coordinator.buildQuickControlState(displays: []))
+        let hiddenRow = try XCTUnwrap(rows(page).first {
+            ($0.arrangedSubviews.first as? NSTextField)?.stringValue == "Room (개별 대화방 1)"
+                && ($0.arrangedSubviews.last as? NSButton)?.title == "해제"
+        })
+        try XCTUnwrap(hiddenRow.arrangedSubviews.last as? NSButton).performClick(nil)
+        XCTAssertTrue(h.settings.load().hiddenChannelIds.isEmpty)
+        h.coordinator.handleWatcherEvent(.notifications(Array(deliveries(7).prefix(2))))
+        XCTAssertEqual(visibleIDs(), [3, 7])
+
+        controller.addDirectMutedRoomForTesting("Room")
+        XCTAssertEqual(visibleIDs(), [3])
+        XCTAssertEqual(h.settings.load().hiddenChannelTitles, ["Room"])
+        h.coordinator.handleWatcherEvent(.notifications(Array(deliveries(10).prefix(2))))
+        XCTAssertEqual(visibleIDs(), [3])
+        h.clock.current = h.clock.now().addingTimeInterval(8 * 3600)
+        h.coordinator.handleAutoExpireTick()
+        XCTAssertTrue(h.settings.load().mutedUntilByChannelId.isEmpty)
+        XCTAssertEqual(h.settings.load().hiddenChannelTitles, ["Room"])
+    }
+
+    func testRoomMenuMuteInheritsOnlyToVerifiedChildrenOfTheTargetRoom() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .banner, toastDuration: 0, enableOnDeviceSummary: false
+        ))
+        defer { h.overlay.stop() }
+        h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+        func room(_ recId: Int64, _ channel: String?) -> DoorayNotification {
+            DoorayNotification(recId: recId, title: "Room", subtitle: nil, body: "Room \(recId)",
+                               deliveredDate: h.clock.now().addingTimeInterval(Double(recId - 7)),
+                               isTest: false, channelId: channel)
+        }
+        func thread(_ recId: Int64, _ id: String, parent: String?) -> DoorayNotification {
+            DoorayNotification(recId: recId, title: "Room | Topic", subtitle: nil, body: "Thread \(recId)",
+                               deliveredDate: h.clock.now().addingTimeInterval(Double(recId - 7)),
+                               isTest: false, channelId: id,
+                               thread: ThreadIdentity(channelId: id, parentChannelId: parent, parentRoom: "Room", topic: "Topic"))
+        }
+        h.coordinator.handleWatcherEvent(.notifications([
+            room(1, "2201"), room(2, "2202"), room(3, nil),
+            thread(4, "2301", parent: "2201"), thread(5, "2302", parent: "2202")
+        ]))
+        let target = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first {
+            $0.groupedNotifications.contains { $0.recId == 1 }
+        })
+        XCTAssertNil(target.notification.channelId)
+        let unresolvedActions = target.contextMenuForTesting().items.map(\.title)
+        XCTAssertFalse(unresolvedActions.contains { $0.hasPrefix("이 대화방") && ($0.contains("숨기기") || $0.contains("알림 끄기")) })
+        h.coordinator.handleWatcherEvent(.notifications([room(6, "2201")]))
+        let verified = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.channelId == "2201" })
+        let menu = verified.contextMenuForTesting()
+        let index = try XCTUnwrap(menu.items.firstIndex { $0.title == "이 대화방만 숨기기" })
+        menu.performActionForItem(at: index)
+        h.coordinator.handleWatcherEvent(.notifications([thread(7, "2303", parent: nil), thread(8, "2304", parent: "2201")]))
+        let ids = h.overlay.activeBannerPanelsForTesting.flatMap(\.groupedNotifications).map(\.recId).sorted()
+        XCTAssertEqual(ids, [2, 3, 5, 7])
+    }
+
+    func testExplicitTemporaryTitleRuleStillMutesEverySameTitleRoom() {
+        for mode in [DisplayMode.banner, .dedicatedBoard] {
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: mode, toastDuration: 0, enableOnDeviceSummary: false
+            ))
+            defer { h.overlay.stop() }
+            h.settings.update { $0.mutedUntilByTitle["Room"] = h.clock.now().addingTimeInterval(3_600) }
+            let notes = ["2201", "2202", "2203"].enumerated().map { offset, channel in
+                DoorayNotification(
+                    recId: Int64(offset + 1), title: offset == 2 ? "Other" : "Room", subtitle: nil, body: "Message \(offset)",
+                    deliveredDate: h.clock.now(), isTest: false, channelId: channel
+                )
+            }
+            h.coordinator.handleWatcherEvent(.notifications(notes))
+            if mode == .dedicatedBoard {
+                XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.recId), [3])
+            } else {
+                XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.flatMap(\.groupedNotifications).map(\.recId), [3])
+            }
+        }
+    }
+
     func testOperationalLogsDoNotExposeInputStrings() {
         let logger = RecordingLogger()
         let h = makeHarness(logger: logger)
@@ -3358,8 +3560,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
         var untempMutedRooms: [String] = []
         var undoDismissCalls = 0
         panel.onWakeSnoozedCard = { wokeIds.append($0) }
-        panel.onChannelUnmute = { unmutedRooms.append($0) }
-        panel.onChannelUnmuteTemporary = { untempMutedRooms.append($0) }
+        panel.onChannelUnmute = { if case .title(let title) = $0 { unmutedRooms.append(title) } }
+        panel.onChannelUnmuteTemporary = { if case .title(let title) = $0 { untempMutedRooms.append(title) } }
         panel.onUndoDismissed = { undoDismissCalls += 1 }
         panel.update(snapshot: snapshot, settings: SettingsSnapshot(displayMode: .dedicatedBoard), highlightedCardId: nil, pulseHighPriority: false)
 

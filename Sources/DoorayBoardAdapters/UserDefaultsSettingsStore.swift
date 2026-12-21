@@ -108,8 +108,8 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         let hiddenChannelTitles = Set(defaults.stringArray(forKey: SettingsKey.mutedTitles.rawValue) ?? [])
-        let mutedUntilByTitle: [String: Date] = {
-            guard let rawDict = defaults.dictionary(forKey: SettingsKey.mutedUntilByTitle.rawValue) else {
+        func loadTemporaryMutes(_ key: SettingsKey) -> [String: Date] {
+            guard let rawDict = defaults.dictionary(forKey: key.rawValue) else {
                 return [:]
             }
             var parsed: [String: Date] = [:]
@@ -122,7 +122,7 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
                 }
             }
             return parsed
-        }()
+        }
         let cachedTitleToChannelId = (defaults.dictionary(forKey: SettingsKey.cachedTitleToChannelId.rawValue) as? [String: String]) ?? [:]
         let cachedAmbiguousTitles = Set(defaults.stringArray(forKey: SettingsKey.cachedAmbiguousTitles.rawValue) ?? [])
         let doorayMemberId = defaults.string(forKey: SettingsKey.doorayMemberId.rawValue)
@@ -193,7 +193,11 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             includeChannelMention: includeChannelMention,
             mentionKeywords: mentionKeywords,
             hiddenChannelTitles: hiddenChannelTitles,
-            mutedUntilByTitle: mutedUntilByTitle,
+            mutedUntilByTitle: loadTemporaryMutes(.mutedUntilByTitle),
+            hiddenChannelIds: Set((defaults.stringArray(forKey: SettingsKey.mutedChannelIds.rawValue) ?? [])
+                .filter { DeepLinkValidator.isStrictAsciiDigits($0) }),
+            mutedUntilByChannelId: loadTemporaryMutes(.mutedUntilByChannelId)
+                .filter { DeepLinkValidator.isStrictAsciiDigits($0.key) },
             cachedTitleToChannelId: cachedTitleToChannelId,
             cachedAmbiguousTitles: cachedAmbiguousTitles,
             doorayMemberId: doorayMemberId,
@@ -258,6 +262,15 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         if previous == nil || previous?.mutedUntilByTitle != snapshot.mutedUntilByTitle {
             let encoded = snapshot.mutedUntilByTitle.mapValues { $0.timeIntervalSince1970 }
             defaults.set(encoded, forKey: SettingsKey.mutedUntilByTitle.rawValue)
+        }
+        if previous == nil || previous?.hiddenChannelIds != snapshot.hiddenChannelIds {
+            defaults.set(snapshot.hiddenChannelIds.filter { DeepLinkValidator.isStrictAsciiDigits($0) }.sorted(),
+                         forKey: SettingsKey.mutedChannelIds.rawValue)
+        }
+        if previous == nil || previous?.mutedUntilByChannelId != snapshot.mutedUntilByChannelId {
+            let encoded = snapshot.mutedUntilByChannelId.filter { DeepLinkValidator.isStrictAsciiDigits($0.key) }
+                .mapValues { $0.timeIntervalSince1970 }
+            defaults.set(encoded, forKey: SettingsKey.mutedUntilByChannelId.rawValue)
         }
         if previous == nil || previous?.cachedTitleToChannelId != snapshot.cachedTitleToChannelId {
             defaults.set(snapshot.cachedTitleToChannelId, forKey: SettingsKey.cachedTitleToChannelId.rawValue)

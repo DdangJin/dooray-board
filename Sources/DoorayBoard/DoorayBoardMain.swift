@@ -66,7 +66,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     let summarizerAvailability = AppleIntelligenceSummarizer().availability
     let deepLinkHost = DoorayDeepLinkResolver().apiHost
     let hasSessionCookie = DoorayAttachmentEnricher().hasSessionCookie(forHost: deepLinkHost)
-    let activeTempMutes = settings.activeTemporaryMutes(at: now)
+    let activeTempMuteCount = settings.activeTemporaryMuteCount(at: now)
 
     let loginManager = ServiceManagementLoginItemManager()
     let pidValues = running.map { Int($0.processIdentifier) }
@@ -93,10 +93,10 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
             "includeChannelMention": settings.includeChannelMention,
             "mentionKeywordsCount": settings.mentionKeywords.count,
             "mutedKeywordsCount": settings.mutedKeywords.count,
-            "mutedRoomsCount": settings.hiddenChannelTitles.count,
+            "mutedRoomsCount": settings.hiddenRoomRuleCount,
             "vipRoomsCount": settings.vipChannelTitles.count,
             "privacyMode": settings.privacyModeEnabled,
-            "temporaryMutedRooms": activeTempMutes.count,
+            "temporaryMutedRooms": activeTempMuteCount,
             "pauseState": pauseLabel,
             "isEffectivelyPaused": settings.isEffectivelyPaused(at: now, calendar: cal),
             "quietHours": settings.quietHoursOption.rawValue,
@@ -149,10 +149,10 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     print("filterMode: \(settings.filterMode.rawValue) (includeChannelMention=\(settings.includeChannelMention))")
     print("mentionKeywordsCount: \(settings.mentionKeywords.count)")
     print("mutedKeywordsCount: \(settings.mutedKeywords.count)")
-    print("mutedRoomsCount: \(settings.hiddenChannelTitles.count)")
+    print("mutedRoomsCount: \(settings.hiddenRoomRuleCount)")
     print("vipRoomsCount: \(settings.vipChannelTitles.count)")
     print("privacyMode: \(settings.privacyModeEnabled)")
-    print("temporaryMutedRooms: \(activeTempMutes.count)")
+    print("temporaryMutedRooms: \(activeTempMuteCount)")
     print("pauseState: \(pauseLabel)")
     print("quietHours: \(settings.quietHoursOption.rawValue) (active=\(settings.isQuietHoursActive(at: now, calendar: cal)), custom=\(settings.customQuietStartMinute)-\(settings.customQuietEndMinute) weekdaysOnly=\(settings.customQuietWeekdaysOnly))")
     print("autoExpire: \(settings.autoExpireOption.displayTitle) (keepP1=\(settings.keepHighPriorityOnAutoExpire))")

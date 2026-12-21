@@ -141,10 +141,11 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var onCardActivate: ((UUID, Bool) -> Void)?
     var opensRoomOnActivation: ((UUID) -> Bool)?
     public var onCardDismiss: ((UUID) -> Void)?
-    public var onChannelMute: ((String) -> Void)?
-    public var onChannelMuteTemporarily: ((String, TimeInterval) -> Void)?
-    public var onChannelUnmute: ((String) -> Void)?
-    public var onChannelUnmuteTemporary: ((String) -> Void)?
+    var resolveRoomMuteTarget: (DoorayNotification) -> RoomMuteTarget? = { .title($0.title) }
+    package var onChannelMute: ((RoomMuteTarget) -> Void)?
+    package var onChannelMuteTemporarily: ((RoomMuteTarget, TimeInterval) -> Void)?
+    package var onChannelUnmute: ((RoomMuteTarget) -> Void)?
+    package var onChannelUnmuteTemporary: ((RoomMuteTarget) -> Void)?
     public var onCardTogglePin: ((UUID) -> Void)?
     public var onCardSnooze: ((UUID, SnoozeSchedule) -> Void)?
     public var onWakeSnoozedCard: ((UUID) -> Void)?
@@ -1837,6 +1838,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 container.addSubview(cardView)
             }
 
+            cardView.resolveRoomMuteTarget = resolveRoomMuteTarget
             cardView.vipThreadActionTitle = card.thread.map {
                 VIPActionLabel.title(title: card.title, thread: $0, settings: settings)
             }
@@ -1904,13 +1906,16 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 sub.addItem(linkSub)
             }
 
-            let muteSub = NSMenuItem(title: "이 대화방 숨기기", action: #selector(botTickerMuteChannel(_:)), keyEquivalent: "")
-            muteSub.target = self
-            muteSub.representedObject = card.title
-            if let img = NSImage(systemSymbolName: "bell.slash.fill", accessibilityDescription: nil) {
-                muteSub.image = img
+            if let item = card.messages.first, let target = resolveRoomMuteTarget(item) {
+                let muteSub = NSMenuItem(title: target.actionTitle(isThread: card.isThread),
+                                         action: #selector(botTickerMuteChannel(_:)), keyEquivalent: "")
+                muteSub.target = self
+                muteSub.representedObject = item
+                if let img = NSImage(systemSymbolName: "bell.slash.fill", accessibilityDescription: nil) {
+                    muteSub.image = img
+                }
+                sub.addItem(muteSub)
             }
-            sub.addItem(muteSub)
 
             let dismissSub = NSMenuItem(title: "이 알림 닫기", action: #selector(botTickerDismissCard(_:)), keyEquivalent: "")
             dismissSub.target = self
@@ -1963,8 +1968,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
 
     @objc private func botTickerMuteChannel(_ sender: NSMenuItem) {
-        guard let title = sender.representedObject as? String else { return }
-        onChannelMute?(title)
+        guard let item = sender.representedObject as? DoorayNotification,
+              let target = resolveRoomMuteTarget(item) else { return }
+        onChannelMute?(target)
     }
 
     @objc private func botTickerDismissCard(_ sender: NSMenuItem) {
@@ -2124,6 +2130,25 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         }
     }
 
+    private func muteCardRoom(_ cardId: UUID, duration: TimeInterval? = nil) {
+        guard let card = snapshot.cards.first(where: { $0.id == cardId }), let item = card.messages.first,
+              let target = resolveRoomMuteTarget(item) else { return }
+        let temporarily = duration != nil
+        showRoomUndoToast(
+            title: card.title,
+            thread: card.thread,
+            action: temporarily ? "일시 알림 끄기 적용됨" : "숨김 처리했습니다",
+            buttonToolTip: temporarily ? "일시 알림 끄기 해제" : "숨김 해제하고 대화방 다시 표시",
+            duration: 3.5,
+            customAction: { [weak self] in
+                if temporarily { self?.onChannelUnmuteTemporary?(target) }
+                else { self?.onChannelUnmute?(target) }
+            }
+        )
+        if let duration { onChannelMuteTemporarily?(target, duration) }
+        else { onChannelMute?(target) }
+    }
+
     private func makeCardView(
         frame: NSRect,
         card: ChannelCard,
@@ -2173,38 +2198,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 )
                 self.onCardDismiss?(cardId)
             },
-            onMute: { [weak self] in
-                guard let self else { return }
-                let current = self.snapshot.cards.first { $0.id == cardId }
-                let currentTitle = current?.title ?? roomTitle
-                self.showRoomUndoToast(
-                    title: currentTitle,
-                    thread: current == nil ? roomThread : current?.thread,
-                    action: "숨김 처리했습니다",
-                    buttonToolTip: "숨김 해제하고 대화방 다시 표시",
-                    duration: 3.5,
-                    customAction: { [weak self] in
-                        self?.onChannelUnmute?(currentTitle)
-                    }
-                )
-                self.onChannelMute?(currentTitle)
-            },
-            onMuteTemporarily: { [weak self] duration in
-                guard let self else { return }
-                let current = self.snapshot.cards.first { $0.id == cardId }
-                let currentTitle = current?.title ?? roomTitle
-                self.showRoomUndoToast(
-                    title: currentTitle,
-                    thread: current == nil ? roomThread : current?.thread,
-                    action: "일시 알림 끄기 적용됨",
-                    buttonToolTip: "일시 알림 끄기 해제",
-                    duration: 3.5,
-                    customAction: { [weak self] in
-                        self?.onChannelUnmuteTemporary?(currentTitle)
-                    }
-                )
-                self.onChannelMuteTemporarily?(currentTitle, duration)
-            },
+            onMute: { [weak self] in self?.muteCardRoom(cardId) },
+            onMuteTemporarily: { [weak self] duration in self?.muteCardRoom(cardId, duration: duration) },
             onTogglePin: { [weak self] in
                 self?.onCardTogglePin?(cardId)
             },

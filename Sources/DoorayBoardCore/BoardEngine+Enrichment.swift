@@ -66,7 +66,7 @@ extension BoardEngine {
         var changed = false
         var changedBanners = Set<UUID>()
         func muted(_ message: DoorayNotification) -> Bool {
-            !message.isTest && settings.isChannelMuted(message.title, at: now, thread: message.thread)
+            !message.isTest && settings.isChannelMuted(message, at: now)
         }
         func update(_ message: inout DoorayNotification, enrich: Bool = false, observeEnvelope: Bool = false) -> Bool {
             guard !message.isTest else { return false }

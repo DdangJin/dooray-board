@@ -72,10 +72,11 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     // Board interaction hooks for AppDelegate / Engine wiring
     public var onCardActivate: ((UUID, Bool) -> Void)?
     public var onCardDismiss: ((UUID) -> Void)?
-    public var onChannelMute: ((String) -> Void)?
-    public var onChannelMuteTemporarily: ((String, TimeInterval) -> Void)?
-    public var onChannelUnmute: ((String) -> Void)?
-    public var onChannelUnmuteTemporary: ((String) -> Void)?
+    var resolveRoomMuteTarget: (DoorayNotification) -> RoomMuteTarget? = { .title($0.title) }
+    var onChannelMute: ((RoomMuteTarget) -> Void)?
+    var onChannelMuteTemporarily: ((RoomMuteTarget, TimeInterval) -> Void)?
+    var onChannelUnmute: ((RoomMuteTarget) -> Void)?
+    var onChannelUnmuteTemporary: ((RoomMuteTarget) -> Void)?
     public var onCardTogglePin: ((UUID) -> Void)?
     public var onCardSnooze: ((UUID, SnoozeSchedule) -> Void)?
     public var onWakeSnoozedCard: ((UUID) -> Void)?
@@ -572,6 +573,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         panel.onCardActivate = { [weak self] id, opt in self?.onCardActivate?(id, opt) }
         panel.opensRoomOnActivation = opensRoomOnActivation
         panel.onCardDismiss = { [weak self] id in self?.onCardDismiss?(id) }
+        panel.resolveRoomMuteTarget = resolveRoomMuteTarget
         panel.onChannelMute = { [weak self] title in self?.onChannelMute?(title) }
         panel.onChannelMuteTemporarily = { [weak self] title, dur in self?.onChannelMuteTemporarily?(title, dur) }
         panel.onChannelUnmute = { [weak self] title in self?.onChannelUnmute?(title) }
@@ -854,15 +856,18 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         panel.onSnoozeScheduleRequested = onCardSnooze != nil ? { [weak self] p, schedule in
             self?.requestSnooze(p, schedule: schedule)
         } : nil
+        panel.resolveRoomMuteTarget = resolveRoomMuteTarget
         panel.onMuteChannelRequested = onChannelMute != nil ? { [weak self] p in
-            guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }
+            guard let self, self.activeBanners.contains(where: { $0 === p }),
+                  let target = self.resolveRoomMuteTarget(p.notification) else { return }
             if p.navigating { self.endBannerNavigation() }
-            self.onChannelMute?(p.notification.title)
+            self.onChannelMute?(target)
         } : nil
         panel.onMuteChannelTemporarilyRequested = onChannelMuteTemporarily != nil ? { [weak self] p, duration in
-            guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }
+            guard let self, self.activeBanners.contains(where: { $0 === p }),
+                  let target = self.resolveRoomMuteTarget(p.notification) else { return }
             if p.navigating { self.endBannerNavigation() }
-            self.onChannelMuteTemporarily?(p.notification.title, duration)
+            self.onChannelMuteTemporarily?(target, duration)
         } : nil
         panel.onToggleVIPRequested = onToggleVIPChannel != nil ? { [weak self] p in
             guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }

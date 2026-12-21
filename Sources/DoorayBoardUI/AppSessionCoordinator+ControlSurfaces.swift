@@ -82,6 +82,9 @@ extension AppSessionCoordinator {
             calendar: cal
         )
         state.bannerReplayAllCount = recent.bannerReplayAllCount
+        if !settings.privacyModeEnabled && (!settings.hiddenChannelIds.isEmpty || !settings.mutedUntilByChannelId.isEmpty) {
+            state.mutedConversationTitles = engine.mutedConversationTitles
+        }
         return state
     }
 
@@ -283,6 +286,9 @@ extension AppSessionCoordinator {
         }
         callbacks.onUnmuteTemporaryRoom = { [weak self] title in
             performAction { self?.unmuteTemporaryRoom(title: title) }
+        }
+        callbacks.onUnmuteConversation = { [weak self] id, temporarily in
+            performAction { self?.unmuteConversation(id, temporarily: temporarily) }
         }
         callbacks.onUnmuteAllRooms = { [weak self] in
             performAction { self?.unmuteAllRooms() }
