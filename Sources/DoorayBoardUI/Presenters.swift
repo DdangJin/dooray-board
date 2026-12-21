@@ -21,6 +21,27 @@ enum VIPActionLabel {
 }
 
 enum MessageCopy {
+    static func conversation(_ messages: some Sequence<DoorayNotification>, title: String, calendar: Calendar) -> String {
+        var result = "[\(ChannelTitleMatcher.displayTitle(title))]"
+        for message in messages {
+            let time = message.isTest ? "테스트" : BoardFormatters.formatTime(message.deliveredDate, calendar: calendar)
+            result += "\n(\(time)) "
+            if let sender = message.sender, !sender.isEmpty { result += "\(sender): " }
+            result += message.cleanBody
+            var needsBreak = !message.cleanBody.isEmpty
+            if let title = message.attachment?.title, !title.isEmpty {
+                if needsBreak { result += "\n" }
+                result += title
+                needsBreak = true
+            }
+            if let text = message.attachment?.text, !text.isEmpty {
+                if needsBreak { result += "\n" }
+                result += text
+            }
+        }
+        return result
+    }
+
     static func text(for message: DoorayNotification, conversationTitle: String) -> String {
         var header = "[\(ChannelTitleMatcher.displayTitle(conversationTitle))]"
         if let sender = message.sender, !sender.isEmpty {

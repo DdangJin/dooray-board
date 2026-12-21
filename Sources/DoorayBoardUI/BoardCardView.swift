@@ -2234,16 +2234,10 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     @objc private func contextCopyFullConversation() {
-        var lines: [String] = ["[\(ChannelTitleMatcher.displayTitle(card.title))]"]
-        for msg in card.messages.reversed() {
-            let timeText = msg.isTest ? "테스트" : BoardFormatters.formatTime(msg.deliveredDate, calendar: calendar)
-            let senderPart = (msg.sender?.isEmpty == false) ? "\(msg.sender!): " : ""
-            let bodyPart = msg.cleanBody.isEmpty ? (msg.attachment?.title ?? "") : msg.cleanBody
-            lines.append("(\(timeText)) \(senderPart)\(bodyPart)")
-        }
+        let text = MessageCopy.conversation(card.messages.reversed(), title: card.title, calendar: calendar)
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.setString(lines.joined(separator: "\n"), forType: .string)
+        pb.setString(text, forType: .string)
     }
 
     @objc private func contextCopyAttachmentLink() {

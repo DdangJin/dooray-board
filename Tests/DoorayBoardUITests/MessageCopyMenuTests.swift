@@ -40,7 +40,16 @@ final class MessageCopyMenuTests: XCTestCase {
         )
     }
 
-    private func withPasteboardDouble(_ test: (PasteboardDouble) throws -> Void) throws {
+    static func copiedText(_ action: () throws -> Void) throws -> String? {
+        var text: String?
+        try Self.withPasteboardDouble { pasteboard in
+            try action()
+            text = pasteboard.text
+        }
+        return text
+    }
+
+    private static func withPasteboardDouble(_ test: (PasteboardDouble) throws -> Void) throws {
         let pasteboard = PasteboardDouble()
         try substituteClassGetter(on: NSPasteboard.self, selector: "generalPasteboard", returning: pasteboard) {
             try substituteClassGetter(on: NSHapticFeedbackManager.self, selector: "defaultPerformer", returning: SilentHapticFeedback()) {
@@ -49,8 +58,8 @@ final class MessageCopyMenuTests: XCTestCase {
         }
     }
 
-    private func substituteClassGetter(on type: AnyClass, selector: String, returning value: AnyObject,
-                                       _ test: () throws -> Void) throws {
+    private static func substituteClassGetter(on type: AnyClass, selector: String, returning value: AnyObject,
+                                              _ test: () throws -> Void) throws {
         let getter = try XCTUnwrap(class_getClassMethod(type, NSSelectorFromString(selector)))
         // The original getter is never invoked, including during setup and restoration.
         let block: @convention(block) (AnyObject) -> AnyObject = { _ in value }
@@ -86,9 +95,45 @@ final class MessageCopyMenuTests: XCTestCase {
         )
     }
 
+    func testConversationCopyIncludesTextOnlyAttachment() async throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let first = notification(link: nil)
+        let attachmentOnly = DoorayNotification(
+            recId: 78, title: first.title, subtitle: nil, body: "",
+            sender: first.sender, cleanBody: "", priority: .group,
+            deliveredDate: first.deliveredDate.addingTimeInterval(1), isTest: true, channelId: first.channelId,
+            attachment: NotificationAttachment(title: nil, text: "Approved without changes", titleLink: nil, colorHex: nil)
+        )
+        let channel = ChannelCard(channelId: "77", title: first.title, messages: [attachmentOnly, first])
+        let board = BoardCardView(
+            frame: NSRect(x: 0, y: 0, width: 420, height: 260), card: channel, isHighlighted: false, scale: .medium,
+            onActivate: { _ in }, onDismiss: {}, onMute: {}, onTogglePin: {}, onSnooze: { _ in },
+            onOpenAttachmentLink: { _ in }, onToggleExpand: {}
+        )
+        let panel = BannerPanel(notification: first, settings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
+        defer { panel.close() }
+        panel.coalesce(attachmentOnly)
+        panel.setExpanded(true, maxHeight: 220)
+        let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+        let document = try XCTUnwrap(card.messageList?.documentView)
+        XCTAssertTrue(document.subviews.contains {
+            $0.accessibilityLabel()?.contains("Approved without changes") == true
+        }, "The text is available in the expanded conversation")
+
+        try Self.withPasteboardDouble { pasteboard in
+            let expected = "[Review Room]\n(테스트) Taylor: Please review the draft.\nDraft\nRevision two\n(테스트) Taylor: Approved without changes"
+            for (menu, all) in [(board.contextMenuForTesting(), "전체 대화 복사"),
+                                (panel.contextMenuForTesting(), "묶인 메시지 모두 복사 (2건)")] {
+                XCTAssertEqual(try perform("메시지 복사", in: menu, capturing: pasteboard),
+                               "[Review Room] Taylor\nApproved without changes")
+                XCTAssertEqual(try perform(all, in: menu, capturing: pasteboard), expected, all)
+            }
+        }
+    }
+
     func testBoardMessageCopyMenuSeparatesTextFromAttachmentLink() async throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
-        try withPasteboardDouble { pasteboard in
+        try Self.withPasteboardDouble { pasteboard in
             let linkedCard = makeBoardCard(link: link)
             let menu = linkedCard.contextMenuForTesting()
             let toolbar = try XCTUnwrap(linkedCard.actionButtonsForTesting.first { $0.toolTip == "첨부 링크 복사" })
@@ -114,7 +159,7 @@ final class MessageCopyMenuTests: XCTestCase {
         let button = try XCTUnwrap(card.actionButtons.compactMap { $0 as? PillActionButton }.first {
             $0.leadingSymbolNameForTesting == "doc.on.doc"
         })
-        try withPasteboardDouble { pasteboard in
+        try Self.withPasteboardDouble { pasteboard in
             XCTAssertTrue(button.accessibilityPerformPress())
             XCTAssertEqual(pasteboard.text, link)
         }
@@ -130,7 +175,7 @@ final class MessageCopyMenuTests: XCTestCase {
 
     func testBannerMessageCopyMenuSeparatesTextFromAttachmentLink() async throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
-        try withPasteboardDouble { pasteboard in
+        try Self.withPasteboardDouble { pasteboard in
             let panel = BannerPanel(notification: notification(link: link))
             defer { panel.close() }
             let menu = panel.contextMenuForTesting()

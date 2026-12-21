@@ -1865,16 +1865,10 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
     @objc private func contextCopyCoalescedConversation() {
         guard !isClosing else { return }
-        var lines: [String] = ["[\(ChannelTitleMatcher.displayTitle(notification.title))]"]
-        for msg in displayMessages {
-            let timeText = msg.isTest ? "테스트" : BoardFormatters.formatTime(msg.deliveredDate, calendar: calendar)
-            let senderPart = (msg.sender?.isEmpty == false) ? "\(msg.sender!): " : ""
-            let bodyPart = msg.cleanBody.isEmpty ? (msg.attachment?.title ?? "") : msg.cleanBody
-            lines.append("(\(timeText)) \(senderPart)\(bodyPart)")
-        }
+        let text = MessageCopy.conversation(displayMessages, title: notification.title, calendar: calendar)
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.setString(lines.joined(separator: "\n"), forType: .string)
+        pb.setString(text, forType: .string)
         applyCopyFeedback()
     }
 

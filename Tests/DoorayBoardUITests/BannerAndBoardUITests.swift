@@ -2651,8 +2651,7 @@ final class BannerAndBoardUITests: XCTestCase {
             panel.onOpenAttachmentLinkRequested = { _, url in links.append(url) }
             let card = try XCTUnwrap(panel.contentView as? BannerCardView)
             XCTAssertTrue(try XCTUnwrap(card.attachmentBoxes.first).accessibilityPerformPress())
-            panel.triggerCopyForTesting()
-            XCTAssertEqual(NSPasteboard.general.string(forType: .string), latest.absoluteString)
+            XCTAssertEqual(try MessageCopyMenuTests.copiedText { panel.triggerCopyForTesting() }, latest.absoluteString)
             panel.setExpanded(true, maxHeight: 480)
             let link = try XCTUnwrap(card.actionButtons.first { $0.toolTip == "첨부 링크 열기" })
             XCTAssertTrue(link.accessibilityPerformPress())
@@ -3049,10 +3048,7 @@ final class BannerAndBoardUITests: XCTestCase {
 
         let mergedMenu = banner.contextMenuForTesting()
         let copyAllIdx = try XCTUnwrap(mergedMenu.items.firstIndex(where: { $0.title == "묶인 메시지 모두 복사 (2건)" }))
-        NSPasteboard.general.clearContents()
-        mergedMenu.performActionForItem(at: copyAllIdx)
-
-        let copied = try XCTUnwrap(NSPasteboard.general.string(forType: .string))
+        let copied = try XCTUnwrap(MessageCopyMenuTests.copiedText { mergedMenu.performActionForItem(at: copyAllIdx) })
         let t1 = BoardFormatters.formatTime(first.deliveredDate, calendar: cal)
         let t2 = BoardFormatters.formatTime(second.deliveredDate, calendar: cal)
         XCTAssertEqual(copied, "[플랫폼개발팀]\n(\(t1)) 김개발: 배포 준비 완료\n(\(t2)) 박리드: @김개발 지금 배포하세요")
@@ -3064,7 +3060,9 @@ final class BannerAndBoardUITests: XCTestCase {
         banner.coalesce(repeated)
         XCTAssertEqual(banner.displayMessages.map(\.id), [first.id, repeated.id])
         let menu = banner.contextMenuForTesting()
-        menu.performActionForItem(at: try XCTUnwrap(menu.items.firstIndex { $0.title.contains("모두 복사 (2건)") }))
-        XCTAssertEqual(NSPasteboard.general.string(forType: .string)?.components(separatedBy: first.cleanBody).count, 3)
+        let repeatedText = try MessageCopyMenuTests.copiedText {
+            menu.performActionForItem(at: try XCTUnwrap(menu.items.firstIndex { $0.title.contains("모두 복사 (2건)") }))
+        }
+        XCTAssertEqual(repeatedText?.components(separatedBy: first.cleanBody).count, 3)
     }
 }
