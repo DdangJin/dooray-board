@@ -17,7 +17,8 @@ struct CLIAndLockIntegrationTests {
 
     private static func runSandboxed(
         binary: URL, arguments: [String], in directory: URL? = nil,
-        renderingIn output: URL? = nil, forbidReplacing protectedFile: URL? = nil
+        renderingIn output: URL? = nil, forbidReplacing protectedFile: URL? = nil,
+        hardLinksUnavailable: Bool = false
     ) throws -> (status: Int32, stdout: String, stderr: String) {
         let process = Process()
         // Screen capture needs AppKit services, but all writes stay under the synthetic fixture.
@@ -31,6 +32,9 @@ struct CLIAndLockIntegrationTests {
                 return String(cString: path)
             }
             profile += " (allow file-write* (subpath \(try kernelPath(output).debugDescription)))"
+            if hardLinksUnavailable {
+                profile += " (deny file-link (with errno ENOSYS))"
+            }
             if let protectedFile {
                 profile += " (deny file-write-unlink (literal \(try kernelPath(protectedFile).debugDescription)))"
             }
@@ -408,8 +412,9 @@ struct CLIAndLockIntegrationTests {
         }
     }
 
-    @Test("Screenshot publication replaces all six PNGs or rolls back a late replacement failure")
-    func screenshotPublishesCompleteSet() throws {
+    @Test("Screenshot publication replaces all six PNGs or rolls back a late replacement failure",
+          arguments: [false, true])
+    func screenshotPublishesCompleteSet(hardLinksUnavailable: Bool) throws {
         let binary = try FixtureProducts.executable("DoorayBoardScreenshots")
         try withTempDirectory { directory in
             let files = FileManager.default
@@ -423,7 +428,7 @@ struct CLIAndLockIntegrationTests {
 
             let failed = try Self.runSandboxed(
                 binary: binary, arguments: ["--output", "."], in: directory, renderingIn: directory,
-                forbidReplacing: destinations[5]
+                forbidReplacing: destinations[5], hardLinksUnavailable: hardLinksUnavailable
             )
             #expect(failed.status == 1)
             #expect(failed.stdout.isEmpty)
@@ -433,7 +438,8 @@ struct CLIAndLockIntegrationTests {
             for url in originals { #expect(try Data(contentsOf: url) == original) }
 
             let succeeded = try Self.runSandboxed(
-                binary: binary, arguments: ["--output", "."], in: directory, renderingIn: directory
+                binary: binary, arguments: ["--output", "."], in: directory, renderingIn: directory,
+                hardLinksUnavailable: hardLinksUnavailable
             )
             #expect(succeeded.status == 0, "\(succeeded.stderr)")
             #expect(succeeded.stdout.contains("Rendered 6 screenshots"))

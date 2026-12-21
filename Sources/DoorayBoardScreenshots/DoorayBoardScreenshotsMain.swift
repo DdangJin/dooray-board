@@ -106,10 +106,18 @@ struct DoorayBoardScreenshotsMain {
             let backup = output.exists ? staging.appendingPathComponent(".previous-\(output.filename)") : nil
             return (staged: staged, destination: output.destination, backup: backup)
         }
-        // Keep the original inode without changing the public name or copying any PNG bytes.
+        // Preserve every original before changing any public name. Copy only when links are unsupported.
         for file in files {
-            if let backup = file.backup, link(file.destination.path, backup.path) != 0 {
-                throw filesystemFailure(at: file.destination, action: "could not preserve previous PNG", code: errno)
+            guard let backup = file.backup else { continue }
+            if link(file.destination.path, backup.path) == 0 { continue }
+            let code = errno
+            guard code == ENOTSUP || code == EOPNOTSUPP || code == ENOSYS else {
+                throw filesystemFailure(at: file.destination, action: "could not preserve previous PNG", code: code)
+            }
+            do {
+                try FileManager.default.copyItem(at: file.destination, to: backup)
+            } catch {
+                throw RenderFailure(path: file.destination.path, reason: "could not preserve previous PNG: \(error.localizedDescription)")
             }
         }
 
