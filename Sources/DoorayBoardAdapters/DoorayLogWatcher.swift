@@ -645,20 +645,24 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         let cached = settingsStore?.load()
         let host = currentHost
         let previousHost = mapLock.withLock { appliedHost }
-        var skipHistory = needsTenantLogBaseline
+        var reloadBoundary = needsTenantLogBaseline ? mapLock.withLock { lastViewReloadAt } : nil
         if ownsTitleMappingCache, let host, previousHost != host {
             let discriminator = DoorayDeepLinkResolver.tenantDiscriminator(for: host)
             let previousScope = mappingScope ?? cached?.cachedTitleMappingScope
-            let hasUnscopedMappings = previousScope == nil && (
-                cached?.cachedTitleToChannelId.isEmpty == false || cached?.cachedAmbiguousTitles.isEmpty == false
-            )
-            skipHistory = skipHistory || hasUnscopedMappings
-                || (previousScope != nil && previousScope?.discriminator != discriminator)
-            mappingScope = TitleMappingScope(
-                discriminator: discriminator,
-                historyCutoff: skipHistory ? clock.now() : previousScope?.historyCutoff
-            )
+            if previousScope?.discriminator == discriminator {
+                mappingScope = previousScope
+            } else {
+                let baseline = clock.now()
+                if previousScope != nil || cached?.cachedTitleToChannelId.isEmpty == false
+                    || cached?.cachedAmbiguousTitles.isEmpty == false {
+                    reloadBoundary = baseline
+                }
+                mappingScope = TitleMappingScope(discriminator: discriminator, historyCutoff: baseline)
+            }
         }
+        // A persisted baseline means the earlier log bytes were not verified.
+        // Even a later record timestamp cannot prove which tenant wrote them.
+        let skipHistory = needsTenantLogBaseline || mappingScope?.historyCutoff != nil
         mappingPersistToken?.cancel()
         mappingPersistToken = nil
         mapLock.lock()
@@ -679,14 +683,14 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
         recentSeedTransitions.removeAll()
         recentThreadCandidates.removeAll(keepingCapacity: true)
-        lastViewReloadAt = nil
-        isAwaitingPostReloadChannelSync = false
+        lastViewReloadAt = reloadBoundary
+        isAwaitingPostReloadChannelSync = reloadBoundary != nil
         mapLock.unlock()
 
         guard !ownsTitleMappingCache || host != nil else { return }
 
-        // 1. Seed only a cache already associated with this tenant.
-        if let cached, !skipHistory {
+        // 1. Restore verified mappings independently of trusting the log files.
+        if let cached, !ownsTitleMappingCache || cached.cachedTitleMappingScope == mappingScope {
             mapLock.lock()
             for title in cached.cachedAmbiguousTitles where titleMappings[title] == nil {
                 titleMappings[title] = .ambiguous
@@ -717,13 +721,6 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         // 3. Seed from current log.log in 256KB chunks and position cursor at EOF
         needsTenantLogBaseline = skipHistory
         seedCurrentLogStreaming()
-
-        if skipHistory {
-            mapLock.withLock {
-                lastViewReloadAt = mappingScope?.historyCutoff
-                isAwaitingPostReloadChannelSync = true
-            }
-        }
 
         mapLock.lock()
         pruneMappingsLocked()
@@ -787,8 +784,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
 
         let mappingStart = totalSize > Self.mappingSeedBytes ? totalSize - Self.mappingSeedBytes : 0
         // Keep scanning transitions from the beginning, but only learn mappings from complete tail records.
-        if (try? readThrough(totalSize, from: fh, emitEvents: false, mappingStart: mappingStart,
-                             historyCutoff: mappingScope?.historyCutoff)) == true {
+        if (try? readThrough(totalSize, from: fh, emitEvents: false, mappingStart: mappingStart)) == true {
             lastLogStat = fdStat
         }
     }
@@ -831,13 +827,11 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             guard let chunk = try? fh.read(upToCount: count), !chunk.isEmpty else { return }
             remaining -= UInt64(chunk.count)
             records.consume(chunk) { record, _ in
-                processRecord(record, emitEvents: false, archiveSeedAt: seedTime,
-                              historyCutoff: mappingScope?.historyCutoff)
+                processRecord(record, emitEvents: false, archiveSeedAt: seedTime)
             }
         }
         if !records.partial.isEmpty {
-            processRecord(records.partial, emitEvents: false, archiveSeedAt: seedTime,
-                          historyCutoff: mappingScope?.historyCutoff)
+            processRecord(records.partial, emitEvents: false, archiveSeedAt: seedTime)
         }
     }
 
@@ -1014,8 +1008,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     private func readThrough(
-        _ size: UInt64, from fh: FileHandle, emitEvents: Bool, mappingStart: UInt64 = 0,
-        historyCutoff: Date? = nil
+        _ size: UInt64, from fh: FileHandle, emitEvents: Bool, mappingStart: UInt64 = 0
     ) throws -> Bool {
         guard currentOffset < size else { return true }
         try fh.seek(toOffset: currentOffset)
@@ -1027,16 +1020,14 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             updateCursorAnchors(with: chunk)
             currentLogRecords.consume(chunk) { record, end in
                 let recordStart = chunkStart + UInt64(end) - UInt64(record?.count ?? 0)
-                processRecord(record, emitEvents: emitEvents, learnMappings: recordStart >= mappingStart,
-                              historyCutoff: historyCutoff)
+                processRecord(record, emitEvents: emitEvents, learnMappings: recordStart >= mappingStart)
             }
         }
         return true
     }
 
     private func processRecord(
-        _ data: Data?, emitEvents: Bool, learnMappings: Bool = true, archiveSeedAt: Date? = nil,
-        historyCutoff: Date? = nil
+        _ data: Data?, emitEvents: Bool, learnMappings: Bool = true, archiveSeedAt: Date? = nil
     ) {
         guard let data else {
             // An oversized record still occupies one line of block lookahead.
@@ -1045,13 +1036,6 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
         guard shouldDecodeLineData(data, includesTransitions: archiveSeedAt == nil) else { return }
         let line = String(decoding: data, as: UTF8.self)
-        if let historyCutoff {
-            let isContinuation = pendingBlock != nil && !line.drop(while: { $0 == " " || $0 == "\t" }).hasPrefix("[")
-            if !isContinuation, logTimestamp(in: line).map({ $0 > historyCutoff }) != true {
-                resetPendingBlock()
-                return
-            }
-        }
         processLine(line, emitEvents: emitEvents, learnMappings: learnMappings, archiveSeedAt: archiveSeedAt)
     }
 

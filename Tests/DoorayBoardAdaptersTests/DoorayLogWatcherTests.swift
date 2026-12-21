@@ -137,6 +137,110 @@ struct DoorayLogWatcherTests {
         }
     }
 
+    @Test("First launch opens only Messenger until a fresh mapping can be attributed",
+          arguments: [DisplayMode.dedicatedBoard, .banner])
+    func firstLaunchDoesNotAttributeUnknownLogHistory(mode: DisplayMode) throws {
+        try withTempDirectory { dir in
+            let log = dir.appendingPathComponent("log.log")
+            let archivedLog = dir.appendingPathComponent("2026-12-01.log")
+            let config = dir.appendingPathComponent("config.json")
+            let liveTitle = "Shared Room"
+            let archivedTitle = "Archived Room"
+            try Data("[info] 노티 :: {\"channelId\":\"201\",\"title\":\"Shared Room\"}\n".utf8).write(to: log)
+            try Data("[info] 노티 :: {\"channelId\":\"202\",\"title\":\"Archived Room\"}\n".utf8).write(to: archivedLog)
+            try writeTenant("beta", to: config)
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let settings = InMemorySettingsStore(initial: SettingsSnapshot(
+                displayMode: mode, filterMode: .priorityAll, doorayMemberId: "42", useDeepLinkOnCardClick: true
+            ))
+            let resolver = DoorayDeepLinkResolver(configPath: config.path)
+            func makeWatcher() -> DoorayLogWatcher {
+                DoorayLogWatcher(
+                    logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler,
+                    settingsStore: settings, callbackQueue: nil, apiHostProvider: { resolver.apiHost }
+                )
+            }
+            func makeEngine(_ watcher: DoorayLogWatcher) -> BoardEngine {
+                BoardEngine(clock: clock, calendar: SystemCalendar(), settingsStore: settings, scheduler: scheduler,
+                            deepLinkResolver: resolver, readSyncWatcher: watcher)
+            }
+            func deliver(_ id: Int64, title: String, to engine: BoardEngine) -> DoorayNotification {
+                var item = NotificationClassifier.makeNotification(
+                    recId: id, title: title, subtitle: nil, body: "Alex: Message \(id)",
+                    deliveredDate: clock.now(), isTest: false, channelId: nil, rule: settings.load().mentionRule
+                )
+                item.tenantHost = resolver.apiHost
+                _ = engine.show(item)
+                return item
+            }
+            func activates(_ item: DoorayNotification, as action: ActivationAction, in engine: BoardEngine) -> Bool {
+                let effects = engine.activateNotification(notificationId: item.id)
+                return effects.contains(.executeActivation(action))
+                    || effects.contains(.executeBannerActivation(action, notificationId: item.id))
+            }
+
+            let watcher = makeWatcher()
+            watcher.seedForTesting()
+            #expect(settings.load().cachedTitleToChannelId.isEmpty)
+            let engine = makeEngine(watcher)
+            for (id, title) in [(1, liveTitle), (2, archivedTitle)] {
+                #expect(watcher.lookupChannelId(forTitle: title) == nil)
+                #expect(activates(deliver(Int64(id), title: title, to: engine), as: .activateMessenger, in: engine))
+            }
+
+            let fresh = deliver(3, title: liveTitle, to: engine)
+            watcher.onEvent = { event in
+                if case .channelMappingDiscovered(let title, let id, let tenantHost) = event {
+                    _ = engine.backfillChannelId(title: title, channelId: id, tenantHost: tenantHost)
+                }
+            }
+            try append("[info] 노티 :: {\"channelId\":\"301\",\"title\":\"Shared Room\"}\n", to: log.path)
+            watcher.readIncrementalForTesting()
+            let freshURL = try #require(URL(string: "dooray-messenger-pubo://beta.dooray.com/messenger/channel/301?memberId=42"))
+            #expect(activates(fresh, as: .openDeepLink(freshURL), in: engine))
+
+            let restarted = makeWatcher()
+            restarted.seedForTesting()
+            #expect(settings.load().cachedTitleToChannelId == [liveTitle: "301"])
+            #expect(restarted.lookupChannelId(forTitle: liveTitle) == "301")
+            #expect(restarted.lookupChannelId(forTitle: archivedTitle) == nil)
+            let restartedEngine = makeEngine(restarted)
+            #expect(activates(deliver(4, title: liveTitle, to: restartedEngine),
+                              as: .openDeepLink(freshURL), in: restartedEngine))
+        }
+    }
+
+    @Test("A timestamp after the baseline does not verify startup history",
+          arguments: [false, true])
+    func scopedRestartRejectsFutureDatedUnknownHistory(rotated: Bool) throws {
+        try withTempDirectory { dir in
+            let log = dir.appendingPathComponent("log.log")
+            let oldFile = rotated ? dir.appendingPathComponent("2026-12-01.log") : log
+            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 0))
+            let host = "alpha.dooray.com"
+            var initial = SettingsSnapshot(cachedTitleToChannelId: ["Verified Room": "301"])
+            initial.cachedTitleMappingScope = TitleMappingScope(
+                discriminator: alphaMappingDiscriminator, historyCutoff: clock.now()
+            )
+            let settings = InMemorySettingsStore(initial: initial)
+            try Data("[2026-12-01 00:00:00.000] [info] 노티 :: {\"channelId\":\"201\",\"title\":\"Unknown Room\"}\n".utf8)
+                .write(to: oldFile)
+            let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: log.path, clock: clock,
+                                           settingsStore: settings, callbackQueue: nil, apiHostProvider: { host })
+            watcher.seedForTesting()
+
+            #expect(watcher.lookupChannelId(forTitle: "Verified Room") == "301")
+            #expect(watcher.lookupChannelId(forTitle: "Unknown Room") == nil)
+            #expect(settings.load().cachedTitleToChannelId == ["Verified Room": "301"])
+        }
+    }
+
+    // SHA-256 of the synthetic Alpha host, as stored in existing preferences.
+    private var alphaMappingDiscriminator: String {
+        "ce03b4642250b0430fae4f2d1803ac979f474a21ef5883c91d35f6b6dbc2b420"
+    }
+
     @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
     func tenantSwitchDoesNotOpenOldTitleMapping(mode: DisplayMode) throws {
         try withTempDirectory { dir in
@@ -147,10 +251,12 @@ struct DoorayLogWatcherTests {
             try writeTenant("alpha", to: config)
             let clock = FakeClock()
             let scheduler = FakeScheduler(clock: clock)
-            let settings = InMemorySettingsStore(initial: SettingsSnapshot(
+            var initial = SettingsSnapshot(
                 displayMode: mode, filterMode: .priorityAll,
                 doorayMemberId: "42", useDeepLinkOnCardClick: true
-            ))
+            )
+            initial.cachedTitleMappingScope = TitleMappingScope(discriminator: alphaMappingDiscriminator, historyCutoff: nil)
+            let settings = InMemorySettingsStore(initial: initial)
             let resolver = DoorayDeepLinkResolver(configPath: config.path)
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: log.path, clock: clock,
@@ -379,7 +485,7 @@ struct DoorayLogWatcherTests {
             let log = dir.appendingPathComponent("log.log")
             let config = dir.appendingPathComponent("config.json")
             try writeTenant("alpha", to: config)
-            try Data("[info] 노티 :: {\"channelId\":\"201\",\"title\":\"Old Room\"}\n".utf8).write(to: log)
+            try Data().write(to: log)
             let clock = FakeClock()
 
             func reopenSettings() throws -> UserDefaultsSettingsStore {
@@ -394,6 +500,8 @@ struct DoorayLogWatcherTests {
             do {
                 let watcher = makeWatcher(settings: try reopenSettings())
                 watcher.seedForTesting()
+                try append("[info] 노티 :: {\"channelId\":\"201\",\"title\":\"Old Room\"}\n", to: log.path)
+                watcher.readIncrementalForTesting()
                 try #require(watcher.lookupChannelId(forTitle: "Old Room") == "201")
             }
             // Keep the old records on disk as well as in preferences.
