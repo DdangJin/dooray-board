@@ -141,6 +141,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private var logRequestsInFlight: Set<String> = []
     private var isDrainingLogQueue = false
     private var pendingUnreadObservedAt: Date?
+    private var pendingUnreadChannelId: String?
     private var pendingUnreadDelta = 0
     private var osDeliveredDuringUnreadWindow = 0
     private var lastPollAt: Date = .distantPast
@@ -301,6 +302,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         lastAllReadBefore = nil
         recentOSNotifications.removeAll()
         pendingUnreadObservedAt = nil
+        pendingUnreadChannelId = nil
         pendingUnreadDelta = 0
         osDeliveredDuringUnreadWindow = 0
     }
@@ -524,7 +526,11 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                   !self.isLowPowerMode else { return }
             guard !self.socketConnected else { return }
             self.pendingUnreadDelta += max(1, delta)
-            guard self.unreadCheckToken == nil else { return }
+            guard self.unreadCheckToken == nil else {
+                if self.pendingUnreadChannelId != activeChannelId { self.pendingUnreadChannelId = nil }
+                return
+            }
+            self.pendingUnreadChannelId = activeChannelId
             let now = self.clock.now()
             self.pendingUnreadObservedAt = now
             self.osDeliveredDuringUnreadWindow = 0
@@ -540,6 +546,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                     self.unreadCheckToken = nil
                     let coveredByOS = self.osDeliveredDuringUnreadWindow >= max(1, self.pendingUnreadDelta)
                     self.pendingUnreadObservedAt = nil
+                    self.pendingUnreadChannelId = nil
                     self.pendingUnreadDelta = 0
                     self.osDeliveredDuringUnreadWindow = 0
                     guard !coveredByOS else { return }
@@ -574,13 +581,19 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                   }) else { return }
             let hasBody = !notification.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             guard hasBody || notification.channelLogId != nil || notification.channelSeq != nil else { return }
-            // Only a delivery in a confirmed thread can cover disconnected thread polling.
             if hasBody, let pendingAt = self.pendingUnreadObservedAt,
                notification.deliveredDate >= pendingAt.addingTimeInterval(-1.0),
                !notification.channelIdInferredFromTitle, let id = notification.channelId,
-               let thread = self.feedThreads[id], thread.isFollowing, self.retryDetails[id] == nil,
-               notification.channelSeq.map({ $0 > thread.lastSeenSeq && !thread.processedAhead.contains($0) }) ?? true {
-                self.osDeliveredDuringUnreadWindow += 1
+               self.retryDetails[id] == nil {
+                // A matching foreground room can account for its own bump, not a different room's demand.
+                if let thread = self.feedThreads[id] {
+                    if thread.isFollowing,
+                       notification.channelSeq.map({ $0 > thread.lastSeenSeq && !thread.processedAhead.contains($0) }) ?? true {
+                        self.osDeliveredDuringUnreadWindow += 1
+                    }
+                } else if self.pendingUnreadChannelId == id {
+                    self.osDeliveredDuringUnreadWindow += 1
+                }
             }
             var sample = notification
             sample.attachment = nil
