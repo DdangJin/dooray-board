@@ -137,6 +137,37 @@ struct DoorayLogWatcherTests {
         }
     }
 
+    @Test("An independent log record ends an unfinished CountStore block",
+          arguments: ["[2026-12-02 10:00:02.000] [info]", "[info]"])
+    func interruptedSeededCountStoreBlock(prefix: String) throws {
+        try withTempDirectory { dir in
+            let file = dir.appendingPathComponent("log.log")
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: file.path, allReadConfirmDelay: 1.2,
+                clock: clock, scheduler: scheduler, callbackQueue: nil
+            )
+            let observed = LockedArray<Date>()
+            watcher.onEvent = { event in
+                if case .allReadBefore(let date) = event {
+                    observed.append(date)
+                }
+            }
+            try Data("[info] CountStore.data :: Set\n".utf8).write(to: file)
+            watcher.seedForTesting()
+
+            try append("\(prefix) OtherStore.data :: Set\n1 -> 0\n", to: file.path)
+            watcher.readIncrementalForTesting()
+            #expect(observed.isEmpty)
+            scheduler.advance(by: 1.2)
+            watcher.readIncrementalForTesting()
+            scheduler.advance(by: 3.0)
+            #expect(observed.isEmpty)
+        }
+    }
+
+
     @Test("Finishes a CountStore block split between startup and incremental reading exactly once")
     func completesSeededCountStoreBlock() throws {
         try withTempDirectory { dir in
@@ -196,12 +227,13 @@ struct DoorayLogWatcherTests {
     }
 
     enum ReloadMarkerPlacement: Sendable {
-        case recentSeed, staleSeed, live, expiredLive, absent
+        case recentSeed, staleSeed, recentDailySeed, staleDailySeed, live, expiredLive, absent
     }
 
     @Test("Protects the first room hydration across the seed boundary only for a recent reload",
           arguments: [
-              ReloadMarkerPlacement.recentSeed, .staleSeed, .live, .expiredLive, .absent,
+              ReloadMarkerPlacement.recentSeed, .staleSeed, .recentDailySeed, .staleDailySeed,
+              .live, .expiredLive, .absent,
           ])
     func reloadGuardForSplitStartupHydration(_ placement: ReloadMarkerPlacement) throws {
         try withTempDirectory { dir in
@@ -211,14 +243,18 @@ struct DoorayLogWatcherTests {
             timestamp.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
             let markerTime = try #require(timestamp.date(from: "2026-12-02 10:00:00.000"))
             let clock = FakeClock(initialDate: markerTime)
+            let scheduler = FakeScheduler(clock: clock)
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: file.path,
-                clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+                clock: clock, scheduler: scheduler, callbackQueue: nil
             )
             let reads = LockedArray<String>()
+            let allReads = LockedArray<Date>()
             watcher.onEvent = { event in
-                if case .channelRead(let channelId, _, _) = event {
-                    reads.append(channelId)
+                switch event {
+                case .channelRead(let channelId, _, _): reads.append(channelId)
+                case .allReadBefore(let at): allReads.append(at)
+                default: break
                 }
             }
 
@@ -228,6 +264,13 @@ struct DoorayLogWatcherTests {
             case .recentSeed, .staleSeed:
                 try Data((marker + header).utf8).write(to: file)
                 clock.advance(by: placement == .recentSeed ? 1 : 6)
+                watcher.seedForTesting()
+            case .recentDailySeed, .staleDailySeed:
+                let archive = marker + "[info] TenantDataStore.data :: Set\n\"\" -> \"55502\"\n"
+                    + "[info] CountStore.data :: Set\n3 -> 0\n"
+                try Data(archive.utf8).write(to: dir.appendingPathComponent("2026-12-02.log"))
+                try Data(header.utf8).write(to: file)
+                clock.advance(by: placement == .recentDailySeed ? 1 : 6)
                 watcher.seedForTesting()
             case .live, .expiredLive, .absent:
                 try Data().write(to: file)
@@ -243,13 +286,21 @@ struct DoorayLogWatcherTests {
             watcher.readIncrementalForTesting()
             #expect(watcher.activeChannelId == "55501")
 
-            let isHydration = placement == .recentSeed || placement == .live
+            let isHydration = placement == .recentSeed || placement == .recentDailySeed || placement == .live
             #expect(reads.elements == (isHydration ? [] : ["55501"]))
             #expect(watcher.isAlreadyRead(channelId: "55501", title: "room", deliveredDate: clock.now()) == !isHydration)
 
             try append("[info] CountStore.data :: Set\n5 -> 3\n", to: file.path)
             watcher.readIncrementalForTesting()
             #expect(reads.elements == (isHydration ? ["55501"] : ["55501", "55501"]))
+
+            let zeroTime = clock.now()
+            try append("[info] CountStore.data :: Set\n3 -> 0\n", to: file.path)
+            watcher.readIncrementalForTesting()
+            scheduler.advance(to: zeroTime.addingTimeInterval(1.2), drain: watcher.syncForTesting)
+            #expect(allReads.elements == (isHydration ? [] : [zeroTime]))
+            scheduler.advance(to: zeroTime.addingTimeInterval(3), drain: watcher.syncForTesting)
+            #expect(allReads.elements == [zeroTime])
         }
     }
 
@@ -519,6 +570,118 @@ struct DoorayLogWatcherTests {
         }
     }
 
+    @Test("Room reads written to the live log survive rotation across debounce",
+          arguments: [false, true])
+    func liveRoomReadAcrossRotationDebounce(rotateBeforeIngestion: Bool) throws {
+        try withTempDirectory { dir in
+            let live = dir.appendingPathComponent("log.log")
+            let rotated = dir.appendingPathComponent("2026-12-02.log")
+            let replacement = dir.appendingPathComponent("log.next")
+            try Data("[info] TenantDataStore.data :: Set\n\"\" -> \"55501\"\n".utf8).write(to: live)
+            try Data("09\"\n[info] TenantDataStore.data :: Set\n\"55502\" -> \"55503\"\n".utf8).write(to: replacement)
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: live.path,
+                clock: clock, scheduler: scheduler, callbackQueue: nil
+            )
+            let reads = LockedArray<String>()
+            watcher.onEvent = { event in
+                if case .channelRead(let channelID, _, _) = event { reads.append(channelID) }
+            }
+            watcher.seedForTesting()
+            try #require(watcher.activeChannelId == "55501")
+
+            try append("[info] TenantDataStore.data :: Set\n\"55501\" -> \"55502\"\n", to: live.path)
+            // Model the vnode debounce without wall-clock or delivery-order dependencies.
+            scheduler.scheduleOnce(after: 0.06) { watcher.readIncrementalForTesting() }
+            if !rotateBeforeIngestion {
+                scheduler.advance(by: 0.06)
+                try #require(reads.elements == ["55502"])
+            } else {
+                scheduler.advance(by: 0.03)
+                try #require(reads.isEmpty)
+            }
+
+            try append("[info] TenantDataStore.data :: Set\n\"55502\" -> \"555", to: live.path)
+            try #require(rename(live.path, rotated.path) == 0)
+            try #require(rename(replacement.path, live.path) == 0)
+            scheduler.scheduleOnce(after: 0.06) { watcher.readIncrementalForTesting() }
+            scheduler.advance(by: 0.06)
+            try #require(watcher.activeChannelId == "55503")
+            #expect(reads.elements == ["55502", "55503"])
+        }
+    }
+
+    enum LiveLogReplacement: Sendable {
+        case immediate, missing, directory, gapThenRestore
+    }
+
+    @Test("Rotation or a failed live read cannot confirm an old zero",
+          arguments: [LiveLogReplacement.immediate, .missing, .directory, .gapThenRestore])
+    func rotationCannotConfirmOldZero(_ replacementKind: LiveLogReplacement) throws {
+        try withTempDirectory { dir in
+            let log = dir.appendingPathComponent("log.log")
+            let archived = dir.appendingPathComponent("log.log.old")
+            let replacement = dir.appendingPathComponent("log.log.next")
+            try Data().write(to: log)
+            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path,
+                clock: clock, scheduler: scheduler, callbackQueue: nil
+            )
+            let confirmations = LockedArray<Date>()
+            let restoredCounts = LockedArray<Int>()
+            watcher.onEvent = { event in
+                switch event {
+                case .allReadBefore(let date): confirmations.append(date)
+                case .allRead: confirmations.append(clock.now())
+                case .unreadCountIncreased(_, let newCount): restoredCounts.append(newCount)
+                default: break
+                }
+            }
+            watcher.seedForTesting()
+
+            let zeroTime = clock.now()
+            try append("[info] CountStore.data :: Set\n107 -> 0\n", to: log.path)
+            watcher.readIncrementalForTesting()
+            let confirmationTime = zeroTime.addingTimeInterval(1.2)
+            scheduler.advance(to: confirmationTime.addingTimeInterval(-0.03), drain: watcher.syncForTesting)
+            try #require(confirmations.elements.isEmpty)
+
+            try "[info] CountStore.data :: Set\n0 -> 107\n".write(to: replacement, atomically: false, encoding: .utf8)
+            if replacementKind == .immediate {
+                try #require(rename(replacement.path, log.path) == 0)
+            } else {
+                try FileManager.default.moveItem(at: log, to: archived)
+                if replacementKind == .directory {
+                    try FileManager.default.createDirectory(at: log, withIntermediateDirectories: false)
+                } else if replacementKind == .gapThenRestore {
+                    watcher.readIncrementalForTesting()
+                    try FileManager.default.moveItem(at: archived, to: log)
+                }
+            }
+            scheduler.advance(to: confirmationTime, drain: watcher.syncForTesting)
+            #expect(confirmations.elements.isEmpty)
+            let alreadyRead = watcher.isAlreadyRead(channelId: "55599", title: "Fixture room", deliveredDate: zeroTime)
+            #expect(!alreadyRead)
+
+            if replacementKind != .immediate {
+                if replacementKind == .directory { try FileManager.default.removeItem(at: log) }
+                try #require(rename(replacement.path, log.path) == 0)
+                watcher.readIncrementalForTesting()
+            }
+            #expect(restoredCounts.elements == [107])
+
+            let newZeroTime = clock.now()
+            try append("[info] CountStore.data :: Set\n107 -> 0\n", to: log.path)
+            watcher.readIncrementalForTesting()
+            scheduler.advance(to: newZeroTime.addingTimeInterval(1.2), drain: watcher.syncForTesting)
+            #expect(confirmations.elements.last == newZeroTime)
+        }
+    }
+
     @Test("Inode rotation, truncation reset, and startup seeding from YYYY-MM-DD.log")
     func rotationTruncationAndDailySeeding() throws {
         try withTempDirectory { dir in
@@ -581,6 +744,43 @@ struct DoorayLogWatcherTests {
                 #expect(seedWatcher.lookupChannelId(forTitle: "어제대화방") == "55509")
                 #expect(settings.load().cachedTitleToChannelId["어제대화방"] == "55509")
             }
+        }
+    }
+
+    @Test("Truncation followed by regrowth before polling still discovers replacement records",
+          arguments: [false, true])
+    func truncationFollowedByRegrowth(addTail: Bool) throws {
+        try withTempDirectory { dir in
+            let logPath = dir.appendingPathComponent("log.log").path
+            let initial = Data("[info] 노티 :: {\"channelId\":\"55501\",\"title\":\"Old room\"}\n".utf8)
+            let replacement = Data("[info] 노티 :: {\"channelId\":\"55502\",\"title\":\"New room\"}\n".utf8)
+            try #require(initial.count == replacement.count)
+            FileManager.default.createFile(atPath: logPath, contents: initial)
+
+            let clock = FakeClock()
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: logPath, clock: clock,
+                scheduler: FakeScheduler(clock: clock), settingsStore: InMemorySettingsStore(),
+                callbackQueue: nil
+            )
+            let discoveries = LockedArray<String>()
+            watcher.onEvent = { event in
+                if case .channelMappingDiscovered(_, let id) = event { discoveries.append(id) }
+            }
+            watcher.seedForTesting()
+            try #require(watcher.lookupChannelId(forTitle: "Old room") == "55501")
+
+            let file = try #require(FileHandle(forWritingAtPath: logPath))
+            try file.truncate(atOffset: 0)
+            try file.write(contentsOf: replacement)
+            if addTail {
+                try file.write(contentsOf: Data("[info] 노티 :: {\"channelId\":\"55503\",\"title\":\"Tail room\"}\n".utf8))
+            }
+            try file.close()
+
+            watcher.readIncrementalForTesting()
+            #expect(watcher.lookupChannelId(forTitle: "New room") == "55502")
+            #expect(discoveries.elements == (addTail ? ["55502", "55503"] : ["55502"]))
         }
     }
 

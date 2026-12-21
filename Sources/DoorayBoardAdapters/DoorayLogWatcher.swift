@@ -13,6 +13,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private static let markerViewActionBytes = Data("ViewAction :: URL 이동 완료".utf8)
     private static let markerErrorBytes = Data("에러".utf8)
     private static let logReadChunkSize = 256 * 1024
+    private static let cursorAnchorBytes = 1024
     private static let mappingSeedBytes: UInt64 = 8 * 1024 * 1024
 
     private struct LogRecordBuffer {
@@ -110,14 +111,16 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private var kqueueDebounceWorkItem: DispatchWorkItem?
     private var mappingPersistToken: (any SchedulerToken)?
     private var hasPendingMappingPersist = false
+    private var currentLog: FileHandle?
     private var currentInode: UInt64 = 0
     private var currentOffset: UInt64 = 0
+    private var cursorHead = Data()
+    private var cursorTail = Data()
     private var lastLogStat: StatSnapshot?
     private var isRunning = false
     private var isDisplaySleeping = false
     private var isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
     private var isUsingKqueueMode = false
-    private var isSeedingRotatedFile = false
     private var currentLogRecords = LogRecordBuffer()
     private var pendingBlock: PendingBlock?
     private var pendingBlockRemainingLines: Int = 0
@@ -268,7 +271,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
 
     private func stopLocked() {
         isRunning = false
-        resetLineParser()
+        closeCurrentLog()
         kqueueDebounceWorkItem?.cancel()
         kqueueDebounceWorkItem = nil
         mapLock.lock()
@@ -556,7 +559,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 let confirm = {
                     guard self.allReadGeneration == generation else { return }
                     // Catch a rebound already on disk but still inside the file-event debounce.
-                    self.readNewBytes(emitEvents: true, allowDirWatch: false)
+                    self.readNewBytes(emitEvents: true, allowDirWatch: false, requireStableSnapshot: true)
                     guard self.allReadGeneration == generation else { return }
                     self.confirmAllRead(observedAt: observedAt)
                 }
@@ -596,16 +599,25 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         pendingBlockRemainingLines = 0
     }
 
-    private func resetLineParser() {
+    private func resetLogCursor() {
+        currentOffset = 0
+        cursorHead.removeAll()
+        cursorTail.removeAll()
+        lastLogStat = nil
         currentLogRecords = LogRecordBuffer()
         resetPendingBlock()
     }
 
-    private func seedFromExistingLog() {
+    private func closeCurrentLog() {
+        try? currentLog?.close()
+        currentLog = nil
         currentInode = 0
-        currentOffset = 0
-        lastLogStat = nil
-        resetLineParser()
+        resetLogCursor()
+    }
+
+    private func seedFromExistingLog() {
+        closeCurrentLog()
+        cancelPendingAllRead()
         mapLock.lock()
         recentSeedTransitions.removeAll()
         recentThreadCandidates.removeAll(keepingCapacity: true)
@@ -644,11 +656,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
 
         // 3. Seed from current log.log in 256KB chunks and position cursor at EOF
-        if FileManager.default.fileExists(atPath: logFilePath) {
-            seedCurrentLogStreaming()
-        } else {
-            logger?.log("dooray-log", "logFileMissing")
-        }
+        seedCurrentLogStreaming()
 
         mapLock.lock()
         pruneMappingsLocked()
@@ -682,56 +690,47 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         ])
     }
 
+    private func openRegularLog(atPath path: String) -> FileHandle? {
+        let fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            close(fd)
+            return nil
+        }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
     private func seedCurrentLogStreaming() {
-        guard let fh = FileHandle(forReadingAtPath: logFilePath) else {
-            lastLogStat = StatSnapshot(exists: false, mtimeSec: 0, mtimeNsec: 0, size: 0, inode: 0)
+        guard let fh = openRegularLog(atPath: logFilePath) else {
+            logger?.log("dooray-log", "logFileMissing")
             return
         }
-        defer { try? fh.close() }
-
         let fdStat = StatSnapshot.capture(fileDescriptor: fh.fileDescriptor)
         guard fdStat.exists else { return }
+        currentLog = fh
         currentInode = fdStat.inode
-        let totalSize = UInt64(max(0, fdStat.size))
+        let totalSize = UInt64(fdStat.size)
         let mappingStart = totalSize > Self.mappingSeedBytes ? totalSize - Self.mappingSeedBytes : 0
 
         // Keep scanning transitions from the beginning, but only learn mappings from complete tail records.
-        while currentOffset < totalSize {
-            let remaining = totalSize - currentOffset
-            let toRead = Int(min(UInt64(Self.logReadChunkSize), remaining))
-            let chunk = (try? fh.read(upToCount: toRead)) ?? Data()
-            if chunk.isEmpty { break }
-            let chunkStart = currentOffset
-            currentOffset += UInt64(chunk.count)
-            currentLogRecords.consume(chunk) { record, end in
-                let recordStart = chunkStart + UInt64(end) - UInt64(record?.count ?? 0)
-                processRecord(record, emitEvents: false, learnMappings: recordStart >= mappingStart)
-            }
+        if (try? readThrough(totalSize, from: fh, emitEvents: false, mappingStart: mappingStart)) == true {
+            lastLogStat = fdStat
         }
-        lastLogStat = StatSnapshot(
-            exists: true,
-            mtimeSec: fdStat.mtimeSec,
-            mtimeNsec: fdStat.mtimeNsec,
-            size: Int64(currentOffset),
-            inode: currentInode
-        )
     }
 
     private func seedStaticFile(atPath path: String) {
-        guard let fh = FileHandle(forReadingAtPath: path) else {
-            return
-        }
-        isSeedingRotatedFile = true
-        defer {
-            resetPendingBlock()
-            isSeedingRotatedFile = false
-            try? fh.close()
-        }
-        var records = LogRecordBuffer()
+        guard let fh = openRegularLog(atPath: path) else { return }
+        defer { try? fh.close() }
         let fdStat = StatSnapshot.capture(fileDescriptor: fh.fileDescriptor)
-        if fdStat.exists, UInt64(max(0, fdStat.size)) > Self.mappingSeedBytes {
+        guard fdStat.exists else { return }
+        let seedTime = clock.now()
+        let totalSize = UInt64(fdStat.size)
+        var remaining = min(totalSize, Self.mappingSeedBytes)
+        var records = LogRecordBuffer()
+        if remaining < totalSize {
             do {
-                try fh.seek(toOffset: UInt64(fdStat.size) - Self.mappingSeedBytes - 1)
+                try fh.seek(toOffset: totalSize - remaining - 1)
                 // Inspect the preceding byte without discarding a complete record.
                 guard let preceding = try fh.read(upToCount: 1)?.first else { return }
                 records.discardingUntilNewline = preceding != 0x0A
@@ -739,13 +738,16 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 return
             }
         }
-        while true {
-            let chunk = (try? fh.read(upToCount: Self.logReadChunkSize)) ?? Data()
-            if chunk.isEmpty { break }
-            records.consume(chunk) { record, _ in processRecord(record, emitEvents: false) }
+        while remaining > 0 {
+            let count = Int(min(UInt64(Self.logReadChunkSize), remaining))
+            guard let chunk = try? fh.read(upToCount: count), !chunk.isEmpty else { return }
+            remaining -= UInt64(chunk.count)
+            records.consume(chunk) { record, _ in
+                processRecord(record, emitEvents: false, archiveSeedAt: seedTime)
+            }
         }
         if !records.partial.isEmpty {
-            processRecord(records.partial, emitEvents: false)
+            processRecord(records.partial, emitEvents: false, archiveSeedAt: seedTime)
         }
     }
 
@@ -791,134 +793,160 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
     }
 
-    private func shouldDecodeLineData(_ lineData: Data) -> Bool {
-        if isSeedingRotatedFile {
-            return lineData.range(of: Self.markerNotiBytes) != nil
-        }
-        if pendingBlock != nil { return true }
-        if lineData.range(of: Self.markerTenantDataBytes) != nil
-            || lineData.range(of: Self.markerCountStoreBytes) != nil
-            || lineData.range(of: Self.markerNotiBytes) != nil {
+    private func shouldDecodeLineData(_ lineData: Data, includesTransitions: Bool) -> Bool {
+        if includesTransitions && (pendingBlock != nil
+            || lineData.range(of: Self.markerTenantDataBytes) != nil
+            || lineData.range(of: Self.markerCountStoreBytes) != nil) {
             return true
         }
+        if lineData.range(of: Self.markerNotiBytes) != nil { return true }
         return lineData.range(of: Self.markerDeepLinkBytes) != nil
             || lineData.range(of: Self.markerViewUrlBytes) != nil
             || lineData.range(of: Self.markerViewActionBytes) != nil
             || lineData.range(of: Self.markerErrorBytes) != nil
     }
 
-    private func readNewBytes(emitEvents: Bool, allowDirWatch: Bool = true) {
+    private func readNewBytes(
+        emitEvents: Bool, allowDirWatch: Bool = true, requireStableSnapshot: Bool = false
+    ) {
+        guard !emitEvents || !allowDirWatch || isRunning else { return }
+        let pathStat = StatSnapshot.capture(path: logFilePath)
         if emitEvents && allowDirWatch {
-            guard isRunning else { return }
-            if !dirMonitor.isWatching {
-                dirMonitor.ensureWatching()
-            }
-            let fileExists = StatSnapshot.capture(path: logFilePath).exists
-            if fileExists && !fileMonitor.isWatching {
-                fileMonitor.ensureWatching()
-            }
-            let hasKqueue = dirMonitor.isWatching && (fileMonitor.isWatching || !fileExists)
-            if hasKqueue != isUsingKqueueMode {
-                schedulePollTimerLocked()
-            }
+            if !dirMonitor.isWatching { dirMonitor.ensureWatching() }
+            if pathStat.exists && !fileMonitor.isWatching { fileMonitor.ensureWatching() }
+            let hasKqueue = dirMonitor.isWatching && (fileMonitor.isWatching || !pathStat.exists)
+            if hasKqueue != isUsingKqueueMode { schedulePollTimerLocked() }
         }
 
-        // Fast stat pre-check to avoid 120 open/fstat/close syscalls/min when idle,
-        // while keeping post-open fstat for TOCTOU safety whenever the file changed.
-        if emitEvents, let prevStat = lastLogStat {
-            let preStat = StatSnapshot.capture(path: logFilePath)
-            if !preStat.exists {
-                lastLogStat = preStat
-                return
-            }
-            if prevStat.exists, prevStat == preStat, Int64(currentOffset) == preStat.size {
-                return
-            }
-        }
-
-        guard let fh = FileHandle(forReadingAtPath: logFilePath) else {
-            lastLogStat = StatSnapshot(exists: false, mtimeSec: 0, mtimeNsec: 0, size: 0, inode: 0)
-            return
-        }
-        defer { try? fh.close() }
-
-        let fdStat = StatSnapshot.capture(fileDescriptor: fh.fileDescriptor)
-        guard fdStat.exists else { return }
-        let fileSize = UInt64(max(0, fdStat.size))
-
-        if currentInode != 0 && (fdStat.inode != currentInode || fileSize < currentOffset) {
-            currentInode = fdStat.inode
-            currentOffset = 0
-            resetLineParser()
-            mapLock.lock()
-            isAwaitingPostReloadChannelSync = false
-            mapLock.unlock()
-            cancelPendingAllRead()
-            if emitEvents {
-                fileMonitor.reset()
-                logger?.log("dooray-log", "logRotated")
-            }
-        } else if currentInode == 0 {
-            currentInode = fdStat.inode
-        }
-
-        if emitEvents, let prevStat = lastLogStat, prevStat == fdStat, currentOffset > 0, fileSize == currentOffset {
-            return
-        }
-
-        guard fileSize > currentOffset else {
-            lastLogStat = StatSnapshot(
-                exists: true,
-                mtimeSec: fdStat.mtimeSec,
-                mtimeNsec: fdStat.mtimeNsec,
-                size: Int64(currentOffset),
-                inode: currentInode
-            )
-            return
-        }
-
+        // Skip descriptor I/O when the live log is unchanged and fully consumed.
+        if lastLogStat == pathStat { return }
         do {
-            try fh.seek(toOffset: currentOffset)
-            var totalBytesRead = 0
-            while true {
-                let data = try fh.read(upToCount: Self.logReadChunkSize) ?? Data()
-                if data.isEmpty { break }
-                totalBytesRead += data.count
-                currentOffset += UInt64(data.count)
-                currentLogRecords.consume(data) { record, _ in processRecord(record, emitEvents: emitEvents) }
-            }
-            guard totalBytesRead > 0 else {
-                lastLogStat = fdStat
+            if try readLiveSnapshot(pathStat, emitEvents: emitEvents, requireStableSnapshot: requireStableSnapshot) {
                 return
-            }
-            lastLogStat = StatSnapshot(
-                exists: true,
-                mtimeSec: fdStat.mtimeSec,
-                mtimeNsec: fdStat.mtimeNsec,
-                size: Int64(currentOffset),
-                inode: currentInode
-            )
-            mapLock.lock()
-            pruneMappingsLocked()
-            mapLock.unlock()
-            if emitEvents {
-                scheduleMappingPersistLocked()
             }
         } catch {
             if emitEvents {
                 logger?.log("dooray-log", "readFailed", level: .warning, fields: ["errorCode": .number((error as NSError).code)])
             }
         }
+        lastLogStat = nil
+        // A missing, unreadable or changing live file cannot corroborate the observed zero.
+        if pendingAllReadToken != nil { cancelPendingAllRead() }
     }
 
-    private func processRecord(_ data: Data?, emitEvents: Bool, learnMappings: Bool = true) {
+    private func readLiveSnapshot(
+        _ pathStat: StatSnapshot, emitEvents: Bool, requireStableSnapshot: Bool
+    ) throws -> Bool {
+        guard pathStat.exists,
+              let fh = (pathStat.inode == currentInode ? currentLog : nil) ?? openRegularLog(atPath: logFilePath)
+        else { return false }
+        let fdStat = StatSnapshot.capture(fileDescriptor: fh.fileDescriptor)
+        guard fdStat.exists else { return false }
+        let fileSize = UInt64(fdStat.size)
+
+        if let old = currentLog, fdStat.inode != currentInode {
+            // The monitored path can already point at the replacement by the time debounce fires.
+            drainPreviousLiveLog(old, emitEvents: emitEvents)
+            resetLiveEpoch(emitEvents: emitEvents)
+        }
+        currentLog = fh
+        currentInode = fdStat.inode
+
+        if try fileSize < currentOffset || !cursorMatches(fh) {
+            resetLiveEpoch(emitEvents: emitEvents)
+        }
+        guard try ingestThrough(fileSize, from: fh, emitEvents: emitEvents) else { return false }
+        if requireStableSnapshot && StatSnapshot.capture(path: logFilePath) != fdStat { return false }
+        lastLogStat = fdStat
+        return true
+    }
+
+    private func drainPreviousLiveLog(_ fh: FileHandle, emitEvents: Bool) {
+        defer { try? fh.close() }
+        let previous = StatSnapshot.capture(fileDescriptor: fh.fileDescriptor)
+        guard previous.exists, UInt64(previous.size) > currentOffset,
+              (try? cursorMatches(fh)) == true else { return }
+        _ = try? ingestThrough(UInt64(previous.size), from: fh, emitEvents: emitEvents)
+    }
+
+    private func resetLiveEpoch(emitEvents: Bool) {
+        resetLogCursor()
+        mapLock.withLock { isAwaitingPostReloadChannelSync = false }
+        cancelPendingAllRead()
+        if emitEvents {
+            fileMonitor.reset()
+            logger?.log("dooray-log", "logRotated")
+        }
+    }
+
+    private func cursorMatches(_ fh: FileHandle) throws -> Bool {
+        // Size alone cannot detect copy-truncation followed by regrowth past the old offset.
+        guard !cursorHead.isEmpty else { return true }
+        try fh.seek(toOffset: 0)
+        guard try fh.read(upToCount: cursorHead.count) == cursorHead else { return false }
+        guard currentOffset > UInt64(cursorHead.count) else { return true }
+        try fh.seek(toOffset: currentOffset - UInt64(cursorTail.count))
+        return try fh.read(upToCount: cursorTail.count) == cursorTail
+    }
+
+    private func updateCursorAnchors(with chunk: Data) {
+        let limit = Self.cursorAnchorBytes
+        if cursorHead.count < limit {
+            cursorHead.append(contentsOf: chunk.prefix(limit - cursorHead.count))
+        }
+        if chunk.count >= limit {
+            cursorTail.removeAll(keepingCapacity: true)
+            cursorTail.append(chunk.suffix(limit))
+        } else {
+            let excess = cursorTail.count + chunk.count - limit
+            if excess > 0 { cursorTail.removeFirst(excess) }
+            cursorTail.append(chunk)
+        }
+    }
+
+    private func ingestThrough(_ size: UInt64, from fh: FileHandle, emitEvents: Bool) throws -> Bool {
+        let startOffset = currentOffset
+        defer {
+            if currentOffset > startOffset {
+                mapLock.withLock { pruneMappingsLocked() }
+                if emitEvents { scheduleMappingPersistLocked() }
+            }
+        }
+        return try readThrough(size, from: fh, emitEvents: emitEvents)
+    }
+
+    private func readThrough(
+        _ size: UInt64, from fh: FileHandle, emitEvents: Bool, mappingStart: UInt64 = 0
+    ) throws -> Bool {
+        guard currentOffset < size else { return true }
+        try fh.seek(toOffset: currentOffset)
+        while currentOffset < size {
+            let count = Int(min(UInt64(Self.logReadChunkSize), size - currentOffset))
+            guard let chunk = try fh.read(upToCount: count), !chunk.isEmpty else { return false }
+            let chunkStart = currentOffset
+            currentOffset += UInt64(chunk.count)
+            updateCursorAnchors(with: chunk)
+            currentLogRecords.consume(chunk) { record, end in
+                let recordStart = chunkStart + UInt64(end) - UInt64(record?.count ?? 0)
+                processRecord(record, emitEvents: emitEvents, learnMappings: recordStart >= mappingStart)
+            }
+        }
+        return true
+    }
+
+    private func processRecord(
+        _ data: Data?, emitEvents: Bool, learnMappings: Bool = true, archiveSeedAt: Date? = nil
+    ) {
         guard let data else {
             // An oversized record still occupies one line of block lookahead.
-            if pendingBlock != nil { skipPendingBlockLine() }
+            if archiveSeedAt == nil, pendingBlock != nil { skipPendingBlockLine() }
             return
         }
-        if shouldDecodeLineData(data) {
-            processLine(String(decoding: data, as: UTF8.self), emitEvents: emitEvents, learnMappings: learnMappings)
+        if shouldDecodeLineData(data, includesTransitions: archiveSeedAt == nil) {
+            processLine(
+                String(decoding: data, as: UTF8.self), emitEvents: emitEvents,
+                learnMappings: learnMappings, archiveSeedAt: archiveSeedAt
+            )
         }
     }
 
@@ -942,45 +970,49 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         return (0...reloadGuardWindow).contains(date.timeIntervalSince(lastViewReloadAt))
     }
 
-    private func processLine(_ rawLine: String, emitEvents: Bool, learnMappings: Bool) {
+    private func processLine(_ rawLine: String, emitEvents: Bool, learnMappings: Bool, archiveSeedAt: Date?) {
         let line = rawLine.trimmingCharacters(in: Self.lineTrimChars)
 
-        if let block = pendingBlock {
-            if handlePendingBlock(block, line: line, emitEvents: emitEvents) {
+        if archiveSeedAt == nil, let block = pendingBlock {
+            if line.drop(while: { $0 == " " || $0 == "\t" }).first == "[" {
+                resetPendingBlock()
+            } else if handlePendingBlock(block, line: line, emitEvents: emitEvents) {
                 resetPendingBlock()
                 return
+            } else {
+                skipPendingBlockLine()
             }
-            skipPendingBlockLine()
         }
 
         // A marker written inside notification JSON is not a new log header.
         let notificationMarker = line.range(of: "노티 :: {")
         let header = line[..<(notificationMarker?.lowerBound ?? line.endIndex)]
-        if !isSeedingRotatedFile && (
-            header.contains("DEEP LINK ::")
-                || header.contains("ViewUrlStore.data :: Set")
-                || header.contains("ViewAction :: URL 이동 완료")
-                || header.contains("View 로드 에러")
-                || header.contains("WebContentsView URL 로드 에러")
-        ) {
-            if let timestamp = logTimestamp(in: line) ?? (emitEvents ? clock.now() : nil) {
-                mapLock.lock()
-                lastViewReloadAt = timestamp
-                isAwaitingPostReloadChannelSync = true
-                mapLock.unlock()
+        if header.contains("DEEP LINK ::")
+            || header.contains("ViewUrlStore.data :: Set")
+            || header.contains("ViewAction :: URL 이동 완료")
+            || header.contains("View 로드 에러")
+            || header.contains("WebContentsView URL 로드 에러") {
+            if let timestamp = logTimestamp(in: line) ?? (emitEvents ? clock.now() : nil),
+               archiveSeedAt.map({ (0...reloadGuardWindow).contains($0.timeIntervalSince(timestamp)) }) ?? true {
+                mapLock.withLock {
+                    lastViewReloadAt = timestamp
+                    isAwaitingPostReloadChannelSync = true
+                }
             }
         }
 
-        if header.contains("TenantDataStore.data :: Set") {
-            pendingBlock = .tenantData(logTimestamp(in: line))
-            pendingBlockRemainingLines = 3
-            return
-        }
-
-        if header.contains("CountStore.data :: Set") {
-            pendingBlock = .countStore(logTimestamp(in: line))
-            pendingBlockRemainingLines = 3
-            return
+        // The daily log contributes only title mappings and a recent reload marker.
+        if archiveSeedAt == nil {
+            if header.contains("TenantDataStore.data :: Set") {
+                pendingBlock = .tenantData(logTimestamp(in: line))
+                pendingBlockRemainingLines = 3
+                return
+            }
+            if header.contains("CountStore.data :: Set") {
+                pendingBlock = .countStore(logTimestamp(in: line))
+                pendingBlockRemainingLines = 3
+                return
+            }
         }
 
         if learnMappings, let markerRange = notificationMarker {
@@ -1013,8 +1045,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     private func handlePendingBlock(_ block: PendingBlock, line: String, emitEvents: Bool) -> Bool {
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.hasPrefix("["), let range = line.range(of: " -> ") else { return false }
+        guard let range = line.range(of: " -> ") else { return false }
         let lhsRaw = String(line[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
         let rhsRaw = String(line[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -1040,7 +1071,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                         fromTitle: fromTitle,
                         toKnownTitles: toKnownTitles
                     )
-                    if !emitEvents && !isSeedingRotatedFile {
+                    if !emitEvents {
                         recentSeedTransitions.append(transition)
                         if recentSeedTransitions.count > 12 {
                             recentSeedTransitions.removeFirst(recentSeedTransitions.count - 12)
