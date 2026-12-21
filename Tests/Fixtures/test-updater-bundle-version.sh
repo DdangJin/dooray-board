@@ -314,18 +314,60 @@ print("Publication ownership and failed-detach recovery verified")
 
 fixture.filename = "DoorayBoard-\(advertisedVersion)-arm64.dmg"
 let fallbackAsset = releasePage.appendingPathComponent(fixture.filename)
-let metadata = try JSONSerialization.data(withJSONObject: [
-    "tag_name": "v\(advertisedVersion)",
-    "html_url": releasePage.absoluteString,
-    "assets": [
-        ["name": fixture.filename, "browser_download_url": fallbackAsset.absoluteString],
-        ["name": "SHA256SUMS.txt", "browser_download_url": releasePage.appendingPathComponent("SHA256SUMS.txt").absoluteString],
-    ],
-])
+let intelDMG = "DoorayBoard-\(advertisedVersion)-x86_64.dmg"
+let universalDMG = "DoorayBoard-\(advertisedVersion)-universal.dmg"
+let legacyUniversalDMG = "DoorayBoard-universal.dmg"
+let legacyDMG = "DoorayBoard.dmg"
+let checksum = "SHA256SUMS.txt"
+
+@MainActor private func metadataFor(_ filenames: [String]) throws -> Data {
+    try JSONSerialization.data(withJSONObject: [
+        "tag_name": "v\(advertisedVersion)",
+        "html_url": releasePage.absoluteString,
+        "assets": filenames.map { name in
+            ["name": name, "browser_download_url": releasePage.appendingPathComponent(name).absoluteString]
+        },
+    ])
+}
+
+#if arch(arm64)
+let incompatibleNativeDMG = intelDMG
+#elseif arch(x86_64)
+let incompatibleNativeDMG = fixture.filename
+#endif
+let metadataCases: [(String?, [String], String?, String?)] = [
+    (nil, [incompatibleNativeDMG, checksum], nil, checksum),
+    ("x86_64", [fixture.filename, checksum], nil, checksum),
+    ("x86_64", [fixture.filename, intelDMG, checksum], intelDMG, checksum),
+    ("x86_64", [fixture.filename, legacyUniversalDMG, universalDMG, checksum], universalDMG, checksum),
+    ("x86_64", [fixture.filename, legacyUniversalDMG, checksum], legacyUniversalDMG, checksum),
+    ("x86_64", [fixture.filename, legacyDMG, checksum], legacyDMG, checksum),
+    ("arm64", [fixture.filename, checksum], fixture.filename, checksum),
+    ("arm64", [fixture.filename, "SHA256SUMS-arm64.txt"], fixture.filename, nil),
+]
+for (architecture, filenames, expectedDMG, expectedChecksum) in metadataCases {
+    let host = architecture ?? "running architecture"
+    guard case .updateAvailable(let selected) = AppUpdatePolicy.parseLatestReleaseResult(
+        try metadataFor(filenames), currentVersion: fixture.currentVersion, allowedHosts: fixture.allowedHosts,
+        hostArchitecture: architecture
+    ) else {
+        expect(false, "\(host) with \(filenames): release and manual page must stay available")
+        continue
+    }
+    expect(selected.releasePageURL == releasePage, "\(host) with \(filenames): manual page was lost")
+    expect(selected.dmgFilename == expectedDMG && selected.dmgDownloadURL == expectedDMG.map {
+        releasePage.appendingPathComponent($0)
+    }, "\(host) with \(filenames): expected \(expectedDMG ?? "no DMG"), got \(selected.dmgFilename ?? "none")")
+    expect(selected.sha256SumsURL == expectedChecksum.map {
+        releasePage.appendingPathComponent($0)
+    }, "\(host) with \(filenames): unexpected in-app checksum selection")
+}
+print("Checked \(metadataCases.count) release metadata combinations for Intel and Apple Silicon")
+let metadata = try metadataFor([fixture.filename, checksum])
 guard case .updateAvailable(let fallback) = AppUpdatePolicy.parseLatestReleaseResult(
-    metadata, currentVersion: fixture.currentVersion, allowedHosts: fixture.allowedHosts
+    metadata, currentVersion: fixture.currentVersion, allowedHosts: fixture.allowedHosts, hostArchitecture: "arm64"
 ), fallback.dmgDownloadURL == fallbackAsset, fallback.releasePageURL == releasePage else {
-    print("The native fallback must remain available for manual download")
+    print("Could not prepare the matching native release for staged executable checks")
     exit(2)
 }
 

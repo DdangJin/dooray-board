@@ -212,7 +212,8 @@ public enum AppUpdatePolicy {
     public static func parseLatestReleaseResult(
         _ data: Data,
         currentVersion: String,
-        allowedHosts: Set<String> = defaultTrustedHosts
+        allowedHosts: Set<String> = defaultTrustedHosts,
+        hostArchitecture: String? = nil
     ) -> ParseReleaseOutcome {
         guard let payload = try? JSONDecoder().decode(GitHubReleasePayload.self, from: data) else {
             return .invalidResponse
@@ -235,9 +236,17 @@ public enum AppUpdatePolicy {
         let version = "\(remoteSemver.major).\(remoteSemver.minor).\(remoteSemver.patch)"
         let canonicalDmg = "DoorayBoard-\(version)-universal.dmg"
         let assets = (payload.assets ?? []).lazy.filter { isSafeAssetFilename($0.name) }
+        let architecture = hostArchitecture ?? runningArchitecture
         let chosenDmg = assets.first { $0.name == canonicalDmg }
             ?? assets.first { $0.name.lowercased().hasSuffix("-universal.dmg") }
-            ?? assets.first { $0.name.lowercased().hasSuffix(".dmg") }
+            ?? assets.first { asset in
+                let name = asset.name.lowercased()
+                // Only exclude explicitly incompatible assets. Legacy filenames may
+                // omit the architecture; the staged executable is still validated.
+                if name.hasSuffix("-arm64.dmg") { return architecture == "arm64" }
+                if name.hasSuffix("-x86_64.dmg") { return architecture == "x86_64" }
+                return name.hasSuffix(".dmg")
+            }
 
         let dmgURL: URL?
         let dmgFilename: String?
@@ -270,6 +279,16 @@ public enum AppUpdatePolicy {
                 releaseNotes: payload.body ?? ""
             )
         )
+    }
+
+    private static var runningArchitecture: String? {
+        #if arch(arm64)
+        return "arm64"
+        #elseif arch(x86_64)
+        return "x86_64"
+        #else
+        return nil
+        #endif
     }
 
     public static func parseLatestReleaseJSON(

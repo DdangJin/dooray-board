@@ -206,7 +206,7 @@ extension AppDelegate {
         if inAppSupported {
             alert.informativeText = "현재 버전: v\(current) → 새 버전: v\(release.version)\n\n• 기본(권장): GitHub 릴리즈 페이지를 열어 직접 .dmg로 업데이트합니다.\n• \(Self.inAppUpdateDestinationDescription())"
         } else {
-            alert.informativeText = "현재 버전: v\(current) → 새 버전: v\(release.version)\n\nGitHub 릴리즈 페이지에서 최신 .dmg를 내려받아 응용 프로그램 폴더로 덮어써 주세요."
+            alert.informativeText = "현재 버전: v\(current) → 새 버전: v\(release.version)\n\nGitHub 릴리즈 페이지에서 이 Mac과 호환되는 .dmg를 찾아 설치하세요. 호환되는 파일이 없으면 현재 버전을 계속 사용하세요."
         }
         alert.alertStyle = .informational
         alert.addButton(withTitle: "릴리즈 페이지 열기 (권장)")
