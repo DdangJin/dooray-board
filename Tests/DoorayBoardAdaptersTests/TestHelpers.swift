@@ -1,6 +1,24 @@
 import DoorayBoardCore
 import Foundation
 import SQLite3
+import Testing
+
+enum FixtureProducts {
+    private final class BundleMarker: NSObject {}
+
+    static func directory() throws -> URL {
+        // Swift Testing can load this bundle into a runner whose main bundle is elsewhere.
+        let bundle = Bundle(for: BundleMarker.self).bundleURL
+        try #require(bundle.pathExtension == "xctest", "Could not locate the loaded test bundle: \(bundle.path)")
+        return bundle.deletingLastPathComponent()
+    }
+
+    static func executable(_ name: String) throws -> URL {
+        let binary = try directory().appendingPathComponent(name)
+        try #require(FileManager.default.isExecutableFile(atPath: binary.path), "Missing test executable: \(binary.path)")
+        return binary
+    }
+}
 
 func withTempDirectory(_ body: (URL) throws -> Void) throws {
     let dir = FileManager.default.temporaryDirectory

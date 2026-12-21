@@ -11,28 +11,8 @@ struct CLIAndLockIntegrationTests {
             .deletingLastPathComponent()
     }
 
-    private static func locateDoorayBoardBinary() throws -> URL {
-        let bundleDir = Bundle.main.bundleURL.deletingLastPathComponent()
-        let sibling = bundleDir.appendingPathComponent("DoorayBoard")
-        if FileManager.default.isExecutableFile(atPath: sibling.path) {
-            return sibling
-        }
-
-        let candidates = [
-            packageRoot.appendingPathComponent(".build/debug/DoorayBoard"),
-            packageRoot.appendingPathComponent(".build/arm64-apple-macosx/debug/DoorayBoard"),
-            packageRoot.appendingPathComponent(".build/x86_64-apple-macosx/debug/DoorayBoard"),
-        ]
-        for candidate in candidates where FileManager.default.isExecutableFile(atPath: candidate.path) {
-            return candidate
-        }
-        throw NSError(domain: "CLIAndLockIntegrationTests", code: 1, userInfo: [
-            NSLocalizedDescriptionKey: "DoorayBoard executable not found in .build/debug",
-        ])
-    }
-
     static func runCLI(arguments: [String]) throws -> (status: Int32, stdout: String, stderr: String) {
-        try runSandboxed(binary: locateDoorayBoardBinary(), arguments: arguments)
+        try runSandboxed(binary: FixtureProducts.executable("DoorayBoard"), arguments: arguments)
     }
 
     private static func runSandboxed(
@@ -233,8 +213,7 @@ struct CLIAndLockIntegrationTests {
 
     @Test("Screenshot output treats a single-dash filename as a path after --output")
     func screenshotDashPrefixedOutput() throws {
-        let binary = try Self.locateDoorayBoardBinary().deletingLastPathComponent()
-            .appendingPathComponent("DoorayBoardScreenshots")
+        let binary = try FixtureProducts.executable("DoorayBoardScreenshots")
         try withTempDirectory { directory in
             // An occupied path reaches directory creation without rendering the six images.
             let output = directory.appendingPathComponent("-draft")
@@ -248,8 +227,7 @@ struct CLIAndLockIntegrationTests {
 
     @Test("Screenshot modes reject missing paths and conflicting options before creating files")
     func screenshotModeConflicts() throws {
-        let binary = try Self.locateDoorayBoardBinary().deletingLastPathComponent()
-            .appendingPathComponent("DoorayBoardScreenshots")
+        let binary = try FixtureProducts.executable("DoorayBoardScreenshots")
         try withTempDirectory { directory in
             for args in [["--generate-icon", "--output", "scratch"], ["--output", "example", "--generate-icon", "icons"],
                          ["--output", "--unknown"], ["--output", "--help"], ["--output", "-h"],
@@ -275,8 +253,7 @@ struct CLIAndLockIntegrationTests {
 
     @Test("Unsafe icon destinations leave all previous files untouched")
     func iconsetRejectsUnsafeDestinations() throws {
-        let binary = try Self.locateDoorayBoardBinary().deletingLastPathComponent()
-            .appendingPathComponent("DoorayBoardScreenshots")
+        let binary = try FixtureProducts.executable("DoorayBoardScreenshots")
         try withTempDirectory { directory in
             let files = FileManager.default
             let output = directory.appendingPathComponent("AppIcon.iconset")
@@ -333,8 +310,7 @@ struct CLIAndLockIntegrationTests {
 
     @Test("Iconset publication replaces all ten PNGs or rolls back a late replacement failure")
     func iconsetPublishesCompleteSet() throws {
-        let binary = try Self.locateDoorayBoardBinary().deletingLastPathComponent()
-            .appendingPathComponent("DoorayBoardScreenshots")
+        let binary = try FixtureProducts.executable("DoorayBoardScreenshots")
         try withTempDirectory { directory in
             let files = FileManager.default
             let output = directory.appendingPathComponent("AppIcon.iconset")
@@ -382,8 +358,7 @@ struct CLIAndLockIntegrationTests {
 
     @Test("Unsafe screenshot destinations leave the whole previous set untouched")
     func screenshotRejectsUnsafeDestinations() throws {
-        let binary = try Self.locateDoorayBoardBinary().deletingLastPathComponent()
-            .appendingPathComponent("DoorayBoardScreenshots")
+        let binary = try FixtureProducts.executable("DoorayBoardScreenshots")
         try withTempDirectory { directory in
             let files = FileManager.default
             let output = directory.appendingPathComponent("screenshots")
@@ -435,8 +410,7 @@ struct CLIAndLockIntegrationTests {
 
     @Test("Screenshot publication replaces all six PNGs or rolls back a late replacement failure")
     func screenshotPublishesCompleteSet() throws {
-        let binary = try Self.locateDoorayBoardBinary().deletingLastPathComponent()
-            .appendingPathComponent("DoorayBoardScreenshots")
+        let binary = try FixtureProducts.executable("DoorayBoardScreenshots")
         try withTempDirectory { directory in
             let files = FileManager.default
             let destinations = Self.screenshotFiles.map { directory.appendingPathComponent($0) }

@@ -30,7 +30,7 @@ struct AppLifecycleTests {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let sources = root.appendingPathComponent("Sources/DoorayBoard")
-        let build = root.appendingPathComponent(".build/debug")
+        let build = try FixtureProducts.directory()
         let fixture = root.appendingPathComponent("Tests/Fixtures/\(name).swift")
         let fm = FileManager.default
         try withTempDirectory { directory in

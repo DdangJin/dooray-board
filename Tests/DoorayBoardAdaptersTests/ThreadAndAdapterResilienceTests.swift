@@ -3020,52 +3020,19 @@ struct ThreadAndAdapterResilienceTests {
 
     @Test("CLI supports --subtitle, --dry-run combined flags, rejects stray options, and expands --status --json")
     func cliCombinationsSubtitleAndStatusJSON() throws {
-        let bin: URL = {
-            let sibling = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("DoorayBoard")
-            if FileManager.default.isExecutableFile(atPath: sibling.path) { return sibling }
-            let root = URL(fileURLWithPath: #filePath)
-                .deletingLastPathComponent()
-                .deletingLastPathComponent()
-                .deletingLastPathComponent()
-            for p in [
-                root.appendingPathComponent(".build/debug/DoorayBoard"),
-                root.appendingPathComponent(".build/arm64-apple-macosx/debug/DoorayBoard"),
-                root.appendingPathComponent(".build/out/Products/Debug/DoorayBoard"),
-            ] where FileManager.default.isExecutableFile(atPath: p.path) {
-                return p
-            }
-            return sibling
-        }()
-
-        func run(_ args: [String]) throws -> (status: Int32, out: String, err: String) {
-            let p = Process()
-            p.executableURL = bin
-            p.arguments = args
-            let out = Pipe()
-            let err = Pipe()
-            p.standardOutput = out
-            p.standardError = err
-            try p.run()
-            p.waitUntilExit()
-            return (
-                p.terminationStatus,
-                String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self),
-                String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            )
-        }
-
+        let run = CLIAndLockIntegrationTests.runCLI(arguments:)
         let dryRun = try run(["--dry-run", "--pause", "--clear", "--send-test", "--title", "제목", "--subtitle", "부제목", "--body", "내용"])
         #expect(dryRun.status == 0)
-        #expect(dryRun.out.contains("remote=[\"pause\"]"))
-        #expect(dryRun.out.contains("clear=true"))
-        #expect(dryRun.out.contains("sendTest=true"))
+        #expect(dryRun.stdout.contains("remote=[\"pause\"]"))
+        #expect(dryRun.stdout.contains("clear=true"))
+        #expect(dryRun.stdout.contains("sendTest=true"))
 
         let strayTitle = try run(["--title", "제목만"])
         #expect(strayTitle.status == 2)
 
         let statusJSON = try run(["--status", "--json"])
         #expect(statusJSON.status == 0)
-        let obj = try JSONSerialization.jsonObject(with: Data(statusJSON.out.utf8)) as? [String: Any]
+        let obj = try JSONSerialization.jsonObject(with: Data(statusJSON.stdout.utf8)) as? [String: Any]
         #expect(obj?["legacyLaunchAgent"] != nil)
         #expect(obj?["summarizerDetail"] != nil)
         #expect(obj?["useDeepLinkOnCardClick"] != nil)
@@ -3075,6 +3042,6 @@ struct ThreadAndAdapterResilienceTests {
         #expect(obj?["lastThreadWatcherStatus"] != nil)
         #expect(obj?["lastThreadSocketStatus"] is String)
         #expect(obj?["lastThreadSocketReceive"] is String)
-        #expect(!statusJSON.out.contains("SESSION="))
+        #expect(!statusJSON.stdout.contains("SESSION="))
     }
 }
