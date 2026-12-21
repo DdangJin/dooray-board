@@ -845,6 +845,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             attachmentClaims.removeAll()
             attachmentClaimOrder.removeAll()
             attachmentRowsByDelivery.removeAll()
+            retiredAttachmentRows.removeAll()
             retiredAttachmentSentAt.removeAll()
             retiredAttachmentChannels.removeAll()
         }

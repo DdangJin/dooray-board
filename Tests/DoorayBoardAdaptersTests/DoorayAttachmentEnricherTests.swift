@@ -3086,6 +3086,100 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
+    @Test("Retired attachment sequences cannot suppress enrichment in a replacement session",
+          .timeLimit(.minutes(1)), arguments: [false, true])
+    func retiredAttachmentSequenceDoesNotCrossSessions(sameHost: Bool) async throws {
+        try await withTempDirectoryAsync { dir in
+            let suffix = UUID().uuidString.lowercased()
+            let formerHost = "former-\(suffix).example.invalid"
+            let currentHost = sameHost ? formerHost : "current-\(suffix).example.invalid"
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            let config = dir.appendingPathComponent("config.json")
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('\(formerHost)', 'SESSION', 'fixture-a', 100, 100);")
+                if !sameHost {
+                    execSQLite(db, "INSERT INTO cookies VALUES ('\(currentHost)', 'SESSION', 'fixture-b', 100, 100);")
+                }
+            }
+            func selectHost(_ host: String) throws {
+                try #"{"tenantDomains":[{"domain":"\#(host)"}]}"#
+                    .write(to: config, atomically: true, encoding: .utf8)
+            }
+            try selectHost(formerHost)
+
+            let responseRow = LockedBox((sequence: 1, sentAt: 1_800_000_000))
+            let channel = "903"
+            let hosts = sameHost ? [formerHost] : [formerHost, currentHost]
+            for host in hosts {
+                StubURLProtocol.register(host: host) { request in
+                    let url = try #require(request.url)
+                    try #require(url.path == "/messenger/v1/api/channel/\(channel)/logs")
+                    let (sequence, sentAt) = responseRow.value
+                    let session = request.value(forHTTPHeaderField: "Cookie") == "SESSION=fixture-a" ? "Former" : "Current"
+                    let payload = #"{"result":{"content":{"logs":[{"seq":\#(sequence),"sentAt":\#(sentAt * 1_000),"text":"Build details","attachments":[{"title":"\#(session) build \#(sequence)"}]}]}}}"#
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                            Data(payload.utf8))
+                }
+            }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: configuration)
+            defer {
+                session.invalidateAndCancel()
+                for host in hosts { StubURLProtocol.unregister(host: host) }
+            }
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: DoorayDeepLinkResolver(configPath: config.path),
+                session: session, clock: clock, scheduler: scheduler, callbackQueue: nil
+            )
+
+            func attachment(sequence: Int, sentAt: Int, recId: Int) async -> String? {
+                responseRow.withLock { $0 = (sequence, sentAt) }
+                let notification = DoorayNotification(
+                    recId: Int64(recId), title: "Builds", subtitle: nil, body: "Build details",
+                    priority: .bot, deliveredDate: Date(timeIntervalSince1970: Double(sentAt + 1)),
+                    isTest: false, channelId: channel, channelSeq: Int64(sequence)
+                )
+                return await withCheckedContinuation { continuation in
+                    enricher.enrich(notification: notification, channelId: channel) { _, result in
+                        continuation.resume(returning: result?.title)
+                    }
+                    // This coalesced waiter follows matching and advances any retry without a sleep.
+                    enricher.fetchRecentChannelLogs(channelId: channel, limit: 10) { _ in
+                        scheduler.advance(by: 1)
+                    }
+                }
+            }
+
+            let sentAt = 1_800_000_000
+            for seq in 1...301 {
+                try #require(await attachment(sequence: seq, sentAt: sentAt, recId: seq) == "Former build \(seq)")
+            }
+            try #require(await attachment(sequence: 1, sentAt: sentAt, recId: 500) == nil)
+
+            if sameHost {
+                withTempSQLiteDB(at: cookieDB) { db in
+                    execSQLite(db, "UPDATE cookies SET value = 'fixture-b';")
+                }
+                try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 100)],
+                                                      ofItemAtPath: cookieDB)
+            } else {
+                try selectHost(currentHost)
+            }
+            for seq in 1001...1301 {
+                try #require(await attachment(sequence: seq, sentAt: sentAt + 1, recId: seq) == "Current build \(seq)")
+            }
+            // Retiring this session's first claim still prevents its reuse.
+            try #require(await attachment(sequence: 1001, sentAt: sentAt + 1, recId: 1500) == nil)
+            // The older timestamp is below the current floor, but the reused sequence
+            // has never been claimed in the current session.
+            #expect(await attachment(sequence: 1, sentAt: sentAt, recId: 1501) == "Current build 1")
+        }
+    }
+
     @Test("A held member lookup rejection cannot suppress requests to the newly selected tenant")
     func heldMemberLookupRejectionDoesNotBlockNewTenant() async throws {
         try await withTempDirectoryAsync { dir in
