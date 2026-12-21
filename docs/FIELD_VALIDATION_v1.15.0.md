@@ -337,7 +337,8 @@ awk -v pid="$pid" '$2=="[app]" && $4=="event=started" {live=($0 ~ (" pid=" pid "
 
 - 같은 실행의 `threadDetailRequest`, `channelLogsRequest`, `memberRequest` 실사용 표본을 추가 확인한다. 일반 반복 기록은 `suppressed`를 함께 본다.
 - 작업 사이에는 화면이 켜진 동안 약 5초마다 확인한다. `unscoped`는 4 MiB 이상 증감 또는 누적 최고값 갱신이며 다음 작업의 할당량이 아니다.
-- 합성 시험에서 Instruments의 `DoorayBoardOperation` 시작·종료 1,001쌍을 확인했다. Allocations 연결 실패로 실제 할당 호출 경로는 확인하지 못했다.
+- **Allocations 연결 해결**: [개발용 복사본 절차](DEVELOPMENT.md#recording-allocations-with-a-local-debug-copy)로 합성 프로그램에서 작업 표식 12쌍과 할당 기록을 수집했다. 별도 `malloc_history` 실행에서 `allocateProbePayload` 호출 경로를 확인했다.
+- **실사용 원인 분석 보류**: `DoorayBoardScreenshots`의 화면 6개 생성과 Allocations 기록은 검증했다. 설치 앱의 AI·네트워크 작업을 재현한 결과와 구분한다.
 
 #### S02 계측 작업 사이의 증가
 

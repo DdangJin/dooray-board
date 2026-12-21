@@ -143,6 +143,36 @@ an explicit reason, not the accuracy of either.
   `banner-mode.png` shows the collapsed group on a synthetic desktop. `banner-expanded.png` shows the same messages and summary in the expanded panel. No live account or model is required.
 - Check grouped banners with `swift test -Xswiftc -warnings-as-errors --filter 'BannerMediaTests|BannerExpansionPlacementTests|BannerMessageListViewTests|BannerSummaryTests|BannerCardInputTests|AppSessionCoordinatorTests|IntegrationWiringTests'`.
 
+### Recording Allocations with a local debug copy
+
+If Instruments reports `Failed to attach to target process` even after macOS authorizes process analysis, check the **target's signature**.
+For a synthetic board and banner run, use a private copy of the debug renderer. Never grant `com.apple.security.get-task-allow` to the installed app or a release artifact.
+
+```bash
+(
+  set -eu
+  swift build --product DoorayBoardScreenshots
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/board-profile.XXXXXXXX")
+  target="$dir/DoorayBoardScreenshots"
+  trap 'rm -f "$target" "$dir/debug.plist"' EXIT
+  cp "$(swift build --show-bin-path)/DoorayBoardScreenshots" "$target"
+  plutil -create xml1 "$dir/debug.plist"
+  /usr/libexec/PlistBuddy -c 'Add :com.apple.security.get-task-allow bool true' "$dir/debug.plist"
+  codesign --force --sign - --entitlements "$dir/debug.plist" "$target"
+  codesign --verify --strict "$target"
+  xcrun xctrace record --template Allocations --instrument os_signpost \
+    --time-limit 30s --output "$dir/board.trace" \
+    --launch -- "$target" --output "$dir/screens"
+  test -s "$dir/screens/board-multi.png"
+  printf 'Open in Instruments: %s/board.trace\n' "$dir"
+)
+```
+
+Allow normal macOS authorization if prompted. No change to global developer security or Full Disk Access is required.
+Inspect **Allocations → Call Tree** in Instruments; `xctrace export --toc` may list signposts without an allocation table.
+The renderer exercises synthetic views, not live AI or network requests. Use an instrumented test target for those paths.
+Remove the temporary directory after analysis. Do not commit traces.
+
 ## 4. Runtime Verification & Gotchas
 - Universal packages use `SHA256SUMS.txt`. With `DMG_UNIVERSAL=0`, verify the native image against `SHA256SUMS-arm64.txt` or `SHA256SUMS-x86_64.txt` in the same output directory.
 
