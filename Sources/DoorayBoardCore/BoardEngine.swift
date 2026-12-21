@@ -96,6 +96,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     struct PendingFilteredDelivery {
         var item: DoorayNotification
         var awaitingAttachment: Bool
+        let requiresDirectMention: Bool
     }
     var pendingFilteredForEnrichment: [UUID: PendingFilteredDelivery] = [:]
     var pendingFilteredOrder: [UUID] = []
@@ -378,7 +379,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 }
                 let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
                 if isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP) {
-                    logDecisionLocked("app", "filtered", item: item, reason: "mutedKeyword")
+                    deferKeywordFilteredDeliveryLocked(item, origin: origin, category: "app")
                     continue
                 }
                 if !isVIP && !settings.filterMode.allows(item.priority) {
@@ -484,7 +485,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     continue
                 }
                 if isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP) {
-                    logDecisionLocked("board", "filtered", item: item, reason: "mutedKeyword")
+                    deferKeywordFilteredDeliveryLocked(item, origin: origin, category: "board")
                     continue
                 }
                 if !isVIP && !settings.filterMode.allows(item.priority) {
@@ -665,7 +666,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     continue
                 }
                 if isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP) {
-                    logDecisionLocked("toast", "filtered", item: item, reason: "mutedKeyword")
+                    deferKeywordFilteredDeliveryLocked(item, origin: origin, category: "toast")
                     continue
                 }
                 if !isVIP && !settings.filterMode.allows(item.priority) {

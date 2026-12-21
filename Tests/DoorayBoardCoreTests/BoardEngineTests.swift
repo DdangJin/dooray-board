@@ -789,6 +789,89 @@ struct BoardEngineTests {
     }
 
 
+    enum DirectMentionSuppression: CaseIterable {
+        case dismissed, cleared, hiddenParent, threadRead, channelRead, allRead, readBeforeDelivery, noOSDelivery, noDirectEvidence
+    }
+
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], DirectMentionSuppression.allCases)
+    func lateDirectMentionDoesNotReviveSuppressedReply(mode: DisplayMode, suppression: DirectMentionSuppression) throws {
+        let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
+        let readSync = StubReadSyncWatcher()
+        readSync.alreadyReadHandler = { _, _, _ in suppression == .readBeforeDelivery }
+        let h = makeHarness(settings: SettingsSnapshot(
+            displayMode: mode,
+            hiddenChannelTitles: suppression == .hiddenParent ? [thread.parentRoom] : [],
+            mutedKeywords: suppression == .dismissed ? [] : ["draft"]
+        ), readSyncWatcher: readSync)
+        let os = makeNotif(recId: 1, title: "Example | Topic", body: "Sender: draft review",
+                           deliveredDate: h.clock.now(), channelId: thread.channelId)
+        if suppression != .noOSDelivery { h.engine.show(os) }
+
+        switch suppression {
+        case .dismissed:
+            try #require(h.engine.visibleCount == 1)
+            if mode == .banner {
+                h.engine.dismissBanner(notificationId: os.id)
+            } else {
+                h.engine.dismissCard(cardId: try #require(h.engine.snapshot.cards.first?.id))
+            }
+        case .cleared:
+            h.engine.dismissAll()
+        case .threadRead:
+            h.engine.markThreadRead(channelId: thread.channelId, through: 1)
+        case .channelRead:
+            h.engine.markChannelRead(channelId: thread.channelId, knownTitles: [os.title], before: os.deliveredDate)
+        case .allRead:
+            h.engine.markAllRead(before: os.deliveredDate)
+        default: break
+        }
+        try #require(h.engine.visibleCount == 0)
+
+        var reply = DoorayNotification(
+            recId: 0, title: os.title, subtitle: nil, body: "draft review", sender: "Sender", priority: .mention,
+            deliveredDate: os.deliveredDate, isTest: false, channelId: thread.channelId, thread: thread, channelSeq: 1
+        )
+        reply.hasDirectMemberMention = suppression != .noDirectEvidence
+        let effects = h.engine.confirmThreads([thread]) + h.engine.correlateReply(reply, with: os.id)
+
+        #expect(h.engine.visibleCount == 0)
+        #expect(presented(effects).isEmpty)
+        if suppression != .dismissed { #expect(h.engine.snapshot.recentNotifications.isEmpty) }
+    }
+
+    @Test(arguments: [false, true])
+    func directMentionCorrelationRespectsPausedOrHiddenBanners(paused: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, isPaused: paused, mutedKeywords: ["draft"]))
+        let engine = h.engine
+        let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
+        let os = makeNotif(recId: 2, title: "Example | Topic", body: "Sender: draft review",
+                           deliveredDate: h.clock.now(), channelId: thread.channelId)
+        if !paused {
+            let existing = makeNotif(recId: 1, title: "Other", body: "Sender: earlier alert",
+                                     deliveredDate: h.clock.now(), channelId: "456")
+            engine.show(existing)
+            try #require(engine.setBannerStackHidden(true) == [.dismissAllBanners])
+        }
+        engine.show(os)
+        try #require(!engine.snapshot.recentNotifications.contains { $0.id == os.id })
+
+        var reply = DoorayNotification(
+            recId: 0, title: os.title, subtitle: nil, body: "draft review", sender: "Sender", priority: .mention,
+            deliveredDate: os.deliveredDate, isTest: false, channelId: thread.channelId, thread: thread, channelSeq: 1
+        )
+        reply.hasDirectMemberMention = true
+        let effects = engine.confirmThreads([thread]) + engine.correlateReply(reply, with: os.id)
+
+        #expect(presented(effects).isEmpty)
+        #expect(engine.snapshot.recentNotifications.first { $0.id == os.id }?.priority == .mention)
+        if paused {
+            #expect(engine.snapshot.pausedArrivalCount == 1)
+            #expect(engine.bannerNotifications.isEmpty)
+        } else {
+            #expect(engine.snapshot.isBannerStackHidden)
+        }
+    }
+
     @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
     func coreReviewCorrelatedReplyRespectsMutedKeyword(mode: DisplayMode) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, mutedKeywords: ["draft"]))

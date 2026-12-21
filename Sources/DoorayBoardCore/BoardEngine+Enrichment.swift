@@ -211,8 +211,16 @@ extension BoardEngine {
             let previous = pending.item
             guard update(&pending.item) else { continue }
             let item = pending.item
+            if muted(item) {
+                removePendingEnrichmentLocked(id)
+                continue
+            }
+            if pending.requiresDirectMention {
+                pendingFilteredForEnrichment[id] = pending
+                continue
+            }
             let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
-            if muted(item) || isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP) {
+            if isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP) {
                 removePendingEnrichmentLocked(id)
             } else if item.recId > 0, let thread = item.thread, thread != previous.thread, isVIP,
                       !settings.filterMode.allows(previous.priority),

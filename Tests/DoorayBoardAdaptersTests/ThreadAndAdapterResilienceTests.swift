@@ -120,6 +120,73 @@ struct ThreadAndAdapterResilienceTests {
         }
     }
 
+    enum KeywordMuteDelivery: CaseIterable {
+        case osFirstDirect, serverFirstDirect, osFirstOtherMember, serverFirstOtherMember
+    }
+
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], KeywordMuteDelivery.allCases)
+    func confirmedDirectMentionBypassesKeywordMuteInEitherDeliveryOrder(
+        mode: DisplayMode, delivery: KeywordMuteDelivery
+    ) throws {
+        let osFirst = delivery == .osFirstDirect || delivery == .osFirstOtherMember
+        let mentionsViewer = delivery == .osFirstDirect || delivery == .serverFirstDirect
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        let settings = MemSettings(SettingsSnapshot(displayMode: mode, mutedKeywords: ["draft"]))
+        let engine = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: settings, scheduler: h.scheduler)
+        let matches = LockedArray<UUID>()
+        let emissions = h.emitted
+        h.watcher.onThreadsConfirmed = { _ = engine.confirmThreads($0, tenantHost: $1) }
+        h.watcher.onDeliveryMatched = { reply, id in
+            matches.append(id)
+            _ = engine.correlateReply(reply, with: id)
+        }
+        h.watcher.onNotifications = { items in
+            for item in items { emissions.append(item) }
+            engine.showBatch(items)
+        }
+
+        h.fetcher.setThreadSnapshot(.init(threads: []))
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+        h.clock.advance(by: 1)
+        let now = h.clock.now()
+        let os = threadWatcherOSNotification("9101", title: "개발팀 | 첫 댓글", body: "Sender: draft review", at: now)
+        let serverDate = now.addingTimeInterval(-0.1)
+        let reply = DoorayChannelLogEntry(
+            id: "80", channelId: "9101", seq: 1, type: 0, senderId: "12", senderName: "Sender",
+            sentAt: serverDate, text: "draft review", isBotMessage: false, attachment: nil,
+            channelLogId: "80", mentionedMemberIds: mentionsViewer ? ["42"] : ["43"]
+        )
+        if osFirst {
+            engine.show(os)
+            try #require(engine.visibleCount == 0 && engine.snapshot.recentNotifications.isEmpty)
+            h.watcher.recordOSNotificationDelivered(os)
+        }
+        h.fetcher.setThreadSnapshot(threadWatcherSnapshot("9101", seq: 1, readSeq: 0, at: now, entries: [reply],
+                                                         following: !mentionsViewer, viewerId: "42"))
+        stream.send(.changed(channelId: "9101"))
+        h.watcher.flushForTesting()
+        if !osFirst {
+            try #require(emissions.elements.count == 1)
+            engine.show(os)
+        } else {
+            try #require(matches.elements == [os.id] && emissions.elements.isEmpty)
+        }
+
+        let visible = mode == .banner ? engine.bannerNotifications : engine.snapshot.cards.flatMap(\.messages)
+        #expect(visible.map(\.priority) == (mentionsViewer ? [.mention] : []))
+        #expect(engine.snapshot.recentNotifications.map(\.id) == visible.map(\.id))
+        if mentionsViewer {
+            let message = try #require(visible.first)
+            #expect(message.id == (osFirst ? os.id : emissions.elements.first?.id))
+            #expect(message.deliveredDate == (osFirst ? now : serverDate))
+            #expect(message.channelLogId == "80" && message.channelSeq == 1)
+        }
+    }
+
     @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [false, true])
     func vipParentConfirmationRespectsReadWithoutServerMatch(mode: DisplayMode, alreadyRead: Bool) throws {
         let stream = Events()
