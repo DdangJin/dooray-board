@@ -1,6 +1,6 @@
 import AppKit
 import DoorayBoardCore
-import DoorayBoardUI
+@testable import DoorayBoardUI
 import XCTest
 
 @MainActor
@@ -31,7 +31,7 @@ final class BoardWindowModeUITests: XCTestCase {
         NSApplication.shared.setActivationPolicy(.prohibited)
     }
 
-    private func boardSnapshot(cardCount: Int = 2) -> BoardSnapshot {
+    private func boardSnapshot(cardCount: Int = 2, priority: PriorityTier = .group) -> BoardSnapshot {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let cards = (0..<cardCount).map { idx in
             ChannelCard(
@@ -43,7 +43,7 @@ final class BoardWindowModeUITests: XCTestCase {
                         title: "테스트방 \(idx)",
                         subtitle: nil,
                         body: "창 모드 본문 \(idx)",
-                        priority: .group,
+                        priority: priority,
                         deliveredDate: now,
                         isTest: true,
                         channelId: "70\(idx)"
@@ -82,7 +82,9 @@ final class BoardWindowModeUITests: XCTestCase {
         var snapshot = boardSnapshot(cardCount: 1)
         snapshot.cards[0].isSummarizing = true
         coordinator.apply([.renderBoard(snapshot)])
-        let view = try XCTUnwrap(coordinator.boardPanelForTesting?.cardViewsForTesting.first)
+        let board = try XCTUnwrap(coordinator.boardPanelForTesting)
+        board.setOcclusionVisible(true)
+        let view = try XCTUnwrap(board.cardViewsForTesting.first)
         XCTAssertTrue(view.hasActiveShimmerAnimationForTesting, "The pending summary should shimmer with motion allowed")
 
         motion.reduceMotion = true
@@ -94,6 +96,55 @@ final class BoardWindowModeUITests: XCTestCase {
         coordinator.refreshAppearance()
         let restoredView = try XCTUnwrap(coordinator.boardPanelForTesting?.cardViewsForTesting.first)
         XCTAssertTrue(restoredView.hasActiveShimmerAnimationForTesting, "Disabling Reduce Motion should restore the pending summary shimmer")
+    }
+
+    func testOccludedBoardKeepsExistingAndInsertedCardsFromAnimating() throws {
+        let settings = windowSettings(target: displayA)
+        let board = DedicatedBoardPanel(
+            frame: NSRect(x: -5000, y: -5000, width: 920, height: 640),
+            settings: settings,
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: false) }
+        )
+        defer { board.close() }
+
+        var snapshot = boardSnapshot(cardCount: 2, priority: .mention)
+        snapshot.cards[0].isSummarizing = true
+        snapshot.cards[1].isSummarizing = true
+        let existingCard = snapshot.cards[0]
+        let insertedCard = snapshot.cards[1]
+        var initial = snapshot
+        initial.cards = [existingCard]
+        board.update(snapshot: initial, settings: settings, highlightedCardId: existingCard.id, pulseHighPriority: true)
+        let existingView = try XCTUnwrap(board.cardViewsForTesting.first)
+        XCTAssertFalse(existingView.hasActiveShimmerAnimationForTesting, "A board not yet shown must begin paused")
+        XCTAssertNil(existingView.layer?.animation(forKey: "priorityPulse"))
+
+        // Exercise the real occlusion callback after synthetically exposing the board.
+        board.setOcclusionVisible(true)
+        XCTAssertTrue(existingView.hasActiveShimmerAnimationForTesting)
+        board.jumpToFirstHighPriorityCard()
+        XCTAssertNotNil(existingView.layer?.animation(forKey: "priorityPulse"))
+        XCTAssertFalse(board.occlusionState.contains(.visible), "The test board is never ordered onscreen")
+        board.windowDidChangeOcclusionState(Notification(name: NSWindow.didChangeOcclusionStateNotification, object: board))
+        XCTAssertFalse(existingView.hasActiveShimmerAnimationForTesting)
+        XCTAssertNil(existingView.layer?.animation(forKey: "priorityPulse"))
+
+        board.update(snapshot: initial, settings: settings, highlightedCardId: existingCard.id, pulseHighPriority: true)
+        XCTAssertFalse(existingView.hasActiveShimmerAnimationForTesting)
+        XCTAssertNil(existingView.layer?.animation(forKey: "priorityPulse"), "Refreshing a covered card must not restart a pulse")
+
+        board.update(snapshot: snapshot, settings: settings, highlightedCardId: insertedCard.id, pulseHighPriority: true)
+        XCTAssertEqual(board.cardViewsForTesting.count, 2)
+        XCTAssertTrue(board.cardViewsForTesting.contains { $0 === existingView })
+        let insertedView = try XCTUnwrap(board.cardViewsForTesting.first { $0 !== existingView })
+        XCTAssertFalse(insertedView.hasActiveShimmerAnimationForTesting, "A new card must inherit occlusion without another notification")
+        XCTAssertNil(insertedView.layer?.animation(forKey: "priorityPulse"), "An arrival must not pulse on an already covered board")
+
+        board.setOcclusionVisible(true)
+        for view in [existingView, insertedView] {
+            XCTAssertTrue(view.hasActiveShimmerAnimationForTesting)
+            XCTAssertNil(view.layer?.animation(forKey: "priorityPulse"), "Revealing the board must not replay old pulses")
+        }
     }
 
     func testFullScreenAndWindowPlacementFrameLevelAndChrome() throws {

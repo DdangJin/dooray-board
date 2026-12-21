@@ -733,6 +733,61 @@ final class IntegrationWiringTests: XCTestCase {
         }
     }
 
+    func testEnablingReduceMotionStopsRunningGroupedBannerFade() throws {
+        final class MotionFixture {
+            var reduceMotion = false
+        }
+        // An unpresented layer has no compositor clock. Retain the transition until removed.
+        final class OffscreenFadeLayer: CALayer {
+            private(set) var fadeType: CATransitionType?
+            override func add(_ animation: CAAnimation, forKey key: String?) {
+                if key == "coalesceFade" { fadeType = (animation as? CATransition)?.type }
+                super.add(animation, forKey: key)
+            }
+            override func removeAnimation(forKey key: String) {
+                if key == "coalesceFade" { fadeType = nil }
+                super.removeAnimation(forKey: key)
+            }
+            override func removeAllAnimations() {
+                fadeType = nil
+                super.removeAllAnimations()
+            }
+        }
+        let now = Date(timeIntervalSince1970: 1_796_173_260)
+        let settings = SettingsSnapshot(displayMode: .banner, toastDuration: 0)
+        let motion = MotionFixture()
+        func note(_ id: Int64) -> DoorayNotification {
+            DoorayNotification(recId: id, title: "Synthetic Room", subtitle: nil, body: "Message \(id)",
+                               deliveredDate: now.addingTimeInterval(Double(id)), isTest: false, channelId: "room")
+        }
+        // Use the fallback surface so the offscreen layer tree does not depend on native glass.
+        let panel = BannerPanel(notification: note(1), settings: settings, motionInputProvider: {
+            AccessibilityMotionInput(reduceMotion: motion.reduceMotion, reduceTransparency: true)
+        })
+        defer { panel.close() }
+        let surface = try XCTUnwrap(panel.contentView?.subviews.first { $0 is NSVisualEffectView })
+        let layer = OffscreenFadeLayer()
+        surface.wantsLayer = false
+        surface.layer = layer
+        surface.wantsLayer = true
+        panel.coalesce(note(2), applyFrame: false)
+        XCTAssertEqual(layer.fadeType, .fade)
+
+        // Same live settings refresh entry point used by OverlayCoordinator.refreshAppearance().
+        motion.reduceMotion = true
+        panel.updateSettings(settings, updateFrameImmediately: false)
+        XCTAssertNil(layer.fadeType, "A running fade must stop on live Reduce Motion")
+        XCTAssertEqual(panel.coalescedMessageCount, 2)
+        XCTAssertEqual(panel.bodyTextForTesting, "Message 2")
+
+        // The control distinguishes failing to stop a fade from starting a new one while reduced.
+        layer.removeAnimation(forKey: "coalesceFade")
+        panel.coalesce(note(3), applyFrame: false)
+        XCTAssertNil(layer.fadeType, "Subsequent grouped arrivals must not start a new fade")
+        XCTAssertEqual(panel.coalesceAnimationCountForTesting, 1)
+        XCTAssertEqual(panel.coalescedMessageCount, 3)
+    }
+
     func testPrivacyProtectsBannerDuringAnimatedDismissal() throws {
         let screen = try XCTUnwrap(NSScreen.screens.first, "The dismissal animation needs a connected display")
         let area = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)

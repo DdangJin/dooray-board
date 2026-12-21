@@ -7,6 +7,7 @@ import Foundation
 
 extension AppDelegate {
     @objc func openSettingsWindow() {
+        overlayCoordinator.endBannerNavigation()
         quickControlPanel?.dismiss()
         if settingsWindowController == nil {
             settingsWindowController = SettingsWindowController(

@@ -980,7 +980,11 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             if panel !== retainedPanel && panel !== expanded
                 && siblingsHeight + minimumExpandedHeight > availableHeight {
                 siblingsHeight -= panel.cardSize.height + gap
-                if !panel.isSpaceHidden {
+                if panel.groupedNotifications.isEmpty {
+                    // An unfocused end control that no longer fits cannot be restored as a message panel.
+                    navigationPanels.removeAll { $0 === panel }
+                    panel.endNavigation()
+                } else if !panel.isSpaceHidden {
                     panel.setSpaceHidden(true)
                     panel.orderOut(nil)
                 }

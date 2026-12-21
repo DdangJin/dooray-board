@@ -73,7 +73,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     private var clockTimerFireInterval: TimeInterval?
     private var expandedCardIds: Set<UUID> = []
     private var isDisplaySleeping = false
-    private var clockVisible = false
+    private var isOcclusionVisible = false
+    private var cardAnimationsPaused: Bool { isDisplaySleeping || !isOcclusionVisible }
     private var isHeaderHovered = false
     private var lastAmbientP1Signature: String?
     public private(set) var placement: BoardPlacement = .fullScreen
@@ -231,7 +232,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         buildShell(size: frame.size)
         wireHeaderCallbacks()
         refreshAll(highlightedCardId: nil, pulseHighPriority: false)
-        clockVisible = occlusionState.contains(.visible)
+        isOcclusionVisible = occlusionState.contains(.visible)
         updateClockSchedule()
     }
 
@@ -367,18 +368,23 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public func setDisplaySleeping(_ sleeping: Bool) {
         guard isDisplaySleeping != sleeping else { return }
         isDisplaySleeping = sleeping
-        syncClockTimerState()
-        updateAmbientP1Edge()
-        let paused = sleeping || !occlusionState.contains(.visible)
-        for cardView in cardViews {
-            cardView.setAnimationsPaused(paused)
-        }
+        syncWindowActivity()
     }
 
     public func windowDidChangeOcclusionState(_ notification: Notification) {
-        setClockVisible(occlusionState.contains(.visible))
+        setOcclusionVisible(occlusionState.contains(.visible))
+    }
+
+    func setOcclusionVisible(_ visible: Bool) {
+        guard isOcclusionVisible != visible else { return }
+        isOcclusionVisible = visible
+        syncWindowActivity()
+    }
+
+    private func syncWindowActivity() {
+        syncClockTimerState()
         updateAmbientP1Edge()
-        let paused = isDisplaySleeping || !occlusionState.contains(.visible)
+        let paused = cardAnimationsPaused
         for cardView in cardViews {
             cardView.setAnimationsPaused(paused)
         }
@@ -677,9 +683,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             sv.reflectScrolledClipView(sv.contentView)
             savedScrollY = targetY
         }
-        if !isDisplaySleeping {
-            cardViewsById[targetId]?.triggerBorderPulse()
-        }
+        cardViewsById[targetId]?.triggerBorderPulse()
     }
 
     public func updateWatcherStatus(_ status: WatcherStatus) {
@@ -760,13 +764,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             ?? ScreenMatcher.defaultDisplayName(from: displays)
     }
 
-    func setClockVisible(_ visible: Bool) {
-        clockVisible = visible
-        syncClockTimerState()
-    }
-
     private var shouldRunClockTimer: Bool {
-        !isDisplaySleeping && clockVisible
+        !isDisplaySleeping && isOcclusionVisible
     }
 
     private func syncClockTimerState() {
@@ -1181,9 +1180,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         let signature = "\(hasMention ? "m" : "d"):\(p1Ids)"
 
         let motionInput = motionInputProvider()
-        let shouldAnimate = !MotionPolicy.shouldReduceMotion(input: motionInput)
-            && !isDisplaySleeping
-            && occlusionState.contains(.visible)
+        let shouldAnimate = !cardAnimationsPaused && !MotionPolicy.shouldReduceMotion(input: motionInput)
         if shouldAnimate {
             ambientP1EdgeView.alphaValue = 1.0
             if lastAmbientP1Signature != signature {
@@ -1765,6 +1762,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         )
         var orderedViews: [BoardCardView] = []
         orderedViews.reserveCapacity(items.count)
+        let animationsPaused = cardAnimationsPaused
 
         for item in items {
             let card = item.card
@@ -1788,7 +1786,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 }
                 let previousFrame = existing.frame
                 let shouldAnimateOriginMove = wasSameSuperview
-                    && !isDisplaySleeping
+                    && !animationsPaused
                     && previousFrame.origin != item.rect.origin
                     && previousFrame.size == item.rect.size
                     && !MotionPolicy.shouldReduceMotion(input: motionInputProvider())
@@ -1827,11 +1825,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                     isHighlighted: isTarget,
                     scale: item.scale,
                     isDense: item.isDense,
+                    animationsPaused: animationsPaused,
                     onToggleExpand: toggleExpandHandler
                 )
-                if isDisplaySleeping {
-                    cardView.setAnimationsPaused(true)
-                }
                 cardViewsById[cardId] = cardView
                 container.addSubview(cardView)
             }
@@ -1840,7 +1836,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 VIPActionLabel.title(title: card.title, thread: $0, settings: settings)
             }
             orderedViews.append(cardView)
-            if isTarget && !isDisplaySleeping {
+            if isTarget && !animationsPaused {
                 animateCardEntrance(cardView)
                 if pulseHighPriority {
                     cardView.triggerBorderPulse()
@@ -2129,6 +2125,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         isHighlighted: Bool,
         scale: CardScale,
         isDense: Bool,
+        animationsPaused: Bool,
         onToggleExpand: @escaping () -> Void
     ) -> BoardCardView {
         let cardId = card.id
@@ -2145,6 +2142,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             scale: scale,
             isDense: isDense,
             isExpanded: expandedCardIds.contains(cardId),
+            animationsPaused: animationsPaused,
             fontMultiplier: settings.fontScaleMultiplier,
             useDeepLinkOnCardClick: settings.useDeepLinkOnCardClick,
             privacyModeEnabled: settings.privacyModeEnabled,

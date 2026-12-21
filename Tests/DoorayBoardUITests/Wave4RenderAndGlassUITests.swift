@@ -1,6 +1,6 @@
 import AppKit
 import DoorayBoardCore
-import DoorayBoardUI
+@testable import DoorayBoardUI
 import ObjectiveC
 import XCTest
 
@@ -207,6 +207,7 @@ final class Wave4RenderAndGlassUITests: XCTestCase {
             )
         ])
         board.update(snapshot: BoardSnapshot(cards: [card]), settings: settings)
+        board.setOcclusionVisible(true)
         let cardView = try XCTUnwrap(board.cardViewsForTesting.first)
         board.jumpToFirstHighPriorityCard()
         XCTAssertNotNil(cardView.layer?.animation(forKey: "priorityPulse"))

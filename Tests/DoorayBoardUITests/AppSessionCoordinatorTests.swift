@@ -651,6 +651,71 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    func testVoiceOverRelayoutDoesNotQueueAnEmptyRetiredSiblingForRestoration() throws {
+        enum Retirement: CaseIterable { case none, sibling, owner }
+        for retirement in Retirement.allCases {
+            func display(height: Double) -> DisplayDescriptor {
+                let frame = DisplayRect(x: -5000, y: -5000, width: 1280, height: height)
+                return DisplayDescriptor(displayId: 1, name: "Offscreen Display", frame: frame,
+                                         visibleFrame: frame, isPrimary: true)
+            }
+            var currentDisplay = display(height: 800)
+            let h = makeHarness(
+                initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0),
+                displaysProvider: { [currentDisplay] }
+            )
+            defer { h.overlay.stop() }
+            h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+
+            let siblingNote = bannerNote(1, "First room update", room: "101")
+            let ownerNote = bannerNote(2, "Second room update", room: "102")
+            h.coordinator.handleWatcherEvent(.notifications([siblingNote, ownerNote]))
+            let sibling = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+            let owner = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.last)
+            XCTAssertEqual(sibling.notification.id, siblingNote.id)
+            XCTAssertEqual(owner.notification.id, ownerNote.id)
+            let button = try XCTUnwrap(h.overlay.beginBannerNavigation())
+            XCTAssertTrue(h.overlay.takeBannerFocusTarget(applicationActive: true) === button)
+            XCTAssertTrue(h.overlay.bannerAccessibilityFocus === button)
+            XCTAssertTrue(button.window === owner)
+
+            if retirement != .none {
+                let note = retirement == .owner ? ownerNote : siblingNote
+                h.clock.current = ownerNote.deliveredDate
+                h.coordinator.handleReadSyncEvent(.channelRead(
+                    channelId: try XCTUnwrap(note.channelId), knownTitles: [], observedAt: h.clock.now()
+                ))
+                XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.id),
+                               [retirement == .owner ? siblingNote.id : ownerNote.id])
+                XCTAssertTrue(h.overlay.bannerAccessibilityFocus === button)
+                let retired = retirement == .owner ? owner : sibling
+                XCTAssertTrue(retired.groupedNotifications.isEmpty)
+                XCTAssertTrue(retired.isVisible)
+                XCTAssertEqual(retired.navigationButton?.toolTip, "알림이 사라졌습니다 · 탐색 끝내기")
+            }
+
+            currentDisplay = display(height: 60)
+            h.overlay.relayoutIfNeeded()
+            XCTAssertTrue(owner.isVisible)
+            XCTAssertTrue(h.overlay.bannerAccessibilityFocus === button)
+            XCTAssertFalse(sibling.isVisible)
+            if retirement == .sibling, sibling.navigating {
+                // Do not grow into the unsafe empty-group restore path if pruning failed.
+                XCTFail("The retired sibling must no longer participate in navigation")
+                continue
+            }
+
+            currentDisplay = display(height: 800)
+            h.overlay.relayoutIfNeeded()
+            XCTAssertTrue(h.overlay.bannerAccessibilityFocus === button)
+            XCTAssertEqual(sibling.isVisible, retirement != .sibling)
+            if retirement == .owner {
+                XCTAssertTrue(owner.isVisible)
+                XCTAssertEqual(owner.navigationButton?.toolTip, "알림이 사라졌습니다 · 탐색 끝내기")
+            }
+        }
+    }
+
     func testVoiceOverOverflowPresentsTheLatestFourEqualPriorityRooms() throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
         defer { h.overlay.stop() }
@@ -2410,6 +2475,9 @@ final class AppSessionCoordinatorTests: XCTestCase {
         for startsWithCard in [false, true] {
             let h = makeHarness()
             defer { h.overlay.stop() }
+            h.coordinator.applyEffects([.renderBoard(h.engine.snapshot)])
+            let board = try XCTUnwrap(h.overlay.boardPanelForTesting)
+            board.setOcclusionVisible(true)
 
             func receiveMention(_ recId: Int64) {
                 let item = NotificationClassifier.makeNotification(
@@ -2443,6 +2511,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
             h.coordinator.handleDisplayOrSystemWake()
             XCTAssertFalse(h.engine.snapshot.isDisplaySleeping)
+            h.overlay.boardPanelForTesting?.setOcclusionVisible(true)
             receiveMention(3)
             XCTAssertTrue(try pulse(), "Fresh arrivals can pulse again after wake")
         }

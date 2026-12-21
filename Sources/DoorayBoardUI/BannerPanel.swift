@@ -1269,8 +1269,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
 
         let privacyMasked = settings.privacyModeEnabled
-        if privacyMasked {
-            // A coalescing transition can still hold pixels from the previous, unmasked banner.
+        // A coalescing transition can still hold pixels from the previous, unmasked banner.
+        if privacyMasked || MotionPolicy.shouldReduceMotion(input: motionInput) {
             contentHost.layer?.removeAnimation(forKey: "coalesceFade")
         }
         if let subtitleLabel = persistentSubtitleLabel {

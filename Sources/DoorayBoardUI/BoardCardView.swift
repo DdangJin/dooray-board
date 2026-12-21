@@ -82,7 +82,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
     private var messagePreviewCache: [UUID: CachedMessagePreview] = [:]
     private var mediaViews: [BoardMediaPreviewView] = []
-    private var animationsPaused = false
+    private var animationsPaused: Bool
 
     private struct MessageTextCacheKey: Hashable {
         let messageId: UUID
@@ -193,6 +193,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         scale: CardScale,
         isDense: Bool = false,
         isExpanded: Bool = false,
+        animationsPaused: Bool = false,
         fontMultiplier: Double = 1.0,
         useDeepLinkOnCardClick: Bool = true,
         privacyModeEnabled: Bool = false,
@@ -217,6 +218,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         self.scale = scale
         self.isDense = isDense
         self.isExpanded = isExpanded
+        self.animationsPaused = animationsPaused
         self.fontMultiplier = fontMultiplier
         self.useDeepLinkOnCardClick = useDeepLinkOnCardClick
         self.privacyModeEnabled = privacyModeEnabled
@@ -452,7 +454,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     public func triggerBorderPulse() {
-        guard !MotionPolicy.shouldReduceMotion(input: motionInputProvider()),
+        guard allowsAnimations(motionInput: motionInputProvider()),
               let layer else { return }
         let baseWidth: CGFloat = baseBorderWidth()
         let anim = CABasicAnimation(keyPath: "borderWidth")

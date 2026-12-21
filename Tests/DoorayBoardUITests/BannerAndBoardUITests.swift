@@ -753,7 +753,7 @@ final class BannerAndBoardUITests: XCTestCase {
             calendar: calendar
         )
         defer { board.close() }
-        board.setClockVisible(true)
+        board.setOcclusionVisible(true)
         let standby = try XCTUnwrap(board.standbyViewForTesting)
         func displayedTimes() -> [String] {
             collectSubviews(ofType: NSTextField.self, in: standby).map(\.stringValue)
@@ -777,7 +777,7 @@ final class BannerAndBoardUITests: XCTestCase {
         board.setDisplaySleeping(false)
         XCTAssertTrue(displayedTimes().contains("10:03"))
         XCTAssertTrue(board.isClockTimerRunningForTesting)
-        board.setClockVisible(false)
+        board.setOcclusionVisible(false)
         XCTAssertFalse(board.isClockTimerRunningForTesting)
     }
 

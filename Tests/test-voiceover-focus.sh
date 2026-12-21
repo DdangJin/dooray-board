@@ -20,6 +20,7 @@ cat > AppKit.swift <<'SWIFT'
     public init() {}
     public var isVisible = true
     public let focus = FocusElement()
+    public func orderFrontRegardless() {}
 }
 @MainActor open class NSApplication {
     public init() {}
@@ -66,17 +67,48 @@ import AppKit
     }
 }
 SWIFT
+# Compile the actual Settings action without starting the application.
+{
+    printf '%s\n' 'import AppKit' 'import DoorayBoardUI' 'extension AppDelegate {'
+    awk '
+        /^    @objc func openSettingsWindow\(\)/ { copying = 1 }
+        copying { print }
+        copying && /^    }$/ { found = 1; exit }
+        END { if (!found) exit 1 }
+    ' "$root/Sources/DoorayBoard/AppDelegate+Actions.swift"
+    printf '}\n'
+} > SettingsAction.swift
 cat > Probe.swift <<'SWIFT'
 import AppKit
 import DoorayBoardUI
+
+@MainActor final class QuickControlPanel {
+    func dismiss() {}
+}
+@MainActor final class SettingsWindowController {
+    let window: NSWindow? = NSWindow()
+    init(state: Int, callbacks: Int) {}
+    func refresh(state: Int) {}
+    func showWindow(_ sender: Any?) { NSApp.keyWindow = window }
+}
+@MainActor final class AppDelegate: NSObject {
+    var quickControlPanel: QuickControlPanel?
+    var settingsWindowController: SettingsWindowController?
+    let overlayCoordinator = OverlayCoordinator()
+    func buildQuickControlState() -> Int { 0 }
+    func buildSettingsWindowCallbacks() -> Int { 0 }
+}
 
 @main struct Probe {
     @MainActor static func main() async {
         let app = DoorayBoardApplication()
         NSApp = app
-        let settings = NSWindow()
+        let delegate = AppDelegate()
+        let settingsController = SettingsWindowController(state: 0, callbacks: 0)
+        delegate.settingsWindowController = settingsController
+        let settings = settingsController.window!
         app.keyWindow = settings
-        let overlay = OverlayCoordinator()
+        let overlay = delegate.overlayCoordinator
         var failures = 0
 
         func expect(_ label: String, window: NSWindow?, element: AnyObject?) {
@@ -84,11 +116,11 @@ import DoorayBoardUI
             let actualElement = app.accessibilityFocusedUIElement as AnyObject?
             if actualWindow !== window {
                 failures += 1
-                print("\(label) AXFocusedWindow: expected \(window === settings ? "Settings" : "banner"); actual \(actualWindow === settings ? "Settings" : "other")")
+                print("\(label) AXFocusedWindow: expected \(window === overlay.close.window ? "banner" : "Settings"); actual \(actualWindow === overlay.close.window ? "banner" : "other")")
             }
             if actualElement !== element {
                 failures += 1
-                print("\(label) AXFocusedUIElement: expected \(element === settings.focus ? "Settings control" : "banner close"); actual \(actualElement === settings.focus ? "Settings control" : "other")")
+                print("\(label) AXFocusedUIElement: expected \(element === overlay.close ? "banner close" : "Settings control"); actual \(actualElement === overlay.close ? "banner close" : "other")")
             }
         }
 
@@ -110,18 +142,30 @@ import DoorayBoardUI
         NSWorkspace.shared.isVoiceOverEnabled = true
         await explore()
         expect("explicit exploration while Settings is key", window: overlay.close.window, element: overlay.close)
+
+        delegate.openSettingsWindow()
+        await drainMainQueue()
+        expect("explicit Settings reopen during exploration", window: settings, element: settings.focus)
+
         overlay.endBannerNavigation()
         expect("after exploration ends", window: settings, element: settings.focus)
         app.keyWindow = nil
         await explore()
         expect("explicit exploration without key window", window: overlay.close.window, element: overlay.close)
 
+        delegate.settingsWindowController = nil
+        delegate.openSettingsWindow()
+        await drainMainQueue()
+        let newlyOpened = delegate.settingsWindowController!.window!
+        expect("explicit first Settings opening during exploration", window: newlyOpened, element: newlyOpened.focus)
+
         overlay.endBannerNavigation()
         app.isActive = false
+        let activationRequests = app.activationRequests
         await explore()
-        if app.activationRequests != 1 {
+        if app.activationRequests - activationRequests != 1 {
             failures += 1
-            print("Expected one activation request; actual \(app.activationRequests)")
+            print("Expected one activation request; actual \(app.activationRequests - activationRequests)")
         }
         app.keyWindow = settings
         app.isActive = true
@@ -138,5 +182,5 @@ for module in AppKit DoorayBoardUI; do
         -module-name "$module" "$module.swift"
 done
 swiftc -swift-version 6 -warnings-as-errors -I . -L . -lDoorayBoardUI -lAppKit \
-    "$root/Sources/DoorayBoard/BannerVoiceOverNavigation.swift" Probe.swift -o probe
+    "$root/Sources/DoorayBoard/BannerVoiceOverNavigation.swift" SettingsAction.swift Probe.swift -o probe
 ./probe
