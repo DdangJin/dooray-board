@@ -622,7 +622,7 @@ SH
 #!/bin/bash
 set -euo pipefail
 case "${0##*/}" in
-    uname) printf 'arm64\n' ;;
+    uname) printf '%s\n' "${SLICE_HOST_ARCH:-arm64}" ;;
     swift)
         [[ "$1" == build && "$2" == --package-path ]] || exit 1
         source="$3"
@@ -642,7 +642,7 @@ case "${0##*/}" in
         if [[ -n ${ABA_SOURCE:-} ]]; then cp "$SLICE_FIXTURE/previous-version" "$ABA_SOURCE"; fi
         printf '%s %s\n' "$arch" "$version" > "$SLICE_FIXTURE/payload/DoorayBoard"
         ;;
-    iconutil) printf 'fixture icon\n' > "${!#}" ;;
+    iconutil) printf '%s\n' "${SLICE_ICON:-fixture icon}" > "${!#}" ;;
     codesign) [[ -d "${!#}" ]] ;;
     lipo)
         case "$1" in
@@ -699,7 +699,18 @@ if [[ -n ${RACE_EXPORT:-} && ${!#} == DoorayBoard.arm64 && ! -e "$SLICE_FIXTURE/
 fi
 exec /usr/bin/shasum "$@"
 SH
-    chmod +x "$work/bin/"{awk,shasum}
+    cat > "$work/bin/mv" <<'SH'
+#!/bin/bash
+set -euo pipefail
+if [[ -n ${FAIL_SLICE_MANIFEST:-} && $# == 3 && "$1" == -h &&
+      "$2" == "${FAIL_SLICE_MANIFEST%/*}"/.dooray-board-slice.*/DoorayBoard.arm64.manifest &&
+      "$3" == "$FAIL_SLICE_MANIFEST" ]]; then
+    echo 'Injected final slice manifest move failure' >&2
+    exit 47
+fi
+exec /bin/mv "$@"
+SH
+    chmod +x "$work/bin/"{awk,shasum,mv}
 
     # A collision at any export path must leave the whole existing directory alone.
     collision_failures=0
@@ -740,6 +751,46 @@ SH
         fi
     done
     [[ "$collision_failures" == 0 ]] || exit 1
+
+    original="$work/original-slices"
+    /bin/bash "$work/A/package-dmg.sh" --build-slice arm64 "$original"
+    /bin/bash "$work/A/package-dmg.sh" --build-slice x86_64 "$original"
+    printf 'unrelated file\n' > "$original/notes.txt"
+    interrupted_failures=0
+    for host in arm64 x86_64; do
+        # The native rebuild replaces the icon; the cross-build removes it.
+        output="$work/interrupted-$host"
+        cp -R "$original" "$output"
+        status=0
+        SLICE_HOST_ARCH="$host" SLICE_ICON='new icon' FAIL_SLICE_MANIFEST="$output/DoorayBoard.arm64.manifest" \
+            /bin/bash "$work/B/package-dmg.sh" --build-slice arm64 "$output" > "$work/interrupted.log" 2>&1 || status=$?
+        if [[ "$status" != 47 ]] || ! grep -q 'Injected final slice manifest move failure' "$work/interrupted.log"; then
+            printf 'Expected final manifest injection to fail the export (got exit %s).\n' "$status" >&2
+            cat "$work/interrupted.log" >&2
+            exit 1
+        fi
+        assembly="$work/recovered-$host"
+        case_failed=0
+        if ! diff -r "$original" "$output"; then
+            echo "Interrupted $host export did not preserve the previous slice set." >&2
+            case_failed=1
+        fi
+        if ! OUTPUT_DIR="$assembly" /bin/bash "$work/A/package-dmg.sh" --from-slices "$output" > "$work/recovered.log" 2>&1; then
+            echo "Previous slices could not be assembled after interrupted $host export." >&2
+            cat "$work/recovered.log" >&2
+            case_failed=1
+        else
+            printf 'arm64 1.15.0\nx86_64 1.15.0\nbundle 1.15.0\n' |
+                cmp - "$assembly/DoorayBoard-1.15.0-universal.dmg" || case_failed=1
+            (cd "$assembly" && shasum -a 256 -c SHA256SUMS.txt) || case_failed=1
+        fi
+        if [[ "$case_failed" == 0 ]]; then
+            printf 'PASS interrupted %s slice export preserves a usable set.\n' "$host"
+        else
+            interrupted_failures=$((interrupted_failures + 1))
+        fi
+    done
+    [[ "$interrupted_failures" == 0 ]] || exit 1
 
     ABA_SOURCE="$work/A/Sources/DoorayBoardCore/DomainModels.swift" OUTPUT_DIR="$work/aba" \
         /bin/bash "$work/A/package-dmg.sh" > "$work/aba.log" 2>&1 || { cat "$work/aba.log" >&2; exit 1; }
@@ -860,7 +911,7 @@ SH
     fi
     (cd "$work/raced" && shasum -a 256 -c SHA256SUMS.txt)
     [[ "$failed" == 0 ]] || exit 1
-    printf 'DMG slice exports, source provenance and script paths: 14 cases passed.\n'
+    printf 'DMG slice exports, source provenance and script paths: 16 cases passed.\n'
 )
 
 # Run the checker itself without compiling or running Swift code.

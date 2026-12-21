@@ -24,18 +24,48 @@ NOTARY_PROFILE="${NOTARY_PROFILE:-}"
 
 STAGE_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/dooray-board-dmg.XXXXXX")"
 PUBLISH_DIR=
-SLICE_EXPORT=
+PUBLISH_OUTPUT=
 replacing=false
 published=false
 
+lock_publish_output() {
+    # Lock the existing directory, not a replaceable artifact or PID file.
+    # Bash retains the lock through EXIT, including rollback.
+    exec 9< "$PUBLISH_OUTPUT"
+    /usr/bin/perl -MFcntl=:flock -e '
+        open my $directory, "<&=9" or die "Cannot use the output directory handle: $!\n";
+        flock $directory, LOCK_EX or die "Cannot lock the output directory: $!\n";
+    '
+}
+
+replace_artifacts() {
+    local name i target
+    mkdir "$PUBLISH_DIR/backup"
+    replacing=true
+    # These same-filesystem moves are individually atomic, not a group rename.
+    for name in "${artifact_names[@]}"; do
+        target="$PUBLISH_OUTPUT/$name"
+        if [[ -e "$target" || -L "$target" ]]; then
+            mv -h "$target" "$PUBLISH_DIR/backup/$name"
+        fi
+    done
+    for ((i=0; i<${#artifact_names[@]}; i++)); do
+        # No staged identity means remove the old optional artifact.
+        if [[ -n "${artifact_identities[i]}" ]]; then
+            name="${artifact_names[i]}"
+            mv -h "$PUBLISH_DIR/$name" "$PUBLISH_OUTPUT/$name"
+        fi
+    done
+}
+
 restore_artifact() {
-    local target="$OUTPUT_DIR/$1" backup="$PUBLISH_DIR/backup/$1"
+    local target="$PUBLISH_OUTPUT/$1" backup="$PUBLISH_DIR/backup/$1"
     local staged="$PUBLISH_DIR/$1" identity="$2"
     # A signal may arrive between a successful move and the next shell command.
-    if [[ ! -e "$staged" && ( -e "$target" || -L "$target" ) ]]; then
+    if [[ -n "$identity" && ! -e "$staged" && ( -e "$target" || -L "$target" ) ]]; then
         if [[ -L "$target" || "$(stat -f '%d:%i' -- "$target" 2>/dev/null)" != "$identity" ]]; then
             echo "Error: Refusing to roll back a different item at $target." >&2
-            if [[ -e "$backup" ]]; then
+            if [[ -e "$backup" || -L "$backup" ]]; then
                 echo "Backup preserved at $backup." >&2
             fi
             return 1
@@ -44,21 +74,21 @@ restore_artifact() {
         # lock can race the check; in that case preserve what was moved.
         if ! mv -h "$target" "$staged"; then
             echo "Error: Could not move the incomplete publication at $target." >&2
-            if [[ -e "$backup" ]]; then
+            if [[ -e "$backup" || -L "$backup" ]]; then
                 echo "Backup preserved at $backup." >&2
             fi
             return 1
         fi
         if [[ -L "$staged" || "$(stat -f '%d:%i' -- "$staged" 2>/dev/null)" != "$identity" ]]; then
             echo "Error: Item changed during rollback at $target. Preserved at $staged." >&2
-            if [[ -e "$backup" ]]; then
+            if [[ -e "$backup" || -L "$backup" ]]; then
                 echo "Backup preserved at $backup." >&2
             fi
             return 1
         fi
     fi
-    if [[ -e "$backup" ]]; then
-        if [[ -e "$target" || -L "$target" ]] || ! mv -hn "$backup" "$target" || [[ -e "$backup" ]]; then
+    if [[ -e "$backup" || -L "$backup" ]]; then
+        if [[ -e "$target" || -L "$target" ]] || ! mv -hn "$backup" "$target" || [[ -e "$backup" || -L "$backup" ]]; then
             echo "Error: Could not restore $target. Backup preserved at $backup." >&2
             return 1
         fi
@@ -66,23 +96,21 @@ restore_artifact() {
 }
 
 cleanup() {
-    local status=$? restored=true
+    local status=$? restored=true i
     trap - EXIT
     trap '' HUP INT TERM
     if $replacing && ! $published; then
-        restore_artifact "$DMG_FILENAME" "$dmg_identity" || restored=false
-        restore_artifact "$CHECKSUM_FILENAME" "$checksum_identity" || restored=false
+        for ((i=0; i<${#artifact_names[@]}; i++)); do
+            restore_artifact "${artifact_names[i]}" "${artifact_identities[i]}" || restored=false
+        done
     fi
     if ! $restored; then
         status=1
     elif [[ -n "$PUBLISH_DIR" ]]; then
         rm -rf "$PUBLISH_DIR" || status=1
     fi
-    if [[ -n "$SLICE_EXPORT" ]]; then
-        rm -rf "$SLICE_EXPORT" || status=1
-    fi
     rm -rf "$STAGE_PARENT" || status=1
-    # Once committed, a cleanup error cannot turn a published pair into a failed run.
+    # Once committed, a cleanup error cannot turn a published set into a failed run.
     if $published; then
         exit 0
     fi
@@ -158,27 +186,33 @@ case "${1:-}" in
         fi
         arch="$2"
         mkdir -p -- "$3"
-        slice_output="$(physical_dir "$3")"
-        slice_output="${slice_output%.}"
+        PUBLISH_OUTPUT="$(physical_dir "$3")"
+        PUBLISH_OUTPUT="${PUBLISH_OUTPUT%.}"
         # Record provenance on private bytes; never hash a shared output name.
-        SLICE_EXPORT="$(mktemp -d "$slice_output/.dooray-board-slice.XXXXXX")"
-        build_slice "$arch" "$SLICE_EXPORT"
+        PUBLISH_DIR="$(mktemp -d "$PUBLISH_OUTPUT/.dooray-board-slice.XXXXXX")"
+        build_slice "$arch" "$PUBLISH_DIR"
+        lock_publish_output
         # mv -h still moves into a real directory. Check every destination
         # before changing any of them, including an icon we would remove.
-        for name in "DoorayBoard.$arch" "AppIcon.$arch.icns" "DoorayBoard.$arch.manifest"; do
-            target="$slice_output/$name"
+        artifact_names=("DoorayBoard.$arch" "AppIcon.$arch.icns" "DoorayBoard.$arch.manifest")
+        for name in "${artifact_names[@]}"; do
+            target="$PUBLISH_OUTPUT/$name"
             if [[ ! -L "$target" && -d "$target" ]]; then
                 echo "Error: Will not replace a directory with a slice artifact: $target." >&2
                 exit 1
             fi
         done
-        mv -h "$SLICE_EXPORT/DoorayBoard.$arch" "$slice_output/DoorayBoard.$arch"
-        if [[ -f "$SLICE_EXPORT/AppIcon.$arch.icns" ]]; then
-            mv -h "$SLICE_EXPORT/AppIcon.$arch.icns" "$slice_output/AppIcon.$arch.icns"
-        else
-            rm -f -- "$slice_output/AppIcon.$arch.icns"
+        # Hold staged files open so a different item cannot reuse their inodes.
+        exec 3< "$PUBLISH_DIR/DoorayBoard.$arch" 4< "$PUBLISH_DIR/DoorayBoard.$arch.manifest"
+        artifact_identities[0]="$(stat -f '%d:%i' -- "$PUBLISH_DIR/DoorayBoard.$arch")"
+        artifact_identities[1]=
+        if [[ -f "$PUBLISH_DIR/AppIcon.$arch.icns" ]]; then
+            exec 5< "$PUBLISH_DIR/AppIcon.$arch.icns"
+            artifact_identities[1]="$(stat -f '%d:%i' -- "$PUBLISH_DIR/AppIcon.$arch.icns")"
         fi
-        mv -h "$SLICE_EXPORT/DoorayBoard.$arch.manifest" "$slice_output/DoorayBoard.$arch.manifest"
+        artifact_identities[2]="$(stat -f '%d:%i' -- "$PUBLISH_DIR/DoorayBoard.$arch.manifest")"
+        replace_artifacts
+        published=true
         exit 0
         ;;
     --from-slices)
@@ -374,16 +408,11 @@ fi
     shasum -a 256 -c "$CHECKSUM_FILENAME" >/dev/null
 )
 
-# Lock the existing output directory, not a replaceable artifact or PID file.
-# flock belongs to the open file description shared with Perl. Bash keeps it
-# through EXIT (including rollback); the kernel releases it on last close.
-exec 9< "$OUTPUT_DIR"
-/usr/bin/perl -MFcntl=:flock -e '
-    open my $directory, "<&=9" or die "Cannot use the output directory handle: $!\n";
-    flock $directory, LOCK_EX or die "Cannot lock the output directory: $!\n";
-'
+PUBLISH_OUTPUT="$OUTPUT_DIR"
+lock_publish_output
 
-for name in "$DMG_FILENAME" "$CHECKSUM_FILENAME"; do
+artifact_names=("$DMG_FILENAME" "$CHECKSUM_FILENAME")
+for name in "${artifact_names[@]}"; do
     target="$OUTPUT_DIR/$name"
     if [[ -L "$target" || ( -e "$target" && ! -f "$target" ) ]]; then
         echo "Error: Will not replace a non-regular artifact: $target." >&2
@@ -391,21 +420,11 @@ for name in "$DMG_FILENAME" "$CHECKSUM_FILENAME"; do
     fi
 done
 
-mkdir "$PUBLISH_DIR/backup"
 # Keep both files open until cleanup so a replacement cannot reuse either inode.
 exec 3< "$STAGED_DMG" 4< "$PUBLISH_DIR/$CHECKSUM_FILENAME"
-dmg_identity="$(stat -f '%d:%i' -- "$STAGED_DMG")"
-checksum_identity="$(stat -f '%d:%i' -- "$PUBLISH_DIR/$CHECKSUM_FILENAME")"
-replacing=true
-# Each move stays on one filesystem; the pair is not a single atomic rename.
-for name in "$DMG_FILENAME" "$CHECKSUM_FILENAME"; do
-    if [[ -f "$OUTPUT_DIR/$name" ]]; then
-        mv -h "$OUTPUT_DIR/$name" "$PUBLISH_DIR/backup/$name"
-    fi
-done
-for name in "$DMG_FILENAME" "$CHECKSUM_FILENAME"; do
-    mv -h "$PUBLISH_DIR/$name" "$OUTPUT_DIR/$name"
-done
+artifact_identities[0]="$(stat -f '%d:%i' -- "$STAGED_DMG")"
+artifact_identities[1]="$(stat -f '%d:%i' -- "$PUBLISH_DIR/$CHECKSUM_FILENAME")"
+replace_artifacts
 
 lipo -info "$MACOS_DIR/DoorayBoard"
 ls -lh "$OUTPUT_DIR/$DMG_FILENAME"
