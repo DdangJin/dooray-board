@@ -2295,6 +2295,46 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(restarted.overlay.boardPanelForTesting).frame, NSRect(displayRect: reset))
     }
 
+    func testReleaseProbeDoesNotKeepClosedPanelOrCardsAlive() async throws {
+        let h = makeHarness(logger: RecordingLogger())
+        defer { h.overlay.stop() }
+        let probe = try autoreleasepool {
+            h.coordinator.applyEffects(h.engine.show(DoorayNotification(
+                recId: 1, title: "Sample", subtitle: nil, body: "Sample", deliveredDate: h.clock.now(), isTest: true
+            ), bypassFilter: true))
+            let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+            let probe = DedicatedBoardPanel.ReleaseProbe(panel)
+            XCTAssertTrue(probe.panelAlive)
+            XCTAssertEqual(probe.liveCards, 1)
+            h.overlay.setScreenLocked(true)
+            return probe
+        }
+        await drainSummaryCallbacks()
+        XCTAssertEqual(probe.liveCards, 0)
+        XCTAssertFalse(probe.panelAlive)
+    }
+
+    func testClosingBoardReleasesCanvasEvenIfPanelIsRetained() throws {
+        let logger = RecordingLogger()
+        let h = makeHarness(logger: logger)
+        defer { h.overlay.stop() }
+        h.coordinator.applyEffects(h.engine.show(DoorayNotification(
+            recId: 1, title: "Sample", subtitle: nil, body: "Sample", deliveredDate: h.clock.now(), isTest: true
+        ), bypassFilter: true))
+        for _ in 0..<3 {
+            let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+            XCTAssertEqual(panel.cardViewsForTesting.count, 1)
+            h.overlay.setScreenLocked(true)
+            XCTAssertNil(h.overlay.boardPanelForTesting)
+            XCTAssertTrue(panel.cardViewsForTesting.isEmpty)
+            XCTAssertFalse(panel.isClockTimerRunningForTesting)
+            h.overlay.setScreenLocked(false)
+            XCTAssertFalse(h.overlay.boardPanelForTesting === panel)
+        }
+        XCTAssertEqual(logger.measurements.filter { $0 == "boardOpenFollowUp" }.count, 4)
+        XCTAssertEqual(logger.measurements.filter { $0 == "boardCloseFollowUp" }.count, 3)
+    }
+
     func testPlacementSamplesOnlyRealTransitionsAfterSynchronousRender() throws {
         let logger = RecordingLogger()
         let h = makeHarness(logger: logger)

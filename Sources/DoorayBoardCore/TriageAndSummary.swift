@@ -179,6 +179,17 @@ public enum CardSummaryPolicy {
         return substantive.isEmpty ? Array(card.messages.prefix(6)) : substantive
     }
 
+    // Inference never reads hidden history or encoded images. Keep the original card intact for replay.
+    package static func inferenceCard(_ card: ChannelCard) -> ChannelCard {
+        var messages = card.messages
+        guard card.overflowMessageCount > 0 || messages.contains(where: { $0.attachment?.previewData != nil }) else { return card }
+        for i in messages.indices where messages[i].attachment?.previewData != nil {
+            messages[i].discardPreview()
+        }
+        return ChannelCard(id: card.id, channelId: card.channelId, title: card.title, messages: messages,
+                           isPinned: card.isPinned, isVIP: card.isVIP)
+    }
+
     public static func fingerprint(for card: ChannelCard) -> String {
         let recent = promptMessages(for: card)
         let isBotCard = card.highestPriority == .bot

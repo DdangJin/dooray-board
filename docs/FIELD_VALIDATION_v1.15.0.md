@@ -313,6 +313,12 @@ grep -F '[memory]' "$HOME/Library/Logs/dooray-board.log" | tail -30
 
 앱은 작업 중에만 표본을 수집한다. 유휴 구간은 따로 측정해야 하며, 이번 설치로 8시간 관찰을 다시 시작하지는 않았다.
 
+#### S02 AI 추론과 전용 보드 해제
+
+- 같은 PID에서 `inferenceStarted`의 `first`와 `prewarmed`를 확인하고 입력 준비, 세션 생성, 사전 준비, 응답 구간의 `sampleMaxKiB`와 `beforeKiB`를 비교한다.
+- 보드 열기·닫기를 각 35초 이상 유지하며 3회 반복한다. `boardOpenFollowUp`과 `boardCloseFollowUp`의 10초 구간, 같은 `interval`의 30초 `recovery`를 대조한다.
+- `releaseCheck`에서 `totalCards`, `liveCards`, `panelAlive`, `reopened`를 확인한다. 뷰 해제와 프로세스 메모리 감소는 별개로 판정한다.
+
 #### S02 전체 화면 전환 추가 검증
 
 - 설치본에서 `placementGeometry`와 [전환 후 계측](USAGE.md#작업별-메모리-로그)이 기록되는지 먼저 확인한다.

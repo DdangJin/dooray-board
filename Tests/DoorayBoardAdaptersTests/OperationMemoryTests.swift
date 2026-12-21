@@ -5,8 +5,33 @@ import Foundation
 import Testing
 
 struct OperationMemoryTests {
-    @Test("Post-render measurements capture delayed graphics growth and stop without another UI event")
-    func delayedGraphics() throws {
+    @Test("Summary workers keep text and identity but never hold a preview or hidden rows")
+    func summaryPayload() async throws {
+        let attachment = NotificationAttachment(title: "Report", text: "Review", titleLink: nil, colorHex: nil,
+                                                previewData: Data(repeating: 7, count: 65_536))
+        let msg = DoorayNotification(recId: 1, title: "Sample", subtitle: nil, body: "Review this item.",
+                                     deliveredDate: Date(), isTest: true, attachment: attachment)
+        var card = ChannelCard(channelId: "1", title: "Sample", messages: [msg, msg])
+        card.messageDisplayLimit = 1
+        let input = card
+        let ai = AppleIntelligenceSummarizer(availabilityOverride: .available, inferencer: { request, _ in
+            #expect(request.card.id == input.id)
+            #expect(request.card.overflowMessageCount == 0)
+            #expect(request.card.messages.first?.attachment?.previewData == nil)
+            #expect(request.prompt == AppleIntelligenceSummarizer.buildPrompt(for: input))
+            #expect(request.compactPrompt == AppleIntelligenceSummarizer.buildPrompt(for: input, compact: true))
+            return "Review requested"
+        })
+        let result = await withCheckedContinuation { continuation in
+            ai.summarizeWithOutcome(card: input, fingerprint: "test") { _, _, value in continuation.resume(returning: value) }
+        }
+        guard case .success = result else { Issue.record("Missing result"); return }
+        #expect(card.messages.first?.attachment?.previewData?.count == 65_536)
+    }
+
+    @Test("Post-render measurements capture delayed graphics growth and stop without another UI event",
+          arguments: [MemoryOperation.boardFullScreenSettle, .boardOpenFollowUp, .boardCloseFollowUp])
+    func delayedGraphics(operation: MemoryOperation) throws {
         let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 0))
         let scheduler = FakeScheduler(clock: clock)
         let graphics = LockedBox<UInt64>(10)
@@ -16,7 +41,7 @@ struct OperationMemoryTests {
             .init(footprintKiB: 100 + graphics.value, rssKiB: 400, processPeakKiB: 900)
         })
         let records = LockedArray<String>()
-        let stop = meter.begin(.boardFullScreenSettle) { records.append($0.message) }
+        let stop = meter.begin(operation) { records.append($0.message) }
         scheduler.advance(by: 6.4)
         graphics.value = 200
         scheduler.advance(by: 0.2)
@@ -27,7 +52,7 @@ struct OperationMemoryTests {
         #expect(scheduler.pendingCount == 1)
         #expect(records.count == 1)
         let line = try #require(records.last)
-        #expect(line.contains("event=interval ") && line.contains("operation=boardFullScreenSettle"))
+        #expect(line.contains("event=interval ") && line.contains("operation=\(operation.rawValue)"))
         #expect(line.contains("sampleMaxKiB=300") && line.contains("afterKiB=120"))
         #expect(line.contains("graphicsBeforeKiB=10") && line.contains("graphicsAfterKiB=20"))
         #expect(line.contains("graphicsMaxKiB=200") && line.contains("graphicsAtMaxKiB=200"))
@@ -194,6 +219,8 @@ struct OperationMemoryTests {
             guard case .failed = outcome else { Issue.record("Expected inference failure"); return }
             logger.flush()
             let lines = try String(contentsOf: file, encoding: .utf8).split(separator: "\n")
+            #expect(lines.contains { $0.contains("operation=aiPrompt ") })
+            #expect(lines.contains { $0.contains("event=inferenceStarted") && $0.contains("first=true") })
             let records = lines.filter { $0.contains("[memory]") && $0.contains("operation=aiInference") }
             #expect(records.count == 1)
             let record = try #require(records.first)

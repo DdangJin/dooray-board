@@ -363,9 +363,12 @@ grep -F '[memory]' ~/Library/Logs/dooray-board.log | tail -20
 
 | `operation` | 측정 구간 |
 | --- | --- |
-| `aiPrewarm`, `aiInference` | 요약 세션 준비 호출, 실제 추론 작업 |
+| `aiPrompt`, `aiCompactPrompt` | 앱에서 요약 입력 준비, 길이 초과 시 짧은 입력 준비 |
+| `aiSessionCreate`, `aiPrewarm` | Apple Intelligence 세션 생성, 사전 준비 호출 |
+| `aiInference`, `aiCompactInference` | 첫 응답 요청 또는 길이 초과 후 재요청 |
 | `imageDownload`, `imageDecode` | 사진·스티커 요청부터 응답까지, 전용 큐에서 검증·축소 처리 |
 | `boardOpen`, `boardRender`, `boardClose` | 보드 생성, 갱신, 닫기 |
+| `boardOpenFollowUp`, `boardCloseFollowUp` | 보드를 열거나 닫은 직후 약 10초와 30초 시점의 비교값 |
 | `boardFullScreenSettle`, `boardWindowSettle` | 전용 보드의 전체 화면 진입 또는 창 모드 복귀 직후 약 10초 |
 | `bannerShow`, `bannerUpdate`, `bannerClose` | 배너 표시·묶기, 내용 갱신, 닫기 |
 
@@ -374,6 +377,17 @@ grep -F '[memory]' ~/Library/Logs/dooray-board.log | tail -20
 - `processPeakBeforeKiB`, `processPeakAfterKiB`: 프로세스 시작 이후 최고 기록입니다. 차이가 나면 이 구간에 최고 기록이 바뀐 것입니다.
 - `overlap=true`: 다른 계측 작업과 겹쳤습니다. `event=unavailable`은 시작 또는 종료 측정에 실패해 증감량을 계산하지 않은 경우입니다.
 - `event=expired`: 60초가 지나 계측을 종료한 부분 기록입니다. `event=skipped`는 동시 계측 32건을 넘어 새 계측을 생략한 경우입니다. 작업 자체는 중단하지 않습니다.
+
+**요약 비용 비교**: `[ai] event=inferenceStarted`의 `first`는 요약기에서 처음 시작한 요청인지, `prewarmed`는 준비된 세션을 가져왔는지 나타냅니다.
+모델이 이미 메모리에 있었는지는 이 값만으로 구분할 수 없습니다.
+
+**보드 해제 확인**: 열고 닫은 상태를 각각 35초 이상 유지하세요.
+닫은 뒤 약 10초와 30초에 `releaseCheck`가 기록됩니다. `panelAlive=false`, `liveCards=0`이면 닫은 패널과 그때 표시한 카드 뷰가 해제된 것입니다.
+`reopened=true`이면 새 보드가 열린 상태입니다. 다시 닫으면 가장 최근에 닫은 보드만 추적합니다.
+
+```bash
+grep -E 'event=(inferenceStarted|releaseCheck)|operation=(ai|board(Open|Close))' ~/Library/Logs/dooray-board.log | tail -40
+```
 
 **화면 전환 비교**: 같은 보드에서 전체 화면과 창 모드를 각각 35초 이상 유지하세요.
 `boardRender`는 동기 갱신, `placementGeometry`는 전환 후 크기(`widthPx`, `heightPx`), `*Settle`은 갱신 직후의 별도 구간입니다.

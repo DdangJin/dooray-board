@@ -51,7 +51,12 @@ final class OperationMemoryMeter: @unchecked Sendable {
         var graphicsMax: UInt64?
         var graphicsAtMax: UInt64?
         var maxAt: UInt64 = 0
-        var isPlacement: Bool { operation == .boardFullScreenSettle || operation == .boardWindowSettle }
+        var isBoardFollowUp: Bool {
+            switch operation {
+            case .boardFullScreenSettle, .boardWindowSettle, .boardOpenFollowUp, .boardCloseFollowUp: true
+            default: false
+            }
+        }
 
         init(_ reading: Reading?, overlap: Bool, start: UInt64, operation: MemoryOperation,
              emit: @escaping @Sendable (LogEvent) -> Void) {
@@ -70,7 +75,7 @@ final class OperationMemoryMeter: @unchecked Sendable {
     private let read: @Sendable () -> Reading?
     private let uptime: @Sendable () -> UInt64
     private let graphics: @Sendable () -> UInt64?
-    private static let placementDuration: UInt64 = 10_000_000_000
+    private static let boardFollowUpDuration: UInt64 = 10_000_000_000
     private var recovery: (id: UInt64, timer: any SchedulerToken)?
     private static let lifetime: UInt64 = 60_000_000_000
     private var timer: (any SchedulerToken)?
@@ -99,7 +104,7 @@ final class OperationMemoryMeter: @unchecked Sendable {
             let before = sampleLocked()
             for interval in active.values { interval.overlap = true }
             let interval = Interval(before, overlap: !active.isEmpty, start: uptime(), operation: operation, emit: emit)
-            if interval.isPlacement {
+            if interval.isBoardFollowUp {
                 recovery?.timer.cancel()
                 recovery = nil
                 let value = graphics()
@@ -131,7 +136,7 @@ final class OperationMemoryMeter: @unchecked Sendable {
             _ = sampleLocked()
             let now = uptime()
             return active.compactMap { id, interval in
-                let duration = interval.isPlacement ? Self.placementDuration : Self.lifetime
+                let duration = interval.isBoardFollowUp ? Self.boardFollowUpDuration : Self.lifetime
                 return now - interval.start >= duration ? id : nil
             }
         }
@@ -141,7 +146,7 @@ final class OperationMemoryMeter: @unchecked Sendable {
     private func sampleLocked() -> Reading? {
         guard let reading = read() else { return nil }
         for interval in active.values {
-            if interval.isPlacement {
+            if interval.isBoardFollowUp {
                 let value = graphics()
                 interval.graphicsAfter = value
                 if let value { interval.graphicsMax = max(interval.graphicsMax ?? 0, value) }
@@ -181,7 +186,7 @@ final class OperationMemoryMeter: @unchecked Sendable {
             let after = sampleLocked()
             let end = uptime()
             let interval = active.removeValue(forKey: id)
-            if automatic, let interval, interval.isPlacement, end - interval.start < Self.lifetime {
+            if automatic, let interval, interval.isBoardFollowUp, end - interval.start < Self.lifetime {
                 // A one-shot sample avoids keeping the shared 100 ms timer running while idle.
                 let delay = max(0, 30 - Double(end - interval.start) / 1_000_000_000)
                 let operation = interval.operation
@@ -208,7 +213,7 @@ final class OperationMemoryMeter: @unchecked Sendable {
             interval.emit(LogEvent("memory", "unavailable", level: .warning, fields: fields))
             return
         }
-        if interval.isPlacement {
+        if interval.isBoardFollowUp {
             fields["graphicsBeforeKiB"] = .number(interval.graphicsBefore)
             fields["graphicsAfterKiB"] = .number(interval.graphicsAfter)
             fields["graphicsMaxKiB"] = .number(interval.graphicsMax)
@@ -223,7 +228,7 @@ final class OperationMemoryMeter: @unchecked Sendable {
         fields["rssAfterKiB"] = .number(after.rssKiB)
         fields["processPeakBeforeKiB"] = .number(before.processPeakKiB)
         fields["processPeakAfterKiB"] = .number(after.processPeakKiB)
-        if interval.isPlacement, end - interval.start < Self.placementDuration {
+        if interval.isBoardFollowUp, end - interval.start < Self.boardFollowUpDuration {
             interval.emit(LogEvent("memory", "interrupted", level: .debug, fields: fields))
             return
         }
