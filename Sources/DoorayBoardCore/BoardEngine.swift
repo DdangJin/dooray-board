@@ -910,12 +910,22 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             return (nil, [])
         }
         let settings = settingsStore.load()
+        let now = clock.now()
         var restored = _snapshot.dismissedHistory.remove(at: idx)
-        filterCardForUndoLocked(&restored, settings: settings)
-        guard !restored.messages.isEmpty else { return (nil, [.renderBoard(_snapshot)]) }
-        logMessagesLocked(restored.messages, category: "board", event: "dismissRestored", reason: "user")
+        let title = restored.title
+        let separated = repartitionCardLocked(&restored, settings: settings)
         var effects: [BoardEffect] = []
-        let targetId = mergeRestoredOrWokenCardLocked(restored, to: &effects)
+        var targetId: UUID?
+        for var partition in ([restored] + separated).reversed() {
+            partition.messages.removeAll { message in
+                !message.isTest && settings.isChannelMuted(message.title, at: now, thread: message.thread)
+            }
+            filterCardForUndoLocked(&partition, settings: settings)
+            guard !partition.messages.isEmpty else { continue }
+            logMessagesLocked(partition.messages, category: "board", event: "dismissRestored", reason: "user")
+            targetId = mergeRestoredOrWokenCardLocked(partition, to: &effects)
+        }
+        guard let targetId else { return (nil, [.renderBoard(_snapshot)]) }
         sortAndCapCardsLocked(effects: &effects)
         _snapshot.highlightedCardId = targetId
         _snapshot.pulseHighPriority = false
@@ -924,6 +934,6 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
         }
         effects.append(.renderBoard(_snapshot))
-        return (restored.title, effects)
+        return (title, effects)
     }
 }

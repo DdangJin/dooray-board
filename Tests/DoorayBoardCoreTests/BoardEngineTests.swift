@@ -136,6 +136,78 @@ struct BoardEngineTests {
         #expect(replayRequests == [fingerprint])
     }
 
+    @Test(arguments: ["ambiguous board", "same room", "different room", "ambiguous banner"])
+    func ambiguousArrivalPreservesUnrelatedSnooze(scenario: String) throws {
+        let title = "Shared room title"
+        let mode: DisplayMode = scenario == "ambiguous banner" ? .banner : .dedicatedBoard
+        let watcher = StubReadSyncWatcher()
+        watcher.ambiguousTitles.insert(title)
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard), readSyncWatcher: watcher)
+        let existing = makeNotif(recId: 1, title: title, body: "Dana: Earlier note",
+                                 deliveredDate: h.clock.now(), channelId: "101")
+        h.engine.show(existing)
+        let cardID = try #require(h.engine.snapshot.cards.first?.id)
+        h.engine.snoozeCard(cardId: cardID, duration: 600)
+        h.engine.setDisplayMode(mode)
+        try #require(h.engine.snapshot.snoozedCards.map(\.card.id) == [cardID])
+
+        let incomingRoom = scenario == "same room" ? "101" : scenario == "different room" ? "202" : nil
+        let incoming = makeNotif(recId: 2, title: title, body: "Lee: A different note",
+                                 deliveredDate: h.clock.now().addingTimeInterval(1), channelId: incomingRoom)
+        let effects = h.engine.show(incoming)
+
+        if scenario == "same room" {
+            #expect(h.engine.snapshot.snoozedCards.isEmpty)
+            #expect(h.engine.snapshot.cards.map(\.id) == [cardID])
+            #expect(h.engine.snapshot.cards.flatMap(\.messages).map(\.id) == [incoming.id, existing.id])
+        } else if mode == .banner {
+            #expect(h.engine.snapshot.snoozedCards.map(\.card.id) == [cardID])
+            #expect(presented(effects) == [incoming.id])
+        } else {
+            #expect(h.engine.snapshot.snoozedCards.map(\.card.id) == [cardID])
+            #expect(h.engine.snapshot.cards.flatMap(\.messages).map(\.id) == [incoming.id])
+        }
+    }
+
+    @Test(arguments: ["muted split", "muted single", "unmuted split"])
+    func undoCorrelatedMuteKeepsDistinctCardIDs(scenario: String) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let title = "Ops | Status"
+        let room = makeNotif(recId: 1, title: title, body: "Dana: Room note",
+                             deliveredDate: h.clock.now(), channelId: "101")
+        let unresolved = makeNotif(recId: 2, title: title, body: "Lee: Thread note",
+                                   deliveredDate: h.clock.now().addingTimeInterval(1))
+        let hasSurvivor = scenario != "muted single"
+        let isMuted = scenario != "unmuted split"
+        if isMuted { h.engine.hideChannel(title: "Ops") }
+        h.engine.showBatch(hasSurvivor ? [room, unresolved] : [unresolved])
+        try #require(h.engine.snapshot.cards.map { $0.messages.map(\.id) }
+            == [hasSurvivor ? [unresolved.id, room.id] : [unresolved.id]])
+        let originalID = try #require(h.engine.snapshot.cards.first?.id)
+        let thread = ThreadIdentity(channelId: "202", parentRoom: "Ops", topic: "Status")
+        let reply = DoorayNotification(recId: 0, title: title, subtitle: nil, body: unresolved.cleanBody,
+                                       sender: "Lee", deliveredDate: unresolved.deliveredDate,
+                                       isTest: false, channelId: thread.channelId, thread: thread, channelSeq: 5)
+
+        _ = h.engine.correlateReply(reply, with: unresolved.id)
+        if isMuted {
+            try #require(h.engine.snapshot.cards.flatMap(\.messages).map(\.id) == (hasSurvivor ? [room.id] : []))
+            h.engine.undoMuteChannel(title: "Ops")
+        }
+
+        let cards = h.engine.snapshot.cards
+        let restored = try #require(cards.first { $0.messages.map(\.id) == [unresolved.id] })
+        #expect(restored.thread == thread)
+        if hasSurvivor {
+            let survivor = try #require(cards.first { $0.messages.map(\.id) == [room.id] })
+            #expect(survivor.channelId == "101")
+            if isMuted { #expect(survivor.id == originalID) }
+            #expect(restored.id != survivor.id)
+        } else {
+            #expect(cards.count == 1)
+        }
+    }
+
     @Test func replayOverflowDoesNotInventReceipts() throws {
         let h = makeHarness()
         let items = (1...9).map { i in
@@ -576,6 +648,86 @@ struct BoardEngineTests {
         engine.markThreadRead(channelId: "9101", through: 5)
         #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == [firstDeliveries[1].id])
         #expect(engine.snapshot.dailyHandledCount == 1)
+    }
+
+    @Test func dismissedSameTitleDeliveriesUndoAsVerifiedThreads() throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let title = "Ops | Status"
+        let threads = ["9101", "9102"].map { ThreadIdentity(channelId: $0, parentRoom: "Ops", topic: "Status") }
+        let os = ["Deploy complete", "Rollback ready"].enumerated().map { index, body in
+            makeNotif(recId: Int64(index + 1), title: title, body: body,
+                      deliveredDate: h.clock.now().addingTimeInterval(Double(index)))
+        }
+        engine.showBatch(os)
+        try #require(engine.snapshot.cards.count == 1)
+        let card = try #require(engine.snapshot.cards.first)
+        engine.dismissCard(cardId: card.id)
+
+        for (item, thread) in zip(os, threads) {
+            let reply = DoorayNotification(
+                recId: 0, title: title, subtitle: nil, body: item.cleanBody,
+                deliveredDate: item.deliveredDate.addingTimeInterval(-0.1), isTest: false,
+                channelId: thread.channelId, thread: thread, channelSeq: 5
+            )
+            _ = engine.correlateReply(reply, with: item.id)
+        }
+        engine.confirmThreads(threads)
+        #expect(engine.snapshot.cards.isEmpty)
+        try #require(engine.restoreLastDismissed().restoredTitle == title)
+        #expect(engine.snapshot.dismissedHistory.isEmpty)
+
+        let cards = engine.snapshot.cards
+        let groups = cards.map { $0.messages.compactMap { $0.thread?.channelId }.sorted() }
+            .sorted { $0.lexicographicallyPrecedes($1) }
+        #expect(groups == [["9101"], ["9102"]])
+        let restored = cards.flatMap(\.messages)
+        for (item, thread) in zip(os, threads) {
+            let matched = try #require(restored.first { $0.id == item.id })
+            #expect(matched.thread == thread && matched.channelSeq == 5)
+            #expect(matched.deliveredDate == item.deliveredDate)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func undoRestoresLateHiddenThreadReplies(correlateBoth: Bool) throws {
+        let parent = "Ops"
+        let thread = ThreadIdentity(channelId: "9101", parentRoom: parent, topic: "Status")
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let now = h.clock.now()
+        let items = (1...2).map { index in
+            makeNotif(recId: Int64(index), title: "Ops | Status", body: "Sender: Reply \(index)",
+                      deliveredDate: now.addingTimeInterval(Double(index)))
+        }
+
+        engine.hideChannel(title: parent)
+        engine.showBatch(items)
+        try #require(engine.snapshot.cards.count == 1)
+        try #require(Set(engine.snapshot.cards.flatMap(\.messages).map(\.id)) == Set(items.map(\.id)))
+        for item in items.prefix(correlateBoth ? 2 : 1) {
+            let reply = DoorayNotification(
+                recId: 0, title: item.title, subtitle: nil, body: item.body, sender: item.sender,
+                deliveredDate: item.deliveredDate, isTest: false, channelId: thread.channelId,
+                thread: thread, channelSeq: item.recId
+            )
+            _ = engine.correlateReply(reply, with: item.id)
+        }
+        let survivingDeliveryIDs = correlateBoth ? [] : [items[1].id]
+        try #require(engine.snapshot.cards.flatMap(\.messages).map(\.id) == survivingDeliveryIDs)
+
+        engine.undoMuteChannel(title: parent)
+
+        let cards = engine.snapshot.cards
+        let restored = try #require(cards.first { $0.thread == thread })
+        let restoredReceiptIDs = restored.messages.map(\.recId).sorted()
+        let expectedReceiptIDs: [Int64] = correlateBoth ? [1, 2] : [1]
+        #expect(restoredReceiptIDs == expectedReceiptIDs)
+        if !correlateBoth {
+            let unresolved = try #require(cards.first { $0.thread == nil })
+            #expect(unresolved.messages.map(\.id) == [items[1].id])
+            #expect(restored.id != unresolved.id)
+        }
     }
 
     @Test(arguments: ["manual", "timer"])
@@ -1021,6 +1173,23 @@ struct BoardEngineTests {
     }
 
     @Test(arguments: [true, false])
+    func idlessBoardGroupingRespectsKnownTitleAmbiguity(knownAmbiguous: Bool) throws {
+        let title = "Weekly Updates"
+        let watcher = StubReadSyncWatcher()
+        if knownAmbiguous { watcher.ambiguousTitles.insert(title) }
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard), readSyncWatcher: watcher)
+        let first = makeNotif(recId: 1, title: title, body: "Alex: Schedule posted", deliveredDate: h.clock.now())
+        let second = makeNotif(recId: 2, title: title, body: "Blair: Notes published",
+                               deliveredDate: h.clock.now().addingTimeInterval(1))
+        h.engine.showBatch([first, second])
+
+        let cards = h.engine.snapshot.cards
+        try #require(cards.flatMap(\.messages).map(\.recId).sorted() == [1, 2])
+        try #require(cards.flatMap(\.messages).allSatisfy { $0.channelId == nil && $0.thread == nil })
+        #expect(cards.map { $0.messages.count } == (knownAmbiguous ? [1, 1] : [2]))
+    }
+
+    @Test(arguments: [true, false])
     func idlessBannerDismissalRespectsKnownTitleAmbiguity(knownAmbiguous: Bool) {
         let title = "Weekly Updates"
         let watcher = StubReadSyncWatcher()
@@ -1040,6 +1209,33 @@ struct BoardEngineTests {
         h.engine.dismissBanner(notificationId: second.id)
         #expect(h.engine.recentHistory().filter(\.isCurrentlyVisible).map(\.id) == (knownAmbiguous ? [first.id] : []))
         #expect(h.engine.snapshot.dailyHandledCount == (knownAmbiguous ? 1 : 2))
+    }
+
+    @Test(arguments: [false, true])
+    func v77LateTitleAmbiguitySeparatesBanners(conflictingMapping: Bool) throws {
+        let title = "Weekly Updates"
+        let watcher = StubReadSyncWatcher()
+        watcher.titleToChannelId[title] = "101"
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner), readSyncWatcher: watcher)
+        let first = makeNotif(recId: 1, title: title, body: "Alex: Schedule posted", deliveredDate: h.clock.now())
+        let second = makeNotif(recId: 2, title: title, body: "Blair: Notes published",
+                               deliveredDate: h.clock.now().addingTimeInterval(1))
+        h.engine.showBatch([first, second])
+        try #require(h.engine.visibleCount == 1)
+        try #require(h.engine.bannerNotifications.map(\.channelId) == ["101", "101"])
+
+        if conflictingMapping {
+            watcher.titleToChannelId.removeValue(forKey: title)
+            watcher.ambiguousTitles.insert(title)
+        }
+        h.engine.backfillChannelId(title: title, channelId: conflictingMapping ? "202" : "101")
+
+        #expect(h.engine.bannerNotifications.map(\.channelId) == (conflictingMapping ? [nil, nil] : ["101", "101"]))
+        #expect(BoardEngine.groupBanners(h.engine.bannerNotifications).map { $0.map(\.recId) }
+                == (conflictingMapping ? [[1], [2]] : [[1, 2]]))
+        h.engine.dismissBanner(notificationId: second.id)
+        #expect(h.engine.bannerNotifications.map(\.recId) == (conflictingMapping ? [1] : []))
+        #expect(h.engine.snapshot.dailyHandledCount == (conflictingMapping ? 1 : 2))
     }
 
     @Test func hiddenStackOnlyRevealsSurvivingDeliveries() {
@@ -1107,6 +1303,57 @@ struct BoardEngineTests {
         default: #expect(presented(e.setBannerStackHidden(false)) == [a.id, b.id])
         }
         #expect(!e.snapshot.isBannerStackHidden)
+    }
+
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [true, false])
+    func threadBodyRevertsWhenTitleMappingBecomesAmbiguous(mode: DisplayMode, explicitID: Bool) throws {
+        let watcher = StubReadSyncWatcher()
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, mentionKeywords: ["type"]),
+                            readSyncWatcher: watcher)
+        let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
+        let title = "Example | Topic"
+        let envelope = #"{"type":0,"text":"Example reply"}"#
+        let raw = "Sender: " + envelope
+        let item = makeNotif(recId: 1, title: title, body: raw, deliveredDate: h.clock.now(),
+                             channelId: explicitID ? thread.channelId : nil, rule: MentionRule(keywords: ["type"]))
+        func visible(_ id: UUID) -> DoorayNotification? {
+            let messages = mode == .banner ? h.engine.bannerNotifications : h.engine.snapshot.cards.flatMap(\.messages)
+            return messages.first { $0.id == id }
+        }
+
+        h.engine.show(item)
+        let unconfirmed = try #require(visible(item.id))
+        try #require(unconfirmed.thread == nil && unconfirmed.cleanBody == envelope)
+        try #require(unconfirmed.priority == .mention)
+        watcher.titleToChannelId[title] = thread.channelId
+        h.engine.backfillChannelId(title: title, channelId: thread.channelId)
+        h.engine.confirmThreads([thread])
+        let confirmed = try #require(visible(item.id))
+        try #require(confirmed.thread == thread && confirmed.cleanBody == "Example reply")
+        try #require(confirmed.priority == .group)
+
+        watcher.titleToChannelId.removeValue(forKey: title)
+        watcher.ambiguousTitles.insert(title)
+        h.engine.backfillChannelId(title: title, channelId: "456")
+
+        let display = try #require(visible(item.id))
+        let recent = try #require(h.engine.snapshot.recentNotifications.first { $0.id == item.id })
+        for copy in [display, recent] {
+            #expect(copy.channelId == (explicitID ? thread.channelId : nil))
+            #expect(copy.thread == (explicitID ? thread : nil))
+            #expect(copy.body == raw)
+            #expect(copy.sender == "Sender")
+            #expect(copy.priority == (explicitID ? confirmed.priority : unconfirmed.priority))
+        }
+        let expected = explicitID ? "Example reply" : unconfirmed.cleanBody
+        #expect(display.cleanBody == expected)
+        #expect(recent.cleanBody == expected)
+
+        let ambiguous = makeNotif(recId: 2, title: title, body: raw,
+                                  deliveredDate: h.clock.now().addingTimeInterval(10))
+        h.engine.show(ambiguous)
+        let neverConfirmed = try #require(visible(ambiguous.id))
+        #expect(neverConfirmed.thread == nil && neverConfirmed.cleanBody == envelope)
     }
 
     @Test(arguments: [true, false])
@@ -1968,6 +2215,35 @@ struct BoardEngineTests {
         #expect(h.engine.snapshot.cards.count == 1)
         #expect(h.engine.snapshot.cards.first?.channelId == "12")
         #expect(effects.contains(.notifyActiveCountChanged(1)))
+    }
+
+    @Test(arguments: [true, false], [1, 9])
+    func expiryHonorsP1WhetherVisibleOrOverflowed(keepP1: Bool, mentionIndex: Int) throws {
+        let h = makeHarness(settings: SettingsSnapshot(
+            displayMode: .dedicatedBoard,
+            mentionKeywords: ["@Alex"],
+            autoExpireOption: .minutes30,
+            keepHighPriorityOnAutoExpire: keepP1
+        ))
+        let now = h.clock.now()
+        let items = (1...9).map { index in
+            makeNotif(recId: Int64(index), title: "Example",
+                      body: index == mentionIndex ? "Sender: @Alex Decision needed" : "Sender: Update \(index)",
+                      deliveredDate: now.addingTimeInterval(Double(index)), channelId: "123",
+                      rule: MentionRule(keywords: ["@Alex"]))
+        }
+        let important = items[mentionIndex - 1]
+        try #require(important.priority == .mention)
+        h.engine.showBatch(items)
+        let before = try #require(h.engine.snapshot.cards.first)
+        try #require(before.totalMessageCount == 9 && before.overflowMessageCount == 1)
+        try #require(before.messages.contains { $0.id == important.id } == (mentionIndex == 9))
+
+        h.clock.advance(by: 31 * 60)
+        h.engine.pruneExpiredNotifications()
+
+        #expect(h.engine.snapshot.cards.flatMap(\.messages).map(\.id) == (keepP1 ? [important.id] : []))
+        #expect(h.engine.snapshot.cards.map(\.totalMessageCount) == (keepP1 ? [1] : []))
     }
 
     @Test("replayLatest preserves attachment and mention classification")
@@ -3210,6 +3486,38 @@ struct BoardEngineTests {
                 return false
             }))
         }
+    }
+
+    @Test(arguments: [false, true])
+    func coldStartFallbackKeepsConfirmedRepliesToHiddenParentsOutOfRecall(serverFirst: Bool) {
+        let parent = "Release Team"
+        let hidden = SettingsSnapshot(displayMode: .dedicatedBoard, hiddenChannelTitles: [parent])
+        let thread = ThreadIdentity(channelId: "9101", parentRoom: parent, topic: "Rollout")
+        let history = makeHarness(settings: hidden)
+        let os = makeNotif(recId: 501, title: "\(parent) | Rollout", body: "Sam: Ready to deploy.",
+                           deliveredDate: history.clock.now())
+        let reply = NotificationClassifier.makeNotification(
+            recId: 0, title: os.title, subtitle: nil, body: "Ready to deploy.",
+            deliveredDate: os.deliveredDate, isTest: false, channelId: thread.channelId,
+            rule: MentionRule(), explicitSender: "Sam", inferSenderFromBody: false,
+            thread: thread, channelSeq: 42
+        )
+        let fallback = serverFirst ? [reply, os] : [os, reply]
+
+        let visible = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let visibleHistory = visible.engine.recentHistory(fallbackCandidates: fallback)
+        #expect(visibleHistory.map(\.thread) == [thread])
+
+        let serverOnly = makeHarness(settings: hidden)
+        #expect(serverOnly.engine.recentHistory(fallbackCandidates: [reply]).isEmpty)
+
+        for _ in 0..<2 {
+            #expect(history.engine.recentHistory(fallbackCandidates: fallback).isEmpty)
+        }
+
+        let replay = makeHarness(settings: hidden)
+        replay.engine.replayLatest(fallbackCandidates: fallback)
+        #expect(replay.engine.snapshot.cards.map(\.channelId).isEmpty)
     }
 
     @Test func delayedThreadDeliveryKeepsNewerMenuHistory() {

@@ -200,13 +200,13 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     // Only OS envelopes need a second representation. Copies across history, board and snooze share it.
     private enum SourceBody: Equatable, Sendable {
         case plain(String)
-        indirect case inspected(String, MessageEnvelope)
+        indirect case inspected(raw: String, envelope: MessageEnvelope, displayBeforeConfirmation: String)
 
-        init(_ raw: String, recId: Int64) {
+        init(_ raw: String, cleanBody: String?, recId: Int64) {
             if recId > 0 {
                 let result = MessageParser.threadEnvelope(fromOSBody: raw)
                 if result != .plain {
-                    self = .inspected(raw, result)
+                    self = .inspected(raw: raw, envelope: result, displayBeforeConfirmation: cleanBody ?? raw)
                     return
                 }
             }
@@ -214,7 +214,7 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
         }
 
         var envelope: MessageEnvelope {
-            if case .inspected(_, let result) = self { return result }
+            if case .inspected(_, let result, _) = self { return result }
             return .plain
         }
     }
@@ -222,7 +222,7 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     private var sourceBody: SourceBody
     public var body: String {
         switch sourceBody {
-        case .plain(let raw), .inspected(let raw, _): raw
+        case .plain(let raw), .inspected(let raw, _, _): raw
         }
     }
     public var sender: String?
@@ -232,7 +232,7 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public let isTest: Bool
     public var channelId: String?
     package var channelIdInferredFromTitle = false
-    var hasAmbiguousBannerTitle = false
+    var hasAmbiguousConversationTitle = false
     public var attachment: NotificationAttachment?
     public var repeatCount: Int
     // Keep only recent receipt identities, not another copy of the message payload.
@@ -273,7 +273,7 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
         self.recId = recId
         self.title = title
         self.subtitle = subtitle
-        sourceBody = SourceBody(body, recId: recId)
+        sourceBody = SourceBody(body, cleanBody: cleanBody, recId: recId)
         self.sender = sender
         self.cleanBody = (thread == nil ? nil : sourceBody.envelope.text) ?? cleanBody ?? body
         self.priority = priority
@@ -299,6 +299,16 @@ extension DoorayNotification {
         default: break
         }
         return nil
+    }
+
+    mutating func revokeTitleInferredChannel() {
+        if thread != nil, case let .inspected(_, .decoded, originalDisplay) = sourceBody {
+            cleanBody = originalDisplay
+        }
+        channelId = nil
+        channelIdInferredFromTitle = false
+        thread = nil
+        attachment = nil
     }
 
     mutating func foldBotRepeat(_ incoming: Self, receiptLimit: Int) {
@@ -341,9 +351,9 @@ extension DoorayNotification {
             result.channelIdInferredFromTitle = other.channelIdInferredFromTitle
         }
         if result.conversationChannelId == nil {
-            result.hasAmbiguousBannerTitle = hasAmbiguousBannerTitle || other.hasAmbiguousBannerTitle
+            result.hasAmbiguousConversationTitle = hasAmbiguousConversationTitle || other.hasAmbiguousConversationTitle
         } else {
-            result.hasAmbiguousBannerTitle = false
+            result.hasAmbiguousConversationTitle = false
         }
         if let incoming = other.attachment {
             if let current = attachment {
@@ -383,20 +393,20 @@ extension DoorayNotification {
 
     /// The same conversation may arrive under different titles. A known channel ID takes precedence.
     public func isSameBannerConversation(as other: DoorayNotification) -> Bool {
-        guard !(hasAmbiguousBannerTitle && conversationChannelId == nil),
-              !(other.hasAmbiguousBannerTitle && other.conversationChannelId == nil) else { return false }
-        return isSameConversation(
-            channelId: other.conversationChannelId, title: other.title, thread: other.thread, isTest: other.isTest
-        )
+        isSameConversation(as: other)
     }
 
-    fileprivate func isSameConversation(channelId: String?, title: String, thread: ThreadIdentity?, isTest: Bool) -> Bool {
-        guard self.isTest == isTest else { return false }
-        if let lhsChannel = conversationChannelId, let channelId, !channelId.isEmpty {
-            return lhsChannel == channelId
+    fileprivate func isSameConversation(
+        as other: DoorayNotification, otherChannelId: String? = nil, otherTitle: String? = nil
+    ) -> Bool {
+        guard isTest == other.isTest else { return false }
+        if let channelId = conversationChannelId, let otherId = other.conversationChannelId ?? otherChannelId {
+            return channelId == otherId
         }
-        guard self.thread == nil, thread == nil else { return false }
-        return ChannelTitleMatcher.titlesMatch(self.title, title)
+        if hasSameLocalDelivery(as: other) { return true }
+        guard thread == nil, other.thread == nil,
+              !hasAmbiguousConversationTitle, !other.hasAmbiguousConversationTitle else { return false }
+        return ChannelTitleMatcher.titlesMatch(title, otherTitle ?? other.title)
     }
 
     package func hasSameOSRecord(as other: DoorayNotification) -> Bool {
@@ -646,11 +656,14 @@ struct OverflowedMessage: Equatable, Sendable {
     var receipt: NotificationReceipt { readMetadata.receipt }
     let repeatCount: Int
     let foldedReceipts: [NotificationReceipt]
+    let protectedPayload: DoorayNotification?
 
     init(_ message: DoorayNotification) {
         readMetadata = NotificationReadMetadata(message)
         repeatCount = message.repeatCount
         foldedReceipts = message.foldedReceipts
+        // Keep the payload only when auto-expiry may need to bring this row back.
+        protectedPayload = message.priority.isHighPriority || message.isTest ? message : nil
     }
 
     func represents(_ id: UUID) -> Bool {
@@ -683,14 +696,15 @@ public struct ChannelCard: Equatable, Sendable, Identifiable {
 
     public var isThread: Bool { thread != nil }
 
+    var conversationAnchor: DoorayNotification? {
+        guard let latest = messages.first else { return nil }
+        guard latest.conversationChannelId == nil, let channelId else { return latest }
+        return messages.first { $0.conversationChannelId == channelId } ?? latest
+    }
+
     public func isSameConversation(as notification: DoorayNotification) -> Bool {
-        guard let latest = messages.first else { return false }
-        return notification.isSameConversation(
-            channelId: thread?.channelId ?? channelId ?? latest.channelId,
-            title: title,
-            thread: thread,
-            isTest: latest.isTest
-        )
+        guard let anchor = conversationAnchor else { return false }
+        return notification.isSameConversation(as: anchor, otherChannelId: channelId, otherTitle: title)
     }
 
     public var totalMessageCount: Int {

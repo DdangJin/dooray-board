@@ -674,23 +674,38 @@ extension BoardEngine {
             let originalCard = _snapshot.cards[idx]
             if keepP1 && settings.isVIPChannel(title: originalCard.title, thread: originalCard.messages.first?.thread) { continue }
             let grace = autoExpireGraceByCardId[_snapshot.cards[idx].id] ?? .distantPast
-            let beforeCount = _snapshot.cards[idx].messages.count
-            _snapshot.cards[idx].messages.removeAll { msg in
-                if msg.isTest { return false }
-                if keepP1 && msg.priority.isHighPriority { return false }
-                guard max(msg.deliveredDate, grace) < cutoff else { return false }
-                logDecisionLocked("board", "dismissed", item: msg, reason: "expired")
+            func expires(at date: Date, message: DoorayNotification?) -> Bool {
+                if let message, message.isTest || (keepP1 && message.priority.isHighPriority) { return false }
+                return max(date, grace) < cutoff
+            }
+            var card = originalCard
+            card.messages.removeAll { message in
+                guard expires(at: message.deliveredDate, message: message) else { return false }
+                logDecisionLocked("board", "dismissed", item: message, reason: "expired")
                 return true
             }
-            let delta = beforeCount - _snapshot.cards[idx].messages.count
-            removedMessages += delta
-            if delta > 0 {
+            let removedVisible = originalCard.messages.count - card.messages.count
+            card.overflowedMessages.removeAll { expires(at: $0.receipt.date, message: $0.protectedPayload) }
+            let removedOverflow = originalCard.overflowedMessages.count - card.overflowedMessages.count
+            guard removedVisible > 0 || removedOverflow > 0 else { continue }
+
+            removedMessages += removedVisible + removedOverflow
+            card.overflowMessageCount -= removedOverflow
+            if removedVisible > 0 {
+                let remainingVisible = card.messages.count
+                for index in card.overflowedMessages.indices.reversed() {
+                    guard card.messages.count < maxMessagesPerCard else { break }
+                    guard let payload = card.overflowedMessages[index].protectedPayload,
+                          keepP1 || payload.isTest else { continue }
+                    card.overflowedMessages.remove(at: index)
+                    card.overflowMessageCount -= 1
+                    card.messages.append(payload)
+                }
+                if card.messages.count != remainingVisible { sortAndCapMessagesLocked(in: &card) }
                 cancelInFlightSummaryIfNeededLocked(for: originalCard, to: &effects)
-                _snapshot.cards[idx].summaryText = nil
-                _snapshot.cards[idx].summaryActionTag = nil
-                _snapshot.cards[idx].isSummarizing = false
-                _snapshot.cards[idx].overflowMessageCount = 0
+                clearCardSummary(&card)
             }
+            _snapshot.cards[idx] = card
         }
         let beforeCards = _snapshot.cards.count
         _snapshot.cards.removeAll { $0.messages.isEmpty }

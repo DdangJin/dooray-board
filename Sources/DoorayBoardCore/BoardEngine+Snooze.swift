@@ -76,8 +76,8 @@ extension BoardEngine {
     private func mergeIntoSnoozedCardsLocked(_ card: inout ChannelCard, wakeAt: Date) {
         if let existingIdx = _snapshot.snoozedCards.firstIndex(where: { entry in
             if entry.card.id == card.id { return true }
-            guard let message = card.messages.first else { return false }
-            return entry.card.messages.first?.isSameBannerConversation(as: message) == true
+            guard let message = card.conversationAnchor else { return false }
+            return matchesCardConversationLocked(entry.card, item: message)
         }) {
             let existing = _snapshot.snoozedCards.remove(at: existingIdx).card
             mergeCardData(into: &card, from: existing, updateTitleFromLatest: false)

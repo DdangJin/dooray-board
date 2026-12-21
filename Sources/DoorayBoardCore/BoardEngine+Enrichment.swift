@@ -73,10 +73,8 @@ extension BoardEngine {
             if message.channelIdInferredFromTitle, let channelId = message.channelId,
                !allowsChannelMappingLocked(message.title, channelId: channelId) {
                 discardAttachmentLocked(for: message.id)
-                message.attachment = nil
-                message.channelId = nil
-                message.channelIdInferredFromTitle = false
-                message.thread = nil
+                message.revokeTitleInferredChannel()
+                message.hasAmbiguousConversationTitle = readSyncWatcher?.isTitleMappingAmbiguous(message.title) == true
                 message = reclassifyNotification(message, rule: settings.mentionRule)
                 changed = true
                 return true
@@ -87,9 +85,16 @@ extension BoardEngine {
                allowsChannelMappingLocked(message.title, channelId: mapping.id) {
                 message.channelId = mapping.id
                 message.channelIdInferredFromTitle = true
+                message.hasAmbiguousConversationTitle = false
                 mapped = true
             }
-            guard let id = message.channelId else { return false }
+            guard let id = message.channelId else {
+                guard readSyncWatcher?.isTitleMappingAmbiguous(message.title) == true,
+                      !message.hasAmbiguousConversationTitle else { return false }
+                message.hasAmbiguousConversationTitle = true
+                changed = true
+                return true
+            }
             if let thread = confirmedThreads[id], thread != message.thread {
                 if let issue = message.confirmThread(thread), observeEnvelope {
                     envelopeAnomalies.record(issue, source: "os", logger: logger)
@@ -120,21 +125,14 @@ extension BoardEngine {
         }
         for i in _snapshot.dismissedHistory.indices.reversed() {
             guard updateCard(&_snapshot.dismissedHistory[i]) else { continue }
-            if let latest = _snapshot.dismissedHistory[i].messages.first, muted(latest) {
-                _snapshot.dismissedHistory.remove(at: i)
-            } else {
-                clearIneligibleSummary(&_snapshot.dismissedHistory[i])
-            }
+            _snapshot.dismissedHistory[i].messages.removeAll(where: muted)
+            if _snapshot.dismissedHistory[i].messages.isEmpty { _snapshot.dismissedHistory.remove(at: i) }
+            else { clearIneligibleSummary(&_snapshot.dismissedHistory[i]) }
         }
         for i in _snapshot.cards.indices.reversed() {
             let old = _snapshot.cards[i]
             guard updateCard(&_snapshot.cards[i], enrich: true) else { continue }
-            if let latest = _snapshot.cards[i].messages.first, muted(latest) {
-                cancelInFlightSummaryIfNeededLocked(for: old, to: &effects)
-                clearCardSummary(&_snapshot.cards[i])
-                recordMutedCardForUndoLocked(_snapshot.cards.remove(at: i))
-                autoExpireGraceByCardId.removeValue(forKey: old.id)
-            } else if settings.enableOnDeviceSummary && CardSummaryPolicy.shouldSummarize(_snapshot.cards[i]) {
+            if settings.enableOnDeviceSummary && CardSummaryPolicy.shouldSummarize(_snapshot.cards[i]) {
                 invalidateChangedSummaryLocked(for: old, at: i, to: &effects)
             } else {
                 cancelInFlightSummaryIfNeededLocked(for: old, to: &effects)
@@ -189,6 +187,14 @@ extension BoardEngine {
         guard changed else { return ([], []) }
         updatePausedCatchUpSnapshotLocked()
         repartitionBoardCardsLocked(settings: settings, to: &effects)
+        for i in _snapshot.cards.indices.reversed() {
+            guard let latest = _snapshot.cards[i].messages.first, muted(latest) else { continue }
+            var card = _snapshot.cards.remove(at: i)
+            cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
+            clearCardSummary(&card)
+            recordMutedCardForUndoLocked(card)
+            autoExpireGraceByCardId.removeValue(forKey: card.id)
+        }
         effects += applyFilterChangesLocked()
         for item in bannerNotifications where changedBanners.contains(item.id) { effects.append(.updateBanner(item)) }
         if let mapping {
