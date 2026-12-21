@@ -1,4 +1,5 @@
 @testable import DoorayBoardAdapters
+import DoorayBoardCore
 import Foundation
 import Testing
 
@@ -124,6 +125,182 @@ struct ThreadSocketTests {
         socket.stop()
         var cancellation = cancellations.makeAsyncIterator()
         _ = try #require(await cancellation.next())
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])
+    func heldAuthorizationTerminatesOnce(retryAfterRotation: Bool, watchdogFirst: Bool) async throws {
+        try await withTempDirectoryAsync { directory in
+            let host = "held-authorization-\(UUID().uuidString.lowercased()).example.invalid"
+            let cookieDB = directory.appendingPathComponent("Cookies")
+            let replacement = directory.appendingPathComponent("replacement.sqlite")
+            func makeFixture(at url: URL, value: String) {
+                withTempSQLiteDB(at: url.path) { db in
+                    execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                    execSQLite(db, "INSERT INTO cookies VALUES ('\(host)', 'SESSION', '\(value)', 100, 100);")
+                }
+            }
+            makeFixture(at: cookieDB, value: "fixture-a")
+            if retryAfterRotation { makeFixture(at: replacement, value: "fixture-b") }
+
+            let (events, observe) = AsyncStream<AuthorizationEvent>.makeStream()
+            let requests = LockedBox(0)
+            HeldAuthorizationProtocol.observers.withLock {
+                $0[host] = .init(events: observe, rejectFirst: {
+                    let attempt = requests.withLock { count in
+                        count += 1
+                        return count
+                    }
+                    guard retryAfterRotation, attempt == 1 else { return false }
+                    try FileManager.default.removeItem(at: cookieDB)
+                    try FileManager.default.moveItem(at: replacement, to: cookieDB)
+                    return true
+                })
+            }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [HeldAuthorizationProtocol.self]
+            configuration.timeoutIntervalForRequest = 30
+            configuration.timeoutIntervalForResource = 30
+            let session = URLSession(configuration: configuration)
+            let clock = FakeClock()
+            let scheduler = AuthorizationScheduler(clock: clock)
+            let logger = StubLogger()
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB.path, deepLinkResolver: AuthorizationResolver(apiHost: host),
+                session: session, clock: clock, scheduler: scheduler, logger: logger, callbackQueue: nil
+            )
+            let socket = ThreadSocket(authorize: {
+                await withTaskCancellationHandler {
+                    let result = await enricher.authorizeThreadSocket()
+                    observe.yield(.completed(cancelled: Task.isCancelled, authorized: result != nil))
+                    return result
+                } onCancel: {
+                    observe.yield(.taskCancelled)
+                }
+            }, sleep: { _ in
+                // Do not let timeout-triggered socket backoff start a new request in this test.
+                let (hold, release) = AsyncStream<Void>.makeStream()
+                var iterator = hold.makeAsyncIterator()
+                _ = await iterator.next()
+                release.finish()
+            })
+            defer {
+                socket.stop()
+                session.invalidateAndCancel()
+                observe.finish()
+                HeldAuthorizationProtocol.observers.withLock { $0[host] = nil }
+            }
+
+            socket.start { _ in Issue.record("Held authorization must not reach WebSocket transport") }
+            var iterator = events.makeAsyncIterator()
+            try #require(await iterator.next() == .requestStarted)
+            #expect(requests.value == (retryAfterRotation ? 2 : 1))
+            let inFlightWatchdog = try #require(scheduler.lastWatchdog.value)
+            if watchdogFirst {
+                scheduler.scheduler.advance(by: 6.5)
+            } else {
+                socket.stop()
+            }
+
+            let deadline = Task {
+                try await Task.sleep(for: .seconds(1))
+                observe.yield(.deadline)
+            }
+            defer { deadline.cancel() }
+            let completion = AuthorizationEvent.completed(cancelled: !watchdogFirst, authorized: false)
+            var expected: Set<AuthorizationEvent> = [.transportStopped, completion]
+            if !watchdogFirst { expected.insert(.taskCancelled) }
+            var observed: Set<AuthorizationEvent> = []
+            while !observed.isSuperset(of: expected) {
+                let event = try #require(await iterator.next())
+                if event == .deadline { break }
+                observed.insert(event)
+            }
+            if watchdogFirst {
+                #expect(observed.contains(.transportStopped), "The watchdog must cancel the held URLSession request")
+                #expect(observed.contains(completion), "The watchdog must complete authorization")
+            } else {
+                #expect(observed.contains(.taskCancelled))
+                #expect(observed.contains(.transportStopped), "stop() must cancel the held URLSession request")
+                #expect(observed.contains(completion), "Cancelled authorization must complete without waiting for the watchdog")
+            }
+            socket.stop()
+            #expect(scheduler.scheduler.pendingCount == 0)
+            // Simulate a watchdog handler that had already been dequeued when the request ended.
+            inFlightWatchdog()
+            #expect(logger.messages.filter { $0.contains("reason=timeout") }.count == (watchdogFirst ? 1 : 0))
+            #expect(requests.value == (retryAfterRotation ? 2 : 1))
+        }
+    }
+
+    private struct AuthorizationScheduler: SchedulerPort {
+        let scheduler: FakeScheduler
+        let lastWatchdog = LockedBox<(@Sendable () -> Void)?>(nil)
+
+        init(clock: FakeClock) {
+            scheduler = FakeScheduler(clock: clock)
+        }
+
+        func scheduleOnce(after delay: TimeInterval, action: @escaping @Sendable () -> Void) -> any SchedulerToken {
+            lastWatchdog.withLock { $0 = action }
+            return scheduler.scheduleOnce(after: delay, action: action)
+        }
+
+        func scheduleRepeating(interval: TimeInterval, action: @escaping @Sendable () -> Void) -> any SchedulerToken {
+            scheduler.scheduleRepeating(interval: interval, action: action)
+        }
+    }
+
+    private enum AuthorizationEvent: Hashable, Sendable {
+        case requestStarted, taskCancelled, transportStopped, deadline
+        case completed(cancelled: Bool, authorized: Bool)
+    }
+
+    private struct AuthorizationResolver: DeepLinkResolverPort {
+        let apiHost: String?
+        func buildChannelURL(channelId: String?, memberId: String?) -> URL? { nil }
+    }
+
+    private final class HeldAuthorizationProtocol: URLProtocol {
+        struct Observer: Sendable {
+            let events: AsyncStream<AuthorizationEvent>.Continuation
+            let rejectFirst: @Sendable () throws -> Bool
+        }
+
+        static let observers = LockedBox([String: Observer]())
+        private let isHeld = LockedBox(false)
+
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+        override func startLoading() {
+            guard let url = request.url, let host = url.host, let observer = Self.observers.value[host] else {
+                client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
+                return
+            }
+            #expect(request.httpMethod == "GET")
+            #expect(url.path == "/messenger/v1/api/members/me")
+            do {
+                if try observer.rejectFirst() {
+                    let response = HTTPURLResponse(url: url, statusCode: 401, httpVersion: nil, headerFields: nil)!
+                    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+            } catch {
+                Issue.record("Could not rotate the synthetic authorization fixture")
+                client?.urlProtocol(self, didFailWithError: error)
+                observer.events.finish()
+                return
+            }
+            isHeld.withLock { $0 = true }
+            observer.events.yield(.requestStarted)
+            // Deliberately never send HTTP headers, a body, or a completion.
+        }
+
+        override func stopLoading() {
+            guard isHeld.value, let host = request.url?.host else { return }
+            Self.observers.value[host]?.events.yield(.transportStopped)
+        }
     }
 
     private struct Retry: Sendable {

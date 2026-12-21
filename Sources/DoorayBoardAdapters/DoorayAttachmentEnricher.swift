@@ -1345,33 +1345,43 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     }
 
     func authorizeThreadSocket() async -> (request: URLRequest, memberId: String)? {
-        await withCheckedContinuation { continuation in
-            enrichQueue.async { [weak self] in
-                guard let self,
-                      let host = DoorayDeepLinkResolver.sanitizeDomain(self.deepLinkResolver.apiHost)?.lowercased() else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                self.fetchAuthenticatedWAPIAsync(
-                    path: "/messenger/v1/api/members/me?v=0.2.0",
-                    operation: .socketAuthorization,
-                    expectedHost: host
-                ) { [weak self] data, didSucceed in
-                    guard let queue = self?.enrichQueue, didSucceed else {
+        let cancellation = WAPIRequestCancellation()
+        let authorization: (request: URLRequest, memberId: String)? = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                enrichQueue.async { [weak self] in
+                    guard !cancellation.isCancelled, let self,
+                          let host = DoorayDeepLinkResolver.sanitizeDomain(self.deepLinkResolver.apiHost)?.lowercased() else {
                         continuation.resume(returning: nil)
                         return
                     }
-                    queue.async { [weak self] in
-                        let authorization = self?.makeThreadSocketAuthorization(from: data, host: host)
-                        if authorization != nil {
-                            self?.recoveryGeneration &+= 1
-                            self?.detailOfflineUntil = .distantPast
+                    self.fetchAuthenticatedWAPIAsync(
+                        path: "/messenger/v1/api/members/me?v=0.2.0",
+                        operation: .socketAuthorization,
+                        expectedHost: host,
+                        cancellation: cancellation
+                    ) { [weak self] data, didSucceed in
+                        guard let queue = self?.enrichQueue, didSucceed else {
+                            continuation.resume(returning: nil)
+                            return
                         }
-                        continuation.resume(returning: authorization)
+                        queue.async { [weak self] in
+                            guard !cancellation.isCancelled,
+                                  let self, let authorization = self.makeThreadSocketAuthorization(from: data, host: host),
+                                  !cancellation.isCancelled else {
+                                continuation.resume(returning: nil)
+                                return
+                            }
+                            self.recoveryGeneration &+= 1
+                            self.detailOfflineUntil = .distantPast
+                            continuation.resume(returning: authorization)
+                        }
                     }
                 }
             }
+        } onCancel: {
+            cancellation.cancel()
         }
+        return Task.isCancelled ? nil : authorization
     }
 
     private func makeThreadSocketAuthorization(from data: Data?, host: String) -> (request: URLRequest, memberId: String)? {
@@ -1853,13 +1863,46 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         ))
     }
 
+    // One authorization can span both HTTP attempts. Cancellation latches even between attempts.
+    private final class WAPIRequestCancellation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        private var cancelAttempt: (@Sendable () -> Void)?
+
+        var isCancelled: Bool { lock.withLock { cancelled } }
+
+        func install(_ action: @escaping @Sendable () -> Void) -> Bool {
+            lock.withLock {
+                guard !cancelled else { return false }
+                cancelAttempt = action
+                return true
+            }
+        }
+
+        func clearAttempt() {
+            lock.withLock { cancelAttempt = nil }
+        }
+
+        func cancel() {
+            let action = lock.withLock {
+                cancelled = true
+                let action = cancelAttempt
+                cancelAttempt = nil
+                return action
+            }
+            action?()
+        }
+    }
+
     private func fetchAuthenticatedWAPIAsync(
         path: String,
         operation: WAPIOperation,
         expectedHost: String? = nil,
+        cancellation: WAPIRequestCancellation? = nil,
         completion: @escaping @Sendable (_ data: Data?, _ didSucceed: Bool) -> Void
     ) {
-        guard let host = DoorayDeepLinkResolver.sanitizeDomain(deepLinkResolver.apiHost)?.lowercased(),
+        guard cancellation?.isCancelled != true,
+              let host = DoorayDeepLinkResolver.sanitizeDomain(deepLinkResolver.apiHost)?.lowercased(),
               expectedHost == nil || host == expectedHost else {
             completion(nil, false)
             return
@@ -1872,14 +1915,16 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             return
         }
 
-        performAuthenticatedWAPIRequestAsync(path: path, operation: operation, cookie: initialCookie, expectedHost: expectedHost) { [weak self] data, statusCode, didSucceed in
-            guard let self else {
+        performAuthenticatedWAPIRequestAsync(
+            path: path, operation: operation, cookie: initialCookie, expectedHost: expectedHost, cancellation: cancellation
+        ) { [weak self] data, statusCode, didSucceed in
+            guard let self, cancellation?.isCancelled != true else {
                 completion(nil, false)
                 return
             }
             if Self.authFailureStatusCodes.contains(statusCode) {
                 self.enrichQueue.async { [weak self] in
-                    guard let self else {
+                    guard let self, cancellation?.isCancelled != true else {
                         completion(nil, false)
                         return
                     }
@@ -1890,7 +1935,13 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                        let freshCookie = self.readSessionCookie(host: host, sig: currentSig),
                        freshCookie.value != initialCookie.value,
                        !self.isRejectedSignatureActive(host: host, sig: currentSig) {
-                        self.performAuthenticatedWAPIRequestAsync(path: path, operation: operation, cookie: freshCookie, expectedHost: expectedHost) { [weak self] retryData, retryCode, retrySucceed in
+                        self.performAuthenticatedWAPIRequestAsync(
+                            path: path, operation: operation, cookie: freshCookie, expectedHost: expectedHost, cancellation: cancellation
+                        ) { [weak self] retryData, retryCode, retrySucceed in
+                            guard cancellation?.isCancelled != true else {
+                                completion(nil, false)
+                                return
+                            }
                             if Self.authFailureStatusCodes.contains(retryCode) {
                                 self?.recordRejectedCookie(freshCookie)
                                 if case .threadDetail = operation {
@@ -1900,7 +1951,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                             completion(retryData, retrySucceed)
                         }
                     } else {
-                        self.recordRejectedCookie(initialCookie)
+                        if cancellation?.isCancelled != true {
+                            self.recordRejectedCookie(initialCookie)
+                        }
                         if case .threadDetail = operation {
                             self.logWAPIFailure(operation, reason: "authorizationRejected", statusCode: statusCode)
                         }
@@ -1918,10 +1971,11 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         operation: WAPIOperation,
         cookie: SessionCookie,
         expectedHost: String?,
+        cancellation: WAPIRequestCancellation?,
         completion: @escaping @Sendable (_ data: Data?, _ statusCode: Int, _ didSucceed: Bool) -> Void
     ) {
         let host = cookie.host
-        guard let url = URL(string: "https://\(host)\(path)") else {
+        guard cancellation?.isCancelled != true, let url = URL(string: "https://\(host)\(path)") else {
             completion(nil, 0, false)
             return
         }
@@ -1937,48 +1991,53 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         final class RequestState: @unchecked Sendable {
             let lock = NSLock()
             var finished = false
-            var task: URLSessionDataTask?
-            var timeoutToken: (any SchedulerToken)?
+            var watchdog: (any SchedulerToken)?
         }
 
         let state = RequestState()
-
         let recoveryAtStart = recoveryGeneration
-        let finishOnce: @Sendable (Data?, Int, Bool, Bool) -> Void = { [weak self] data, statusCode, didSucceed, offline in
+        let claimCompletion: @Sendable () -> Bool = {
             state.lock.lock()
-            if state.finished {
+            guard !state.finished else {
                 state.lock.unlock()
-                return
+                return false
             }
             state.finished = true
-            let token = state.timeoutToken
-            state.timeoutToken = nil
+            let watchdog = state.watchdog
+            state.watchdog = nil
             state.lock.unlock()
-            token?.cancel()
-            if offline, let self {
-                self.enrichQueue.async { [weak self] in
-                    // An older request can finish after successful socket reauthorization.
-                    guard let self, self.recoveryGeneration == recoveryAtStart else { return }
-                    self.detailOfflineUntil = self.clock.now().addingTimeInterval(60)
-                }
-            }
-            completion(data, statusCode, didSucceed)
+            cancellation?.clearAttempt()
+            watchdog?.cancel()
+            return true
         }
 
         let dataTask = session.dataTask(with: request) { [weak self] data, response, error in
+            guard claimCompletion() else { return }
+            guard cancellation?.isCancelled != true else {
+                completion(nil, 0, false)
+                return
+            }
             let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
             if let error {
                 let nsErr = error as NSError
                 if !(nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled) {
                     self?.logWAPIFailure(operation, reason: "transport", errorCode: nsErr.domain == NSURLErrorDomain ? nsErr.code : nil)
                 }
-                finishOnce(nil, statusCode, false, nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorNotConnectedToInternet)
+                if nsErr.domain == NSURLErrorDomain, nsErr.code == NSURLErrorNotConnectedToInternet, let self {
+                    self.enrichQueue.async { [weak self] in
+                        // An older request can finish after successful socket reauthorization.
+                        guard let self, self.recoveryGeneration == recoveryAtStart,
+                              cancellation?.isCancelled != true else { return }
+                        self.detailOfflineUntil = self.clock.now().addingTimeInterval(60)
+                    }
+                }
+                completion(nil, statusCode, false)
                 return
             }
             if let expectedHost {
                 guard let url = response?.url, url.host?.lowercased() == expectedHost,
                       url.scheme == "https", url.port == nil || url.port == 443 else {
-                    finishOnce(nil, 0, false, false)
+                    completion(nil, 0, false)
                     return
                 }
             }
@@ -1986,42 +2045,42 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 if !Self.authFailureStatusCodes.contains(statusCode) {
                     self?.logWAPIFailure(operation, reason: "httpStatus", statusCode: statusCode)
                 }
-                finishOnce(nil, statusCode, false, false)
+                completion(nil, statusCode, false)
                 return
             }
-            finishOnce(data, statusCode, true, false)
+            completion(data, statusCode, true)
         }
 
-        state.lock.lock()
-        state.task = dataTask
-        state.lock.unlock()
-
-        let timeoutToken = scheduler.scheduleOnce(after: 6.5) { [weak self] in
-            state.lock.lock()
-            if state.finished {
-                state.lock.unlock()
+        if let cancellation {
+            let cancel: @Sendable () -> Void = { [weak dataTask] in
+                guard claimCompletion() else { return }
+                dataTask?.cancel()
+                completion(nil, 0, false)
+            }
+            guard cancellation.install(cancel) else {
+                cancel()
                 return
             }
-            state.finished = true
-            let activeTask = state.task
-            state.timeoutToken = nil
-            state.lock.unlock()
-            activeTask?.cancel()
-            self?.logWAPIFailure(operation, reason: "timeout")
+        }
+
+        let watchdog = scheduler.scheduleOnce(after: 6.5) { [weak self, weak dataTask] in
+            guard claimCompletion() else { return }
+            dataTask?.cancel()
+            if cancellation?.isCancelled != true {
+                self?.logWAPIFailure(operation, reason: "timeout")
+            }
             completion(nil, 0, false)
         }
-
-        state.lock.lock()
-        let alreadyFinished = state.finished
-        if !alreadyFinished {
-            state.timeoutToken = timeoutToken
+        let started = state.lock.withLock {
+            guard !state.finished else { return false }
+            state.watchdog = watchdog
+            return true
         }
-        state.lock.unlock()
 
-        if alreadyFinished {
-            timeoutToken.cancel()
-        } else {
+        if started {
             dataTask.resume()
+        } else {
+            watchdog.cancel()
         }
     }
 
