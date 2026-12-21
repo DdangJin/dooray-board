@@ -4191,6 +4191,29 @@ struct BoardEngineTests {
         #expect(cardA?.highestPriority == .group)
     }
 
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
+    func replayedUnverifiedHistoryDoesNotTeachBotClassification(displayMode: DisplayMode) throws {
+        let resolver = StubDeepLinkResolver(apiHost: "beta.example")
+        let h = makeHarness(
+            settings: SettingsSnapshot(displayMode: displayMode, filterMode: .humanOnly),
+            deepLinkResolver: resolver
+        )
+        let body = "커스텀알람"
+        var historical = makeNotif(recId: 1, title: "Archived room", body: body, deliveredDate: h.clock.now())
+        historical.hasUnverifiedHistoricalOrigin = true
+        h.engine.replayNotification(id: historical.id, fallbackCandidates: [historical])
+
+        var fresh = makeNotif(recId: 2, title: "Current room", body: body,
+                              deliveredDate: h.clock.now().addingTimeInterval(1), channelId: "42")
+        fresh.tenantHost = resolver.apiHost
+        h.engine.show(fresh, bypassFilter: false)
+
+        let menu = h.engine.recentHistory(fallbackCandidates: [historical])
+        let liveRow = try #require(menu.first { $0.id == fresh.id })
+        #expect(liveRow.priority == .dm)
+        #expect(liveRow.isCurrentlyVisible)
+    }
+
     @Test func summaryAcknowledgmentIgnoresHeartPresentationSelectors() {
         #expect(CardSummaryPolicy.isTrivialAcknowledgment("❤"))
         #expect(CardSummaryPolicy.isTrivialAcknowledgment("❤\u{FE0E}"))

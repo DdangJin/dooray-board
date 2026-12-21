@@ -41,8 +41,7 @@ extension BoardEngine {
     }
 
     func canUseCurrentTitleMapping(for item: DoorayNotification) -> Bool {
-        guard let origin = item.tenantHost else { return true }
-        return origin == deepLinkResolver?.apiHost?.lowercased()
+        item.canUseTenantHost(item.tenantHost == nil ? nil : deepLinkResolver?.apiHost?.lowercased())
     }
 
     func lookupChannelIdForTitleLocked(_ title: String, settings: SettingsSnapshot) -> String? {
@@ -1383,7 +1382,7 @@ extension BoardEngine {
     }
 
     func recordChannelTypeObservationLocked(_ item: DoorayNotification) {
-        guard !item.isTest else { return }
+        guard !item.isTest, !item.hasUnverifiedHistoricalOrigin else { return }
         let normTitle = ChannelTitleMatcher.normalize(item.title)
         let key = LearnedRoomKey(tenantHost: item.tenantHost, channelId: item.channelId, normalizedTitle: normTitle)
 
@@ -1421,7 +1420,7 @@ extension BoardEngine {
         boardDirty: inout Bool,
         effects: inout [BoardEffect]
     ) {
-        guard !item.isTest,
+        guard !item.isTest, !item.hasUnverifiedHistoricalOrigin,
               item.sender == nil,
               NotificationClassifier.isStandaloneWebhookBroadcastCandidate(item.cleanBody) else {
             return
@@ -1564,7 +1563,7 @@ extension BoardEngine {
     }
 
     func applyLearnedNonDMClassificationLocked(_ item: DoorayNotification) -> DoorayNotification {
-        guard !item.isTest, item.priority == .dm else { return item }
+        guard !item.isTest, !item.hasUnverifiedHistoricalOrigin, item.priority == .dm else { return item }
         let key = LearnedRoomKey(tenantHost: item.tenantHost, channelId: item.channelId,
                                  normalizedTitle: ChannelTitleMatcher.normalize(item.title))
         guard isKnownNonDMLocked(key) else { return item }

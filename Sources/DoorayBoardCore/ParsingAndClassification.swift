@@ -768,7 +768,7 @@ public enum NotificationClassifier {
     }
 
     public static func shouldEnrich(_ notification: DoorayNotification) -> Bool {
-        guard !notification.isTest,
+        guard !notification.isTest, !notification.hasUnverifiedHistoricalOrigin,
               notification.attachment == nil,
               DeepLinkValidator.isStrictAsciiDigits(notification.channelId) else {
             return false

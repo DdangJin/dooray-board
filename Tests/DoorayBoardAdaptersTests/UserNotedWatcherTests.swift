@@ -893,6 +893,110 @@ struct UserNotedWatcherTests {
         }
     }
 
+    @Test("Startup history replays without borrowing the active tenant's destination",
+          arguments: [DisplayMode.dedicatedBoard, .banner])
+    func startupHistoryReplaysWithoutBorrowingActiveTenant(displayMode: DisplayMode) throws {
+        try withTempDirectory { dir in
+            let dbPath = dir.appendingPathComponent("db").path
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let title = "Shared room"
+            let body = "[사진] example.png"
+            let data = makeNotifPlist(title: title, subtitle: "", body: body)
+
+            // A's row remains in the local database after Messenger switches to B.
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, schemaSQL)
+                execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (1, 'com.dooray.messenger');")
+                insertTestRecord(db, recId: 1, appId: 1, deliveredDate: clock.now(), data: data)
+            }
+            let config = dir.appendingPathComponent("config.json")
+            try """
+            {"currentTenantId":"b","tenantDomains":[{"id":"a","domain":"alpha.dooray.com"},{"id":"b","domain":"beta.dooray.com"}]}
+            """.write(to: config, atomically: true, encoding: .utf8)
+            let resolver = DoorayDeepLinkResolver(configPath: config.path)
+            let settings = InMemorySettingsStore(initial: SettingsSnapshot(
+                displayMode: displayMode, cachedTitleToChannelId: [title: "42"], doorayMemberId: "700"
+            ))
+            let watcher = UserNotedWatcher(
+                dbDirPath: dir.path, clock: clock, scheduler: scheduler, callbackQueue: nil,
+                apiHostProvider: { resolver.apiHost }
+            )
+            let live = LockedArray<DoorayNotification>()
+            watcher.onEvent = { event in
+                if case .notifications(let batch) = event { live.append(contentsOf: batch) }
+            }
+            watcher.pollOnceForTesting()
+            #expect(live.isEmpty)
+            let historical = try #require(watcher.latestNotification)
+            let engine = BoardEngine(
+                clock: clock, calendar: SystemCalendar(), settingsStore: settings, scheduler: scheduler,
+                deepLinkResolver: resolver
+            )
+            // Both the menu activation and replay consume the watcher's real startup history.
+            let menu = engine.recentHistory(fallbackCandidates: watcher.recentNotifications)
+            #expect(menu.map(\.id) == [historical.id])
+            #expect(engine.activateNotification(notificationId: historical.id) == [.executeActivation(.activateMessenger)])
+            let replay = engine.replayNotification(id: historical.id, fallbackCandidates: watcher.recentNotifications)
+            #expect(!replay.contains {
+                if case .requestAttachmentEnrichment = $0 { return true }
+                return false
+            })
+            let visibleID: UUID
+            if displayMode == .banner {
+                #expect(replay.contains {
+                    if case .showBanner(let item) = $0 { return item.id == historical.id && item.channelId == nil }
+                    return false
+                })
+                visibleID = historical.id
+            } else {
+                visibleID = try #require(engine.snapshot.cards.first?.id)
+                #expect(engine.snapshot.isNotificationVisible(historical))
+            }
+            #expect(!engine.opensRoomOnActivation(cardId: visibleID))
+            let messengerActivation: BoardEffect = displayMode == .banner
+                ? .executeBannerActivation(.activateMessenger, notificationId: historical.id)
+                : .executeActivation(.activateMessenger)
+            #expect(engine.activateCard(cardId: visibleID).contains(messengerActivation))
+
+            // A matching authenticated copy in B is not evidence about the startup row.
+            var server = DoorayNotification(
+                recId: 0, title: title, subtitle: nil, body: body, deliveredDate: clock.now(),
+                isTest: false, channelId: "42", channelSeq: 9
+            )
+            server.tenantHost = resolver.apiHost
+            #expect(!historical.matchesDelivery(of: server))
+            let correlationEngine = BoardEngine(
+                clock: clock, calendar: SystemCalendar(), settingsStore: settings, scheduler: scheduler,
+                deepLinkResolver: resolver
+            )
+            let separate = correlationEngine.recentHistory(fallbackCandidates: watcher.recentNotifications + [server])
+            #expect(Set(separate.map(\.id)) == [historical.id, server.id])
+
+            // A later SQLite insertion still retains normal scoped delivery and routing.
+            clock.advance(by: 1)
+            withTempSQLiteDB(at: dbPath) { db in
+                insertTestRecord(db, recId: 2, appId: 1, deliveredDate: clock.now(), data: data)
+            }
+            watcher.pollOnceForTesting()
+            try #require(live.count == 1)
+            let fresh = try #require(live.elements.first)
+            #expect(fresh.tenantHost == "beta.dooray.com")
+            #expect(fresh.tenantDiscriminator != nil)
+            #expect(!historical.isSameBannerConversation(as: fresh))
+            #expect(engine.show(fresh, bypassFilter: false).contains {
+                if case .requestAttachmentEnrichment(let item, "42") = $0 { return item.id == fresh.id }
+                return false
+            })
+            let url = try #require(resolver.buildChannelURL(channelId: "42", memberId: "700"))
+            let freshActivation: BoardEffect = displayMode == .banner
+                ? .executeBannerActivation(.openDeepLink(url), notificationId: fresh.id)
+                : .executeActivation(.openDeepLink(url))
+            #expect(engine.activateNotification(notificationId: fresh.id).contains(freshActivation))
+            #expect(engine.activateNotification(notificationId: historical.id).contains(messengerActivation))
+        }
+    }
+
     @Test("Cold start seeds recentNotifications up to 20 newest-first without emitting and prepends new arrivals")
     func recentNotificationsSeedAndPrepend() throws {
         try withTempDirectory { dir in

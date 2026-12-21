@@ -280,6 +280,8 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public var channelSeq: Int64?
     // The host at ingestion, never looked up again when a read or replay is applied.
     package var tenantHost: String?
+    // A startup OS row cannot borrow room identity from the current Messenger tenant.
+    package var hasUnverifiedHistoricalOrigin = false
     // Stable adapter-provided scope for durable preferences; never displayed.
     package var tenantDiscriminator: String?
 
@@ -331,6 +333,10 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
 }
 
 extension DoorayNotification {
+    func canUseTenantHost(_ currentHost: String?) -> Bool {
+        !hasUnverifiedHistoricalOrigin && (tenantHost == nil || tenantHost == currentHost)
+    }
+
     mutating func confirmThread(_ identity: ThreadIdentity) -> MessageAnomaly? {
         let newlyConfirmed = thread == nil
         thread = identity
@@ -534,6 +540,9 @@ extension DoorayNotification {
         as other: DoorayNotification, otherChannelId: String? = nil, otherTitle: String? = nil
     ) -> Bool {
         guard isTest == other.isTest, tenantHost == other.tenantHost else { return false }
+        if hasUnverifiedHistoricalOrigin || other.hasUnverifiedHistoricalOrigin {
+            return hasSameLocalDelivery(as: other)
+        }
         if let channelId = conversationChannelId, let otherId = other.conversationChannelId ?? otherChannelId {
             return channelId == otherId
         }
@@ -560,7 +569,8 @@ extension DoorayNotification {
     private func deliveryIdentity(as other: DoorayNotification) -> Bool? {
         guard isTest == other.isTest else { return false }
         if hasSameLocalDelivery(as: other) { return true }
-        guard tenantHost == other.tenantHost else { return false }
+        guard !hasUnverifiedHistoricalOrigin, !other.hasUnverifiedHistoricalOrigin,
+              tenantHost == other.tenantHost else { return false }
         let isOS = recId > 0
         let otherIsOS = other.recId > 0
         guard !isTest, !isOS || !otherIsOS else { return false }
@@ -605,7 +615,8 @@ extension DoorayNotification {
         if identity == true { return .match }
         if identity == false {
             // Only compare conflicting OS metadata for diagnosis, never to override an ID conflict.
-            guard diagnose, tenantHost == other.tenantHost, recId == 0, other.recId > 0, !isTest, !other.isTest,
+            guard diagnose, !hasUnverifiedHistoricalOrigin, !other.hasUnverifiedHistoricalOrigin,
+                  tenantHost == other.tenantHost, recId == 0, other.recId > 0, !isTest, !other.isTest,
                   other.channelSeq != nil || other.channelLogId != nil else { return .unrelated }
             if let channel = conversationChannelId, let candidate = other.conversationChannelId,
                channel != candidate { return .unrelated }

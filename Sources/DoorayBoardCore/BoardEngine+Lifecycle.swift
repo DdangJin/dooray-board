@@ -73,6 +73,7 @@ extension BoardEngine {
         var channelId: String?
         let mappingHost = deepLinkResolver?.apiHost?.lowercased()
         let originHost: String?
+        let mayNavigate: Bool
         let cardTitle: String
         let thread: ThreadIdentity?
         let channelSeq: Int64?
@@ -86,7 +87,7 @@ extension BoardEngine {
             cardTitle = _snapshot.cards[cardIdx].title
             let anchor = _snapshot.cards[cardIdx].conversationAnchor
             originHost = anchor?.tenantHost
-            let mayNavigate = originHost == nil || originHost == mappingHost
+            mayNavigate = anchor?.canUseTenantHost(mappingHost) ?? false
             if mayNavigate, let id = _snapshot.cards[cardIdx].channelId, let anchor {
                 channelId = validatedActivationChannelId(id, for: anchor)
             }
@@ -113,7 +114,8 @@ extension BoardEngine {
             channelSeq = banner.channelSeq
             cardTitle = banner.title
             originHost = banner.tenantHost
-            if originHost == nil || originHost == mappingHost {
+            mayNavigate = banner.canUseTenantHost(mappingHost)
+            if mayNavigate {
                 if let id = banner.channelId {
                     channelId = validatedActivationChannelId(id, for: banner)
                 } else if !banner.isTest {
@@ -126,7 +128,7 @@ extension BoardEngine {
         }
 
         var navChannelId = channelId
-        if originHost == nil || originHost == mappingHost, navChannelId == nil, let parentTitle = thread?.parentRoom {
+        if mayNavigate, navChannelId == nil, let parentTitle = thread?.parentRoom {
             navChannelId = lookupChannelIdForTitleLocked(parentTitle, settings: settings)
             if navChannelId == nil {
                 let strippedParent = ChannelTitleMatcher.strippingMultiTenantPrefix(parentTitle)
@@ -141,7 +143,7 @@ extension BoardEngine {
             directChannelId: channelId,
             threadId: thread?.channelId,
             channelSeq: channelSeq,
-            memberId: activationMemberIDLocked(settings: settings),
+            memberId: mayNavigate ? activationMemberIDLocked(settings: settings) : nil,
             settings: settings,
             mappingHost: mappingHost,
             originHost: originHost,
@@ -248,7 +250,7 @@ extension BoardEngine {
                 return nil
             }
             let mappingHost = deepLinkResolver?.apiHost?.lowercased()
-            let mayNavigate = recent.tenantHost == nil || recent.tenantHost == mappingHost
+            let mayNavigate = recent.canUseTenantHost(mappingHost)
             var directChannelId = mayNavigate ? recent.channelId.flatMap { validatedActivationChannelId($0, for: recent) } : nil
             if mayNavigate, recent.channelId == nil,
                !recent.isTest,
@@ -271,7 +273,7 @@ extension BoardEngine {
                 directChannelId: directChannelId,
                 threadId: recent.thread?.channelId,
                 channelSeq: recent.channelSeq,
-                memberId: activationMemberIDLocked(settings: settings),
+                memberId: mayNavigate ? activationMemberIDLocked(settings: settings) : nil,
                 settings: settings,
                 mappingHost: mappingHost,
                 originHost: recent.tenantHost,

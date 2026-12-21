@@ -814,7 +814,8 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             }
         }
 
-        let tenantHost = apiHostProvider?()?.lowercased()
+        // Startup history belongs to the OS database, not necessarily today's Messenger account.
+        let tenantHost = seedLimit == nil ? apiHostProvider?()?.lowercased() : nil
         var tenantDiscriminator: String?
         currentBatchMentionRule = usesCustomFactory ? nil : (settingsStore?.load().mentionRule ?? MentionRule())
         defer { currentBatchMentionRule = nil }
@@ -843,6 +844,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
                         tenantDiscriminator = tenantHost.map(DoorayDeepLinkResolver.tenantDiscriminator(for:))
                     }
                     item.osDatabaseEpoch = osDatabaseEpoch
+                    item.hasUnverifiedHistoricalOrigin = seedLimit != nil
                     item.tenantHost = tenantHost
                     item.tenantDiscriminator = tenantDiscriminator
                     results.append(item)
