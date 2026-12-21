@@ -236,6 +236,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private let cookieDBPath: String
     private let deepLinkResolver: any DeepLinkResolverPort
     private let clock: any ClockPort
+    private let logCacheUptime: @Sendable () -> TimeInterval
     private let scheduler: any SchedulerPort
     private let logger: (any LoggerPort)?
     private var envelopeAnomalies = AnomalyCounter()
@@ -367,7 +368,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let channelId: String
         let data: Data
         let limit: Int
-        let expiresAt: Date
+        let expiryUptime: TimeInterval
     }
     private var channelLogsCache: [CachedLogs] = []
     private var cachedLogBytes = 0
@@ -460,6 +461,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         deepLinkResolver: any DeepLinkResolverPort = DoorayDeepLinkResolver(),
         session: URLSession? = nil,
         clock: any ClockPort = SystemClock(),
+        logCacheUptime: @escaping @Sendable () -> TimeInterval = {
+            Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+        },
         scheduler: (any SchedulerPort)? = nil,
         logger: (any LoggerPort)? = nil,
         callbackQueue: DispatchQueue? = .main,
@@ -469,6 +473,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         self.cookieDBPath = cookieDBPath
         self.deepLinkResolver = deepLinkResolver
         self.clock = clock
+        self.logCacheUptime = logCacheUptime
         self.logger = logger
         self.callbackQueue = callbackQueue
         self.mentionNormalizer = mentionNormalizer
@@ -2020,7 +2025,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
     private func cachedLogs(channelId: String, limit: Int) -> (logs: [[String: Any]], hasPrev: Bool)? {
         guard let entry = channelLogsCache.last(where: { $0.channelId == channelId }),
-              entry.limit >= limit, entry.expiresAt > clock.now() else { return nil }
+              entry.limit >= limit, entry.expiryUptime > logCacheUptime() else { return nil }
         guard let page = Self.decodeLogsPayload(from: entry.data) else { return nil }
         guard limit > 0, page.logs.count > limit else { return page }
         return (Array(page.logs.suffix(limit)), true)
@@ -2032,26 +2037,27 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             cachedLogBytes -= channelLogsCache.remove(at: index).data.count
         }
         guard data.count <= budget else { return }
-        let now = clock.now()
+        // Use uptime like the short scheduler deadline, not the adjustable wall clock.
+        let now = logCacheUptime()
         while let oldest = channelLogsCache.first,
-              oldest.expiresAt <= now || channelLogsCache.count >= 40 || cachedLogBytes + data.count > budget {
+              oldest.expiryUptime <= now || channelLogsCache.count >= 40 || cachedLogBytes + data.count > budget {
             cachedLogBytes -= channelLogsCache.removeFirst().data.count
         }
         channelLogsCache.append(CachedLogs(channelId: channelId, data: data, limit: limit,
-                                          expiresAt: now.addingTimeInterval(channelLogsCacheTTL)))
+                                          expiryUptime: now + channelLogsCacheTTL))
         cachedLogBytes += data.count
         scheduleLogExpiry(now: now)
     }
 
-    private func scheduleLogExpiry(now: Date) {
+    private func scheduleLogExpiry(now: TimeInterval) {
         guard logExpiryToken == nil, let first = channelLogsCache.first else { return }
         let generation = purgeGeneration
-        logExpiryToken = scheduler.scheduleOnce(after: first.expiresAt.timeIntervalSince(now)) { [weak self] in
+        logExpiryToken = scheduler.scheduleOnce(after: first.expiryUptime - now) { [weak self] in
             self?.enrichQueue.async { [weak self] in
                 guard let self, self.purgeGeneration == generation else { return }
                 self.logExpiryToken = nil
-                let now = self.clock.now()
-                while let first = self.channelLogsCache.first, first.expiresAt <= now {
+                let now = self.logCacheUptime()
+                while let first = self.channelLogsCache.first, first.expiryUptime <= now {
                     self.cachedLogBytes -= self.channelLogsCache.removeFirst().data.count
                 }
                 self.scheduleLogExpiry(now: now)

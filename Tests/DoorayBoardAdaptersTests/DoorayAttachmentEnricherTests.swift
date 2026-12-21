@@ -645,7 +645,8 @@ struct DoorayAttachmentEnricherTests {
             }
             let enricher = DoorayAttachmentEnricher(
                 cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host),
-                session: session, clock: clock, scheduler: scheduler, callbackQueue: nil
+                session: session, clock: clock, logCacheUptime: { clock.now().timeIntervalSinceReferenceDate },
+                scheduler: scheduler, callbackQueue: nil
             )
 
             func delivery(_ recId: Int64, at offset: TimeInterval) -> DoorayNotification {
@@ -1789,7 +1790,8 @@ struct DoorayAttachmentEnricherTests {
             let clock = FakeClock()
             let enricher = DoorayAttachmentEnricher(
                 cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host),
-                session: session, clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+                session: session, clock: clock, logCacheUptime: { clock.now().timeIntervalSinceReferenceDate },
+                scheduler: FakeScheduler(clock: clock), callbackQueue: nil
             )
             func fetch(_ limit: Int, bypass: Bool) async -> DoorayChannelLogsPage? {
                 await withCheckedContinuation { continuation in
@@ -1845,7 +1847,8 @@ struct DoorayAttachmentEnricherTests {
             func makeEnricher() -> DoorayAttachmentEnricher {
                 DoorayAttachmentEnricher(
                     cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host),
-                    session: session, clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+                    session: session, clock: clock, logCacheUptime: { clock.now().timeIntervalSinceReferenceDate },
+                    scheduler: FakeScheduler(clock: clock), callbackQueue: nil
                 )
             }
             let warm = makeEnricher()
@@ -1876,6 +1879,84 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
+    private enum ChannelLogReuse: CaseIterable {
+        case freshEnrichment, expiredEnrichment, expiredNonForcedFetch
+    }
+
+    @Test("Log pages remain reusable only until their elapsed deadline",
+          arguments: ChannelLogReuse.allCases)
+    private func channelLogFreshness(reuse: ChannelLogReuse) async throws {
+        try await withTempDirectoryAsync { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('.dooray.com', 'SESSION', 'fixture', 100, 100);")
+            }
+            let host = "bot-log-freshness-\(UUID().uuidString.lowercased()).dooray.com"
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            let date = Date(timeIntervalSince1970: 1_800_000_000)
+            let clock = FakeClock(initialDate: date)
+            // Short dispatch deadlines advance independently of the wall clock.
+            let elapsed = FakeClock(initialDate: date)
+            let scheduler = FakeScheduler(clock: elapsed)
+            let requests = LockedBox(0)
+            StubURLProtocol.register(host: host) { request in
+                let count = requests.withLock { $0 += 1; return $0 }
+                let title = count == 1 ? "Original status" : "Corrected status"
+                let payload = #"{"result":{"content":{"logs":[{"id":"42","seq":1,"sentAt":1800000000000,"text":"Deployment status","attachments":[{"title":"\#(title)"}]}]}}}"#
+                return (
+                    HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                    Data(payload.utf8)
+                )
+            }
+            defer { session.invalidateAndCancel(); StubURLProtocol.unregister(host: host) }
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host),
+                session: session, clock: clock, logCacheUptime: { elapsed.now().timeIntervalSinceReferenceDate },
+                scheduler: scheduler, callbackQueue: nil
+            )
+            let warm: DoorayChannelLogsPage? = await withCheckedContinuation { continuation in
+                enricher.fetchRecentChannelLogs(channelId: "42", bypassLogCache: true) {
+                    continuation.resume(returning: $0)
+                }
+            }
+            try #require(warm?.entries.first?.attachment?.title == "Original status")
+
+            if reuse != .freshEnrichment { clock.advance(by: -60) }
+            if reuse == .expiredNonForcedFetch {
+                // Queue work may arrive before the expiry callback; lookup still checks the deadline.
+                elapsed.advance(by: 3)
+                let fetched: DoorayChannelLogsPage? = await withCheckedContinuation { continuation in
+                    enricher.fetchRecentChannelLogs(channelId: "42", bypassLogCache: false) {
+                        continuation.resume(returning: $0)
+                    }
+                }
+                #expect(fetched?.entries.first?.attachment?.title == "Corrected status")
+                #expect(requests.value == 2)
+                return
+            }
+            if reuse == .expiredEnrichment {
+                scheduler.advance(by: 3)
+                #expect(enricher.cachedLogCountForTesting == 0)
+            }
+
+            let notification = DoorayNotification(
+                recId: 1, title: "Deploy", subtitle: nil, body: "Deployment status",
+                cleanBody: "Deployment status", priority: .bot, deliveredDate: date,
+                isTest: false, channelId: "42"
+            )
+            let title: String? = await withCheckedContinuation { continuation in
+                enricher.enrich(notification: notification, channelId: "42") { _, attachment in
+                    continuation.resume(returning: attachment?.title)
+                }
+            }
+            #expect(title == (reuse == .freshEnrichment ? "Original status" : "Corrected status"))
+            #expect(requests.value == (reuse == .freshEnrichment ? 1 : 2))
+        }
+    }
+
     @Test("Channel logs expire while idle, cap retained bytes, and still deliver oversized pages")
     func boundedChannelLogs() async throws {
         try await withTempDirectoryAsync { dir in
@@ -1903,7 +1984,8 @@ struct DoorayAttachmentEnricherTests {
             defer { session.invalidateAndCancel(); StubURLProtocol.unregister(host: host) }
             let enricher = DoorayAttachmentEnricher(
                 cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host),
-                session: session, clock: clock, scheduler: scheduler, callbackQueue: nil
+                session: session, clock: clock, logCacheUptime: { clock.now().timeIntervalSinceReferenceDate },
+                scheduler: scheduler, callbackQueue: nil
             )
             func fetch(_ id: String, limit: Int = 5) async -> DoorayChannelLogsPage? {
                 await withCheckedContinuation { continuation in
@@ -2872,7 +2954,8 @@ struct DoorayAttachmentEnricherTests {
             let clock = FakeClock()
             let enricher = DoorayAttachmentEnricher(
                 cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host), session: session,
-                clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+                clock: clock, logCacheUptime: { clock.now().timeIntervalSinceReferenceDate },
+                scheduler: FakeScheduler(clock: clock), callbackQueue: nil
             )
             func member() async -> String? {
                 await withCheckedContinuation { continuation in
