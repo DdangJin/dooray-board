@@ -29,6 +29,58 @@ final class BannerPanelRegionTests: XCTestCase {
         NSApplication.shared.setActivationPolicy(.prohibited)
     }
 
+    func testAttachmentPressSurvivesAccessibilityRepaint() throws {
+        final class Appearance {
+            var increaseContrast = false
+        }
+        let appearance = Appearance()
+        let area = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let display = DisplayDescriptor(displayId: 1, name: "Test", frame: area, visibleFrame: area, isPrimary: true)
+        let settings = SettingsSnapshot(displayMode: .banner, toastDuration: 0)
+        let overlay = OverlayCoordinator(
+            displaysProvider: { [display] }, settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true, increaseContrast: appearance.increaseContrast) }
+        )
+        defer { overlay.stop() }
+
+        var links: [URL] = []
+        overlay.onActivationAction = { action in
+            guard case .openExternalURL(let url) = action else { return false }
+            links.append(url)
+            return true
+        }
+        let link = try XCTUnwrap(URL(string: "https://example.com/attachment"))
+        overlay.apply([.showBanner(DoorayNotification(
+            recId: 1, title: "Example room", subtitle: nil, body: "A message with a link.",
+            deliveredDate: Date(timeIntervalSince1970: 1), isTest: false, channelId: "region-test",
+            attachment: NotificationAttachment(title: "Example attachment", text: nil,
+                                               titleLink: link.absoluteString, colorHex: nil)
+        ))])
+        let panel = try XCTUnwrap(overlay.activeBannerPanelsForTesting.first)
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertFalse(panel.isExpanded)
+        let root = try XCTUnwrap(panel.contentView)
+        root.layoutSubtreeIfNeeded()
+        let card = try XCTUnwrap(firstView(BannerCardView.self, in: root))
+        let attachment = try XCTUnwrap(card.attachmentBoxes.first)
+        let point = rect(of: attachment, in: card).center
+
+        for releaseInside in [false, true] {
+            let pressed = try XCTUnwrap(hit(at: point, through: root, card: card))
+            XCTAssertTrue(pressed === attachment || pressed.isDescendant(of: attachment))
+            try pressed.mouseDown(with: mouse(.leftMouseDown, at: point, card: card))
+
+            appearance.increaseContrast.toggle()
+            overlay.refreshAppearance()
+            root.layoutSubtreeIfNeeded()
+            let release = releaseInside ? point : NSPoint(x: card.bounds.minX + 1, y: point.y)
+            let releaseTarget = try XCTUnwrap(hit(at: release, through: root, card: card))
+            XCTAssertEqual(releaseTarget === attachment || releaseTarget.isDescendant(of: attachment), releaseInside)
+            try pressed.mouseUp(with: mouse(.leftMouseUp, at: release, card: card))
+            XCTAssertEqual(links, releaseInside ? [link] : [])
+        }
+    }
+
     func testInterruptedAttachmentPressCannotOpenReplacementLink() throws {
         let (panel, root, card, _) = try makePanel(scale: 100, withSummary: false, media: .none)
         defer { panel.close() }

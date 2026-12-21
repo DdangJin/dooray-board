@@ -116,6 +116,22 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var persistentAttBar: NSView?
     private var persistentAttTitleLabel: NSTextField?
     private var persistentAttTextLabel: NSTextField?
+    private var collapsedAttachmentURL: URL? {
+        didSet {
+            // Rebinding cancels a press. Keep the binding while a repaint preserves its URL.
+            guard oldValue != collapsedAttachmentURL, let box = persistentAttBox else { return }
+            guard let url = collapsedAttachmentURL else {
+                box.onTap = nil
+                box.toolTip = nil
+                return
+            }
+            box.toolTip = "클릭하여 브라우저에서 열기: \(url.absoluteString)"
+            box.onTap = { [weak self] in
+                guard let self, !self.isClosing else { return }
+                self.onOpenAttachmentLinkRequested?(self, url)
+            }
+        }
+    }
     private var progressTrackView: BannerProgressTrackView?
     private var progressFillView: NSView?
     private var hasDismissLifetime = false
@@ -271,7 +287,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         cancelTimer()
         persistentContentHost?.layer?.removeAllAnimations()
         persistentMediaPreview?.animates = false
-        persistentAttBox?.onTap = nil
+        collapsedAttachmentURL = nil
         for view in persistentHeaderRow?.arrangedSubviews ?? [] where view !== button && view !== persistentTitleLabel {
             view.isHidden = true
         }
@@ -898,6 +914,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             isNativeGlass = persistentSurfaceIsNativeGlass
         } else {
             contentRebuildCountForTesting += 1
+            collapsedAttachmentURL = nil
             persistentSurfaceContainer?.removeFromSuperview()
             let surface = GlassSurfaceFactory.makeSurface(
                 frame: rootRect,
@@ -1450,21 +1467,13 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 if linkURL != nil { attParts.append("링크 열기") }
                 attBox.accessibilitySummary = attParts.isEmpty ? nil : attParts.joined(separator: ", ")
 
-                if let linkURL {
-                    attBox.toolTip = "클릭하여 브라우저에서 열기: \(linkURL.absoluteString)"
-                    attBox.onTap = { [weak self] in
-                        guard let self, !self.isClosing else { return }
-                        self.onOpenAttachmentLinkRequested?(self, linkURL)
-                    }
+                collapsedAttachmentURL = linkURL
+                if linkURL != nil {
                     cardView.attachmentBoxes.append(attBox)
-                } else {
-                    attBox.toolTip = nil
-                    attBox.onTap = nil
                 }
             } else {
                 attBox.isHidden = true
-                attBox.onTap = nil
-                attBox.toolTip = nil
+                collapsedAttachmentURL = nil
                 attBox.accessibilitySummary = nil
             }
         }
