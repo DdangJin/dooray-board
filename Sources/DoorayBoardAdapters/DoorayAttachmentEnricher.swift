@@ -383,7 +383,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private let tenantLock = NSLock()
     private var observedTenant = Tenant()
     private var observedSession: (signature: CookieFileSignature, value: String?)?
-    private var authenticatedMember: (host: String, id: String)?
+    private var authenticatedMember: (owner: Tenant, discriminator: String)?
     private var accountGeneration: UInt64 = 0
     private var tenant = Tenant() // Last generation applied to state on enrichQueue.
     private struct EnrichmentKey: Hashable {
@@ -398,6 +398,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let notification: DoorayNotification
         let channelId: String
         let canRetryWithFreshSession: Bool
+        let requiredAccount: String?
         var callbacks: [@Sendable (UUID, NotificationAttachment?) -> Void]
         var retry: (serial: UInt64, token: any SchedulerToken)?
     }
@@ -570,17 +571,19 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
     private func startEnrichment(
         notification: DoorayNotification, key: EnrichmentKey, tenant: Tenant,
-        callbacks: [@Sendable (UUID, NotificationAttachment?) -> Void], canRetryWithFreshSession: Bool
+        callbacks: [@Sendable (UUID, NotificationAttachment?) -> Void], canRetryWithFreshSession: Bool,
+        requiredAccount: String? = nil
     ) {
         let generation = purgeGeneration
         enrichmentFlights[key] = EnrichmentFlight(
             generation: generation, notification: notification, channelId: key.channelId,
-            canRetryWithFreshSession: canRetryWithFreshSession, callbacks: callbacks
+            canRetryWithFreshSession: canRetryWithFreshSession, requiredAccount: requiredAccount, callbacks: callbacks
         )
         // Join an ongoing fetch so its earlier deliveries match first. Only an exact
         // text match is strong enough to claim a row without looking for fresher logs.
         let request = ChannelLogsRequest(channelId: key.channelId, limit: Self.enrichmentLogLimit, generation: generation)
         if notification.mediaKind == nil, inFlightByChannel[request] == nil,
+           hasConfirmedAccount(requiredAccount, for: tenant),
            let cached = cachedLogs(channelId: key.channelId, limit: 0),
            let attachment = matchEnrichmentAttachmentLocked(
                in: cached.logs, for: notification, channelId: key.channelId, scope: .cached
@@ -622,13 +625,14 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                                 self.finishEnrichment(key, generation: generation, attachment: nil)
                                 return
                             }
+                            let isVerified = self.hasConfirmedAccount(requiredAccount, for: tenant)
                             if isPhoto {
-                                self.finishPhoto(path, for: key.notificationId, succeeded: preview != nil)
+                                self.finishPhoto(path, for: key.notificationId, succeeded: isVerified && preview != nil)
                             }
-                            let attachment = preview.map {
+                            let attachment = (isVerified ? preview : nil).map {
                                 NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: $0)
                             }
-                            self.finishEnrichment(key, generation: generation, attachment: attachment, markAttempted: true)
+                            self.finishEnrichment(key, generation: generation, attachment: attachment, markAttempted: isVerified)
                         }
                     }
                 }
@@ -645,7 +649,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 let token = self.scheduler.scheduleOnce(after: 1.0) { [weak self] in
                     self?.enrichQueue.async { [weak self] in
                         guard let self, self.enrichmentFlights[key]?.retry?.serial == serial else { return }
-                        guard self.currentTenant() == tenant, self.purgeGeneration == generation else {
+                        guard self.currentTenant() == tenant, self.purgeGeneration == generation,
+                              self.hasConfirmedAccount(requiredAccount, for: tenant) else {
                             self.finishEnrichment(key, generation: generation, attachment: nil)
                             return
                         }
@@ -722,7 +727,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let isCurrent = purgeGeneration == generation
         if isCurrent && markAttempted { markAttemptedLocked(key) }
         for callback in flight.callbacks {
-            deliverTenantResult(isCurrent ? attachment : nil, fallback: nil, tenant: tenant) {
+            deliverTenantResult(isCurrent ? attachment : nil, fallback: nil, tenant: tenant, requiredAccount: flight.requiredAccount) {
                 callback(key.notificationId, $0)
             }
         }
@@ -894,14 +899,20 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     }
 
     private func deliverTenantResult<Result: Sendable>(
-        _ result: Result, fallback: Result, tenant: Tenant, completion: @escaping @Sendable (Result) -> Void
+        _ result: Result, fallback: Result, tenant: Tenant, requiredAccount: String? = nil,
+        completion: @escaping @Sendable (Result) -> Void
     ) {
         if let callbackQueue {
             callbackQueue.async { [weak self] in
-                completion(self?.observeTenant() == tenant ? result : fallback)
+                guard let self, self.observeTenant() == tenant,
+                      self.hasConfirmedAccount(requiredAccount, for: tenant) else {
+                    completion(fallback)
+                    return
+                }
+                completion(result)
             }
         } else {
-            completion(observeTenant() == tenant ? result : fallback)
+            completion(observeTenant() == tenant && hasConfirmedAccount(requiredAccount, for: tenant) ? result : fallback)
         }
     }
 
@@ -2099,12 +2110,15 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             enrichmentFlights.removeValue(forKey: key)
             return (key, flight)
         }
+        // A known original member requires the replacement session's own
+        // profile observation. Rotation alone proves neither a switch nor continuity.
+        let requiredAccount = confirmedAccount(for: tenant)
         let current = currentTenant()
         for (key, flight) in retry {
             if replacement == current {
                 startEnrichment(
                     notification: flight.notification, key: key, tenant: replacement,
-                    callbacks: flight.callbacks, canRetryWithFreshSession: false
+                    callbacks: flight.callbacks, canRetryWithFreshSession: false, requiredAccount: requiredAccount
                 )
             } else {
                 for callback in flight.callbacks {

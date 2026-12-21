@@ -20,8 +20,16 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
 
     // Local preferences need a stable scope, not the raw tenant domain.
     package static func tenantDiscriminator(for host: String) -> String {
+        scopeDiscriminator(host)
+    }
+
+    static func accountDiscriminator(host: String, memberId: String) -> String {
+        scopeDiscriminator("account:\(host):\(memberId)")
+    }
+
+    private static func scopeDiscriminator(_ value: String) -> String {
         var hasher = SHA256()
-        hasher.update(data: Data(host.utf8))
+        hasher.update(data: Data(value.utf8))
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 

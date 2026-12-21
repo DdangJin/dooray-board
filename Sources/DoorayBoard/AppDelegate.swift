@@ -86,7 +86,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             settingsStore: settingsStore,
             logger: logger,
             apiHostProvider: { deepLinkResolver.apiHost },
-            accountGenerationProvider: { attachmentEnricher.observedAccountGeneration }
+            accountGenerationProvider: { attachmentEnricher.observedAccountGeneration },
+            accountDiscriminatorProvider: { attachmentEnricher.observedAccountDiscriminator(forHost: $0) }
         )
         let threadReplyWatcher = DoorayThreadReplyWatcher(
             logsFetcher: attachmentEnricher,

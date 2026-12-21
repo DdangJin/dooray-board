@@ -1954,8 +1954,8 @@ struct DoorayAttachmentEnricherTests {
 
             func send(_ body: String) { send(Data(body.utf8)) }
 
-            func send(_ data: Data) {
-                let response = HTTPURLResponse(url: transport.request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            func send(_ data: Data, status: Int = 200) {
+                let response = HTTPURLResponse(url: transport.request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
                 transport.client?.urlProtocol(transport, didReceive: response, cacheStoragePolicy: .notAllowed)
                 transport.client?.urlProtocol(transport, didLoad: data)
                 transport.client?.urlProtocolDidFinishLoading(transport)
@@ -1972,17 +1972,20 @@ struct DoorayAttachmentEnricherTests {
         static let saturatedTenantHost = "saturated-detail-tenant.example.invalid"
         static let sameHostDetails = "held-account-detail.example.invalid"
         static let sameHostLogsAndNames = "held-account-logs-names.example.invalid"
+        static let sameHostAttachmentRetry = "held-profile-attachment.example.invalid"
         static let enrichment = AsyncStream<Response>.makeStream()
         static let offline = AsyncStream<Response>.makeStream()
         static let formerTenant = AsyncStream<Response>.makeStream()
         static let saturated = AsyncStream<Response>.makeStream()
         static let sameAccountHost = AsyncStream<Response>.makeStream()
         static let sameAccountLogsAndNames = AsyncStream<Response>.makeStream()
+        static let accountAttachment = AsyncStream<Response>.makeStream()
 
         override class func canInit(with request: URLRequest) -> Bool {
             request.url?.host == enrichmentHost || request.url?.host == formerTenantHost
                 || request.url?.host == saturatedTenantHost || request.url?.host == sameHostDetails
                 || request.url?.host == sameHostLogsAndNames
+                || (request.url?.host == sameHostAttachmentRetry && request.url?.lastPathComponent == "logs")
                 || (request.url?.host == offlineHost && request.url?.lastPathComponent == "30")
         }
 
@@ -1996,6 +1999,7 @@ struct DoorayAttachmentEnricherTests {
             case Self.saturatedTenantHost: Self.saturated.continuation.yield(response)
             case Self.sameHostDetails: Self.sameAccountHost.continuation.yield(response)
             case Self.sameHostLogsAndNames: Self.sameAccountLogsAndNames.continuation.yield(response)
+            case Self.sameHostAttachmentRetry: Self.accountAttachment.continuation.yield(response)
             default: Self.offline.continuation.yield(response)
             }
         }
@@ -3194,6 +3198,180 @@ struct DoorayAttachmentEnricherTests {
             let current = notification(2, host: path == .coldTextlessFallback ? nil : resolver.apiHost)
             #expect(await title(for: current) == "Current attachment")
             #expect(requests.elements == [formerHost, currentHost])
+        }
+    }
+
+    private func writeProfileSessionFixture(_ file: URL, host: String, fixture: String) {
+        withTempSQLiteDB(at: file.path) { db in
+            execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+            execSQLite(db, "INSERT INTO cookies VALUES ('\(host)', 'SESSION', '\(fixture)', 100, 100);")
+        }
+    }
+
+    private static func profileFixture(_ request: URLRequest, member: String) throws -> (HTTPURLResponse, Data) {
+        let url = try #require(request.url)
+        let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+        let wire = ["id": member, "websocketUrl": "/socket", "accessToken": UUID().uuidString]
+        return (response, try JSONSerialization.data(withJSONObject: ["result": ["content": wire]]))
+    }
+
+    @Test("An attachment retry cannot follow a confirmed account transition", .timeLimit(.minutes(1)))
+    func attachmentRetryDuringConfirmedProfileChange() async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = DeferredWAPIResponse.sameHostAttachmentRetry
+            let db = dir.appendingPathComponent("Cookies")
+            let replacement = dir.appendingPathComponent("Replacement")
+            // One stream, consumed in order; every transport completion is explicitly released.
+            var requests = DeferredWAPIResponse.accountAttachment.stream.makeAsyncIterator()
+            let profile = LockedBox("910")
+            StubURLProtocol.register(host: host) { try Self.profileFixture($0, member: profile.value) }
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [DeferredWAPIResponse.self, StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            defer {
+                StubURLProtocol.unregister(host: host)
+                session.invalidateAndCancel()
+            }
+            writeProfileSessionFixture(db, host: host, fixture: "fixture-first")
+            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: db.path, deepLinkResolver: StubDeepLinkResolver(apiHost: host), session: session,
+                clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+            )
+            try #require(await enricher.authorizeThreadSocket()?.memberId == "910")
+
+            for (recId, member) in [(1, "910"), (2, nil), (3, "920")] as [(Int, String?)] {
+                writeProfileSessionFixture(replacement, host: host, fixture: "fixture-\(recId)")
+                var notification = DoorayNotification(
+                    recId: Int64(recId), title: "Build", subtitle: nil, body: "Build complete",
+                    cleanBody: "Build complete", priority: .bot, deliveredDate: clock.now(),
+                    isTest: false, channelId: "903", channelLogId: "\(recId)", channelSeq: Int64(recId)
+                )
+                notification.tenantHost = host
+                let (results, result) = AsyncStream<String?>.makeStream()
+                let completionCount = LockedBox(0)
+                enricher.enrich(notification: notification, channelId: "903") { _, attachment in
+                    completionCount.withLock { $0 += 1 }
+                    result.yield(attachment?.title)
+                    result.finish()
+                }
+                let rejected = try #require(await requests.next())
+                try FileManager.default.removeItem(at: db)
+                try FileManager.default.moveItem(at: replacement, to: db)
+                rejected.send(Data(), status: 401)
+                let retry = try #require(await requests.next())
+                if let member {
+                    profile.value = member
+                    try #require(await enricher.authorizeThreadSocket()?.memberId == member)
+                }
+                retry.send("""
+                {"result":{"content":{"logs":[{"id":"\(recId)","seq":\(recId),"sentAt":1800000000000,
+                "text":"Build complete","attachments":[{"title":"Attachment for confirmed profile"}]}]}}}
+                """)
+                var delivered = results.makeAsyncIterator()
+                let completion = try #require(await delivered.next())
+                #expect(completion == (member == "910" ? "Attachment for confirmed profile" : nil))
+                #expect(await delivered.next() == nil)
+                if member == nil {
+                    // A late confirmation must not deliver a second result.
+                    try #require(await enricher.authorizeThreadSocket()?.memberId == "910")
+                }
+                #expect(completionCount.value == 1)
+            }
+        }
+    }
+
+    @Test("A persisted room route requires the same confirmed profile after restart",
+          .timeLimit(.minutes(1)), arguments: [false, true])
+    func roomRouteAfterConfirmedProfileRestart(changesMember: Bool) async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = "profile-\(UUID().uuidString.lowercased()).example.invalid"
+            let configFile = dir.appendingPathComponent("config.json")
+            try #"{"tenantDomains":[{"id":"1","default":true,"domain":"\#(host)"}]}"#
+                .write(to: configFile, atomically: true, encoding: .utf8)
+            let log = dir.appendingPathComponent("log.log")
+            try Data().write(to: log)
+            let db = dir.appendingPathComponent("Cookies")
+            writeProfileSessionFixture(db, host: host, fixture: "fixture-first")
+            let profile = LockedBox("910")
+            StubURLProtocol.register(host: host) { try Self.profileFixture($0, member: profile.value) }
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            let (suiteName, defaults) = makeIsolatedUserDefaults()
+            defer {
+                defaults.removePersistentDomain(forName: suiteName)
+                StubURLProtocol.unregister(host: host)
+                session.invalidateAndCancel()
+            }
+            let clock = FakeClock()
+            let resolver = DoorayDeepLinkResolver(configPath: configFile.path)
+            let scheduler = FakeScheduler(clock: clock)
+
+            func makeInstance() throws -> (DoorayAttachmentEnricher, DoorayLogWatcher, BoardEngine) {
+                let settings = UserDefaultsSettingsStore(defaults: try #require(UserDefaults(suiteName: suiteName)))
+                settings.update {
+                    $0.useDeepLinkOnCardClick = true
+                    $0.doorayMemberId = "910"
+                }
+                let enricher = DoorayAttachmentEnricher(
+                    cookieDBPath: db.path, deepLinkResolver: resolver, session: session,
+                    clock: clock, scheduler: scheduler, callbackQueue: nil
+                )
+                let watcher = DoorayLogWatcher(
+                    logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler,
+                    settingsStore: settings, callbackQueue: nil, apiHostProvider: { resolver.apiHost },
+                    accountGenerationProvider: { enricher.observedAccountGeneration },
+                    accountDiscriminatorProvider: { enricher.observedAccountDiscriminator(forHost: $0) }
+                )
+                let engine = BoardEngine(
+                    clock: clock, calendar: SystemCalendar(), settingsStore: settings, scheduler: scheduler,
+                    deepLinkResolver: resolver, readSyncWatcher: watcher
+                )
+                return (enricher, watcher, engine)
+            }
+
+            do {
+                let (enricher, watcher, _) = try makeInstance()
+                try #require(await enricher.authorizeThreadSocket()?.memberId == "910")
+                watcher.seedForTesting()
+                let handle = try FileHandle(forWritingTo: log)
+                try handle.seekToEnd()
+                try handle.write(contentsOf: Data("[info] 노티 :: {\"channelId\":\"101\",\"title\":\"Ops\"}\n".utf8))
+                try handle.close()
+                watcher.readIncrementalForTesting()
+                try #require(watcher.lookupChannelId(forTitle: "Ops") == "101")
+                scheduler.advance(by: 1, drain: watcher.syncForTesting)
+            }
+            // The new process has no profile result yet. Keep the former preferences and log bytes.
+            let replacement = dir.appendingPathComponent("Replacement")
+            writeProfileSessionFixture(replacement, host: host, fixture: "fixture-restarted")
+            try FileManager.default.removeItem(at: db)
+            try FileManager.default.moveItem(at: replacement, to: db)
+            let newMember = changesMember ? "920" : "910"
+            profile.value = newMember
+            let (enricher, watcher, engine) = try makeInstance()
+            watcher.seedForTesting()
+            var notification = DoorayNotification(
+                recId: 10, title: "Ops", subtitle: nil, body: "New alert", deliveredDate: clock.now(), isTest: false
+            )
+            notification.tenantHost = host
+            engine.show(notification)
+            let cardId = try #require(engine.snapshot.cards.first?.id)
+            let canOpenBeforeProfile = engine.opensRoomOnActivation(cardId: cardId)
+            #expect(!canOpenBeforeProfile)
+            try #require(await enricher.authorizeThreadSocket()?.memberId == newMember)
+            watcher.readIncrementalForTesting()
+            #expect(engine.opensRoomOnActivation(cardId: cardId) == !changesMember)
+            #expect(watcher.lookupChannelId(forTitle: "Ops") == (changesMember ? nil : "101"))
+            if changesMember {
+                let handle = try FileHandle(forWritingTo: log)
+                try handle.seekToEnd()
+                try handle.write(contentsOf: Data("[info] 노티 :: {\"channelId\":\"202\",\"title\":\"Ops\"}\n".utf8))
+                try handle.close()
+                watcher.readIncrementalForTesting()
+                #expect(watcher.lookupChannelId(forTitle: "Ops") == "202")
+            }
         }
     }
 

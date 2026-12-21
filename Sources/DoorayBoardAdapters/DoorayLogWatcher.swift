@@ -88,6 +88,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private let callbackQueue: DispatchQueue?
     private let apiHostProvider: (@Sendable () -> String?)?
     private let accountGenerationProvider: (@Sendable () -> UInt64)?
+    private let accountDiscriminatorProvider: (@Sendable (String) -> String?)?
     private var mappingScope: TitleMappingScope?
     private var needsTenantLogBaseline = false
 
@@ -140,6 +141,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private let mapLock = NSLock()
     private var appliedHost: String?
     private var appliedAccountGeneration: UInt64 = 0
+    private var appliedAccountDiscriminator: String?
+    private var awaitingAccountConfirmation = false
     private var tenantGeneration: UInt64 = 0
     private var titleMappings: [String: TitleMapping] = [:]
     private var normalizedTitleKeys: [String: Set<String>] = [:]
@@ -171,11 +174,19 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private var currentHost: String? { apiHostProvider?()?.lowercased() }
     private var currentAccountGeneration: UInt64 { accountGenerationProvider?() ?? 0 }
 
+    private func accountDiscriminator(for host: String?) -> String? {
+        guard let host else { return nil }
+        return accountDiscriminatorProvider?(host)
+    }
+
     // Called with mapLock held. Queries and callbacks must fail closed even
     // before watchQueue has seen the ownership change and discarded the old data.
     private var hasCurrentTenantLocked: Bool {
-        (!ownsTitleMappingCache || (appliedHost != nil && appliedHost == currentHost))
+        guard !awaitingAccountConfirmation else { return false }
+        let host = currentHost
+        return (!ownsTitleMappingCache || (appliedHost != nil && appliedHost == host))
             && appliedAccountGeneration == currentAccountGeneration
+            && appliedAccountDiscriminator == accountDiscriminator(for: host)
     }
 
     public var activeChannelId: String? {
@@ -219,7 +230,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         logger: (any LoggerPort)? = nil,
         callbackQueue: DispatchQueue? = .main,
         apiHostProvider: (@Sendable () -> String?)? = nil,
-        accountGenerationProvider: (@Sendable () -> UInt64)? = nil
+        accountGenerationProvider: (@Sendable () -> UInt64)? = nil,
+        accountDiscriminatorProvider: (@Sendable (String) -> String?)? = nil
     ) {
         self.logDirPath = logDirPath
         self.logFilePath = logFilePath
@@ -231,6 +243,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         self.callbackQueue = callbackQueue
         self.apiHostProvider = apiHostProvider
         self.accountGenerationProvider = accountGenerationProvider
+        self.accountDiscriminatorProvider = accountDiscriminatorProvider
         self.watchQueue.setSpecific(key: watchQueueKey, value: true)
         self.scheduler = scheduler ?? DispatchScheduler(queue: watchQueue)
     }
@@ -651,14 +664,23 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         let cached = settingsStore?.load()
         let host = currentHost
         let accountGeneration = currentAccountGeneration
-        let (previousHost, previousAccountGeneration) = mapLock.withLock { (appliedHost, appliedAccountGeneration) }
-        let accountChanged = previousAccountGeneration != accountGeneration
-        let scopeChanged = previousHost != host || accountChanged
+        let account = accountDiscriminator(for: host)
+        let (previousHost, previousGeneration, previousAccount, wasAwaitingAccount) = mapLock.withLock {
+            (appliedHost, appliedAccountGeneration, appliedAccountDiscriminator, awaitingAccountConfirmation)
+        }
+        let accountChanged = previousGeneration != accountGeneration
+        let scopeChanged = previousHost != host || accountChanged || previousAccount != account
         var reloadBoundary = needsTenantLogBaseline ? mapLock.withLock { lastViewReloadAt } : nil
+        var waitsForAccount = wasAwaitingAccount
         if ownsTitleMappingCache, let host, scopeChanged {
             let discriminator = DoorayDeepLinkResolver.tenantDiscriminator(for: host)
             let previousScope = mappingScope ?? cached?.cachedTitleMappingScope
-            if !accountChanged, previousScope?.discriminator == discriminator {
+            let sameHost = previousScope?.discriminator == discriminator
+            waitsForAccount = sameHost && previousScope?.accountDiscriminator != nil && account == nil
+            if waitsForAccount {
+                // Do not replace saved evidence before a profile arrives.
+                mappingScope = nil
+            } else if !accountChanged, sameHost, previousScope?.accountDiscriminator == account {
                 mappingScope = previousScope
             } else {
                 let baseline = clock.now()
@@ -666,7 +688,9 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                     || cached?.cachedAmbiguousTitles.isEmpty == false {
                     reloadBoundary = baseline
                 }
-                mappingScope = TitleMappingScope(discriminator: discriminator, historyCutoff: baseline)
+                mappingScope = TitleMappingScope(
+                    discriminator: discriminator, historyCutoff: baseline, accountDiscriminator: account
+                )
             }
         }
         // A persisted baseline means the earlier log bytes were not verified.
@@ -679,6 +703,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             tenantGeneration &+= 1
             appliedHost = host
             appliedAccountGeneration = accountGeneration
+            appliedAccountDiscriminator = account
+            awaitingAccountConfirmation = waitsForAccount
             titleMappings.removeAll()
             normalizedTitleKeys.removeAll()
             strippedTitleKeys.removeAll()
@@ -697,7 +723,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         isAwaitingPostReloadChannelSync = reloadBoundary != nil
         mapLock.unlock()
 
-        guard !ownsTitleMappingCache || host != nil else { return }
+        guard !waitsForAccount, !ownsTitleMappingCache || host != nil else { return }
 
         // 1. Restore verified mappings independently of trusting the log files.
         if !accountChanged, let cached, !ownsTitleMappingCache || cached.cachedTitleMappingScope == mappingScope {
@@ -906,13 +932,16 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         guard !emitEvents || !allowDirWatch || isRunning else { return }
         let host = currentHost
         let accountGeneration = currentAccountGeneration
-        if needsTenantLogBaseline || mapLock.withLock({
-            appliedHost != host || appliedAccountGeneration != accountGeneration
-        }) {
+        let account = accountDiscriminator(for: host)
+        let (scopeChanged, waitsForAccount) = mapLock.withLock {
+            (appliedHost != host || appliedAccountGeneration != accountGeneration || appliedAccountDiscriminator != account,
+             awaitingAccountConfirmation)
+        }
+        if needsTenantLogBaseline || scopeChanged {
             seedFromExistingLog()
             return
         }
-        guard !ownsTitleMappingCache || host != nil else { return }
+        guard !waitsForAccount, !ownsTitleMappingCache || host != nil else { return }
         let pathStat = StatSnapshot.capture(path: logFilePath)
         if emitEvents && allowDirWatch {
             if !dirMonitor.isWatching { dirMonitor.ensureWatching() }

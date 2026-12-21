@@ -239,7 +239,8 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         if let encoded = defaults.dictionary(forKey: Self.titleMappingScopeKey),
            let discriminator = encoded["discriminator"] as? String {
             snapshot.cachedTitleMappingScope = TitleMappingScope(
-                discriminator: discriminator, historyCutoff: encoded["historyCutoff"] as? Date
+                discriminator: discriminator, historyCutoff: encoded["historyCutoff"] as? Date,
+                accountDiscriminator: encoded["accountDiscriminator"] as? String
             )
         }
         return snapshot
@@ -290,6 +291,7 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             if let scope = snapshot.cachedTitleMappingScope {
                 var encoded: [String: Any] = ["discriminator": scope.discriminator]
                 if let cutoff = scope.historyCutoff { encoded["historyCutoff"] = cutoff }
+                if let account = scope.accountDiscriminator { encoded["accountDiscriminator"] = account }
                 defaults.set(encoded, forKey: Self.titleMappingScopeKey)
             } else {
                 defaults.removeObject(forKey: Self.titleMappingScopeKey)

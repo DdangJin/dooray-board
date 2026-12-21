@@ -390,10 +390,12 @@ public enum AlertPauseState: Equatable, Sendable {
 package struct TitleMappingScope: Equatable, Sendable {
     package let discriminator: String
     package let historyCutoff: Date?
+    package let accountDiscriminator: String?
 
-    package init(discriminator: String, historyCutoff: Date?) {
+    package init(discriminator: String, historyCutoff: Date?, accountDiscriminator: String? = nil) {
         self.discriminator = discriminator
         self.historyCutoff = historyCutoff
+        self.accountDiscriminator = accountDiscriminator
     }
 }
 
