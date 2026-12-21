@@ -220,10 +220,11 @@ public enum CLIParser {
             case "--display":
                 switch requireValue(for: arg) {
                 case .success(let value):
-                    guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    let name = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !name.isEmpty else {
                         return .failure(.invalidValue(flag: arg, value: value))
                     }
-                    opts.display = value
+                    opts.display = name
                 case .failure(let err): return .failure(err)
                 }
             case "--simulate-read-channel":

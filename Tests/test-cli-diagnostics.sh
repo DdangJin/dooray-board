@@ -90,6 +90,19 @@ expect(parse(["--display"]) == .failure(.missingValue(flag: "--display")), "miss
 let display = try parse(["--display", "Override B"]).get().display
 expect(display == "Override B", "named display is a valid startup override")
 
+let studioBounds = DisplayRect(x: 0, y: 0, width: 1920, height: 1080)
+let studio = DisplayDescriptor(displayId: 3, name: "Studio Display", frame: studioBounds,
+                               visibleFrame: studioBounds, isPrimary: false)
+for (input, normalized) in [("Studio Display", "Studio Display"), ("studio", "studio"),
+                            (" Studio Display ", "Studio Display"), ("\tstudio\n", "studio")] {
+    let name = try parse(["--display", input]).get().display
+    expect(name == normalized,
+           "display \(String(reflecting: input)) should parse as \(normalized), got \(String(reflecting: name))")
+    let resolved = name.flatMap { ScreenMatcher.resolveTargetDisplay(named: $0, preferredDisplayId: nil, in: [studio]) }
+    expect(resolved == studio,
+           "display \(String(reflecting: input)) should resolve Studio Display, got \(String(reflecting: resolved?.name))")
+}
+
 for (args, scope) in [
     ([], "none"), (["--simulate-read-all"], "all"),
     (["--simulate-read-channel", " all "], #"channel:"all""#),
