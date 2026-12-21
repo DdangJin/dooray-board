@@ -964,8 +964,11 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         let heightLimit = 480 * max(1, CGFloat(settings.fontScaleMultiplier))
 
         // Measure the natural stack first. Compaction is temporary, not a property of a banner's contents.
-        // A retired VoiceOver target has no messages left to render.
-        for panel in candidates where !panel.groupedNotifications.isEmpty { panel.setCompact(false) }
+        for panel in candidates {
+            panel.setAvailableWidth(CGFloat(display.visibleFrame.width))
+            // A retired VoiceOver target has no messages left to render.
+            if !panel.groupedNotifications.isEmpty { panel.setCompact(false) }
+        }
         var siblingsHeight = candidates.reduce(CGFloat.zero) { height, panel in
             panel === expanded ? height : height + panel.cardSize.height
         } + gap * CGFloat(max(0, candidates.count - 1))

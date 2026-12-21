@@ -69,6 +69,74 @@ final class BannerExpansionPlacementTests: XCTestCase {
         }
     }
 
+    func testNarrowDisplayKeepsBannerAndActionsOutOfAdjacentDisplays() throws {
+        for position in BannerPosition.allCases {
+            let fixture = Fixture(position: position, scale: 160, duration: 0)
+            fixture.includeAdjacentDisplays = true
+            fixture.settings.targetDisplayName = "TestDisplay"
+            fixture.settings.targetDisplayId = 1
+            fixture.settings.useDeepLinkOnCardClick = false
+            let coordinator = fixture.coordinator
+            defer { coordinator.stop() }
+            coordinator.onCardSnooze = { _, _ in }
+            var latest = fixture.message(2, room: "A long conversation title that needs to truncate", priority: .mention)
+            latest.thread = ThreadIdentity(channelId: "300300", parentRoom: latest.title, topic: "A long thread topic")
+            latest.attachment = NotificationAttachment(title: "Attached note", text: "Details",
+                                                       titleLink: "https://example.com/note", colorHex: nil)
+            var first = fixture.message(1, room: latest.title, priority: .mention)
+            first.thread = latest.thread
+            coordinator.apply([.showBanner(first), .showBanner(latest)])
+            let panel = try XCTUnwrap(coordinator.activeBannerPanelsForTesting.last)
+            let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+
+            var wideFrame: NSRect?
+            for (width, expanded) in [(640.0, true), (320, true), (320, false), (320, true), (640, true)] {
+                fixture.width = width
+                coordinator.relayoutIfNeeded()
+                if panel.isExpanded != expanded { panel.onToggleExpansionRequested?(panel) }
+                XCTAssertEqual(panel.isExpanded, expanded)
+                XCTAssertTrue(panel.isVisible)
+                XCTAssertTrue(coordinator.activeBannerPanelsForTesting.last === panel)
+                card.layoutSubtreeIfNeeded()
+                let context = "\(position), target width: \(width), expanded: \(expanded)"
+                let target = NSRect(displayRect: fixture.rect)
+                if width < BannerPanel.cardWidth {
+                    XCTAssertEqual(panel.frame.width, width, context)
+                } else if let wideFrame {
+                    XCTAssertEqual(panel.frame, wideFrame, context)
+                } else {
+                    wideFrame = panel.frame
+                }
+                XCTAssertTrue(target.contains(panel.frame), "\(context): panel outside target: \(panel.frame)")
+                for neighbor in fixture.adjacentRects {
+                    XCTAssertFalse(NSRect(displayRect: neighbor).intersects(panel.frame), "\(context): panel overlaps an adjacent monitor")
+                }
+
+                let buttons = card.actionButtons.filter { !$0.isHiddenOrHasHiddenAncestor }
+                XCTAssertEqual(buttons.count, expanded ? 6 : 3, context)
+                for button in buttons {
+                    let inCard = button.convert(button.bounds, to: card)
+                    let onScreen = panel.convertToScreen(button.convert(button.bounds, to: nil))
+                    XCTAssertGreaterThan(inCard.width, 0, context)
+                    XCTAssertGreaterThan(inCard.height, 0, context)
+                    XCTAssertTrue(card.bounds.contains(inCard), "\(context): \(button.toolTip ?? "button") outside panel: \(inCard)")
+                    XCTAssertTrue(target.contains(onScreen), "\(context): \(button.toolTip ?? "button") outside target: \(onScreen)")
+                    let center = card.convert(NSPoint(x: inCard.midX, y: inCard.midY), to: card.superview)
+                    let hit = card.hitTest(center)
+                    XCTAssertTrue(hit === button || hit?.isDescendant(of: button) == true,
+                                  "\(context): \(button.toolTip ?? "button") cannot be hit")
+                }
+                if expanded {
+                    let list = try XCTUnwrap(card.messageList)
+                    XCTAssertTrue(card.bounds.contains(list.convert(list.bounds, to: card)), context)
+                    XCTAssertFalse(list.hasHorizontalScroller, context)
+                    XCTAssertLessThanOrEqual(try XCTUnwrap(list.documentView).frame.width, list.contentView.bounds.width + 0.5,
+                                             "\(context): message rows must wrap to the visible viewport")
+                }
+            }
+        }
+    }
+
     func testExpandedStackFitsEveryAnchorAndFontScale() throws {
         for position in [BannerPosition.topLeft, .topCenter, .topRight, .bottomRight] {
             for scale in [70, 100, 160] {
@@ -437,11 +505,23 @@ final class BannerExpansionPlacementTests: XCTestCase {
         var height: CGFloat = 875
         var displayAvailable = true
         var reduced = true
+        var includeAdjacentDisplays = false
         var rect: DisplayRect { DisplayRect(x: -5000, y: -5000, width: Double(width), height: Double(height)) }
+        var adjacentRects: [DisplayRect] {
+            [
+                DisplayRect(x: rect.x - 640, y: rect.y, width: 640, height: rect.height),
+                DisplayRect(x: rect.x + rect.width, y: rect.y, width: 640, height: rect.height),
+            ]
+        }
         lazy var coordinator = OverlayCoordinator(
             displaysProvider: { [unowned self] in
                 guard displayAvailable else { return [] }
-                return [DisplayDescriptor(displayId: 1, name: "TestDisplay", frame: rect, visibleFrame: rect, isPrimary: true)]
+                let target = DisplayDescriptor(displayId: 1, name: "TestDisplay", frame: rect, visibleFrame: rect, isPrimary: true)
+                guard includeAdjacentDisplays else { return [target] }
+                return [target] + adjacentRects.enumerated().map { index, adjacent in
+                    DisplayDescriptor(displayId: UInt32(index + 2), name: "Adjacent \(index)", frame: adjacent,
+                                      visibleFrame: adjacent, isPrimary: false)
+                }
             },
             settingsProvider: { [unowned self] in settings },
             motionInputProvider: { [unowned self] in

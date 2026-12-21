@@ -136,6 +136,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private(set) var isSpaceHidden = false
     private var compact = false
     private var expansionLimit: CGFloat = 480
+    private weak var appIcon: NSImageView?
+    private var textColumnLeading: NSLayoutConstraint?
     private weak var textColumn: NSStackView?
     private weak var expansionColumn: NSStackView?
     private var listHeight: NSLayoutConstraint?
@@ -172,6 +174,15 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         if changed { persistentContentHost?.layer?.removeAnimation(forKey: "coalesceFade") }
     }
 
+    func setAvailableWidth(_ availableWidth: CGFloat) {
+        let width = min(Self.cardWidth, availableWidth)
+        guard cardSize.width != width else { return }
+        cardSize.width = width
+        appIcon?.isHidden = !showsAppIcon
+        textColumnLeading?.constant = textLeadingInset
+        if !groupedNotifications.isEmpty { render(applyFrame: false) }
+    }
+
     func setCompact(_ value: Bool) {
         guard compact != value else { return }
         compact = value
@@ -197,7 +208,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
     private func releasePreview() {
         persistentMediaPreview?.animates = false
-        persistentMediaPreview?.update(data: nil, maxSize: Self.mediaMaxSize)
+        persistentMediaPreview?.update(data: nil, maxSize: mediaMaxSize)
     }
 
     private func toggleExpansion() {
@@ -396,8 +407,17 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private static let textTopInset: CGFloat = 12
     private static let textBottomInset: CGFloat = 14
     private static let textStackSpacing: CGFloat = 3
-    private static let textColumnWidth: CGFloat = cardWidth - 14 - 38 - 12 - 14
-    private static let mediaMaxSize = NSSize(width: textColumnWidth, height: 112)
+    private static let sideInset: CGFloat = 14
+    private static let appIconSize: CGFloat = 38
+    private static let appIconGap: CGFloat = 12
+
+    // Keep the actions and their labels at full size; trade the decorative icon for room.
+    private var showsAppIcon: Bool { cardSize.width == Self.cardWidth }
+    private var textLeadingInset: CGFloat {
+        Self.sideInset + (showsAppIcon ? Self.appIconSize + Self.appIconGap : 0)
+    }
+    private var textColumnWidth: CGFloat { max(1, cardSize.width - textLeadingInset - Self.sideInset) }
+    private var mediaMaxSize: NSSize { NSSize(width: textColumnWidth, height: 112) }
 
     public init(
         notification: DoorayNotification,
@@ -609,7 +629,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         let updatedFrame = NSRect(
             x: oldFrame.origin.x,
             y: newY,
-            width: BannerPanel.cardWidth,
+            width: cardSize.width,
             height: newHeight
         )
         if applyFrame { applyMeasuredFrame(updatedFrame, display: true) }
@@ -911,7 +931,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
             let iconView = NSImageView()
             iconView.translatesAutoresizingMaskIntoConstraints = false
-            iconView.image = BoardFormatters.doorayAppIcon(size: NSSize(width: 38, height: 38))
+            iconView.image = BoardFormatters.doorayAppIcon(size: NSSize(width: Self.appIconSize, height: Self.appIconSize))
+            iconView.isHidden = !showsAppIcon
+            appIcon = iconView
             iconView.imageScaling = .scaleProportionallyUpOrDown
             iconView.wantsLayer = true
             iconView.layer?.cornerRadius = 9
@@ -1135,14 +1157,16 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             self.progressTrackView = pTrack
             self.progressFillView = pTrack.fillView
 
+            let leading = textStack.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor, constant: textLeadingInset)
+            textColumnLeading = leading
             NSLayoutConstraint.activate([
-                iconView.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor, constant: 14),
+                iconView.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor, constant: Self.sideInset),
                 iconView.topAnchor.constraint(equalTo: contentHost.topAnchor, constant: 14),
-                iconView.widthAnchor.constraint(equalToConstant: 38),
-                iconView.heightAnchor.constraint(equalToConstant: 38),
+                iconView.widthAnchor.constraint(equalToConstant: Self.appIconSize),
+                iconView.heightAnchor.constraint(equalToConstant: Self.appIconSize),
 
-                textStack.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 12),
-                textStack.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor, constant: -14),
+                leading,
+                textStack.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor, constant: -Self.sideInset),
                 textStack.topAnchor.constraint(equalTo: contentHost.topAnchor, constant: Self.textTopInset),
                 textStack.bottomAnchor.constraint(lessThanOrEqualTo: contentHost.bottomAnchor, constant: -Self.textBottomInset),
                 headerRow.widthAnchor.constraint(equalTo: textStack.widthAnchor),
@@ -1311,14 +1335,14 @@ public final class BannerPanel: NonActivatingOverlayPanel {
 
         let grouped = messageCount > 1
         updateHeaderHelp()
-        let mediaSize = grouped ? NSSize(width: Self.textColumnWidth, height: 72) : Self.mediaMaxSize
+        let mediaSize = grouped ? NSSize(width: textColumnWidth, height: 72) : mediaMaxSize
         persistentMediaPreview?.update(
             data: privacyMasked || isExpanded || compact ? nil : notification.attachment?.previewData,
             maxSize: mediaSize
         )
         let showContext = canExpand && !isExpanded && !compact
         if showContext, let summaryResult {
-            collapsedSummary?.configure(summaryResult, width: Self.textColumnWidth, fontScale: mult,
+            collapsedSummary?.configure(summaryResult, width: textColumnWidth, fontScale: mult,
                                         highContrast: motionInput.increaseContrast, maxLines: 2)
             if let spoken = collapsedSummary?.accessibilityLabel() {
                 cardView.accessibilitySummary = "\(spoken), \(cardView.accessibilitySummary)"
@@ -1464,7 +1488,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
         if isExpanded, let list = messageList, let footer {
             cardView.messageList = list
-            list.update(messages: displayMessages, width: Self.textColumnWidth, fontScale: mult,
+            list.update(messages: displayMessages, width: textColumnWidth, fontScale: mult,
                         calendar: calendar, mentionBuilder: mentionBuilder,
                         reduceMotion: MotionPolicy.shouldReduceMotion(input: motionInput), summary: summaryResult,
                         highContrast: motionInput.increaseContrast)
@@ -1489,7 +1513,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             pFill.layer?.backgroundColor = fillColor.cgColor
         }
 
-        cardSize = NSSize(width: Self.cardWidth, height: measuredCardHeight())
+        cardSize.height = measuredCardHeight()
         // Reserve the natural height so restoring a hidden sibling never displaces the list.
         if isSpaceHidden { releasePreview() }
         if stackInset > 0 && layersBehind.isEmpty {
@@ -1636,15 +1660,15 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
         if let collapsedSummary, !collapsedSummary.isHidden { rows.append(collapsedSummary.intrinsicContentSize.height) }
         if let body = persistentBodyLabel, !body.isHidden {
-            body.preferredMaxLayoutWidth = Self.textColumnWidth
+            body.preferredMaxLayoutWidth = textColumnWidth
             rows.append(body.intrinsicContentSize.height)
         }
         let preview = persistentMediaPreview.flatMap { $0.isHidden ? nil : $0 }
         if let preview { rows.append(preview.intrinsicContentSize.height) }
         if let attBox = persistentAttBox, !attBox.isHidden {
             // attStack sits 3pt bar + 8pt + 8pt inside the column.
-            persistentAttTextLabel?.preferredMaxLayoutWidth = Self.textColumnWidth - 19
-            persistentAttTitleLabel?.preferredMaxLayoutWidth = Self.textColumnWidth - 19
+            persistentAttTextLabel?.preferredMaxLayoutWidth = textColumnWidth - 19
+            persistentAttTitleLabel?.preferredMaxLayoutWidth = textColumnWidth - 19
             rows.append(attBox.fittingSize.height)
         }
         let stackHeight = rows.reduce(0) { $0 + ceil($1) } + Self.textStackSpacing * CGFloat(max(0, rows.count - 1))
@@ -1653,7 +1677,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         let limit = scaledMax - stackInset
         if contentHeight > limit, let summaryResult, let view = collapsedSummary, !view.isHidden {
             let before = ceil(view.intrinsicContentSize.height)
-            view.configure(summaryResult, width: Self.textColumnWidth, fontScale: CGFloat(settings.fontScaleMultiplier),
+            view.configure(summaryResult, width: textColumnWidth, fontScale: CGFloat(settings.fontScaleMultiplier),
                            highContrast: motionInputProvider().increaseContrast, maxLines: 1)
             contentHeight -= before - ceil(view.intrinsicContentSize.height)
         }
@@ -1668,7 +1692,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             let height = ceil(preview.intrinsicContentSize.height)
             let reduced = max(1, height - (contentHeight - limit))
             preview.update(data: displayMessages.last?.attachment?.previewData,
-                           maxSize: NSSize(width: Self.textColumnWidth, height: reduced))
+                           maxSize: NSSize(width: textColumnWidth, height: reduced))
             contentHeight -= height - ceil(preview.intrinsicContentSize.height)
         }
         return min(max(contentHeight, Self.minCardHeight), limit) + stackInset
