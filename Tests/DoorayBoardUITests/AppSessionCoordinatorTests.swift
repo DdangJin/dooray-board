@@ -2818,6 +2818,56 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(panel.level, NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1))
     }
 
+    func testEdgeResizeDoesNotRetargetBoardOrBanners() throws {
+        let firstFrame = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let secondFrame = DisplayRect(x: -3720, y: -5000, width: 1280, height: 800)
+        let first = DisplayDescriptor(
+            displayId: 1, name: "Offscreen Display", frame: firstFrame, visibleFrame: firstFrame, isPrimary: true
+        )
+        let second = DisplayDescriptor(
+            displayId: 2, name: "Offscreen Second", frame: secondFrame, visibleFrame: secondFrame, isPrimary: false
+        )
+        let displays = [first, second]
+        let start = DisplayRect(x: -4680, y: -4970, width: 900, height: 560)
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, targetDisplayName: first.name, targetDisplayId: first.displayId,
+            toastDuration: 0, boardPlacement: .window, boardWindowFrame: start
+        ), displaysProvider: { displays })
+        defer { h.overlay.stop() }
+        h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+        h.overlay.apply([.renderBoard(h.engine.snapshot)])
+        let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), start)
+
+        panel.simulateWindowInteractionForTesting(resizeEdges: .right, mouseFrom: .zero, to: NSPoint(x: 20, y: 0))
+        XCTAssertEqual(h.settings.load().boardWindowFrame, DisplayRect(x: start.x, y: start.y, width: 920, height: 560))
+
+        panel.simulateWindowInteractionForTesting(
+            resizeEdges: .right, mouseFrom: .zero, to: NSPoint(x: 1100, y: 0), finish: false
+        )
+        XCTAssertEqual(
+            BoardWindowGeometry.holdingDisplay(for: DisplayRect(nsRect: panel.frame), in: displays)?.displayId,
+            second.displayId, "The real AppKit panel must be able to reach the adjacent display during resize."
+        )
+        panel.finishWindowInteractionForTesting()
+
+        let resized = try XCTUnwrap(h.settings.load().boardWindowFrame)
+        XCTAssertEqual(h.settings.load().targetDisplayId, first.displayId)
+        XCTAssertEqual(h.settings.load().targetDisplayName, first.name)
+        XCTAssertGreaterThan(resized.width, 920, "The resize must still be saved, not discarded.")
+        XCTAssertEqual(BoardWindowGeometry.holdingDisplay(for: resized, in: displays)?.displayId, first.displayId)
+        h.overlay.refreshBoardIfEligible()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), resized, "Refresh must preserve the committed resize.")
+
+        h.coordinator.selectDisplayMode(.banner)
+        h.coordinator.handleWatcherEvent(.notifications([bannerNote(1, "Display test", room: "101")]))
+        let banner = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        XCTAssertEqual(
+            BoardWindowGeometry.holdingDisplay(for: DisplayRect(nsRect: banner.frame), in: displays)?.displayId,
+            first.displayId
+        )
+    }
+
     func testBoardWindowResetAndStepResizeRouteThroughCoordinatorAndPersist() throws {
         var initial = SettingsSnapshot(
             displayMode: .dedicatedBoard,

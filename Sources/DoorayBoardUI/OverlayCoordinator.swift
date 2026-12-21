@@ -469,7 +469,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             boardRect = NSRect(displayRect: display.frame)
         case .window:
             if let existing = boardPanel, existing.isWindowInteractionActive {
-                // Never fight an in-flight user drag/resize; its end commits the frame and target display.
+                // Never fight an in-flight drag or resize; commit the frame on mouse-up.
                 boardRect = existing.frame
             } else {
                 let usesDisplayOverride = settings.cliDisplayOverride != nil
@@ -648,15 +648,26 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         if settings.cliDisplayOverride != nil, !wasMove { return }
         let displays = displaysProvider()
         let rect = DisplayRect(nsRect: frame)
-        var movedToDisplay: DisplayDescriptor?
-        if let holder = BoardWindowGeometry.holdingDisplay(for: rect, in: displays) {
-            let target = resolveTargetDisplay(settings: settings, displays: displays)
-            if target.map({ !BoardWindowGeometry.isSameDisplay($0, holder) }) ?? true {
-                movedToDisplay = holder
+        let holder = BoardWindowGeometry.holdingDisplay(for: rect, in: displays)
+        let target = resolveTargetDisplay(settings: settings, displays: displays)
+        if wasMove {
+            let movedToDisplay = holder.flatMap { holder in
+                target.map { BoardWindowGeometry.isSameDisplay($0, holder) } == true ? nil : holder
             }
-        }
-        if settings.cliDisplayOverride == nil || movedToDisplay != nil {
-            onBoardWindowFrameCommitted?(rect, movedToDisplay)
+            if settings.cliDisplayOverride == nil || movedToDisplay != nil {
+                onBoardWindowFrameCommitted?(rect, movedToDisplay)
+            }
+        } else if let target {
+            // Only a move can retarget the board. Fit a resize whose overlap would make the
+            // next layout treat it as belonging to another display.
+            let resized: DisplayRect
+            if holder.map({ BoardWindowGeometry.isSameDisplay($0, target) }) == true {
+                resized = rect
+            } else {
+                resized = BoardWindowGeometry.clamped(rect, into: target.visibleFrame)
+                boardPanel?.updateBoardFrame(NSRect(displayRect: resized))
+            }
+            onBoardWindowFrameCommitted?(resized, nil)
         }
     }
 
