@@ -735,6 +735,87 @@ struct ThreadAndAdapterResilienceTests {
         #expect(board.snapshot.cards.first?.messages.first?.attachment == mention)
     }
 
+    enum CorrectedMentionEvidence: CaseIterable { case inferredAttachmentOnly, directMember, body, verifiedAttachment }
+
+    @Test(arguments: CorrectedMentionEvidence.allCases, [DisplayMode.dedicatedBoard, .banner])
+    func inferredRoomCorrectionRetainsOnlyValidMentionEvidence(evidence: CorrectedMentionEvidence, mode: DisplayMode) throws {
+        for filter in [FilterMode.priorityAll, .dmAndMentionOnly] {
+            try checkInferredRoomMentionCorrection(evidence: evidence, mode: mode, filter: filter)
+        }
+    }
+
+    private func checkInferredRoomMentionCorrection(
+        evidence: CorrectedMentionEvidence, mode: DisplayMode, filter: FilterMode
+    ) throws {
+        let settings = MemSettings(SettingsSnapshot(displayMode: mode, filterMode: filter, mentionKeywords: ["@담당"]))
+        let h = WatcherHarness(settings: settings)
+        defer { h.watcher.stop() }
+        let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: settings, scheduler: h.scheduler)
+        let roomA = "9102"
+        let roomB = "9101"
+        let following = evidence != .directMember
+        h.fetcher.setThreadSnapshot(threadWatcherSnapshot(roomB, seq: 0, readSeq: 0, at: h.clock.now(),
+                                                         following: following, viewerId: "42"))
+        h.start()
+
+        let os = threadWatcherOSNotification(nil, title: "개발팀 | 첫 댓글",
+                                             body: "김개발: 사진을 보냈습니다.", at: h.clock.now())
+        func visible() -> [DoorayNotification] {
+            mode == .banner ? board.bannerNotifications : board.snapshot.cards.flatMap(\.messages)
+        }
+        board.show(os)
+        try #require(os.priority == .group)
+        try #require(visible().map(\.id) == (filter == .dmAndMentionOnly ? [] : [os.id]))
+        h.watcher.recordOSNotificationDelivered(os)
+        let backfill = board.backfillChannelId(title: os.title, channelId: roomA)
+        let request = try #require(backfill.backfilled.first)
+        try #require(request.id == os.id && request.channelId == roomA && request.channelIdInferredFromTitle)
+
+        let stale = NotificationAttachment(title: "Other room", text: nil, titleLink: nil, colorHex: nil,
+                                           extraSearchableText: "@담당 other room")
+        let promotion = board.applyAttachment(notificationId: os.id, channelId: roomA, attachment: stale)
+        try #require(promotion.applied && promotion.effects.contains(.notifyPromotedToMention))
+        try #require(visible().map(\.priority) == [.mention])
+
+        let matched = LockedArray<UUID>()
+        let effects = LockedArray<BoardEffect>()
+        h.watcher.onThreadsConfirmed = { _ = board.confirmThreads($0, tenantHost: $1) }
+        h.watcher.onDeliveryMatched = { reply, id in
+            for effect in board.correlateReply(reply, with: id) { effects.append(effect) }
+            matched.append(id)
+        }
+        let file = evidence == .body ? "@담당 actual.png" : "actual.png"
+        let verified = evidence == .verifiedAttachment
+            ? NotificationAttachment(title: nil, text: "@담당 verified room", titleLink: nil, colorHex: nil)
+            : nil
+        let photo = DoorayChannelLogEntry(
+            id: "80", channelId: roomB, seq: 1, type: 4, senderId: "12", senderName: "김개발",
+            sentAt: h.clock.now(), text: file, isBotMessage: false, attachment: verified,
+            fileName: file, isImageFile: true, channelLogId: "80",
+            mentionedMemberIds: evidence == .directMember ? ["42"] : []
+        )
+        h.fetcher.setThreadSnapshot(threadWatcherSnapshot(roomB, seq: 1, readSeq: 0, at: h.clock.now(),
+                                                         entries: [photo], following: following, viewerId: "42"))
+        h.poll()
+        try #require(matched.elements == [os.id])
+        try #require(h.emitted.elements.isEmpty)
+
+        let corrected = try #require(board.snapshot.recentNotifications.first)
+        let expectedPriority: PriorityTier = evidence == .inferredAttachmentOnly ? .group : .mention
+        #expect(corrected.id == os.id && corrected.channelId == roomB && corrected.channelSeq == 1)
+        #expect(corrected.cleanBody == "[사진] \(file)")
+        #expect(corrected.attachment == verified)
+        #expect(board.cachedAttachment(forNotificationId: os.id) == verified)
+        #expect(corrected.priority == expectedPriority)
+        let allowed = filter.allows(expectedPriority)
+        #expect(visible().map(\.id) == (allowed ? [os.id] : []))
+        #expect(visible().map(\.priority) == (allowed ? [expectedPriority] : []))
+        if mode == .banner {
+            #expect(effects.elements.contains(.dismissBanner(os.id)) == !allowed)
+        }
+        #expect(!effects.elements.contains(.notifyPromotedToMention))
+    }
+
     @Test("Unfollowed threads only admit exact direct mentions, never self, unrelated names, or history")
     func nonFollowerMentionsOnly() {
         let h = WatcherHarness()

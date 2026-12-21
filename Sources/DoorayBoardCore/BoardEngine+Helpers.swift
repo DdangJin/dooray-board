@@ -280,6 +280,11 @@ extension BoardEngine {
                     withoutOldAttachment.attachment = nil
                     withoutOldAttachment.hasRevisedAttachment = false
                     merged = withoutOldAttachment.mergingDelivery(item, rule: rule)
+                    // The merge preserves the higher priority, but this evidence belonged to the old room.
+                    if original.priority == .mention,
+                       NotificationClassifier.attachmentMentionsUser(original.attachment, rule: rule) {
+                        merged = reclassifyNotification(merged, rule: rule)
+                    }
                 }
             }
             if (original.channelSeq != merged.channelSeq || room(of: original) != room(of: merged)),
