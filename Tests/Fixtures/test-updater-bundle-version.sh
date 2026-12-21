@@ -10,10 +10,15 @@ repo=$PWD
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 export TMPDIR="$work/"
+# These Mach-O fixtures are inspected, never executed or signed.
+printf 'int main(void) { return 0; }\n' > "$work/executable.c"
+clang -arch arm64 -Wl,-no_adhoc_codesign "$work/executable.c" -o "$work/arm64"
+clang -arch arm64 -arch x86_64 -Wl,-no_adhoc_codesign "$work/executable.c" -o "$work/universal"
 updater="$repo/Sources/DoorayBoardAdapters/GitHubReleaseUpdater.swift"
 {
     cat <<'SWIFT'
 import CryptoKit
+import Darwin
 import Foundation
 
 private enum AppConstants {
@@ -23,7 +28,8 @@ private enum AppConstants {
 private final class InstallFixture {
     let home: URL
     let artifact: URL
-    let filename = "DoorayBoard-universal.dmg"
+    var filename = "DoorayBoard-universal.dmg"
+    var hostArchitecture = "x86_64"
     let dmg = Data("synthetic DMG bytes".utf8)
     let allowedHosts: Set<String> = ["fixture.example.invalid"]
     let currentVersion = "1.15.0"
@@ -96,6 +102,8 @@ private final class InstallFixture {
                 break
             case ("/usr/bin/codesign", "-dv"):
                 return (0, "", "Signature=adhoc")
+            case ("/usr/bin/uname", "-m"):
+                return (0, hostArchitecture, "")
             case ("/usr/bin/ditto", _):
                 try FileManager.default.copyItem(atPath: arguments[0], toPath: arguments[1])
                 try afterCopy?()
@@ -119,16 +127,25 @@ SWIFT
 
 private func plistURL(_ app: URL) -> URL { app.appendingPathComponent("Contents/Info.plist") }
 
+private func executableURL(_ app: URL) -> URL { app.appendingPathComponent("Contents/MacOS/DoorayBoard") }
+
 private func writeBundle(_ app: URL, version: String, buildVersion: String? = nil, identifier: String = AppConstants.bundleID) throws {
     let plist = plistURL(app)
     try FileManager.default.createDirectory(at: plist.deletingLastPathComponent(), withIntermediateDirectories: true)
     let data = try PropertyListSerialization.data(fromPropertyList: [
         "CFBundleIdentifier": identifier,
         "CFBundlePackageType": "APPL",
+        "CFBundleExecutable": "DoorayBoard",
         "CFBundleShortVersionString": version,
         "CFBundleVersion": buildVersion ?? version,
     ], format: .xml, options: 0)
     try data.write(to: plist)
+    let executable = executableURL(app)
+    let fm = FileManager.default
+    try fm.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+    if !fm.fileExists(atPath: executable.path) {
+        try fm.copyItem(at: root.appendingPathComponent("universal"), to: executable)
+    }
 }
 
 private func bundleField(_ app: URL, _ key: String = "CFBundleShortVersionString") throws -> String {
@@ -244,8 +261,68 @@ for (name, version, buildVersion, identifier) in [
     }
     print("Mismatched \(name) rejected; original bundle preserved")
 }
-if regressionFailures != 0 { exit(1) }
 print("Publication ownership and failed-detach recovery verified")
+
+fixture.filename = "DoorayBoard-\(advertisedVersion)-arm64.dmg"
+let fallbackAsset = releasePage.appendingPathComponent(fixture.filename)
+let metadata = try JSONSerialization.data(withJSONObject: [
+    "tag_name": "v\(advertisedVersion)",
+    "html_url": releasePage.absoluteString,
+    "assets": [
+        ["name": fixture.filename, "browser_download_url": fallbackAsset.absoluteString],
+        ["name": "SHA256SUMS.txt", "browser_download_url": releasePage.appendingPathComponent("SHA256SUMS.txt").absoluteString],
+    ],
+])
+guard case .updateAvailable(let fallback) = AppUpdatePolicy.parseLatestReleaseResult(
+    metadata, currentVersion: fixture.currentVersion, allowedHosts: fixture.allowedHosts
+), fallback.dmgDownloadURL == fallbackAsset, fallback.releasePageURL == releasePage else {
+    print("The native fallback must remain available for manual download")
+    exit(2)
+}
+
+try writeBundle(fixture.artifact, version: advertisedVersion)
+let incoming = executableURL(fixture.artifact)
+let fm = FileManager.default
+let unsignedArm64 = root.appendingPathComponent("arm64")
+for (name, configure) in [
+    ("missing executable", {}),
+    ("symlinked executable", {
+        let sibling = incoming.deletingLastPathComponent().appendingPathComponent("OtherExecutable")
+        try fm.copyItem(at: root.appendingPathComponent("universal"), to: sibling)
+        try fm.createSymbolicLink(atPath: incoming.path, withDestinationPath: sibling.lastPathComponent)
+    }),
+    ("nonexecutable file", {
+        try fm.copyItem(at: root.appendingPathComponent("universal"), to: incoming)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: incoming.path)
+    }),
+    ("non-Mach-O executable", {
+        try Data("not a Mach-O executable".utf8).write(to: incoming)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: incoming.path)
+    }),
+    ("arm64-only executable on Intel", { try fm.copyItem(at: unsignedArm64, to: incoming) }),
+] as [(String, () throws -> Void)] {
+    if fm.fileExists(atPath: incoming.path) { try fm.removeItem(at: incoming) }
+    try configure()
+    try writeBundle(target, version: fixture.currentVersion)
+    let outcome = fixture.install(release: fallback)
+    let installed = try bundleField(target)
+    if case .failure(.installFailed) = outcome, installed == fixture.currentVersion {
+        print("Rejected \(name); original bundle preserved")
+    } else {
+        expect(false, "\(name): expected rejection and original bundle; got \(outcome), installed \(installed)")
+    }
+}
+
+fixture.hostArchitecture = "arm64"
+try writeBundle(target, version: fixture.currentVersion)
+let native = fixture.install(release: fallback)
+let nativeVersion = try bundleField(target)
+if case .success = native, nativeVersion == advertisedVersion {
+    print("Matching arm64 fallback installed in the fixture")
+} else {
+    expect(false, "matching arm64 fallback should install; got \(native), installed \(nativeVersion)")
+}
+if regressionFailures != 0 { exit(1) }
 SWIFT
 } > "$work/main.swift"
 core="$repo/Sources/DoorayBoardCore"

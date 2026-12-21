@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import DoorayBoardCore
 import Foundation
 
@@ -428,6 +429,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
                       (plist["CFBundleVersion"] as? String) == release.version else {
                     throw AppUpdateError.installFailed("다운로드한 앱의 식별자 또는 버전이 업데이트 정보와 일치하지 않습니다.")
                 }
+                try validateExecutable(in: stagedAppURL, plist: plist)
                 _ = runProcess("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", stagedAppURL.path])
                 try detachImage()
             }
@@ -453,6 +455,37 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         let plistURL = app.appendingPathComponent("Contents/Info.plist")
         guard let data = try? Data(contentsOf: plistURL) else { return nil }
         return try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+    }
+
+    private func validateExecutable(in stagedApp: URL, plist: [String: Any]) throws(AppUpdateError) {
+        let relativePath = "Contents/MacOS/DoorayBoard"
+        let executable = stagedApp.appendingPathComponent(relativePath)
+        let workspace = stagedApp.deletingLastPathComponent().resolvingSymlinksInPath()
+        let expectedPath = workspace.appendingPathComponent(stagedApp.lastPathComponent)
+            .appendingPathComponent(relativePath).path
+        var entry = stat()
+        guard (plist["CFBundleExecutable"] as? String) == "DoorayBoard",
+              lstat(executable.path, &entry) == 0,
+              (entry.st_mode & S_IFMT) == S_IFREG,
+              executable.resolvingSymlinksInPath().path == expectedPath,
+              access(executable.path, X_OK) == 0,
+              let bundle = Bundle(url: stagedApp),
+              bundle.executableURL?.resolvingSymlinksInPath().path == expectedPath else {
+            throw .installFailed("다운로드한 앱의 실행 파일이 없거나 실행할 수 없습니다. 기존 앱은 교체하지 않았습니다.")
+        }
+
+        let host = runProcess("/usr/bin/uname", arguments: ["-m"])
+        let cpuType: cpu_type_t?
+        switch host.stdout {
+        case "arm64": cpuType = CPU_TYPE_ARM64
+        case "x86_64": cpuType = CPU_TYPE_X86_64
+        default: cpuType = nil
+        }
+        // Inspect the staged Mach-O without launching it or requiring developer tools.
+        guard host.exitCode == 0, let cpuType,
+              bundle.executableArchitectures?.contains(where: { $0.int32Value == cpuType }) == true else {
+            throw .installFailed("다운로드한 앱이 이 Mac의 아키텍처에서 실행 가능한지 확인할 수 없습니다. 기존 앱은 교체하지 않았습니다.")
+        }
     }
 
     private func transferSync(
