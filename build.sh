@@ -25,17 +25,54 @@ if [[ -z "$VERSION" ]]; then
     echo "Error: Could not parse appVersion from DomainModels.swift" >&2
     exit 1
 fi
-SIGN_IDENTITY="${SIGN_IDENTITY:-DoorayBoard Local Signer}"
+LOCAL_SIGNER="DoorayBoard Local Signer"
+SIGN_IDENTITY="${SIGN_IDENTITY:-$LOCAL_SIGNER}"
 SIGN_HASH="-"
+SIGN_OPTIONS=(--force --deep)
+
+matching_signing_fingerprints() {
+    SIGN_IDENTITY="$SIGN_IDENTITY" awk '
+        BEGIN {
+            identity = ENVIRON["SIGN_IDENTITY"]
+            by_hash = length(identity) == 40 && identity ~ /^[[:xdigit:]]+$/
+            name = "\"" identity "\""
+        }
+        $1 ~ /^[0-9]+\)$/ && length($2) == 40 && $2 ~ /^[[:xdigit:]]+$/ {
+            fingerprint = toupper($2)
+            sub(/^[[:space:]]*[0-9]+\)[[:space:]]+[[:xdigit:]]+[[:space:]]+/, "")
+            if ((by_hash ? fingerprint == toupper(identity) : $0 == name) && !seen[fingerprint]++)
+                print fingerprint
+        }
+    '
+}
+
 if [[ "$SIGN_IDENTITY" != "-" ]]; then
-    CODESIGN_IDS="$(security find-identity -v -p codesigning 2>/dev/null || true)"
-    SIGN_HASH="$(
-        printf '%s\n' "$CODESIGN_IDS" | awk -v id="$SIGN_IDENTITY" '
-            index($0, "\"" id "\"") > 0 || $2 == id { print $2; exit }
-        '
-    )"
+    SIGN_HASH=
+    if [[ "$SIGN_IDENTITY" == "$LOCAL_SIGNER" ]]; then
+        # setup-signing-cert.sh registers the local signer in this keychain.
+        LOGIN_KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
+        if ! CODESIGN_IDS="$(security find-identity -v -p codesigning "$LOGIN_KEYCHAIN" 2>/dev/null)"; then
+            echo "Error: Could not list signing identities in the login keychain." >&2
+            exit 1
+        fi
+        SIGN_HASH="$(matching_signing_fingerprints <<<"$CODESIGN_IDS")"
+        if [[ -n "$SIGN_HASH" ]]; then
+            SIGN_OPTIONS+=(--keychain "$LOGIN_KEYCHAIN")
+        fi
+    fi
+    if [[ -z "$SIGN_HASH" ]]; then
+        if ! CODESIGN_IDS="$(security find-identity -v -p codesigning 2>/dev/null)"; then
+            echo "Error: Could not list signing identities in the keychain search list." >&2
+            exit 1
+        fi
+        SIGN_HASH="$(matching_signing_fingerprints <<<"$CODESIGN_IDS")"
+    fi
     if [[ -z "$SIGN_HASH" ]]; then
         echo "Error: Signing identity '$SIGN_IDENTITY' not found. Run ./setup-signing-cert.sh for the local signer, or explicitly use SIGN_IDENTITY=- for ad-hoc signing." >&2
+        exit 1
+    fi
+    if [[ "$SIGN_HASH" == *$'\n'* ]]; then
+        echo "Error: Signing identity '$SIGN_IDENTITY' is ambiguous. Specify the intended fingerprint in SIGN_IDENTITY." >&2
         exit 1
     fi
 fi
@@ -139,10 +176,9 @@ if [[ -x "$RELEASE_BIN_DIR/DoorayBoardScreenshots" ]]; then
 fi
 
 if [[ "$SIGN_IDENTITY" == Developer\ ID\ Application* ]]; then
-    codesign --force --deep --options runtime --timestamp --sign "$SIGN_HASH" "$STAGED_APP"
-else
-    codesign --force --deep --sign "$SIGN_HASH" "$STAGED_APP"
+    SIGN_OPTIONS+=(--options runtime --timestamp)
 fi
+codesign "${SIGN_OPTIONS[@]}" --sign "$SIGN_HASH" "$STAGED_APP"
 if [[ "$SIGN_HASH" == "-" ]]; then
     echo "Signed with ad-hoc identity (run ./setup-signing-cert.sh to preserve TCC across rebuilds)"
 else

@@ -39,6 +39,41 @@ else
     chmod +x "$binary"
 fi
 STUB
+cat > bin/security <<'STUB'
+#!/bin/bash
+set -eu
+[[ $1 == find-identity && $2 == -v && $3 == -p && $4 == codesigning ]]
+if [[ $# == 5 ]]; then
+    [[ $5 == "$HOME/Library/Keychains/login.keychain-db" ]]
+    case $scenario in
+        signer-login|signer-explicit-login)
+            printf '  1) %s "DoorayBoard Local Signer"\n     1 valid identities found\n' "$login_hash" ;;
+        signer-ambiguous-login)
+            printf '  1) %s "DoorayBoard Local Signer"\n  2) %s "DoorayBoard Local Signer"\n     2 valid identities found\n' "$login_hash" "$other_hash" ;;
+        signer-no-login|signer-unique-external) printf '     0 valid identities found\n' ;;
+        *) exit 90 ;;
+    esac
+    exit
+fi
+[[ $# == 4 ]]
+case $scenario in
+    signer-login|signer-explicit-login|signer-no-login|signer-ambiguous-login)
+        name='DoorayBoard Local Signer'; second_hash=$login_hash ;;
+    signer-unique-external) name='DoorayBoard Local Signer'; second_hash= ;;
+    signer-duplicate)
+        name='Fixture Signer'; second_hash=$other_hash ;;
+    signer-ambiguous|signer-fingerprint|signer-unavailable)
+        name='Fixture Signer'; second_hash=$login_hash ;;
+    *) exit 90 ;;
+esac
+printf '  1) %s "%s"\n' "$other_hash" "$name"
+[[ $scenario != signer-unavailable ]] || exit 1
+if [[ -n $second_hash ]]; then
+    printf '  2) %s "%s"\n     2 valid identities found\n' "$second_hash" "$name"
+else
+    printf '     1 valid identities found\n'
+fi
+STUB
 cat > bin/codesign <<'STUB'
 #!/bin/bash
 set -eu
@@ -58,6 +93,14 @@ if [[ $1 == --verify && $app != */.dooray-board-install.*/DoorayBoard.app ]]; th
     esac
 elif [[ $1 == --verify && $scenario:$writer == race:second ]]; then
     printf 'staged\n' >&6
+elif [[ $1 == --force && $scenario == signer-* ]]; then
+    [[ $2 == --deep ]]
+    if [[ $3 == --keychain ]]; then
+        [[ $4 == "$HOME/Library/Keychains/login.keychain-db" ]]
+        shift 2
+    fi
+    [[ $# == 5 && $3 == --sign ]]
+    printf '%s\n' "$4" > "$sandbox/signer-used"
 fi
 STUB
 cat > bin/rm <<'STUB'
@@ -100,7 +143,8 @@ prepare_previous() {
     /usr/bin/plutil -insert CFBundleIdentifier -string io.github.ddangjin.dooray-board "$app/Contents/Info.plist"
 }
 
-cases=(linked-bundle linked-contents linked-metadata linked-macos linked-executable drift verification cleanup race mixed-writers lost-ownership competing-uninstall absolute cdpath newline source-and-release-newline)
+cases=(linked-bundle linked-contents linked-metadata linked-macos linked-executable drift verification cleanup race mixed-writers lost-ownership competing-uninstall absolute cdpath newline source-and-release-newline
+       signer-login signer-explicit-login signer-ambiguous-login signer-no-login signer-unique-external signer-ambiguous signer-unavailable signer-duplicate signer-fingerprint)
 failed=0
 passed=0
 for case_name in "${cases[@]}"; do
@@ -109,6 +153,38 @@ for case_name in "${cases[@]}"; do
         export scenario=$case_name writer=second
         status=0
         case $case_name in
+            signer-*)
+                prepare_previous "$case_name"
+                export login_hash=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA other_hash=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
+                identity='Fixture Signer'
+                case $case_name in
+                    signer-login|signer-ambiguous-login|signer-no-login|signer-unique-external) identity= ;;
+                    signer-explicit-login) identity='DoorayBoard Local Signer' ;;
+                    signer-fingerprint) identity=$login_hash ;;
+                esac
+                /bin/rm -f "$sandbox/signer-used"
+                SIGN_IDENTITY="$identity" /bin/bash source-a/build.sh > build.log 2>&1 || status=$?
+                observed=none
+                if [[ -f signer-used ]]; then observed=$(<signer-used); fi
+                case $case_name in
+                    signer-ambiguous*|signer-no-login|signer-unavailable)
+                        [[ $status == 1 && $observed == none && $(<"$binary") == previous ]] ||
+                            fail "$case_name must reject unresolved signing without replacing the app (exit=$status, signer=$observed)"
+                        if [[ $case_name == signer-unavailable ]]; then
+                            grep -Fiq 'could not list' build.log || fail "$case_name did not report the lookup failure"
+                        else
+                            grep -Fiq 'ambiguous' build.log || fail "$case_name did not report the ambiguity"
+                        fi ;;
+                    *)
+                        expected=$login_hash
+                        case $case_name in
+                            signer-duplicate|signer-unique-external) expected=$other_hash ;;
+                        esac
+                        [[ $status == 0 && $observed == "$expected" ]] &&
+                            cmp -s "$binary" second/DoorayBoard ||
+                            fail "$case_name must install with $expected (exit=$status, signer=$observed)"
+                        ;;
+                esac ;;
             linked-*)
                 prepare_previous "$case_name"
                 printf 'unrelated data\n' > "$app/keep"
