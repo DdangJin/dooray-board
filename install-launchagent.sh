@@ -18,6 +18,7 @@ if [[ ! -f "$APP_BIN" || ! -s "$APP_BIN" || ! -x "$APP_BIN" ]]; then
     exit 1
 fi
 
+read_service_registration
 mkdir -p "$HOME/Library/Logs"
 
 stage=$(mktemp -d "$PLIST_PATH.XXXXXX")
@@ -103,7 +104,6 @@ EOF
 
 plutil -lint "$staged" >/dev/null
 if [[ -f $PLIST_PATH ]]; then cp -p "$PLIST_PATH" "$backup"; fi
-read_service_registration
 if (( registered )) && [[ ! -f $backup ]]; then
     echo "Error: Cannot replace $SERVICE without its previous plist." >&2
     exit 1

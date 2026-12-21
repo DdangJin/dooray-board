@@ -25,6 +25,18 @@ exec 10< "${APP_DIR%/*}"
         or die "Cannot lock the installation directory: $! Retry after the build or update finishes.\n";
 ' || exit 1
 
+launchagent_program_is_ours() {
+    /usr/bin/perl -MCwd=abs_path -e '
+        local $/;
+        my $program = <STDIN>;
+        exit 1 unless defined($program) && $program =~ m{^/} && $program !~ /\0/;
+        # A stale registration may name the exact executable after its bundle was removed.
+        exit 0 if $program eq $ARGV[0];
+        my $target = abs_path($ARGV[0]);
+        exit(!(defined($target) && -f $program && -x _ && (abs_path($program) // "") eq $target));
+    ' "$APP_BIN"
+}
+
 launchagent_is_ours() {
     local program_key=Program count index
     [[ $(plutil -extract Label raw -expect string -n -o - "$PLIST_PATH" 2>/dev/null && printf .) == "$LABEL." ]] || return 1
@@ -38,15 +50,7 @@ launchagent_is_ours() {
     fi
     if ! plutil -type Program "$PLIST_PATH" >/dev/null 2>&1; then program_key=ProgramArguments.0; fi
     plutil -extract "$program_key" raw -expect string -n -o - "$PLIST_PATH" 2>/dev/null |
-        /usr/bin/perl -MCwd=abs_path -e '
-            local $/;
-            my $program = <STDIN>;
-            exit 1 unless defined($program) && $program =~ m{^/} && $program !~ /\0/;
-            # A stale plist may name the exact executable after its bundle was removed.
-            exit 0 if $program eq $ARGV[0];
-            my $target = abs_path($ARGV[0]);
-            exit(!(defined($target) && -f $program && -x _ && (abs_path($program) // "") eq $target));
-        ' "$APP_BIN"
+        launchagent_program_is_ours
 }
 
 if [[ -L $PLIST_PATH || ( -e $PLIST_PATH && ! -f $PLIST_PATH ) ]]; then
@@ -67,23 +71,34 @@ if [[ -e $APP_DIR || -L $APP_DIR ]]; then
 fi
 
 read_service_registration() {
-    local info line status=0
+    local info line path= program= argument_zero= has_program=0 status=0
     registered=0
     info=$(launchctl print "$SERVICE" 2>/dev/null) || status=$?
     if [[ $status == 0 ]]; then
+        # Only job-level fields identify the job. Nested entries are arguments or other settings.
         while IFS= read -r line; do
-            line=${line#"${line%%[![:space:]]*}"}
-            if [[ $line == 'path = '* ]]; then
-                line=${line#path = }
-                if [[ $line == "$PLIST_PATH" || $line -ef "$PLIST_PATH" ]]; then
-                    registered=1
-                    return 0
-                fi
-                break
-            fi
+            case $line in
+                $'\tpath = '*) path=${line#$'\tpath = '} ;;
+                $'\tprogram = '*) program=${line#$'\tprogram = '}; has_program=1 ;;
+                $'\targuments = {')
+                    if IFS= read -r line && [[ $line == $'\t\t'* ]]; then
+                        argument_zero=${line#$'\t\t'}
+                    fi ;;
+            esac
         done <<< "$info"
-        echo "Error: $SERVICE is not registered from $PLIST_PATH." >&2
-        return 1
+        if [[ $path != "$PLIST_PATH" && ! $path -ef "$PLIST_PATH" ]]; then
+            echo "Error: $SERVICE is not registered from $PLIST_PATH." >&2
+            return 1
+        fi
+        # The loaded definition can differ from the plist that now occupies its path.
+        # Prefer Program when launchd reports it; otherwise use the first ProgramArguments entry.
+        if (( ! has_program )); then program=$argument_zero; fi
+        if ! printf '%s' "$program" | launchagent_program_is_ours; then
+            echo "Error: Refusing to modify $SERVICE: expected a loaded program pointing to $APP_BIN." >&2
+            return 1
+        fi
+        registered=1
+        return 0
     fi
     # launchd reports 113 for an unknown service. A missing GUI domain is not success.
     if [[ $status == 113 ]] && launchctl print "$DOMAIN" >/dev/null; then return 0; fi

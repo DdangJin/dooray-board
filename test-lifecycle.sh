@@ -46,7 +46,18 @@ case ${0##*/} in
             print) [[ $SCENARIO != domain ]] || exit 1
                 if [[ $2 == */*/* ]]; then
                     [[ -e registered ]] || exit 113
-                    printf '\tpath = %s\n' "$(<registered-path)"
+                    printf '%s = {\n\tpath = %s\n' "$2" "$(<registered-path)"
+                    if [[ $(<registered) == original ]]; then
+                        if [[ -f registered-program ]]; then
+                            printf '\tprogram = %s\n' "$(<registered-program)"
+                        fi
+                        if [[ -f registered-argument-zero ]]; then
+                            printf '\targuments = {\n\t\t%s\n\t\t--quiet\n\t}\n' "$(<registered-argument-zero)"
+                        fi
+                    else
+                        printf '\targuments = {\n\t\t%s\n\t}\n' "$sandbox/DoorayBoard.app/Contents/MacOS/DoorayBoard"
+                    fi
+                    printf '}\n'
                 fi ;;
             bootout) [[ $2 == "gui/$(id -u)/io.github.ddangjin.dooray-board" ]] || exit 90
                 [[ $SCENARIO != bootout ]] || exit 5
@@ -135,8 +146,9 @@ seed_launch_case() {
     mv "$plist.new" "$plist"
     printf 'original\n' > registered
     printf '%s\n' "$plist" > registered-path
+    printf '%s\n' "$app/Contents/MacOS/DoorayBoard" > registered-program
     printf 'unrelated\n' > other-agent
-    /bin/rm -f absolute-alias disabled lookup-error
+    /bin/rm -f absolute-alias disabled lookup-error registered-argument-zero
     : > events
 }
 run_case() {
@@ -149,6 +161,19 @@ run_case() {
         bootstrap-disabled) /bin/rm -f registered; touch disabled ;;
         alias) ln -s "$app/Contents/MacOS/DoorayBoard" absolute-alias ;;
         other-registration) printf '%s\n' "$HOME/Library/LaunchAgents/other.plist" > registered-path ;;
+        other-registered-program)
+            printf '%s\n' "$sandbox/foreign" > registered-program
+            printf '%s\n' "$app/Contents/MacOS/DoorayBoard" > registered-argument-zero ;;
+        other-registered-arguments)
+            /bin/rm -f registered-program
+            printf '%s\n' "$sandbox/foreign" > registered-argument-zero ;;
+        owned-registered-arguments)
+            /bin/rm -f registered-program
+            printf '%s\n' "$app/Contents/MacOS/DoorayBoard" > registered-argument-zero ;;
+        owned-registered-program)
+            ln -s "$app/Contents/MacOS/DoorayBoard" absolute-alias
+            printf '%s\n' "$sandbox/absolute-alias" > registered-program
+            printf '%s\n' "$sandbox/foreign" > registered-argument-zero ;;
         missing) /bin/rm -rf "$app" ;;
         foreign) plutil -replace CFBundleIdentifier -string other "$app/Contents/Info.plist" ;;
         foreign-label|foreign-plist|foreign-program-with-args|foreign-plist-missing|bad-program|bad-program-arguments|owned-arguments|owned-program-precedence)
@@ -201,6 +226,14 @@ run_case() {
                 fi ;;
             bootstrap-fresh) [[ ! -e $plist && ! -e registered ]] || exit 1 ;;
             foreign-plist-missing) cmp "$plist" original.plist && [[ ! -e $app && ! -e registered ]] || exit 1 ;;
+            other-registered-program|other-registered-arguments)
+                if ! cmp -s "$plist" original.plist || [[ $(<registered) != original ]] ||
+                   [[ $(<"$app/Contents/MacOS/DoorayBoard") != 'synthetic executable' ]] ||
+                   grep -Eq '^(launchctl (bootout|bootstrap|enable|disable) |p?kill )' events; then
+                    printf '%s %s: foreign job or installed files changed\n' "$command" "$SCENARIO" >&2
+                    cat output events >&2
+                    exit 1
+                fi ;;
             *) cmp "$plist" original.plist && [[ -d $app ]] || exit 1
                 ! grep -q '^launchctl bootstrap' events || exit 1 ;;
         esac
@@ -248,8 +281,8 @@ run_case() {
     echo "PASS $command $2"
 }
 for command in install-launchagent uninstall; do
-    for scenario in bootout domain stuck relative query query-after foreign foreign-label foreign-plist foreign-program-with-args bad-program bad-program-arguments link alias other-registration; do run_case "$command" "$scenario" 1; done
-    for scenario in absent raced unrelated normal spoofed checkout-newline owned-arguments owned-program-precedence; do run_case "$command" "$scenario" 0; done
+    for scenario in bootout domain stuck relative query query-after foreign foreign-label foreign-plist foreign-program-with-args bad-program bad-program-arguments link alias other-registration other-registered-program other-registered-arguments; do run_case "$command" "$scenario" 1; done
+    for scenario in absent raced unrelated normal spoofed checkout-newline owned-arguments owned-program-precedence owned-registered-arguments owned-registered-program; do run_case "$command" "$scenario" 0; done
 done
 run_case install-launchagent stageCleanup 0
 run_case uninstall foreign-plist-missing 1

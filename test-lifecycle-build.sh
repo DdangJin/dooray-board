@@ -255,7 +255,8 @@ touch "$sandbox/uninstall-contacted-launchctl"
 case "$1:$2" in
     "print:gui/$(id -u)/$label")
         [[ -f "$sandbox/registered" ]] || exit 113
-        printf 'path = %s\n' "$plist"
+        printf '%s = {\n\tpath = %s\n\tprogram = %s\n}\n' \
+            "$2" "$plist" "$APP_PARENT/DoorayBoard.app/Contents/MacOS/DoorayBoard"
         ;;
     "print:gui/$(id -u)") ;;
     "bootout:gui/$(id -u)/$label") /bin/rm -f "$sandbox/registered" ;;
