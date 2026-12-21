@@ -171,6 +171,8 @@ public protocol FocusModeWatcherPort: AnyObject {
     /// Takes the initial snapshot before returning; change callbacks may arrive later.
     func start()
     func stop()
+    /// Refreshes the snapshot before returning; change callbacks may arrive later.
+    func refreshFocusState() -> Bool
     func checkNow()
     func checkIfChanged()
     func setDisplaySleeping(_ sleeping: Bool)

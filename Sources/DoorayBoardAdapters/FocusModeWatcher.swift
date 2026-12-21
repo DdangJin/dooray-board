@@ -1,3 +1,4 @@
+import CoreFoundation
 import Darwin
 import DoorayBoardCore
 import Foundation
@@ -88,21 +89,35 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
 
     public static func parseAssertionsData(_ data: Data, now: Date = Date()) -> FocusReadResult {
         let nowRef = now.timeIntervalSinceReferenceDate
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let entries = json["data"] as? [[String: Any]] else {
             return .transientParseError
         }
-        let dataArr = json["data"] as? [[String: Any]] ?? []
         var lastEndRef = nowRef
-        for entry in dataArr {
-            guard let records = entry["storeAssertionRecords"] as? [[String: Any]] else { continue }
-            for rec in records {
-                let details = rec["assertionDetails"] as? [String: Any]
-                guard let endNum = details?["assertionDetailsUserVisibleEndDate"] as? NSNumber else {
-                    return .active(endDate: nil)
+        var hasIndefiniteAssertion = false
+        for entry in entries {
+            guard let records = entry["storeAssertionRecords"] as? [[String: Any]] else {
+                return .transientParseError
+            }
+            for record in records {
+                guard let rawDetails = record["assertionDetails"] else {
+                    hasIndefiniteAssertion = true
+                    continue
                 }
-                lastEndRef = max(lastEndRef, endNum.doubleValue)
+                guard let details = rawDetails as? [String: Any] else { return .transientParseError }
+                guard let rawEnd = details["assertionDetailsUserVisibleEndDate"] else {
+                    hasIndefiniteAssertion = true
+                    continue
+                }
+                guard let end = rawEnd as? NSNumber,
+                      CFGetTypeID(end) != CFBooleanGetTypeID(),
+                      end.doubleValue.isFinite else {
+                    return .transientParseError
+                }
+                lastEndRef = max(lastEndRef, end.doubleValue)
             }
         }
+        if hasIndefiniteAssertion { return .active(endDate: nil) }
         // Focus remains active until the last timed assertion ends.
         guard lastEndRef > nowRef else { return .inactive }
         return .active(endDate: Date(timeIntervalSinceReferenceDate: lastEndRef))
@@ -224,10 +239,15 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
         }
     }
 
-    public func checkNowForTesting() {
+    public func refreshFocusState() -> Bool {
         focusQueue.sync {
-            self.checkNowLocked(forceRead: true)
+            checkNowLocked(forceRead: true)
+            return isFocusActive
         }
+    }
+
+    public func checkNowForTesting() {
+        _ = refreshFocusState()
     }
 
     public func syncForTesting() {
@@ -272,7 +292,9 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
            hasConfirmedInitialState,
            let lastAssertionsStat,
            lastAssertionsStat == currentStat,
-           parseRetryToken == nil {
+           parseRetryToken == nil,
+           // The content signature does not include permission changes.
+           (!currentStat.exists || access(assertionsPath, R_OK) == 0) {
             return
         }
         let state = Self.readFocusState(at: assertionsPath, now: now)
@@ -301,6 +323,10 @@ public final class FocusModeWatcher: @unchecked Sendable, FocusModeWatcherPort {
             active = false
         case .transientParseError:
             lastAssertionsStat = nil
+            // Disabling sync cancels the timer without invalidating the last confirmed deadline.
+            if expiryToken == nil, !endDateExpired, let activeEndDate {
+                scheduleExpiryTimerLocked(for: activeEndDate)
+            }
             if allowRetry && parseRetryToken == nil {
                 parseRetryToken = scheduler.scheduleOnce(after: 0.25) { [weak self] in
                     guard let self else { return }

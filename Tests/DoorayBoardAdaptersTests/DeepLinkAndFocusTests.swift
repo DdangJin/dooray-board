@@ -189,6 +189,80 @@ struct DeepLinkAndFocusTests {
         }
     }
 
+    enum FocusPermissionCheck: CaseIterable {
+        case checkIfChanged
+        case vnodeEvent
+    }
+
+    @Test("Permission-only revocation clears indefinite Focus without forcing a read", arguments: FocusPermissionCheck.allCases)
+    func focusWatcherPermissionOnlyRevocation(_ check: FocusPermissionCheck) throws {
+        try withTempDirectory { dir in
+            let watched = dir.appendingPathComponent("DB")
+            try FileManager.default.createDirectory(at: watched, withIntermediateDirectories: false)
+            let assertions = dir.appendingPathComponent("Assertions.json")
+            let originalFile = watched.appendingPathComponent("Original.json")
+            let replacement = dir.appendingPathComponent("Replacement.json")
+            let active = Data(#"{"data":[{"storeAssertionRecords":[{}]}]}"#.utf8)
+            try Data(#"{"data":[]}"#.utf8).write(to: originalFile)
+            try active.write(to: replacement)
+            try FileManager.default.createSymbolicLink(at: assertions, withDestinationURL: originalFile)
+            let target = check == .vnodeEvent ? originalFile : replacement
+            defer { _ = chmod(target.path, 0o600) }
+
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = FocusModeWatcher(
+                dndDirPath: watched.path, assertionsPath: assertions.path,
+                clock: clock, scheduler: scheduler, callbackQueue: nil
+            )
+            let states = LockedArray<Bool>()
+            let activated = DispatchSemaphore(value: 0)
+            let deactivated = DispatchSemaphore(value: 0)
+            watcher.onFocusStateChanged = { state in
+                states.append(state)
+                if state {
+                    activated.signal()
+                } else if states.elements == [false, true, false] {
+                    deactivated.signal()
+                }
+            }
+            watcher.start()
+            defer { watcher.stop() }
+            try #require(watcher.isUsingKqueueModeForTesting)
+
+            try #require(states.elements == [false])
+            switch check {
+            case .checkIfChanged:
+                // Point outside both watched vnodes and prime the cache before chmod.
+                try FileManager.default.removeItem(at: assertions)
+                try FileManager.default.createSymbolicLink(at: assertions, withDestinationURL: target)
+                watcher.checkNowForTesting()
+            case .vnodeEvent:
+                let original = StatSnapshot.capture(path: assertions.path)
+                try active.write(to: target)
+                try #require(activated.wait(timeout: .now() + 2) == .success)
+                try #require(StatSnapshot.capture(path: assertions.path).inode == original.inode)
+            }
+
+            try #require(watcher.isFocusActive)
+            let readable = StatSnapshot.capture(path: assertions.path)
+            try #require(chmod(target.path, 0o000) == 0)
+            try #require(StatSnapshot.capture(path: assertions.path) == readable)
+            try #require(FocusModeWatcher.readFocusState(at: assertions.path, now: clock.now()) == .noAccess)
+
+            switch check {
+            case .checkIfChanged:
+                watcher.checkIfChanged()
+            case .vnodeEvent:
+                #expect(deactivated.wait(timeout: .now() + 2) == .success)
+            }
+            watcher.syncForTesting()
+            #expect(!watcher.isFocusActive)
+            #expect(states.elements == [false, true, false])
+            #expect(scheduler.pendingCount == 0)
+        }
+    }
+
     @Test("FocusModeWatcher retries transientParseError once without spin loop and fires expiry timer")
     func focusTransientRetryAndExpiry() throws {
         try withTempDirectory { dir in
@@ -234,6 +308,52 @@ struct DeepLinkAndFocusTests {
         }
     }
 
+    @Test("Sync toggle retains the expiration deadline", arguments: [[10.0], [6, 10], [6, nil]] as [[Double?]])
+    func focusExpiryAfterSyncToggle(expirations: [Double?]) throws {
+        try withTempDirectory { dir in
+            let fixtures = dir.appendingPathComponent("DB")
+            try FileManager.default.createDirectory(at: fixtures, withIntermediateDirectories: false)
+            let valid = fixtures.appendingPathComponent("Valid.json")
+            let malformed = fixtures.appendingPathComponent("Malformed.json")
+            let assertions = dir.appendingPathComponent("Assertions.json")
+            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+            let scheduler = FakeScheduler(clock: clock)
+            let records = expirations.map { duration in
+                guard let duration else { return "{}" }
+                let end = clock.now().timeIntervalSinceReferenceDate + duration
+                return #"{"assertionDetails":{"assertionDetailsUserVisibleEndDate":\#(end)}}"#
+            }.joined(separator: ",")
+            try Data(#"{"data":[{"storeAssertionRecords":[\#(records)]}]}"#.utf8).write(to: valid)
+            try Data("{malformed".utf8).write(to: malformed)
+            try FileManager.default.createSymbolicLink(at: assertions, withDestinationURL: valid)
+
+            let states = LockedArray<Bool>()
+            let watcher = FocusModeWatcher(
+                dndDirPath: fixtures.path, assertionsPath: assertions.path, clock: clock,
+                scheduler: scheduler, callbackQueue: nil
+            )
+            watcher.onFocusStateChanged = { states.append($0) }
+            watcher.start()
+            defer { watcher.stop() }
+            try #require(states.elements == [true])
+
+            try FileManager.default.removeItem(at: assertions)
+            try FileManager.default.createSymbolicLink(at: assertions, withDestinationURL: malformed)
+            watcher.setSyncEnabled(false)
+            watcher.setSyncEnabled(true)
+            watcher.syncForTesting()
+            scheduler.advance(by: 7, drain: watcher.syncForTesting)
+            #expect(states.elements == [true])
+            #expect(watcher.isFocusActive)
+
+            scheduler.advance(by: 4, drain: watcher.syncForTesting)
+            let remainsActive = expirations.contains(nil)
+            #expect(watcher.isFocusActive == remainsActive)
+            #expect(states.elements == (remainsActive ? [true] : [true, false]))
+            #expect(scheduler.pendingCount == 0)
+        }
+    }
+
     @Test("Malformed Focus reads retain known activity only until it expires", arguments: [[10.0], [6, 10], [6, nil]] as [[Double?]])
     func focusExpiryWithMalformedAssertions(expirations: [Double?]) throws {
         try withTempDirectory { dir in
@@ -275,6 +395,59 @@ struct DeepLinkAndFocusTests {
             let remainsActive = expirations.contains(nil)
             #expect(watcher.isFocusActive == remainsActive)
             #expect(states.elements == (remainsActive ? [true] : [true, false]))
+            #expect(scheduler.pendingCount == 0)
+        }
+    }
+
+    @Test("Malformed Focus payloads retain activity through retry; valid empty arrays clear it", arguments: [
+        #"{"data":null}"#,
+        #"{}"#,
+        #"{"data":[{"storeAssertionRecords":[]},{"storeAssertionRecords":null}]}"#,
+        #"{"data":[{"storeAssertionRecords":[{"assertionDetails":null}]}]}"#,
+        #"{"data":[{"storeAssertionRecords":[{"assertionDetails":{"assertionDetailsUserVisibleEndDate":null}}]}]}"#,
+        #"{"data":[{"storeAssertionRecords":[{}]},{"storeAssertionRecords":null}]}"#
+    ])
+    func focusMalformedPayloadVersusEmptyArray(malformedJSON: String) throws {
+        try withTempDirectory { dir in
+            let fixtures = dir.appendingPathComponent("DB")
+            try FileManager.default.createDirectory(at: fixtures, withIntermediateDirectories: false)
+            let active = fixtures.appendingPathComponent("Active.json")
+            let malformed = fixtures.appendingPathComponent("Malformed.json")
+            let empty = fixtures.appendingPathComponent("Empty.json")
+            let assertions = dir.appendingPathComponent("Assertions.json")
+            try Data(#"{"data":[{"storeAssertionRecords":[{"assertionDetails":{}}]}]}"#.utf8).write(to: active)
+            try Data(malformedJSON.utf8).write(to: malformed)
+            try Data(#"{"data":[{"storeAssertionRecords":[]}]}"#.utf8).write(to: empty)
+            try FileManager.default.createSymbolicLink(at: assertions, withDestinationURL: active)
+
+            let clock = FakeClock()
+            #expect(FocusModeWatcher.parseAssertionsData(Data(#"{"data":[]}"#.utf8), now: clock.now()) == .inactive)
+            let scheduler = FakeScheduler(clock: clock)
+            let states = LockedArray<Bool>()
+            let watcher = FocusModeWatcher(
+                dndDirPath: fixtures.path, assertionsPath: assertions.path, clock: clock,
+                scheduler: scheduler, callbackQueue: nil
+            )
+            watcher.onFocusStateChanged = { states.append($0) }
+            watcher.start()
+            defer { watcher.stop() }
+            try #require(states.elements == [true])
+
+            try FileManager.default.removeItem(at: assertions)
+            try FileManager.default.createSymbolicLink(at: assertions, withDestinationURL: malformed)
+            watcher.checkNowForTesting()
+            #expect(watcher.isFocusActive)
+            #expect(states.elements == [true])
+            #expect(scheduler.pendingCount == 1)
+            scheduler.advance(by: 0.25, drain: watcher.syncForTesting)
+            #expect(watcher.isFocusActive)
+            #expect(scheduler.pendingCount == 0)
+
+            try FileManager.default.removeItem(at: assertions)
+            try FileManager.default.createSymbolicLink(at: assertions, withDestinationURL: empty)
+            watcher.checkNowForTesting()
+            #expect(!watcher.isFocusActive)
+            #expect(states.elements == [true, false])
             #expect(scheduler.pendingCount == 0)
         }
     }

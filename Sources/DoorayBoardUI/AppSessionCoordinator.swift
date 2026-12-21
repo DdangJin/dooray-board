@@ -244,7 +244,9 @@ public final class AppSessionCoordinator {
 
         focusWatcher.onFocusStateChanged = { [weak self] isActive in
             Self.dispatchToMain { [weak self] in
-                self?.handleFocusStateChanged(isActive)
+                // A synchronous wake check can overtake a queued notification.
+                guard let self, self.focusWatcher.isFocusActive == isActive else { return }
+                self.handleFocusStateChanged(isActive)
             }
         }
 
@@ -478,6 +480,11 @@ public final class AppSessionCoordinator {
     }
 
     public func handleFocusStateChanged(_ isActive: Bool) {
+        updateFocusState(isActive)
+        handlePauseStateTransition()
+    }
+
+    private func updateFocusState(_ isActive: Bool) {
         settingsStore.update { settings in
             settings.isMacOSFocusActive = isActive
             if !isActive {
@@ -489,7 +496,6 @@ public final class AppSessionCoordinator {
             let syncEnabled = settingsStore.load().syncWithMacOSFocus
             logger?.log("app", "focusChanged", fields: ["active": .bool(isActive), "syncEnabled": .bool(syncEnabled)])
         }
-        handlePauseStateTransition()
     }
 
     public func handleHotKeyAction(_ action: HotKeyAction) {
@@ -565,15 +571,16 @@ public final class AppSessionCoordinator {
         doorayLogWatcher.setDisplaySleeping(false)
         threadReplyWatcher?.setDisplaySleeping(false)
         focusWatcher.setDisplaySleeping(false)
+        let settings = settingsStore.load()
+        if settings.syncWithMacOSFocus {
+            let isActive = focusWatcher.refreshFocusState()
+            if isActive != settings.isMacOSFocusActive { updateFocusState(isActive) }
+        }
         let wasDisplaySleeping = engine.snapshot.isDisplaySleeping
         overlayCoordinator.setDisplaySleeping(false)
         applyEffects(engine.setDisplaySleeping(false))
-        if settingsStore.load().syncWithMacOSFocus {
-            focusWatcher.checkNow()
-        }
         handlePauseStateTransition()
         pruneExpiredNotifications()
-        applyEffects(engine.wakeDueSnoozedCards())
         overlayCoordinator.relayoutIfNeeded()
         overlayCoordinator.refreshClock()
         if !wasDisplaySleeping {

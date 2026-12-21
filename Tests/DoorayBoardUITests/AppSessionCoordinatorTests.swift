@@ -219,9 +219,23 @@ final class AppSessionCoordinatorTests: XCTestCase {
         var onFocusStateChanged: (@Sendable (Bool) -> Void)?
         var checkNowCount = 0
         var focusAtStartup = false
+        var focusOnNextCheck: Bool?
         func start() { isFocusActive = focusAtStartup }
         func stop() {}
         func checkNow() { checkNowCount += 1 }
+        func refreshFocusState() -> Bool {
+            checkNow()
+            if let focusOnNextCheck {
+                isFocusActive = focusOnNextCheck
+                self.focusOnNextCheck = nil
+            }
+            return isFocusActive
+        }
+
+        func publishFocusState(_ active: Bool) {
+            isFocusActive = active
+            onFocusStateChanged?(active)
+        }
     }
 
     private final class FakeAttachmentEnricher: @unchecked Sendable, AttachmentEnricherPort {
@@ -1132,6 +1146,51 @@ final class AppSessionCoordinatorTests: XCTestCase {
             h.coordinator.handleWatcherEvent(.notifications([bannerNote(1, "Fresh", room: "101")]))
             XCTAssertEqual(h.overlay.activeBannerCount, syncEnabled ? 0 : 1)
             XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, syncEnabled ? 1 : 0)
+        }
+    }
+
+    func testWakeKeepsDueSnoozeQueuedWhenFocusChangesDuringSleep() {
+        for (startsFocused, focusActive, reportBeforeWake, syncEnabled) in [
+            (false, false, false, true), (true, false, false, true), (false, true, true, true),
+            (false, true, false, false), (false, true, false, true)
+        ] {
+            let scenario = "initial focus=\(startsFocused), wake focus=\(focusActive), reported before wake=\(reportBeforeWake), sync=\(syncEnabled)"
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: .banner, toastDuration: 0, syncWithMacOSFocus: syncEnabled
+            ))
+            defer { h.overlay.stop() }
+            h.coordinator.initializeFocusState()
+            let checksBeforeWake = h.focusWatcher.checkNowCount
+            let note = bannerNote(1, "Review after sleep", room: "101")
+            h.coordinator.handleWatcherEvent(.notifications([note]))
+            h.coordinator.applyEffects(h.engine.snoozeCard(cardId: note.id, duration: 60))
+            if startsFocused { h.focusWatcher.publishFocusState(true) }
+            h.coordinator.handleDisplaySleeping()
+            h.clock.current = h.clock.now().addingTimeInterval(61)
+            XCTAssertEqual(h.engine.snapshot.snoozedCards.count, 1, scenario)
+            XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty, scenario)
+
+            if reportBeforeWake {
+                h.focusWatcher.publishFocusState(focusActive)
+            } else {
+                h.focusWatcher.focusOnNextCheck = focusActive
+            }
+            h.coordinator.handleDisplayOrSystemWake()
+            XCTAssertEqual(h.focusWatcher.checkNowCount - checksBeforeWake, syncEnabled ? 1 : 0, scenario)
+
+            let paused = focusActive && syncEnabled
+            XCTAssertEqual(h.engine.snapshot.snoozedCards.count, paused ? 1 : 0, scenario)
+            XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), paused ? [] : [note.id], scenario)
+            if paused {
+                // A callback from an older snapshot must not undo the wake check.
+                h.focusWatcher.onFocusStateChanged?(false)
+                XCTAssertEqual(h.engine.snapshot.snoozedCards.count, 1, scenario)
+                XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty, scenario)
+            }
+            if !reportBeforeWake { h.focusWatcher.publishFocusState(focusActive) }
+            if paused { h.focusWatcher.publishFocusState(false) }
+            XCTAssertTrue(h.engine.snapshot.snoozedCards.isEmpty, scenario)
+            XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), [note.id], scenario)
         }
     }
 

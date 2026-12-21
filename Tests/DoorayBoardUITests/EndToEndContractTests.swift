@@ -164,6 +164,7 @@ final class EndToEndContractTests: XCTestCase {
         var syncEnabledCalls: [Bool] = []
         func start() {}
         func stop() {}
+        func refreshFocusState() -> Bool { isFocusActive }
         func checkNow() {}
         func setSyncEnabled(_ enabled: Bool) { syncEnabledCalls.append(enabled) }
     }
