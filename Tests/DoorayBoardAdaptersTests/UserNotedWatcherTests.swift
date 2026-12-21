@@ -58,8 +58,8 @@ struct UserNotedWatcherTests {
         }
     }
 
-    @Test("Delivers a reused record ID written before the first poll after an in-place reset")
-    func deliversReusedIDBeforeFirstPollAfterCursorReset() throws {
+    @Test("Delivers a reused record ID written before the first poll after an in-place reset", arguments: [0.0, 1.0])
+    func deliversReusedIDBeforeFirstPollAfterCursorReset(resetOffset: TimeInterval) throws {
         try withTempDirectory { dir in
             let dbPath = dir.appendingPathComponent("db").path
             let clock = FakeClock()
@@ -67,7 +67,7 @@ struct UserNotedWatcherTests {
             withTempSQLiteDB(at: dbPath) { db in
                 execSQLite(db, schemaSQL)
                 execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (1, 'com.dooray.messenger');")
-                for id: Int64 in [1, 30] {
+                for id in Int64(1)...30 {
                     insertTestRecord(db, recId: id, appId: 1, deliveredDate: clock.now(),
                                      data: makeNotifPlist(title: "History", subtitle: "", body: "Old notification"))
                 }
@@ -83,7 +83,8 @@ struct UserNotedWatcherTests {
             try #require(watcher.currentStatus == .watching(appId: 1, lastRecId: 30))
             try #require(titles.isEmpty)
 
-            clock.advance(by: 1)
+            // The retained history row is outside the recent 20. Only row 2 was replaced.
+            clock.advance(by: resetOffset)
             withTempSQLiteDB(at: dbPath) { db in
                 execSQLite(db, "BEGIN; DELETE FROM record WHERE rec_id > 1;")
                 insertTestRecord(db, recId: 2, appId: 1, deliveredDate: clock.now(),
@@ -94,13 +95,20 @@ struct UserNotedWatcherTests {
             #expect(watcher.currentStatus == .watching(appId: 1, lastRecId: 2))
             #expect(titles.elements == ["Fresh"])
 
-            clock.advance(by: 1)
             withTempSQLiteDB(at: dbPath) { db in
                 insertTestRecord(db, recId: 3, appId: 1, deliveredDate: clock.now(),
                                  data: makeNotifPlist(title: "Later", subtitle: "", body: "Next notification"))
             }
             watcher.pollOnceForTesting(force: true)
             watcher.pollOnceForTesting(force: true)
+            #expect(titles.elements == ["Fresh", "Later"])
+
+            // A second rewind at the same instant must not deliver the surviving row 2 again.
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, "DELETE FROM record WHERE rec_id = 3;")
+            }
+            watcher.pollOnceForTesting(force: true)
+            #expect(watcher.currentStatus == .watching(appId: 1, lastRecId: 2))
             #expect(titles.elements == ["Fresh", "Later"])
         }
     }
