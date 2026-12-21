@@ -49,7 +49,14 @@ public final class BannerCardView: AccessibleCardContainerView {
         didSet { if onHideBannerStack == nil { cancelGestures() } }
     }
     var openActionTitle: () -> String = { "대화방 열기" }
-    var messageCount = 1
+    var messageCount = 1 {
+        didSet {
+            // A reused banner can switch between opening and expanding while pressed.
+            if pressOrigin != nil && (oldValue > 1) != (messageCount > 1) {
+                cancelGestures()
+            }
+        }
+    }
     var isExpanded = false {
         didSet {
             guard isExpanded != oldValue else { return }

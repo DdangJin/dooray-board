@@ -2692,6 +2692,52 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertEqual(threadBanner.bodyTextForTesting, "이원경: 좋습니당")
     }
 
+    func testPartialReadBetweenPressAndReleaseDoesNotOpenBanner() throws {
+        try assertInterruptedBannerPress(partialRead: true)
+    }
+
+    func testNewDeliveryBetweenPressAndReleaseDoesNotExpandBanner() throws {
+        try assertInterruptedBannerPress(partialRead: false)
+    }
+
+    private func assertInterruptedBannerPress(partialRead: Bool) throws {
+        // Bottom anchoring keeps the window-local pointer position steady as the card changes height.
+        let settings = SettingsSnapshot(displayMode: .banner, toastDuration: 0, bannerPosition: .bottomRight)
+        let overlay = makeBannerCoordinator(settings: settings)
+        defer { overlay.stop() }
+        let notes = (1...2).map { i in
+            DoorayNotification(recId: Int64(i), title: "Room", subtitle: nil, body: "Text \(i)",
+                               deliveredDate: Date(timeIntervalSince1970: Double(i)), isTest: false, channelId: "42")
+        }
+        var opened: [UUID] = []
+        overlay.onBannerActivated = { note, _ in opened.append(note.id) }
+        overlay.apply(partialRead ? notes.map { .showBanner($0) } : [.showBanner(notes[0])])
+        let panel = try XCTUnwrap(overlay.activeBannerPanelsForTesting.first)
+        let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+        card.layoutSubtreeIfNeeded()
+        let point = NSPoint(x: card.bounds.midX, y: 22)
+        let down = try makeMouseEvent(type: .leftMouseDown, in: panel, at: point, from: card)
+        let screenPoint = panel.convertPoint(toScreen: down.locationInWindow)
+        XCTAssertTrue(card.hitTest(card.convert(point, to: card.superview)) === card)
+        panel.sendEvent(down)
+
+        overlay.apply([partialRead ? .dismissBanner(notes[0].id) : .showBanner(notes[1])])
+        XCTAssertTrue(overlay.activeBannerPanelsForTesting.first === panel)
+        XCTAssertTrue(panel.contentView === card)
+        card.layoutSubtreeIfNeeded()
+        let releasePoint = card.convert(panel.convertPoint(fromScreen: screenPoint), from: nil)
+        XCTAssertTrue(card.hitTest(card.convert(releasePoint, to: card.superview)) === card)
+        panel.sendEvent(try makeMouseUpEvent(in: panel, at: releasePoint, from: card))
+
+        XCTAssertEqual(opened, [], "A press that started as expand must not open Messenger")
+        XCTAssertFalse(panel.isExpanded, "A press that started as open must not expand the group")
+
+        panel.sendEvent(try makeMouseEvent(type: .leftMouseDown, in: panel, at: releasePoint, from: card))
+        panel.sendEvent(try makeMouseUpEvent(in: panel, at: releasePoint, from: card))
+        XCTAssertEqual(opened, partialRead ? [notes[1].id] : [], "A fresh click uses the updated action")
+        XCTAssertEqual(panel.isExpanded, !partialRead)
+    }
+
     func testBannerExpansionKeepsFocusAndDoesNotOpenUntilExplicitAction() throws {
         let overlay = makeBannerCoordinator(settings: SettingsSnapshot(displayMode: .banner, toastDuration: 8))
         defer { overlay.stop() }
@@ -2726,8 +2772,15 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertEqual(dismissed, 0)
         let open = try XCTUnwrap(card.actionButtons.first { $0.toolTip == "대화방 열기" })
         card.layoutSubtreeIfNeeded()
-        try performClick(on: open, in: panel, at: NSPoint(x: open.bounds.midX, y: open.bounds.midY))
-        XCTAssertEqual(opened, [false])
+        let point = NSPoint(x: open.bounds.midX, y: open.bounds.midY)
+        for optionPressed in [false, true] {
+            panel.sendEvent(try makeMouseEvent(type: .leftMouseDown, in: panel, at: point, from: open,
+                                              optionPressed: optionPressed))
+            panel.sendEvent(try makeMouseUpEvent(in: panel, at: point, from: open, optionPressed: optionPressed))
+        }
+        XCTAssertEqual(opened, [false, true], "The footer Open button honors Option on pointer clicks")
+        XCTAssertTrue(open.accessibilityPerformPress())
+        XCTAssertEqual(opened, [false, true, false], "Assistive activation uses the configured default")
     }
 
     func testOutOfOrderAttachmentsUseDisplayedLinkInBothStates() throws {

@@ -1566,6 +1566,9 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         let open = PillActionButton(title: title, trailingSymbol: "arrow.up.right", toolTip: title) { [weak card] in
             card?.onActivate?(false)
         }
+        open.onPointerTap = { [weak card] flags in
+            card?.onActivate?(flags.contains(.option))
+        }
         openButton = open
         let link = PillActionButton(leadingSymbol: "link", toolTip: "첨부 링크 열기") { [weak self] in
             guard let self, let url = self.expandedAttachmentURL else { return }

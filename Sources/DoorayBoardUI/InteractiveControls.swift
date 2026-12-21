@@ -80,6 +80,7 @@ public final class PillActionButton: NSView {
     }
 
     public var onTap: (() -> Void)?
+    var onPointerTap: ((NSEvent.ModifierFlags) -> Void)?
 
     func cancelPress() {
         if isPressed { isPressed = false }
@@ -334,7 +335,10 @@ public final class PillActionButton: NSView {
         isPressed = false
         guard isEnabled, wasPressed else { return }
         let pt = convert(event.locationInWindow, from: nil)
-        if bounds.contains(pt) {
+        guard bounds.contains(pt) else { return }
+        if let onPointerTap {
+            onPointerTap(event.modifierFlags)
+        } else {
             onTap?()
         }
     }
