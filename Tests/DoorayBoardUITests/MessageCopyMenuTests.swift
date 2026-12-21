@@ -134,6 +134,68 @@ final class MessageCopyMenuTests: XCTestCase {
         }
     }
 
+    private func makeOverflowingBoardCard(newestFirst numbers: [Int]) -> BoardCardView {
+        let messages = numbers.map { number in
+            let attachment = number == 1
+                ? NotificationAttachment(title: "Revision note", text: "Approved without changes", titleLink: nil, colorHex: nil)
+                : nil
+            return DoorayNotification(
+                recId: Int64(number), title: "Review Room", subtitle: nil, body: "Update \(number)",
+                sender: "Taylor", cleanBody: "Update \(number)", priority: .group,
+                deliveredDate: Date(timeIntervalSince1970: Double(1_000 + number)),
+                isTest: true, channelId: "77", attachment: attachment
+            )
+        }
+        var card = ChannelCard(channelId: "77", title: "Review Room", messages: messages)
+        card.messageDisplayLimit = 8
+        return BoardCardView(
+            frame: NSRect(x: 0, y: 0, width: 420, height: 260), card: card, isHighlighted: false,
+            scale: .medium, isExpanded: true, onActivate: { _ in }, onDismiss: {}, onMute: {}, onTogglePin: {},
+            onSnooze: { _ in }, onOpenAttachmentLink: { _ in }, onToggleExpand: {}
+        )
+    }
+
+    private func boardText(in view: NSView) -> [String] {
+        let labels = view.subviews.compactMap { ($0 as? NSTextField)?.stringValue }
+        return labels + view.subviews.flatMap { boardText(in: $0) }
+    }
+
+    private func expectedConversation(through latest: Int) -> String {
+        let oldest = "[Review Room]\n(테스트) Taylor: Update 1\nRevision note\nApproved without changes"
+        return oldest + (2...latest).map { "\n(테스트) Taylor: Update \($0)" }.joined()
+    }
+
+    func testBoardCopiesRetainedConversationWithoutDisplayingOverflow() async throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let board = makeOverflowingBoardCard(newestFirst: Array((1...9).reversed()))
+        let labels = boardText(in: board)
+        XCTAssertTrue(labels.contains("이전 메시지 1건 생략됨"))
+        XCTAssertTrue(labels.contains { $0.contains("Update 2") })
+        XCTAssertFalse(labels.contains { $0.contains("Update 1") || $0.contains("Approved without changes") })
+
+        try Self.withPasteboardDouble { pasteboard in
+            let menu = board.contextMenuForTesting()
+            XCTAssertEqual(try perform("전체 대화 복사", in: menu, capturing: pasteboard),
+                           expectedConversation(through: 9))
+            XCTAssertEqual(try perform("메시지 복사", in: menu, capturing: pasteboard), "[Review Room] Taylor: Update 9")
+        }
+    }
+
+    func testBoardCopiesRetainedConversationChronologicallyAfterReplay() async throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        // Replay reserves the last visible slot for Update 1, displacing Update 3 into overflow.
+        let board = makeOverflowingBoardCard(newestFirst: [10, 9, 8, 7, 6, 5, 4, 1, 3, 2])
+        let labels = boardText(in: board)
+        XCTAssertTrue(labels.contains("이전 메시지 2건 생략됨"))
+        XCTAssertTrue(labels.contains { $0.contains("Approved without changes") })
+        XCTAssertFalse(labels.contains { $0.contains("Update 3") })
+
+        try Self.withPasteboardDouble { pasteboard in
+            XCTAssertEqual(try perform("전체 대화 복사", in: board.contextMenuForTesting(), capturing: pasteboard),
+                           expectedConversation(through: 10))
+        }
+    }
+
     func testBoardMessageCopyMenuSeparatesTextFromAttachmentLink() async throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
         try Self.withPasteboardDouble { pasteboard in

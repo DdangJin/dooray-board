@@ -2251,7 +2251,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     @objc private func contextCopyFullConversation() {
-        let text = MessageCopy.conversation(card.messages.reversed(), title: card.title, calendar: calendar)
+        let text = MessageCopy.conversation(card.retainedMessagesChronologically, title: card.title, calendar: calendar)
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)

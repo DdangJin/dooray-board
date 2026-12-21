@@ -833,6 +833,11 @@ public struct ChannelCard: Equatable, Sendable, Identifiable {
 
     public var totalMessageCount: Int { retainedMessages.count }
 
+    package var retainedMessagesChronologically: [DoorayNotification] {
+        // Replay can move an older message into the rendered prefix without changing its receipt date.
+        retainedMessages.reversed().sorted { $1.precedesOnCard($0) }
+    }
+
     public var latestDate: Date? {
         retainedMessages.first?.deliveredDate
     }
