@@ -3020,6 +3020,56 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.engine.snapshot.cards.first?.summaryText, "승인 요청")
     }
 
+    func testCriticalMemoryPressureStopsBoardSummaryAndIgnoresLateResult() async throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, targetDisplayName: "Offscreen Display", targetDisplayId: 1,
+            enableOnDeviceSummary: true
+        ))
+        defer { h.overlay.stop() }
+        h.summarizer.deferred = true
+        let note = DoorayNotification(
+            recId: 301, title: "Release", subtitle: nil, body: String(repeating: "Review the deployment plan. ", count: 8),
+            sender: "Participant", priority: .group, deliveredDate: h.clock.now(), isTest: false, channelId: "50"
+        )
+        h.coordinator.handleWatcherEvent(.notifications([note]))
+        let first = try XCTUnwrap(h.summarizer.replies.first)
+        func label() -> String? {
+            h.overlay.boardPanelForTesting?.cardViewsForTesting.first?.summaryLabelTextForTesting
+        }
+        XCTAssertEqual(h.engine.snapshot.cards.first?.isSummarizing, true)
+        XCTAssertEqual(label(), "요약 생성 중…")
+
+        h.coordinator.handleMemoryPressure(critical: false)
+        XCTAssertEqual(h.engine.snapshot.cards.first?.isSummarizing, true)
+        first(.transientSkip)
+        await drainSummaryCallbacks()
+        XCTAssertEqual(h.engine.snapshot.cards.first?.isSummarizing, false)
+
+        h.coordinator.applyEffects(h.engine.refreshSummariesForSettingsChange())
+        XCTAssertEqual(h.engine.snapshot.cards.first?.isSummarizing, true)
+        let cancelled = try XCTUnwrap(h.summarizer.replies.last)
+        XCTAssertEqual(h.summarizer.calls.count, 2)
+        h.coordinator.handleMemoryPressure(critical: true)
+        XCTAssertEqual(h.engine.snapshot.cards.first?.isSummarizing, false)
+        XCTAssertNotEqual(label(), "요약 생성 중…")
+        XCTAssertEqual(h.summarizer.purgeCalls, [false, true])
+        XCTAssertEqual(h.summarizer.calls.count, 2)
+
+        // A successful result may already be queued when the adapter is purged.
+        cancelled(.success(CardSummaryResult(text: "Obsolete result")))
+        await drainSummaryCallbacks()
+        XCTAssertNil(h.engine.snapshot.cards.first?.summaryText)
+        XCTAssertEqual(h.engine.snapshot.cards.first?.isSummarizing, false)
+
+        h.coordinator.applyEffects(h.engine.refreshSummariesForSettingsChange())
+        XCTAssertEqual(h.summarizer.calls.count, 3)
+        XCTAssertEqual(h.summarizer.calls.first?.fingerprint, h.summarizer.calls.last?.fingerprint)
+        try XCTUnwrap(h.summarizer.replies.last)(.success(CardSummaryResult(text: "Review deployment")))
+        await drainSummaryCallbacks()
+        XCTAssertEqual(h.engine.snapshot.cards.first?.isSummarizing, false)
+        XCTAssertEqual(label(), "Review deployment")
+    }
+
     func testOnDeviceSummaryCoordinatorAndCardStripWiring() throws {
         let baseNow = Date(timeIntervalSince1970: 1_796_173_200)
         let h = makeHarness(

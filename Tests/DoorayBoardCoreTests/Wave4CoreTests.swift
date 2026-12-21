@@ -363,6 +363,48 @@ struct Wave4CoreTests {
         _ = cardId
     }
 
+    @Test("Acknowledgments do not hide retained substantive messages from board summaries")
+    func acknowledgmentsBeyondRenderedRowsPreserveSummary() throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, enableOnDeviceSummary: true))
+
+        func show(_ id: Int, _ body: String) -> [BoardEffect] {
+            h.engine.show(DoorayNotification(
+                recId: Int64(id), title: "Release", subtitle: nil, body: body,
+                sender: "Participant", priority: .group, deliveredDate: h.clock.now().addingTimeInterval(Double(id)),
+                isTest: false, channelId: "50"
+            ))
+        }
+
+        func requests(in effects: [BoardEffect]) -> [String] {
+            effects.compactMap { if case .requestCardSummary(_, let fingerprint) = $0 { fingerprint } else { nil } }
+        }
+
+        for id in 1...6 { _ = show(id, "Review the deployment plan for stage \(id)") }
+        let fingerprint = try #require(requests(in: show(7, "Confirm readiness before deployment")).first)
+        let cardID = try #require(h.engine.snapshot.cards.first?.id)
+        h.engine.applyCardSummary(cardId: cardID, fingerprint: fingerprint, summary: "Confirm readiness")
+
+        for id in 8...15 {
+            #expect(requests(in: show(id, "OK")).isEmpty)
+        }
+
+        let after = try #require(h.engine.snapshot.cards.first)
+        #expect(after.messages.map(\.recId) == [15, 14, 13, 12, 11, 10, 9, 8])
+        #expect(after.totalMessageCount == 15)
+        #expect(after.summaryText == "Confirm readiness")
+        #expect(CardSummaryPolicy.shouldSummarize(after))
+        #expect(CardSummaryPolicy.promptMessages(for: after).map(\.recId) == [7, 6, 5, 4, 3, 2])
+        #expect(CardSummaryPolicy.fingerprint(for: after) == fingerprint)
+
+        let updated = try #require(requests(in: show(16, "Delay deployment until tomorrow")).first)
+        #expect(updated != fingerprint)
+        #expect(h.engine.snapshot.cards.first?.summaryText == "Confirm readiness")
+        h.engine.applyCardSummary(cardId: cardID, fingerprint: fingerprint, summary: "Obsolete result")
+        #expect(h.engine.snapshot.cards.first?.summaryText == "Confirm readiness")
+        h.engine.applyCardSummary(cardId: cardID, fingerprint: updated, summary: "Delay deployment")
+        #expect(h.engine.snapshot.cards.first?.summaryText == "Delay deployment")
+    }
+
     enum AttachmentSummaryReplacement: CaseIterable {
         case shortURL, longURL, changedPrompt
     }

@@ -684,7 +684,8 @@ extension BoardEngine {
         return [.renderBoard(_snapshot)]
     }
 
-    public func purgeCachesOnMemoryPressure(critical: Bool) {
+    @discardableResult
+    public func purgeCachesOnMemoryPressure(critical: Bool) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
 
@@ -724,8 +725,13 @@ extension BoardEngine {
             }
             summaryCacheOrder.removeFirst(excess)
         }
+        var summaryDisplayChanged = false
         if critical {
             inFlightSummaryFingerprints.removeAll()
+            for i in _snapshot.cards.indices where _snapshot.cards[i].isSummarizing {
+                _snapshot.cards[i].isSummarizing = false
+                summaryDisplayChanged = true
+            }
             failedSummaryFingerprints.removeAll()
             failedSummaryFingerprintOrder.removeAll()
             var liveIds: Set<UUID> = []
@@ -743,5 +749,11 @@ extension BoardEngine {
             observedSendersByChannelKey.removeAll()
             observedSendersChannelKeyOrder.removeAll()
         }
+        guard summaryDisplayChanged else { return [] }
+        let settings = settingsStore.load()
+        guard settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden else {
+            return []
+        }
+        return [.renderBoard(_snapshot)]
     }
 }

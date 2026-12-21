@@ -174,5 +174,6 @@ public protocol BoardEngineProtocol: AnyObject {
     @discardableResult
     func refreshSummariesForSettingsChange() -> [BoardEffect]
     func nextAutoExpireDate(settings: SettingsSnapshot, now: Date) -> Date?
-    func purgeCachesOnMemoryPressure(critical: Bool)
+    @discardableResult
+    func purgeCachesOnMemoryPressure(critical: Bool) -> [BoardEffect]
 }

@@ -684,11 +684,14 @@ public final class AppSessionCoordinator {
     }
 
     public func handleMemoryPressure(critical: Bool) {
-        if critical { overlayCoordinator.cancelBannerSummaries() }
+        if critical {
+            overlayCoordinator.cancelBannerSummaries()
+            boardSummaryRequests.removeAll()
+        }
         attachmentEnricher.purgeCachesOnMemoryPressure(critical: critical)
         threadReplyWatcher?.purgeCachesOnMemoryPressure(critical: critical)
         summarizer?.purgeCachesOnMemoryPressure(critical: critical)
-        engine.purgeCachesOnMemoryPressure(critical: critical)
+        applyEffects(engine.purgeCachesOnMemoryPressure(critical: critical))
         logger?.log("app", "memoryPressureHandled", level: .warning, fields: ["critical": .bool(critical)])
     }
 

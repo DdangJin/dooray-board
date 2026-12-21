@@ -136,10 +136,10 @@ public enum CardSummaryPolicy {
     }
 
     public static func shouldSummarize(_ card: ChannelCard) -> Bool {
-        guard !card.messages.isEmpty, !card.containsOnlyTest else { return false }
+        guard !card.retainedMessages.isEmpty, !card.containsOnlyTest else { return false }
         var count = 0
         var length = 0
-        for message in card.messages where isSubstantive(message) {
+        for message in card.retainedMessages where isSubstantive(message) {
             count += 1
             if count >= minMessageCount { return true }
             length += message.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines).count
@@ -173,10 +173,10 @@ public enum CardSummaryPolicy {
 
     package static let compactPromptMessageLimit = 3
 
-    /// Select substantive messages before clipping either prompt window, newest first.
+    /// Select substantive messages from the bounded retention, not the rendered rows.
     package static func promptMessages(for card: ChannelCard) -> [DoorayNotification] {
-        let substantive = Array(card.messages.lazy.filter(isSubstantive).prefix(6))
-        return substantive.isEmpty ? Array(card.messages.prefix(6)) : substantive
+        let substantive = Array(card.retainedMessages.lazy.filter(isSubstantive).prefix(6))
+        return substantive.isEmpty ? Array(card.retainedMessages.prefix(6)) : substantive
     }
 
     public static func fingerprint(for card: ChannelCard) -> String {
