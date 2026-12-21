@@ -289,7 +289,12 @@ final class BannerPanelRegionTests: XCTestCase {
             let windowPoint = card.convert(point, to: nil)
             // These events are never posted. A windowless event reports a screen point,
             // so encode the desired window-local numbers in Quartz screen coordinates.
-            let screenHeight = CGDisplayBounds(CGMainDisplayID()).height
+            // AppKit's screen transform can differ from the current main display after a display change.
+            let origin = try XCTUnwrap(CGEvent(
+                scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: 0, wheel2: 0, wheel3: 0
+            ))
+            origin.location = .zero
+            let screenHeight = try XCTUnwrap(NSEvent(cgEvent: origin)).locationInWindow.y
             for (phase, delta, expected): (CGScrollPhase, Int32, NSEvent.Phase) in [
                 (.began, 0, .began), (.changed, -80, .changed), (.ended, 0, .ended)
             ] {
