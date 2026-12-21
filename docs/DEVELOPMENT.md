@@ -109,9 +109,18 @@ CI checks each non-merge commit in the push or PR range, not the combined diff.
 For a new `main` ref, CI checks the push event's commit list against the checked-out tip.
 It rejects an incomplete list or one at the webhook limit instead of scanning inherited history.
 Review documentation impact manually for merge conflict resolutions.
-After `git commit --amend`, run `./check-docs.sh --commit HEAD`: the hook only
-sees the staged delta against the previous HEAD. The check enforces coverage or
-an explicit reason, not the accuracy of either.
+
+For a non-merge amendment, use the installed or chained hook and run
+`./check-docs.sh --amend "$(git rev-parse --verify HEAD)"`. It opens the commit
+message editor; add `--no-edit` to keep the message or `-m "message"` to replace it.
+The hook checks the proposed replacement against the original parent (or the
+empty tree for a root commit), including any retained `Docs-Skip` trailers.
+The command rejects a stale target or a shallow checkout.
+
+A plain `git commit --amend` still checks only the staged delta against the
+previous HEAD. After it succeeds, run `./check-docs.sh --commit HEAD` to check the
+whole replacement. The check enforces coverage or an explicit reason, not the
+accuracy of either.
 
 ## 3. Tests (`Tests/DoorayBoardCoreTests/`, `Tests/DoorayBoardAdaptersTests/`, `Tests/DoorayBoardUITests/`, `test.sh`)
 - **Red → Green → Refactor**: name one behavior and its failure mode before changing production code. Use `swift test --filter 'SuiteName/testName'` and check the test name and failing assertion in the output. A passing test before the fix does not reproduce the defect.

@@ -310,6 +310,80 @@ expect 2 env EVENT=push BEFORE="$zeros" SHA="$first_push_tip" \
     GITHUB_EVENT_PATH="$tmp/missing.json" bash -eo pipefail "$first_push_step"
 contains 'invalid or incomplete first-push commit list'
 
+mkdir "$tmp/amend"
+cd "$tmp/amend"
+GIT_TEMPLATE_DIR= git init -q
+git config core.hooksPath "$source_dir/.githooks"
+cp "$source_dir/check-docs.sh" .
+amend_seed=$(make_commit 'Amend fixture base')
+git update-ref HEAD "$amend_seed"
+put "$banner" changed
+trailer="Docs-Skip: readme,usage,development,images — $reason"
+amend_message=$'Internal layout\n\n'"$trailer"
+expect 0 git commit -qm "$amend_message"
+amend_head=$(git rev-parse HEAD)
+amend_message=$'Clarify the layout change\n\n'"$trailer"
+expect 1 git commit --allow-empty -qm "$amend_message"
+contains 'only missing keys'
+put README.md 'docs-only change'
+expect 1 git commit -qm "$amend_message"
+contains 'only missing keys'
+remove README.md
+expect 0 env DOORAY_BOARD_DOCS_AMEND_HEAD="$amend_head" git commit --amend -qm "$amend_message"
+[[ $(git rev-parse HEAD^) == "$amend_seed" ]]
+expect 0 ./check-docs.sh --commit HEAD
+
+amend_head=$(git rev-parse HEAD)
+expect 2 ./check-docs.sh --amend "$amend_seed" --no-edit
+contains 'amend target must be the full object ID of current HEAD'
+expect 2 ./check-docs.sh --amend HEAD --no-edit
+contains 'amend target must be the full object ID of current HEAD'
+expect 2 ./check-docs.sh --amend "$amend_head" --no-amend
+expect 1 env DOORAY_BOARD_DOCS_AMEND_HEAD="$amend_seed" git commit --amend --no-edit
+contains 'amend target must be the full object ID of current HEAD'
+[[ $(git rev-parse HEAD) == "$amend_head" ]]
+
+put Sources/DoorayBoardAdapters/Fixture.swift changed
+expect 1 ./check-docs.sh --amend "$amend_head" --no-edit
+contains 'missing architecture (docs/ARCHITECTURE.md)'
+[[ $(git rev-parse HEAD) == "$amend_head" ]]
+put docs/ARCHITECTURE.md updated
+expect 0 ./check-docs.sh --amend "$amend_head" --no-edit
+expect 0 ./check-docs.sh --range "$amend_seed" HEAD
+amend_head=$(git rev-parse HEAD)
+printf '%s\n' "$amend_head" > .git/shallow
+expect 2 ./check-docs.sh --amend "$amend_head" --no-edit
+contains 'full Git history is required'
+[[ $(git rev-parse HEAD) == "$amend_head" ]]
+rm .git/shallow
+
+git read-tree --empty
+put "$banner" first-change
+amend_root=$(make_commit "$amend_message")
+git update-ref HEAD "$amend_root"
+expect 1 ./check-docs.sh --amend "$amend_root" -m 'Root replacement without coverage'
+contains 'missing images (docs/images/banner-*.png)'
+expect 0 ./check-docs.sh --amend "$amend_root" -m $'Clarify the initial layout\n\n'"$trailer"
+expect 0 ./check-docs.sh --commit HEAD
+[[ $(git rev-parse HEAD) != "$amend_root" && $(git rev-list --count HEAD) == 1 ]]
+
+amend_merge=$(make_commit 'Merge fixture' -p "$amend_root" -p "$amend_head")
+git update-ref HEAD "$amend_merge"
+expect 2 ./check-docs.sh --amend "$amend_merge" --no-edit
+contains 'merge commits require manual documentation review'
+expect 0 ./check-docs.sh --commit HEAD
+
+missing_parent=$(printf 'fixture object not written' | git hash-object --stdin)
+broken_head=$(
+    printf 'tree %s\nparent %s\nauthor Fixture <fixture@example.com> 0 +0000\ncommitter Fixture <fixture@example.com> 0 +0000\n\nMissing parent fixture\n' \
+        "$(git write-tree)" "$missing_parent" | git hash-object -w -t commit --stdin
+)
+git update-ref HEAD "$broken_head"
+expect 2 ./check-docs.sh --amend "$broken_head" --no-edit
+contains 'cannot read amend target parents'
+[[ $(git rev-parse HEAD) == "$broken_head" ]]
+
+cd "$tmp/repo"
 printf '%s\n' "$full" > .git/shallow
 expect 2 ./check-docs.sh --range "$root" "$full"
 contains 'full Git history is required'

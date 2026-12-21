@@ -7,7 +7,7 @@ tmp=
 trap 'if [[ -n $tmp ]]; then rm -rf "$tmp"; fi' EXIT
 
 fatal() { printf 'docs-check: %s: %s\n' "$context" "$1" >&2; exit 2; }
-usage() { fatal 'usage: ./check-docs.sh --plan <path>... | --commit-msg <file> | --commit <ref> | --range <base> <head> | --install'; }
+usage() { fatal 'usage: ./check-docs.sh --plan <path>... | --commit-msg <file> | --commit <ref> | --range <base> <head> | --amend <head-oid> [--no-edit | -m <message>] | --install'; }
 
 # Internal image variants are separate obligations but share one trailer key.
 target_path() {
@@ -192,6 +192,41 @@ resolve() {
     git rev-parse --verify --end-of-options "${1}^{commit}" 2>/dev/null
 }
 
+require_full_history() {
+    local shallow
+    shallow=$(git rev-parse --is-shallow-repository) || fatal 'cannot determine history depth'
+    [[ $shallow == false ]] || fatal 'full Git history is required'
+}
+
+amend_base() {
+    local head parents
+    head=$(resolve HEAD) || fatal 'cannot resolve commit at HEAD'
+    [[ $1 == "$head" ]] || fatal 'amend target must be the full object ID of current HEAD'
+    require_full_history
+    parents=$(git rev-list --parents -n 1 "$head" --) || fatal 'cannot read amend target parents'
+    case $parents in
+        "$head") git hash-object -t tree --stdin </dev/null || fatal 'cannot compute empty tree' ;;
+        "$head "*' '*) fatal 'merge commits require manual documentation review' ;;
+        "$head "*) printf '%s\n' "${parents#* }" ;;
+        *) fatal 'cannot read amend target parents' ;;
+    esac
+}
+
+amend() {
+    local target=$1
+    shift
+    case $# in
+        0) ;;
+        1) [[ $1 == --no-edit ]] || usage ;;
+        2) [[ $1 == -m ]] || usage ;;
+        *) usage ;;
+    esac
+    context=amend
+    amend_base "$target" >/dev/null
+    # Git's hook arguments do not distinguish an amend from an ordinary commit.
+    DOORAY_BOARD_DOCS_AMEND_HEAD=$target exec git commit --amend "$@"
+}
+
 check_commit() {
     local parents
     context=$1
@@ -234,6 +269,7 @@ install_hook() {
 case ${1-} in
     --plan) (( $# > 1 )) || usage; shift; plan "$@"; exit 0 ;;
     --install) (( $# == 1 )) || usage; install_hook; exit 0 ;;
+    --amend) (( $# > 1 )) || usage; shift; amend "$@" ;;
     --commit-msg|--commit) (( $# == 2 )) || usage ;;
     --range) (( $# == 3 )) || usage ;;
     *) usage ;;
@@ -243,17 +279,22 @@ tmp=$(mktemp -d) || fatal 'cannot allocate temporary directory'
 if [[ $1 == --commit-msg ]]; then
     context=staged
     [[ -r $2 && -f $2 ]] || fatal 'cannot read commit message file'
-    merge_head=$(git rev-parse --git-path MERGE_HEAD) || fatal 'cannot resolve merge state'
-    [[ ! -f $merge_head ]] || exit 0
-    git diff --cached --raw --no-abbrev --no-renames -z -- > "$tmp/changes" || fatal 'cannot read staged diff'
+    base=
+    if [[ ${DOORAY_BOARD_DOCS_AMEND_HEAD+set} ]]; then
+        context=amend
+        base=$(amend_base "$DOORAY_BOARD_DOCS_AMEND_HEAD") || exit $?
+    else
+        merge_head=$(git rev-parse --git-path MERGE_HEAD) || fatal 'cannot resolve merge state'
+        [[ ! -f $merge_head ]] || exit 0
+    fi
+    git diff --cached --raw --no-abbrev --no-renames -z ${base:+"$base"} -- > "$tmp/changes" || fatal 'cannot read staged diff'
     check_changes "$2"
     exit $?
 fi
 
 context=$2
 head=$(resolve "$2") || fatal 'cannot resolve commit'
-shallow=$(git rev-parse --is-shallow-repository) || fatal 'cannot determine history depth'
-[[ $shallow == false ]] || fatal 'full Git history is required'
+require_full_history
 if [[ $1 == --commit ]]; then
     check_commit "$head"
 else
