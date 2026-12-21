@@ -116,7 +116,7 @@ extension BoardEngine {
             if originHost == nil || originHost == mappingHost {
                 if let id = banner.channelId {
                     channelId = validatedActivationChannelId(id, for: banner)
-                } else {
+                } else if !banner.isTest {
                     channelId = lookupChannelIdForTitleLocked(cardTitle, settings: settings)
                 }
             }

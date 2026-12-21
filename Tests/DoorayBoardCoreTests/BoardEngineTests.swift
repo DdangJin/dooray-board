@@ -105,6 +105,48 @@ struct BoardEngineTests {
         }
     }
 
+    @Test(arguments: ["board", "banner", "history"],
+          ["mapped test title", "late mapping for test title", "explicit test channel ID", "mapped real title"])
+    func activationUsesTitleMappingOnlyForRealNotifications(surface: String, scenario: String) throws {
+        let watcher = StubReadSyncWatcher()
+        let h = makeHarness(settings: SettingsSnapshot(
+            displayMode: surface == "board" ? .dedicatedBoard : .banner,
+            doorayMemberId: "123456", useDeepLinkOnCardClick: true
+        ), readSyncWatcher: watcher)
+        let title = "Weekly Updates"
+        let lateMapping = scenario == "late mapping for test title"
+        let explicitID = scenario == "explicit test channel ID" ? "902" : nil
+        let isTest = scenario != "mapped real title"
+        if !lateMapping { watcher.titleToChannelId[title] = "901" }
+        let item = makeNotif(recId: 1, title: title, body: "Schedule posted",
+                             deliveredDate: h.clock.now(), isTest: isTest, channelId: explicitID)
+        h.engine.show(item, bypassFilter: isTest)
+
+        let target = surface == "board" ? try #require(h.engine.snapshot.cards.first?.id) : item.id
+        if surface == "history" {
+            try #require(h.engine.bannerNotifications.contains { $0.id == item.id })
+            h.engine.dismissBanner(notificationId: item.id)
+        }
+        if lateMapping { watcher.titleToChannelId[title] = "901" }
+        let destination = isTest ? explicitID : "901"
+        if surface != "history" {
+            #expect(h.engine.opensRoomOnActivation(cardId: target) == (destination != nil))
+        }
+        let effects = surface == "history"
+            ? h.engine.activateNotification(notificationId: target)
+            : h.engine.activateCard(cardId: target)
+        let action: ActivationAction
+        if let destination {
+            let url = try #require(URL(string: "dooray-messenger-pubo://example.dooray.com/messenger/channel/\(destination)?memberId=123456"))
+            action = .openDeepLink(url)
+        } else {
+            action = .activateMessenger
+        }
+        #expect(effects == (surface == "banner"
+            ? [.executeBannerActivation(action, notificationId: item.id)]
+            : [.executeActivation(action)]))
+    }
+
     @Test(arguments: [DisplayMode.dedicatedBoard, .banner],
           ["same origin", "different origins", "same title without IDs", "known and unqualified"])
     func groupingAndDismissalRespectNotificationOrigin(mode: DisplayMode, scenario: String) throws {

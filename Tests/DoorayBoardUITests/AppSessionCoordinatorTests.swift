@@ -62,6 +62,59 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    func testTestBannerActionsUseOnlyAnExplicitChannelID() throws {
+        for channelID in [nil, "902"] as [String?] {
+            for surface in ["menu", "footer", "VoiceOver"] {
+                let h = makeHarness(initialSettings: SettingsSnapshot(
+                    displayMode: .banner, toastDuration: 0, useDeepLinkOnCardClick: true
+                ))
+                defer { h.overlay.stop() }
+                let title = "Weekly Updates"
+                h.readSyncWatcher.titleToChannelId[title] = "901"
+                for body in ["First sample", "Second sample"] {
+                    h.coordinator.handleTestNotification(title: title, body: body, subtitle: nil,
+                                                         channelId: channelID, attachment: nil)
+                }
+                let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+                try XCTUnwrap(panel.onToggleExpansionRequested)(panel)
+                XCTAssertTrue(panel.isExpanded)
+                let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+                let expected = channelID == nil ? "두레이 메신저 열기" : "대화방 열기"
+                switch surface {
+                case "menu":
+                    let menu = panel.contextMenuForTesting()
+                    XCTAssertEqual(menu.items.first?.title, expected)
+                    menu.performActionForItem(at: 0)
+                case "footer":
+                    let open = try XCTUnwrap(card.actionButtons.compactMap { $0 as? PillActionButton }
+                        .first { $0.title.hasSuffix("열기") })
+                    XCTAssertEqual(open.title, expected)
+                    XCTAssertTrue(open.accessibilityPerformPress())
+                default:
+                    let open = try XCTUnwrap(card.accessibilityCustomActions()?.first { $0.name.hasSuffix("열기") })
+                    XCTAssertEqual(open.name, expected)
+                    XCTAssertTrue(open.handler?() == true)
+                }
+                XCTAssertEqual(h.workspace.openedURLs.map(\.path), channelID.map { ["/messenger/channel/\($0)"] } ?? [], surface)
+                XCTAssertEqual(h.workspace.activateCount, channelID == nil ? 1 : 0, surface)
+            }
+        }
+    }
+
+    func testDefaultTestToastDoesNotOpenARoomWithTheSameTitle() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .banner, toastDuration: 0, useDeepLinkOnCardClick: true
+        ))
+        defer { h.overlay.stop() }
+        h.readSyncWatcher.titleToChannelId["Dooray 테스트 알림"] = "901"
+        h.coordinator.sendTestToast()
+
+        let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        try XCTUnwrap(panel.onActivateRequested)(panel, false)
+        XCTAssertTrue(h.workspace.openedURLs.isEmpty)
+        XCTAssertEqual(h.workspace.activateCount, 1)
+    }
+
     func testOpeningWokenBannerDoesNotRestoreItWhenSwitchingToBoard() throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner))
         defer { h.overlay.stop() }

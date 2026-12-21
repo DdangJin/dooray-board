@@ -19,7 +19,7 @@ extension BoardEngine {
 
     func resolveChannelIdIfMissingLocked(_ notification: DoorayNotification, settings: SettingsSnapshot) -> DoorayNotification {
         var copy = notification
-        if copy.channelId == nil, copy.thread == nil, canUseCurrentTitleMapping(for: copy) {
+        if !copy.isTest, copy.channelId == nil, copy.thread == nil, canUseCurrentTitleMapping(for: copy) {
             let mapping = channelMappingForTitleLocked(copy.title, settings: settings)
             if let id = mapping?.id {
                 copy.channelId = id
