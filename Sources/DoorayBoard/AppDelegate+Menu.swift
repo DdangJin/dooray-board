@@ -333,6 +333,9 @@ extension AppDelegate {
             onCheckForUpdates: { [weak self] in
                 self?.checkForUpdatesManually()
             },
+            onRestartUpdatedApp: { [weak self] installed in
+                self?.presentUpdateRestartAlert(for: installed)
+            },
             onOpenFullDiskAccess: { [weak self] in
                 self?.sessionCoordinator.openFullDiskAccessSettings()
             },

@@ -10,6 +10,7 @@ public struct ControlSurfaceHostActions {
     public var onPresentUpdate: (() -> Void)?
     public var onToggleLaunchAtLogin: (() -> Void)?
     public var onCheckForUpdates: (() -> Void)?
+    public var onRestartUpdatedApp: ((AppUpdateInstallResult) -> Void)?
     public var onOpenFullDiskAccess: (() -> Void)?
     public var onOpenLogFile: (() -> Void)?
     public var onQuit: (() -> Void)?
@@ -20,6 +21,7 @@ public struct ControlSurfaceHostActions {
         onPresentUpdate: (() -> Void)? = nil,
         onToggleLaunchAtLogin: (() -> Void)? = nil,
         onCheckForUpdates: (() -> Void)? = nil,
+        onRestartUpdatedApp: ((AppUpdateInstallResult) -> Void)? = nil,
         onOpenFullDiskAccess: (() -> Void)? = nil,
         onOpenLogFile: (() -> Void)? = nil,
         onQuit: (() -> Void)? = nil
@@ -29,6 +31,7 @@ public struct ControlSurfaceHostActions {
         self.onPresentUpdate = onPresentUpdate
         self.onToggleLaunchAtLogin = onToggleLaunchAtLogin
         self.onCheckForUpdates = onCheckForUpdates
+        self.onRestartUpdatedApp = onRestartUpdatedApp
         self.onOpenFullDiskAccess = onOpenFullDiskAccess
         self.onOpenLogFile = onOpenLogFile
         self.onQuit = onQuit
@@ -79,6 +82,7 @@ extension AppSessionCoordinator {
             now: now,
             calendar: cal
         )
+        state.restartableInstalledUpdate = restartableInstalledUpdate
         state.bannerReplayAllCount = recent.bannerReplayAllCount
         state.settingsThreadParents = engine.settingsThreadParents
         if !settings.masksNotificationContent && (!settings.hiddenChannelIds.isEmpty || !settings.mutedUntilByChannelId.isEmpty) {
@@ -320,6 +324,11 @@ extension AppSessionCoordinator {
                 } else {
                     self?.checkForUpdates(userInitiated: true)
                 }
+            }
+        }
+        callbacks.onRestartUpdatedApp = { [weak self] in
+            if let installed = self?.restartableInstalledUpdate {
+                hostActions.onRestartUpdatedApp?(installed)
             }
         }
         callbacks.onSendTestToast = { [weak self] in

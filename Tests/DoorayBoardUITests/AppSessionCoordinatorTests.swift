@@ -3529,6 +3529,92 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(results, [.restartRequired(installed), .restartRequired(installed)])
     }
 
+    func testSettingsKeepsRestartAndRetryReachableWhenNewerInstallFails() throws {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+
+        func release(_ version: String) throws -> AppReleaseInfo {
+            let page = try XCTUnwrap(URL(string: "https://example.invalid/releases/v\(version)"))
+            let dmgFilename = "DoorayBoard-\(version)-universal.dmg"
+            return AppReleaseInfo(
+                tagName: "v\(version)", version: version, releasePageURL: page,
+                dmgDownloadURL: page.appendingPathComponent(dmgFilename), dmgFilename: dmgFilename,
+                sha256SumsURL: page.appendingPathComponent("SHA256SUMS.txt")
+            )
+        }
+        let first = try release("1.12.0")
+        let newer = try release("1.13.0")
+        let installed = AppUpdateInstallResult(
+            installedVersion: first.version, bundlePath: "/Applications/DoorayBoard.app"
+        )
+
+        var manualResults: [AppUpdateStatus] = []
+        var restartRequests: [AppUpdateInstallResult] = []
+        let callbacks = h.coordinator.buildSettingsWindowCallbacks(
+            hostActions: ControlSurfaceHostActions(
+                onCheckForUpdates: { [weak coordinator = h.coordinator] in
+                    coordinator?.checkForUpdates(userInitiated: true) { manualResults.append($0) }
+                },
+                onRestartUpdatedApp: { restartRequests.append($0) }
+            )
+        )
+        let controller = SettingsWindowController(
+            state: h.coordinator.buildQuickControlState(displays: []), callbacks: callbacks
+        )
+        defer { controller.close() }
+        controller.selectTabForTesting(index: 3)
+        let page = try XCTUnwrap(controller.tabViewForTesting.selectedTabViewItem?.view)
+        func findButton(in view: NSView, withTitleContaining text: String) -> NSButton? {
+            if let button = view as? NSButton, button.title.contains(text), !button.isHidden {
+                return button
+            }
+            return view.subviews.lazy.compactMap { findButton(in: $0, withTitleContaining: text) }.first
+        }
+        h.coordinator.onUpdateStatusChanged = { [weak coordinator = h.coordinator] _ in
+            guard let coordinator else { return }
+            controller.refresh(state: coordinator.buildQuickControlState(displays: []))
+        }
+
+        let checkButton = try XCTUnwrap(findButton(in: page, withTitleContaining: "업데이트 확인"))
+        h.updater.checkResult = .success(first)
+        checkButton.performClick(nil)
+        drainUpdateCallbacks()
+        XCTAssertEqual(manualResults, [.updateAvailable(first)])
+        h.updater.installResult = .success(installed)
+        var installResults: [Result<AppUpdateInstallResult, AppUpdateError>] = []
+        h.coordinator.installUpdateInApp(first) { installResults.append($0) }
+        drainUpdateCallbacks()
+        XCTAssertEqual(h.coordinator.updateStatus, .restartRequired(installed))
+
+        h.updater.checkResult = .success(newer)
+        checkButton.performClick(nil)
+        drainUpdateCallbacks()
+        XCTAssertEqual(manualResults, [.updateAvailable(first), .updateAvailable(newer)])
+        h.updater.deferInstall = true
+        h.updater.installResult = .failure(.checksumMismatch)
+        h.coordinator.installUpdateInApp(newer) { installResults.append($0) }
+        XCTAssertFalse(checkButton.isEnabled)
+        XCTAssertNil(findButton(in: page, withTitleContaining: "v1.12.0 재시작"))
+        h.updater.finishInstall()
+        drainUpdateCallbacks()
+        XCTAssertEqual(installResults, [.success(installed), .failure(.checksumMismatch)])
+
+        // A persistent B offer means rechecking just reports B again, not A.
+        checkButton.performClick(nil)
+        drainUpdateCallbacks()
+        XCTAssertEqual(manualResults, [.updateAvailable(first), .updateAvailable(newer), .updateAvailable(newer)])
+        XCTAssertTrue(checkButton.isEnabled)
+        XCTAssertTrue(checkButton.title.contains("v1.13.0"))
+        XCTAssertEqual(h.updater.installCalls, 2, "Rechecking must not retry the install")
+        let restartButton = try XCTUnwrap(findButton(in: page, withTitleContaining: "v1.12.0 재시작"),
+                                          "The already installed version must have a reachable restart action alongside the retry")
+        XCTAssertTrue(restartButton.isEnabled)
+        restartButton.performClick(nil)
+        XCTAssertEqual(restartRequests, [installed])
+        XCTAssertEqual(h.updater.checkCalls, 3, "Restart must not depend on another release check")
+        XCTAssertEqual(h.updater.installCalls, 2)
+    }
+
     private func drainUpdateCallbacks() {
         let drained = expectation(description: "queued update callbacks drained")
         DispatchQueue.main.async { drained.fulfill() }

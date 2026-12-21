@@ -35,6 +35,13 @@ public final class AppSessionCoordinator {
     private var updateCheckWaiters: [@MainActor (AppUpdateStatus) -> Void] = []
     private var updateCheckIsUserInitiated = false
     private var updateAwaitingRestart: AppUpdateInstallResult?
+
+    var restartableInstalledUpdate: AppUpdateInstallResult? {
+        // The bundle path can change while a newer install is replacing it.
+        if case .installing = updateStatus { return nil }
+        return updateAwaitingRestart
+    }
+
     private var lastFocusActiveLogState: Bool = false
     private var boardSummaryRequests: [UUID: UUID] = [:]
 
@@ -1568,7 +1575,7 @@ public final class AppSessionCoordinator {
                             : .upToDate(checkedVersion: installed.installedVersion))
                     case .failure(let error):
                         self.logger?.log("updater", "installFailed", level: .error, fields: ["reason": Self.updateErrorCode(error)])
-                        // Restore .updateAvailable so user can still use Mode A (release page)
+                        // Keep the retry and release page available without discarding the installed update.
                         self.setUpdateStatus(.updateAvailable(release))
                     }
                     completion(result)

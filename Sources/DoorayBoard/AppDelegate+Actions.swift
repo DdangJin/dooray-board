@@ -248,7 +248,7 @@ extension AppDelegate {
         "앱 내 업데이트: SHA-256 검증 후 현재 실행 중인 앱(\(bundlePath))을 교체·재실행합니다. (무료 배포본은 교체 후 전체 디스크 접근 권한 재허용이 필요할 수 있음)"
     }
 
-    private func presentUpdateRestartAlert(for installed: AppUpdateInstallResult) {
+    func presentUpdateRestartAlert(for installed: AppUpdateInstallResult) {
         NSApp.activate(ignoringOtherApps: true)
         let done = NSAlert()
         done.messageText = "DoorayBoard v\(installed.installedVersion) 설치 완료"

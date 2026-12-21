@@ -55,6 +55,7 @@ public struct QuickControlState: Sendable {
     public var isSummarizerAvailable: Bool
     public var summarizerAvailability: SummarizerAvailability
     public var updateStatus: AppUpdateStatus
+    var restartableInstalledUpdate: AppUpdateInstallResult?
     public var loginItemState: LoginItemMenuState?
     public var appVersion: String
     public var now: Date

@@ -43,6 +43,7 @@ public struct SettingsWindowCallbacks {
     public var onToggleDeepLinkOnCardClick: () -> Void = {}
     public var onToggleLaunchAtLogin: () -> Void = {}
     public var onCheckForUpdates: () -> Void = {}
+    var onRestartUpdatedApp: () -> Void = {}
     public var onSendTestToast: () -> Void = {}
     public var onOpenFullDiskAccess: () -> Void = {}
     public var onOpenLogFile: () -> Void = {}
@@ -251,6 +252,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private let openFdaButton = NSButton(title: "전체 디스크 접근 권한 열기", target: nil, action: nil)
     private let openLogButton = NSButton(title: "로그 파일 열기", target: nil, action: nil)
     private let updateCheckButton = NSButton(title: "업데이트 확인…", target: nil, action: nil)
+    private let restartUpdateButton = NSButton(title: "", target: nil, action: nil)
     private let testToastButton = NSButton(title: "테스트 알림 보내기", target: nil, action: nil)
     private let footerStatusLabel = NSTextField(labelWithString: "")
 
@@ -444,12 +446,16 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         case .installing(let version):
             updateCheckButton.title = "업데이트 설치 중 (v\(version))…"
             updateCheckButton.isEnabled = false
-        case .restartRequired(let installed):
-            updateCheckButton.title = "업데이트 확인 (v\(installed.installedVersion) 재시작 필요)"
-            updateCheckButton.isEnabled = true
-        case .idle, .upToDate, .failed:
+        case .idle, .upToDate, .restartRequired, .failed:
             updateCheckButton.title = "업데이트 확인…"
             updateCheckButton.isEnabled = true
+        }
+
+        if let installed = state.restartableInstalledUpdate {
+            restartUpdateButton.title = "v\(installed.installedVersion) 재시작…"
+            restartUpdateButton.isHidden = false
+        } else {
+            restartUpdateButton.isHidden = true
         }
 
         switch state.watcherStatus {
@@ -1297,11 +1303,16 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         updateCheckButton.target = self
         updateCheckButton.action = #selector(checkForUpdatesClicked)
 
+        restartUpdateButton.bezelStyle = .rounded
+        restartUpdateButton.target = self
+        restartUpdateButton.action = #selector(restartUpdateClicked)
+
         testToastButton.bezelStyle = .rounded
         testToastButton.target = self
         testToastButton.action = #selector(sendTestToastClicked)
 
         buttonRow.addArrangedSubview(updateCheckButton)
+        buttonRow.addArrangedSubview(restartUpdateButton)
         buttonRow.addArrangedSubview(testToastButton)
         stack.addArrangedSubview(buttonRow)
 
@@ -1966,6 +1977,10 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
 
     @objc private func checkForUpdatesClicked() {
         callbacks.onCheckForUpdates()
+    }
+
+    @objc private func restartUpdateClicked() {
+        callbacks.onRestartUpdatedApp()
     }
 
     @objc private func sendTestToastClicked() {
