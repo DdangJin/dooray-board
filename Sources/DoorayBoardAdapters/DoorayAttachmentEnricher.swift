@@ -27,8 +27,7 @@ public struct DoorayChannelLogEntry: Equatable, Sendable {
     }
 
     static func positiveSequence(in log: [String: Any]) -> Int64? {
-        guard let number = log["seq"] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
-              let seq = number as? Int64, seq > 0 else { return nil }
+        guard let seq = wireSequence(log["seq"]), seq > 0 else { return nil }
         return seq
     }
 

@@ -1304,6 +1304,59 @@ struct ThreadAndAdapterResilienceTests {
         }
     }
 
+    @Test("Canonical WAPI string sequences identify the same reply, attachment and preview", .timeLimit(.minutes(1)))
+    func wapiSequenceRepresentationParity() async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = "sequence-shapes.example.invalid"
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            Self.makeValidCookiesSQLite(at: cookieDB, host: host)
+            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+            let session = Self.makeMockSession()
+            let forms: [(literal: String, seq: Int64, matches: Bool)] = [
+                ("7", 7, true), (#""7""#, 7, true), ("8", 8, false), ("true", 0, false),
+                ("7.5", 0, false), ("-7", 0, false), (#""７""#, 0, false), (#"" 7""#, 0, false),
+                (#""9223372036854775808""#, 0, false),
+            ]
+            let rows = forms.map { form in
+                """
+                {"channelId":"9101","seq":\(form.literal),"sentAt":1800000000000,
+                 "type":4,"text":"Photo caption","attachments":[{"title":"Build result"}],
+                 "file":{"id":"81","fileName":"test.png","mimeType":"image/png"}}
+                """
+            }
+            let data = Data("{\"result\":{\"content\":{\"logs\":[\(rows.joined(separator: ","))]}}}".utf8)
+            StubURLProtocol.register(host: host) { request in
+                (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
+            }
+            defer { session.invalidateAndCancel(); StubURLProtocol.unregister(host: host) }
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: StubResolver(apiHost: host),
+                session: session, clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+            )
+            let page = await withCheckedContinuation { continuation in
+                enricher.fetchRecentChannelLogs(channelId: "9101") { continuation.resume(returning: $0) }
+            }
+            let entries = try #require(page?.entries)
+            #expect(entries.map(\.seq) == forms.map(\.seq))
+            var item = DoorayNotification(recId: 1, title: "Thread", subtitle: nil, body: "Photo caption",
+                                          priority: .bot, deliveredDate: clock.now(), isTest: false, channelId: "9101")
+            item.channelSeq = 7
+            var previewItem = threadWatcherOSNotification(
+                "9101", title: "Thread", body: "[사진] test.png", at: clock.now(), recId: 2
+            )
+            previewItem.channelSeq = 7
+            try #require(previewItem.mediaKind == .photo)
+            for (form, row) in zip(forms, rows) {
+                let log = try #require(JSONSerialization.jsonObject(with: Data(row.utf8)) as? [String: Any])
+                #expect(enricher.matchAttachment(in: [log], for: item)?.title == (form.matches ? "Build result" : nil),
+                        "Wire sequence \(form.literal)")
+                #expect(MediaPreview.path(in: [log], for: previewItem, channelId: "9101")
+                        == (form.matches ? "/messenger/v2/api/channel/9101/file/81" : nil),
+                        "Wire sequence \(form.literal)")
+            }
+        }
+    }
+
     @Test("Disconnected recovery from partial startup detail only delivers post-start replies")
     func disconnectedPartialStartupDetails() throws {
         let h = WatcherHarness()
