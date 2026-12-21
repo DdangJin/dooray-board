@@ -386,16 +386,17 @@ extension BoardEngine {
                 }
                 boundCardRetentionLocked(&_snapshot.snoozedCards[sIdx].card)
                 if upgradedToMention && !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) {
-                    if settings.displayMode == .banner {
-                        guard restoreBannerGroupLocked(_snapshot.snoozedCards[sIdx].card,
-                                                       preferredID: promotedMsg.id, to: &effects) else {
-                            return result(true, effects)
+                    guard let wokenId = restoreSnoozedCardLocked(_snapshot.snoozedCards[sIdx].card,
+                                                                mode: settings.displayMode, preferredID: promotedMsg.id,
+                                                                to: &effects) else {
+                        if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
+                            effects.append(.renderBoard(_snapshot))
                         }
+                        return result(true, effects)
                     }
                     let entry = _snapshot.snoozedCards.remove(at: sIdx)
                     logMessagesLocked(entry.card.retainedMessages, category: "board", event: "snoozeWoke", reason: "mentionPromotion")
                     let nextWake = rescheduleSnoozeWakeLocked()
-                    let wokenId = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
                     sortAndCapCardsLocked(effects: &effects)
                     effects.append(.scheduleNextSnoozeWake(at: nextWake))
                     if settings.displayMode == .dedicatedBoard {

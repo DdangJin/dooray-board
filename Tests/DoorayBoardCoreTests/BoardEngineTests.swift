@@ -1461,6 +1461,148 @@ struct BoardEngineTests {
         #expect(h.scheduler.pendingCount == 0)
     }
 
+    @Test(arguments: ["last", "selected pinned"])
+    func undoOnPinnedBoardRetainsHistoryUntilRoomOpens(action: String) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let item = makeNotif(recId: 1, title: "Dismissed", body: "Direct message",
+                             deliveredDate: h.clock.now(), channelId: "1")
+        engine.show(item)
+        let card = try #require(engine.snapshot.cards.first)
+        if action == "selected pinned" { engine.togglePin(cardId: card.id) }
+        engine.dismissCard(cardId: card.id)
+        let pinned = try fillPinnedBoard(engine, now: h.clock.now())
+        func undo() -> (restoredTitle: String?, effects: [BoardEffect]) {
+            action == "last" ? engine.restoreLastDismissed() : engine.restoreDismissed(cardId: card.id)
+        }
+
+        let blocked = undo()
+        #expect(blocked.restoredTitle == nil)
+        #expect(blocked.effects.isEmpty)
+        #expect(engine.snapshot.dismissedHistory.map(\.id) == [card.id])
+        #expect(Set(engine.snapshot.cards.map(\.id)) == pinned)
+        #expect(engine.snapshot.highlightedCardId == nil)
+
+        let toRead = try #require(engine.snapshot.cards.first?.channelId)
+        engine.markChannelRead(channelId: toRead, knownTitles: [])
+        #expect(undo().restoredTitle == item.title)
+        #expect(engine.snapshot.highlightedCardId == card.id)
+        #expect(engine.snapshot.cards.flatMap(\.messages).filter { $0.id == item.id }.count == 1)
+        #expect(!engine.snapshot.dismissedHistory.contains { $0.id == card.id })
+    }
+
+    @Test(arguments: ["manual", "due", "bulk", "mention", "new delivery"])
+    func wakeOnPinnedBoardRetainsSnoozeUntilRoomOpens(action: String) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, mentionKeywords: ["@Demo"]))
+        let engine = h.engine
+        let item = makeNotif(recId: 1, title: "Deferred", body: "Photo: 사진을 보냈습니다.",
+                             deliveredDate: h.clock.now(), channelId: "1")
+        engine.show(item)
+        let id = try #require(engine.snapshot.cards.first?.id)
+        engine.snoozeCard(cardId: id, duration: 60)
+        let snooze = try #require(engine.snapshot.snoozedCards.first)
+        let pinned = try fillPinnedBoard(engine, now: h.clock.now())
+
+        switch action {
+        case "manual":
+            #expect(engine.wakeSnoozedCard(cardId: snooze.id).isEmpty)
+        case "bulk":
+            #expect(engine.wakeAllSnoozedCards().isEmpty)
+        case "due":
+            h.scheduler.advance(by: 60)
+        case "mention":
+            let attachment = NotificationAttachment(title: "@Demo review", text: nil, titleLink: nil, colorHex: nil)
+            let result = engine.applyAttachment(notificationId: item.id, channelId: "1", attachment: attachment)
+            #expect(result.applied)
+            #expect(!result.effects.contains(.notifyPromotedToMention))
+            #expect(engine.snapshot.snoozedCards.first?.card.messages.first?.attachment == attachment)
+        case "new delivery":
+            let later = makeNotif(recId: 2, title: item.title, body: "Sender: Another message",
+                                  deliveredDate: h.clock.now().addingTimeInterval(1), channelId: "1")
+            engine.show(later)
+        default: return
+        }
+
+        #expect(engine.snapshot.snoozedCards.map(\.id) == [snooze.id])
+        #expect(engine.snapshot.snoozedCards.map(\.wakeAt) == [snooze.wakeAt])
+        #expect(Set(engine.snapshot.cards.map(\.id)) == pinned)
+        #expect(engine.snapshot.highlightedCardId == nil)
+        #expect(h.scheduler.pendingCount == (action == "due" ? 0 : 1))
+        h.scheduler.advance(by: 120)
+        #expect(h.scheduler.pendingCount == 0)
+        #expect(engine.snapshot.snoozedCards.map(\.id) == [snooze.id])
+
+        let admitted = try #require(engine.snapshot.cards.first)
+        switch action {
+        case "manual": engine.togglePin(cardId: admitted.id)
+        case "due": engine.markChannelRead(channelId: try #require(admitted.channelId), knownTitles: [])
+        case "bulk": engine.snoozeCard(cardId: admitted.id, duration: 180)
+        default: engine.dismissCard(cardId: admitted.id)
+        }
+        #expect(!engine.snapshot.snoozedCards.contains { $0.id == snooze.id })
+        #expect(engine.snapshot.cards.flatMap(\.messages).filter { $0.id == item.id }.count == 1)
+        #expect(engine.wakeDueSnoozedCards().isEmpty)
+        #expect(h.scheduler.pendingCount == (action == "bulk" ? 1 : 0))
+    }
+
+    @Test func undoMergesIntoPinnedConversationEvenAtCapacity() throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let item = makeNotif(recId: 1, title: "Pinned 101", body: "Sender: Earlier message",
+                             deliveredDate: h.clock.now().addingTimeInterval(-1), channelId: "101")
+        engine.show(item)
+        let previous = try #require(engine.snapshot.cards.first)
+        engine.dismissCard(cardId: previous.id)
+        let pinned = try fillPinnedBoard(engine, now: h.clock.now())
+        let matching = try #require(engine.snapshot.cards.first { $0.channelId == "101" })
+
+        #expect(engine.restoreLastDismissed().restoredTitle == item.title)
+        #expect(engine.snapshot.dismissedHistory.isEmpty)
+        #expect(Set(engine.snapshot.cards.map(\.id)) == pinned)
+        #expect(engine.snapshot.highlightedCardId == matching.id)
+        #expect(engine.snapshot.cards.first { $0.id == matching.id }?.messages.map(\.recId) == [101, 1])
+    }
+
+    @Test(arguments: [false, true])
+    func boardSnoozeBatchKeepsOverflowWithOneSlot(due: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let items = (1...2).map { index in
+            makeNotif(recId: Int64(index), title: "Deferred \(index)", body: "Direct message",
+                      deliveredDate: h.clock.now().addingTimeInterval(Double(index)), channelId: String(index))
+        }
+        for item in items {
+            engine.show(item)
+            let card = try #require(engine.snapshot.cards.first)
+            engine.snoozeCard(cardId: card.id, duration: 60)
+        }
+        let queued = engine.snapshot.snoozedCards
+        let pinned = try fillPinnedBoard(engine, now: h.clock.now(), count: 29)
+        if due { h.scheduler.advance(by: 60) } else { engine.wakeAllSnoozedCards() }
+
+        let active = Set(engine.snapshot.cards.flatMap(\.messages).map(\.id))
+        let remaining = engine.snapshot.snoozedCards
+        #expect(pinned.isSubset(of: Set(engine.snapshot.cards.map(\.id))))
+        #expect(active.intersection(items.map(\.id)).count == 1)
+        #expect(remaining.count == 1)
+        #expect(remaining.allSatisfy { queued.contains($0) })
+        #expect(Set(remaining.flatMap(\.card.messages).map(\.id)).union(active).isSuperset(of: items.map(\.id)))
+        #expect(h.scheduler.pendingCount == (due ? 0 : 1))
+    }
+
+    private func fillPinnedBoard(_ engine: BoardEngine, now: Date, count: Int = 30) throws -> Set<UUID> {
+        for index in 101..<(101 + count) {
+            let item = makeNotif(recId: Int64(index), title: "Pinned \(index)", body: "Sender: Message \(index)",
+                                 deliveredDate: now, channelId: String(index))
+            engine.show(item)
+            let card = try #require(engine.snapshot.cards.first { $0.messages.contains { $0.id == item.id } })
+            engine.togglePin(cardId: card.id)
+        }
+        let cards = engine.snapshot.cards
+        try #require(cards.count == count && cards.allSatisfy(\.isPinned))
+        return Set(cards.map(\.id))
+    }
+
     private func makeHarness(
         settings: SettingsSnapshot = SettingsSnapshot(mentionKeywords: ["@김개발"]),
         deepLinkResolver: (any DeepLinkResolverPort)? = StubDeepLinkResolver(),

@@ -87,6 +87,7 @@ extension BoardEngine {
 
         var effects: [BoardEffect] = []
         var boardChanged = false
+        let boardCountBeforeRead = _snapshot.cards.count
         // Read sync must not mutate replay history. Bound suppression to IDs in the recent list.
         if !readRecentIDs.isEmpty {
             readRecentIDs.formIntersection(_snapshot.recentNotifications.lazy.map(\.id))
@@ -180,7 +181,10 @@ extension BoardEngine {
             for removedBanner in matchingBanners {
                 effects.append(.dismissBanner(removedBanner.id))
             }
-            if retrySnoozes && !matchingBanners.isEmpty { retryDueBannerSnoozesLocked(to: &effects) }
+            if retrySnoozes {
+                if !matchingBanners.isEmpty { retryDueBannerSnoozesLocked(to: &effects) }
+                if _snapshot.cards.count < boardCountBeforeRead { retryDueBoardSnoozesLocked(to: &effects) }
+            }
         }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         if settings.displayMode == .dedicatedBoard {
@@ -463,6 +467,7 @@ extension BoardEngine {
 
     private func removeMutedChannelStateLocked(_ target: RoomMuteTarget) -> [BoardEffect] {
         var effects: [BoardEffect] = []
+        let boardCountBeforeMute = _snapshot.cards.count
         let groupedIDs: Set<UUID>
         switch target {
         case .title:
@@ -541,6 +546,7 @@ extension BoardEngine {
         if !removedBanners.isEmpty { retryDueBannerSnoozesLocked(to: &effects) }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         effects.append(.renderBoard(_snapshot))
+        if _snapshot.cards.count < boardCountBeforeMute { retryDueBoardSnoozesLocked(to: &effects) }
         return effects
     }
 
@@ -654,8 +660,9 @@ extension BoardEngine {
         return effects
     }
 
-    func applyFilterChangesLocked() -> [BoardEffect] {
+    func applyFilterChangesLocked(retryBoardSnoozes: Bool = false) -> [BoardEffect] {
         let settings = settingsStore.load()
+        let boardCountBeforeFilter = _snapshot.cards.count
         var effects = pruneStateForFilterLocked()
         retryDueBannerSnoozesLocked(to: &effects)
 
@@ -667,6 +674,9 @@ extension BoardEngine {
         }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         effects.append(.renderBoard(_snapshot))
+        if retryBoardSnoozes || _snapshot.cards.count < boardCountBeforeFilter {
+            retryDueBoardSnoozesLocked(to: &effects)
+        }
         return effects
     }
 
@@ -836,6 +846,7 @@ extension BoardEngine {
             syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
         }
         effects.append(.renderBoard(_snapshot))
+        if removedCards > 0 { retryDueBoardSnoozesLocked(to: &effects) }
         return effects
     }
 }

@@ -401,7 +401,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         var lastTargetCardId: UUID?
         var anyHighPriority = false
         var hasNonTestHighPriority = false
-        var wokeSnoozed = false
+        var snoozeWakeTargets: [UUID: UUID] = [:]
         var boardDirty = false
         var enrichmentRequests: [(DoorayNotification, String)] = []
         var updatedBannerNotifications: [DoorayNotification] = []
@@ -457,8 +457,12 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 recordRecentNotificationLocked(item, batch: notifications)
             }
 
-            if wakeMatchingSnoozedCardIfNeededLocked(item, to: &effects) {
-                wokeSnoozed = true
+            for entry in _snapshot.snoozedCards where snoozeWakeTargets[entry.id] == nil
+                && matchesCardConversationLocked(entry.card, item: item) {
+                // Leave a snoozed pin pending rather than displace an existing pin.
+                if entry.card.isPinned, findCardIndexLocked(item) == nil,
+                   _snapshot.cards.lazy.filter(\.isPinned).count >= maxBoardCards { continue }
+                snoozeWakeTargets[entry.id] = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
             }
 
             let (cardId, _, wasCoalesced) = upsertBoardNotificationLocked(
@@ -481,10 +485,6 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             }
         }
 
-        if wokeSnoozed {
-            let nextWake = rescheduleSnoozeWakeLocked()
-            effects.append(.scheduleNextSnoozeWake(at: nextWake))
-        }
         for (reqItem, chId) in enrichmentRequests {
             effects.append(.requestAttachmentEnrichment(notification: reqItem, channelId: chId))
         }
@@ -510,6 +510,19 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             effects.append(contentsOf: pruneStateForFilterLocked())
         }
         sortAndCapCardsLocked(effects: &effects)
+        if !snoozeWakeTargets.isEmpty {
+            let live = Set(_snapshot.cards.lazy.map(\.id))
+            var woke: Set<UUID> = []
+            for entry in _snapshot.snoozedCards {
+                guard let id = snoozeWakeTargets[entry.id], live.contains(id) else { continue }
+                woke.insert(entry.id)
+                logMessagesLocked(entry.card.retainedMessages, category: "board", event: "snoozeWoke", reason: "newMessage")
+            }
+            if !woke.isEmpty {
+                _snapshot.snoozedCards.removeAll { woke.contains($0.id) }
+                effects.append(.scheduleNextSnoozeWake(at: rescheduleSnoozeWakeLocked()))
+            }
+        }
         if origin == .replay {
             let admitted = commitReplayAdmissionLocked(replayCandidates, mode: .dedicatedBoard)
             if let last = admitted.last {
@@ -522,8 +535,10 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             }
             hasNonTestHighPriority = admitted.contains { $0.priority.isHighPriority && !$0.isTest }
         } else {
-            _snapshot.highlightedCardId = lastTargetCardId
-            _snapshot.pulseHighPriority = anyHighPriority
+            _snapshot.highlightedCardId = lastTargetCardId.flatMap { id in
+                _snapshot.cards.contains { $0.id == id } ? id : nil
+            }
+            _snapshot.pulseHighPriority = anyHighPriority && _snapshot.highlightedCardId != nil
         }
 
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
@@ -625,8 +640,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 continue
             }
 
-            if !keepReplayBatch, wakeMatchingSnoozedCardIfNeededLocked(
-                item, restoringBanners: true, userRequested: origin == .replay, to: &presentationEffects
+            if !keepReplayBatch, wakeMatchingBannerSnoozesLocked(
+                item, userRequested: origin == .replay, to: &presentationEffects
             ) {
                 wokeSnoozed = true
             }
@@ -661,8 +676,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             let replayIDs = Set(replayCandidates.map(\.id))
             enforceBannerCapacityLocked(preserving: replayIDs, to: &effects)
             for item in replayCandidates where bannerNotifications.contains(where: { $0.id == item.id }) {
-                if wakeMatchingSnoozedCardIfNeededLocked(
-                    item, restoringBanners: true, userRequested: true, preserving: replayIDs, to: &presentationEffects
+                if wakeMatchingBannerSnoozesLocked(
+                    item, userRequested: true, preserving: replayIDs, to: &presentationEffects
                 ) {
                     wokeSnoozed = true
                 }
@@ -751,7 +766,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
         guard let idx = _snapshot.cards.firstIndex(where: { $0.id == cardId }) else { return [] }
         _snapshot.cards[idx].isPinned.toggle()
-        if !_snapshot.cards[idx].isPinned { return applyFilterChangesLocked() }
+        if !_snapshot.cards[idx].isPinned { return applyFilterChangesLocked(retryBoardSnoozes: true) }
         sortAndCapCardsLocked()
         _snapshot.highlightedCardId = nil
         _snapshot.pulseHighPriority = false
@@ -775,6 +790,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         cancelInFlightSummaryIfNeededLocked(for: removed, to: &effects)
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         effects.append(.renderBoard(_snapshot))
+        retryDueBoardSnoozesLocked(to: &effects)
         return effects
     }
 
@@ -825,7 +841,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         defer { lock.unlock() }
 
         if settingsStore.load().displayMode == .dedicatedBoard {
-            return clearBoardLocked(includePinned: false)
+            return clearVisibleBoardLocked(includePinned: false)
         }
         recordHandledMessagesLocked(bannerNotifications)
         logMessagesLocked(bannerNotifications, category: "toast", event: "dismissed", reason: "clearVisible")
@@ -843,7 +859,13 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     public func clearBoard(includePinned: Bool = false) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
-        return clearBoardLocked(includePinned: includePinned)
+        return clearVisibleBoardLocked(includePinned: includePinned)
+    }
+
+    private func clearVisibleBoardLocked(includePinned: Bool) -> [BoardEffect] {
+        var effects = clearBoardLocked(includePinned: includePinned)
+        if !effects.isEmpty { retryDueBoardSnoozesLocked(to: &effects) }
+        return effects
     }
 
     private func clearBoardLocked(includePinned: Bool) -> [BoardEffect] {
@@ -938,6 +960,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         _snapshot.pulseHighPriority = false
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         effects.append(.renderBoard(_snapshot))
+        retryDueBoardSnoozesLocked(to: &effects)
         return effects
     }
 
@@ -963,10 +986,12 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         }
         let settings = settingsStore.load()
         let now = clock.now()
-        var restored = _snapshot.dismissedHistory.remove(at: idx)
-        let title = restored.title
+        let original = _snapshot.dismissedHistory[idx]
+        var restored = original
         let separated = repartitionCardLocked(&restored, settings: settings)
         var effects: [BoardEffect] = []
+        var recovered: Set<UUID> = []
+        var blocked: [DoorayNotification] = []
         var targetId: UUID?
         for var partition in ([restored] + separated).reversed() {
             partition.retainedMessages.removeAll { message in
@@ -974,8 +999,28 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             }
             filterCardForUndoLocked(&partition, settings: settings)
             guard !partition.retainedMessages.isEmpty else { continue }
+            guard let admitted = admitBoardRecoveryLocked(partition, preserving: recovered, to: &effects) else {
+                blocked.append(contentsOf: partition.retainedMessages)
+                continue
+            }
             logMessagesLocked(partition.retainedMessages, category: "board", event: "dismissRestored", reason: "user")
-            targetId = mergeRestoredOrWokenCardLocked(partition, to: &effects)
+            recovered.insert(admitted)
+            targetId = admitted
+        }
+        if blocked.isEmpty {
+            _snapshot.dismissedHistory.remove(at: idx)
+        } else {
+            guard targetId != nil else { return (nil, []) }
+            // Keep only the unadmitted part of a history entry split by updated routing.
+            var remaining = original
+            remaining.retainedMessages = blocked
+            sortAndCapMessagesLocked(in: &remaining)
+            if let anchor = remaining.conversationAnchor {
+                remaining.title = anchor.title
+                remaining.channelId = anchor.conversationChannelId
+            }
+            clearCardSummary(&remaining)
+            _snapshot.dismissedHistory[idx] = remaining
         }
         guard let targetId else { return (nil, [.renderBoard(_snapshot)]) }
         sortAndCapCardsLocked(effects: &effects)
@@ -986,6 +1031,6 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
         }
         effects.append(.renderBoard(_snapshot))
-        return (title, effects)
+        return (original.title, effects)
     }
 }

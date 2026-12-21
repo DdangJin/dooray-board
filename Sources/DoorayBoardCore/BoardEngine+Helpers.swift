@@ -1044,22 +1044,18 @@ extension BoardEngine {
         bannerNotifications.removeAll { groupIds.contains($0.id) }
     }
 
-    func wakeMatchingSnoozedCardIfNeededLocked(
-        _ item: DoorayNotification, restoringBanners: Bool = false,
+    func wakeMatchingBannerSnoozesLocked(
+        _ item: DoorayNotification,
         userRequested: Bool = false, preserving protectedIDs: Set<UUID> = [],
         to effects: inout [BoardEffect]
     ) -> Bool {
         var wokeAny = false
         while let idx = _snapshot.snoozedCards.firstIndex(where: { matchesCardConversationLocked($0.card, item: item) }) {
             let entry = _snapshot.snoozedCards[idx]
-            if restoringBanners {
-                guard restoreBannerGroupLocked(
-                    entry.card, preferredID: nil, groupPriority: min(entry.card.highestPriority, item.priority),
-                    userRequested: userRequested, preserving: protectedIDs, to: &effects
-                ) else { break }
-            } else {
-                _ = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
-            }
+            guard restoreBannerGroupLocked(
+                entry.card, preferredID: nil, groupPriority: min(entry.card.highestPriority, item.priority),
+                userRequested: userRequested, preserving: protectedIDs, to: &effects
+            ) else { break }
             _snapshot.snoozedCards.remove(at: idx)
             wokeAny = true
             logMessagesLocked(entry.card.retainedMessages, category: "board", event: "snoozeWoke", reason: "newMessage")
@@ -1175,23 +1171,49 @@ extension BoardEngine {
     }
 
     func mergeRestoredOrWokenCardLocked(_ card: ChannelCard, to effects: inout [BoardEffect]) -> UUID {
-        let now = clock.now()
-        var syncedCard = card
-        syncedCard.isVIP = settingsStore.load().isVIPChannel(title: card.title, thread: card.thread)
-        let resultId: UUID
-        if let message = card.conversationAnchor, let existingIdx = findCardIndexLocked(message) {
-            let before = _snapshot.cards[existingIdx]
-            cancelInFlightSummaryIfNeededLocked(for: before, to: &effects)
-            cancelInFlightSummaryIfNeededLocked(for: syncedCard, to: &effects)
-            mergeCardData(into: &_snapshot.cards[existingIdx], from: syncedCard, updateTitleFromLatest: false)
-            _snapshot.cards[existingIdx].isVIP = syncedCard.isVIP
-            resultId = _snapshot.cards[existingIdx].id
-        } else {
-            sortAndCapMessagesLocked(in: &syncedCard)
-            _snapshot.cards.insert(syncedCard, at: 0)
-            resultId = syncedCard.id
+        let existing = card.conversationAnchor.flatMap(findCardIndexLocked)
+        return mergeRecoveryLocked(prepareRecoveryLocked(card, existing: existing), existing: existing, to: &effects)
+    }
+
+    func admitBoardRecoveryLocked(_ card: ChannelCard, preserving recovered: Set<UUID> = [],
+                                  to effects: inout [BoardEffect]) -> UUID? {
+        let existing = card.conversationAnchor.flatMap(findCardIndexLocked)
+        let prepared = prepareRecoveryLocked(card, existing: existing)
+        if existing == nil, _snapshot.cards.count >= maxBoardCards {
+            // Recoveries must not displace pins or another card restored by this request.
+            var victim: (index: Int, order: BoardCardOrder)?
+            for (index, active) in _snapshot.cards.enumerated() where !active.isPinned && !recovered.contains(active.id) {
+                let order = BoardCardOrder(active)
+                if victim.map({ order >= $0.order }) ?? true { victim = (index, order) }
+            }
+            guard let victim, BoardCardOrder(prepared) <= victim.order else { return nil }
+            let removed = _snapshot.cards.remove(at: victim.index)
+            cancelInFlightSummaryIfNeededLocked(for: removed, to: &effects)
+            autoExpireGraceByCardId.removeValue(forKey: removed.id)
         }
-        autoExpireGraceByCardId[resultId] = now
+        return mergeRecoveryLocked(prepared, existing: existing, to: &effects)
+    }
+
+    private func prepareRecoveryLocked(_ card: ChannelCard, existing: Int?) -> ChannelCard {
+        var updated = card
+        updated.isVIP = settingsStore.load().isVIPChannel(title: card.title, thread: card.thread)
+        if existing == nil { sortAndCapMessagesLocked(in: &updated) }
+        return updated
+    }
+
+    private func mergeRecoveryLocked(_ card: ChannelCard, existing: Int?, to effects: inout [BoardEffect]) -> UUID {
+        let resultId: UUID
+        if let existing {
+            cancelInFlightSummaryIfNeededLocked(for: _snapshot.cards[existing], to: &effects)
+            cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
+            mergeCardData(into: &_snapshot.cards[existing], from: card, updateTitleFromLatest: false)
+            _snapshot.cards[existing].isVIP = card.isVIP
+            resultId = _snapshot.cards[existing].id
+        } else {
+            _snapshot.cards.insert(card, at: 0)
+            resultId = card.id
+        }
+        autoExpireGraceByCardId[resultId] = clock.now()
         return resultId
     }
 
@@ -1263,23 +1285,31 @@ extension BoardEngine {
         _snapshot.cards = merged
     }
 
+    private struct BoardCardOrder: Comparable {
+        let isPinned: Bool
+        let priority: Int
+        let isVIP: Bool
+        let latest: Date
+
+        init(_ card: ChannelCard) {
+            isPinned = card.isPinned
+            priority = card.highestPriority.rawValue
+            isVIP = card.isVIP
+            latest = card.latestDate ?? .distantPast
+        }
+
+        static func < (lhs: Self, rhs: Self) -> Bool {
+            if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+            if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+            if lhs.isVIP != rhs.isVIP { return lhs.isVIP }
+            return lhs.latest > rhs.latest
+        }
+    }
+
     func sortAndCapCardsLocked(effects: inout [BoardEffect]) {
         // Precompute sort keys to avoid O(M) highestPriority scans inside the comparator.
-        var indexed = _snapshot.cards.map { card in
-            (
-                card: card,
-                isPinned: card.isPinned,
-                isVIP: card.isVIP,
-                priority: card.highestPriority.rawValue,
-                latest: card.latestDate ?? .distantPast
-            )
-        }
-        indexed.sort { a, b in
-            if a.isPinned != b.isPinned { return a.isPinned }
-            if a.priority != b.priority { return a.priority < b.priority }
-            if a.isVIP != b.isVIP { return a.isVIP }
-            return a.latest > b.latest
-        }
+        var indexed = _snapshot.cards.map { (card: $0, order: BoardCardOrder($0)) }
+        indexed.sort { $0.order < $1.order }
         if indexed.count > maxBoardCards {
             for evicted in indexed.dropFirst(maxBoardCards) {
                 cancelInFlightSummaryIfNeededLocked(for: evicted.card, to: &effects)
