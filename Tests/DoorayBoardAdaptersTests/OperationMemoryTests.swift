@@ -5,6 +5,102 @@ import Foundation
 import Testing
 
 struct OperationMemoryTests {
+    @Test("Idle sampling captures missed peaks, stays quiet on stable readings and resets across sleep")
+    func idleSampling() {
+        let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 0))
+        let scheduler = FakeScheduler(clock: clock)
+        let peak = LockedBox<UInt64>(20_000)
+        let meter = OperationMemoryMeter(scheduler: scheduler, uptime: {
+            UInt64(clock.now().timeIntervalSince1970 * 1_000_000_000)
+        }, read: { .init(footprintKiB: 10_000, rssKiB: 50_000, processPeakKiB: peak.value) })
+        let records = LockedArray<String>()
+        for _ in 0..<2 { meter.startMonitoring { records.append($0.message) } }
+        #expect(scheduler.pendingCount == 1)
+        scheduler.advance(by: 5)
+        #expect(records.isEmpty)
+        peak.value = 100_000
+        scheduler.advance(by: 10)
+        #expect(records.count == 1)
+        #expect(records.last?.contains("event=unscoped ") == true)
+        let finish = meter.begin(.aiInference) { records.append($0.message) }
+        peak.value = 150_000
+        scheduler.advance(by: 6)
+        finish?()
+        scheduler.advance(by: 5)
+        #expect(records.elements.filter { $0.contains("event=unscoped ") }.count == 1)
+        meter.stopMonitoring()
+        #expect(scheduler.pendingCount == 0)
+        peak.value = 200_000
+        meter.startMonitoring { records.append($0.message) }
+        scheduler.advance(by: 5)
+        #expect(records.count == 2)
+        meter.stopMonitoring()
+    }
+
+    @Test("Routine scans are rate limited, but transient growth and new lifetime peaks are always recorded")
+    func volumeLimit() {
+        let value = LockedBox<UInt64>(10_000)
+        let meter = OperationMemoryMeter(scheduler: FakeScheduler(clock: FakeClock()), read: {
+            .init(footprintKiB: value.value, rssKiB: 50_000, processPeakKiB: 100_000)
+        })
+        let records = LockedArray<String>()
+        for _ in 0..<100 { meter.begin(.notificationDB) { records.append($0.message) }?() }
+        #expect(records.count == 1)
+        let finish = meter.begin(.notificationDB) { records.append($0.message) }
+        value.value += 2048
+        finish?()
+        #expect(records.count == 2)
+        #expect(records.last?.contains("suppressed=99") == true)
+        #expect(records.last?.contains("deltaKiB=2048 ") == true)
+    }
+
+    @Test("Polling captures rises and falls between operations without assigning them to a request")
+    func idleDeltasAndCleanup() {
+        let scheduler = FakeScheduler(clock: FakeClock())
+        let value = LockedBox<UInt64>(10_000)
+        let records = LockedArray<String>()
+        weak var released: OperationMemoryMeter?
+        do {
+            let meter = OperationMemoryMeter(scheduler: scheduler, read: {
+                .init(footprintKiB: value.value, rssKiB: 40_000, processPeakKiB: 90_000)
+            })
+            released = meter
+            meter.startMonitoring { records.append($0.message) }
+            value.value += 4096
+            scheduler.advance(by: 5)
+            value.value -= 4096
+            scheduler.advance(by: 5)
+            #expect(records.count == 2)
+            #expect(records.elements.first?.contains("deltaKiB=4096 ") == true)
+            #expect(records.last?.contains("deltaKiB=-4096 ") == true)
+            meter.stopMonitoring()
+            #expect(scheduler.pendingCount == 0)
+            meter.startMonitoring { records.append($0.message) }
+        }
+        #expect(released == nil)
+        #expect(scheduler.pendingCount == 0)
+    }
+
+    @Test("A peak between completed operations is not attributed to the next operation")
+    func betweenOperations() {
+        let scheduler = FakeScheduler(clock: FakeClock())
+        let peak = LockedBox<UInt64>(12_000)
+        let meter = OperationMemoryMeter(scheduler: scheduler, read: {
+            .init(footprintKiB: 11_000, rssKiB: 40_000, processPeakKiB: peak.value)
+        })
+        let records = LockedArray<String>()
+        meter.begin(.aiPrompt) { records.append($0.message) }?()
+        peak.value = 90_000
+        meter.begin(.boardRender) { records.append($0.message) }?()
+        meter.begin(.boardRender) { records.append($0.message) }?()
+        let gaps = records.elements.filter { $0.contains("event=unscoped") }
+        #expect(gaps.count == 1)
+        #expect(gaps.first?.contains("processPeakAfterKiB=90000") == true)
+        #expect(gaps.first?.contains("deltaKiB=0 ") == true)
+        #expect(gaps.first?.contains("operation=") == false)
+        #expect(scheduler.pendingCount == 0)
+    }
+
     @Test("A photo preview cannot change the text selected for summary or its fingerprint")
     func previewIndependentSelection() {
         let date = Date(timeIntervalSince1970: 1_800_000_000)

@@ -311,9 +311,17 @@ grep -F '[memory]' "$HOME/Library/Logs/dooray-board.log" | tail -30
 - **측정 한계**: `sampleMaxKiB`는 관측한 최대값이다. 프로세스 누적 최고값과 현재값의 차이는 작업 할당량이 아니다.
 - **예외**: `expired`는 60초 제한으로 끝난 부분 기록, `skipped`는 동시 계측 32건 초과, `unavailable`은 측정 실패다. [필드 설명](USAGE.md#작업별-메모리-로그)을 참고한다.
 
-앱은 작업 중에만 표본을 수집한다. 유휴 구간은 따로 측정해야 하며, 이번 설치로 8시간 관찰을 다시 시작하지는 않았다.
+12월 20일 설치본은 작업 중에만 표본을 수집했다. 별도 8시간 관찰은 다시 시작하지 않았다.
+
+#### S02 계측 작업 사이의 증가
+
+- 12월 21일 14:28:21부터 14:30:49까지 누적 최고값이 27.94 MiB에서 105.55 MiB로 바뀌었다. 최초 AI 요청은 14:32:52에 시작했다.
+- 확장 계측 설치 후 `unscoped`와 DB·HTTP·파싱 기록을 같은 PID에서 비교한다. 재현 시 Instruments의 작업 구간과 할당 내역을 대조한다.
 
 #### S02 AI 추론과 전용 보드 해제
+
+12월 21일 14:31:21 보드 숨김 후 10초와 30초 모두 `panelAlive=false`, `liveCards=0`, `totalCards=2`였다.
+실사용 1회에서 해제를 확인했다. 반복 검증은 2회 더 필요하다.
 
 - 같은 PID에서 `inferenceStarted`의 `first`와 `prewarmed`를 확인하고 입력 준비, 세션 생성, 사전 준비, 응답 구간의 `sampleMaxKiB`와 `beforeKiB`를 비교한다.
 - 보드 열기·닫기를 각 35초 이상 유지하며 3회 반복한다. `boardOpenFollowUp`과 `boardCloseFollowUp`의 10초 구간, 같은 `interval`의 30초 `recovery`를 대조한다.

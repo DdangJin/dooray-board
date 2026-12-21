@@ -234,6 +234,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        logger.setMemoryMonitoring(true)
         NSApp.setActivationPolicy(.accessory)
         installMainMenu()
 
@@ -323,6 +324,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        logger.setMemoryMonitoring(false)
         snoozeTimer?.invalidate()
         snoozeTimer = nil
         autoExpireTimer?.invalidate()
@@ -419,6 +421,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 guard let self else { return }
                 self.autoExpireTimer?.invalidate()
                 self.autoExpireTimer = nil
+                self.logger.setMemoryMonitoring(false)
                 self.sessionCoordinator.handleDisplaySleeping()
             }
         }
@@ -429,6 +432,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
+                self?.logger.setMemoryMonitoring(true)
                 self?.sessionCoordinator.handleDisplayOrSystemWake()
             }
         }

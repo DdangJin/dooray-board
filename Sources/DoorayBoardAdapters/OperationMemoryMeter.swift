@@ -1,6 +1,7 @@
 import Darwin
 import DoorayBoardCore
 import Foundation
+import os
 
 final class OperationMemoryMeter: @unchecked Sendable {
     struct Reading: Sendable {
@@ -43,6 +44,7 @@ final class OperationMemoryMeter: @unchecked Sendable {
         let operation: MemoryOperation
         let emit: @Sendable (LogEvent) -> Void
         let before: Reading?
+        var signpost: OSSignpostIntervalState?
         var maximum: UInt64
         var samples: Int
         var overlap: Bool
@@ -81,6 +83,11 @@ final class OperationMemoryMeter: @unchecked Sendable {
     private var timer: (any SchedulerToken)?
     private var active: [UInt64: Interval] = [:]
     private var nextID: UInt64 = 0
+    private let signposter = OSSignposter(subsystem: AppConstants.bundleID, category: "Memory")
+    private var monitor: (any SchedulerToken)?
+    private var monitorGeneration: UInt64 = 0
+    private var idle: (reading: Reading, time: UInt64)?
+    private var volume: [MemoryOperation: (last: UInt64, suppressed: Int)] = [:]
 
     init(scheduler: any SchedulerPort = DispatchScheduler(queue: .global(qos: .utility)),
          uptime: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
@@ -93,15 +100,80 @@ final class OperationMemoryMeter: @unchecked Sendable {
     }
 
     deinit {
+        monitor?.cancel()
         timer?.cancel()
         recovery?.timer.cancel()
     }
 
+    func startMonitoring(emit: @escaping @Sendable (LogEvent) -> Void) {
+        lock.withLock {
+            guard monitor == nil else { return }
+            let generation = monitorGeneration
+            if active.isEmpty { idle = read().map { ($0, uptime()) } }
+            monitor = scheduler.scheduleRepeating(interval: 5) { [weak self] in
+                guard let self else { return }
+                let event = self.lock.withLock { () -> LogEvent? in
+                    guard generation == self.monitorGeneration, self.active.isEmpty, let sample = self.read() else { return nil }
+                    return self.checkpointLocked(sample)
+                }
+                if let event { emit(event) }
+            }
+        }
+    }
+
+    func stopMonitoring() {
+        lock.withLock {
+            monitorGeneration &+= 1
+            monitor?.cancel()
+            monitor = nil
+            idle = nil
+        }
+    }
+
+    // Compare only periods with no measured work. A new high-water mark is not an allocation size.
+    private func checkpointLocked(_ sample: Reading) -> LogEvent? {
+        let now = uptime()
+        defer { idle = (sample, now) }
+        guard let prior = idle else { return nil }
+        let delta = Int64(sample.footprintKiB) - Int64(prior.reading.footprintKiB)
+        let peakChanged = sample.processPeakKiB > prior.reading.processPeakKiB
+        guard abs(delta) >= 4096 || peakChanged else { return nil }
+        return LogEvent("memory", "unscoped", level: .debug, fields: [
+            "pid": .number(getpid()), "durationUs": .number((now - prior.time) / 1000),
+            "beforeKiB": .number(prior.reading.footprintKiB), "afterKiB": .number(sample.footprintKiB),
+            "deltaKiB": .number(delta), "processPeakBeforeKiB": .number(prior.reading.processPeakKiB),
+            "processPeakAfterKiB": .number(sample.processPeakKiB),
+        ])
+    }
+
+    private func logVolume(_ interval: Interval, before: Reading, after: Reading, end: UInt64) -> Int? {
+        switch interval.operation {
+        case .notificationDB, .threadDetailRequest, .channelLogsRequest, .memberRequest, .socketAuthorization, .wapiParse:
+            break
+        default: return 0
+        }
+        return lock.withLock {
+            let operation = interval.operation
+            let previous = volume[operation]
+            if let previous, end >= previous.last, end - previous.last < 60_000_000_000,
+               end - interval.start < 1_000_000_000, after.processPeakKiB <= before.processPeakKiB,
+               interval.maximum - before.footprintKiB < 1024,
+               abs(Int64(after.footprintKiB) - Int64(before.footprintKiB)) < 1024 {
+                volume[operation] = (previous.last, previous.suppressed + 1)
+                return nil
+            }
+            volume[operation] = (end, 0)
+            return previous?.suppressed ?? 0
+        }
+    }
+
     func begin(_ operation: MemoryOperation, emit: @escaping @Sendable (LogEvent) -> Void) -> (@Sendable () -> Void)? {
+        var gap: LogEvent?
         let id: UInt64? = lock.withLock {
             guard active.count < 32 else { return nil }
             nextID &+= 1
             let before = sampleLocked()
+            if active.isEmpty, let before { gap = checkpointLocked(before) }
             for interval in active.values { interval.overlap = true }
             let interval = Interval(before, overlap: !active.isEmpty, start: uptime(), operation: operation, emit: emit)
             if interval.isBoardFollowUp {
@@ -112,6 +184,10 @@ final class OperationMemoryMeter: @unchecked Sendable {
                 interval.graphicsMax = value
                 interval.graphicsAtMax = value
             }
+            if signposter.isEnabled {
+                interval.signpost = signposter.beginInterval("DoorayBoardOperation", id: signposter.makeSignpostID(),
+                    "\(operation.rawValue, privacy: .public) interval=\(self.nextID)")
+            }
             active[nextID] = interval
             if timer == nil {
                 timer = scheduler.scheduleRepeating(interval: 0.1) { [weak self] in
@@ -120,6 +196,7 @@ final class OperationMemoryMeter: @unchecked Sendable {
             }
             return nextID
         }
+        if let gap { emit(gap) }
         guard let id else {
             emit(LogEvent("memory", "skipped", level: .warning, fields: [
                 "operation": .code(operation.rawValue), "pid": .number(getpid()), "reason": "capacity",
@@ -198,17 +275,27 @@ final class OperationMemoryMeter: @unchecked Sendable {
                 recovery = (id, followUp)
             }
             if active.isEmpty {
+                idle = after.map { ($0, end) }
                 timer?.cancel()
                 timer = nil
             }
             return (interval, after, end)
         }
         guard let interval else { return }
+        if let state = interval.signpost { signposter.endInterval("DoorayBoardOperation", state) }
+        let suppressed: Int
+        if let before = interval.before, let after {
+            guard let count = logVolume(interval, before: before, after: after, end: end) else { return }
+            suppressed = count
+        } else {
+            suppressed = 0
+        }
         var fields: [String: LogValue] = [
             "operation": .code(interval.operation.rawValue), "pid": .number(getpid()), "interval": .number(id),
             "durationUs": .number((end - interval.start) / 1000), "samples": .number(interval.samples),
             "overlap": .bool(interval.overlap),
         ]
+        if suppressed > 0 { fields["suppressed"] = .number(suppressed) }
         guard let before = interval.before, let after else {
             interval.emit(LogEvent("memory", "unavailable", level: .warning, fields: fields))
             return

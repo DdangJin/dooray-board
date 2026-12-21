@@ -363,6 +363,10 @@ grep -F '[memory]' ~/Library/Logs/dooray-board.log | tail -20
 
 | `operation` | 측정 구간 |
 | --- | --- |
+| `notificationDB` | macOS 알림 DB를 읽기 전용으로 열고 조회·처리한 뒤 닫을 때까지 |
+| `threadDetailRequest`, `channelLogsRequest` | 글타래 상세 또는 채널 로그 HTTP 요청 1회 |
+| `memberRequest`, `socketAuthorization` | 멤버 조회 또는 WebSocket 인증 HTTP 요청 1회 |
+| `wapiParse` | WAPI JSON을 읽는 구간. 캐시에서 다시 읽는 경우도 포함 |
 | `aiPrompt`, `aiCompactPrompt` | 앱에서 요약 입력 준비, 길이 초과 시 짧은 입력 준비 |
 | `aiSessionCreate`, `aiPrewarm` | Apple Intelligence 세션 생성, 사전 준비 호출 |
 | `aiInference`, `aiCompactInference` | 첫 응답 요청 또는 길이 초과 후 재요청 |
@@ -377,6 +381,13 @@ grep -F '[memory]' ~/Library/Logs/dooray-board.log | tail -20
 - `processPeakBeforeKiB`, `processPeakAfterKiB`: 프로세스 시작 이후 최고 기록입니다. 차이가 나면 이 구간에 최고 기록이 바뀐 것입니다.
 - `overlap=true`: 다른 계측 작업과 겹쳤습니다. `event=unavailable`은 시작 또는 종료 측정에 실패해 증감량을 계산하지 않은 경우입니다.
 - `event=expired`: 60초가 지나 계측을 종료한 부분 기록입니다. `event=skipped`는 동시 계측 32건을 넘어 새 계측을 생략한 경우입니다. 작업 자체는 중단하지 않습니다.
+
+**작업 사이의 변화**: 화면이 켜져 있고 계측 중인 작업이 없을 때 약 5초마다, 다음 작업을 시작하기 직전에도 확인합니다.
+Physical Footprint가 이전 표본보다 4 MiB 이상 변하거나 프로세스 최고값이 갱신되면 `event=unscoped`로 기록합니다.
+작업명은 붙이지 않습니다. 최고값만 바뀌고 `deltaKiB=0`이면 두 표본 사이에 올랐다가 내려갔을 수 있습니다.
+
+DB·HTTP·파싱의 일반 기록은 종류별로 1분에 한 번만 남기고 다음 기록의 `suppressed`에 생략 건수를 표시합니다.
+1초 이상 걸리거나 시작 대비 표본 증가 또는 종료 시 증감이 1 MiB 이상이거나 프로세스 최고값을 갱신한 구간은 별도로 기록합니다.
 
 **요약 비용 비교**: `[ai] event=inferenceStarted`의 `first`는 요약기에서 처음 시작한 요청인지, `prewarmed`는 준비된 세션을 가져왔는지 나타냅니다.
 모델이 이미 메모리에 있었는지는 이 값만으로 구분할 수 없습니다.

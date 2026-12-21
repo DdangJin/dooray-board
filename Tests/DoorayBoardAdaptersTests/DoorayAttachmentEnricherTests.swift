@@ -2382,9 +2382,11 @@ struct DoorayAttachmentEnricherTests {
             }
             defer { StubURLProtocol.unregister(host: host) }
 
+            let log = dir.appendingPathComponent("details.log")
+            let logger = ConsoleLogger(filePath: log.path)
             let enricher = DoorayAttachmentEnricher(
                 cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host),
-                session: session, callbackQueue: nil
+                session: session, logger: logger, callbackQueue: nil
             )
             func fetch(_ ids: [String]) async -> DoorayThreadChannelsSnapshot? {
                 await withCheckedContinuation { continuation in
@@ -2407,6 +2409,11 @@ struct DoorayAttachmentEnricherTests {
             #expect(partial.threads.first?.isFollowing == false)
             #expect(partial.failedChannelIds == ["22", "24"])
             #expect(requests.elements.sorted() == ["21", "21", "21", "22", "22", "23", "24", "24", "25"])
+            logger.flush()
+            let rows = try String(contentsOf: log, encoding: .utf8).split(separator: "\n").filter { $0.contains("[memory]") }
+            #expect(rows.contains { $0.contains("operation=threadDetailRequest ") })
+            #expect(rows.contains { $0.contains("operation=wapiParse ") })
+            #expect(!rows.contains { $0.contains("threadId=") || $0.contains(host) })
         }
     }
 
