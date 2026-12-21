@@ -106,6 +106,19 @@ check_tag() {
     echo "Release tag '$tag' matches AppConstants.appVersion ($app_version)."
 }
 
+version_file_identity() {
+    [[ -f "$1" && ! -L "$1" ]] || return 1
+    stat -f '%d:%i:%p:%u:%g:%f:%.9Fm' "$1"
+}
+
+version_file_matches() {
+    local file="$1" snapshot="$2" identity="$3"
+    # An in-place save keeps the inode; an atomic save can keep the same bytes.
+    [[ "$(version_file_identity "$file")" == "$identity" ]] &&
+        cmp -s "$snapshot" "$file" &&
+        [[ "$(version_file_identity "$file")" == "$identity" ]]
+}
+
 finish_bump() {
     local status=$? file i restore_failed=0
     trap '' HUP INT TERM
@@ -116,7 +129,10 @@ finish_bump() {
             # A signal can arrive after mv consumes the staged file but before
             # Bash returns from mv. Its absence identifies a replacement.
             [[ ! -e "$transaction/staged/$file" ]] || continue
-            if ! mv -f "$transaction/original/$file" "$file"; then
+            if ! version_file_matches "$file" "$transaction/published/$file" "${published_identities[i]}"; then
+                echo "Error: $file changed after publication; leaving it untouched." >&2
+                restore_failed=1
+            elif ! mv -fh "$transaction/original/$file" "$file"; then
                 echo "Error: Could not restore $file." >&2
                 restore_failed=1
             fi
@@ -138,18 +154,20 @@ apply_bump() {
         exit 2
     fi
 
-    local file staged_file original_file
+    local file staged_file original_file published_file i
     version_files=("$DOMAIN_MODELS" "$README_FILE" "$AGENTS_FILE" "$PARITY_FILE" "$USAGE_FILE")
+    original_identities=() published_identities=()
     transaction="" attempted=0 committed=0
     trap finish_bump EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
     transaction="$(mktemp -d ./.bump-version.XXXXXXXX)"
-    local staged="$transaction/staged" original="$transaction/original"
+    local staged="$transaction/staged" original="$transaction/original" published="$transaction/published"
 
-    for file in "${version_files[@]}"; do
-        if [[ ! -f "$file" || -L "$file" ]]; then
+    for ((i = 0; i < ${#version_files[@]}; i++)); do
+        file="${version_files[i]}"
+        if ! original_identities[i]="$(version_file_identity "$file")"; then
             echo "Error: Expected a regular version file at $file." >&2
             exit 1
         fi
@@ -181,9 +199,28 @@ apply_bump() {
         echo "Error: Could not set appVersion to $new_version." >&2
         exit 1
     fi
-    for file in "${version_files[@]}"; do
-        attempted=$((attempted + 1))
-        mv -f "$staged/$file" "$file"
+    for ((i = 0; i < ${#version_files[@]}; i++)); do
+        file="${version_files[i]}"
+        published_file="$published/$file"
+        mkdir -p "${published_file%/*}"
+        cp "$staged/$file" "$published_file"
+        published_identities[i]="$(version_file_identity "$staged/$file")"
+    done
+    for ((i = 0; i < ${#version_files[@]}; i++)); do
+        file="${version_files[i]}"
+        if ! version_file_matches "$file" "$original/$file" "${original_identities[i]}"; then
+            echo "Error: $file changed while preparing the version bump; leaving it untouched." >&2
+            exit 1
+        fi
+        attempted=$((i + 1))
+        mv -fh "$staged/$file" "$file"
+    done
+    for ((i = 0; i < ${#version_files[@]}; i++)); do
+        file="${version_files[i]}"
+        if ! version_file_matches "$file" "$published/$file" "${published_identities[i]}"; then
+            echo "Error: $file changed before the version bump completed." >&2
+            exit 1
+        fi
     done
 
     echo "Version metadata synced at v${new_version}."

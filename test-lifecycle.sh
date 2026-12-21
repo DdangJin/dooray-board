@@ -982,7 +982,7 @@ SH
     printf 'Release tag verification: 10 cases passed.\n'
 )
 
-# A failed version bump must leave every input unchanged.
+# A failed version bump restores its own writes without overwriting other edits.
 (
     work="$tmp/bump-write-failure"
     mkdir -p "$work"/{bin,docs,Sources/DoorayBoardCore}
@@ -999,10 +999,19 @@ SH
     cat > bin/bump-event <<'SH'
 #!/bin/bash
 set -eu
-# Both the original sed and the staged rename can update the live README.
+# Inject an editor save after staging, before the live README is published.
+if [[ ${BUMP_EVENT:-} == concurrent-staging && ${!#} == */staged/README.md && $1 == -i ]]; then
+    printf '\n%s\n' "$BUMP_EDITOR_LINE" >> "$BUMP_FIXTURE/README.md"
+    touch "$BUMP_FIXTURE/editor-saved"
+    exit 0
+fi
 [[ ${!#} == README.md ]] || exit 0
 case "${BUMP_EVENT:-}" in
     fail) touch "$BUMP_FIXTURE/publish-rejected"; exit 48 ;;
+    concurrent-rollback)
+        printf '\n%s\n' "$BUMP_EDITOR_LINE" >> "$BUMP_FIXTURE/README.md"
+        touch "$BUMP_FIXTURE/editor-saved"
+        exit 48 ;;
     HUP|INT|TERM)
         # The fixture driver signals only the bump child it launched.
         printf 'ready\n' > "$BUMP_FIXTURE/ready"
@@ -1055,6 +1064,36 @@ SH
     BUMP_EVENT=fail /bin/bash ./bump-version.sh "$candidate" > publish.log 2>&1 || status=$?
     [[ -e publish-rejected && "$status" == 48 ]]
     assert_restored publication
+
+    export BUMP_EDITOR_LINE='Independent README edit from another process.'
+    for event in concurrent-staging concurrent-rollback; do
+        rm -f editor-saved
+        status=0
+        BUMP_EVENT="$event" /bin/bash ./bump-version.sh "$candidate" > "$event.log" 2>&1 || status=$?
+        [[ -f editor-saved ]] || { cat "$event.log" >&2; exit 1; }
+        if ! grep -Fxq "$BUMP_EDITOR_LINE" README.md; then
+            printf 'Version bump (%s): expected the independent README edit; actual edit missing (exit %s).\n' "$event" "$status" >&2
+            failed=1
+        fi
+        if [[ "$status" == 0 ]]; then
+            printf 'Version bump (%s): expected a conflict, not success.\n' "$event" >&2
+            failed=1
+        fi
+        for file in "${files[@]:1}"; do
+            if ! cmp -s "$ROOT/$file" "$file"; then
+                printf 'Version bump (%s): unrelated version file %s was not restored.\n' "$event" "$file" >&2
+                failed=1
+            fi
+        done
+        if [[ "$event" == concurrent-rollback ]]; then
+            recovery=$(sed -n 's/^Error: Remaining version backups are in \(.*\)\.$/\1/p' "$event.log")
+            if [[ -z "$recovery" ]] || ! cmp -s "$ROOT/README.md" "$recovery/README.md"; then
+                printf 'Version bump (%s): expected a reported recovery directory with the original README.\n' "$event" >&2
+                failed=1
+            fi
+        fi
+        for file in "${files[@]}"; do cp "$ROOT/$file" "$file"; done
+    done
 
     mkfifo ready resume
     for signal in HUP INT TERM; do
