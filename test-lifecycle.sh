@@ -367,7 +367,43 @@ SH
     cat > "$work/bin/codesign" <<'SH'
 #!/bin/bash
 set -eu
-[[ -d "${!#}" ]]
+target=${!#}
+case "$*" in
+    "--verify --deep --strict "*) [[ -d "$target" ]]; event=verify-app ;;
+    "--force --deep --options runtime --timestamp --sign $SIGN_IDENTITY "*) [[ -d "$target" ]]; event=sign-hardened-app ;;
+    "--force --deep --sign $SIGN_IDENTITY "*) [[ -d "$target" ]]; event=sign-app ;;
+    "--force --timestamp --sign $SIGN_IDENTITY "*) [[ -f "$target" ]]; event=sign-dmg ;;
+    *) exit 2 ;;
+esac
+if [[ -n ${SIGN_EVENTS:-} ]]; then printf '%s\n' "$event" >> "$SIGN_EVENTS"; fi
+SH
+    cat > "$work/bin/security" <<'SH'
+#!/bin/bash
+set -eu
+[[ "$*" == 'find-identity -v -p codesigning' ]]
+if [[ "$FAIL_PHASE" == identity-lookup ]]; then exit 1; fi
+cat <<'IDS'
+  1) BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB "Fixture Local Signer"
+  2) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "Developer ID Application: Fixture"
+     2 valid identities found
+IDS
+SH
+    cat > "$work/bin/xcrun" <<'SH'
+#!/bin/bash
+set -eu
+case "$1 $2" in
+    'notarytool submit')
+        [[ -s "$3" && "$4" == --keychain-profile && "$5" == fixture-notary && "$6" == --wait && $# == 6 ]]
+        printf 'submit\n' >> "$SIGN_EVENTS"
+        [[ "$FAIL_PHASE" != notarization ]]
+        ;;
+    'stapler staple')
+        [[ -s "$3" && $# == 3 ]]
+        printf 'staple\n' >> "$SIGN_EVENTS"
+        [[ "$FAIL_PHASE" != stapling ]]
+        ;;
+    *) exit 2 ;;
+esac
 SH
     cat > "$work/bin/hdiutil" <<'SH'
 #!/bin/bash
@@ -445,7 +481,8 @@ SH
     }
     package() {
         local status=0 writer="${3:-new}" log="$work/log${3:+-$3}"
-        PATH="$work/bin:$PATH" OUTPUT_DIR="$output" DMG_NAME="$dmg" FAIL_PHASE="$1" SIGN_IDENTITY=- NOTARY_PROFILE='' \
+        PATH="$work/bin:$PATH" OUTPUT_DIR="$output" DMG_NAME="$dmg" FAIL_PHASE="$1" \
+            SIGN_IDENTITY="${package_identity--}" NOTARY_PROFILE="${package_profile-}" \
             DMG_FIXTURE="$work" PACKAGE_WRITER="$writer" DMG_BYTES="${bytes:-}" \
             /bin/bash -c 'export FIXTURE_TARGET_PID=$$; exec /bin/bash "$@"' fixture \
                 "$work/checkout/package-dmg.sh" --from-slices "$work/slices" > "$log" 2>&1 || status=$?
@@ -462,6 +499,38 @@ SH
         [[ $(<"$output/$dmg") == "$1 synthetic image" ]] || fail "expected $1 image"
         (cd "$output" && shasum -a 256 -c SHA256SUMS.txt >/dev/null) || fail 'image and checksum do not match'
     }
+    signing_case() {
+        local expected="$5"
+        case_name="$1"
+        package_identity="$2"
+        package_profile="$3"
+        seed_pair
+        : > "$SIGN_EVENTS"
+        package "${6:-none}" "$4"
+        [[ $(<"$SIGN_EVENTS") == "$expected" ]] ||
+            fail "expected signing steps: [$expected]; got [$(<"$SIGN_EVENTS")]"
+        if [[ "$4" == 0 ]]; then check_pair new; else check_pair previous; fi
+        printf 'PASS DMG signing: %s\n' "$case_name"
+    }
+    export SIGN_EVENTS="$work/signing-steps"
+    fingerprint=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    named_developer='Developer ID Application: Fixture'
+    local_fingerprint=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
+    signed=$'sign-hardened-app\nverify-app\nsign-dmg'
+    notarized="$signed"$'\nsubmit\nstaple'
+    signing_case developer-fingerprint "$fingerprint" fixture-notary 0 "$notarized"
+    signing_case developer-name "$named_developer" fixture-notary 0 "$notarized"
+    signing_case developer-without-profile "$fingerprint" '' 0 "$signed"
+    signing_case ad-hoc-without-profile - '' 0 $'sign-app\nverify-app'
+    signing_case local-without-profile "$local_fingerprint" '' 0 $'sign-app\nverify-app'
+    signing_case profile-with-ad-hoc - fixture-notary 1 ''
+    signing_case profile-with-local "$local_fingerprint" fixture-notary 1 ''
+    signing_case unknown-fingerprint CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC fixture-notary 1 ''
+    signing_case failed-identity-lookup "$fingerprint" fixture-notary 1 '' identity-lookup
+    signing_case failed-notarization "$fingerprint" fixture-notary 1 "$signed"$'\nsubmit' notarization
+    signing_case failed-stapling "$fingerprint" fixture-notary 1 "$notarized" stapling
+    unset package_identity package_profile SIGN_EVENTS
+
     case_name=coexisting-images
     output="$work/$case_name"
     package none 0 universal

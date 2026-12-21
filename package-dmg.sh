@@ -239,6 +239,33 @@ case "${1:-}" in
     *) echo "Unknown option: $1" >&2; exit 2 ;;
 esac
 
+developer_id=false
+if [[ "$SIGN_IDENTITY" == Developer\ ID\ Application* ]]; then
+    developer_id=true
+elif [[ "$SIGN_IDENTITY" =~ ^[[:xdigit:]]{40}$ ]]; then
+    # A fingerprint selects the same identity as its certificate name. Look up
+    # that exact fingerprint, not any Developer ID identity in the keychain.
+    if ! identities="$(security find-identity -v -p codesigning 2>/dev/null)"; then
+        echo "Error: Could not look up the signing fingerprint." >&2
+        exit 1
+    fi
+    identity_kind="$(printf '%s\n' "$identities" | awk -v id="$SIGN_IDENTITY" '
+        $1 ~ /^[0-9]+\)$/ && toupper($2) == toupper(id) {
+            print ($3 == "\"Developer" && $4 == "ID" && $5 == "Application:" ? "developer" : "other")
+            exit
+        }
+    ')"
+    case "$identity_kind" in
+        developer) developer_id=true ;;
+        other) ;;
+        *) echo "Error: Signing fingerprint not found among valid code signing identities." >&2; exit 1 ;;
+    esac
+fi
+if [[ -n "$NOTARY_PROFILE" && "$developer_id" != true ]]; then
+    echo "Error: NOTARY_PROFILE requires a Developer ID Application signing identity." >&2
+    exit 1
+fi
+
 STAGE_DIR="$STAGE_PARENT/dmg-root"
 APP_NAME="DoorayBoard.app"
 APP_DIR="$STAGE_DIR/$APP_NAME"
@@ -333,7 +360,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 EOF
 
 echo "Signing $APP_NAME with identity: $SIGN_IDENTITY"
-if [[ "$SIGN_IDENTITY" == Developer\ ID\ Application* ]]; then
+if $developer_id; then
     codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_DIR"
 else
     codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"
@@ -386,13 +413,13 @@ hdiutil create \
     -format UDZO \
     "$STAGED_DMG" >/dev/null
 
-if [[ "$SIGN_IDENTITY" == Developer\ ID\ Application* ]]; then
+if $developer_id; then
     codesign --force --timestamp --sign "$SIGN_IDENTITY" "$STAGED_DMG"
-    if [[ -n "$NOTARY_PROFILE" ]]; then
-        echo "Notarizing DMG with keychain profile: $NOTARY_PROFILE"
-        xcrun notarytool submit "$STAGED_DMG" --keychain-profile "$NOTARY_PROFILE" --wait
-        xcrun stapler staple "$STAGED_DMG"
-    fi
+fi
+if [[ -n "$NOTARY_PROFILE" ]]; then
+    echo "Notarizing DMG with keychain profile: $NOTARY_PROFILE"
+    xcrun notarytool submit "$STAGED_DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+    xcrun stapler staple "$STAGED_DMG"
 fi
 
 hdiutil verify "$STAGED_DMG" >/dev/null
