@@ -716,6 +716,11 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         )
     }
 
+    func updateShortcutHints(enabled: Bool) {
+        settings.enableGlobalHotKeys = enabled
+        headerView.updateShortcutHints(enabled: enabled)
+    }
+
     public func refreshPauseState(settings: SettingsSnapshot) {
         self.settings = settings
         maskOpenUndoToastIfNeeded()

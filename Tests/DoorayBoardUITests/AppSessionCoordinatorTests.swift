@@ -2554,6 +2554,54 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.updater.installCalls, 2)
     }
 
+    func testSettingsUpdateButtonRunsManualCheckWithOrWithoutAutomaticCheck() throws {
+        for automaticFirst in [false, true] {
+            let h = makeHarness()
+            defer { h.overlay.stop() }
+            h.updater.deferCheck = true
+
+            var manualResults: [AppUpdateStatus] = []
+            let callbacks = h.coordinator.buildSettingsWindowCallbacks(
+                hostActions: ControlSurfaceHostActions(onCheckForUpdates: { [weak coordinator = h.coordinator] in
+                    coordinator?.checkForUpdates(userInitiated: true) { manualResults.append($0) }
+                })
+            )
+            let controller = SettingsWindowController(
+                state: h.coordinator.buildQuickControlState(displays: []),
+                callbacks: callbacks
+            )
+            defer { controller.close() }
+            controller.selectTabForTesting(index: 3)
+            let page = try XCTUnwrap(controller.tabViewForTesting.selectedTabViewItem?.view)
+            func findUpdateButton(in view: NSView) -> NSButton? {
+                if let button = view as? NSButton, button.title.contains("업데이트 확인") {
+                    return button
+                }
+                return view.subviews.lazy.compactMap { findUpdateButton(in: $0) }.first
+            }
+            let button = try XCTUnwrap(findUpdateButton(in: page))
+            h.coordinator.onUpdateStatusChanged = { [weak coordinator = h.coordinator] _ in
+                guard let coordinator else { return }
+                controller.refresh(state: coordinator.buildQuickControlState(displays: []))
+            }
+
+            if automaticFirst {
+                h.coordinator.checkForUpdates(userInitiated: false)
+                XCTAssertEqual(h.coordinator.updateStatus, .checking)
+            }
+            let mode = automaticFirst ? "automatic check in progress" : "no check in progress"
+            XCTAssertTrue(button.isEnabled, "Manual check should be reachable with \(mode)")
+            button.performClick(nil)
+            XCTAssertEqual(h.updater.checkCalls, 1, mode)
+            XCTAssertTrue(manualResults.isEmpty, mode)
+
+            guard h.updater.checkCalls == 1 else { continue }
+            h.updater.finishCheck()
+            drainUpdateCallbacks()
+            XCTAssertEqual(manualResults, [.upToDate(checkedVersion: h.updater.currentVersion)], mode)
+        }
+    }
+
     func testManualUpdateCheckJoinsAutomaticCheck() {
         let h = makeHarness()
         defer { h.overlay.stop() }
@@ -3368,6 +3416,49 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
         h.coordinator.handleLowPowerModeChanged(false)
         XCTAssertEqual(h.summarizer.prewarmCalls, 1)
+    }
+
+    func testDedicatedBoardShortcutHintsTrackGlobalShortcutSetting() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .dedicatedBoard,
+            enableGlobalHotKeys: true
+        ))
+        defer { h.overlay.stop() }
+        h.overlay.refreshBoardIfEligible()
+        let header = try XCTUnwrap(h.overlay.boardPanelForTesting?.headerViewForTesting)
+        let pause = header.pauseButtonForTesting
+        let hide = header.hideBoardButtonForTesting
+
+        XCTAssertTrue(pause.toolTip?.contains("⌃⌥⌘P") == true)
+        XCTAssertTrue(hide.toolTip?.contains("⌃⌥⌘B") == true)
+
+        func assertNoShortcut(_ shortcut: String, on button: PillActionButton, phase: String,
+                              file: StaticString = #filePath, line: UInt = #line) {
+            guard let toolTip = button.toolTip, let help = button.accessibilityHelp() else {
+                XCTFail("\(phase): missing tooltip or accessibility help", file: file, line: line)
+                return
+            }
+            XCTAssertFalse(toolTip.contains(shortcut), "\(phase) tooltip: \(toolTip)", file: file, line: line)
+            XCTAssertFalse(help.contains(shortcut), "\(phase) accessibility help: \(help)", file: file, line: line)
+        }
+
+        h.coordinator.toggleEnableGlobalHotKeys()
+        XCTAssertFalse(h.settings.load().enableGlobalHotKeys)
+        XCTAssertEqual(h.hotKeys.unregisterCount, 1)
+        XCTAssertTrue(h.overlay.boardPanelForTesting?.headerViewForTesting === header)
+        assertNoShortcut("⌃⌥⌘P", on: pause, phase: "After disabling shortcuts")
+        assertNoShortcut("⌃⌥⌘B", on: hide, phase: "After disabling shortcuts")
+        XCTAssertTrue(hide.toolTip?.contains("메뉴 막대") == true)
+
+        h.coordinator.togglePause()
+        XCTAssertTrue(h.settings.load().isPaused)
+        assertNoShortcut("⌃⌥⌘P", on: pause, phase: "After rendering the paused board")
+        assertNoShortcut("⌃⌥⌘B", on: hide, phase: "After rendering the paused board")
+
+        h.coordinator.toggleEnableGlobalHotKeys()
+        XCTAssertEqual(h.hotKeys.registerCount, 1)
+        XCTAssertTrue(pause.accessibilityHelp()?.contains("⌃⌥⌘P") == true)
+        XCTAssertTrue(hide.accessibilityHelp()?.contains("⌃⌥⌘B") == true)
     }
 
     func testDedicatedBoardHeaderButtonsUpdateRenderedUIEndToEnd() throws {

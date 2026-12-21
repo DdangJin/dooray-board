@@ -138,6 +138,78 @@ final class SettingsNavigationUITests: XCTestCase {
         XCTAssertFalse(buttons.contains { $0.title == "VIP 지정" })
     }
 
+    func testRecentRoomCannotBeHiddenAgainWhileItsAliasIsMuted() throws {
+        let title = "주간 회의"
+        let alias = "[TEST] \(title)"
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let controller = makeController(state: makeState(settings: SettingsSnapshot(), recentTitles: [alias], now: now))
+        defer { controller.close() }
+        controller.selectTabForTesting(index: 2)
+        let page = try XCTUnwrap(controller.tabViewForTesting.selectedTabViewItem?.view)
+
+        func hideButtonCount() -> Int {
+            descendants(of: NSButton.self, in: page).filter { $0.title == "숨기기" }.count
+        }
+
+        XCTAssertEqual(hideButtonCount(), 1, "unmuted alias")
+        let cases: [(String, SettingsSnapshot, String, Int)] = [
+            ("literal hidden", SettingsSnapshot(hiddenChannelTitles: [title]), title, 0),
+            ("literal muted", SettingsSnapshot(mutedUntilByTitle: [title: now.addingTimeInterval(60)]), title, 0),
+            ("alias hidden", SettingsSnapshot(hiddenChannelTitles: [title]), alias, 0),
+            ("alias muted", SettingsSnapshot(mutedUntilByTitle: [title: now.addingTimeInterval(60)]), alias, 0),
+            ("expired alias mute", SettingsSnapshot(mutedUntilByTitle: [title: now]), alias, 1),
+        ]
+        for (name, settings, recentTitle, expected) in cases {
+            controller.refresh(state: makeState(settings: settings, recentTitles: [recentTitle], now: now))
+            XCTAssertEqual(hideButtonCount(), expected, name)
+        }
+    }
+
+    func testWeekdaysCheckboxPreservesSavedQuietHoursMinutes() throws {
+        var updates: [(start: Int, end: Int, weekdaysOnly: Bool)] = []
+        var callbacks = SettingsWindowCallbacks()
+        callbacks.onUpdateCustomQuietHours = { updates.append(($0, $1, $2)) }
+        var settings = SettingsSnapshot(quietHoursOption: .custom)
+        let controller = SettingsWindowController(state: makeState(settings: settings), callbacks: callbacks)
+        defer { controller.close() }
+
+        let page = try XCTUnwrap(controller.tabViewForTesting.tabViewItem(at: 0).view)
+        let checkbox = try XCTUnwrap(descendants(of: NSButton.self, in: page).first {
+            $0.title == "평일(월~금)만 적용"
+        })
+        let popups = descendants(of: NSPopUpButton.self, in: page)
+        let start = try XCTUnwrap(popups.first { $0.accessibilityLabel() == "방해 금지 시작 분" })
+        let end = try XCTUnwrap(popups.first { $0.accessibilityLabel() == "방해 금지 종료 분" })
+
+        for (startMinute, endMinute) in [(0, 30), (7, 59), (45, 0)] {
+            settings.customQuietStartMinute = 21 * 60 + startMinute
+            settings.customQuietEndMinute = 8 * 60 + endMinute
+            controller.refresh(state: makeState(settings: settings))
+            XCTAssertEqual(start.titleOfSelectedItem, String(format: "%02d분", startMinute))
+            XCTAssertEqual(end.titleOfSelectedItem, String(format: "%02d분", endMinute))
+            XCTAssertTrue(updates.isEmpty, "refresh must not persist edits")
+
+            checkbox.performClick(nil)
+
+            XCTAssertEqual(updates.count, 1)
+            let update = try XCTUnwrap(updates.popLast())
+            XCTAssertTrue(update.weekdaysOnly)
+            XCTAssertEqual(update.end, settings.customQuietEndMinute)
+            XCTAssertEqual(update.start, settings.customQuietStartMinute)
+
+            if startMinute == 7 {
+                let menu = try XCTUnwrap(start.menu)
+                let quarterHour = try XCTUnwrap(start.itemTitles.firstIndex(of: "15분"))
+                menu.performActionForItem(at: quarterHour)
+                XCTAssertEqual(updates.count, 1)
+                let edited = try XCTUnwrap(updates.popLast())
+                XCTAssertEqual(edited.start, 21 * 60 + 15)
+                XCTAssertEqual(edited.end, settings.customQuietEndMinute, "editing one endpoint preserves the other's exact minute")
+                XCTAssertTrue(edited.weekdaysOnly)
+            }
+        }
+    }
+
     func testSectionJumpRevealsQuietHoursWhileKeepingNavigationVisible() throws {
         let controller = makeController()
         defer { controller.close() }

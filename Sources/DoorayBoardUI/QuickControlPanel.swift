@@ -43,6 +43,8 @@ public struct QuickControlState: Sendable {
     public var resolvedDisplay: DisplayDescriptor?
     public var targetDisplayName: String
     public var highPriorityItems: [HighPriorityMenuItem]
+    private let totalHighPriorityRoomCount: Int?
+    var highPriorityRoomCount: Int { totalHighPriorityRoomCount ?? highPriorityItems.count }
     public var recentItems: [RecentNotificationMenuItem]
     var bannerReplayAllCount = 0
     public var dismissedHistory: [ChannelCard]
@@ -68,6 +70,7 @@ public struct QuickControlState: Sendable {
         resolvedDisplay: DisplayDescriptor?,
         targetDisplayName: String,
         highPriorityItems: [HighPriorityMenuItem],
+        totalHighPriorityRoomCount: Int? = nil,
         recentItems: [RecentNotificationMenuItem],
         dismissedHistory: [ChannelCard],
         snoozedCards: [SnoozedCard],
@@ -91,6 +94,7 @@ public struct QuickControlState: Sendable {
         self.resolvedDisplay = resolvedDisplay
         self.targetDisplayName = targetDisplayName
         self.highPriorityItems = highPriorityItems
+        self.totalHighPriorityRoomCount = totalHighPriorityRoomCount
         self.recentItems = recentItems
         self.dismissedHistory = dismissedHistory
         self.snoozedCards = snoozedCards
@@ -237,6 +241,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         var resolvedDisplay: DisplayDescriptor?
         var targetDisplayName: String
         var highPriorityItems: [HighPriorityMenuItem]
+        var highPriorityRoomCount: Int
         var recentItems: [RecentNotificationMenuItem]
         var bannerReplayAllCount: Int
         var dismissedHistory: [ChannelCard]
@@ -277,6 +282,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             self.resolvedDisplay = state.resolvedDisplay
             self.targetDisplayName = state.targetDisplayName
             self.highPriorityItems = state.highPriorityItems
+            self.highPriorityRoomCount = state.highPriorityRoomCount
             self.recentItems = state.recentItems
             self.bannerReplayAllCount = state.bannerReplayAllCount
             self.dismissedHistory = state.dismissedHistory
@@ -1186,8 +1192,9 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         box.spacing = 4
 
         let shortcutHint = state.settings.enableGlobalHotKeys ? " (⌃⌥⌘O)" : ""
+        let roomCount = state.highPriorityRoomCount
         let headerLabel = sectionHeading(
-            "중요 알림 바로 이동 · 대화방 \(state.highPriorityItems.count)개\(shortcutHint)",
+            "중요 알림 바로 이동 · 대화방 \(roomCount)개\(shortcutHint)",
             increaseContrast: increaseContrast
         )
         let headerRow = NSStackView()
@@ -1230,8 +1237,9 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             box.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: box.widthAnchor).isActive = true
         }
-        if state.highPriorityItems.count > 3 {
-            let moreLbl = NSTextField(labelWithString: "대화방 \(state.highPriorityItems.count - 3)개 더")
+        let remainingRoomCount = roomCount - highPriorityRows.count
+        if remainingRoomCount > 0 {
+            let moreLbl = NSTextField(labelWithString: "대화방 \(remainingRoomCount)개 더")
             moreLbl.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
             moreLbl.textColor = BoardColors.textWhite(alpha: increaseContrast ? 0.80 : 0.56)
             box.addArrangedSubview(moreLbl)

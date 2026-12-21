@@ -63,6 +63,7 @@ extension AppSessionCoordinator {
             resolvedDisplay: resolvedDisplay,
             targetDisplayName: targetName,
             highPriorityItems: engine.activeHighPriorityItems,
+            totalHighPriorityRoomCount: engine.totalHighPriorityRoomCount,
             recentItems: recent.items,
             dismissedHistory: snapshot.dismissedHistory,
             snoozedCards: snapshot.snoozedCards.sorted { $0.wakeAt < $1.wakeAt },

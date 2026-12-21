@@ -48,6 +48,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     private var currentCalendar: Calendar = .autoupdatingCurrent
     private var currentPrivacyModeEnabled = false
     private var isPausedCurrently = false
+    private var pauseHelp = "알림 일시정지"
     private var lastReduceTransparency: Bool?
     private let motionInputProvider: @MainActor () -> AccessibilityMotionInput
 
@@ -177,7 +178,6 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             baseAlpha: 0.12,
             hoverAlpha: 0.28,
             borderAlpha: 0.18,
-            toolTip: "알림 일시정지 (⌃⌥⌘P)",
             onTap: { [weak self] in
                 guard let self else { return }
                 if self.isPausedCurrently {
@@ -235,11 +235,11 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             baseAlpha: 0.12,
             hoverAlpha: 0.28,
             borderAlpha: 0.18,
-            toolTip: "보드 일시 숨기기 (⌃⌥⌘B · 메뉴 막대에서 다시 보이기)",
             onTap: { [weak self] in
                 self?.onHideBoard?()
             }
         )
+        updateShortcutHints(enabled: false)
 
         displayButton = PillActionButton(
             title: targetDisplayTitle,
@@ -423,6 +423,12 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         ])
     }
 
+    func updateShortcutHints(enabled: Bool) {
+        pauseButton.toolTip = enabled ? "\(pauseHelp) (⌃⌥⌘P)" : pauseHelp
+        let hideShortcut = enabled ? "⌃⌥⌘B · " : ""
+        hideBoardButton.toolTip = "보드 일시 숨기기 (\(hideShortcut)메뉴 막대에서 다시 보이기)"
+    }
+
     public func update(
         cards: [ChannelCard],
         snoozedCards: [SnoozedCard],
@@ -540,12 +546,11 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
             || settings.isFocusSyncPauseActive(at: now)
         pauseButton.setLeadingSymbol(isPausedNow ? "play.fill" : "pause.fill", animated: false)
         pauseButton.setAccentTint(isPausedNow ? .systemOrange : nil)
-        pauseButton.setTitle(
-            showsPrimaryActionTitles ? (isPausedNow ? "재개" : "일시정지") : nil,
-            toolTip: isPausedNow
-                ? (isAutomaticPause ? "일시정지됨 — 클릭하여 1시간 동안 알림 재개 (⌃⌥⌘P)" : "일시정지됨 — 클릭하여 알림 재개 (⌃⌥⌘P)")
-                : "알림 일시정지 (⌃⌥⌘P)"
-        )
+        pauseButton.setTitle(showsPrimaryActionTitles ? (isPausedNow ? "재개" : "일시정지") : nil)
+        pauseHelp = isPausedNow
+            ? (isAutomaticPause ? "일시정지됨 — 클릭하여 1시간 동안 알림 재개" : "일시정지됨 — 클릭하여 알림 재개")
+            : "알림 일시정지"
+        updateShortcutHints(enabled: settings.enableGlobalHotKeys)
         let filterHint: String = switch settings.filterMode {
         case .priorityAll: "현재 전체 표시 — 클릭하여 사람 대화만 보기"
         case .humanOnly: "현재 사람 대화만 — 클릭하여 DM·멘션만 보기"

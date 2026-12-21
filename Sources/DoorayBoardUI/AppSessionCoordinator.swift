@@ -913,6 +913,7 @@ public final class AppSessionCoordinator {
         } else {
             hotKeyManager.unregisterAll()
         }
+        overlayCoordinator.updateBoardShortcutHints(enabled: updated.enableGlobalHotKeys)
         onStatusIconNeedsUpdate?()
         logger?.log("app", "globalHotKeysChanged", fields: ["enabled": .bool(updated.enableGlobalHotKeys)])
     }

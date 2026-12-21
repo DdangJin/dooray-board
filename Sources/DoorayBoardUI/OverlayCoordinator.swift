@@ -356,6 +356,10 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         }
     }
 
+    func updateBoardShortcutHints(enabled: Bool) {
+        boardPanel?.updateShortcutHints(enabled: enabled)
+    }
+
     public func syncBoardHeaderHover() {
         boardPanel?.syncHeaderHoverFromCursor()
     }

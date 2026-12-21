@@ -690,6 +690,51 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertEqual(status.tooltip, "DoorayBoard (미확인 \(messageCount)건 · 중요 \(highPriorityCount)건)")
     }
 
+    func testImportantRoomCountIsNotLimitedToJumpCandidates() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, filterMode: .priorityAll, enableGlobalHotKeys: false
+        ))
+        defer { h.overlay.stop() }
+        let panel = QuickControlPanel(callbacks: h.coordinator.buildQuickControlCallbacks())
+        defer { panel.dismiss() }
+
+        func addMessage(_ receipt: Int, room: Int) {
+            h.coordinator.handleWatcherEvent(.notifications([DoorayNotification(
+                recId: Int64(receipt), title: "Room \(room)", subtitle: nil,
+                body: "Message \(receipt)", priority: .dm,
+                deliveredDate: h.clock.now().addingTimeInterval(Double(receipt)),
+                isTest: false, channelId: "\(room)"
+            )]))
+        }
+
+        func checkRoomLabels(total: Int, file: StaticString = #filePath, line: UInt = #line) throws {
+            panel.update(state: h.coordinator.buildQuickControlState(displays: [h.display]))
+            let root = try XCTUnwrap(panel.contentView, file: file, line: line)
+            let labels = allSubviews(in: root).compactMap { ($0 as? NSTextField)?.stringValue }
+            XCTAssertEqual(labels.first { $0.hasPrefix("중요 알림 바로 이동 · 대화방 ") },
+                           "중요 알림 바로 이동 · 대화방 \(total)개", file: file, line: line)
+            XCTAssertEqual(labels.first { $0.hasPrefix("대화방 ") && $0.hasSuffix("개 더") },
+                           "대화방 \(total - 3)개 더", file: file, line: line)
+            XCTAssertEqual(panel.highPriorityRowLabelsListForTesting.count, 3, file: file, line: line)
+        }
+
+        h.coordinator.handleWatcherEvent(.statusChanged(.watching(appId: 59, lastRecId: 1)))
+        for room in 1...8 { addMessage(room, room: room) }
+        panel.show(
+            anchoredTo: NSRect(x: -4900, y: -4300, width: 32, height: 24),
+            state: h.coordinator.buildQuickControlState(displays: [h.display]),
+            visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 800)
+        )
+        try checkRoomLabels(total: 8)
+
+        addMessage(9, room: 8)
+        try checkRoomLabels(total: 8)
+
+        addMessage(10, room: 9)
+        XCTAssertEqual(h.engine.totalHighPriorityRoomCount, 9)
+        try checkRoomLabels(total: 9)
+    }
+
     func testSurfaceProbeLateThreadConfirmationSeparatesBanners() throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
         defer { h.overlay.stop() }

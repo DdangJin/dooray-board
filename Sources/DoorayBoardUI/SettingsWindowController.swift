@@ -356,14 +356,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         if let quietIdx = QuietHoursOption.allCases.firstIndex(of: s.quietHoursOption) {
             quietHoursPopup.selectItem(at: quietIdx)
         }
-        let startH = min(23, max(0, s.customQuietStartMinute / 60))
-        let startMIdx = min(3, max(0, (s.customQuietStartMinute % 60) / 15))
-        let endH = min(23, max(0, s.customQuietEndMinute / 60))
-        let endMIdx = min(3, max(0, (s.customQuietEndMinute % 60) / 15))
-        customQuietStartHourPopup.selectItem(at: startH)
-        customQuietStartMinutePopup.selectItem(at: startMIdx)
-        customQuietEndHourPopup.selectItem(at: endH)
-        customQuietEndMinutePopup.selectItem(at: endMIdx)
+        showCustomQuietTimes(startMinute: s.customQuietStartMinute, endMinute: s.customQuietEndMinute)
         customQuietWeekdaysCheckbox.state = s.customQuietWeekdaysOnly ? .on : .off
         customQuietRowView?.isHidden = (s.quietHoursOption != .custom)
         focusSyncCheckbox.state = s.syncWithMacOSFocus ? .on : .off
@@ -430,8 +423,8 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
 
         switch state.updateStatus {
         case .checking:
-            updateCheckButton.title = "업데이트 확인 중…"
-            updateCheckButton.isEnabled = false
+            updateCheckButton.title = "업데이트 확인 중… (결과 보기)"
+            updateCheckButton.isEnabled = true
         case .updateAvailable(let release):
             updateCheckButton.title = "업데이트 확인 (v\(release.version) 가능)"
             updateCheckButton.isEnabled = true
@@ -560,14 +553,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     }
 
     public func setCustomQuietHoursForTesting(startMinute: Int, endMinute: Int, weekdaysOnly: Bool) {
-        let sH = min(23, max(0, startMinute / 60))
-        let sM = min(3, max(0, (startMinute % 60) / 15))
-        let eH = min(23, max(0, endMinute / 60))
-        let eM = min(3, max(0, (endMinute % 60) / 15))
-        customQuietStartHourPopup.selectItem(at: sH)
-        customQuietStartMinutePopup.selectItem(at: sM)
-        customQuietEndHourPopup.selectItem(at: eH)
-        customQuietEndMinutePopup.selectItem(at: eM)
+        showCustomQuietTimes(startMinute: startMinute, endMinute: endMinute)
         customQuietWeekdaysCheckbox.state = weekdaysOnly ? .on : .off
         customQuietHoursChanged()
     }
@@ -1008,10 +994,6 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             popup.action = #selector(customQuietHoursChanged)
         }
         for popup in [customQuietStartMinutePopup, customQuietEndMinutePopup] {
-            popup.removeAllItems()
-            for minute in [0, 15, 30, 45] {
-                popup.addItem(withTitle: String(format: "%02d분", minute))
-            }
             popup.target = self
             popup.action = #selector(customQuietHoursChanged)
         }
@@ -1394,8 +1376,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
                 )
             }
         let recent = state.recentTitles.lazy.filter { title in
-            matchesQuery(title) && !settings.hiddenChannelTitles.contains(title)
-                && !(settings.mutedUntilByTitle[title].map { $0 > now } ?? false)
+            matchesQuery(title) && !settings.isChannelMuted(title, at: now)
         }.sorted(by: titleOrder).map {
             RoomsRenderKey.RecentRoom(title: $0, canMarkVIP: !settings.isVIPChannel(title: $0))
         }
@@ -1664,11 +1645,39 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
         callbacks.onSelectQuietHours(QuietHoursOption.allCases[idx])
     }
 
+    private func showCustomQuietTimes(startMinute: Int, endMinute: Int) {
+        func showTime(_ time: Int, hour: NSPopUpButton, minute: NSPopUpButton) {
+            let time = min(1439, max(0, time))
+            hour.selectItem(at: time / 60)
+
+            let selectedMinute = time % 60
+            guard minute.selectedItem?.tag != selectedMinute else { return }
+            var minutes = [0, 15, 30, 45]
+            // Keep the compact choices without rounding a saved off-quarter value.
+            if !selectedMinute.isMultiple(of: 15) {
+                minutes.insert(selectedMinute, at: selectedMinute / 15 + 1)
+            }
+            let menu = NSMenu()
+            var selectedItem: NSMenuItem?
+            for value in minutes {
+                let item = NSMenuItem(title: String(format: "%02d분", value), action: nil, keyEquivalent: "")
+                item.tag = value
+                menu.addItem(item)
+                if value == selectedMinute { selectedItem = item }
+            }
+            minute.menu = menu
+            minute.select(selectedItem)
+        }
+
+        showTime(startMinute, hour: customQuietStartHourPopup, minute: customQuietStartMinutePopup)
+        showTime(endMinute, hour: customQuietEndHourPopup, minute: customQuietEndMinutePopup)
+    }
+
     @objc private func customQuietHoursChanged() {
         let sH = max(0, customQuietStartHourPopup.indexOfSelectedItem)
-        let sM = [0, 15, 30, 45][min(3, max(0, customQuietStartMinutePopup.indexOfSelectedItem))]
+        let sM = customQuietStartMinutePopup.selectedItem?.tag ?? 0
         let eH = max(0, customQuietEndHourPopup.indexOfSelectedItem)
-        let eM = [0, 15, 30, 45][min(3, max(0, customQuietEndMinutePopup.indexOfSelectedItem))]
+        let eM = customQuietEndMinutePopup.selectedItem?.tag ?? 0
         let weekdaysOnly = (customQuietWeekdaysCheckbox.state == .on)
         callbacks.onUpdateCustomQuietHours(sH * 60 + sM, eH * 60 + eM, weekdaysOnly)
     }
