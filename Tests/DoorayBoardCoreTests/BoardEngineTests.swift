@@ -1548,6 +1548,74 @@ struct BoardEngineTests {
         #expect(h.engine.bannerNotifications.filter { $0.id == bot.id }.count == 1)
     }
 
+    enum CorrelationBannerChange: CaseIterable {
+        case alreadyRead, mutedByAttachment, joinedConversation, readWithSibling, unchangedGroup
+    }
+
+    @Test(arguments: CorrelationBannerChange.allCases, [true, false])
+    func correlationResumesDueSnoozeWhenBannerSlotOpens(
+        change: CorrelationBannerChange, explicit: Bool
+    ) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, mutedKeywords: ["[ad]"]))
+        let engine = h.engine
+        let bot = makeNotif(recId: 1, title: "Grafana Alerts", body: "Grafana: [FIRING:1] Alert",
+                            deliveredDate: h.clock.now(), channelId: "99")
+        try #require(bot.priority == .bot)
+        engine.show(bot)
+        engine.snoozeCard(cardId: bot.id, duration: 60)
+        let snooze = try #require(engine.snapshot.snoozedCards.first)
+        h.scheduler.advance(by: 59)
+        let now = h.clock.now()
+        let thread = ThreadIdentity(channelId: "123", parentRoom: "Example", topic: "Topic")
+        let os = makeNotif(recId: 47, title: "Example | Topic", body: "Direct message",
+                           deliveredDate: now, channelId: change == .joinedConversation ? nil : thread.channelId)
+        let sibling = makeNotif(recId: 48, title: change == .joinedConversation ? "Different alias" : os.title,
+                                body: "Another direct message", deliveredDate: now, channelId: thread.channelId)
+        let dms = (1...(change == .joinedConversation ? 2 : 3)).map { index in
+            makeNotif(recId: Int64(index + 50), title: "Person \(index)", body: "Direct message \(index)",
+                      deliveredDate: now, channelId: String(index))
+        }
+        let matching = [os] + (change == .joinedConversation || change == .readWithSibling ? [sibling] : [])
+        try #require((matching + dms).allSatisfy { $0.priority < bot.priority })
+        engine.showBatch(matching + dms)
+        try #require(engine.visibleCount == 4)
+        if change == .alreadyRead || change == .readWithSibling {
+            #expect(engine.markThreadRead(channelId: thread.channelId, through: 3).isEmpty)
+        }
+        h.scheduler.advance(by: 1)
+        try #require(engine.snapshot.snoozedCards == [snooze])
+        try #require(engine.visibleCount == 4)
+        try #require(h.scheduler.pendingCount == 0)
+
+        let reply = DoorayNotification(
+            recId: 0, title: os.title, subtitle: nil, body: os.cleanBody, sender: "Sender",
+            priority: os.priority, deliveredDate: os.deliveredDate, isTest: false, channelId: thread.channelId,
+            attachment: change == .mutedByAttachment
+                ? NotificationAttachment(title: "[ad] Notice", text: nil, titleLink: nil, colorHex: nil) : nil,
+            thread: thread, channelSeq: 3
+        )
+        try #require(reply.matchesDelivery(of: os))
+        func correlate() -> [BoardEffect] {
+            explicit ? engine.correlateReply(reply, with: os.id) : engine.show(reply)
+        }
+        let effects = correlate()
+        let retired = change == .alreadyRead || change == .readWithSibling || change == .mutedByAttachment
+        let woke = change != .readWithSibling && change != .unchangedGroup
+        #expect(effects.contains(.dismissBanner(os.id)) == retired)
+        #expect(presented(effects) == (woke ? [bot.id] : []))
+        #expect(!effects.contains(.playHighPrioritySound))
+        #expect(engine.snapshot.recentNotifications.first { $0.id == os.id }?.channelSeq == 3)
+        #expect(engine.snapshot.snoozedCards == (woke ? [] : [snooze]))
+        #expect(engine.visibleCount == 4)
+        let expected = (matching + dms).map(\.id).filter { !retired || $0 != os.id } + (woke ? [bot.id] : [])
+        #expect(engine.bannerNotifications.map(\.id) == expected)
+
+        #expect(presented(correlate()).isEmpty)
+        #expect(engine.wakeDueSnoozedCards().isEmpty)
+        #expect(h.scheduler.pendingCount == 0)
+        #expect(engine.bannerNotifications.map(\.id) == expected)
+    }
+
     @Test(arguments: [false, true])
     func lockedAttachmentPromotionPreservesBannerSnooze(unlockAfterDeadline: Bool) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, mentionKeywords: ["@Demo"]))

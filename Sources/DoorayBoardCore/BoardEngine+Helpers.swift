@@ -224,7 +224,7 @@ extension BoardEngine {
         }
     }
 
-    // A second source enriches an existing delivery; it must not wake a snooze or replay a sound.
+    // A second source is not a new arrival; only a newly available slot can wake a due snooze.
     public func correlateReply(_ reply: DoorayNotification, with notificationID: UUID) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
@@ -325,6 +325,8 @@ extension BoardEngine {
             }
         }
 
+        let bannerCountBeforeMerge = bannerNotifications.count
+        var bannerRoomChanged = false
         var countChanged = false
         var updatedBannerID: UUID?
         if let (index, changed, previousRoom) = merge(&bannerNotifications), changed {
@@ -336,6 +338,7 @@ extension BoardEngine {
                 } else {
                     queueCorrectedAttachment(message, previousRoom: previousRoom)
                     updatedBannerID = message.id
+                    bannerRoomChanged = previousRoom != room(of: message)
                 }
                 countChanged = true
             }
@@ -454,6 +457,13 @@ extension BoardEngine {
             }
         }
         if countChanged || boardChanged { effects.append(.notifyActiveCountChanged(visibleCountLocked)) }
+
+        // Retry only after retiring all copies and updating the live banner's grouping.
+        if bannerNotifications.count < bannerCountBeforeMerge
+            || (bannerRoomChanged && _snapshot.snoozedCards.first.map { $0.wakeAt <= now } == true
+                && bannerGroupsLocked.count < maxVisibleBanners) {
+            retryDueBannerSnoozesLocked(to: &effects)
+        }
 
         let pending: DoorayNotification?
         if let identity {
