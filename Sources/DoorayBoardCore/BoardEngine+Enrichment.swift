@@ -74,6 +74,33 @@ extension BoardEngine {
         var changed = false
         var changedBanners = Set<UUID>()
         let canUseCurrentMapping = tenantHost == nil || tenantHost == deepLinkResolver?.apiHost?.lowercased()
+        func backfillId(for title: String, titleMapping: ChannelTitleMatcher.CachedTitleMapping?) -> String? {
+            guard let mapping, ChannelTitleMatcher.titlesMatch(title, mapping.title),
+                  titleMapping == nil || titleMapping == .unique(mapping.id) else { return nil }
+            return mapping.id
+        }
+        if canUseCurrentMapping {
+            // Broadcast evidence can outlive its notification row. Reconcile it under the same
+            // title and tenant rules so a title gaining an ID is not evidence of another room.
+            for index in recentStandaloneBodies.indices {
+                let observation = recentStandaloneBodies[index]
+                guard observation.allowsTitleMapping, observation.channelKey.tenantHost == tenantHost else { continue }
+                let title = observation.title
+                let titleMapping = channelMappingForTitleLocked(title, settings: settings)
+                switch observation.channelKey.room {
+                case .title:
+                    guard let id = backfillId(for: title, titleMapping: titleMapping) else { continue }
+                    recentStandaloneBodies[index].channelKey = LearnedRoomKey(
+                        tenantHost: tenantHost, channelId: id, normalizedTitle: ChannelTitleMatcher.normalize(title)
+                    )
+                case .channel(let id):
+                    guard let titleMapping, titleMapping != .unique(id) else { continue }
+                    recentStandaloneBodies[index].channelKey = LearnedRoomKey(
+                        tenantHost: tenantHost, channelId: nil, normalizedTitle: ChannelTitleMatcher.normalize(title)
+                    )
+                }
+            }
+        }
         func muted(_ message: DoorayNotification) -> Bool {
             !message.isTest && settings.isChannelMuted(message, at: now)
         }
@@ -92,10 +119,9 @@ extension BoardEngine {
                 return true
             }
             var mapped = false
-            if message.channelId == nil, message.thread == nil, let mapping,
-               ChannelTitleMatcher.titlesMatch(message.title, mapping.title),
-               titleMapping == nil || titleMapping == .unique(mapping.id) {
-                message.channelId = mapping.id
+            if message.channelId == nil, message.thread == nil,
+               let id = backfillId(for: message.title, titleMapping: titleMapping) {
+                message.channelId = id
                 message.channelIdInferredFromTitle = true
                 message.hasAmbiguousConversationTitle = false
                 mapped = true

@@ -128,8 +128,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
     struct StandaloneBodyObservation {
         let body: String
-        let channelKey: LearnedRoomKey
-        let normalizedTitle: String
+        var channelKey: LearnedRoomKey
+        let title: String
+        let allowsTitleMapping: Bool
         let date: Date
         let notificationId: UUID
     }

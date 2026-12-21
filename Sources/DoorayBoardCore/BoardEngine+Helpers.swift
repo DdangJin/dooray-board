@@ -1455,7 +1455,7 @@ extension BoardEngine {
 
             let priorIds = Set(matchingPrior.map(\.notificationId))
             for obs in matchingPrior {
-                markKnownNonDMLocked(obs.channelKey, normalizedTitle: obs.normalizedTitle)
+                markKnownNonDMLocked(obs.channelKey, normalizedTitle: ChannelTitleMatcher.normalize(obs.title))
             }
             downgradeBroadcastNotificationsLocked(
                 matchingIds: priorIds,
@@ -1475,7 +1475,8 @@ extension BoardEngine {
                 StandaloneBodyObservation(
                     body: body,
                     channelKey: channelKey,
-                    normalizedTitle: normTitle,
+                    title: item.title,
+                    allowsTitleMapping: item.thread == nil && (item.channelId == nil || item.channelIdInferredFromTitle),
                     date: now,
                     notificationId: item.id
                 )

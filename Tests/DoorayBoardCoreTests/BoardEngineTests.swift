@@ -892,6 +892,55 @@ struct BoardEngineTests {
         }
     }
 
+    @Test(arguments: DisplayMode.allCases, ["same room", "distinct ID", "ambiguous title"])
+    func broadcastLearningUsesBackfilledRoomIdentity(mode: DisplayMode, scenario: String) throws {
+        let watcher = StubReadSyncWatcher()
+        watcher.ownsTitleMappingCache = true
+        let resolver = StubDeepLinkResolver(apiHost: "alpha.example")
+        let h = makeHarness(
+            settings: SettingsSnapshot(displayMode: mode, filterMode: .humanOnly),
+            deepLinkResolver: resolver,
+            readSyncWatcher: watcher
+        )
+        let title = "일반채널A"
+        let body = "커스텀알람"
+        var first = makeNotif(recId: 530, title: title, body: body, deliveredDate: h.clock.now())
+        first.tenantHost = resolver.apiHost
+        h.engine.show(first, bypassFilter: false)
+        try #require(h.engine.visibleCount == 1)
+        try #require(h.engine.snapshot.recentNotifications.first?.priority == .dm)
+        try #require(h.engine.snapshot.recentNotifications.first?.channelId == nil)
+
+        watcher.titleToChannelId[title] = "9101"
+        h.engine.backfillChannelId(title: title, channelId: "9101", tenantHost: resolver.apiHost)
+        try #require(h.engine.snapshot.recentNotifications.first?.channelId == "9101")
+
+        if scenario == "ambiguous title" {
+            watcher.titleToChannelId.removeValue(forKey: title)
+            watcher.ambiguousTitles.insert(title)
+            h.engine.backfillChannelId(title: title, channelId: "9102", tenantHost: resolver.apiHost)
+            try #require(h.engine.snapshot.recentNotifications.first?.channelId == nil)
+        }
+
+        h.clock.advance(by: 2)
+        // A title alone does not distinguish rooms, but a verified different ID does.
+        let distinctRoom = scenario == "distinct ID"
+        var second = makeNotif(recId: 531, title: title, body: body, deliveredDate: h.clock.now(),
+                               channelId: distinctRoom ? "9102" : nil)
+        second.tenantHost = resolver.apiHost
+        let effects = h.engine.show(second, bypassFilter: false)
+        let expectedPriority: PriorityTier = distinctRoom ? .bot : .dm
+        let expectedVisibleIDs: Set<UUID> = distinctRoom ? [] : [first.id, second.id]
+        #expect(h.engine.snapshot.recentNotifications.first(where: { $0.id == first.id })?.priority == expectedPriority)
+        if mode == .banner {
+            #expect(presented(effects) == (distinctRoom ? [] : [second.id]))
+            #expect(effects.contains(.dismissBanner(first.id)) == distinctRoom)
+            #expect(Set(h.engine.bannerNotifications.map(\.id)) == expectedVisibleIDs)
+        } else {
+            #expect(Set(h.engine.snapshot.cards.flatMap(\.messages).map(\.id)) == expectedVisibleIDs)
+        }
+    }
+
     @Test(arguments: [false, true])
     func vipBannerBroadcastDowngradeUpdatesWithoutReplay(stackHidden: Bool) throws {
         let room = "Deploy room"
@@ -4374,8 +4423,8 @@ struct BoardEngineTests {
         #expect(cardA?.highestPriority == .group)
     }
 
-    @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
-    func replayedUnverifiedHistoryDoesNotTeachBotClassification(displayMode: DisplayMode) throws {
+    @Test(arguments: DisplayMode.allCases, [false, true])
+    func replayedUnverifiedHistoryDoesNotTeachBotClassification(displayMode: DisplayMode, activeTenant: Bool) throws {
         let resolver = StubDeepLinkResolver(apiHost: "beta.example")
         let h = makeHarness(
             settings: SettingsSnapshot(displayMode: displayMode, filterMode: .humanOnly),
@@ -4388,7 +4437,7 @@ struct BoardEngineTests {
 
         var fresh = makeNotif(recId: 2, title: "Current room", body: body,
                               deliveredDate: h.clock.now().addingTimeInterval(1), channelId: "42")
-        fresh.tenantHost = resolver.apiHost
+        fresh.tenantHost = activeTenant ? resolver.apiHost : nil
         h.engine.show(fresh, bypassFilter: false)
 
         let menu = h.engine.recentHistory(fallbackCandidates: [historical])
