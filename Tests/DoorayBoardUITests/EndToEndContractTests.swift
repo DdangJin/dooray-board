@@ -727,6 +727,72 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertEqual(h.engine.visibleCount, 3)
     }
 
+    func testDisconnectedDisplayRecoverySavesMonitorHostingQuickControl() {
+        let target = DisplayDescriptor(
+            displayId: 3,
+            name: "Disconnected Target",
+            frame: DisplayRect(x: -2440, y: -5000, width: 1280, height: 800),
+            visibleFrame: DisplayRect(x: -2440, y: -5000, width: 1280, height: 776),
+            isPrimary: false
+        )
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .banner, targetDisplayName: target.name, targetDisplayId: target.displayId
+        ))
+        defer { h.overlay.stop() }
+        let secondary = DisplayDescriptor(
+            displayId: 2,
+            name: "Secondary Display",
+            frame: DisplayRect(x: -3720, y: -5000, width: 1280, height: 800),
+            visibleFrame: DisplayRect(x: -3720, y: -5000, width: 1280, height: 776),
+            isPrimary: false
+        )
+        let displays = [h.display, secondary]
+        let panel = QuickControlPanel(callbacks: h.coordinator.buildQuickControlCallbacks())
+        defer { panel.dismiss() }
+        panel.show(
+            // The menu bar anchor is in the screen frame, above its visible frame.
+            anchoredTo: NSRect(x: -3600, y: -4224, width: 32, height: 24),
+            state: h.coordinator.buildQuickControlState(displays: displays + [target]),
+            visibleFrameOverride: NSRect(displayRect: secondary.visibleFrame)
+        )
+        XCTAssertFalse(panel.hasDisconnectedDisplayNoticeForTesting)
+
+        panel.update(state: h.coordinator.buildQuickControlState(displays: displays))
+        XCTAssertTrue(panel.hasDisconnectedDisplayNoticeForTesting)
+        XCTAssertEqual(h.settings.load().targetDisplayId, target.displayId, "Disconnect alone must not change the target")
+        panel.triggerSwitchToCurrentDisplayForTesting()
+
+        let saved = h.settings.load()
+        XCTAssertEqual(saved.targetDisplayId, secondary.displayId)
+        XCTAssertEqual(saved.targetDisplayName, secondary.name)
+    }
+
+    func testDisconnectedDisplayRecoveryDefaultsToPrimaryWithoutAnAnchorDisplay() {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .banner, targetDisplayName: "Disconnected Target", targetDisplayId: 3
+        ))
+        defer { h.overlay.stop() }
+        let secondary = DisplayDescriptor(
+            displayId: 2,
+            name: "Secondary Display",
+            frame: DisplayRect(x: -3720, y: -5000, width: 1280, height: 800),
+            visibleFrame: DisplayRect(x: -3720, y: -5000, width: 1280, height: 776),
+            isPrimary: false
+        )
+        let panel = QuickControlPanel(callbacks: h.coordinator.buildQuickControlCallbacks())
+        defer { panel.dismiss() }
+        panel.show(
+            anchoredTo: NSRect(x: -2400, y: -4224, width: 32, height: 24),
+            state: h.coordinator.buildQuickControlState(displays: [h.display, secondary]),
+            visibleFrameOverride: NSRect(displayRect: h.display.visibleFrame)
+        )
+        XCTAssertTrue(panel.hasDisconnectedDisplayNoticeForTesting)
+        panel.triggerSwitchToCurrentDisplayForTesting()
+
+        XCTAssertEqual(h.settings.load().targetDisplayId, h.display.displayId)
+        XCTAssertEqual(h.settings.load().targetDisplayName, h.display.name)
+    }
+
     func testGroupedBannerCountsMessagesButPriorityJumpCountsDestinations() throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
         defer { h.overlay.stop() }

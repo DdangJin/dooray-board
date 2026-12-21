@@ -1022,7 +1022,10 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         lbl.maximumNumberOfLines = 1
         lbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let fallbackDisplay = state.displays.first(where: { $0.isPrimary }) ?? state.displays.first
+        let anchorCenter = NSPoint(x: currentAnchorRect.midX, y: currentAnchorRect.midY)
+        let recoveryDisplay = state.displays.first { NSRect(displayRect: $0.frame).contains(anchorCenter) }
+            ?? state.displays.first(where: { $0.isPrimary })
+            ?? state.displays.first
         let switchBtn = PillActionButton(
             title: "현재 모니터로 전환",
             fontSize: 10.5,
@@ -1034,8 +1037,8 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             borderAlpha: 0.36,
             toolTip: "연결된 모니터로 바로 전환합니다",
             onTap: { [weak self] in
-                guard let fallbackDisplay else { return }
-                self?.callbacks.onSelectDisplay(fallbackDisplay.name, fallbackDisplay.displayId)
+                guard let recoveryDisplay else { return }
+                self?.callbacks.onSelectDisplay(recoveryDisplay.name, recoveryDisplay.displayId)
             }
         )
         self.switchToCurrentDisplayButton = switchBtn
