@@ -530,9 +530,18 @@ struct DoorayAttachmentEnricherTests {
         #expect(enricher.matchAttachment(in: straddling, for: item) == nil)
     }
 
-    @Test("An older webhook keeps its attachment when the newer webhook fetches first",
-          arguments: [false, true], [false, true])
-    func webhookRetryPreservesAttachmentOwnership(secondBeforeRetry: Bool, reversedRows: Bool) async throws {
+    enum WebhookRetryTiming: CaseIterable {
+        case retryFirst
+        case staggeredDeliveries
+        case equalDeliveries
+        case equalDeliveriesAndSends
+        case reorderedDeliveries
+        case missingSendTimes
+    }
+
+    @Test("Webhook retries preserve send order and require server timestamps",
+          arguments: WebhookRetryTiming.allCases, [false, true])
+    func webhookRetryPreservesAttachmentOwnership(timing: WebhookRetryTiming, reversedRows: Bool) async throws {
         try await withTempDirectoryAsync { dir in
             let host = "webhook-\(UUID().uuidString.lowercased()).example.invalid"
             let cookieDB = dir.appendingPathComponent("Cookies").path
@@ -546,10 +555,14 @@ struct DoorayAttachmentEnricherTests {
             let clock = FakeClock(initialDate: baseTime.addingTimeInterval(3))
             let scheduler = FakeScheduler(clock: clock)
             let baseMs = baseTime.timeIntervalSince1970 * 1000
-            let logs: [[String: Any]] = [
-                ["id": "11", "seq": 11, "sentAt": baseMs, "text": "Comment", "attachments": [["title": "@demo"]]],
-                ["id": "12", "seq": 12, "sentAt": baseMs + 1000, "text": "Comment", "attachments": [["title": "general"]]],
+            var logs: [[String: Any]] = [
+                ["id": "11", "seq": 11, "text": "Comment", "attachments": [["title": "@demo"]]],
+                ["id": "12", "seq": 12, "text": "Comment", "attachments": [["title": "general"]]],
             ]
+            if timing != .missingSendTimes {
+                logs[0]["sentAt"] = baseMs
+                logs[1]["sentAt"] = timing == .equalDeliveriesAndSends ? baseMs : baseMs + 1000
+            }
             let empty = Data(#"{"result":{"content":{"logs":[]}}}"#.utf8)
             let populated = try JSONSerialization.data(withJSONObject: [
                 "result": ["content": ["logs": reversedRows ? Array(logs.reversed()) : logs]],
@@ -577,49 +590,67 @@ struct DoorayAttachmentEnricherTests {
                 session: session, clock: clock, scheduler: scheduler, callbackQueue: nil
             )
 
-            func delivery(_ recId: Int64) -> DoorayNotification {
+            func delivery(_ recId: Int64, at offset: TimeInterval) -> DoorayNotification {
                 DoorayNotification(recId: recId, title: "Dooray! News", subtitle: nil, body: "Comment",
-                                   priority: .bot, deliveredDate: baseTime.addingTimeInterval(1 + Double(recId)),
+                                   priority: .bot, deliveredDate: baseTime.addingTimeInterval(offset),
                                    isTest: false, channelId: channel)
             }
-            let first = delivery(1)
-            let second = delivery(2)
+            func readPage(bypassCache: Bool = false) async -> DoorayChannelLogsPage? {
+                await withCheckedContinuation { continuation in
+                    enricher.fetchRecentChannelLogs(channelId: channel, bypassLogCache: bypassCache) {
+                        continuation.resume(returning: $0)
+                    }
+                }
+            }
+            let offsets: (TimeInterval, TimeInterval) = switch timing {
+            case .retryFirst, .staggeredDeliveries: (2, 3)
+            case .reorderedDeliveries: (3, 2)
+            case .equalDeliveries, .equalDeliveriesAndSends, .missingSendTimes: (2, 2)
+            }
+            let first = delivery(1, at: offsets.0)
+            let second = delivery(2, at: offsets.1)
             let completed = LockedArray<(id: UUID, title: String?)>()
             enricher.enrich(notification: first, channelId: channel) { completed.append(($0, $1?.title)) }
-            for _ in 0..<200 where !enricher.hasPendingRetryForTesting {
-                try await Task.sleep(nanoseconds: 5_000_000)
-            }
+            // On the serial enrichment queue this waiter either joins the request after
+            // the enrichment waiter or reads the response it has already handled.
+            let emptyPage = await readPage()
+            #expect(emptyPage?.entries.isEmpty == true)
             try #require(enricher.hasPendingRetryForTesting)
             #expect(requests.value == 1)
             #expect(completed.isEmpty)
 
-            if !secondBeforeRetry {
+            if timing == .retryFirst {
                 scheduler.advance(by: 1)
-                for _ in 0..<200 where completed.isEmpty {
-                    try await Task.sleep(nanoseconds: 5_000_000)
-                }
+                _ = await readPage(bypassCache: true)
                 try #require(completed.count == 1)
             }
 
             enricher.enrich(notification: second, channelId: channel) { completed.append(($0, $1?.title)) }
-            if secondBeforeRetry {
-                // Join the newer delivery's fetch without requiring its enrichment to finish
-                // before the older retry; an implementation can defer the newer result.
-                let page: DoorayChannelLogsPage? = await withCheckedContinuation { continuation in
-                    enricher.fetchRecentChannelLogs(channelId: channel) { continuation.resume(returning: $0) }
-                }
-                #expect(page?.entries.map(\.id).sorted() == ["11", "12"])
+            // Bypass the cached empty page while the second enrichment's fetch is in flight.
+            let page = await readPage(bypassCache: timing != .retryFirst)
+            let missingSendTimes = timing == .missingSendTimes
+            #expect(page?.entries.map(\.id).sorted() == (missingSendTimes ? [] : ["11", "12"]))
+            if missingSendTimes {
+                #expect(completed.isEmpty)
+            } else {
+                // Observe the second completion while an older retry is still unable to fire.
+                #expect(completed.elements.filter { $0.id == second.id }.count == 1)
+            }
+            if timing != .retryFirst {
                 scheduler.advance(by: 1)
+                _ = await readPage(bypassCache: true)
             }
 
-            for _ in 0..<200 where completed.count < 2 {
-                try await Task.sleep(nanoseconds: 5_000_000)
-            }
             let results = completed.elements
             #expect(results.map(\.id).filter { $0 == first.id }.count == 1)
             #expect(results.map(\.id).filter { $0 == second.id }.count == 1)
-            #expect(results.first { $0.id == first.id }?.title == "@demo")
-            #expect(results.first { $0.id == second.id }?.title == "general")
+            let expectedTitles: (String?, String?) = switch timing {
+            case .missingSendTimes: (nil, nil)
+            case .reorderedDeliveries: ("general", "@demo")
+            default: ("@demo", "general")
+            }
+            #expect(results.first { $0.id == first.id }?.title == expectedTitles.0)
+            #expect(results.first { $0.id == second.id }?.title == expectedTitles.1)
         }
     }
 

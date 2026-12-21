@@ -694,9 +694,12 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             let earlierRetries = enrichmentFlights.values.filter { flight in
                 let earlier = flight.notification
                 let interval = notification.deliveredDate.timeIntervalSince(earlier.deliveredDate)
+                // Equal delivery times retain the OS database's record order.
+                let precedes = interval > 0 || (interval == 0 && earlier.recId > 0
+                    && earlier.recId < notification.recId && earlier.osDatabaseEpoch == notification.osDatabaseEpoch)
                 return flight.retry != nil && flight.generation == purgeGeneration && flight.channelId == channelId
                     && hasConfirmedAccount(flight.requiredAccount, for: tenant)
-                    && earlier.mediaKind == nil && interval > 0 && interval <= Self.attachmentBurstWindow
+                    && earlier.mediaKind == nil && precedes && interval <= Self.attachmentBurstWindow
                     && earlier.cleanBody.caseInsensitiveCompare(notification.cleanBody) == .orderedSame
                     && Self.normalizedAttachmentSender(earlier.sender) == sender
                     && (sender != nil || earlier.title == notification.title)
