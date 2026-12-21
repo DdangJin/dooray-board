@@ -51,7 +51,11 @@ case ${0##*/} in
                         if [[ -f registered-program ]]; then
                             printf '\tprogram = %s\n' "$(<registered-program)"
                         fi
-                        if [[ -f registered-argument-zero ]]; then
+                        if [[ -f registered-arguments ]]; then
+                            printf '\targuments = {\n'
+                            while IFS= read -r argument; do printf '\t\t%s\n' "$argument"; done < registered-arguments
+                            printf '\t}\n'
+                        elif [[ -f registered-argument-zero ]]; then
                             printf '\targuments = {\n\t\t%s\n\t\t--quiet\n\t}\n' "$(<registered-argument-zero)"
                         fi
                     else
@@ -61,7 +65,7 @@ case ${0##*/} in
                 fi ;;
             bootout) [[ $2 == "gui/$(id -u)/io.github.ddangjin.dooray-board" ]] || exit 90
                 [[ $SCENARIO != bootout ]] || exit 5
-                rm -f "$sandbox/registered"
+                rm -f "$sandbox/registered" "$sandbox/registered-arguments"
                 if [[ $SCENARIO == signal-bootout* ]]; then
                     [[ $PPID == "${FIXTURE_TARGET_PID:-}" ]] || exit 90
                     /bin/kill -HUP "$PPID"
@@ -88,6 +92,13 @@ case ${0##*/} in
                 fi
                 if cmp -s "$3" "$sandbox/original.plist"; then
                     printf 'original\n' > "$sandbox/registered"
+                    case $SCENARIO in
+                        bootstrap-arguments-*)
+                            count=$(plutil -extract ProgramArguments raw -expect array -o - "$3")
+                            for ((index=0; index<count; index++)); do
+                                plutil -extract "ProgramArguments.$index" raw -expect string -o - "$3"
+                            done > "$sandbox/registered-arguments" ;;
+                    esac
                 else
                     case $SCENARIO in
                         bootstrap-query) touch lookup-error; exit 5 ;;
@@ -148,7 +159,7 @@ seed_launch_case() {
     printf '%s\n' "$plist" > registered-path
     printf '%s\n' "$app/Contents/MacOS/DoorayBoard" > registered-program
     printf 'unrelated\n' > other-agent
-    /bin/rm -f absolute-alias disabled lookup-error registered-argument-zero
+    /bin/rm -f absolute-alias disabled lookup-error registered-argument-zero registered-arguments
     : > events
 }
 run_case() {
@@ -159,6 +170,17 @@ run_case() {
         absent|bootstrap-unloaded) /bin/rm -f registered ;;
         bootstrap-fresh) /bin/rm -f registered "$plist" ;;
         bootstrap-disabled) /bin/rm -f registered; touch disabled ;;
+        bootstrap-arguments-*)
+            live_display='Synthetic live display'
+            disk_display=$live_display
+            if [[ $SCENARIO == bootstrap-arguments-mismatch ]]; then disk_display='Synthetic disk display'; fi
+            plutil -insert ProgramArguments -array "$plist"
+            plutil -insert ProgramArguments.0 -string "$app/Contents/MacOS/DoorayBoard" "$plist"
+            plutil -insert ProgramArguments.1 -string '--display' "$plist"
+            plutil -insert ProgramArguments.2 -string "$disk_display" "$plist"
+            cp "$plist" original.plist
+            printf '%s\n' "$app/Contents/MacOS/DoorayBoard" '--display' "$live_display" > original-arguments
+            cp original-arguments registered-arguments ;;
         alias) ln -s "$app/Contents/MacOS/DoorayBoard" absolute-alias ;;
         other-registration) printf '%s\n' "$HOME/Library/LaunchAgents/other.plist" > registered-path ;;
         other-registered-program)
@@ -167,13 +189,22 @@ run_case() {
         other-registered-arguments)
             /bin/rm -f registered-program
             printf '%s\n' "$sandbox/foreign" > registered-argument-zero ;;
-        owned-registered-arguments)
-            /bin/rm -f registered-program
-            printf '%s\n' "$app/Contents/MacOS/DoorayBoard" > registered-argument-zero ;;
-        owned-registered-program)
-            ln -s "$app/Contents/MacOS/DoorayBoard" absolute-alias
-            printf '%s\n' "$sandbox/absolute-alias" > registered-program
-            printf '%s\n' "$sandbox/foreign" > registered-argument-zero ;;
+        owned-registered-arguments|owned-registered-program)
+            argument_zero="$app/Contents/MacOS/DoorayBoard"
+            if [[ $SCENARIO == owned-registered-arguments ]]; then
+                /bin/rm -f registered-program
+                plutil -remove Program "$plist"
+            else
+                ln -s "$app/Contents/MacOS/DoorayBoard" absolute-alias
+                printf '%s\n' "$sandbox/absolute-alias" > registered-program
+                argument_zero="$sandbox/foreign"
+            fi
+            plutil -insert ProgramArguments -array "$plist"
+            plutil -insert ProgramArguments.0 -string "$argument_zero" "$plist"
+            plutil -insert ProgramArguments.1 -string '--display' "$plist"
+            plutil -insert ProgramArguments.2 -string 'Synthetic display' "$plist"
+            cp "$plist" original.plist
+            printf '%s\n' "$argument_zero" '--display' 'Synthetic display' > registered-arguments ;;
         missing) /bin/rm -rf "$app" ;;
         foreign) plutil -replace CFBundleIdentifier -string other "$app/Contents/Info.plist" ;;
         foreign-label|foreign-plist|foreign-program-with-args|foreign-plist-missing|bad-program|bad-program-arguments|owned-arguments|owned-program-precedence)
@@ -214,6 +245,23 @@ run_case() {
         ! grep -Eq 'Installed and (started|registered)|Removed LaunchAgent' output || exit 1
         case $SCENARIO in
             bootstrap|signal|signal-bootout) cmp "$plist" original.plist && [[ $(<registered) == original ]] || exit 1 ;;
+            bootstrap-arguments-*)
+                if ! cmp -s "$plist" original.plist || [[ ! -f $app/Contents/MacOS/DoorayBoard || ! -f registered ]] ||
+                   ! cmp -s registered-arguments original-arguments; then
+                    echo "$SCENARIO: previous live arguments were not preserved" >&2
+                    exit 1
+                fi
+                if [[ $SCENARIO == bootstrap-arguments-mismatch ]]; then
+                    if grep -Eq '^launchctl (bootout|bootstrap|enable|disable) |^p?kill ' events ||
+                       ! grep -Fq 'Cannot verify the previous LaunchAgent arguments' output ||
+                       grep -Fq -e "$live_display" -e "$disk_display" output; then
+                        echo "$SCENARIO: expected refusal before mutation without printing arguments" >&2
+                        exit 1
+                    fi
+                elif ! grep -q '^launchctl bootout ' events || ! grep -q '^launchctl bootstrap ' events; then
+                    echo "$SCENARIO: expected the matching prior job to be restored after bootstrap failure" >&2
+                    exit 1
+                fi ;;
             bootstrap-disabled)
                 cmp "$plist" original.plist && [[ ! -e registered && -e disabled ]] || exit 1
                 grep -q '^launchctl disable ' events ;;
@@ -289,6 +337,8 @@ run_case uninstall foreign-plist-missing 1
 run_case install-launchagent empty 1
 run_case uninstall missing 0
 run_case install-launchagent bootstrap 1
+run_case install-launchagent bootstrap-arguments-mismatch 1
+run_case install-launchagent bootstrap-arguments-match 1
 run_case install-launchagent bootstrap-unloaded 1
 run_case install-launchagent bootstrap-fresh 1
 run_case install-launchagent bootstrap-disabled 1

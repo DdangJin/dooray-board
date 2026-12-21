@@ -70,20 +70,50 @@ if [[ -e $APP_DIR || -L $APP_DIR ]]; then
     fi
 fi
 
+launchagent_arguments_match() {
+    local plist=$1 key=Program count=1 index=0 argument value
+    shift
+    if plutil -type ProgramArguments "$plist" >/dev/null 2>&1; then
+        count=$(plutil -extract ProgramArguments raw -expect array -o - "$plist" 2>/dev/null) || return 1
+        key=ProgramArguments.0
+    fi
+    (( $# == count )) || return 1
+    for argument do
+        # The marker preserves any final newlines. A value that cannot be compared
+        # to one line in launchctl's diagnostic output must not be guessed.
+        value=$(plutil -extract "$key" raw -expect string -n -o - "$plist" 2>/dev/null && printf .) || return 1
+        [[ $value == "$argument." ]] || return 1
+        index=$((index + 1))
+        key=ProgramArguments.$index
+    done
+}
+
 read_service_registration() {
-    local info line path= program= argument_zero= has_program=0 status=0
+    local rollback_plist=${1-} info line path= program= has_program=0 status=0
+    local has_arguments=0 in_arguments=0 malformed_arguments=0
+    local -a arguments=()
     registered=0
     info=$(launchctl print "$SERVICE" 2>/dev/null) || status=$?
     if [[ $status == 0 ]]; then
         # Only job-level fields identify the job. Nested entries are arguments or other settings.
         while IFS= read -r line; do
+            if (( in_arguments )); then
+                case $line in
+                    $'\t}') in_arguments=0; continue ;;
+                    $'\t\t'*)
+                        if [[ -n $rollback_plist || ${#arguments[@]} == 0 ]]; then arguments+=("${line:2}"); fi
+                        continue ;;
+                    *) malformed_arguments=1; in_arguments=0 ;;
+                esac
+            fi
             case $line in
                 $'\tpath = '*) path=${line#$'\tpath = '} ;;
                 $'\tprogram = '*) program=${line#$'\tprogram = '}; has_program=1 ;;
                 $'\targuments = {')
-                    if IFS= read -r line && [[ $line == $'\t\t'* ]]; then
-                        argument_zero=${line#$'\t\t'}
-                    fi ;;
+                    if (( has_arguments )); then malformed_arguments=1; fi
+                    has_arguments=1
+                    in_arguments=1 ;;
+                $'\targuments = '*) malformed_arguments=1 ;;
             esac
         done <<< "$info"
         if [[ $path != "$PLIST_PATH" && ! $path -ef "$PLIST_PATH" ]]; then
@@ -92,10 +122,24 @@ read_service_registration() {
         fi
         # The loaded definition can differ from the plist that now occupies its path.
         # Prefer Program when launchd reports it; otherwise use the first ProgramArguments entry.
-        if (( ! has_program )); then program=$argument_zero; fi
+        if (( ! has_program )); then program=${arguments[0]-}; fi
         if ! printf '%s' "$program" | launchagent_program_is_ours; then
             echo "Error: Refusing to modify $SERVICE: expected a loaded program pointing to $APP_BIN." >&2
             return 1
+        fi
+        if [[ -n $rollback_plist ]]; then
+            if [[ ! -f $rollback_plist ]]; then
+                echo "Error: Cannot replace $SERVICE without its previous plist." >&2
+                return 1
+            fi
+            # A Program-only job has no explicit argv in the plist or print output.
+            if (( ! has_arguments )); then arguments=("$program"); fi
+            # Do not rebuild a plist from diagnostic text or print argument values.
+            if (( in_arguments || malformed_arguments || ${#arguments[@]} == 0 )) ||
+               ! launchagent_arguments_match "$rollback_plist" "${arguments[@]}"; then
+                echo "Error: Cannot verify the previous LaunchAgent arguments against $PLIST_PATH. No registration changes were made." >&2
+                return 1
+            fi
         fi
         registered=1
         return 0
@@ -157,7 +201,9 @@ report_stop_failure() {
 stop_dooray_board() {
     local -a app_pids
     local signal pid attempts registration_removed=0
-    read_service_registration || exit 1
+    read_service_registration "${1-}" || exit 1
+    # Installation rollback needs the registration observed during this stop's preflight.
+    if [[ -n ${1-} ]]; then previously_registered=$registered; fi
     collect_app_pids || { report_stop_failure 0; exit 1; }
     if (( registered )); then
         unregister_dooray_board || exit 1

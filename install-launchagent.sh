@@ -104,13 +104,8 @@ EOF
 
 plutil -lint "$staged" >/dev/null
 if [[ -f $PLIST_PATH ]]; then cp -p "$PLIST_PATH" "$backup"; fi
-if (( registered )) && [[ ! -f $backup ]]; then
-    echo "Error: Cannot replace $SERVICE without its previous plist." >&2
-    exit 1
-fi
-previously_registered=$registered
 disabled=$(launchctl print-disabled "$DOMAIN")
-stop_dooray_board
+stop_dooray_board "$backup"
 publishing=1
 mv -h "$staged" "$PLIST_PATH"
 if grep -Eq '^[[:space:]]*"io\.github\.ddangjin\.dooray-board" => (disabled|true)[[:space:]]*$' <<< "$disabled"; then
