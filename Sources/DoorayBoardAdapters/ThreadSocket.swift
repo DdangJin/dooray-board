@@ -1,4 +1,3 @@
-import CoreFoundation
 import DoorayBoardCore
 import Foundation
 
@@ -328,7 +327,7 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
         switch kind {
         case .channelLogCreate:
             guard DoorayDeepLinkResolver.isStrictAsciiDigits(row["parentChannelId"] as? String) else { return nil }
-            let seq = readSequence(row["seq"])
+            let seq = DoorayChannelLogEntry.wireSequence(row["seq"])
             return .changed(channelId: channelId, seq: seq == 0 ? nil : seq)
         case .channelCreate:
             guard row["type"] as? String == "thread" else { return nil }
@@ -339,22 +338,10 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
             guard row["memberId"] as? String == memberId else { return nil }
             return .unfollowed(channelId: channelId)
         case .channelMemberReadSeqUpdate:
-            guard row["memberId"] as? String == memberId, let through = readSequence(row["readSeq"]) else { return nil }
+            guard row["memberId"] as? String == memberId,
+                  let through = DoorayChannelLogEntry.wireSequence(row["readSeq"]) else { return nil }
             return .read(channelId: channelId, through: through)
         }
         return .changed(channelId: channelId)
-    }
-
-    private static func readSequence(_ value: Any?) -> Int64? {
-        let text: String
-        if let string = value as? String {
-            text = string
-        } else if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
-            text = number.stringValue
-        } else {
-            return nil
-        }
-        guard DoorayDeepLinkResolver.isStrictAsciiDigits(text) else { return nil }
-        return Int64(text)
     }
 }

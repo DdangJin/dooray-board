@@ -269,12 +269,16 @@ struct ThreadAndAdapterResilienceTests {
         let partialReads = LockedArray<Int64>()
         let logger = StubLogger()
 
-        init(lowPower: Bool = false, stream: (any ThreadEventStreaming)? = nil, settings: MemSettings = MemSettings()) {
+        init(
+            lowPower: Bool = false, stream: (any ThreadEventStreaming)? = nil, settings: MemSettings = MemSettings(),
+            apiHostProvider: (@Sendable () -> String?)? = nil
+        ) {
             scheduler = FakeScheduler(clock: clock)
             watcher = DoorayThreadReplyWatcher(
                 logsFetcher: fetcher, settingsStore: settings, memberIdProvider: { nil },
                 activeChannelIdProvider: { nil }, clock: clock, calendar: StubCal(), scheduler: scheduler,
-                logger: logger, callbackQueue: nil, minPollCooldown: 0, initialLowPowerMode: lowPower, eventStream: stream
+                logger: logger, callbackQueue: nil, minPollCooldown: 0, initialLowPowerMode: lowPower,
+                eventStream: stream, apiHostProvider: apiHostProvider
             )
             let emitted = self.emitted
             let reads = self.reads
@@ -291,8 +295,10 @@ struct ThreadAndAdapterResilienceTests {
             )
         }
 
-        func setFeed(_ seq: Int64, read: Int64, entries: [DoorayChannelLogEntry] = []) {
-            fetcher.setThreadSnapshot(threadWatcherSnapshot("9101", seq: seq, readSeq: read, at: clock.now(), entries: entries))
+        func setFeed(_ seq: Int64, read: Int64, entries: [DoorayChannelLogEntry] = [], viewerId: String? = nil) {
+            fetcher.setThreadSnapshot(
+                threadWatcherSnapshot("9101", seq: seq, readSeq: read, at: clock.now(), entries: entries, viewerId: viewerId)
+            )
         }
 
         func start() {
@@ -695,6 +701,45 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.watcher.recentNotifications.isEmpty)
     }
 
+    @Test("Unfollow suppresses stale detail but refollow during detail preserves a new reply", arguments: [false, true])
+    func refollowDuringDetailFetch(refollow: Bool) throws {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        h.setFeed(1, read: 1)
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+
+        let before = h.fetcher.feedPollCount()
+        h.fetcher.deferFeed(true)
+        stream.send(.changed(channelId: "9101"))
+        h.watcher.flushForTesting()
+        try #require(h.fetcher.feedPollCount() == before + 1)
+        stream.send(.unfollowed(channelId: "9101"))
+        h.watcher.flushForTesting()
+        if refollow {
+            // The socket maps a join by the viewer to a sequence-less changed event.
+            stream.send(.changed(channelId: "9101"))
+            h.watcher.flushForTesting()
+        }
+        h.clock.advance(by: 1)
+        h.setFeed(2, read: 1, entries: [h.entry(2)])
+        if refollow {
+            stream.send(.changed(channelId: "9101", seq: 2))
+            h.watcher.flushForTesting()
+        }
+        try #require(h.fetcher.feedPollCount() == before + 1)
+        h.fetcher.deferFeed(false)
+        h.fetcher.resolveFeed()
+        h.watcher.flushForTesting()
+        #expect(h.fetcher.feedPollCount() == before + (refollow ? 2 : 1))
+
+        let expected: [Int64] = refollow ? [2] : []
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == expected)
+        #expect(h.watcher.recentNotifications.compactMap(\.channelSeq) == expected)
+    }
+
     @Test("Socket discovery fetches only the changed ID and never replays duplicate or own messages")
     func liveDetails() {
         let stream = Events()
@@ -840,6 +885,99 @@ struct ThreadAndAdapterResilienceTests {
         #expect(fullReads.elements == (readSeq == 5 ? ["9101"] : []))
         #expect(board.snapshot.cards.flatMap(\.messages).compactMap(\.channelId).sorted()
                 == (readSeq == 5 ? ["9102"] : ["9101", "9102"]))
+    }
+
+    @Test("HTTP thread sequences must be integral before clearing or delivering a reply",
+          arguments: ["5.5", "true", "5", "1"])
+    func httpThreadSequencesRequireIntegers(wire: String) async throws {
+        try await withTempDirectoryAsync { dir in
+            let h = WatcherHarness()
+            defer { h.watcher.stop() }
+            let channel = "9101"
+            let tailChannel = "9102"
+            let integral = Int64(wire)
+            let tail: Int64 = wire == "true" || wire == "1" ? 1 : 5
+            let ms = Int64(h.clock.now().timeIntervalSince1970 * 1000)
+            let path = "/messenger/v1/api/channel"
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('.example.dooray.com', 'SESSION', 'synthetic-sequence-fixture', 100, 100);")
+            }
+            let host = "sequence-fixture.example.dooray.com"
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            StubURLProtocol.register(host: host) { request in
+                let payload: String
+                switch request.url?.path {
+                case "\(path)/\(channel)":
+                    payload = """
+                    {"result":{"content":{"type":"thread","channelId":"\(channel)","parentChannelId":"9100",
+                    "memberId":"42","members":["42"],"seq":\(tail),"readSeq":\(wire),"updatedAt":\(ms)}}}
+                    """
+                case "\(path)/\(tailChannel)":
+                    payload = """
+                    {"result":{"content":{"type":"thread","channelId":"\(tailChannel)","parentChannelId":"9100",
+                    "memberId":"42","members":["42"],"seq":\(wire),"readSeq":0,"updatedAt":\(ms)}}}
+                    """
+                case "\(path)/\(channel)/logs":
+                    payload = """
+                    {"result":{"content":{"hasPrev":false,"logs":[
+                    {"id":"81","seq":\(wire),"sentAt":\(ms + 1),"text":"Candidate reply"},
+                    {"id":"82","seq":\(tail + 1),"sentAt":\(ms + 2),"text":"Independent valid reply"}
+                    ]}}}
+                    """
+                default:
+                    return (HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+                }
+                return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                        Data(payload.utf8))
+            }
+            defer { StubURLProtocol.unregister(host: host) }
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: StubResolver(apiHost: host),
+                session: session, clock: h.clock, scheduler: h.scheduler, callbackQueue: nil
+            )
+            let details: DoorayThreadChannelsSnapshot? = await withCheckedContinuation { continuation in
+                enricher.fetchThreadChannels(channelIds: [channel, tailChannel]) { continuation.resume(returning: $0) }
+            }
+            let readDetail = details?.threads.first { $0.channelId == channel }
+            let tailDetail = details?.threads.first { $0.channelId == tailChannel }
+            #expect((tailDetail?.seq ?? 0) == (integral ?? 0))
+
+            let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(), scheduler: h.scheduler)
+            let note = DoorayNotification(recId: 1, title: "Development | Thread", subtitle: nil,
+                                          body: "Unread reply", deliveredDate: h.clock.now(), isTest: false,
+                                          channelId: channel, channelSeq: tail)
+            board.showBatch([note], bypassFilter: false)
+            try #require(board.snapshot.cards.flatMap(\.messages).map(\.id) == [note.id])
+            let fullReads = h.reads
+            h.watcher.onThreadRead = { id, seq, titles, cutoff in
+                fullReads.append(id)
+                board.markThreadRead(channelId: id, through: seq, knownTitles: titles, unsequencedThrough: cutoff)
+            }
+            h.watcher.onThreadReadThrough = { id, seq in board.markThreadRead(channelId: id, through: seq) }
+            h.setFeed(tail, read: 0)
+            h.start()
+            h.fetcher.setThreadSnapshot(readDetail.map { .init(threads: [$0]) })
+            h.poll()
+            #expect(fullReads.elements == (integral == nil ? [] : [channel]))
+            #expect(board.snapshot.cards.flatMap(\.messages).map(\.channelSeq) == (integral == nil ? [tail] : []))
+
+            let page: DoorayChannelLogsPage? = await withCheckedContinuation { continuation in
+                enricher.fetchRecentChannelLogs(channelId: channel) { continuation.resume(returning: $0) }
+            }
+            let logHarness = WatcherHarness()
+            defer { logHarness.watcher.stop() }
+            logHarness.setFeed(tail - 1, read: 0)
+            logHarness.start()
+            let decodedPage = try #require(page)
+            logHarness.fetcher.setPage(decodedPage, for: channel)
+            logHarness.setFeed(tail + 1, read: 0)
+            logHarness.poll()
+            #expect(logHarness.emitted.elements.compactMap(\.channelLogId) == (integral == nil ? ["82"] : ["81", "82"]))
+        }
     }
 
     @Test("A deferred full read cannot retire a newer OS delivery before its socket event")
@@ -997,6 +1135,42 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.emitted.elements.compactMap(\.channelSeq) == [8])
     }
 
+    @Test("A reply at the startup timestamp remains silent history even when discovered later")
+    func startupBoundaryInitialVersusTargeted() throws {
+        for offset in [-1.0, 0.0, 1.0] {
+            let initial = WatcherHarness()
+            defer { initial.watcher.stop() }
+            let at = initial.clock.now().addingTimeInterval(offset)
+            initial.watcher.seedThreadCandidates(["9101"])
+            initial.fetcher.setThreadSnapshot(threadWatcherSnapshot(
+                "9101", seq: 1, readSeq: 0, at: at, entries: [initial.entry(1, at: at)]
+            ))
+            initial.start()
+            try #require(initial.fetcher.requestedChannels.elements == [["9101"]])
+
+            let stream = Events()
+            let delayed = WatcherHarness(stream: stream)
+            defer { delayed.watcher.stop() }
+            delayed.fetcher.setThreadSnapshot(.init(threads: []))
+            delayed.start()
+            stream.send(.connected(memberId: "42"))
+            delayed.watcher.flushForTesting()
+            delayed.clock.advance(by: 2)
+            delayed.fetcher.setThreadSnapshot(threadWatcherSnapshot(
+                "9101", seq: 1, readSeq: 0, at: at, entries: [delayed.entry(1, at: at)]
+            ))
+            delayed.watcher.seedThreadCandidates(["9101"])
+            delayed.watcher.flushForTesting()
+            try #require(delayed.fetcher.requestedChannels.elements == [[], ["9101"]])
+            #expect(initial.watcher.recentNotifications.compactMap(\.channelSeq) == [1])
+            #expect(delayed.watcher.recentNotifications.compactMap(\.channelSeq) == [1])
+
+            let expected: [Int64] = offset > 0 ? [1] : []
+            #expect(initial.emitted.elements.compactMap(\.channelSeq) == expected, "Initial at offset \(offset)")
+            #expect(delayed.emitted.elements.compactMap(\.channelSeq) == expected, "Targeted at offset \(offset)")
+        }
+    }
+
     @Test("A socket sequence ahead of channel detail recovers through logs and is emitted once")
     func laggingDetail() {
         let stream = Events()
@@ -1024,6 +1198,7 @@ struct ThreadAndAdapterResilienceTests {
         h.start()
         stream.send(.connected(memberId: "42"))
         h.watcher.flushForTesting()
+        h.clock.advance(by: 1)
         let first = threadWatcherSnapshot("9101", seq: 1, readSeq: 0, at: h.clock.now(), entries: [h.entry(1)])
         h.fetcher.setThreadSnapshot(.init(threads: first.threads, failedChannelIds: ["9102"]))
         h.watcher.seedThreadCandidates(["9101", "9102"])
@@ -1032,6 +1207,101 @@ struct ThreadAndAdapterResilienceTests {
         h.scheduler.advance(by: 61, drain: h.watcher.flushForTesting)
         #expect(h.fetcher.requestedChannels.elements.last == ["9102"])
         #expect(h.emitted.elements.compactMap(\.channelId) == ["9101", "9102"])
+    }
+
+    private final class ObservedDetailFetcher: ChannelLogsFetching {
+        let enricher: DoorayAttachmentEnricher
+        let completed: AsyncStream<[String]>.Continuation
+
+        init(enricher: DoorayAttachmentEnricher, completed: AsyncStream<[String]>.Continuation) {
+            self.enricher = enricher
+            self.completed = completed
+        }
+
+        func fetchThreadChannels(channelIds: [String], completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void) {
+            enricher.fetchThreadChannels(channelIds: channelIds) { [completed] snapshot in
+                completion(snapshot)
+                completed.yield(channelIds)
+            }
+        }
+
+        func fetchRecentChannelLogs(
+            channelId: String, limit: Int, bypassLogCache: Bool,
+            completion: @escaping @Sendable (DoorayChannelLogsPage?) -> Void
+        ) {
+            enricher.fetchRecentChannelLogs(
+                channelId: channelId, limit: limit, bypassLogCache: bypassLogCache, completion: completion
+            )
+        }
+    }
+
+    @Test("Detail recovery retries the failed room, not the room already confirmed ordinary",
+          .timeLimit(.minutes(1)), arguments: [false, true])
+    func ordinaryRoomDetailRecovery(initialBatch: Bool) async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = "ordinary-room-recovery.example.invalid"
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            Self.makeValidCookiesSQLite(at: cookieDB, host: host)
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let session = Self.makeMockSession()
+            let requests = LockedArray<String>()
+            let recovered = LockedBox(false)
+            StubURLProtocol.register(host: host) { request in
+                let url = request.url!
+                let id = url.lastPathComponent
+                requests.append(id)
+                let content: String?
+                switch id {
+                case "9101": content = #"{"type":"direct","channelId":"9101"}"#
+                case "9102" where recovered.value:
+                    content = #"{"type":"thread","channelId":"9102","parentChannelId":"9100","memberId":"42","members":["42"]}"#
+                default: content = nil
+                }
+                let response = HTTPURLResponse(
+                    url: url, statusCode: content == nil ? 500 : 200, httpVersion: nil, headerFields: nil
+                )!
+                return (response, content.map { Data("{\"result\":{\"content\":\($0)}}".utf8) } ?? Data())
+            }
+            defer { session.invalidateAndCancel(); StubURLProtocol.unregister(host: host) }
+
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: StubResolver(apiHost: host),
+                session: session, clock: clock, scheduler: scheduler, callbackQueue: nil
+            )
+            let (batches, completed) = AsyncStream<[String]>.makeStream()
+            let stream = Events()
+            let logger = StubLogger()
+            let watcher = DoorayThreadReplyWatcher(
+                logsFetcher: ObservedDetailFetcher(enricher: enricher, completed: completed),
+                settingsStore: MemSettings(), memberIdProvider: { nil }, activeChannelIdProvider: { nil },
+                clock: clock, scheduler: scheduler, logger: logger, callbackQueue: nil, initialLowPowerMode: false,
+                eventStream: stream
+            )
+            defer { watcher.stop(); completed.finish() }
+            var batch = batches.makeAsyncIterator()
+
+            if initialBatch { watcher.seedThreadCandidates(["9101", "9102"]) }
+            watcher.start()
+            if !initialBatch {
+                try #require(await batch.next() == [])
+                watcher.flushForTesting()
+                stream.send(.connected(memberId: "42"))
+                watcher.seedThreadCandidates(["9101", "9102"])
+            }
+            try #require(await batch.next() == ["9101", "9102"])
+            watcher.flushForTesting()
+            try #require(requests.elements.sorted() == ["9101", "9102"])
+            #expect(watcher.trackedThreadIdsForTesting.isEmpty)
+            if initialBatch { #expect(!logger.messages.contains { $0.contains("event=initialized ") }) }
+
+            recovered.withLock { $0 = true }
+            scheduler.advance(by: 61, drain: watcher.flushForTesting)
+            try #require(await batch.next() == ["9102"])
+            watcher.flushForTesting()
+            #expect(requests.elements.sorted() == ["9101", "9102", "9102"])
+            #expect(watcher.trackedThreadIdsForTesting == ["9102"])
+        }
     }
 
     @Test("Disconnected recovery from partial startup detail only delivers post-start replies")
@@ -1092,6 +1362,85 @@ struct ThreadAndAdapterResilienceTests {
         #expect(!h.fetcher.requestedChannels.elements.flatMap { $0 }.contains { ["1234", "9999"].contains($0) })
     }
 
+    @Test("A tenant switch discovers thread replies even while the old socket stays healthy")
+    func healthySocketTenantSwitch() throws {
+        final class TenantStream: ThreadEventStreaming, @unchecked Sendable {
+            private typealias Receiver = @Sendable (ThreadSocketEvent) -> Void
+            private let resolver: DoorayDeepLinkResolver
+            private let lock = NSLock()
+            private var connection: (host: String, receive: Receiver)?
+            let openedHosts = LockedArray<String>()
+
+            init(resolver: DoorayDeepLinkResolver) { self.resolver = resolver }
+
+            func start(_ receive: @escaping @Sendable (ThreadSocketEvent) -> Void) {
+                guard let host = resolver.apiHost else { return }
+                lock.withLock { connection = (host, receive) }
+                openedHosts.append(host)
+                receive(.connected(memberId: host == "alpha.dooray.com" ? "42" : "43"))
+            }
+
+            func stop() { lock.withLock { connection = nil } }
+
+            func publish(_ event: ThreadSocketEvent, on host: String) {
+                let receiver = lock.withLock { connection?.host == host ? connection?.receive : nil }
+                receiver?(event)
+            }
+        }
+
+        try withTempDirectory { dir in
+            let alpha = "alpha.dooray.com"
+            let beta = "beta.dooray.com"
+            let config = dir.appendingPathComponent("config.json")
+            func selectTenant(_ host: String) throws {
+                try #"{"tenantDomains":[{"domain":"\#(host)"}]}"#.write(to: config, atomically: true, encoding: .utf8)
+            }
+            try selectTenant(alpha)
+            let resolver = DoorayDeepLinkResolver(configPath: config.path)
+            let stream = TenantStream(resolver: resolver)
+            let h = WatcherHarness(stream: stream, apiHostProvider: { resolver.apiHost })
+            defer { h.watcher.stop() }
+            h.fetcher.setThreadSnapshot(.init(threads: []))
+            h.start()
+            try #require(stream.openedHosts.elements == [alpha])
+
+            h.scheduler.advance(by: 1)
+            h.fetcher.setThreadSnapshot(threadWatcherSnapshot(
+                "9101", seq: 1, readSeq: 0, at: h.clock.now(), entries: [h.entry(1)], viewerId: "42"
+            ))
+            stream.publish(.changed(channelId: "9101", seq: 1), on: alpha)
+            h.watcher.flushForTesting()
+            try #require(h.emitted.elements.compactMap(\.channelId) == ["9101"])
+            try #require(h.scheduler.repeatingIntervals == [60])
+
+            try selectTenant(beta)
+            try #require(resolver.apiHost == beta)
+            h.scheduler.advance(by: 121, drain: h.watcher.flushForTesting)
+            let betaReply = threadWatcherSnapshot(
+                "9102", seq: 1, readSeq: 0, at: h.clock.now(),
+                entries: [h.entry(1, channel: "9102")], viewerId: "43"
+            )
+            let betaEvent = ThreadSocketEvent.changed(channelId: "9102", seq: 1)
+            h.fetcher.setThreadSnapshot(betaReply)
+            stream.publish(betaEvent, on: beta)
+            h.watcher.flushForTesting()
+            #expect(h.emitted.elements.compactMap(\.channelId) == ["9101", "9102"],
+                    "Opened hosts: \(stream.openedHosts.elements); detail requests: \(h.fetcher.requestedChannels.elements)")
+
+            // A deliberate restart is a positive control, not part of the healthy-socket scenario.
+            h.fetcher.setThreadSnapshot(.init(threads: []))
+            h.watcher.setDisplaySleeping(true)
+            h.watcher.flushForTesting()
+            h.watcher.setDisplaySleeping(false)
+            h.watcher.flushForTesting()
+            try #require(stream.openedHosts.elements.last == beta)
+            h.fetcher.setThreadSnapshot(betaReply)
+            stream.publish(betaEvent, on: beta)
+            h.watcher.flushForTesting()
+            #expect(h.emitted.elements.compactMap(\.channelId).filter { $0 == "9102" } == ["9102"])
+        }
+    }
+
     @Test("Changing the authenticated member rejects a held detail and discards prior read state")
     func accountReconnectRejectsPreviousMemberRead() throws {
         let stream = Events()
@@ -1132,6 +1481,7 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.partialReads.elements == initialPartialReads)
         try #require(h.fetcher.feedPollCount() == requestsBefore + 2)
         h.fetcher.deferFeed(false)
+        h.clock.advance(by: 1)
         let unread: [Int64] = Array(2...6)
         h.fetcher.setThreadSnapshot(snapshot(
             viewer: "43", seq: 6, read: 1, entries: unread.map { h.entry($0) }
@@ -1139,6 +1489,53 @@ struct ThreadAndAdapterResilienceTests {
         h.fetcher.resolveFeed()
         h.watcher.flushForTesting()
         #expect(h.emitted.elements.compactMap(\.channelSeq) == unread)
+        #expect(h.fetcher.requestedLogChannels.isEmpty)
+    }
+
+    @Test("An explicit REST viewer change reconciles replies against the new viewer's read cursor", arguments: [false, true])
+    func restViewerChangeReconcilesReadCursor(afterSocketDisconnect: Bool) throws {
+        let stream = afterSocketDisconnect ? Events() : nil
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+
+        h.setFeed(4, read: 4, viewerId: "42")
+        h.watcher.seedThreadCandidates(["9101"])
+        h.start()
+        try #require(h.fetcher.requestedChannels.elements.last == ["9101"])
+        try #require(h.emitted.elements.isEmpty)
+        stream?.send(.connected(memberId: "42"))
+        stream?.send(.disconnected)
+        h.watcher.flushForTesting()
+        h.clock.advance(by: 1)
+        let entries = (1...4).map { h.entry(Int64($0)) }
+        h.setFeed(4, read: 1, entries: entries, viewerId: "43")
+        h.poll()
+
+        let delivered = h.emitted.elements.compactMap(\.channelSeq)
+        #expect(delivered == [2, 3, 4])
+        #expect(h.fetcher.requestedLogChannels.isEmpty)
+
+        h.poll()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == delivered)
+    }
+
+    @Test("A same or unspecified REST viewer does not rewind a known read cursor",
+          arguments: [Optional("42"), nil])
+    func restViewerWithoutChangeKeepsReadCursor(viewerId: String?) throws {
+        let h = WatcherHarness()
+        defer { h.watcher.stop() }
+
+        h.setFeed(4, read: 4, viewerId: "42")
+        h.watcher.seedThreadCandidates(["9101"])
+        h.start()
+        try #require(h.fetcher.requestedChannels.elements.last == ["9101"])
+        try #require(h.emitted.elements.isEmpty)
+        h.clock.advance(by: 1)
+        let entries = (1...5).map { h.entry(Int64($0)) }
+        h.setFeed(5, read: 1, entries: entries, viewerId: viewerId)
+        h.poll()
+
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [5])
         #expect(h.fetcher.requestedLogChannels.isEmpty)
     }
 
@@ -1517,6 +1914,26 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.watcher.recentNotifications.compactMap(\.channelSeq) == [2, 1])
     }
 
+    @Test("A reply exactly at watcher startup is history in either power mode", arguments: [true, false])
+    func startupEqualityRespectsHistory(lowPower: Bool) {
+        let h = WatcherHarness(lowPower: lowPower)
+        defer { h.watcher.stop() }
+        let startedAt = h.clock.now()
+        h.setFeed(2, read: 0, entries: [
+            h.entry(1, at: startedAt),
+            h.entry(2, at: startedAt.addingTimeInterval(1)),
+        ])
+        h.watcher.seedThreadCandidates(["9101"])
+        h.start()
+        if lowPower {
+            h.poll()
+            #expect(h.emitted.isEmpty)
+            h.watcher.setLowPowerMode(false)
+            h.watcher.flushForTesting()
+        }
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == [2])
+    }
+
     @Test("Cold low-power startup delivers a known thread's new unread reply without an overview event")
     func lowPowerStartupWithoutOverviewDeliversNewReply() throws {
         let stream = Events()
@@ -1652,6 +2069,62 @@ struct ThreadAndAdapterResilienceTests {
         stream.send(.connected(memberId: "42"))
         h.watcher.flushForTesting()
         #expect(h.emitted.elements.compactMap(\.channelSeq) == [2])
+    }
+
+    @Test("Incomplete membership does not consume an unread reply before membership is confirmed",
+          arguments: ["missing", "nonmember", "member"])
+    func incompleteMembershipPreservesUnreadReply(membership: String) async throws {
+        try await withTempDirectoryAsync { dir in
+            let h = WatcherHarness()
+            defer { h.watcher.stop() }
+            let host = "membership-\(UUID().uuidString.lowercased()).example.invalid"
+            let cookiePath = dir.appendingPathComponent("Cookies").path
+            Self.makeValidCookiesSQLite(at: cookiePath, host: host, cookieValue: "synthetic-session")
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookiePath, deepLinkResolver: StubResolver(apiHost: host),
+                session: Self.makeMockSession(), clock: h.clock, scheduler: h.scheduler, callbackQueue: nil
+            )
+            let sentAt = Int64(h.clock.now().addingTimeInterval(1).timeIntervalSince1970 * 1000)
+            func detail(_ members: String) async -> DoorayThreadChannelsSnapshot? {
+                let payload = Data(#"""
+                {"result":{
+                  "content":{"type":"thread","channelId":"9101","parentChannelId":"9100",
+                    "memberId":"42",\#(members)"seq":6,"readSeq":5,"unreadCount":1},
+                  "references":{"channelLogMap":{
+                    "806":{"id":"806","channelId":"9101","seq":6,"type":0,"senderId":"12",
+                      "senderName":"Sender","sentAt":\#(sentAt),"text":"Ordinary reply"}
+                  }}
+                }}
+                """#.utf8)
+                StubURLProtocol.register(host: host) { request in
+                    guard let url = request.url, url.path == "/messenger/v1/api/channel/9101" else {
+                        throw URLError(.resourceUnavailable)
+                    }
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, payload)
+                }
+                defer { StubURLProtocol.unregister(host: host) }
+                return await withCheckedContinuation { continuation in
+                    enricher.fetchThreadChannels(channelIds: ["9101"]) { continuation.resume(returning: $0) }
+                }
+            }
+
+            let follower = #""members":["42","12"],"#
+            let nonmember = #""members":["12"],"#
+            h.setFeed(5, read: 5)
+            h.watcher.seedThreadCandidates(["9101"])
+            h.start()
+            try #require(h.emitted.isEmpty)
+
+            let first = await detail(membership == "missing" ? "" : membership == "nonmember" ? nonmember : follower)
+            h.fetcher.setThreadSnapshot(first)
+            h.poll()
+            #expect(h.emitted.elements.compactMap(\.channelSeq) == (membership == "member" ? [6] : []))
+            let recovered = try #require(await detail(follower)?.threads.first)
+            try #require(recovered.isFollowing && recovered.recentEntries.map(\.seq) == [6])
+            h.fetcher.setThreadSnapshot(.init(threads: [recovered]))
+            h.poll()
+            #expect(h.emitted.elements.compactMap(\.channelSeq) == (membership == "nonmember" ? [] : [6]))
+        }
     }
 
     @Test("A resolved reply survives transient detail failure unless read or unfollowed",

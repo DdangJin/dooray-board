@@ -104,7 +104,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             clock: clock,
             calendar: calendar,
             logger: logger,
-            eventStream: attachmentEnricher.makeThreadEventStream()
+            eventStream: attachmentEnricher.makeThreadEventStream(),
+            apiHostProvider: { deepLinkResolver.apiHost }
         )
         doorayLogWatcher.onThreadCandidates = { [weak threadReplyWatcher] ids in
             threadReplyWatcher?.seedThreadCandidates(ids)

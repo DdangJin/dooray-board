@@ -32,6 +32,19 @@ public struct DoorayChannelLogEntry: Equatable, Sendable {
         return seq
     }
 
+    static func wireSequence(_ value: Any?) -> Int64? {
+        let text: String
+        if let string = value as? String {
+            text = string
+        } else if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
+            text = number.stringValue
+        } else {
+            return nil
+        }
+        guard DoorayDeepLinkResolver.isStrictAsciiDigits(text) else { return nil }
+        return Int64(text)
+    }
+
     public var displayText: String {
         // Dooray also sends the filename as text for uploads without a caption.
         if let fileName, !fileName.isEmpty, text.isEmpty || text == fileName {
@@ -75,6 +88,7 @@ public struct DoorayChannelLogEntry: Equatable, Sendable {
 
 public struct DoorayThreadChannelSummary: Equatable, Sendable {
     public let isFollowing: Bool
+    let hasCompleteMembership: Bool
     public let viewerId: String?
     public let channelId: String
     public let parentChannelId: String?
@@ -103,10 +117,12 @@ public struct DoorayThreadChannelSummary: Equatable, Sendable {
         readSeq: Int64,
         unreadCount: Int,
         updatedAt: Date,
-        recentEntries: [DoorayChannelLogEntry]
+        recentEntries: [DoorayChannelLogEntry],
+        hasCompleteMembership: Bool = true
     ) {
         self.channelId = channelId
         self.isFollowing = isFollowing
+        self.hasCompleteMembership = hasCompleteMembership
         self.viewerId = viewerId
         self.parentChannelId = parentChannelId
         self.parentChannelTitle = parentChannelTitle
@@ -301,6 +317,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private final class ThreadDetailBatch {
         var remaining: Int
         var summaries: [DoorayThreadChannelSummary] = []
+        var hadSuccessfulLookup = false
         var failedChannelIds: Set<String>
 
         init(remaining: Int, failedChannelIds: Set<String>) {
@@ -1356,8 +1373,11 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             let batch = ThreadDetailBatch(remaining: validIds.count, failedChannelIds: invalidIds)
             let collect: (String, ThreadDetail) -> Void = { [weak self] id, result in
                 switch result {
-                case .thread(let summary): batch.summaries.append(summary)
-                case .notThread: break
+                case .thread(let summary):
+                    batch.hadSuccessfulLookup = true
+                    batch.summaries.append(summary)
+                case .notThread:
+                    batch.hadSuccessfulLookup = true
                 case .failed: batch.failedChannelIds.insert(id)
                 }
                 batch.remaining -= 1
@@ -1365,7 +1385,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
                 // A failed read must not turn into a successful empty baseline.
                 let snapshot: DoorayThreadChannelsSnapshot?
-                if !batch.failedChannelIds.isEmpty && batch.summaries.isEmpty {
+                if !batch.hadSuccessfulLookup {
                     snapshot = nil
                 } else {
                     batch.summaries.sort { lhs, rhs in
@@ -1615,13 +1635,6 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         return nil
     }
 
-    private static func parseInt64(_ raw: Any?) -> Int64? {
-        if let s = raw as? Int64 { return s }
-        if let s = raw as? Int { return Int64(s) }
-        if let d = raw as? Double { return Int64(exactly: d.rounded(.towardZero)) }
-        return nil
-    }
-
     private static func decodeWAPIResult(from data: Data?) -> [String: Any]? {
         guard let data,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -1726,11 +1739,12 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             parentChannelLogId: parentLogId,
             rootMessageText: rootMessageText,
             title: MessageEnvelope.isChannelEvent(rawTitle) ? nil : cleanAttachmentText(rawTitle),
-            seq: Self.parseInt64(item["seq"]) ?? 0,
-            readSeq: Self.parseInt64(item["readSeq"]) ?? 0,
-            unreadCount: Int(Self.parseInt64(item["unreadCount"]) ?? 0),
+            seq: DoorayChannelLogEntry.wireSequence(item["seq"]) ?? 0,
+            readSeq: DoorayChannelLogEntry.wireSequence(item["readSeq"]) ?? 0,
+            unreadCount: Int(DoorayChannelLogEntry.wireSequence(item["unreadCount"]) ?? 0),
             updatedAt: updatedAt,
-            recentEntries: recentEntries
+            recentEntries: recentEntries,
+            hasCompleteMembership: members != nil && viewerId != nil
         ))
     }
 
@@ -1765,7 +1779,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
               (log["channelId"] as? String ?? fallbackChannelId) == fallbackChannelId else {
             return nil
         }
-        let seq = Self.parseInt64(log["seq"]) ?? 0
+        let seq = DoorayChannelLogEntry.wireSequence(log["seq"]) ?? 0
         // Missing types occur on ordinary replies. A new wire type is not evidence of plain text.
         let logType: Int?
         if let value = log["type"] {
