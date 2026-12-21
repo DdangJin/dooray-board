@@ -25,9 +25,7 @@ final class MediaPreview: @unchecked Sendable {
             if let sequence, DoorayChannelLogEntry.positiveSequence(in: log) != sequence { continue }
             let delta = abs(sent.doubleValue - delivered)
             guard delta <= 5000 else { continue }
-            let member = (log["sender"] as? [String: Any])?["member"] as? [String: Any]
-            if let sender = item.sender, let name = log["senderName"] as? String ?? member?["name"] as? String,
-               !name.isEmpty, name != sender { continue }
+            if let sender = item.sender, let name = senderName(in: log), name != sender { continue }
             // Never follow a prefixUrl or file URL supplied by a message with the session cookie.
             switch kind {
             case .sticker:
@@ -56,6 +54,21 @@ final class MediaPreview: @unchecked Sendable {
         }
         if let photoID { return "/messenger/v2/api/channel/\(channelId)/file/\(photoID)" }
         return ambiguousSticker ? nil : closestSticker?.path
+    }
+
+    private static func senderName(in log: [String: Any]) -> String? {
+        func nonblank(_ value: Any?) -> String? {
+            guard let name = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty else { return nil }
+            return name
+        }
+        let sender = log["sender"] as? [String: Any]
+        // Keep the two established sender fields ahead of alternate names.
+        return nonblank(log["senderName"])
+            ?? nonblank((sender?["member"] as? [String: Any])?["name"])
+            ?? nonblank(log["customName"])
+            ?? nonblank((log["bot"] as? [String: Any])?["name"])
+            ?? nonblank((sender?["bot"] as? [String: Any])?["name"])
     }
 
     private static let imageLimit = 16 * 1024 * 1024
@@ -91,17 +104,32 @@ final class MediaPreview: @unchecked Sendable {
         }
     }
 
-    static func validatedImage(_ data: Data) -> Data? {
+    static func validatedImage(_ data: Data, maxPixelCount: Int = 50_000_000) -> Data? {
         guard data.count <= imageLimit,
               let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = properties[kCGImagePropertyPixelWidth] as? Int,
-              let height = properties[kCGImagePropertyPixelHeight] as? Int,
-              width > 0, height > 0, width <= 50_000_000 / height,
               CGImageSourceGetStatus(source) == .statusComplete else { return nil }
-        // Multi-frame files need their original timing, looping and transparency.
-        guard CGImageSourceGetCount(source) == 1 else { return data }
-        let rotated = (5...8).contains(properties[kCGImagePropertyOrientation] as? Int ?? 1)
+        let frameCount = CGImageSourceGetCount(source)
+        guard frameCount > 0 else { return nil }
+
+        func dimensions(_ properties: [CFString: Any]?) -> (Int, Int)? {
+            guard let width = properties?[kCGImagePropertyPixelWidth] as? Int,
+                  let height = properties?[kCGImagePropertyPixelHeight] as? Int,
+                  width > 0, height > 0, width <= maxPixelCount / height else { return nil }
+            return (width, height)
+        }
+
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        guard let (width, height) = dimensions(properties) else { return nil }
+
+        // Preserve original timing, looping and transparency only after checking every frame.
+        if frameCount > 1 {
+            for index in 1..<frameCount {
+                let frame = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any]
+                guard dimensions(frame) != nil else { return nil }
+            }
+            return data
+        }
+        let rotated = (5...8).contains(properties?[kCGImagePropertyOrientation] as? Int ?? 1)
         let w = rotated ? height : width
         let h = rotated ? width : height
         // One rendition covers the tallest board card (140 pt at 2x) and banner resizing.

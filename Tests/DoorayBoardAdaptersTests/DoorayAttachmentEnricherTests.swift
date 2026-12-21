@@ -86,6 +86,23 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
+    @Test("Image validation checks the dimensions of later TIFF pages")
+    func multipageTIFFPreview() throws {
+        let data = NSMutableData()
+        let destination = try #require(CGImageDestinationCreateWithData(data, "public.tiff" as CFString, 2, nil))
+        for (width, height) in [(3, 5), (7, 11)] {
+            let context = try #require(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                                 bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            let page = try #require(context.makeImage())
+            CGImageDestinationAddImage(destination, page, nil)
+        }
+        try #require(CGImageDestinationFinalize(destination))
+        let original = data as Data
+        #expect(MediaPreview.validatedImage(original, maxPixelCount: 15) == nil)
+        #expect(MediaPreview.validatedImage(original, maxPixelCount: 77) == original)
+    }
+
     @Test("A nearby photo cannot replace the referenced photo, and an ambiguous placeholder gets no preview")
     func consecutivePhotoPreviews() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
@@ -104,6 +121,134 @@ struct DoorayAttachmentEnricherTests {
         #expect(MediaPreview.path(in: logs, for: item, channelId: "12") == nil)
         item.channelSeq = 1
         #expect(MediaPreview.path(in: logs.reversed(), for: item, channelId: "12") == "/messenger/v2/api/channel/12/file/81")
+    }
+
+    private struct ImmediateEnrichmentRetry: SchedulerPort {
+        let scheduler: FakeScheduler
+
+        func scheduleOnce(after delay: TimeInterval, action: @escaping @Sendable () -> Void) -> any SchedulerToken {
+            let token = scheduler.scheduleOnce(after: delay, action: action)
+            if delay == 1 { scheduler.advance(by: delay) }
+            return token
+        }
+
+        func scheduleRepeating(interval: TimeInterval, action: @escaping @Sendable () -> Void) -> any SchedulerToken {
+            scheduler.scheduleRepeating(interval: interval, action: action)
+        }
+    }
+
+    private enum PhotoOwnershipCase: CaseIterable {
+        case repeatedOnly, newRowOnRetry, explicitSequences
+    }
+
+    @Test("Coalesced photo deliveries cannot reuse an image, but can retry for a newly visible row",
+          arguments: PhotoOwnershipCase.allCases)
+    private func photoRowClaim(scenario: PhotoOwnershipCase) async throws {
+        try await withTempDirectoryAsync { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('.dooray.com', 'SESSION', 'fixture', 100, 100);")
+            }
+            let date = Date(timeIntervalSince1970: 1_800_000_000)
+            let clock = FakeClock(initialDate: date)
+            let host = "photo-claim-\(UUID().uuidString.lowercased()).dooray.com"
+            let first = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAEAAAABAAQAAAACCEkxzAAAAEklEQVR4nGP4DwUMo4xRBukMAOPT/hD4qL4fAAAAAElFTkSuQmCC"))
+            let second = try #require(Data(base64Encoded: "R0lGODlhDAAMAPAAAP8A/wAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQADAAAACwAAAAADAAMAAACCoSPqcvtD6OclBUAIfkEAAwAAAAsAAAAAAwADACAAIAAAAAAAgqEj6nL7Q+jnJQVADs="))
+            func photo(_ offset: Int) -> [String: Any] {
+                [
+                    "id": "\(71 + offset)", "seq": 1 + offset, "channelId": "12", "type": 4,
+                    "senderName": "Alice", "sentAt": 1_800_000_000_000 + offset * 1000,
+                    "file": ["id": "\(81 + offset)", "fileName": "photo-\(offset).png", "mimeType": "image/png"],
+                ]
+            }
+            func page(_ rows: [[String: Any]]) throws -> Data {
+                try JSONSerialization.data(withJSONObject: ["result": ["content": ["logs": rows]]])
+            }
+            let initial = try page(scenario == .explicitSequences ? [photo(0), photo(1)] : [photo(0)])
+            let retry = try page(scenario == .newRowOnRetry ? [photo(1)] : [photo(0)])
+            let firstRequestGate = DispatchSemaphore(value: 0)
+            let logRequests = LockedBox(0)
+            let fileRequests = LockedArray<String>()
+            StubURLProtocol.register(host: host) { request in
+                let url = try #require(request.url)
+                let data: Data
+                switch url.lastPathComponent {
+                case "logs":
+                    let firstRequest = logRequests.withLock { $0 += 1; return $0 == 1 }
+                    if firstRequest && firstRequestGate.wait(timeout: .now() + 5) == .timedOut {
+                        throw URLError(.timedOut)
+                    }
+                    data = firstRequest ? initial : retry
+                case "81", "82":
+                    fileRequests.append(url.lastPathComponent)
+                    data = url.lastPathComponent == "81" ? first : second
+                default: throw URLError(.resourceUnavailable)
+                }
+                let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+                return (response, data)
+            }
+            defer { StubURLProtocol.unregister(host: host) }
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            defer { session.invalidateAndCancel() }
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host), session: session,
+                clock: clock, scheduler: ImmediateEnrichmentRetry(scheduler: FakeScheduler(clock: clock)), callbackQueue: nil
+            )
+            let items = try (0..<2).map { index in
+                var item = threadWatcherOSNotification(
+                    "12", title: "테스트", body: "Alice: 사진을 보냈습니다.",
+                    at: date.addingTimeInterval(Double(index)), recId: Int64(index + 1)
+                )
+                try #require(item.mediaKind == .photo && item.sender == "Alice")
+                if scenario == .explicitSequences { item.channelSeq = Int64(index + 1) }
+                return item
+            }
+            let previews: [Data?] = await withCheckedContinuation { continuation in
+                let results = LockedBox([(Int, Data?)]())
+                for (index, item) in items.enumerated() {
+                    enricher.enrich(notification: item, channelId: "12") { _, attachment in
+                        let previews = results.withLock { values -> [Data?]? in
+                            values.append((index, attachment?.previewData))
+                            return values.count == 2 ? values.sorted { $0.0 < $1.0 }.map(\.1) : nil
+                        }
+                        if let previews { continuation.resume(returning: previews) }
+                    }
+                }
+                // Both deliveries join the existing request before releasing its response.
+                _ = enricher.attemptedCountForTesting
+                firstRequestGate.signal()
+            }
+            #expect(previews == [first, scenario == .repeatedOnly ? nil : second])
+            #expect(logRequests.value == (scenario == .explicitSequences ? 1 : 2))
+            #expect(fileRequests.elements.sorted() == (scenario == .repeatedOnly ? ["81"] : ["81", "82"]))
+        }
+    }
+
+    @Test("Known alternate sender names must agree before a photo preview can be selected",
+          arguments: ["customName", "bot", "sender.bot", "senderName", "absent"])
+    func mediaAlternateSenderFields(field: String) throws {
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let item = threadWatcherOSNotification("12", title: "테스트", body: "Alice: 사진을 보냈습니다.", at: date)
+        try #require(item.sender == "Alice" && item.mediaKind == .photo)
+        func preview(sender: String) -> String? {
+            var row: [String: Any] = [
+                "id": "71", "seq": 1, "channelId": "12", "type": 4, "sentAt": 1_800_000_000_000,
+                "file": ["id": "81", "fileName": "photo.png", "mimeType": "image/png"],
+            ]
+            switch field {
+            case "bot": row["bot"] = ["name": sender]
+            case "sender.bot": row["sender"] = ["bot": ["name": sender]]
+            case "absent": break
+            default: row[field] = sender
+            }
+            return MediaPreview.path(in: [row], for: item, channelId: "12")
+        }
+        let expected = "/messenger/v2/api/channel/12/file/81"
+        #expect(preview(sender: "Alice") == expected)
+        #expect(preview(sender: "Bob") == (field == "absent" ? expected : nil))
     }
 
     @Test("OS photo labels resolve an exact unambiguous filename",
@@ -130,6 +275,30 @@ struct DoorayAttachmentEnricherTests {
         #expect(MediaPreview.path(in: [nearMatch] + logs, for: item, channelId: channelId) == expected)
         item.channelSeq = 1
         #expect(MediaPreview.path(in: logs, for: item, channelId: channelId) == expected)
+    }
+
+    @Test("Blank top-level photo sender falls back to the nested sender",
+          arguments: [
+              (nil as String?, "다른 발신자", false),
+              ("", "다른 발신자", false),
+              (" \t", "다른 발신자", false),
+              ("", "발신 예시", true),
+              ("다른 발신자", "발신 예시", false),
+              ("발신 예시", "다른 발신자", true),
+          ])
+    func nestedPhotoSenderFallback(topLevelName: String?, nestedName: String, matches: Bool) {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let item = threadWatcherOSNotification("12", title: "테스트", body: "발신 예시: [사진] a.png", at: now)
+        #expect(item.sender == "발신 예시")
+        var log: [String: Any] = [
+            "channelId": "12", "type": 4, "sentAt": 1_800_000_000_000,
+            "sender": ["member": ["name": nestedName]],
+            "file": ["id": "81", "fileName": "a.png", "mimeType": "image/png"],
+        ]
+        if let topLevelName { log["senderName"] = topLevelName }
+        log["customName"] = nestedName == "발신 예시" ? "다른 발신자" : "발신 예시"
+        let expected = matches ? "/messenger/v2/api/channel/12/file/81" : nil
+        #expect(MediaPreview.path(in: [log], for: item, channelId: "12") == expected)
     }
 
     @Test("Only matching, recent media from the right channel can supply a preview")
@@ -295,6 +464,22 @@ struct DoorayAttachmentEnricherTests {
                                         for: delivery(-1, channel: "702", recId: 402))?.title == "Build -1")
         #expect(enricher.matchAttachment(in: [row(1, channel: "702")],
                                         for: delivery(1, channel: "702", recId: 403))?.title == "Build 1")
+    }
+
+    @Test("Retirement distinguishes a new explicit identity from a claimed row at the same time", arguments: [300, 301])
+    func exactIdentityAfterRetirement(count: Int) throws {
+        let enricher = DoorayAttachmentEnricher()
+        func lookup(_ index: Int, recId: Int64? = nil) -> String? {
+            let row: [String: Any] = ["sentAt": 1_800_000_000_000.0, "channelId": "701",
+                "id": "\(index)", "text": "Build details", "attachments": [["title": "Build \(index)"]]]
+            let item = DoorayNotification(recId: recId ?? Int64(index), title: "Builds", subtitle: nil, body: "Build details",
+                priority: .bot, deliveredDate: Date(timeIntervalSince1970: 1_800_000_001), isTest: false,
+                channelId: "701", channelLogId: "\(index)")
+            return enricher.matchAttachment(in: [row], for: item)?.title
+        }
+        for index in 1...count { try #require(lookup(index) == "Build \(index)") }
+        #expect(lookup(1, recId: 502) == nil)
+        #expect(lookup(501) == "Build 501")
     }
 
     @Test("Webhook bursts preserve send order when delivery coincides with the next send", arguments: [false, true])
@@ -829,6 +1014,33 @@ struct DoorayAttachmentEnricherTests {
             #expect(await attachment(for: corrected, room: "702")?.title == "Room 702")
             #expect(requests.elements == ["/messenger/v1/api/channel/701/logs", "/messenger/v1/api/channel/702/logs"])
         }
+    }
+
+    @Test("A claimed server row in the inferred room cannot block the verified room")
+    func attachmentClaimFollowsCorrectedRoomWithServerIdentity() throws {
+        let enricher = DoorayAttachmentEnricher()
+        let delivered = Date(timeIntervalSince1970: 1_800_000_000)
+        let notification = DoorayNotification(
+            recId: 10, title: "Dooray! News", subtitle: nil, body: "배포 완료", cleanBody: "배포 완료",
+            priority: .bot, deliveredDate: delivered, isTest: false, channelId: "701"
+        )
+        func row(room: String, id: String, sequence: Int) -> [String: Any] {
+            ["channelId": room, "id": id, "seq": sequence, "sentAt": delivered.timeIntervalSince1970 * 1000,
+             "text": "배포 완료", "attachments": [["title": "Room \(room)"]]]
+        }
+
+        let inferred = row(room: "701", id: "7101", sequence: 8)
+        try #require(enricher.matchAttachment(in: [inferred], for: notification)?.title == "Room 701")
+
+        var corrected = notification
+        corrected.channelId = "702"
+        corrected.channelLogId = "7201"
+        corrected.channelSeq = 12
+        try #require(corrected.id == notification.id)
+        let verified = row(room: "702", id: "7201", sequence: 12)
+        let attachment = enricher.matchAttachment(in: [verified], for: corrected)
+        #expect(attachment?.title == "Room 702")
+        #expect(enricher.matchAttachment(in: [inferred], for: notification)?.title == "Room 701")
     }
 
     @Test("Offline HTTP 200, 302 redirect cache invalidation, 401/403 cache invalidation, and 1.0s retry via StubURLProtocol")
@@ -1510,6 +1722,68 @@ struct DoorayAttachmentEnricherTests {
             #expect(cached.entries.map(\.seq) == uncachedSequences)
             #expect(!original.hasPrev)
             #expect(cached.hasPrev)
+        }
+    }
+
+    @Test("A warm page with only a textless fallback must not hide a fresh exact match")
+    func warmTextlessFallbackVersusColdExact() async throws {
+        try await withTempDirectoryAsync { dir in
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('.dooray.com', 'SESSION', 'fixture', 100, 100);")
+            }
+            let host = "warm-fallback.dooray.com"
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            let time = Date(timeIntervalSince1970: 1_800_000_000)
+            let clock = FakeClock(initialDate: time)
+            let channel = "7703"
+            let requests = LockedBox(0)
+            let stale = #"{"id":"old","seq":1,"sentAt":1799999995000,"attachments":[{"title":"Unrelated"}]}"#
+            let exact = #"{"id":"new","seq":2,"sentAt":1800000000000,"text":"Deployment complete","attachments":[{"title":"Matching"}]}"#
+            StubURLProtocol.register(host: host) { request in
+                let count = requests.withLock { $0 += 1; return $0 }
+                let logs = count == 1 ? stale : "\(exact),\(stale)"
+                let payload = #"{"result":{"content":{"logs":[\#(logs)]}}}"#
+                return (
+                    HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                    Data(payload.utf8)
+                )
+            }
+            defer { session.invalidateAndCancel(); StubURLProtocol.unregister(host: host) }
+            func makeEnricher() -> DoorayAttachmentEnricher {
+                DoorayAttachmentEnricher(
+                    cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host),
+                    session: session, clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+                )
+            }
+            let warm = makeEnricher()
+            let cached: DoorayChannelLogsPage? = await withCheckedContinuation { continuation in
+                warm.fetchRecentChannelLogs(channelId: channel, limit: 10, bypassLogCache: false) {
+                    continuation.resume(returning: $0)
+                }
+            }
+            try #require(cached?.entries.map(\.seq) == [1])
+
+            func title(using enricher: DoorayAttachmentEnricher) async -> String? {
+                let notification = DoorayNotification(
+                    recId: 1, title: "Deploy", subtitle: nil,
+                    body: "Deployment complete", cleanBody: "Deployment complete",
+                    priority: .bot, deliveredDate: time, isTest: false, channelId: channel
+                )
+                return await withCheckedContinuation { continuation in
+                    enricher.enrich(notification: notification, channelId: channel) { _, attachment in
+                        continuation.resume(returning: attachment?.title)
+                    }
+                }
+            }
+            let coldTitle = await title(using: makeEnricher())
+            try #require(coldTitle == "Matching")
+            let warmTitle = await title(using: warm)
+            #expect(warmTitle == "Matching")
+            #expect(requests.value == 3)
         }
     }
 

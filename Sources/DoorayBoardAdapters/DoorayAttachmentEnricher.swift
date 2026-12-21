@@ -396,12 +396,19 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
     private let attachmentClaimLock = NSLock()
     private var attachmentClaims: [AttachmentRow: UUID] = [:]
-    private var attachmentClaimOrder: [UUID] = []
-    private var attachmentRowsByDelivery: [UUID: (id: AttachmentRow?, sequence: AttachmentRow?, sentAt: TimeInterval)] = [:]
+    private var attachmentClaimOrder: [EnrichmentKey] = []
+    private var attachmentRowsByDelivery: [EnrichmentKey: (id: AttachmentRow?, sequence: AttachmentRow?, sentAt: TimeInterval)] = [:]
+    private var retiredAttachmentRows: [(id: AttachmentRow?, sequence: AttachmentRow?)] = []
     private var retiredAttachmentSentAt: [String: TimeInterval] = [:]
     private var retiredAttachmentChannels: [String] = []
     private static let attachmentBurstWindow: TimeInterval = 5
     private static let enrichmentLogLimit = 10
+
+    // Each photo path includes the room and file identity. Stickers can legitimately share one asset.
+    // Owned by enrichQueue; reserve before downloading so coalesced log waiters cannot reuse it.
+    private var photoReservations: Set<String> = []
+    private var photoClaims: [String: UUID] = [:]
+    private var photoClaimOrder: [String] = []
 
     public var hasCachedCookieForTesting: Bool {
         cookieLock.lock()
@@ -535,11 +542,14 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             self.enrichmentFlights[key] = EnrichmentFlight(
                 generation: generation, notification: notification, channelId: channelId, callbacks: [completion]
             )
-            // Join an ongoing fetch before considering a cached page, so its earlier deliveries match first.
+            // Join an ongoing fetch so its earlier deliveries match first. Only an exact
+            // text match is strong enough to claim a row without looking for fresher logs.
             let request = ChannelLogsRequest(channelId: channelId, limit: Self.enrichmentLogLimit, generation: generation)
             if notification.mediaKind == nil, self.inFlightByChannel[request] == nil,
                let cached = self.cachedLogs(channelId: channelId, limit: 0),
-               let attachment = self.matchEnrichmentAttachmentLocked(in: cached.logs, for: notification, channelId: channelId) {
+               let attachment = self.matchEnrichmentAttachmentLocked(
+                   in: cached.logs, for: notification, channelId: channelId, scope: .cached
+               ) {
                 self.finishEnrichment(key, generation: generation, attachment: attachment, markAttempted: true)
                 return
             }
@@ -562,7 +572,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 self.finishEnrichment(key, generation: generation, attachment: nil)
                 return
             }
-            if let logs, let path = MediaPreview.path(in: logs, for: notification, channelId: channelId) {
+            let isPhoto = notification.mediaKind == .photo
+            if let logs, let path = MediaPreview.path(in: logs, for: notification, channelId: channelId),
+               !isPhoto || self.reservePhoto(path, for: key.notificationId) {
                 let finishDownload = self.logger?.beginMemoryMeasurement(.imageDownload)
                 self.fetchAuthenticatedWAPIAsync(path: path, operation: .mediaPreview, tenant: tenant) { [weak self] data, success in
                     finishDownload?()
@@ -574,6 +586,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                             guard self.currentTenant() == tenant, self.purgeGeneration == generation else {
                                 self.finishEnrichment(key, generation: generation, attachment: nil)
                                 return
+                            }
+                            if isPhoto {
+                                self.finishPhoto(path, for: key.notificationId, succeeded: preview != nil)
                             }
                             let attachment = preview.map {
                                 NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil, previewData: $0)
@@ -612,8 +627,23 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
     }
 
+    private func reservePhoto(_ path: String, for delivery: UUID) -> Bool {
+        if let owner = photoClaims[path] { return owner == delivery }
+        return photoReservations.insert(path).inserted
+    }
+
+    private func finishPhoto(_ path: String, for delivery: UUID, succeeded: Bool) {
+        guard photoReservations.remove(path) != nil, succeeded else { return }
+        photoClaims[path] = delivery
+        photoClaimOrder.append(path)
+        if photoClaimOrder.count > maxAttemptedHistory {
+            photoClaims.removeValue(forKey: photoClaimOrder.removeFirst())
+        }
+    }
+
     private func matchEnrichmentAttachmentLocked(
-        in logs: [[String: Any]], for notification: DoorayNotification, channelId: String
+        in logs: [[String: Any]], for notification: DoorayNotification, channelId: String,
+        scope: AttachmentMatchScope = .fresh
     ) -> NotificationAttachment? {
         if !logs.isEmpty, !notification.cleanBody.isEmpty,
            notification.channelLogId == nil, notification.channelSeq == nil {
@@ -635,7 +665,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             for flight in earlierRetries {
                 let earlier = flight.notification
                 let attachment = attachmentClaimLock.withLock {
-                    claimMatchingAttachmentLocked(in: logs, for: earlier, channelId: channelId, recentExactOnly: true)
+                    claimMatchingAttachmentLocked(in: logs, for: earlier, channelId: channelId, scope: .recentExact)
                 }
                 if let attachment {
                     let key = EnrichmentKey(notificationId: earlier.id, channelId: channelId)
@@ -643,7 +673,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 }
             }
         }
-        return matchAttachment(in: logs, for: notification, channelId: channelId)
+        return attachmentClaimLock.withLock {
+            claimMatchingAttachmentLocked(in: logs, for: notification, channelId: channelId, scope: scope)
+        }
     }
 
     private func finishEnrichment(
@@ -739,6 +771,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
     private func invalidateLogCache() {
         purgeGeneration &+= 1
+        photoReservations.removeAll()
         logExpiryToken?.cancel()
         logExpiryToken = nil
         channelLogsCache.removeAll()
@@ -764,6 +797,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
         invalidateLogCache()
         memberNameCache.removeAll()
+        photoClaims.removeAll()
+        photoClaimOrder.removeAll()
         attemptedKeys.removeAll()
         attemptedKeySet.removeAll()
         attachmentClaimLock.withLock {
@@ -914,17 +949,13 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     }
 
     public func matchAttachment(in logs: [[String: Any]], for notification: DoorayNotification) -> NotificationAttachment? {
-        matchAttachment(in: logs, for: notification, channelId: notification.channelId)
+        attachmentClaimLock.withLock {
+            claimMatchingAttachmentLocked(in: logs, for: notification, channelId: notification.channelId)
+        }
     }
 
-    private func matchAttachment(
-        in logs: [[String: Any]],
-        for notification: DoorayNotification,
-        channelId: String?
-    ) -> NotificationAttachment? {
-        attachmentClaimLock.withLock {
-            claimMatchingAttachmentLocked(in: logs, for: notification, channelId: channelId)
-        }
+    private enum AttachmentMatchScope {
+        case fresh, cached, recentExact
     }
 
     private struct AttachmentMatch {
@@ -947,7 +978,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     }
 
     private func claimMatchingAttachmentLocked(
-        in logs: [[String: Any]], for notification: DoorayNotification, channelId: String?, recentExactOnly: Bool = false
+        in logs: [[String: Any]], for notification: DoorayNotification, channelId: String?,
+        scope: AttachmentMatchScope = .fresh
     ) -> NotificationAttachment? {
         let targetSender = Self.normalizedAttachmentSender(notification.sender)
         let targetClean = notification.cleanBody
@@ -956,7 +988,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let deliveredAt = notification.deliveredDate.timeIntervalSince1970
         let logID = notification.channelLogId.flatMap { $0.isEmpty ? nil : $0 }
         let sequence = notification.channelSeq.flatMap { $0 > 0 ? $0 : nil }
-        let owned = attachmentRowsByDelivery[notification.id]
+        let hasExplicitIdentity = logID != nil || sequence != nil
+        let requestedOwnership = channelId.flatMap {
+            attachmentRowsByDelivery[EnrichmentKey(notificationId: notification.id, channelId: $0)]
+        }
         var bestText: AttachmentMatch?
         var ambiguousBest = false
         var unorderedBest = false
@@ -968,14 +1003,16 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         var ambiguousFallback = false
 
         func claim(_ match: AttachmentMatch) -> NotificationAttachment {
-            if match.hasIdentity {
+            if let channel = (match.id ?? match.sequence)?.channelId {
+                let delivery = EnrichmentKey(notificationId: notification.id, channelId: channel)
+                let owned = attachmentRowsByDelivery[delivery]
                 let id = owned?.id ?? match.id
                 let sequence = owned?.sequence ?? match.sequence
                 if let id { attachmentClaims[id] = notification.id }
                 if let sequence { attachmentClaims[sequence] = notification.id }
-                attachmentRowsByDelivery[notification.id] = (id, sequence, owned?.sentAt ?? match.sentAt)
+                attachmentRowsByDelivery[delivery] = (id, sequence, owned?.sentAt ?? match.sentAt)
                 if owned == nil {
-                    attachmentClaimOrder.append(notification.id)
+                    attachmentClaimOrder.append(delivery)
                     if attachmentClaimOrder.count > maxAttemptedHistory {
                         retireAttachmentClaimLocked()
                     }
@@ -1000,6 +1037,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             }
             if let rowID, let owner = attachmentClaims[rowID], owner != notification.id { continue }
             if let rowSequence, let owner = attachmentClaims[rowSequence], owner != notification.id { continue }
+            let owned = channelId != nil ? requestedOwnership : logChannelId.flatMap {
+                attachmentRowsByDelivery[EnrichmentKey(notificationId: notification.id, channelId: $0)]
+            }
             if let owned {
                 if let id = owned.id, let rowID, id != rowID { continue }
                 if let seq = owned.sequence, let rowSequence, seq != rowSequence { continue }
@@ -1008,20 +1048,23 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             }
             guard let sentMs = Self.parseTimestampMs(log["sentAt"]) else { continue }
             let sentAt = sentMs / 1000.0
-            // An evicted row may still be inside the timestamp window for its own room.
-            if owned == nil, let channel, let retired = retiredAttachmentSentAt[channel], sentAt <= retired { continue }
             let delta = abs(sentAt - deliveredAt)
             let recent = sentAt <= deliveredAt && delta <= Self.attachmentBurstWindow
-            if recentExactOnly && !recent { continue }
             let rawText = log["text"] as? String
-            guard delta <= 120.0, !MessageEnvelope.isChannelEvent(rawText) else { continue }
+            guard delta <= 120.0, scope != .recentExact || recent, !MessageEnvelope.isChannelEvent(rawText) else { continue }
+            // The timestamp floor protects inferred matches; for an explicit identity,
+            // distinguish an old claimed row from an unseen row with the same timestamp.
+            if owned == nil, let channel, let retired = retiredAttachmentSentAt[channel], sentAt <= retired {
+                guard hasExplicitIdentity, !retiredAttachmentRows.contains(where: {
+                    (rowID != nil && $0.id == rowID) || (rowSequence != nil && $0.sequence == rowSequence)
+                }) else { continue }
+            }
 
             let sender = log["sender"] as? [String: Any]
             let bot = log["bot"] as? [String: Any]
             let senderBot = sender?["bot"] as? [String: Any]
             let logSender = Self.normalizedAttachmentSender(logSenderName(log, sender: sender, bot: bot))
             if let targetSender, let logSender, logSender != targetSender { continue }
-            guard let attachment = extractAttachment(from: log) else { continue }
 
             let logText = cleanAttachmentText(rawText)
             let matchText = logText
@@ -1031,6 +1074,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 ?? ""
             let wholeMatch = !matchText.isEmpty && matchText.caseInsensitiveCompare(targetClean) == .orderedSame
             let exact = logText != nil && wholeMatch
+            guard scope == .fresh || exact, let attachment = extractAttachment(from: log) else { continue }
             let matches = wholeMatch
                 || (matchText.count >= 3 && normalizedTargetRaw.range(of: matchText, options: .caseInsensitive) != nil)
                 || (hasSubstringTarget && (
@@ -1097,10 +1141,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                bestText.hasIdentity, !competingSenders, let oldestRecent {
                 return ambiguousOldest || unorderedOldest ? nil : claim(oldestRecent)
             }
-            if recentExactOnly { return nil }
+            if scope == .recentExact { return nil }
             return ambiguousBest ? nil : claim(bestText)
         }
-        if recentExactOnly { return nil }
         return ambiguousFallback ? nil : fallback.map(claim)
     }
 
@@ -1109,6 +1152,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
               let channel = (expired.id ?? expired.sequence)?.channelId else { return }
         if let id = expired.id { attachmentClaims.removeValue(forKey: id) }
         if let sequence = expired.sequence { attachmentClaims.removeValue(forKey: sequence) }
+        retiredAttachmentRows.append((expired.id, expired.sequence))
+        if retiredAttachmentRows.count > maxAttemptedHistory { retiredAttachmentRows.removeFirst() }
         if let previous = retiredAttachmentSentAt[channel] {
             retiredAttachmentSentAt[channel] = max(previous, expired.sentAt)
             retiredAttachmentChannels.removeAll { $0 == channel }
