@@ -8,19 +8,94 @@ esac
 CDPATH= cd -- "${script_path%/*}/"
 
 strip_swift_comments() {
-    local target=$1 expectation=$2 expression
-    if [[ $expectation == absent ]]; then
-        # Skip quoted text when looking for a comment. Keep ambiguous lines
-        # with interpolation (including raw strings) rather than hiding code.
-        expression='/\\#*\(/!s~^(([^"/]|/[^"/]|"([^"\\]|\\.)*")*)//.*~\1~'
-    else
-        # For required constructs, only count matches before any //.
-        expression='s|//.*||'
-    fi
+    local target=$1 expectation=$2 scanner='
+        use strict;
+        use warnings;
+        my $expectation = shift @ARGV;
+
+        sub block_comments {
+            my ($source) = @_;
+            return unless index($$source, "/*") >= 0;
+            my @context = ("");
+            my @comments;
+            while ((pos($$source) // 0) < length($$source)) {
+                if (ref $context[-1]) {
+                    my ($close, $escape) = @{$context[-1]};
+                    if ($$source =~ /\G\Q$close\E/gc) {
+                        pop @context;
+                    } elsif ($$source =~ /\G\Q$escape\E\(/gc) {
+                        push @context, ")";
+                    } elsif ($$source !~ /\G\Q$escape\E./gcs) {
+                        $$source =~ /\G(?:[^"\\]+|.)/gcs;
+                    }
+                } elsif ($$source =~ m{\G/\*}gc) {
+                    my ($start, $depth) = ($-[0], 1);
+                    while ($depth && $$source =~ m{\G(/\*|\*/|[^*/]+|[*/])}gc) {
+                        ++$depth if $1 eq "/*";
+                        --$depth if $1 eq "*/";
+                    }
+                    last if $depth;
+                    push @comments, [$start, pos($$source) - $start];
+                } elsif ($$source =~ m{\G//[^\n]*}gc) {
+                    next;
+                } elsif ($$source =~ /\G(#+)?("""|")/gc) {
+                    my $pounds = $1 // "";
+                    push @context, [$2 . $pounds, "\\" . $pounds];
+                } elsif ($$source =~ /\G\(/gc) {
+                    push @context, ")" if $context[-1] eq ")";
+                } elsif ($$source =~ /\G\)/gc) {
+                    pop @context if $context[-1] eq ")";
+                } elsif ($$source =~ m{\G(?:#+/|/(?=\S))}gc) {
+                    # A slash may start a regex literal, not Swift code.
+                    # Keep the unclassified suffix for the existing checks.
+                    last;
+                } else {
+                    $$source =~ m{\G(?:[^/"#()]+|.)}gcs;
+                }
+            }
+            return @comments;
+        }
+
+        sub line_cutoff {
+            my ($line) = @_;
+            if ($expectation eq "present") {
+                my $comment = index($line, "//");
+                return $comment if $comment >= 0;
+            } elsif ($line !~ /\\#*\(/ &&
+                     $line =~ m{^((?:[^"/]|/[^"/]|"(?:[^"\\]|\\.)*")*)//}) {
+                return length($1);
+            }
+            return length($line);
+        }
+
+        for my $path (@ARGV) {
+            open my $file, "<", $path or die "Cannot read Swift source: $!\n";
+            my $source = do { local $/; local $! = 0; my $text = <$file>;
+                              die "Cannot read Swift source: $!\n" if $!;
+                              $text // "" };
+            close $file or die "Cannot close Swift source: $!\n";
+            my @comments = block_comments(\$source);
+            my $masked = $source;
+            for my $comment (@comments) {
+                my ($start, $length) = @$comment;
+                substr($masked, $start, $length) =~ s/[^\r\n]/ /g;
+            }
+            while ($masked =~ /([^\n]*)(\n|\z)/g) {
+                my ($line, $newline, $start) = ($1, $2, $-[1]);
+                my $cutoff = line_cutoff($line);
+                if (@comments) {
+                    my $previous = line_cutoff(substr($source, $start, length($line)));
+                    # Masking a block must not let line-comment heuristics
+                    # hide forbidden code or newly credit a required token.
+                    $cutoff = $previous if $expectation eq "absent" ? $previous > $cutoff : $previous < $cutoff;
+                }
+                print substr($line, 0, $cutoff), $newline;
+            }
+        }'
     if [[ -d $target ]]; then
-        find "$target" -name '*.swift' -exec sed -E "$expression" {} +
+        find "$target" -name '*.swift' -exec /usr/bin/perl -e "$scanner" -- "$expectation" {} +
     elif [[ -f $target ]]; then
-        sed -E "$expression" "$target"
+        /usr/bin/perl -e "$scanner" -- "$expectation" "$target"
     else
         return 1
     fi

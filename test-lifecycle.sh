@@ -923,27 +923,15 @@ SH
 #!/bin/bash
 [[ "$1" == build || "$1" == test ]]
 SH
-    cat > "$work/bin/sed" <<'SH'
-#!/bin/bash
-if [[ ${FAIL_SWIFT_READ:-} == 1 ]]; then
-    for input do
-        if [[ $input == */ScannerFixture.swift ]]; then
-            echo 'fixture: Swift source read failed' >&2
-            exit 3
-        fi
-    done
-fi
-exec /usr/bin/sed "$@"
-SH
-    chmod +x "$work/bin/"{swift,sed}
+    chmod +x "$work/bin/swift"
     export PATH="$work/bin:$PATH"
     fixture="$work/Sources/DoorayBoardCore/ScannerFixture.swift"
     printf '%s\n' 'let url = "https://example.com" // Date() is forbidden in this module.' > "$fixture"
-    "$work/test.sh" > "$work/clean.log" 2>&1 || { cat "$work/clean.log" >&2; exit 1; }
+    /bin/bash "$work/test.sh" > "$work/clean.log" 2>&1 || { cat "$work/clean.log" >&2; exit 1; }
 
     expect_static_rejection() {
         local diagnostic=$1 status=0
-        "$work/test.sh" > "$work/rejected.log" 2>&1 || status=$?
+        /bin/bash "$work/test.sh" > "$work/rejected.log" 2>&1 || status=$?
         if [[ $status != 1 ]] || ! grep -Fq "$diagnostic" "$work/rejected.log"; then
             printf 'Expected exit 1 and %s; got exit %s\n' "$diagnostic" "$status" >&2
             cat "$work/rejected.log" >&2
@@ -957,21 +945,37 @@ SH
     printf '%s\n' 'let url = "https://example.com \(Date())"' > "$fixture"
     expect_static_rejection 'DoorayBoardCore purity invariant violated' || failed=1
 
-    printf '%s\n' '// Readable Swift source' > "$fixture"
-    status=0
-    FAIL_SWIFT_READ=1 "$work/test.sh" > "$work/unreadable.log" 2>&1 || status=$?
-    if ! grep -Fq 'fixture: Swift source read failed' "$work/unreadable.log"; then
-        printf 'Swift source read failure fixture did not run.\n' >&2
-        cat "$work/unreadable.log" >&2
-        exit 1
-    fi
-    if [[ "$status" != 1 ]] || ! grep -Fq 'Could not scan Swift source' "$work/unreadable.log"; then
-        printf 'Swift source read failure: expected checker rejection, got exit %s\n' "$status" >&2
-        cat "$work/unreadable.log" >&2
+    rm "$fixture"
+    ln -s "$work/missing.swift" "$fixture"
+    expect_static_rejection 'Could not scan Swift source' || failed=1
+    rm "$fixture"
+    cat > "$fixture" <<'SWIFT'
+/* Date() */
+let value = /* outside
+    /* nested */ Date()
+    // Date() */ 0
+SWIFT
+    if ! /bin/bash "$work/test.sh" > "$work/block-comment.log" 2>&1; then
+        echo 'Block comments that mention forbidden constructs must not violate Core purity.' >&2
+        cat "$work/block-comment.log" >&2
         failed=1
     fi
+
+    printf '%s\n' 'let value = /* outer /* inner */ still outer */ Date()' > "$fixture"
+    expect_static_rejection 'DoorayBoardCore purity invariant violated' || failed=1
+
+    printf '%s\n' 'let value = #"\#(/* comment */ Date())"#' > "$fixture"
+    expect_static_rejection 'DoorayBoardCore purity invariant violated' || failed=1
+
+    printf '%s\n' 'let opening = /* comment */ "/*"; let value = Date(); let closing = "*/"' > "$fixture"
+    expect_static_rejection 'DoorayBoardCore purity invariant violated' || failed=1
+
+    printf '%s\n' '// Readable Swift source' > "$fixture"
+    printf '%s\n' '/* sharingType must be set by the panel. */' > "$work/Sources/DoorayBoardUI/QuickControlPanel.swift"
+    expect_static_rejection 'QuickControlPanel.swift must enforce window sharingType' || failed=1
+
     [[ $failed == 0 ]] || exit 1
-    printf 'Static scanner: 4 cases passed.\n'
+    printf 'Static scanner: 9 cases passed.\n'
 )
 
 # Exercise the actual publish verification shell and both onboarding surfaces.
