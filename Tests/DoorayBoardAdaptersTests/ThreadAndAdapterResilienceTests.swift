@@ -120,8 +120,8 @@ struct ThreadAndAdapterResilienceTests {
         }
     }
 
-    @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
-    func vipParentConfirmationAdmitsOSReplyWithoutServerMatch(mode: DisplayMode) throws {
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [false, true])
+    func vipParentConfirmationRespectsReadWithoutServerMatch(mode: DisplayMode, alreadyRead: Bool) throws {
         let stream = Events()
         let h = WatcherHarness(stream: stream)
         defer { h.watcher.stop() }
@@ -135,11 +135,16 @@ struct ThreadAndAdapterResilienceTests {
         let confirmations = LockedArray<ThreadIdentity>()
         let matches = LockedArray<UUID>()
         let shownBanners = LockedArray<UUID>()
+        let confirmedVisibleCounts = LockedArray<Int>()
         h.watcher.onThreadsConfirmed = { threads, host in
             for thread in threads { confirmations.append(thread) }
             for case .showBanner(let item) in engine.confirmThreads(threads, tenantHost: host) {
                 shownBanners.append(item.id)
             }
+            confirmedVisibleCounts.append(engine.visibleCount)
+        }
+        h.watcher.onThreadRead = { id, seq, titles, cutoff, host in
+            engine.markThreadRead(channelId: id, through: seq, knownTitles: titles, unsequencedThrough: cutoff, tenantHost: host)
         }
         h.watcher.onDeliveryMatched = { reply, id in
             matches.append(id)
@@ -166,12 +171,20 @@ struct ThreadAndAdapterResilienceTests {
         try #require(engine.visibleCount == 0 && engine.snapshot.recentNotifications.isEmpty)
 
         // A verified detail can identify the parent without returning any reply to match.
-        h.fetcher.setThreadSnapshot(threadWatcherSnapshot("9101", seq: 0, readSeq: 0, at: now, topic: "운영"))
+        let readSeq: Int64 = alreadyRead ? 1 : 0
+        h.fetcher.setThreadSnapshot(threadWatcherSnapshot("9101", seq: readSeq, readSeq: readSeq, at: now, topic: "운영"))
         stream.send(.changed(channelId: "9101"))
         h.watcher.flushForTesting()
         let identity = ThreadIdentity(channelId: "9101", parentRoom: "개발팀", topic: "운영")
         try #require(confirmations.elements == [identity])
         try #require(matches.elements.isEmpty && emitted.elements.isEmpty)
+        if alreadyRead {
+            #expect(confirmedVisibleCounts.elements == [0])
+            #expect(shownBanners.elements.isEmpty)
+            #expect(engine.snapshot.recentNotifications.isEmpty)
+            #expect(engine.visibleCount == 0)
+            return
+        }
         #expect(engine.visibleCount == 1)
         #expect(engine.snapshot.recentNotifications.map(\.id) == [os.id])
         #expect(engine.snapshot.recentNotifications.first?.thread == identity)

@@ -1025,7 +1025,6 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         }
 
         pruneThreadsLocked(now: now, keepActiveId: activeChannel)
-        emitThreadsConfirmed(confirmed)
         for event in readEvents {
             logger?.log("thread-watcher", "read", fields: [
                 "threadId": .id(event.id), "readSeq": .number(event.seq), "source": "detail",
@@ -1038,6 +1037,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 emitThreadReadThrough(channelId: event.id, through: event.seq)
             }
         }
+        // Apply the detail's receipts before its identity can admit a pending VIP reply.
+        emitThreadsConfirmed(confirmed)
 
         if baseline {
             feedBaselined = true

@@ -1393,7 +1393,7 @@ struct BoardEngineTests {
         #expect(engine.snapshot.recentNotifications.first?.attachment == revision)
     }
 
-    @Test(arguments: ["notVIP", "hidden", "read", "dismissed"])
+    @Test(arguments: ["notVIP", "hidden", "read", "threadRead", "roomRead", "allRead", "dismissed"])
     func lateVIPCorrelationDoesNotResurrectSuppressedReplies(reason: String) {
         let parent = "개발팀"
         let thread = ThreadIdentity(channelId: "9101", parentRoom: parent, topic: "운영")
@@ -1418,11 +1418,42 @@ struct BoardEngineTests {
         } else {
             #expect(presented(initial).isEmpty)
         }
-        if reason == "read" { h.engine.markThreadRead(channelId: thread.channelId, through: 1) }
+        switch reason {
+        case "read": h.engine.markThreadRead(channelId: thread.channelId, through: 1)
+        case "threadRead": h.engine.markThreadRead(channelId: thread.channelId, through: 1, unsequencedThrough: os.deliveredDate)
+        case "roomRead": h.engine.markChannelRead(channelId: thread.channelId, knownTitles: [os.title], before: os.deliveredDate)
+        case "allRead": h.engine.markAllRead(before: os.deliveredDate)
+        default: break
+        }
 
         let effects = h.engine.confirmThreads([thread]) + h.engine.correlateReply(reply, with: os.id)
         #expect(presented(effects).isEmpty)
         #expect(h.engine.visibleCount == 0)
+        if reason != "dismissed" {
+            #expect(h.engine.snapshot.recentNotifications.isEmpty)
+        }
+    }
+
+    @Test func lateVIPCorrelationAdmitsReplyBeyondPartialRead() {
+        let thread = ThreadIdentity(channelId: "9101", parentRoom: "개발팀", topic: "운영")
+        let h = makeHarness(settings: SettingsSnapshot(
+            displayMode: .banner, filterMode: .dmAndMentionOnly, vipChannelTitles: [thread.parentRoom]
+        ))
+        let os = makeNotif(recId: 1, title: "개발팀 | 운영", body: "김개발: 배포 결과를 공유합니다.",
+                           deliveredDate: h.clock.now(), channelId: thread.channelId)
+        #expect(presented(h.engine.show(os)).isEmpty)
+        h.engine.markThreadRead(channelId: thread.channelId, through: 1)
+        #expect(presented(h.engine.confirmThreads([thread])).isEmpty)
+        #expect(h.engine.snapshot.recentNotifications.isEmpty)
+
+        let reply = NotificationClassifier.makeNotification(
+            recId: 0, title: os.title, subtitle: nil, body: "배포 결과를 공유합니다.",
+            deliveredDate: os.deliveredDate, isTest: false, channelId: thread.channelId,
+            rule: MentionRule(), explicitSender: "김개발", inferSenderFromBody: false, thread: thread, channelSeq: 2
+        )
+        #expect(presented(h.engine.correlateReply(reply, with: os.id)) == [os.id])
+        #expect(h.engine.snapshot.recentNotifications.map(\.channelSeq) == [2])
+        #expect(h.engine.visibleCount == 1)
     }
 
     @Test(arguments: ["스티커를 전송했습니다.", "이테스트: 이미지를 전송했습니다.", "사진을 보냈습니다."])

@@ -179,18 +179,28 @@ extension BoardEngine {
             guard update(&pausedArrivals[i]) else { continue }
             if muted(pausedArrivals[i]) { pausedArrivals.remove(at: i) }
         }
-        for (id, var pending) in pendingFilteredForEnrichment {
-            let wasUnmapped = pending.item.channelId == nil
+        var newlyVIP: [DoorayNotification] = []
+        for id in pendingFilteredOrder {
+            guard var pending = pendingFilteredForEnrichment[id] else { continue }
+            let previous = pending.item
             guard update(&pending.item) else { continue }
             let item = pending.item
-            if muted(item) || isNotificationMutedByKeywordLocked(
-                item, settings: settings, isVIP: settings.isVIPChannel(title: item.title, thread: item.thread)
-            ) {
+            let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
+            if muted(item) || isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP) {
                 removePendingEnrichmentLocked(id)
+            } else if item.recId > 0, let thread = item.thread, thread != previous.thread, isVIP,
+                      !settings.filterMode.allows(previous.priority),
+                      !settings.isVIPChannel(title: previous.title, thread: previous.thread),
+                      item.channelSeq != nil || threadReadThrough[TenantChannelKey(
+                          tenantHost: item.tenantHost, channelId: thread.channelId
+                      )] == nil {
+                // With a read cursor, an unsequenced reply must wait for correlation to establish whether it is unread.
+                removePendingEnrichmentLocked(id)
+                newlyVIP.append(item)
             } else {
                 if item.channelId == nil {
                     pending.awaitingAttachment = false
-                } else if wasUnmapped, canQueueForMentionPromotionLocked(item, settings: settings) {
+                } else if previous.channelId == nil, canQueueForMentionPromotionLocked(item, settings: settings) {
                     pending.awaitingAttachment = true
                     backfilled.append(item)
                 }
@@ -216,6 +226,7 @@ extension BoardEngine {
                 effects.append(.requestAttachmentEnrichment(notification: item, channelId: mapping.id))
             }
         }
+        effects += showBatchLocked(newlyVIP, bypassFilter: false, origin: .enrichment)
         return (backfilled, effects)
     }
 
