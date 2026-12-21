@@ -7,6 +7,7 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
     private let lock = NSLock()
     private var cachedDomain: String?
     private var cachedConfigStat: StatSnapshot?
+    private var lastResolvedTenantId: String?
 
     public init(
         configPath: String = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.doorayConfigRelativePath)
@@ -42,29 +43,32 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
     }
 
     public func resolveDomain() -> String? {
-        let stat = StatSnapshot.capture(path: configPath)
-        lock.lock()
-        if stat.exists, cachedConfigStat == stat {
-            defer { lock.unlock() }
-            return cachedDomain
-        }
-        lock.unlock()
-
-        guard stat.exists,
-              let data = try? Data(contentsOf: URL(fileURLWithPath: configPath)),
-              let config = Self.tenantConfig(data) else {
-            lock.lock()
-            let fallback = cachedDomain
-            lock.unlock()
-            return fallback
-        }
-
-        let resolved = Self.domain(in: config)
         lock.lock()
         defer { lock.unlock() }
-        guard config.domains.isEmpty || resolved != nil else { return cachedDomain }
+
+        let stat = StatSnapshot.capture(path: configPath)
+        if stat.exists, cachedConfigStat == stat {
+            return cachedDomain
+        }
+        guard stat.exists,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: configPath)),
+              let config = Self.tenantConfig(data) else { return cachedDomain }
+
+        let switchedTenant: Bool
+        if let current = config.currentId, let previous = lastResolvedTenantId {
+            switchedTenant = current != previous
+        } else {
+            switchedTenant = false
+        }
+
+        let resolved = Self.domain(in: config, requireCurrentTenant: switchedTenant)
+        guard switchedTenant || config.domains.isEmpty || resolved != nil else { return cachedDomain }
         cachedDomain = resolved
         cachedConfigStat = stat
+        // Keep detecting the switch while the selected tenant's entry is incomplete.
+        if resolved != nil, let current = config.currentId {
+            lastResolvedTenantId = current
+        }
         return resolved
     }
 
@@ -73,7 +77,7 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
     }
 
     public static func parseDomain(fromConfigData data: Data) -> String? {
-        tenantConfig(data).flatMap(domain)
+        tenantConfig(data).flatMap { domain(in: $0, requireCurrentTenant: false) }
     }
 
     private typealias TenantConfig = (currentId: String?, domains: [[String: Any]])
@@ -81,15 +85,17 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
     private static func tenantConfig(_ data: Data) -> TenantConfig? {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let domains = obj["tenantDomains"] as? [[String: Any]] else { return nil }
-        return ((obj["currentTenantId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), domains)
+        let currentId = (obj["currentTenantId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (currentId?.isEmpty == false ? currentId : nil, domains)
     }
 
-    private static func domain(in config: TenantConfig) -> String? {
+    private static func domain(in config: TenantConfig, requireCurrentTenant: Bool) -> String? {
         let (currentId, domains) = config
         let preferredEntry: [String: Any]?
-        if let currentId, !currentId.isEmpty,
-           let matched = domains.first(where: { ($0["id"] as? String) == currentId }) {
+        if let currentId, let matched = domains.first(where: { ($0["id"] as? String) == currentId }) {
             preferredEntry = matched
+        } else if requireCurrentTenant {
+            return nil
         } else if let def = domains.first(where: { ($0["default"] as? Bool) == true }) {
             preferredEntry = def
         } else {

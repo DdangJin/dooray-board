@@ -112,6 +112,46 @@ struct DeepLinkAndFocusTests {
         }
     }
 
+    @Test("An explicit tenant switch disables the previous host until the selected tenant has a valid domain", arguments: [
+        #"{"id":"t2"},"#,
+        #"{"id":"t2","domain":"invalid"},"#,
+        ""
+    ])
+    func unresolvedTenantSwitchInvalidatesCachedHost(selectedTenant: String) throws {
+        try withTempDirectory { dir in
+            let config = dir.appendingPathComponent("config.json")
+            let previousTenant = #"{"id":"t1","default":true,"domain":"alpha.dooray.com"}"#
+            func replaceConfig(_ json: String) throws {
+                try json.write(to: config, atomically: true, encoding: .utf8)
+            }
+
+            try replaceConfig(#"{"currentTenantId":"t1","tenantDomains":[\#(previousTenant)]}"#)
+            let resolver = DoorayDeepLinkResolver(configPath: config.path)
+            #expect(resolver.apiHost == "alpha.dooray.com")
+
+            try replaceConfig(#"{"currentTenantId":" t1 ","tenantDomains":[{"id":"t1","domain":"invalid"}]}"#)
+            #expect(resolver.apiHost == "alpha.dooray.com")
+            try replaceConfig(#"{"currentTenantId":" ","tenantDomains":[{"id":"t1","domain":"invalid"}]}"#)
+            #expect(resolver.apiHost == "alpha.dooray.com")
+            try replaceConfig("{bad")
+            #expect(resolver.apiHost == "alpha.dooray.com")
+
+            let switched = #"{"currentTenantId":"t2","tenantDomains":[\#(selectedTenant)\#(previousTenant)]}"#
+            try replaceConfig(switched)
+            #expect(resolver.apiHost == nil)
+            #expect(resolver.buildChannelURL(channelId: "55501", memberId: "998877") == nil)
+
+            try replaceConfig("{bad")
+            #expect(resolver.apiHost == nil)
+            try replaceConfig(switched)
+            #expect(resolver.apiHost == nil)
+
+            try replaceConfig(#"{"currentTenantId":"t2","tenantDomains":[\#(previousTenant),{"id":"t2","domain":"beta.dooray.com"}]}"#)
+            #expect(resolver.apiHost == "beta.dooray.com")
+            #expect(resolver.buildChannelURL(channelId: "55501", memberId: "998877")?.host == "beta.dooray.com")
+        }
+    }
+
     @Test("FocusModeWatcher.parseAssertionsData parses active, expired, indefinite, and malformed JSON")
     func focusAssertionsParser() throws {
         // PARITY_MATRIX §1.5 L256-273 (3 assertions + extra edge cases)
