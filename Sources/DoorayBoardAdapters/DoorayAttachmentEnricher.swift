@@ -829,7 +829,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     public var observedAccountGeneration: UInt64 { tenantLock.withLock { accountGeneration } }
 
     // Last confirmed profile for log ownership; does not observe or read credentials.
-    package func observedAccountDiscriminator(forHost host: String) -> String? {
+    public func observedAccountDiscriminator(forHost host: String) -> String? {
         tenantLock.withLock {
             guard let member = authenticatedMember, member.owner.host == host else { return nil }
             return member.discriminator
