@@ -3171,7 +3171,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertFalse(hasMuteRow(otherTitle, in: page))
     }
 
-    func testThreadReplyWatcherWiringForwardsEventsAndIngestsReplies() {
+    func testThreadReplyWatcherWiringForwardsEventsAndIngestsReplies() async {
         let h = makeHarness(initialSettings: SettingsSnapshot(
             displayMode: .dedicatedBoard,
             targetDisplayName: "Offscreen Display",
@@ -3273,14 +3273,16 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
         let watcher = h.threadReplyWatcher
         let drain = expectation(description: "thread confirmation, reads, and replies arrive on main in order")
-        DispatchQueue.global().async {
+        // Offscreen AppKit animations can occupy the global worker pool across test cases.
+        Thread.detachNewThread {
             watcher.onThreadsConfirmed?([thread])
             watcher.onNotifications?([reply5])
             watcher.onThreadReadThrough?(thread.channelId, 5)
             watcher.onNotifications?([reply6])
             DispatchQueue.main.async { drain.fulfill() }
         }
-        wait(for: [drain], timeout: 1.0)
+        let result = await XCTWaiter.fulfillment(of: [drain], timeout: 1.0)
+        XCTAssertEqual(result, .completed)
 
         XCTAssertEqual(confirmedBeforeFirstReply, true)
         XCTAssertEqual(partialReadBeforeNewReply, true)
