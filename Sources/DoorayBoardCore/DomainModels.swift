@@ -1033,9 +1033,11 @@ public enum ScreenMatcher {
         in displays: [DisplayDescriptor]
     ) -> DisplayDescriptor? {
         if let preferredDisplayId {
-            // Neither a reused ID nor another display with the saved name confirms a saved selection.
+            // A saved ID must still have the same name, allowing macOS duplicate-display numbering.
             guard let preferred = displays.first(where: { $0.displayId == preferredDisplayId }),
-                  preferred.name.hasPrefix(targetName) || targetName.hasPrefix(preferred.name) else { return nil }
+                  preferred.name == targetName
+                    || hasDuplicateNumber(preferred.name, base: targetName)
+                    || hasDuplicateNumber(targetName, base: preferred.name) else { return nil }
             return preferred
         }
         if let exact = displays.first(where: { $0.name == targetName }) {
@@ -1045,6 +1047,11 @@ public enum ScreenMatcher {
             return partial
         }
         return nil
+    }
+
+    private static func hasDuplicateNumber(_ name: String, base: String) -> Bool {
+        guard !base.isEmpty, name.hasPrefix(base) else { return false }
+        return name.dropFirst(base.count).wholeMatch(of: #/ \([1-9][0-9]*\)/#) != nil
     }
 }
 

@@ -384,6 +384,14 @@ final class IntegrationWiringTests: XCTestCase {
         try assertDisplayOwnership(mode: .banner, conflictingName: "Studio")
     }
 
+    func testBoardClosesWhenReusedDisplayIDHasOnlyNamePrefixInCommon() throws {
+        try assertDisplayOwnership(mode: .dedicatedBoard, conflictingName: "External Pro")
+    }
+
+    func testBannerHidesWhenReusedDisplayIDHasOnlyNamePrefixInCommon() throws {
+        try assertDisplayOwnership(mode: .banner, conflictingName: "External Pro")
+    }
+
     private func assertDisplayOwnership(mode: DisplayMode, conflictingName: String? = nil) throws {
         let now = Date(timeIntervalSince1970: 1_796_173_200)
         let primaryFrame = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)

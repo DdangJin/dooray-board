@@ -319,6 +319,21 @@ struct CoreBaselineTests {
         #expect(ScreenMatcher.resolveTargetDisplay(named: "External", preferredDisplayId: 20, in: displays) == nil)
     }
 
+    @Test(arguments: [
+        ("External Pro", "External", false),
+        ("External", "External (Studio)", false),
+        ("External", "External (1) Pro", false),
+        ("External", "", false),
+        ("External (12)", "External", true),
+    ])
+    func screenMatcherRequiresExactNameOrNumberedSuffix(saved: String, current: String, matches: Bool) {
+        let rect = DisplayRect(x: 0, y: 0, width: 1920, height: 1080)
+        let candidate = DisplayDescriptor(displayId: 20, name: current, frame: rect, visibleFrame: rect, isPrimary: false)
+
+        #expect(ScreenMatcher.resolveTargetDisplay(named: saved, preferredDisplayId: 20, in: [candidate])
+                == (matches ? candidate : nil))
+    }
+
     @Test("SettingsSnapshot pause state and quiet overrides advance deterministically with FakeClock")
     func deterministicPauseAndQuietHours() throws {
         let cal = FakeCalendar().calendar
