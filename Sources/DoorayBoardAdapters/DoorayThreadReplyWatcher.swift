@@ -1314,29 +1314,20 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         guard let thread = feedThreads[entry.channelId] else { return "untracked" }
         guard !entry.displayText.isEmpty || entry.attachment != nil else { return "empty" }
         if let viewer = thread.viewerId, let currentViewerId, viewer != currentViewerId { return "accountChanged" }
-        if let me = thread.viewerId ?? currentViewerId ?? memberIdProvider(), !me.isEmpty {
+        if let me = viewerId(for: thread) {
             if entry.senderId == me { return "self" }
             if entry.mentionedMemberIds.contains(me) { return nil }
         }
         guard thread.isFollowing, followEpoch == nil || followEpoch == thread.followEpoch else { return "notFollowing" }
-        if entry.isBotMessage, let rule, !Self.botEntryMentionsUser(entry, rule: rule) { return "bot" }
+        if entry.isBotMessage, let rule,
+           !NotificationClassifier.containsMentionKeyword(in: entry.displayText, rule: rule),
+           !NotificationClassifier.attachmentMentionsUser(entry.attachment, rule: rule) { return "bot" }
         return nil
     }
 
-    private static func botEntryMentionsUser(_ entry: DoorayChannelLogEntry, rule: MentionRule) -> Bool {
-        let attachmentSearchText = [
-            entry.attachment?.title ?? "",
-            entry.attachment?.text ?? "",
-            entry.attachment?.extraSearchableText ?? "",
-        ].joined(separator: "\n")
-        let senderPrefix = (entry.senderName?.isEmpty == false) ? "\(entry.senderName!): " : ""
-        let previewBody = entry.displayText.isEmpty
-            ? (entry.attachment?.title ?? "")
-            : "\(senderPrefix)\(entry.displayText)"
-        let combinedMentionText = attachmentSearchText.isEmpty
-            ? previewBody
-            : "\(previewBody)\n\(attachmentSearchText)"
-        return NotificationClassifier.containsMentionKeyword(in: combinedMentionText, rule: rule)
+    private func viewerId(for thread: TrackedFeedThread) -> String? {
+        guard let id = thread.viewerId ?? currentViewerId ?? memberIdProvider(), !id.isEmpty else { return nil }
+        return id
     }
 
     private static func title(for identity: ThreadIdentity) -> String {
@@ -1349,14 +1340,15 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         mentionRule: MentionRule,
         resolvedSender: String? = nil
     ) -> DoorayNotification? {
-        guard let identity = feedThreads[entry.channelId]?.identity else { return nil }
+        guard let thread = feedThreads[entry.channelId] else { return nil }
+        let identity = thread.identity
         let sender = Self.nonempty(entry.senderName) ?? resolvedSender ?? entry.senderId.flatMap { nameMap[$0] }
         let body = entry.displayText
         var notification = NotificationClassifier.makeNotification(
             recId: 0,
             title: Self.title(for: identity),
             subtitle: nil,
-            body: body.isEmpty ? (entry.attachment?.title ?? "") : body,
+            body: body,
             deliveredDate: entry.sentAt,
             isTest: false,
             channelId: entry.channelId,
@@ -1369,6 +1361,10 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             channelSeq: entry.seq,
             originalBody: entry.rawText
         )
+        if let viewerId = viewerId(for: thread), entry.mentionedMemberIds.contains(viewerId) {
+            notification.hasDirectMemberMention = true
+            notification.priority = .mention
+        }
         notification.isCaptionedPhoto = entry.isImageFile && body == entry.text
         return notification
     }

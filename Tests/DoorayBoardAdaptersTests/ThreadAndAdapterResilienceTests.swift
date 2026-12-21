@@ -678,6 +678,139 @@ struct ThreadAndAdapterResilienceTests {
         #expect(!decisions.contains { $0.contains("동명이인") || $0.contains("발신자") || $0.contains("memberId") })
     }
 
+    @Test(arguments: [FilterMode.dmAndMentionOnly, .priorityAll], [false, true])
+    func directMemberMentionReachesBoard(filter: FilterMode, keyword: Bool) throws {
+        let settings = MemSettings(SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: filter,
+                                                    mentionKeywords: keyword ? ["@담당"] : []))
+        let h = WatcherHarness(settings: settings)
+        defer { h.watcher.stop() }
+        let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: settings, scheduler: h.scheduler)
+        func snapshot(_ seq: Int64, entries: [DoorayChannelLogEntry] = []) {
+            h.fetcher.setThreadSnapshot(threadWatcherSnapshot("9101", seq: seq, readSeq: 0, at: h.clock.now(),
+                                                             entries: entries, following: false, viewerId: "42"))
+        }
+        snapshot(1)
+        h.start()
+        func reply(_ seq: Int64, members: Set<String>, sender: String = "12") -> DoorayChannelLogEntry {
+            DoorayChannelLogEntry(id: "m\(seq)", channelId: "9101", seq: seq, type: 0, senderId: sender,
+                                  senderName: "Sender", sentAt: h.clock.now(), text: "@담당 검토",
+                                  isBotMessage: false, attachment: nil, mentionedMemberIds: members)
+        }
+        snapshot(5, entries: [reply(2, members: []), reply(3, members: ["420"]),
+                              reply(4, members: ["42"]), reply(5, members: ["42"], sender: "42")])
+        h.poll()
+        try #require(h.emitted.elements.compactMap(\.channelSeq) == [4])
+        #expect(h.emitted.elements.map(\.priority) == [.mention])
+        board.showBatch(h.emitted.elements)
+        let rows = board.snapshot.cards.flatMap(\.messages)
+        #expect(rows.compactMap(\.channelSeq) == [4])
+        #expect(rows.map(\.priority) == [.mention])
+
+        let direct = try #require(h.emitted.elements.first)
+        let correlatedBoard = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: settings, scheduler: h.scheduler)
+        let os = NotificationClassifier.makeNotification(
+            recId: 47, title: direct.title, subtitle: nil, body: "Sender: \(direct.cleanBody)",
+            deliveredDate: direct.deliveredDate, isTest: false, channelId: direct.channelId, rule: settings.load().mentionRule
+        )
+        correlatedBoard.show(os)
+        _ = correlatedBoard.correlateReply(direct, with: os.id)
+        #expect(correlatedBoard.snapshot.cards.flatMap(\.messages).map(\.id) == [os.id])
+        #expect(correlatedBoard.snapshot.cards.flatMap(\.messages).map(\.priority) == [.mention])
+
+        settings.update { $0.mentionKeywords = [] }
+        board.reclassifyAll()
+        correlatedBoard.reclassifyAll()
+        #expect(board.snapshot.cards.flatMap(\.messages).map(\.priority) == [.mention])
+        #expect(correlatedBoard.snapshot.cards.flatMap(\.messages).map(\.priority) == [.mention])
+
+        correlatedBoard.markThreadRead(channelId: "9101", through: 4)
+        #expect(correlatedBoard.snapshot.cards.isEmpty)
+        correlatedBoard.replayNotification(id: os.id, fallbackCandidates: [direct])
+        #expect(correlatedBoard.snapshot.cards.flatMap(\.messages).map(\.id) == [os.id])
+        #expect(correlatedBoard.snapshot.cards.flatMap(\.messages).map(\.priority) == [.mention])
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [DisplayMode.dedicatedBoard, .banner], [false, true])
+    func delayedAttachmentRevisionClearsAttachmentOnlyMention(mode: DisplayMode, bodyMentions: Bool) async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = "attachment-revision-\(UUID().uuidString.lowercased()).example.invalid"
+            let db = dir.appendingPathComponent("Cookies").path
+            Self.makeValidCookiesSQLite(at: db, host: host, cookieValue: "synthetic")
+            let rule = MentionRule(keywords: ["@담당"])
+            let settings = MemSettings(SettingsSnapshot(displayMode: mode, filterMode: .dmAndMentionOnly,
+                                                        mentionKeywords: rule.keywords))
+            let h = WatcherHarness(settings: settings)
+            let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: settings, scheduler: h.scheduler)
+            let session = Self.makeMockSession()
+            defer { h.watcher.stop(); session.invalidateAndCancel(); StubURLProtocol.unregister(host: host) }
+
+            let channel = "9101"
+            let title = "개발팀 | 첫 댓글"
+            let body = bodyMentions ? "Review the chart @담당" : "Review the chart"
+            let sent = h.clock.now()
+            let response = try JSONSerialization.data(withJSONObject: ["result": ["content": ["logs": [[
+                "id": "900", "seq": 2, "channelId": channel, "text": body, "senderName": "Grafana",
+                "sentAt": Int64(sent.timeIntervalSince1970 * 1000),
+                "attachments": [["title": "Review", "text": "Check"]]
+            ]]]]])
+            StubURLProtocol.register(host: host) { request in
+                (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, response)
+            }
+            let enricher = DoorayAttachmentEnricher(cookieDBPath: db, deepLinkResolver: StubResolver(apiHost: host),
+                                                   session: session, clock: h.clock, scheduler: h.scheduler, callbackQueue: nil)
+            let os = NotificationClassifier.makeNotification(
+                recId: 47, title: title, subtitle: nil, body: "Grafana: \(body)", deliveredDate: sent,
+                isTest: false, channelId: channel, rule: rule
+            )
+            try #require(os.mediaKind == nil)
+            let matchedReplies = LockedArray<DoorayNotification>()
+            h.watcher.onDeliveryMatched = { reply, id in
+                matchedReplies.append(reply)
+                _ = board.correlateReply(reply, with: id)
+            }
+            h.setFeed(1, read: 1)
+            h.start()
+            h.watcher.recordOSNotificationDelivered(os)
+            let request = try #require(board.show(os).compactMap { effect -> (DoorayNotification, String)? in
+                guard case let .requestAttachmentEnrichment(notification, channel) = effect else { return nil }
+                return (notification, channel)
+            }.first)
+            let (responses, replyToRequest) = AsyncStream<(UUID, NotificationAttachment?)>.makeStream()
+            enricher.enrich(notification: request.0, channelId: request.1) { id, attachment in
+                replyToRequest.yield((id, attachment))
+                replyToRequest.finish()
+            }
+
+            let earlier = NotificationAttachment(title: "Review", text: "@담당 Check", titleLink: nil, colorHex: nil)
+            h.setFeed(2, read: 1, entries: [DoorayChannelLogEntry(
+                id: "900", channelId: channel, seq: 2, type: 2, senderId: nil, senderName: "Grafana",
+                sentAt: sent, text: body, isBotMessage: true, attachment: earlier
+            )])
+            h.poll()
+            func visible() -> [DoorayNotification] {
+                mode == .banner ? board.bannerNotifications : board.snapshot.cards.flatMap(\.messages)
+            }
+            let before = try #require(visible().first)
+            try #require(before.id == os.id && before.channelSeq == 2 && before.priority == .mention && before.attachment == earlier)
+            var iterator = responses.makeAsyncIterator()
+            let completion = try #require(await iterator.next())
+            let revision = try #require(completion.1)
+            try #require(revision.title == "Review" && revision.text == "Check")
+            try #require(board.applyAttachment(notificationId: completion.0, channelId: request.1, attachment: revision).applied)
+            try #require(board.snapshot.recentNotifications.first?.attachment == revision)
+            let expectedPriority: PriorityTier = bodyMentions ? .mention : .bot
+            #expect(board.snapshot.recentNotifications.first?.priority == expectedPriority)
+            #expect(visible().map(\.id) == (bodyMentions ? [os.id] : []))
+
+            board.markThreadRead(channelId: channel, through: 2)
+            #expect(visible().isEmpty)
+            board.replayNotification(id: os.id, fallbackCandidates: matchedReplies.elements)
+            #expect(visible().map(\.id) == [os.id])
+            #expect(visible().first?.attachment == revision)
+            #expect(visible().first?.priority == expectedPriority)
+        }
+    }
+
     @Test("An unfollow while resolving a name or a missing page suppresses both late deliveries")
     func unfollowDuringLookup() {
         let stream = Events()

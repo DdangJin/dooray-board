@@ -234,13 +234,12 @@ extension BoardEngine {
 
         let settings = settingsStore.load()
         let now = clock.now()
-        let combined = [attachment.title ?? "", attachment.text ?? "", attachment.extraSearchableText ?? ""].joined(separator: "\n")
-        let mentionsUser = NotificationClassifier.containsMentionKeyword(in: combined, rule: settings.mentionRule)
+        let rule = settings.mentionRule
 
         @discardableResult
         func updateStoredCopy(_ messages: inout [DoorayNotification]) -> Bool {
             guard let index = messages.firstIndex(where: matchesRequest) else { return false }
-            _ = attachAndPromoteLocked(&messages[index], attachment: attachment, mentionsUser: mentionsUser)
+            _ = attachAndReclassifyLocked(&messages[index], attachment: attachment, rule: rule)
             return true
         }
         for index in _snapshot.dismissedHistory.indices {
@@ -259,7 +258,7 @@ extension BoardEngine {
         var digestChanged = false
         if let index = matchedPausedArrival {
             let wasImportant = pausedArrivals[index].priority.isHighPriority
-            _ = attachAndPromoteLocked(&pausedArrivals[index], attachment: attachment, mentionsUser: mentionsUser)
+            _ = attachAndReclassifyLocked(&pausedArrivals[index], attachment: attachment, rule: rule)
             let updated = pausedArrivals[index]
             let isVIP = settings.isVIPChannel(title: updated.title, thread: updated.thread)
             if shouldRemoveMessageLocked(updated, settings: settings, isVIP: isVIP, category: "app") {
@@ -286,10 +285,10 @@ extension BoardEngine {
                     || _snapshot.cards[cIdx].summaryText != nil || _snapshot.cards[cIdx].summaryActionTag != nil
                     ? _snapshot.cards[cIdx] : nil
                 cacheAttachmentLocked(attachment, for: notificationId)
-                let upgradedToMention = attachAndPromoteLocked(
+                let upgradedToMention = attachAndReclassifyLocked(
                     &_snapshot.cards[cIdx].retainedMessages[mIdx],
                     attachment: attachment,
-                    mentionsUser: mentionsUser
+                    rule: rule
                 )
                 let updatedMsg = _snapshot.cards[cIdx].retainedMessages[mIdx]
                 let cardId = _snapshot.cards[cIdx].id
@@ -356,10 +355,10 @@ extension BoardEngine {
         for sIdx in _snapshot.snoozedCards.indices {
             if let mIdx = _snapshot.snoozedCards[sIdx].card.retainedMessages.firstIndex(where: matchesRequest) {
                 cacheAttachmentLocked(attachment, for: notificationId)
-                let upgradedToMention = attachAndPromoteLocked(
+                let upgradedToMention = attachAndReclassifyLocked(
                     &_snapshot.snoozedCards[sIdx].card.retainedMessages[mIdx],
                     attachment: attachment,
-                    mentionsUser: mentionsUser
+                    rule: rule
                 )
                 let promotedMsg = _snapshot.snoozedCards[sIdx].card.retainedMessages[mIdx]
                 let isTest = promotedMsg.isTest
@@ -410,10 +409,10 @@ extension BoardEngine {
         if let bIdx = bannerNotifications.firstIndex(where: matchesRequest) {
             let beforePriority = bannerNotifications[bIdx].priority
             cacheAttachmentLocked(attachment, for: notificationId)
-            let upgradedToMention = attachAndPromoteLocked(
+            let upgradedToMention = attachAndReclassifyLocked(
                 &bannerNotifications[bIdx],
                 attachment: attachment,
-                mentionsUser: mentionsUser
+                rule: rule
             )
             let updated = bannerNotifications[bIdx]
             var effects: [BoardEffect] = []
@@ -444,7 +443,7 @@ extension BoardEngine {
         if var pending = pendingFilteredForEnrichment[notificationId], pending.awaitingAttachment, matchesRequest(pending.item),
            !readRecentIDs.contains(notificationId), !countedHandledMessageIds.contains(notificationId) {
             cacheAttachmentLocked(attachment, for: notificationId)
-            if attachAndPromoteLocked(&pending.item, attachment: attachment, mentionsUser: mentionsUser) {
+            if attachAndReclassifyLocked(&pending.item, attachment: attachment, rule: rule) {
                 removePendingEnrichmentLocked(notificationId)
                 let item = pending.item
                 var effects = showBatchLocked([item], bypassFilter: false, origin: .enrichment)

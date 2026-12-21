@@ -251,14 +251,15 @@ extension BoardEngine {
             return seq <= through
         }
         func mergeMessage(_ original: DoorayNotification) -> DoorayNotification {
-            var merged = original.mergingDelivery(item)
+            let rule = settings.mentionRule
+            var merged = original.mergingDelivery(item, rule: rule)
             if let previousRoom = room(of: original), previousRoom != room(of: merged) {
                 discardAttachmentLocked(for: original.id)
                 if original.attachment != nil {
                     var withoutOldAttachment = original
                     withoutOldAttachment.attachment = nil
-                    withoutOldAttachment = reclassifyNotification(withoutOldAttachment, rule: settings.mentionRule)
-                    merged = withoutOldAttachment.mergingDelivery(item)
+                    withoutOldAttachment.hasRevisedAttachment = false
+                    merged = withoutOldAttachment.mergingDelivery(item, rule: rule)
                 }
             }
             if (original.channelSeq != merged.channelSeq || room(of: original) != room(of: merged)),
@@ -484,7 +485,7 @@ extension BoardEngine {
         if matched || alreadyRead(item) { return true }
         guard let recent else { return false }
         if matchedID != nil {
-            logDecisionLocked("app", "deliveryHistoryMerged", item: recent.mergingDelivery(item), reason: "explicitCorrelation")
+            logDecisionLocked("app", "deliveryHistoryMerged", item: recent.mergingDelivery(item, rule: settings.mentionRule), reason: "explicitCorrelation")
         }
         // A second source updates a history copy but does not turn it back into
         // an arrival. A user can still replay that history entry explicitly.
@@ -499,7 +500,9 @@ extension BoardEngine {
             copy.attachment = cachedAtt
         }
         if let idx = copy.matchingDeliveryIndex(in: _snapshot.recentNotifications, batch: batch) {
-            _snapshot.recentNotifications[idx] = _snapshot.recentNotifications[idx].mergingDelivery(copy)
+            _snapshot.recentNotifications[idx] = _snapshot.recentNotifications[idx].mergingDelivery(
+                copy, rule: settingsStore.load().mentionRule
+            )
         } else if insertRecentNotificationLocked(copy, beforeEqualDates: true) {
             bannerReplayCursor = 0
         }
@@ -542,7 +545,7 @@ extension BoardEngine {
             if item.attachment == nil { item.attachment = attachmentCache[item.id] }
             item = reclassifyNotification(item, rule: settings.mentionRule)
             if let index = item.matchingDeliveryIndex(in: _snapshot.recentNotifications, batch: fallbackCandidates) {
-                _snapshot.recentNotifications[index] = _snapshot.recentNotifications[index].mergingDelivery(item)
+                _snapshot.recentNotifications[index] = _snapshot.recentNotifications[index].mergingDelivery(item, rule: settings.mentionRule)
             } else {
                 _snapshot.recentNotifications.append(item)
             }
@@ -825,11 +828,7 @@ extension BoardEngine {
                 incoming = folded
                 didCoalesce = true
             } else if let dupIdx = incoming.matchingDeliveryIndex(in: beforeCard.retainedMessages, batch: batch) {
-                incoming = beforeCard.retainedMessages[dupIdx].mergingDelivery(incoming)
-                if let att = incoming.attachment {
-                    let combined = [att.title, att.text, att.extraSearchableText].compactMap { $0 }.joined(separator: "\n")
-                    if NotificationClassifier.containsMentionKeyword(in: combined, rule: rule) { incoming.priority = .mention }
-                }
+                incoming = beforeCard.retainedMessages[dupIdx].mergingDelivery(incoming, rule: rule)
                 _snapshot.cards[existingIdx].retainedMessages[dupIdx] = incoming
             } else if incoming.priority == .bot,
                       let burstIdx = beforeCard.retainedMessages.firstIndex(where: { existing in
@@ -1071,6 +1070,7 @@ extension BoardEngine {
                 ?? msg.matchingDeliveryIndex(in: target.retainedMessages, batch: source.retainedMessages)
             if let existingIdx {
                 var existing = target.retainedMessages[existingIdx]
+                let rule = settingsStore.load().mentionRule
                 if !existing.foldedReceipts.isEmpty || !msg.foldedReceipts.isEmpty {
                     existing.mergeFoldedReceipts(from: msg, limit: maxReceiptsPerCardRow)
                     // Two cards can independently contain different subsets of the same burst.
@@ -1084,9 +1084,9 @@ extension BoardEngine {
                             if index < existingIdx { destination -= 1 }
                         }
                     }
-                    target.retainedMessages[destination] = existing.mergingDelivery(msg)
+                    target.retainedMessages[destination] = existing.mergingDelivery(msg, rule: rule)
                 } else {
-                    target.retainedMessages[existingIdx] = existing.mergingDelivery(msg)
+                    target.retainedMessages[existingIdx] = existing.mergingDelivery(msg, rule: rule)
                 }
             } else {
                 if msg.channelId == nil, let chId = target.channelId, !chId.isEmpty {
@@ -1112,10 +1112,10 @@ extension BoardEngine {
         target.isSummarizing = false
     }
 
-    func attachAndPromoteLocked(
+    func attachAndReclassifyLocked(
         _ notification: inout DoorayNotification,
         attachment: NotificationAttachment,
-        mentionsUser: Bool
+        rule: MentionRule
     ) -> Bool {
         if let preview = attachment.previewData, attachment.title == nil, attachment.text == nil,
            attachment.titleLink == nil, attachment.colorHex == nil, attachment.extraCount == 0,
@@ -1130,18 +1130,24 @@ extension BoardEngine {
             }
             return false
         }
+        let previous = notification.priority
+        let wasAttachmentMention = previous == .mention
+            && NotificationClassifier.attachmentMentionsUser(notification.attachment, rule: rule)
         notification.attachment = attachment
-        if notification.priority != .mention && mentionsUser {
+        notification.hasRevisedAttachment = true
+        // An attachment revision can retract only the evidence it replaces.
+        if wasAttachmentMention {
+            notification = reclassifyNotification(notification, rule: rule)
+        } else if NotificationClassifier.attachmentMentionsUser(attachment, rule: rule) {
             notification.priority = .mention
-            return true
-        }
-        if notification.priority == .dm,
-           notification.sender == nil,
-           NotificationClassifier.isStandaloneWebhookBroadcastCandidate(notification.cleanBody) {
+        } else if previous == .dm, notification.sender == nil, notification.mediaKind == nil,
+                  NotificationClassifier.isStandaloneWebhookBroadcastCandidate(notification.cleanBody) {
             notification.priority = .bot
+        }
+        if previous != .bot, notification.priority == .bot {
             recordChannelTypeObservationLocked(notification)
         }
-        return false
+        return previous != .mention && notification.priority == .mention
     }
 
     func appendHighPrioritySoundIfNeededLocked(
@@ -1284,26 +1290,7 @@ extension BoardEngine {
 
     func reclassifyNotification(_ msg: DoorayNotification, rule: MentionRule) -> DoorayNotification {
         var updated = msg
-        var prio = NotificationClassifier.classify(
-            title: updated.title,
-            rawBody: updated.cleanBody,
-            parsedSender: updated.sender,
-            rule: rule, isThread: updated.isThread
-        )
-        if let att = updated.attachment, prio != .mention {
-            let combined = [att.title ?? "", att.text ?? "", att.extraSearchableText ?? ""].joined(separator: "\n")
-            if NotificationClassifier.containsMentionKeyword(in: combined, rule: rule) {
-                prio = .mention
-            }
-        }
-        // Mention rules can override a learned broadcast, but reapplying the rules
-        // must not turn an already identified standalone broadcast back into a DM or group.
-        if prio != .mention, updated.sender == nil,
-           (msg.priority == .bot || (prio == .dm && updated.attachment != nil)),
-           NotificationClassifier.isStandaloneWebhookBroadcastCandidate(updated.cleanBody) {
-            prio = .bot
-        }
-        updated.priority = prio
+        updated.priority = NotificationClassifier.priority(for: updated, rule: rule)
         return applyLearnedNonDMClassificationLocked(updated)
     }
 

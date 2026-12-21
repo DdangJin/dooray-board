@@ -248,6 +248,10 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     package var channelIdInferredFromTitle = false
     var hasAmbiguousConversationTitle = false
     public var attachment: NotificationAttachment?
+    // A completed text fetch supersedes attachment text in older delivery copies.
+    var hasRevisedAttachment = false
+    // Only the authenticated match is carried across sources; never the member ID.
+    package var hasDirectMemberMention = false
     public var repeatCount: Int
     // A folded row keeps its individual receipts, including the first delivery.
     // Its public ID remains a stable row identifier even after a partial read.
@@ -324,6 +328,7 @@ extension DoorayNotification {
         channelIdInferredFromTitle = false
         thread = nil
         attachment = nil
+        hasRevisedAttachment = false
     }
 
     mutating func foldBotRepeat(_ incoming: Self, receiptLimit: Int) {
@@ -408,7 +413,7 @@ extension DoorayNotification {
         return (channelSeq ?? 0) > (other.channelSeq ?? 0)
     }
 
-    func mergingDelivery(_ other: Self) -> Self {
+    func mergingDelivery(_ other: Self, rule: MentionRule) -> Self {
         var result = self
         if recId == 0 && other.recId > 0 {
             result.recId = other.recId
@@ -426,6 +431,7 @@ extension DoorayNotification {
         }
         result.subtitle = subtitle ?? other.subtitle
         result.priority = min(priority, other.priority)
+        result.hasDirectMemberMention = hasDirectMemberMention || other.hasDirectMemberMention
         let preferIncomingChannel = channelId == nil
             || (channelIdInferredFromTitle && !other.channelIdInferredFromTitle && other.conversationChannelId != nil)
         if preferIncomingChannel {
@@ -439,17 +445,22 @@ extension DoorayNotification {
         }
         if let incoming = other.attachment {
             if let current = attachment {
-                let primary = serverReply ? incoming : current
-                let fallback = serverReply ? current : incoming
+                let useIncoming = other.hasRevisedAttachment || (serverReply && !hasRevisedAttachment)
+                let primary = useIncoming ? incoming : current
+                let fallback = useIncoming ? current : incoming
+                let revised = useIncoming ? other.hasRevisedAttachment : hasRevisedAttachment
+                result.hasRevisedAttachment = revised
                 result.attachment = NotificationAttachment(
-                    title: primary.title ?? fallback.title, text: primary.text ?? fallback.text,
+                    title: primary.title ?? (revised ? nil : fallback.title),
+                    text: primary.text ?? (revised ? nil : fallback.text),
                     titleLink: primary.titleLink ?? fallback.titleLink, colorHex: primary.colorHex ?? fallback.colorHex,
-                    extraCount: max(primary.extraCount, fallback.extraCount),
-                    extraSearchableText: primary.extraSearchableText ?? fallback.extraSearchableText,
+                    extraCount: revised ? primary.extraCount : max(primary.extraCount, fallback.extraCount),
+                    extraSearchableText: primary.extraSearchableText ?? (revised ? nil : fallback.extraSearchableText),
                     previewData: primary.previewData ?? fallback.previewData
                 )
             } else {
                 result.attachment = incoming
+                result.hasRevisedAttachment = other.hasRevisedAttachment
             }
         }
         result.repeatCount = max(repeatCount, other.repeatCount)
@@ -459,6 +470,15 @@ extension DoorayNotification {
         }
         result.channelLogId = channelLogId ?? other.channelLogId
         result.channelSeq = channelSeq ?? other.channelSeq
+        if result.hasDirectMemberMention {
+            result.priority = .mention
+        } else if result.priority == .mention,
+                  NotificationClassifier.attachmentMentionsUser(attachment, rule: rule)
+                    || NotificationClassifier.attachmentMentionsUser(other.attachment, rule: rule) {
+            result.priority = NotificationClassifier.priority(for: result, rule: rule)
+        } else if NotificationClassifier.attachmentMentionsUser(result.attachment, rule: rule) {
+            result.priority = .mention
+        }
         return result
     }
 

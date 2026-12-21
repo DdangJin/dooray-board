@@ -747,25 +747,24 @@ public enum NotificationClassifier {
             isTest: isTest, channelId: channelId, attachment: attachment, thread: thread,
             channelLogId: channelLogId, channelSeq: channelSeq
         )
-        var resolvedPriority = classify(
-            title: title,
-            rawBody: result.cleanBody,
-            parsedSender: resolvedSender,
-            rule: rule,
-            isThread: thread != nil
-        )
-        if let attachment, resolvedPriority != .mention {
-            let combined = [attachment.title ?? "", attachment.text ?? "", attachment.extraSearchableText ?? ""].joined(separator: "\n")
-            if containsMentionKeyword(in: combined, rule: rule) {
-                resolvedPriority = .mention
-            } else if resolvedPriority == .dm,
-                      resolvedSender == nil,
-                      isStandaloneWebhookBroadcastCandidate(result.cleanBody) {
-                resolvedPriority = .bot
-            }
-        }
-        result.priority = resolvedPriority
+        result.priority = priority(for: result, rule: rule)
         return result
+    }
+
+    package static func attachmentMentionsUser(_ attachment: NotificationAttachment?, rule: MentionRule) -> Bool {
+        guard let attachment else { return false }
+        let text = [attachment.title ?? "", attachment.text ?? "", attachment.extraSearchableText ?? ""].joined(separator: "\n")
+        return containsMentionKeyword(in: text, rule: rule)
+    }
+
+    static func priority(for item: DoorayNotification, rule: MentionRule) -> PriorityTier {
+        if item.hasDirectMemberMention { return .mention }
+        let base = classify(title: item.title, rawBody: item.cleanBody, parsedSender: item.sender, rule: rule, isThread: item.isThread)
+        if base == .mention || attachmentMentionsUser(item.attachment, rule: rule) { return .mention }
+        // Reapplying mention rules must not turn a learned standalone broadcast into a DM or group.
+        if item.sender == nil, item.mediaKind == nil, (item.priority == .bot || (base == .dm && item.attachment != nil)),
+           isStandaloneWebhookBroadcastCandidate(item.cleanBody) { return .bot }
+        return base
     }
 
     public static func shouldEnrich(_ notification: DoorayNotification) -> Bool {
