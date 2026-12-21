@@ -7,7 +7,7 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
     private let lock = NSLock()
     private var cachedDomain: String?
     private var cachedConfigStat: StatSnapshot?
-    private var lastResolvedTenantId: String?
+    private var cachedTenantId: String?
 
     public init(
         configPath: String = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.doorayConfigRelativePath)
@@ -54,21 +54,15 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
               let data = try? Data(contentsOf: URL(fileURLWithPath: configPath)),
               let config = Self.tenantConfig(data) else { return cachedDomain }
 
-        let switchedTenant: Bool
-        if let current = config.currentId, let previous = lastResolvedTenantId {
-            switchedTenant = current != previous
-        } else {
-            switchedTenant = false
+        let resolved = Self.domain(in: config)
+        // A selected tenant may reuse only a host previously resolved for that selection.
+        let canReuseCachedDomain = config.currentId == nil || config.currentId == cachedTenantId
+        if resolved == nil, canReuseCachedDomain, !config.domains.isEmpty {
+            return cachedDomain
         }
-
-        let resolved = Self.domain(in: config, requireCurrentTenant: switchedTenant)
-        guard switchedTenant || config.domains.isEmpty || resolved != nil else { return cachedDomain }
         cachedDomain = resolved
+        cachedTenantId = resolved == nil ? nil : config.currentId
         cachedConfigStat = stat
-        // Keep detecting the switch while the selected tenant's entry is incomplete.
-        if resolved != nil, let current = config.currentId {
-            lastResolvedTenantId = current
-        }
         return resolved
     }
 
@@ -77,7 +71,7 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
     }
 
     public static func parseDomain(fromConfigData data: Data) -> String? {
-        tenantConfig(data).flatMap { domain(in: $0, requireCurrentTenant: false) }
+        tenantConfig(data).flatMap { domain(in: $0) }
     }
 
     private typealias TenantConfig = (currentId: String?, domains: [[String: Any]])
@@ -89,17 +83,13 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
         return (currentId?.isEmpty == false ? currentId : nil, domains)
     }
 
-    private static func domain(in config: TenantConfig, requireCurrentTenant: Bool) -> String? {
+    private static func domain(in config: TenantConfig) -> String? {
         let (currentId, domains) = config
         let preferredEntry: [String: Any]?
-        if let currentId, let matched = domains.first(where: { ($0["id"] as? String) == currentId }) {
-            preferredEntry = matched
-        } else if requireCurrentTenant {
-            return nil
-        } else if let def = domains.first(where: { ($0["default"] as? Bool) == true }) {
-            preferredEntry = def
+        if let currentId {
+            preferredEntry = domains.first(where: { ($0["id"] as? String) == currentId })
         } else {
-            preferredEntry = domains.first
+            preferredEntry = domains.first(where: { ($0["default"] as? Bool) == true }) ?? domains.first
         }
 
         guard let entry = preferredEntry else { return nil }

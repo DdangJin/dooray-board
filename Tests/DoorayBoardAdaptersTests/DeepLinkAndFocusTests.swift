@@ -152,6 +152,46 @@ struct DeepLinkAndFocusTests {
         }
     }
 
+    @Test("A selected tenant missing from the config cannot borrow the default tenant's host", arguments: [false, true])
+    func missingSelectedTenantDoesNotUseDefault(warmDefault: Bool) throws {
+        try withTempDirectory { dir in
+            let config = dir.appendingPathComponent("config.json")
+            let defaultTenant = #"{"id":"t1","default":true,"domain":"alpha.dooray.com"}"#
+            let resolver = DoorayDeepLinkResolver(configPath: config.path)
+
+            if warmDefault {
+                try #"{"tenantDomains":[\#(defaultTenant)]}"#
+                    .write(to: config, atomically: true, encoding: .utf8)
+                #expect(resolver.apiHost == "alpha.dooray.com")
+            }
+
+            let missing = #"{"currentTenantId":"t2","tenantDomains":[\#(defaultTenant)]}"#
+            try missing.write(to: config, atomically: true, encoding: .utf8)
+            #expect(DoorayDeepLinkResolver.parseDomain(fromConfigData: Data(missing.utf8)) == nil)
+            #expect(resolver.apiHost == nil)
+            #expect(resolver.buildChannelURL(channelId: "55501", memberId: "998877") == nil)
+
+            try "{bad".write(to: config, atomically: true, encoding: .utf8)
+            #expect(resolver.apiHost == nil)
+
+            try #"{"currentTenantId":"t2","tenantDomains":[\#(defaultTenant),{"id":"t2","accessDomainName":"invalid"}]}"#
+                .write(to: config, atomically: true, encoding: .utf8)
+            #expect(resolver.apiHost == nil)
+
+            try #"{"currentTenantId":"t2","tenantDomains":[\#(defaultTenant),{"id":"t2","accessDomainName":"invalid","domain":"beta.dooray.com"}]}"#
+                .write(to: config, atomically: true, encoding: .utf8)
+            #expect(resolver.apiHost == "beta.dooray.com")
+            #expect(resolver.buildChannelURL(channelId: "55501", memberId: "998877")?.host == "beta.dooray.com")
+
+            try #"{"currentTenantId":" ","tenantDomains":[\#(defaultTenant)]}"#
+                .write(to: config, atomically: true, encoding: .utf8)
+            #expect(resolver.apiHost == "alpha.dooray.com")
+
+            try missing.write(to: config, atomically: true, encoding: .utf8)
+            #expect(resolver.apiHost == nil)
+        }
+    }
+
     @Test("FocusModeWatcher.parseAssertionsData parses active, expired, indefinite, and malformed JSON")
     func focusAssertionsParser() throws {
         // PARITY_MATRIX §1.5 L256-273 (3 assertions + extra edge cases)
