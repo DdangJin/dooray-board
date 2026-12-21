@@ -161,6 +161,12 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private var recentSeedTransitions: [ChannelTransitionRecord] = []
     private var recentThreadCandidates: [String] = []
     private var _onThreadCandidates: (@Sendable ([String]) -> Void)?
+    private var _isConfirmedThread: (@Sendable (String, String?) -> Bool)?
+
+    public var isConfirmedThread: (@Sendable (_ channelId: String, _ tenantHost: String?) -> Bool)? {
+        get { mapLock.withLock { _isConfirmedThread } }
+        set { mapLock.withLock { _isConfirmedThread = newValue } }
+    }
 
     public var onThreadCandidates: (@Sendable ([String]) -> Void)? {
         get { mapLock.withLock { _onThreadCandidates } }
@@ -1252,6 +1258,9 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                         ])
                         emit(.threadsOverviewUnreadDecreased)
                     } else {
+                        let tenantHost = mapLock.withLock { appliedHost }
+                        // The aggregate count cannot establish which reply was read.
+                        guard isConfirmedThread?(active, tenantHost) != true else { return true }
                         let observedAt = timestamp ?? clock.now()
                         recordChannelReadTime(active, at: observedAt)
                         let titles = titlesForChannel(active)
@@ -1259,7 +1268,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                             "previousCount": .number(oldCount), "count": .number(newCount), "view": "channel",
                         ])
                         emit(.channelRead(channelId: active, knownTitles: titles, observedAt: observedAt,
-                                          tenantHost: mapLock.withLock { appliedHost }))
+                                          tenantHost: tenantHost))
                     }
                 } else if emitEvents && newCount > oldCount {
                     emit(.unreadCountIncreased(oldCount: oldCount, newCount: newCount))

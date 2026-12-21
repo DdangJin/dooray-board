@@ -104,6 +104,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             eventStream: attachmentEnricher.makeThreadEventStream(),
             apiHostProvider: { deepLinkResolver.apiHost }
         )
+        doorayLogWatcher.isConfirmedThread = { [weak threadReplyWatcher] channelId, tenantHost in
+            threadReplyWatcher?.isConfirmedThread(channelId: channelId, tenantHost: tenantHost) == true
+        }
         doorayLogWatcher.onThreadCandidates = { [weak threadReplyWatcher] ids in
             threadReplyWatcher?.seedThreadCandidates(ids)
         }

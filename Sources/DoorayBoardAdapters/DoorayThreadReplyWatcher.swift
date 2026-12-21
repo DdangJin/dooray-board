@@ -640,6 +640,14 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         }
     }
 
+    public func isConfirmedThread(channelId: String, tenantHost: String?) -> Bool {
+        watchQueue.sync {
+            feedThreads[channelId] != nil && self.tenantHost == tenantHost
+                && apiHostProvider?()?.lowercased() == tenantHost
+                && sessionObserver?.authenticatedSessionGeneration == sessionGeneration
+        }
+    }
+
     public func recordChannelRead(channelId: String, at observedAt: Date, tenantHost: String? = nil) {
         watchQueue.async { [weak self] in
             guard let self else { return }

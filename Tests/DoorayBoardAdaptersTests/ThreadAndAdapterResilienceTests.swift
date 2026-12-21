@@ -359,12 +359,13 @@ struct ThreadAndAdapterResilienceTests {
 
         init(
             lowPower: Bool = false, stream: (any ThreadEventStreaming)? = nil, settings: MemSettings = MemSettings(),
-            apiHostProvider: (@Sendable () -> String?)? = nil
+            apiHostProvider: (@Sendable () -> String?)? = nil,
+            activeChannelIdProvider: @escaping @Sendable () -> String? = { nil }
         ) {
             scheduler = FakeScheduler(clock: clock)
             watcher = DoorayThreadReplyWatcher(
                 logsFetcher: fetcher, settingsStore: settings, memberIdProvider: { nil },
-                activeChannelIdProvider: { nil }, clock: clock, calendar: StubCal(), scheduler: scheduler,
+                activeChannelIdProvider: activeChannelIdProvider, clock: clock, calendar: StubCal(), scheduler: scheduler,
                 logger: logger, callbackQueue: nil, minPollCooldown: 0, initialLowPowerMode: lowPower,
                 eventStream: stream, apiHostProvider: apiHostProvider
             )
@@ -1047,6 +1048,103 @@ struct ThreadAndAdapterResilienceTests {
         h.watcher.flushForTesting()
 
         #expect(board.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq).sorted() == [6])
+    }
+
+    @Test("An aggregate unread decrease in a confirmed thread is not a reply receipt")
+    func activeThreadCountDecreasePreservesUnreadReplies() throws {
+        try withTempDirectory { dir in
+            let path = dir.appendingPathComponent("log.log")
+            try Data().write(to: path)
+            let stream = Events()
+            let activeChannel = LockedBox<String?>(nil)
+            let h = WatcherHarness(stream: stream, activeChannelIdProvider: { activeChannel.value })
+            defer { h.watcher.stop() }
+            let logs = DoorayLogWatcher(logDirPath: dir.path, logFilePath: path.path, clock: h.clock,
+                                        scheduler: h.scheduler, callbackQueue: nil)
+            let board = BoardEngine(clock: h.clock, calendar: StubCal(),
+                                    settingsStore: MemSettings(SettingsSnapshot(displayMode: .dedicatedBoard)),
+                                    scheduler: h.scheduler, readSyncWatcher: logs)
+            let replies = h.watcher
+            logs.isConfirmedThread = { [weak replies] id, host in
+                replies?.isConfirmedThread(channelId: id, tenantHost: host) == true
+            }
+            let threadID = "9101"
+            let roomID = "100"
+            let readChannels = LockedArray<String>()
+            logs.onEvent = { event in
+                switch event {
+                case .channelTransition(let transition):
+                    activeChannel.withLock { $0 = transition.toChannelId }
+                    replies.recordChannelTransition(transition, activeChannelId: transition.toChannelId)
+                case .channelRead(let id, let titles, let at, let host):
+                    readChannels.append(id)
+                    replies.recordChannelRead(channelId: id, at: at, tenantHost: host)
+                    board.markChannelRead(channelId: id, knownTitles: titles,
+                                          before: at.addingTimeInterval(AppConstants.readSuppressionWindowSeconds),
+                                          tenantHost: host)
+                default: break
+                }
+            }
+            replies.onThreadsConfirmed = { board.confirmThreads($0, tenantHost: $1) }
+            replies.onNotifications = { board.showBatch($0, bypassFilter: false) }
+            replies.onThreadReadThrough = { board.markThreadRead(channelId: $0, through: $1, tenantHost: $2) }
+            replies.onThreadRead = { id, seq, titles, cutoff, host in
+                board.markThreadRead(channelId: id, through: seq, knownTitles: titles,
+                                     unsequencedThrough: cutoff, tenantHost: host)
+            }
+
+            let file = try FileHandle(forWritingTo: path)
+            defer { try? file.close() }
+            func appendLog(_ text: String) throws {
+                try file.write(contentsOf: Data(text.utf8))
+                logs.readIncrementalForTesting()
+                replies.flushForTesting()
+            }
+            func visibleSequences() -> [Int64] {
+                board.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq).sorted()
+            }
+
+            logs.seedForTesting()
+            h.setFeed(3, read: 3)
+            h.start()
+            stream.send(.connected(memberId: "42"))
+            replies.flushForTesting()
+
+            try appendLog("[info] TenantDataStore.data :: Set\n\"\" -> \"\(roomID)\"\n")
+            h.clock.advance(by: 2)
+            board.show(DoorayNotification(
+                recId: 1, title: "Release Room", subtitle: nil, body: "Room message", deliveredDate: h.clock.now(),
+                isTest: false, channelId: roomID, channelSeq: 8
+            ))
+            try #require(visibleSequences() == [8])
+            try appendLog("[info] CountStore.data :: Set\n4 -> 3\n")
+            #expect(visibleSequences().isEmpty)
+            #expect(readChannels.elements == [roomID, roomID])
+
+            h.clock.advance(by: 2)
+            h.setFeed(5, read: 3, entries: [h.entry(4), h.entry(5)])
+            stream.send(.changed(channelId: threadID))
+            replies.flushForTesting()
+            try #require(visibleSequences() == [4, 5])
+            try #require(board.snapshot.cards.first?.messages.allSatisfy { $0.thread?.channelId == threadID } == true)
+
+            // Hydrating the active channel after reload is not itself a read.
+            try appendLog("[info] ViewUrlStore.data :: Set\n[info] TenantDataStore.data :: Set\n\"\(roomID)\" -> \"\(threadID)\"\n")
+            try #require(logs.activeChannelId == threadID)
+            try #require(visibleSequences() == [4, 5])
+
+            try appendLog("[info] CountStore.data :: Set\n3 -> 2\n")
+            #expect(visibleSequences() == [4, 5])
+            #expect(readChannels.elements == [roomID, roomID])
+            #expect(!logs.isAlreadyRead(channelId: threadID, title: "개발팀 | 운영", deliveredDate: h.clock.now()))
+
+            stream.send(.read(channelId: threadID, through: 4))
+            replies.flushForTesting()
+            #expect(visibleSequences() == [5])
+            stream.send(.read(channelId: threadID, through: 5))
+            replies.flushForTesting()
+            #expect(visibleSequences().isEmpty)
+        }
     }
 
     @Test("A remote full read clears an unsequenced OS card only after channel detail catches up")
