@@ -762,7 +762,8 @@ public enum NotificationClassifier {
         let base = classify(title: item.title, rawBody: item.cleanBody, parsedSender: item.sender, rule: rule, isThread: item.isThread)
         if base == .mention || attachmentMentionsUser(item.attachment, rule: rule) { return .mention }
         // Reapplying mention rules must not turn a learned standalone broadcast into a DM or group.
-        if item.sender == nil, item.mediaKind == nil, (item.priority == .bot || (base == .dm && item.attachment != nil)),
+        if item.sender == nil, item.mediaKind == nil,
+           (item.hasLearnedStandaloneBroadcast || item.priority == .bot || (base == .dm && item.attachment != nil)),
            isStandaloneWebhookBroadcastCandidate(item.cleanBody) { return .bot }
         return base
     }

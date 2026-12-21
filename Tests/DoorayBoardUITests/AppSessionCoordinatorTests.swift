@@ -1972,6 +1972,52 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    func testLearnedBroadcastResumesBotFilteringAfterMentionKeywordRemoval() {
+        for mode in [DisplayMode.dedicatedBoard, .banner] {
+            for filterFirst in [false, true] {
+                for learnWhileMentioned in [false, true] {
+                    let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: mode, toastDuration: 0))
+                    defer { h.overlay.stop() }
+                    let context = "\(mode), filter first: \(filterFirst), learn while mentioned: \(learnWhileMentioned)"
+                    let keyword = "커스텀"
+                    if learnWhileMentioned { h.coordinator.updateMentionKeywords([keyword]) }
+                    func deliver(_ recId: Int64, title: String, body: String) -> UUID {
+                        let item = NotificationClassifier.makeNotification(
+                            recId: recId, title: title, subtitle: nil, body: body, deliveredDate: h.clock.now(),
+                            isTest: false, rule: h.settings.load().mentionRule
+                        )
+                        h.coordinator.handleWatcherEvent(.notifications([item]))
+                        return item.id
+                    }
+                    func visiblePriorities() -> [UUID: PriorityTier] {
+                        let items = mode == .banner
+                            ? h.overlay.presentedBannerDeliveries
+                            : h.engine.snapshot.cards.flatMap(\.messages)
+                        return Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.priority) })
+                    }
+
+                    let first = deliver(910, title: "Room A", body: "커스텀알람")
+                    let second = deliver(911, title: "Room B", body: "커스텀알람")
+                    let human = deliver(912, title: "Alex", body: "커스텀 확인할게요.")
+                    if !learnWhileMentioned {
+                        XCTAssertEqual(visiblePriorities(), [first: .bot, second: .bot, human: .dm], context)
+                        h.coordinator.updateMentionKeywords([keyword])
+                    }
+                    if filterFirst { h.coordinator.selectFilterMode(.humanOnly) }
+                    XCTAssertEqual(visiblePriorities(), [first: .mention, second: .mention, human: .mention], context)
+
+                    h.coordinator.updateMentionKeywords([])
+                    if !filterFirst {
+                        XCTAssertEqual(visiblePriorities(), [first: .bot, second: .bot, human: .dm], context)
+                        h.coordinator.selectFilterMode(.humanOnly)
+                    }
+                    XCTAssertEqual(visiblePriorities(), [human: .dm], context)
+                    XCTAssertTrue(h.enricher.enrichCalls.isEmpty, context)
+                }
+            }
+        }
+    }
+
     func testPausedWebhookAttachmentMentionAppearsInCatchUpBeforeReplay() async throws {
         for mode in [DisplayMode.dedicatedBoard, .banner] {
             let settings = SettingsSnapshot(

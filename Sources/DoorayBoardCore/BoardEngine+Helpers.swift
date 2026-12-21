@@ -1435,9 +1435,7 @@ extension BoardEngine {
             obs.channelKey.tenantHost == channelKey.tenantHost && obs.channelKey != channelKey && obs.body == body
         }
         if !matchingPrior.isEmpty {
-            if item.priority == .dm || item.priority == .group {
-                item.priority = .bot
-            }
+            item.learnStandaloneBroadcast(matching: body)
             markKnownNonDMLocked(channelKey, normalizedTitle: normTitle)
 
             let priorIds = Set(matchingPrior.map(\.notificationId))
@@ -1446,6 +1444,7 @@ extension BoardEngine {
             }
             downgradeBroadcastNotificationsLocked(
                 matchingIds: priorIds,
+                body: body,
                 enrichmentRequests: &enrichmentRequests,
                 updatedBannerNotifications: &updatedBannerNotifications,
                 boardDirty: &boardDirty,
@@ -1471,6 +1470,7 @@ extension BoardEngine {
 
     private func downgradeBroadcastNotificationsLocked(
         matchingIds: Set<UUID>,
+        body: String,
         enrichmentRequests: inout [(DoorayNotification, String)],
         updatedBannerNotifications: inout [DoorayNotification],
         boardDirty: inout Bool,
@@ -1481,9 +1481,7 @@ extension BoardEngine {
             var cardChanged = false
             for mIdx in _snapshot.cards[cIdx].retainedMessages.indices
             where matchingIds.contains(_snapshot.cards[cIdx].retainedMessages[mIdx].id) {
-                let prio = _snapshot.cards[cIdx].retainedMessages[mIdx].priority
-                if prio == .dm || prio == .group {
-                    _snapshot.cards[cIdx].retainedMessages[mIdx].priority = .bot
+                if _snapshot.cards[cIdx].retainedMessages[mIdx].learnStandaloneBroadcast(matching: body) {
                     cardChanged = true
                     let upgradedMsg = _snapshot.cards[cIdx].retainedMessages[mIdx]
                     if upgradedMsg.attachment == nil,
@@ -1505,9 +1503,7 @@ extension BoardEngine {
 
         for bIdx in bannerNotifications.indices
         where matchingIds.contains(bannerNotifications[bIdx].id) {
-            let prio = bannerNotifications[bIdx].priority
-            if prio == .dm || prio == .group {
-                bannerNotifications[bIdx].priority = .bot
+            if bannerNotifications[bIdx].learnStandaloneBroadcast(matching: body) {
                 let updated = bannerNotifications[bIdx]
                 updatedBannerNotifications.append(updated)
                 if updated.attachment == nil,
@@ -1522,9 +1518,7 @@ extension BoardEngine {
         for sIdx in _snapshot.snoozedCards.indices {
             for mIdx in _snapshot.snoozedCards[sIdx].card.retainedMessages.indices
             where matchingIds.contains(_snapshot.snoozedCards[sIdx].card.retainedMessages[mIdx].id) {
-                let prio = _snapshot.snoozedCards[sIdx].card.retainedMessages[mIdx].priority
-                if prio == .dm || prio == .group {
-                    _snapshot.snoozedCards[sIdx].card.retainedMessages[mIdx].priority = .bot
+                if _snapshot.snoozedCards[sIdx].card.retainedMessages[mIdx].learnStandaloneBroadcast(matching: body) {
                     clearCardSummary(&_snapshot.snoozedCards[sIdx].card)
                     boardDirty = true
                 }
@@ -1533,25 +1527,18 @@ extension BoardEngine {
 
         for rIdx in _snapshot.recentNotifications.indices
         where matchingIds.contains(_snapshot.recentNotifications[rIdx].id) {
-            let prio = _snapshot.recentNotifications[rIdx].priority
-            if prio == .dm || prio == .group {
-                _snapshot.recentNotifications[rIdx].priority = .bot
-            }
+            _snapshot.recentNotifications[rIdx].learnStandaloneBroadcast(matching: body)
         }
 
         for index in pausedArrivals.indices where matchingIds.contains(pausedArrivals[index].id) {
-            let priority = pausedArrivals[index].priority
-            if priority == .dm || priority == .group {
-                pausedArrivals[index].priority = .bot
+            if pausedArrivals[index].learnStandaloneBroadcast(matching: body) {
                 boardDirty = true
             }
         }
 
         for (id, var pending) in pendingFilteredForEnrichment where matchingIds.contains(id) {
-            if pending.item.priority == .dm || pending.item.priority == .group {
-                pending.item.priority = .bot
-                pendingFilteredForEnrichment[id] = pending
-            }
+            pending.item.learnStandaloneBroadcast(matching: body)
+            pendingFilteredForEnrichment[id] = pending
         }
     }
 

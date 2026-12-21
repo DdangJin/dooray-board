@@ -260,6 +260,9 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     }
     public var sender: String?
     public var cleanBody: String
+    // A learned broadcast survives a mention override but does not apply to replacement text.
+    private var learnedStandaloneBroadcastBody: String?
+    var hasLearnedStandaloneBroadcast: Bool { learnedStandaloneBroadcastBody == cleanBody }
     public var priority: PriorityTier
     public private(set) var deliveredDate: Date
     public let isTest: Bool
@@ -360,6 +363,16 @@ extension DoorayNotification {
         hasRevisedAttachment = false
     }
 
+    @discardableResult
+    mutating func learnStandaloneBroadcast(matching body: String) -> Bool {
+        guard sender == nil,
+              cleanBody == body || cleanBody.trimmingCharacters(in: .whitespacesAndNewlines) == body else { return false }
+        learnedStandaloneBroadcastBody = cleanBody
+        guard priority == .dm || priority == .group else { return false }
+        priority = .bot
+        return true
+    }
+
     mutating func foldBotRepeat(_ incoming: Self, receiptLimit: Int) {
         mergeFoldedReceipts(from: incoming, limit: receiptLimit)
         subtitle = incoming.subtitle ?? subtitle
@@ -457,6 +470,9 @@ extension DoorayNotification {
             && (cleanBody.isEmpty || (serverReply && (!hasUploadName || other.hasUploadName || other.isCaptionedPhoto))) {
             result.cleanBody = other.cleanBody
             result.isCaptionedPhoto = other.isCaptionedPhoto
+        }
+        if result.cleanBody == other.learnedStandaloneBroadcastBody {
+            result.learnedStandaloneBroadcastBody = other.learnedStandaloneBroadcastBody
         }
         result.subtitle = subtitle ?? other.subtitle
         result.priority = min(priority, other.priority)
