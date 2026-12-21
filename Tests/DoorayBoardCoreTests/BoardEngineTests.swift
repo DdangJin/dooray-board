@@ -3734,6 +3734,80 @@ struct BoardEngineTests {
         #expect(h.engine.snapshot.cards.first(where: { $0.channelId == "9400" })?.highestPriority == .bot)
     }
 
+    @Test("Learned bot room identity does not hide a DM from another tenant",
+          arguments: [DisplayMode.dedicatedBoard, .banner], [false, true])
+    func learnedBotRoomIsTenantScoped(mode: DisplayMode, mapped: Bool) throws {
+        var settings = SettingsSnapshot(displayMode: mode)
+        settings.filterMode = .dmAndMentionOnly
+        let h = makeHarness(settings: settings)
+        let now = h.clock.now()
+        let title = "이디자인"
+        var bot = makeNotif(recId: 310, title: title, body: "Alert Monitor", deliveredDate: now, channelId: "9300")
+        bot.tenantHost = "alpha.example"
+        try #require(bot.priority == .bot)
+        h.engine.show(bot)
+
+        let channelId = mapped ? bot.channelId : nil
+        func isDisplayed(_ notification: DoorayNotification) -> Bool {
+            let effects = h.engine.show(notification)
+            return mode == .banner ? presented(effects).contains(notification.id) :
+                h.engine.snapshot.cards.contains { $0.messages.contains { $0.id == notification.id } }
+        }
+
+        var sameTenant = makeNotif(recId: 311, title: title, body: "다시 볼게요",
+                                   deliveredDate: now.addingTimeInterval(1), channelId: channelId)
+        sameTenant.tenantHost = bot.tenantHost
+        var otherTenant = makeNotif(recId: 312, title: title, body: "네 맞아요",
+                                    deliveredDate: now.addingTimeInterval(2), channelId: channelId)
+        otherTenant.tenantHost = "beta.example"
+        try #require(sameTenant.priority == .dm && otherTenant.priority == .dm)
+        #expect(isDisplayed(sameTenant) == false)
+        #expect(isDisplayed(otherTenant))
+    }
+
+    @Test("Different tenants' senders do not establish a shared group room",
+          arguments: [false, true])
+    func senderBasedRoomLearningIsTenantScoped(mapped: Bool) throws {
+        var settings = SettingsSnapshot(displayMode: .dedicatedBoard)
+        settings.filterMode = .dmAndMentionOnly
+        let h = makeHarness(settings: settings)
+        let now = h.clock.now()
+        let title = "이디자인"
+        let channelId = mapped ? "9300" : nil
+        var first = makeNotif(recId: 314, title: title, body: "김개발: 회의 시작", deliveredDate: now, channelId: channelId)
+        first.tenantHost = "alpha.example"
+        var second = makeNotif(recId: 315, title: title, body: "박리드: 일정 변경", deliveredDate: now.addingTimeInterval(1),
+                               channelId: channelId)
+        second.tenantHost = "beta.example"
+        try #require(first.sender != nil && second.sender != nil && first.sender != second.sender)
+        h.engine.showBatch([first, second], bypassFilter: false)
+
+        var dm = makeNotif(recId: 316, title: title, body: "네 맞아요", deliveredDate: now.addingTimeInterval(2),
+                           channelId: channelId)
+        dm.tenantHost = second.tenantHost
+        try #require(dm.priority == .dm)
+        h.engine.show(dm)
+        #expect(h.engine.snapshot.cards.flatMap(\.messages).contains { $0.id == dm.id && $0.priority == .dm })
+    }
+
+    @Test("Identical standalone text in different tenants is not a cross-room broadcast")
+    func broadcastLearningIsTenantScoped() throws {
+        var settings = SettingsSnapshot(displayMode: .dedicatedBoard)
+        settings.filterMode = .dmAndMentionOnly
+        let h = makeHarness(settings: settings)
+        let now = h.clock.now()
+        let body = "커스텀알람"
+        var first = makeNotif(recId: 317, title: "첫 대화", body: body, deliveredDate: now, channelId: "9300")
+        first.tenantHost = "alpha.example"
+        var second = makeNotif(recId: 318, title: "다른 대화", body: body, deliveredDate: now.addingTimeInterval(1), channelId: "9400")
+        second.tenantHost = "beta.example"
+        try #require(first.priority == .dm && second.priority == .dm)
+        h.engine.show(first)
+        h.engine.show(second)
+        let displayedDMs = h.engine.snapshot.cards.flatMap(\.messages).filter { $0.priority == .dm }.map(\.id)
+        #expect(Set(displayedDMs) == Set([first.id, second.id]))
+    }
+
     @Test("A bot room title does not hide a DM from a different known channel",
           arguments: [DisplayMode.dedicatedBoard, .banner])
     func sameTitleBotRoomDoesNotHideDM(mode: DisplayMode) {

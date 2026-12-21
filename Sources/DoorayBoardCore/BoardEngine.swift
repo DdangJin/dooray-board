@@ -103,21 +103,39 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var pausedArrivals: [DoorayNotification] = []
     var mutedCardRestoreBuffer: [ChannelCard] = []
     var mutedTitleAliases: [(title: String, channelId: String?, tenantHost: String?, tenantDiscriminator: String?, thread: ThreadIdentity?)] = []
+    struct LearnedRoomKey: Hashable {
+        enum Room: Hashable {
+            case channel(String)
+            case title(String)
+        }
+
+        let tenantHost: String?
+        let room: Room
+
+        init(tenantHost: String?, channelId: String?, normalizedTitle: @autoclosure () -> String) {
+            self.tenantHost = tenantHost
+            if let channelId, !channelId.isEmpty {
+                room = .channel(channelId)
+            } else {
+                room = .title(normalizedTitle())
+            }
+        }
+    }
+
     struct StandaloneBodyObservation {
         let body: String
-        let channelKey: String
-        let channelId: String?
-        let title: String
+        let channelKey: LearnedRoomKey
+        let normalizedTitle: String
         let date: Date
         let notificationId: UUID
     }
 
-    var knownNonDMChannelIds: Set<String> = []
-    var knownNonDMChannelIdOrder: [String] = []
-    var knownNonDMChannelTitles: Set<String> = []
-    var knownNonDMChannelTitleOrder: [String] = []
-    var observedSendersByChannelKey: [String: Set<String>] = [:]
-    var observedSendersChannelKeyOrder: [String] = []
+    var knownNonDMChannelIds: Set<LearnedRoomKey> = []
+    var knownNonDMChannelIdOrder: [LearnedRoomKey] = []
+    var knownNonDMChannelTitles: Set<LearnedRoomKey> = []
+    var knownNonDMChannelTitleOrder: [LearnedRoomKey] = []
+    var observedSendersByChannelKey: [LearnedRoomKey: Set<String>] = [:]
+    var observedSendersChannelKeyOrder: [LearnedRoomKey] = []
     var recentStandaloneBodies: [StandaloneBodyObservation] = []
     var _recentTitles: [String] = []
     var bannerReplayCursor: Int = 0
