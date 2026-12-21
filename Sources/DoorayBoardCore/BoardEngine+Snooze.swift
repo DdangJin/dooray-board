@@ -27,14 +27,14 @@ extension BoardEngine {
             }
         }
         for message in card.retainedMessages.reversed() where message.id != preferredID {
-            guard upsertBannerLocked(message, groupPriority: priority, userRequested: userRequested,
-                                     preserving: preserved, to: &effects) else { return false }
-            appendBannerPresentationLocked(message, to: &effects)
+            guard let banner = upsertBannerLocked(message, groupPriority: priority, userRequested: userRequested,
+                                                  preserving: preserved, to: &effects) else { return false }
+            appendBannerPresentationLocked(banner, to: &effects)
         }
         if let preferredID, let message = card.retainedMessages.first(where: { $0.id == preferredID }) {
-            guard upsertBannerLocked(message, groupPriority: priority, userRequested: userRequested,
-                                     preserving: preserved, to: &effects) else { return false }
-            appendBannerPresentationLocked(message, to: &effects)
+            guard let banner = upsertBannerLocked(message, groupPriority: priority, userRequested: userRequested,
+                                                  preserving: preserved, to: &effects) else { return false }
+            appendBannerPresentationLocked(banner, to: &effects)
         }
         committed = true
         return true

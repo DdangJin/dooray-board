@@ -152,11 +152,38 @@ extension BoardEngine {
             else { mutedCardRestoreBuffer[idx].card = updated }
         }
 
-        let matchingBanners = bannerNotifications.filter(shouldRemove)
-        if !matchingBanners.isEmpty {
-            recordHandledMessagesLocked(matchingBanners)
-            logMessagesLocked(matchingBanners, category: "toast", event: "readRemoved", reason: reason)
-            bannerNotifications.removeAll(where: shouldRemove)
+        var bannersChanged = false
+        var nextBanner = 0
+        var handledBannerReceipts: [(UUID, PriorityTier)] = []
+        for index in bannerNotifications.indices {
+            let before = bannerNotifications[index]
+            var updated = before
+            if updated.removeReceipts(where: { receipt in
+                guard matchesRead(NotificationReadMetadata(before, receipt: receipt)) else { return false }
+                if !before.isTest { handledBannerReceipts.append((receipt.id, before.priority)) }
+                logDecisionLocked("toast", "readRemoved", item: before, reason: reason)
+                return true
+            }) {
+                bannersChanged = true
+                // Retire only the matching row so other banners keep their navigation state.
+                effects.append(.dismissBanner(before.id))
+                continue
+            }
+            if updated.repeatCount != before.repeatCount {
+                bannersChanged = true
+                if !_snapshot.isBannerStackHidden { effects.append(.updateBanner(updated)) }
+                bannerNotifications[nextBanner] = updated
+            } else if nextBanner != index {
+                bannerNotifications[nextBanner] = before
+            }
+            nextBanner += 1
+        }
+        let removedBannerRows = nextBanner < bannerNotifications.count
+        if removedBannerRows { bannerNotifications.removeSubrange(nextBanner...) }
+        if !handledBannerReceipts.isEmpty {
+            recordHandledReceiptsLocked { record in
+                for (id, priority) in handledBannerReceipts { record(id, priority) }
+            }
         }
         pendingFilteredForEnrichment = pendingFilteredForEnrichment.filter { _, pending in
             guard shouldRemove(pending.item) else { return true }
@@ -172,7 +199,7 @@ extension BoardEngine {
         }
         let pausedPruned = _snapshot.pausedArrivalCount != prevPausedCount
 
-        let visibleChanged = boardChanged || snoozedChanged || !matchingBanners.isEmpty
+        let visibleChanged = boardChanged || snoozedChanged || bannersChanged
         guard visibleChanged || pausedPruned || muteUndoPruned else { return effects }
         let settings = settingsStore.load()
         if visibleChanged {
@@ -181,12 +208,8 @@ extension BoardEngine {
             if boardChanged {
                 sortAndCapCardsLocked(effects: &effects)
             }
-            // Read sync retires specific messages. A blanket clear also ends user navigation.
-            for removedBanner in matchingBanners {
-                effects.append(.dismissBanner(removedBanner.id))
-            }
             if retryRecoveries {
-                if !matchingBanners.isEmpty { retryDueBannerSnoozesLocked(to: &effects) }
+                if removedBannerRows { retryDueBannerSnoozesLocked(to: &effects) }
                 if _snapshot.cards.count < boardCountBeforeRead { retryBoardRecoveriesLocked(to: &effects) }
             }
         }

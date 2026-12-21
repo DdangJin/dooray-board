@@ -4192,6 +4192,159 @@ struct BoardEngineTests {
         #expect(h.engine.snapshot.cards.isEmpty)
     }
 
+    @Test(arguments: ["dismiss", "clear", "open", "snooze"], [false, true])
+    func wokenFoldedBannerRemovalRetiresItsBoardCopies(action: String, partialRead: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let (older, newer) = try snoozeFoldedBotBurst(engine, now: h.clock.now())
+        let snoozedID = try #require(engine.snapshot.snoozedCards.first?.id)
+        engine.setDisplayMode(.banner)
+        if partialRead { engine.markChannelRead(channelId: "400", knownTitles: [], before: older.deliveredDate) }
+        let wake = engine.wakeSnoozedCard(cardId: snoozedID)
+        try #require(presented(wake) == [older.id])
+        try #require(engine.bannerNotifications.map(\.repeatCount) == [partialRead ? 1 : 2])
+
+        switch action {
+        case "dismiss": engine.dismissBanner(notificationId: older.id)
+        case "clear": engine.dismissVisible()
+        case "open": engine.bannerActivationDidSucceed(notificationId: older.id)
+        default: engine.snoozeCard(cardId: older.id, duration: 60)
+        }
+
+        engine.setDisplayMode(.dedicatedBoard)
+        #expect(engine.snapshot.cards.isEmpty)
+        #expect(engine.visibleCount == 0)
+        let snoozed = engine.snapshot.snoozedCards.flatMap(\.card.messages)
+        #expect(snoozed.map(\.repeatCount) == (action == "snooze" ? [partialRead ? 1 : 2] : []))
+        #expect(engine.snapshot.dailyHandledCount == (action == "snooze" ? (partialRead ? 1 : 0) : 2))
+        if action != "snooze" {
+            engine.show(newer)
+            #expect(engine.snapshot.cards.isEmpty)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func partialReadOnWokenFoldedBannerPreservesOnlyUnreadReceipt(stackHidden: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let (older, newer) = try snoozeFoldedBotBurst(engine, now: h.clock.now())
+        let snoozedID = try #require(engine.snapshot.snoozedCards.first?.id)
+        engine.setDisplayMode(.banner)
+        let wake = engine.wakeSnoozedCard(cardId: snoozedID)
+        try #require(presented(wake) == [older.id])
+        try #require(engine.bannerNotifications.map(\.repeatCount) == [2])
+        #expect(engine.recentHistory().filter(\.isCurrentlyVisible).map(\.id) == [newer.id, older.id])
+        #expect(engine.recentHistory(presentedBanners: engine.bannerNotifications)
+            .filter(\.isCurrentlyVisible).map(\.id) == [newer.id, older.id])
+        #expect(engine.nextDisappearedReplayCandidate() == nil)
+        if stackHidden { engine.setBannerStackHidden(true) }
+
+        let effects = engine.markAllRead(before: older.deliveredDate)
+        let remaining = try #require(engine.bannerNotifications.first)
+        #expect(remaining.id == older.id)
+        #expect(remaining.repeatCount == 1)
+        #expect(remaining.deliveredDate == newer.deliveredDate)
+        #expect(presented(effects).isEmpty)
+        #expect(effects.contains(.updateBanner(remaining)) == !stackHidden)
+        #expect(!effects.contains(.dismissBanner(older.id)))
+        #expect(engine.snapshot.isBannerStackHidden == stackHidden)
+        #expect(engine.snapshot.dailyHandledCount == 1)
+        #expect(engine.recentHistory().filter(\.isCurrentlyVisible).map(\.id) == [newer.id])
+        #expect(engine.recentHistory(presentedBanners: engine.bannerNotifications)
+            .filter(\.isCurrentlyVisible).map(\.id) == [newer.id])
+        #expect(engine.nextDisappearedReplayCandidate()?.id == older.id)
+        if stackHidden {
+            #expect(engine.setBannerStackHidden(false) == [.showBanner(remaining)])
+        }
+
+        engine.setDisplayMode(.dedicatedBoard)
+        #expect(engine.snapshot.cards.flatMap(\.messages) == [remaining])
+        #expect(engine.recentHistory().filter(\.isCurrentlyVisible).map(\.id) == [newer.id])
+        engine.show(older)
+        #expect(engine.snapshot.cards.flatMap(\.messages) == [remaining])
+        engine.markAllRead(before: newer.deliveredDate)
+        #expect(engine.snapshot.cards.isEmpty)
+        #expect(engine.snapshot.dailyHandledCount == 2)
+        #expect(engine.snapshot.recentNotifications.map(\.id) == [newer.id, older.id])
+    }
+
+    @Test func openingRecentFoldedReceiptDismissesItsWokenBanner() throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let (older, newer) = try snoozeFoldedBotBurst(engine, now: h.clock.now())
+        let snoozedID = try #require(engine.snapshot.snoozedCards.first?.id)
+        engine.setDisplayMode(.banner)
+        try #require(presented(engine.wakeSnoozedCard(cardId: snoozedID)) == [older.id])
+
+        let activation = engine.activateNotification(notificationId: newer.id)
+        let openedBannerIDs = activation.compactMap { effect in
+            if case let .executeBannerActivation(_, id) = effect { return id }
+            return nil
+        }
+        #expect(openedBannerIDs == [older.id])
+        for id in openedBannerIDs { engine.bannerActivationDidSucceed(notificationId: id) }
+        engine.setDisplayMode(.dedicatedBoard)
+        #expect(engine.snapshot.cards.isEmpty)
+        #expect(engine.snapshot.dailyHandledCount == 2)
+    }
+
+    @Test(arguments: [false, true])
+    func replayOfReadFoldedAnchorDoesNotReplaceUnreadReceipt(switchBackBeforeReplay: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let (older, newer) = try snoozeFoldedBotBurst(engine, now: h.clock.now())
+        let snoozedID = try #require(engine.snapshot.snoozedCards.first?.id)
+        engine.setDisplayMode(.banner)
+        engine.markAllRead(before: older.deliveredDate)
+        try #require(presented(engine.wakeSnoozedCard(cardId: snoozedID)) == [older.id])
+        if switchBackBeforeReplay { engine.setDisplayMode(.dedicatedBoard) }
+
+        engine.replayNotification(id: older.id)
+
+        if !switchBackBeforeReplay {
+            #expect(engine.bannerNotifications.map(\.repeatCount) == [2])
+            #expect(engine.bannerNotifications.map(\.deliveredDate) == [newer.deliveredDate])
+            engine.setDisplayMode(.dedicatedBoard)
+        }
+        #expect(engine.snapshot.cards.flatMap(\.messages).map(\.repeatCount) == [2])
+        engine.markAllRead(before: older.deliveredDate)
+        #expect(engine.snapshot.cards.flatMap(\.messages).map(\.repeatCount) == [1])
+        #expect(engine.snapshot.cards.flatMap(\.messages).map(\.deliveredDate) == [newer.deliveredDate])
+    }
+
+    @Test(arguments: [false, true])
+    func switchBackAfterTimedFoldedBannerWakeDoesNotDuplicateReceipts(readAll: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let (older, newer) = try snoozeFoldedBotBurst(engine, now: h.clock.now())
+        engine.setDisplayMode(.banner)
+        h.clock.advance(by: 60)
+        try #require(presented(engine.wakeDueSnoozedCards()) == [older.id])
+        let banner = try #require(engine.bannerNotifications.first)
+        try #require(banner.repeatCount == 2)
+        if readAll {
+            let effects = engine.markChannelRead(channelId: "400", knownTitles: [])
+            #expect(effects.contains(.dismissBanner(older.id)))
+        }
+
+        engine.setDisplayMode(.dedicatedBoard)
+        #expect(engine.snapshot.cards.flatMap(\.messages) == (readAll ? [] : [banner]))
+        #expect(engine.snapshot.dailyHandledCount == (readAll ? 2 : 0))
+        #expect(engine.snapshot.recentNotifications.map(\.id) == [newer.id, older.id])
+    }
+
+    private func snoozeFoldedBotBurst(_ engine: BoardEngine, now: Date) throws -> (DoorayNotification, DoorayNotification) {
+        let older = makeNotif(recId: 400, title: "Grafana Alerts", body: "Grafana: [FIRING:1] High CPU Usage on api-node-01",
+                              deliveredDate: now.addingTimeInterval(-30), channelId: "400")
+        let newer = makeNotif(recId: 401, title: older.title, body: older.body, deliveredDate: now, channelId: older.channelId)
+        engine.show(older)
+        engine.show(newer)
+        let card = try #require(engine.snapshot.cards.first)
+        try #require(card.messages.map(\.repeatCount) == [2])
+        engine.snoozeCard(cardId: card.id, duration: 60)
+        return (older, newer)
+    }
+
     @Test("Replay and redelivery do not inflate a visible bot burst", arguments: [true, false])
     func foldedBotAlertIsNotCountedAgain(replay: Bool) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))

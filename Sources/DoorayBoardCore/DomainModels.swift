@@ -394,6 +394,15 @@ extension DoorayNotification {
         foldedReceipts.contains { $0.represents(other) }
     }
 
+    package func containsReceipt(id: UUID) -> Bool {
+        foldedReceipts.isEmpty ? self.id == id : foldedReceipts.contains { $0.id == id }
+    }
+
+    func containsLocalReceipt(matching other: Self) -> Bool {
+        guard isTest == other.isTest else { return false }
+        return foldedReceipts.isEmpty ? hasSameLocalDelivery(as: other) : representsFoldedDelivery(other)
+    }
+
     func sharesFoldedDelivery(with other: Self) -> Bool {
         representsFoldedDelivery(other) || other.representsFoldedDelivery(self)
             || foldedReceipts.contains { receipt in

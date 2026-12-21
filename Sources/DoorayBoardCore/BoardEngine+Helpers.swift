@@ -605,9 +605,7 @@ extension BoardEngine {
         if displayMode == .dedicatedBoard {
             return _snapshot.isNotificationVisible(item)
         }
-        return bannerNotifications.contains { banner in
-            banner.hasSameLocalDelivery(as: item)
-        }
+        return bannerNotifications.contains { $0.containsLocalReceipt(matching: item) }
     }
 
     func prepareForReplayLocked(_ raw: DoorayNotification, settings: SettingsSnapshot) -> DoorayNotification {
@@ -881,12 +879,19 @@ extension BoardEngine {
             let beforeCard = _snapshot.cards[existingIdx]
             var incoming = notification
             var didCoalesce = false
-            if let folded = beforeCard.retainedMessages.first(where: { $0.representsFoldedDelivery(incoming) }) {
+            if incoming.foldedReceipts.isEmpty,
+               let folded = beforeCard.retainedMessages.first(where: { $0.representsFoldedDelivery(incoming) }) {
                 guard replaying else { return (beforeCard.id, beforeCard.renderedCount, true) }
                 incoming = folded
                 didCoalesce = true
-            } else if let dupIdx = incoming.matchingDeliveryIndex(in: beforeCard.retainedMessages, batch: batch) {
-                incoming = beforeCard.retainedMessages[dupIdx].mergingDelivery(incoming, rule: rule)
+            } else if let dupIdx = (!incoming.foldedReceipts.isEmpty
+                                   ? beforeCard.retainedMessages.firstIndex { $0.sharesFoldedDelivery(with: incoming) }
+                                   : nil) ?? incoming.matchingDeliveryIndex(in: beforeCard.retainedMessages, batch: batch) {
+                var existing = beforeCard.retainedMessages[dupIdx]
+                if !incoming.foldedReceipts.isEmpty || (replaying && !existing.foldedReceipts.isEmpty) {
+                    existing.mergeFoldedReceipts(from: incoming, limit: maxReceiptsPerCardRow)
+                }
+                incoming = existing.mergingDelivery(incoming, rule: rule)
                 _snapshot.cards[existingIdx].retainedMessages[dupIdx] = incoming
             } else if incoming.priority == .bot,
                       let burstIdx = beforeCard.retainedMessages.firstIndex(where: { existing in
@@ -981,12 +986,23 @@ extension BoardEngine {
         _ notification: DoorayNotification, groupPriority: PriorityTier? = nil,
         userRequested: Bool = false, preserving protectedIDs: Set<UUID> = [],
         deferCapacity: Bool = false, to effects: inout [BoardEffect]
-    ) -> Bool {
+    ) -> DoorayNotification? {
+        if userRequested, notification.foldedReceipts.isEmpty,
+           let folded = bannerNotifications.first(where: { $0.representsFoldedDelivery(notification) }) {
+            return folded
+        }
         if let idx = bannerNotifications.firstIndex(where: { $0.id == notification.id }) {
-            bannerNotifications[idx] = notification
-            if deferCapacity { return true }
+            var updated = notification
+            if userRequested, notification.foldedReceipts.isEmpty, !bannerNotifications[idx].foldedReceipts.isEmpty {
+                // The row can retain its anchor ID after that receipt was read.
+                // An explicit replay adds the anchor back without overwriting the surviving receipts.
+                updated = bannerNotifications[idx]
+                updated.mergeFoldedReceipts(from: notification, limit: maxReceiptsPerCardRow)
+            }
+            bannerNotifications[idx] = updated
+            if deferCapacity { return updated }
             enforceBannerCapacityLocked(preserving: protectedIDs, to: &effects)
-            return bannerNotifications.contains { $0.id == notification.id }
+            return bannerNotifications.contains { $0.id == updated.id } ? updated : nil
         }
         let groups = bannerGroupsLocked
         let existingGroup = Self.matchingBannerGroupIndex(in: groups, for: notification).map { groups[$0] }
@@ -996,7 +1012,7 @@ extension BoardEngine {
             let lastVictimIndex = groups.count - maxVisibleBanners
             let incoming = groupPriority ?? notification.priority
             guard victims.indices.contains(lastVictimIndex),
-                  userRequested || Self.bannerGroupPriority(victims[lastVictimIndex]) >= incoming else { return false }
+                  userRequested || Self.bannerGroupPriority(victims[lastVictimIndex]) >= incoming else { return nil }
             for victim in victims[...lastVictimIndex] { evictBannerGroupLocked(victim, to: &effects) }
         }
         if bannerAdmissionOrder.count > bannerNotifications.count {
@@ -1010,7 +1026,7 @@ extension BoardEngine {
             nextBannerAdmission += 1
         }
         bannerNotifications.append(notification)
-        return true
+        return notification
     }
 
     private func bannerGroupAdmissionOrder(_ group: [DoorayNotification]) -> UInt64 {

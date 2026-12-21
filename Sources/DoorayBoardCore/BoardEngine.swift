@@ -629,6 +629,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         var enrichmentRequests: [(DoorayNotification, String)] = []
         var presentationEffects: [BoardEffect] = []
         var replayCandidates: [DoorayNotification] = []
+        var replayBannerIDs: Set<UUID> = []
         var updatedBannerNotifications: [DoorayNotification] = []
 
         for raw in notifications {
@@ -698,12 +699,12 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 wokeSnoozed = true
             }
 
-            let admitted = upsertBannerLocked(
+            let banner = upsertBannerLocked(
                 item, userRequested: origin == .replay, deferCapacity: keepReplayBatch, to: &presentationEffects
             )
             let isWAPIParsedThread = (item.recId == 0 && item.isThread && item.mediaKind == nil)
             if !isWAPIParsedThread, NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
-                if !admitted && origin == .delivery {
+                if banner == nil && origin == .delivery {
                     enqueuePendingEnrichmentLocked(item, awaitingAttachment: true)
                 }
                 enrichmentRequests.append((item, chId))
@@ -711,10 +712,13 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             if item.priority.isHighPriority && !item.isTest {
                 hasNonTestHighPriority = true
             }
-            guard admitted else { continue }
-            if origin == .replay { replayCandidates.append(item) }
+            guard let banner else { continue }
+            if origin == .replay {
+                replayCandidates.append(item)
+                if keepReplayBatch { replayBannerIDs.insert(banner.id) }
+            }
             logger?.log("toast", "accepted", fields: item.logFields)
-            presentationEffects.append(.showBanner(item))
+            presentationEffects.append(.showBanner(banner))
         }
 
         let reclassified = boardDirty || !updatedBannerNotifications.isEmpty
@@ -725,11 +729,10 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         guard !_snapshot.isScreenLocked else { return filterEffects }
 
         if keepReplayBatch {
-            let replayIDs = Set(replayCandidates.map(\.id))
-            enforceBannerCapacityLocked(preserving: replayIDs, to: &effects)
-            for item in replayCandidates where bannerNotifications.contains(where: { $0.id == item.id }) {
+            enforceBannerCapacityLocked(preserving: replayBannerIDs, to: &effects)
+            for item in replayCandidates where isRecentNotificationVisibleLocked(item, displayMode: .banner) {
                 if wakeMatchingBannerSnoozesLocked(
-                    item, userRequested: true, preserving: replayIDs, to: &presentationEffects
+                    item, userRequested: true, preserving: replayBannerIDs, to: &presentationEffects
                 ) {
                     wokeSnoozed = true
                 }
@@ -864,7 +867,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     }
 
     func removeBoardCopiesLocked(_ removed: [DoorayNotification], to effects: inout [BoardEffect]) {
-        let removedIds = Set(removed.map(\.id))
+        guard !_snapshot.cards.isEmpty else { return }
+        var removedIds: Set<UUID> = []
+        for message in removed { message.forEachReceipt { removedIds.insert($0.id) } }
         // A banner may also be on the board (e.g. after a snooze wake in banner mode).
         var cardsMutated = false
         for cIdx in _snapshot.cards.indices.reversed() {

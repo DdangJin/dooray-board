@@ -817,11 +817,11 @@ public final class AppSessionCoordinator {
     public func replayNotification(id: UUID) {
         let effects = engine.replayNotification(id: id, fallbackCandidates: watcherFallbackCandidates)
         if !effects.isEmpty {
-            if effects.contains(where: {
-                guard case .showBanner(let item) = $0 else { return false }
-                return item.id == id
-            }) {
-                overlayCoordinator.prioritizeSpaceHiddenBanner(id: id)
+            if let bannerID = effects.lazy.compactMap({ effect -> UUID? in
+                guard case .showBanner(let item) = effect, item.containsReceipt(id: id) else { return nil }
+                return item.id
+            }).first {
+                overlayCoordinator.prioritizeSpaceHiddenBanner(id: bannerID)
             }
             applyEffects(effects)
             onStatusIconNeedsUpdate?()

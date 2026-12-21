@@ -238,10 +238,12 @@ extension BoardEngine {
             case recentContext(ActivationContext)
         }
         let resolved: Target? = lock.withLock {
-            if bannerNotifications.contains(where: { $0.id == notificationId }) {
-                return .cardOrBanner(notificationId)
+            if let banner = bannerNotifications.first(where: { $0.containsReceipt(id: notificationId) }) {
+                return .cardOrBanner(banner.id)
             }
-            if let card = _snapshot.cards.first(where: { $0.id == notificationId || $0.retainedMessages.contains(where: { $0.id == notificationId }) }) {
+            if let card = _snapshot.cards.first(where: { card in
+                card.id == notificationId || card.retainedMessages.contains { $0.containsReceipt(id: notificationId) }
+            }) {
                 return .cardOrBanner(card.id)
             }
             let settings = settingsStore.load()
@@ -445,7 +447,7 @@ extension BoardEngine {
             if displayMode == .dedicatedBoard, !isBoardPresented {
                 isVisible = false
             } else if displayMode == .banner, !_snapshot.isBannerStackHidden, let presentedBanners {
-                isVisible = presentedBanners.contains { $0.hasSameLocalDelivery(as: item) }
+                isVisible = presentedBanners.contains { $0.containsLocalReceipt(matching: item) }
             } else {
                 isVisible = isRecentNotificationVisibleLocked(item, displayMode: displayMode)
             }
