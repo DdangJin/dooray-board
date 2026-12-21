@@ -1428,6 +1428,31 @@ struct DoorayLogWatcherTests {
         }
     }
 
+    @Test(arguments: [false, true])
+    func completePrefixRoomTitleDoesNotInheritAnotherRoomsReadState(mapLongerTitle: Bool) throws {
+        try withTempDirectory { dir in
+            let path = dir.appendingPathComponent("log.log").path
+            let short = String(repeating: "a", count: 80)
+            let long = short + String(repeating: "b", count: 41)
+            let (mapped, unknown) = mapLongerTitle ? (long, short) : (short, long)
+            try """
+            [info] 노티 :: {"channelId":"201","title":"\(mapped)"}
+
+            """.write(toFile: path, atomically: true, encoding: .utf8)
+
+            let clock = FakeClock()
+            let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: path, clock: clock,
+                                           scheduler: FakeScheduler(clock: clock), callbackQueue: nil)
+            watcher.seedForTesting()
+            try append("[info] TenantDataStore.data :: Set\n\"\" -> \"201\"\n", to: path)
+            watcher.readIncrementalForTesting(emitEvents: true)
+
+            #expect(watcher.lookupChannelId(forTitle: unknown) == nil)
+            #expect(!watcher.isAlreadyRead(channelId: nil, title: unknown, deliveredDate: clock.now()))
+            #expect(watcher.isAlreadyRead(channelId: nil, title: mapped, deliveredDate: clock.now()))
+        }
+    }
+
     @Test("A 128-unit title shared by an exact and a truncated candidate cannot suppress unread alerts",
           arguments: [false, true])
     func exactAndTruncatedThreadTitleCollision(hasTenantPrefix: Bool) throws {

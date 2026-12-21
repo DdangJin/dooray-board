@@ -1111,7 +1111,6 @@ public enum ChannelTitleMatcher {
         if isExactNormalizedMatch(normA: normA, infoA: infoA, normB: normB, infoB: infoB) {
             return true
         }
-        guard max(lhs.utf16.count, rhs.utf16.count) > 120 else { return false }
         return isTruncatedPrefixMatch(rawA: lhs, normA: normA, infoA: infoA, rawB: rhs, normB: normB, infoB: infoB)
     }
 
@@ -1132,7 +1131,6 @@ public enum ChannelTitleMatcher {
         guard !norm.isEmpty else { return nil }
         let info = stripTenantInfo(from: norm)
         let boundary = isOSTruncatedTitle(title)
-        let titleLength = title.utf16.count
         let visibleLength = info.stripped.utf16.count
         var qualified: CachedTitleMapping?
         var normalized: CachedTitleMapping?
@@ -1151,8 +1149,7 @@ public enum ChannelTitleMatcher {
                 combine(candidate, into: &qualified)
             } else if isExactNormalizedMatch(normA: norm, infoA: info, normB: keyNorm, infoB: keyInfo) {
                 combine(candidate, into: &normalized)
-            } else if max(titleLength, key.utf16.count) > 120,
-                      isTruncatedPrefixMatch(rawA: title, normA: norm, infoA: info, rawB: key, normB: keyNorm, infoB: keyInfo) {
+            } else if isTruncatedPrefixMatch(rawA: title, normA: norm, infoA: info, rawB: key, normB: keyNorm, infoB: keyInfo) {
                 combine(candidate, into: &prefix)
                 if boundary && keyInfo.stripped.utf16.count > visibleLength {
                     combine(candidate, into: &longerPrefix)
@@ -1190,7 +1187,7 @@ public enum ChannelTitleMatcher {
             return titleToChannelId[best]
         }
         let prefixMatches = titleToChannelId.keys.filter { key in
-            guard max(titleUTF16Count, key.utf16.count) > 120 else { return false }
+            guard max(titleUTF16Count, key.utf16.count) >= osTruncatedTitleUTF16Length else { return false }
             let normB = comparisonKey(key)
             guard !normB.isEmpty else { return false }
             return isTruncatedPrefixMatch(
@@ -1243,45 +1240,23 @@ public enum ChannelTitleMatcher {
         normB: String,
         infoB: (stripped: String, hadPrefix: Bool)
     ) -> Bool {
-        let maxOriginalRawLen = max(rawA.utf16.count, rawB.utf16.count)
-        guard maxOriginalRawLen > 120 else { return false }
-        if isPairTruncatedPrefix(
-            rawA: rawA,
-            normA: normA,
-            rawB: rawB,
-            normB: normB,
-            maxOriginalRawLen: maxOriginalRawLen
-        ) {
+        guard max(rawA.utf16.count, rawB.utf16.count) >= osTruncatedTitleUTF16Length else { return false }
+        if isPairTruncatedPrefix(rawA: rawA, normA: normA, rawB: rawB, normB: normB) {
             return true
         }
-        guard !(infoA.hadPrefix && infoB.hadPrefix) else { return false }
-        let strippedRawA = stripTenantInfo(from: rawA).stripped
-        let strippedRawB = stripTenantInfo(from: rawB).stripped
-        return isPairTruncatedPrefix(
-            rawA: strippedRawA,
-            normA: infoA.stripped,
-            rawB: strippedRawB,
-            normB: infoB.stripped,
-            maxOriginalRawLen: maxOriginalRawLen
-        )
+        guard !(infoA.hadPrefix && infoB.hadPrefix), infoA.hadPrefix || infoB.hadPrefix else { return false }
+        return isPairTruncatedPrefix(rawA: rawA, normA: infoA.stripped, rawB: rawB, normB: infoB.stripped)
     }
 
-    private static func isPairTruncatedPrefix(
-        rawA: String,
-        normA: String,
-        rawB: String,
-        normB: String,
-        maxOriginalRawLen: Int
-    ) -> Bool {
+    private static func isPairTruncatedPrefix(rawA: String, normA: String, rawB: String, normB: String) -> Bool {
         guard !normA.isEmpty, !normB.isEmpty else { return false }
         // Never match a parent room name against a thread title ("room | body").
         guard normA.contains(" | ") == normB.contains(" | ") else { return false }
-        guard maxOriginalRawLen > 120 else { return false }
-        let (shortRaw, shortNorm, _, longNorm) = normA.utf16.count <= normB.utf16.count
-            ? (rawA, normA, rawB, normB)
-            : (rawB, normB, rawA, normA)
-        guard shortNorm.utf16.count >= 80 || shortRaw.utf16.count >= 80 else { return false }
-        return longNorm.hasPrefix(shortNorm)
+        let (shortRaw, shortNorm, longNorm) = normA.utf16.count <= normB.utf16.count
+            ? (rawA, normA, normB)
+            : (rawB, normB, normA)
+        // A long title alone is not evidence that its shorter prefix was cut.
+        return isOSTruncatedTitle(shortRaw) && longNorm.hasPrefix(shortNorm)
     }
 
     private static func bestKey(from candidates: [String], lastSeenAt: [String: Date]) -> String? {

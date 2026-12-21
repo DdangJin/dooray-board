@@ -178,6 +178,41 @@ struct BoardEngineTests {
         #expect(h.engine.snapshot.dailyHandledCount == (sameOrigin ? 2 : 1))
     }
 
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner],
+          ["complete titles", "different IDs", "normalized title", "OS truncation", "conflicting mapping"])
+    func prefixRoomTitlesDoNotShareDismissalWithoutTruncationEvidence(mode: DisplayMode, scenario: String) throws {
+        let shared = String(repeating: "a", count: 80)
+        let complete = shared + String(repeating: "b", count: 41)
+        let boundary = complete + String(repeating: "c", count: 7)
+        let full = boundary + " follow-up"
+        let (firstTitle, secondTitle) = switch scenario {
+        case "normalized title": ("[TEAM] " + shared, shared)
+        case "OS truncation", "conflicting mapping": (boundary, full)
+        default: (shared, complete)
+        }
+        let cachedTitles = scenario == "conflicting mapping" ? [boundary: "901", full: "902"] : [:]
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, cachedTitleToChannelId: cachedTitles))
+        let first = makeNotif(recId: 1, title: firstTitle, body: "Alex: Schedule posted",
+                              deliveredDate: h.clock.now(), channelId: scenario == "different IDs" ? "901" : nil)
+        let second = makeNotif(recId: 2, title: secondTitle, body: "Blair: Notes published",
+                               deliveredDate: h.clock.now().addingTimeInterval(1),
+                               channelId: scenario == "different IDs" ? "902" : nil)
+
+        h.engine.showBatch([first, second])
+
+        let shouldGroup = scenario == "normalized title" || scenario == "OS truncation"
+        #expect(h.engine.visibleCount == (shouldGroup ? 1 : 2))
+        switch mode {
+        case .banner:
+            h.engine.dismissBanner(notificationId: second.id)
+        case .dedicatedBoard:
+            let card = try #require(h.engine.snapshot.cards.first { $0.messages.contains { $0.id == second.id } })
+            h.engine.dismissCard(cardId: card.id)
+        }
+        #expect(h.engine.recentHistory().filter(\.isCurrentlyVisible).map(\.id) == (shouldGroup ? [] : [first.id]))
+        #expect(h.engine.snapshot.dailyHandledCount == (shouldGroup ? 2 : 1))
+    }
+
     @Test(arguments: ["title discovery", "thread confirmation"])
     func reconciliationOnlyUpdatesDeliveriesFromItsOrigin(event: String) throws {
         let resolver = SwitchingDeepLinkResolver()
