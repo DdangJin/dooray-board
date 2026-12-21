@@ -111,7 +111,7 @@ public final class BoardCardView: AccessibleCardContainerView {
 
     private struct MessageTextCacheKey: Hashable {
         let messageId: UUID
-        let repeatCount: Int
+        let deliveredDate: Date
         let fontSizeKey: Int
         let isPrimary: Bool
         let isBotCard: Bool
@@ -122,7 +122,13 @@ public final class BoardCardView: AccessibleCardContainerView {
         let timeZoneIdentifier: String
     }
     private var formattedMessageCache: [MessageTextCacheKey: NSAttributedString] = [:]
-    private var messageTimeLabels: [(label: NSTextField, deliveredDate: Date)] = []
+    private struct MessageField {
+        let label: NSTextField
+        let id: UUID
+        let timeCue: Date?
+    }
+    private var messageFields: [MessageField] = []
+    private weak var countLabel: NSTextField?
     public private(set) var contentRebuildCountForTesting: Int = 0
     public let timeLabel = NSTextField(labelWithString: "")
 
@@ -280,12 +286,52 @@ public final class BoardCardView: AccessibleCardContainerView {
         buildContent()
     }
 
-    private static func hasStructuralChange(lhs: ChannelCard, rhs: ChannelCard) -> Bool {
-        lhs.id != rhs.id
-            || lhs.channelId != rhs.channelId
-            || lhs.title != rhs.title
-            || lhs.messages != rhs.messages
-            || lhs.overflowMessageCount != rhs.overflowMessageCount
+    private func patchMessagesIfPossible(_ next: ChannelCard) -> Bool {
+        guard card.id == next.id, card.channelId == next.channelId, card.title == next.title,
+              card.thread == next.thread else { return false }
+        let priority = next.highestPriority
+        guard card.highestPriority == priority else { return false }
+        let old = card.messages
+        let new = next.messages
+        if old == new && card.overflowMessageCount == next.overflowMessageCount { return true }
+        guard !privacyModeEnabled, !isExpanded else { return false }
+        let limit = scale.maxMessagesToShow(isDense: isDense)
+        let count = min(limit, new.count)
+        guard count == min(limit, old.count), messageFields.count == count,
+              (old.count > limit) == (new.count > limit) else { return false }
+
+        // A fixed slot keeps its font and line limit. Validate every row before mutating any.
+        for index in 0..<count where old[index] != new[index] {
+            guard old[index].attachment == nil, new[index].attachment == nil,
+                  old[index].repeatCount == 1, new[index].repeatCount == 1 else { return false }
+        }
+        if card.totalMessageCount != next.totalMessageCount {
+            guard let countLabel, next.totalMessageCount > 1 else { return false }
+            let previousWidth = ceil(countLabel.intrinsicContentSize.width)
+            countLabel.stringValue = "\(next.totalMessageCount)건"
+            topRowSingleLineWidth += ceil(countLabel.intrinsicContentSize.width) - previousWidth
+            guard (topRowSingleLineWidth > frame.width - 2 * scale.padding) == isTopRowStacked else { return false }
+        }
+        if old.count != new.count, let expandButton {
+            let hidden = new.count - limit
+            expandButton.setTitle("이전 메시지 \(hidden)건 펼치기", toolTip: "숨겨진 이전 메시지 \(hidden)건 펼치기")
+        }
+        for index in 0..<count where old[index] != new[index] {
+            let slot = count - 1 - index
+            let msg = new[index]
+            let label = messageFields[slot].label
+            label.attributedStringValue = formatMessageAttributedString(
+                message: msg, displayBody: msg.cleanBody, fontSize: messageFontSize(primary: index == 0),
+                isPrimary: index == 0, isBotCard: priority == .bot, showTimeCue: count > 1
+            )
+            messageFields[slot] = MessageField(label: label, id: msg.id, timeCue: count > 1 ? msg.deliveredDate : nil)
+        }
+        return true
+    }
+
+    private func messageFontSize(primary: Bool) -> CGFloat {
+        let size = scale.bodyFontSize(multiplier: fontMultiplier, isDense: isDense)
+        return primary ? size : min(size, max(scaledFontFloor(12), size - 3))
     }
 
     public func configure(
@@ -308,8 +354,7 @@ public final class BoardCardView: AccessibleCardContainerView {
             self.frame = frame
         }
         let isNowNarrow = (frame.width < 360)
-        let sameStructure = !Self.hasStructuralChange(lhs: self.card, rhs: card)
-            && self.scale == scale
+        let sameLayout = self.scale == scale
             && self.isDense == isDense
             && self.isExpanded == isExpanded
             && abs(self.fontMultiplier - fontMultiplier) < 0.001
@@ -337,7 +382,7 @@ public final class BoardCardView: AccessibleCardContainerView {
             formattedMessageCache.removeAll()
         }
 
-        if sameStructure && !motionChanged {
+        if sameLayout && !motionChanged && patchMessagesIfPossible(card) {
             let metaChanged = (self.card != card) || (self.isHighlighted != isHighlighted)
             self.card = card
             self.isHighlighted = isHighlighted
@@ -396,8 +441,10 @@ public final class BoardCardView: AccessibleCardContainerView {
     }
 
     func refreshMessageTimestamps() {
-        for (label, deliveredDate) in messageTimeLabels {
-            let time = BoardFormatters.formatTime(deliveredDate, calendar: calendar)
+        for field in messageFields {
+            guard let timeCue = field.timeCue else { continue }
+            let label = field.label
+            let time = BoardFormatters.formatTime(timeCue, calendar: calendar)
             guard !label.stringValue.hasPrefix(time) else { continue }
             let text = NSMutableAttributedString(attributedString: label.attributedStringValue)
             // BoardFormatters.formatTime renders a fixed-width HH:mm prefix.
@@ -700,7 +747,15 @@ public final class BoardCardView: AccessibleCardContainerView {
 
     private func rebuildContent() {
         contentRebuildCountForTesting += 1
-        messageTimeLabels.removeAll(keepingCapacity: true)
+        var reusable: [UUID: NSTextField] = [:]
+        if !privacyModeEnabled {
+            for field in messageFields {
+                field.label.removeFromSuperview()
+                reusable[field.id] = field.label
+            }
+        }
+        messageFields.removeAll(keepingCapacity: true)
+        countLabel = nil
         clickableAttachmentBoxes.removeAll()
         mediaViews.forEach { $0.animates = false }
         mediaViews.removeAll(keepingCapacity: true)
@@ -730,10 +785,11 @@ public final class BoardCardView: AccessibleCardContainerView {
         for subview in subviews {
             subview.removeFromSuperview()
         }
-        buildContent()
+        buildContent(reusing: reusable)
     }
 
-    private func buildContent() {
+    private func buildContent(reusing oldFields: consuming [UUID: NSTextField] = [:]) {
+        var reusable = oldFields
         let pad = scale.padding
         let prio = card.highestPriority
 
@@ -873,13 +929,13 @@ public final class BoardCardView: AccessibleCardContainerView {
         topRowViews.append(titleLabel)
 
         if card.totalMessageCount > 1 {
-            topRowViews.append(
-                makePill(
-                    text: "\(card.totalMessageCount)건",
-                    background: BoardColors.textWhite(alpha: 0.18),
-                    textColor: BoardColors.textWhite(alpha: 0.92)
-                )
+            let badge = makePillWithLabel(
+                text: "\(card.totalMessageCount)건",
+                background: BoardColors.textWhite(alpha: 0.18),
+                textColor: BoardColors.textWhite(alpha: 0.92)
             )
+            countLabel = badge.label
+            topRowViews.append(badge.container)
         }
 
         let spacer = NSView()
@@ -1021,7 +1077,7 @@ public final class BoardCardView: AccessibleCardContainerView {
                     return nil
                 }
                 let hasAttachment = richAttachment != nil || previewImage != nil
-                let fontSize = isPrimaryMsg ? bodyFontSize : min(bodyFontSize, max(scaledFontFloor(12), bodyFontSize - 3))
+                let fontSize = messageFontSize(primary: isPrimaryMsg)
                 let maxLines: Int
                 if isExpanded {
                     maxLines = hasAttachment ? 3 : 6
@@ -1035,7 +1091,7 @@ public final class BoardCardView: AccessibleCardContainerView {
 
                 let hasBodyOrSender = !displayBody.isEmpty || !(msg.sender ?? "").isEmpty
                 if hasBodyOrSender || !hasAttachment {
-                    let msgLabel = NSTextField(wrappingLabelWithString: "")
+                    let msgLabel = reusable.removeValue(forKey: msg.id) ?? NSTextField(wrappingLabelWithString: "")
                     msgLabel.attributedStringValue = formatMessageAttributedString(
                         message: msg,
                         displayBody: displayBody,
@@ -1044,9 +1100,9 @@ public final class BoardCardView: AccessibleCardContainerView {
                         isBotCard: prio == .bot,
                         showTimeCue: visibleMessages.count > 1
                     )
-                    if visibleMessages.count > 1 {
-                        messageTimeLabels.append((msgLabel, msg.deliveredDate))
-                    }
+                    messageFields.append(MessageField(
+                        label: msgLabel, id: msg.id, timeCue: visibleMessages.count > 1 ? msg.deliveredDate : nil
+                    ))
                     msgLabel.usesSingleLineMode = false
                     msgLabel.lineBreakMode = .byTruncatingTail
                     msgLabel.maximumNumberOfLines = hasAttachment ? min(maxLines, 2) : maxLines
@@ -1771,7 +1827,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     ) -> NSAttributedString {
         let key = MessageTextCacheKey(
             messageId: message.id,
-            repeatCount: message.repeatCount,
+            deliveredDate: message.deliveredDate,
             fontSizeKey: Int(round(fontSize * 10)),
             isPrimary: isPrimary,
             isBotCard: isBotCard,
