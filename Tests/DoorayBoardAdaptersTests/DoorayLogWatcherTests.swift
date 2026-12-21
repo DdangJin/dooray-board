@@ -434,24 +434,27 @@ struct DoorayLogWatcherTests {
             watcher.readIncrementalForTesting()
             let oldZero = clock.now()
 
-            if changesAccount { accountGeneration.withLock { $0 += 1 } }
-            scheduler.advance(by: 1.2, drain: watcher.syncForTesting)
-            #expect(receipts.elements == (changesAccount ? [] : [oldZero]))
+            let deadline = oldZero.addingTimeInterval(1.2)
+            scheduler.advance(to: deadline, drain: watcher.syncForTesting)
+            #expect(receipts.elements.isEmpty)
 
+            if changesAccount { accountGeneration.withLock { $0 += 1 } }
             var arrival = DoorayNotification(
                 recId: 1, title: "Room", subtitle: nil, body: "Incoming alert",
                 deliveredDate: oldZero, isTest: false
             )
             arrival.tenantHost = host
             engine.show(arrival)
-            #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == (changesAccount ? [arrival.id] : []))
+            #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == [arrival.id])
 
             // The old block's value arriving later cannot become a new-account zero.
             try append("2 -> 0\n", to: log.path)
             watcher.readIncrementalForTesting()
+            #expect(receipts.elements.isEmpty)
             scheduler.advance(by: 3, drain: watcher.syncForTesting)
-            let earlierReceipts = changesAccount ? [] : [oldZero, oldZero.addingTimeInterval(1.2)]
+            let earlierReceipts = changesAccount ? [] : [deadline]
             #expect(receipts.elements == earlierReceipts)
+            #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == (changesAccount ? [arrival.id] : []))
 
             let newZero = clock.now()
             try append("[info] CountStore.data :: Set\n2 -> 0\n", to: log.path)
@@ -1148,6 +1151,120 @@ struct DoorayLogWatcherTests {
 
             scheduler.advance(to: confirmationTime.addingTimeInterval(1.2), drain: watcher.syncForTesting)
             #expect(confirmations.elements == (dropsAgain ? [confirmationTime] : []))
+        }
+    }
+
+    enum SplitCountRebound: Sendable {
+        case marker, headerNewline, betweenLines, value, valueNewline
+    }
+
+    @Test("A split CountStore rebound cannot confirm zero before either line finishes",
+          arguments: [SplitCountRebound.marker, .headerNewline, .betweenLines, .value, .valueNewline])
+    func splitCountStoreRebound(_ split: SplitCountRebound) throws {
+        try withTempDirectory { dir in
+            let log = dir.appendingPathComponent("log.log")
+            try Data().write(to: log)
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path,
+                clock: clock, scheduler: scheduler, callbackQueue: nil
+            )
+            let confirmations = LockedArray<Date>()
+            let restoredCounts = LockedArray<Int>()
+            watcher.onEvent = { event in
+                switch event {
+                case .allReadBefore(let date, _): confirmations.append(date)
+                case .unreadCountIncreased(_, let newCount): restoredCounts.append(newCount)
+                default: break
+                }
+            }
+            watcher.seedForTesting()
+
+            let zeroTime = clock.now()
+            try append("[info] CountStore.data :: Set\n107 -> 0\n", to: log.path)
+            watcher.readIncrementalForTesting()
+            let deadline = zeroTime.addingTimeInterval(1.2)
+            scheduler.advance(to: deadline.addingTimeInterval(-0.03))
+            let (prefix, suffix) = switch split {
+            case .marker: ("[info] CountSto", "re.data :: Set\n0 -> 107\n")
+            case .headerNewline: ("[info] CountStore.data :: Set", "\n0 -> 107\n")
+            case .betweenLines: ("[info] CountStore.data :: Set\n", "0 -> 107\n")
+            case .value: ("[info] CountStore.data :: Set\n0 -> 1", "07\n")
+            case .valueNewline: ("[info] CountStore.data :: Set\n0 -> 107", "\n")
+            }
+            try append(prefix, to: log.path)
+            if split == .value { watcher.readIncrementalForTesting() }
+
+            scheduler.advance(to: deadline, drain: watcher.syncForTesting)
+            #expect(confirmations.elements.isEmpty)
+            let alreadyRead = watcher.isAlreadyRead(channelId: "55599", title: "Fixture room", deliveredDate: zeroTime)
+            #expect(!alreadyRead)
+            #expect(restoredCounts.elements.isEmpty)
+
+            // The original deadline can pass without the writer finishing either line.
+            scheduler.advance(by: 2, drain: watcher.syncForTesting)
+            #expect(confirmations.elements.isEmpty)
+            try append(suffix, to: log.path)
+            watcher.readIncrementalForTesting()
+            #expect(restoredCounts.elements == [107])
+            #expect(confirmations.elements.isEmpty)
+
+            let laterZero = clock.now()
+            try append("[info] CountStore.data :: Set\n107 -> 0\n", to: log.path)
+            watcher.readIncrementalForTesting()
+            scheduler.advance(to: laterZero.addingTimeInterval(1.19), drain: watcher.syncForTesting)
+            #expect(confirmations.elements.isEmpty)
+            scheduler.advance(to: laterZero.addingTimeInterval(1.2), drain: watcher.syncForTesting)
+            #expect(confirmations.elements == [laterZero])
+        }
+    }
+
+    enum ZeroCountTail: Sendable {
+        case unrelatedPartial, otherBlock, notificationText, unfinishedCount, abandonedCount
+    }
+
+    @Test("Genuine zero confirms once unrelated or zero-count bytes are accounted for",
+          arguments: [ZeroCountTail.unrelatedPartial, .otherBlock, .notificationText, .unfinishedCount, .abandonedCount])
+    func genuineZeroWithTrailingLogBytes(_ tail: ZeroCountTail) throws {
+        try withTempDirectory { dir in
+            let log = dir.appendingPathComponent("log.log")
+            try Data().write(to: log)
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path,
+                clock: clock, scheduler: scheduler, callbackQueue: nil
+            )
+            let confirmations = LockedArray<Date>()
+            watcher.onEvent = { event in
+                if case .allReadBefore(let date, _) = event { confirmations.append(date) }
+            }
+            watcher.seedForTesting()
+
+            let zeroTime = clock.now()
+            try append("[info] CountStore.data :: Set\n107 -> 0\n", to: log.path)
+            watcher.readIncrementalForTesting()
+            let deadline = zeroTime.addingTimeInterval(1.2)
+            scheduler.advance(to: deadline.addingTimeInterval(-0.03))
+            let (prefix, suffix, waits) = switch tail {
+            case .unrelatedPartial: ("[info] unrelated output", "\n", false)
+            case .otherBlock: ("[info] TenantDataStore.data :: Set\n\"\" -> \"555", "01\"\n", false)
+            case .notificationText: ("[info] 노티 :: {\"title\":\"CountStore.data :: Set", "\"}\n", false)
+            case .unfinishedCount: ("[info] CountStore.data :: Set\n0 -> ", "0\n", true)
+            case .abandonedCount: ("[info] CountStore.data :: Set\n", "[info] unrelated output\n", true)
+            }
+            try append(prefix, to: log.path)
+            #expect(confirmations.elements.isEmpty)
+
+            scheduler.advance(to: deadline, drain: watcher.syncForTesting)
+            #expect(confirmations.elements == (waits ? [] : [zeroTime]))
+
+            try append(suffix, to: log.path)
+            watcher.readIncrementalForTesting()
+            #expect(confirmations.elements == [zeroTime])
+            scheduler.advance(by: 4, drain: watcher.syncForTesting)
+            #expect(confirmations.elements == [zeroTime])
         }
     }
 

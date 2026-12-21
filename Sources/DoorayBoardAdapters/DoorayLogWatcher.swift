@@ -5,9 +5,12 @@ import Foundation
 public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private static let lineTrimChars = CharacterSet(charactersIn: "\r\n")
     private static let quoteTrimChars = CharacterSet(charactersIn: "\"")
-    private static let markerTenantDataBytes = Data("TenantDataStore.data :: Set".utf8)
-    private static let markerCountStoreBytes = Data("CountStore.data :: Set".utf8)
-    private static let markerNotiBytes = Data("노티 :: {".utf8)
+    private static let markerTenantData = "TenantDataStore.data :: Set"
+    private static let markerCountStore = "CountStore.data :: Set"
+    private static let markerNoti = "노티 :: {"
+    private static let markerTenantDataBytes = Data(markerTenantData.utf8)
+    private static let markerCountStoreBytes = Data(markerCountStore.utf8)
+    private static let markerNotiBytes = Data(markerNoti.utf8)
     private static let markerDeepLinkBytes = Data("DEEP LINK ::".utf8)
     private static let markerViewUrlBytes = Data("ViewUrlStore.data :: Set".utf8)
     private static let markerViewActionBytes = Data("ViewAction :: URL 이동 완료".utf8)
@@ -153,6 +156,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private var lastReadAtByChannel: [String: Date] = [:]
     private var lastAllReadAt: Date?
     private var allReadGeneration: UInt64 = 0
+    private var dueAllReadAt: Date?
     private var currentActiveChannelId: String?
     private var currentUnreadCount: Int?
     private var pendingAllReadToken: (any SchedulerToken)?
@@ -601,6 +605,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         allReadGeneration &+= 1
         pendingAllReadToken?.cancel()
         pendingAllReadToken = nil
+        dueAllReadAt = nil
     }
 
     private func scheduleAllReadConfirmation(observedAt: Date) {
@@ -616,10 +621,10 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 guard let self else { return }
                 let confirm = {
                     guard self.allReadGeneration == generation else { return }
+                    self.pendingAllReadToken = nil
+                    self.dueAllReadAt = observedAt
                     // Catch a rebound already on disk but still inside the file-event debounce.
-                    self.readNewBytes(emitEvents: true, allowDirWatch: false, requireStableSnapshot: true)
-                    guard self.allReadGeneration == generation else { return }
-                    self.confirmAllRead(observedAt: observedAt)
+                    self.readNewBytes(emitEvents: true, allowDirWatch: false, atAllReadDeadline: true)
                 }
                 if DispatchQueue.getSpecific(key: self.watchQueueKey) == true {
                     confirm()
@@ -630,8 +635,37 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
     }
 
+    private func confirmDueAllRead() {
+        guard let observedAt = dueAllReadAt, !hasUnfinishedCountStoreRecord() else { return }
+        dueAllReadAt = nil
+        confirmAllRead(observedAt: observedAt)
+    }
+
+    private func hasUnfinishedCountStoreRecord() -> Bool {
+        let partial = currentLogRecords.partial
+        let firstByte = partial.drop(while: { $0 == 0x20 || $0 == 0x09 }).first
+        if case .countStore = pendingBlock, firstByte != 0x5B {
+            // A new bracketed entry ends block lookahead; otherwise the value may still arrive.
+            return true
+        }
+        guard !partial.isEmpty else { return false }
+        let line = String(decoding: partial, as: UTF8.self)
+        let notification = line.range(of: Self.markerNoti)
+        let header = line[..<(notification?.lowerBound ?? line.endIndex)]
+        if header.contains(Self.markerTenantData) { return false }
+        if header.contains(Self.markerCountStore) { return true }
+        guard notification == nil else { return false }
+
+        // Look for a split marker after the optional bracketed timestamp/level prefix.
+        var message = header.drop(while: { $0 == " " || $0 == "\t" })
+        while message.first == "[" {
+            guard let end = message.firstIndex(of: "]") else { return true }
+            message = message[message.index(after: end)...].drop(while: { $0 == " " || $0 == "\t" })
+        }
+        return Self.markerCountStore.hasPrefix(message)
+    }
+
     private func confirmAllRead(observedAt: Date) {
-        pendingAllReadToken = nil
         let isZero = mapLock.withLock {
             guard hasCurrentTenantLocked, currentUnreadCount == 0 else { return false }
             lastAllReadAt = observedAt
@@ -948,7 +982,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     private func readNewBytes(
-        emitEvents: Bool, allowDirWatch: Bool = true, requireStableSnapshot: Bool = false
+        emitEvents: Bool, allowDirWatch: Bool = true, atAllReadDeadline: Bool = false
     ) {
         guard !emitEvents || !allowDirWatch || isRunning else { return }
         let host = currentHost
@@ -972,9 +1006,13 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
 
         // Skip descriptor I/O when the live log is unchanged and fully consumed.
-        if lastLogStat == pathStat { return }
+        if lastLogStat == pathStat {
+            if atAllReadDeadline { confirmDueAllRead() }
+            return
+        }
         do {
-            if try readLiveSnapshot(pathStat, emitEvents: emitEvents, requireStableSnapshot: requireStableSnapshot) {
+            if try readLiveSnapshot(pathStat, emitEvents: emitEvents, requireStableSnapshot: dueAllReadAt != nil) {
+                confirmDueAllRead()
                 return
             }
         } catch {
@@ -984,7 +1022,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
         lastLogStat = nil
         // A missing, unreadable or changing live file cannot corroborate the observed zero.
-        if pendingAllReadToken != nil { cancelPendingAllRead() }
+        if pendingAllReadToken != nil || dueAllReadAt != nil { cancelPendingAllRead() }
     }
 
     private func readLiveSnapshot(
@@ -1140,7 +1178,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
 
         // A marker written inside notification JSON is not a new log header.
-        let notificationMarker = line.range(of: "노티 :: {")
+        let notificationMarker = line.range(of: Self.markerNoti)
         let header = line[..<(notificationMarker?.lowerBound ?? line.endIndex)]
         if header.contains("DEEP LINK ::")
             || header.contains("ViewUrlStore.data :: Set")
@@ -1158,12 +1196,12 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
 
         // The daily log contributes only title mappings and a recent reload marker.
         if archiveSeedAt == nil {
-            if header.contains("TenantDataStore.data :: Set") {
+            if header.contains(Self.markerTenantData) {
                 pendingBlock = .tenantData(logTimestamp(in: line))
                 pendingBlockRemainingLines = 3
                 return
             }
-            if header.contains("CountStore.data :: Set") {
+            if header.contains(Self.markerCountStore) {
                 pendingBlock = .countStore(logTimestamp(in: line))
                 pendingBlockRemainingLines = 3
                 return
