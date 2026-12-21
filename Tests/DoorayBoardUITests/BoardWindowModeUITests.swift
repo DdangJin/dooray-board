@@ -234,6 +234,45 @@ final class BoardWindowModeUITests: XCTestCase {
         XCTAssertEqual(panel.frame.maxY, beforeShrink.maxY)
     }
 
+    func testOutwardDragFitsSmallDisplay() throws {
+        let visible = DisplayRect(x: -5000, y: -5000, width: 600, height: 400)
+        let small = DisplayDescriptor(
+            displayId: 3, name: "Small offscreen display", frame: visible, visibleFrame: visible, isPrimary: true
+        )
+        let settings = windowSettings(target: small)
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { [small] },
+            settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            snoozeOptionsProvider: { [] }
+        )
+        var committedFrames: [DisplayRect] = []
+        coordinator.onBoardWindowFrameCommitted = { frame, _ in committedFrames.append(frame) }
+        defer { coordinator.stop() }
+
+        coordinator.apply([.renderBoard(boardSnapshot())])
+        let panel = try XCTUnwrap(coordinator.boardPanelForTesting)
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), visible)
+
+        panel.simulateWindowInteractionForTesting(
+            resizeEdges: .right, mouseFrom: .zero, to: NSPoint(x: 4, y: 0), finish: false
+        )
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), visible)
+        XCTAssertTrue(committedFrames.isEmpty)
+
+        panel.finishWindowInteractionForTesting()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), visible)
+        XCTAssertEqual(committedFrames, [visible])
+
+        panel.simulateWindowInteractionForTesting(
+            resizeEdges: [.left, .bottom], mouseFrom: .zero, to: NSPoint(x: -4, y: -4), finish: false
+        )
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), visible)
+        panel.finishWindowInteractionForTesting()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), visible)
+        XCTAssertEqual(committedFrames, [visible, visible])
+    }
+
     func testEdgeDragKeepsBoardWithinSmallDisplay() throws {
         let visible = DisplayRect(x: -5000, y: -5000, width: 600, height: 400)
         let small = DisplayDescriptor(
@@ -347,6 +386,64 @@ final class BoardWindowModeUITests: XCTestCase {
         coordinator.relayoutIfNeeded()
         XCTAssertEqual(panel.frame, NSRect(x: -11620, y: -4825, width: 900, height: 600))
         XCTAssertEqual(commits, 0)
+    }
+
+    func testTemporaryDisplayShrinkRestoresOpenBoardToSavedFrame() throws {
+        let saved = DisplayRect(x: -4900, y: -4900, width: 900, height: 600)
+        var settings = windowSettings(target: displayA, saved: saved)
+        let box = DisplaysBox([displayA])
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { box.displays },
+            settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            snoozeOptionsProvider: { [] }
+        )
+        defer { coordinator.stop() }
+
+        var committedFrames: [DisplayRect] = []
+        coordinator.onBoardWindowFrameCommitted = { frame, _ in
+            committedFrames.append(frame)
+            settings.boardWindowFrame = frame
+        }
+        let snapshot = boardSnapshot()
+        coordinator.apply([.renderBoard(snapshot)])
+        let panel = try XCTUnwrap(coordinator.boardPanelForTesting)
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved)
+
+        let smallFrame = DisplayRect(x: -5000, y: -5000, width: 700, height: 400)
+        box.displays = [DisplayDescriptor(
+            displayId: displayA.displayId,
+            name: displayA.name,
+            frame: smallFrame,
+            visibleFrame: smallFrame,
+            isPrimary: true
+        )]
+        coordinator.relayoutIfNeeded()
+        XCTAssertTrue(coordinator.boardPanelForTesting === panel)
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), smallFrame)
+        XCTAssertTrue(committedFrames.isEmpty, "Temporary clipping must not replace the saved placement")
+
+        box.displays = [displayA]
+        coordinator.relayoutIfNeeded()
+        XCTAssertTrue(coordinator.boardPanelForTesting === panel)
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved, "Restoring the display must restore the open board's placement")
+        coordinator.refreshBoardIfEligible()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved, "Ordinary refresh must retain the restored placement")
+        XCTAssertTrue(committedFrames.isEmpty, "Display recovery must not replace the saved placement")
+
+        coordinator.stop()
+        coordinator.apply([.renderBoard(snapshot)])
+        let reopened = try XCTUnwrap(coordinator.boardPanelForTesting)
+        XCTAssertEqual(DisplayRect(nsRect: reopened.frame), saved, "Reopening the board restores the same saved placement")
+
+        reopened.simulateWindowInteractionForTesting(mouseFrom: .zero, to: NSPoint(x: 45, y: 30))
+        let dragged = DisplayRect(x: -4855, y: -4870, width: 900, height: 600)
+        XCTAssertEqual(committedFrames, [dragged])
+        coordinator.refreshBoardIfEligible()
+        XCTAssertEqual(DisplayRect(nsRect: reopened.frame), dragged)
+        coordinator.stop()
+        coordinator.apply([.renderBoard(snapshot)])
+        XCTAssertEqual(coordinator.boardPanelForTesting?.frame, NSRect(displayRect: dragged))
     }
 
     private func controlState(settings: SettingsSnapshot) -> QuickControlState {

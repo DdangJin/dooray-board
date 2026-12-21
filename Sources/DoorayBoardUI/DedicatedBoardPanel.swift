@@ -46,6 +46,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         let kind: Kind
         let startFrame: NSRect
         let startMouse: NSPoint
+        let resizeVisibleFrame: DisplayRect?
         var hasMoved = false
     }
 
@@ -133,8 +134,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public private(set) var standbyViewRebuildCountForTesting: Int = 0
     private weak var botTickerView: BotTickerBarView?
 
-    private var highlightedCardId: UUID?
-    private var pulseHighPriority: Bool = false
+    private var deferredCanvasUpdate: (highlightedCardId: UUID?, pulseHighPriority: Bool)?
+    private var canvasMasksPrivateContent = false
 
     public var onCardActivate: ((UUID, Bool) -> Void)?
     public var onCardDismiss: ((UUID) -> Void)?
@@ -166,7 +167,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public var onRestoreDismissedCard: ((UUID) -> Void)?
     public var onClearAll: ((Bool) -> Void)?
     /// Fired once when a user drag or resize of the window-mode board ends, with the final frame.
-    public var onWindowFrameCommitted: ((NSRect) -> Void)?
+    var onWindowFrameCommitted: ((_ frame: NSRect, _ wasMove: Bool) -> Void)?
     /// Window mode only: non-drag recovery and VoiceOver paths for moving/resizing the board window.
     public var onResetWindowFrame: (() -> Void)?
     public var onStepResizeWindow: ((_ grow: Bool) -> Void)?
@@ -516,7 +517,17 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
 
     private func beginWindowInteraction(_ kind: WindowInteraction.Kind, mouse: NSPoint) {
         guard placement == .window else { return }
-        windowInteraction = WindowInteraction(kind: kind, startFrame: frame, startMouse: mouse)
+        let resizeVisibleFrame: DisplayRect?
+        if case .resize = kind {
+            resizeVisibleFrame = BoardWindowGeometry.holdingDisplay(
+                for: DisplayRect(nsRect: frame), in: displaysProvider()
+            )?.visibleFrame
+        } else {
+            resizeVisibleFrame = nil
+        }
+        windowInteraction = WindowInteraction(
+            kind: kind, startFrame: frame, startMouse: mouse, resizeVisibleFrame: resizeVisibleFrame
+        )
     }
 
     private func continueWindowInteraction(mouse: NSPoint) {
@@ -538,7 +549,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 DisplayRect(nsRect: interaction.startFrame),
                 edges: edges,
                 dx: Double(dx),
-                dy: Double(dy)
+                dy: Double(dy),
+                visibleFrame: interaction.resizeVisibleFrame
             )
             setFrame(NSRect(displayRect: resized), display: true)
             if previousHeaderLayout != HeaderLayoutCompactness.forWidth(resized.width) {
@@ -550,13 +562,20 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     private func endWindowInteraction() {
         guard let interaction = windowInteraction else { return }
         windowInteraction = nil
-        guard interaction.hasMoved else { return }
-        if case .resize = interaction.kind {
+        let wasMove = switch interaction.kind {
+        case .move: true
+        case .resize: false
+        }
+        let resized = !wasMove && interaction.hasMoved
+        if resized {
             refreshHeaderControls()
+        }
+        if resized || deferredCanvasUpdate != nil {
             rebuildCanvas(highlightedCardId: nil, pulseHighPriority: false)
         }
+        guard interaction.hasMoved else { return }
         invalidateShadow()
-        onWindowFrameCommitted?(frame)
+        onWindowFrameCommitted?(frame, wasMove)
     }
 
     private func syncResizeHandles() {
@@ -622,8 +641,6 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         self.settings = settings
         maskOpenUndoToastIfNeeded()
         self.sharingType = settings.hideFromScreenSharing ? .none : .readOnly
-        self.highlightedCardId = highlightedCardId
-        self.pulseHighPriority = pulseHighPriority
         refreshAll(highlightedCardId: highlightedCardId, pulseHighPriority: pulseHighPriority)
     }
 
@@ -1392,6 +1409,16 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
 
     private func rebuildCanvas(highlightedCardId: UUID?, pulseHighPriority: Bool) {
+        let highlightedCardId = highlightedCardId ?? deferredCanvasUpdate?.highlightedCardId
+        let pulseHighPriority = pulseHighPriority || deferredCanvasUpdate?.pulseHighPriority == true
+        // Keep the latest snapshot, but do not reflow the cards until the resize ends.
+        // Masking private content cannot wait for mouse-up.
+        if case .resize? = windowInteraction?.kind, !settings.privacyModeEnabled || canvasMasksPrivateContent {
+            deferredCanvasUpdate = (highlightedCardId, pulseHighPriority)
+            return
+        }
+        deferredCanvasUpdate = nil
+        canvasMasksPrivateContent = settings.privacyModeEnabled
         if let sv = activeScrollView {
             savedScrollY = sv.contentView.bounds.origin.y
         }

@@ -45,10 +45,17 @@ public enum BoardWindowGeometry {
         public let frame: DisplayRect
         /// True when the window was moved onto the target display and the new frame should be saved.
         public let shouldPersist: Bool
+        /// The placement to retry after a temporary display constraint changes.
+        package let unclippedFrame: DisplayRect?
 
         public init(frame: DisplayRect, shouldPersist: Bool) {
+            self.init(frame: frame, shouldPersist: shouldPersist, unclippedFrame: nil)
+        }
+
+        fileprivate init(frame: DisplayRect, shouldPersist: Bool, unclippedFrame: DisplayRect?) {
             self.frame = frame
             self.shouldPersist = shouldPersist
+            self.unclippedFrame = unclippedFrame
         }
     }
 
@@ -114,21 +121,16 @@ public enum BoardWindowGeometry {
             return Placement(frame: defaultFrame(in: target.visibleFrame), shouldPersist: false)
         }
         guard let holder = holdingDisplay(for: candidate, in: displays) else {
-            return Placement(frame: clamped(candidate, into: target.visibleFrame), shouldPersist: false)
+            return temporarilyClipped(candidate, into: target.visibleFrame)
         }
         if isSameDisplay(holder, target) {
-            let visibleFrame = target.visibleFrame
-            let fitsMinimum = visibleFrame.width >= minimumWidth && visibleFrame.height >= minimumHeight
-            let frame = fitsMinimum
-                ? withMinimumSize(candidate)
-                : clamped(candidate, into: visibleFrame)
-            return Placement(frame: frame, shouldPersist: false)
+            return placedOnTarget(candidate, in: target.visibleFrame)
         }
         if current != nil,
            let saved,
            let savedHolder = holdingDisplay(for: saved, in: displays),
            isSameDisplay(savedHolder, target) {
-            return Placement(frame: clamped(saved, into: target.visibleFrame), shouldPersist: false)
+            return placedOnTarget(saved, in: target.visibleFrame)
         }
         return Placement(
             frame: centered(width: candidate.width, height: candidate.height, in: target.visibleFrame),
@@ -136,25 +138,41 @@ public enum BoardWindowGeometry {
         )
     }
 
+    private static func placedOnTarget(_ frame: DisplayRect, in visibleFrame: DisplayRect) -> Placement {
+        if visibleFrame.width < minimumWidth || visibleFrame.height < minimumHeight {
+            return temporarilyClipped(frame, into: visibleFrame)
+        }
+        return Placement(frame: withMinimumSize(frame), shouldPersist: false)
+    }
+
+    private static func temporarilyClipped(_ frame: DisplayRect, into visibleFrame: DisplayRect) -> Placement {
+        let clipped = clamped(frame, into: visibleFrame)
+        return Placement(frame: clipped, shouldPersist: false, unclippedFrame: clipped == frame ? nil : frame)
+    }
+
     /// Applies a resize drag of (`dx`, `dy`) to `start` on the given edges, pinning the opposite edges.
-    /// A frame already below the usual minimum (e.g. fitted to a small display) must not grow on an inward drag.
-    public static func resized(_ start: DisplayRect, edges: ResizeEdges, dx: Double, dy: Double) -> DisplayRect {
+    /// If an axis cannot fit the usual minimum, cap resizing on that axis at the display's available size.
+    public static func resized(
+        _ start: DisplayRect, edges: ResizeEdges, dx: Double, dy: Double, visibleFrame: DisplayRect? = nil
+    ) -> DisplayRect {
         var x = start.x
         var y = start.y
         var w = start.width
         var h = start.height
         let minWidth = min(minimumWidth, start.width)
         let minHeight = min(minimumHeight, start.height)
+        let maxWidth = visibleFrame.flatMap { $0.width < minimumWidth ? $0.width : nil } ?? .infinity
+        let maxHeight = visibleFrame.flatMap { $0.height < minimumHeight ? $0.height : nil } ?? .infinity
         if edges.contains(.right) {
-            w = max(minWidth, start.width + dx)
+            w = min(maxWidth, max(minWidth, start.width + dx))
         } else if edges.contains(.left) {
-            w = max(minWidth, start.width - dx)
+            w = min(maxWidth, max(minWidth, start.width - dx))
             x = start.x + start.width - w
         }
         if edges.contains(.top) {
-            h = max(minHeight, start.height + dy)
+            h = min(maxHeight, max(minHeight, start.height + dy))
         } else if edges.contains(.bottom) {
-            h = max(minHeight, start.height - dy)
+            h = min(maxHeight, max(minHeight, start.height - dy))
             y = start.y + start.height - h
         }
         return DisplayRect(x: x, y: y, width: w, height: h)

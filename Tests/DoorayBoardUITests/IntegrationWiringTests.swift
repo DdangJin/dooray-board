@@ -135,6 +135,77 @@ final class IntegrationWiringTests: XCTestCase {
         XCTAssertTrue(engine.snapshot.dismissedHistory.isEmpty)
     }
 
+    func testBoardDeliveryDuringResizeDefersCardReflowUntilMouseUp() throws {
+        let now = Date(timeIntervalSince1970: 1_796_173_200)
+        let clock = FixedClock(now)
+        let bounds = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let display = DisplayDescriptor(
+            displayId: 1, name: "Offscreen Display", frame: bounds, visibleFrame: bounds, isPrimary: true
+        )
+        let settings = MemorySettings(SettingsSnapshot(
+            displayMode: .dedicatedBoard, filterMode: .priorityAll,
+            targetDisplayName: display.name, targetDisplayId: display.displayId, boardPlacement: .window
+        ))
+        let engine = BoardEngine(
+            clock: clock, calendar: FixedCalendar(), settingsStore: settings, scheduler: InlineScheduler()
+        )
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { [display] },
+            settingsProvider: { settings.load() },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            snoozeOptionsProvider: { [] }
+        )
+        var committedFrames: [DisplayRect] = []
+        coordinator.onBoardWindowFrameCommitted = { frame, _ in committedFrames.append(frame) }
+        defer { coordinator.stop() }
+
+        func notification(_ recId: Int64, body: String, channelId: String = "1001") -> DoorayNotification {
+            DoorayNotification(
+                recId: recId, title: "Room \(channelId)", subtitle: nil, body: body, priority: .group,
+                deliveredDate: clock.now(), isTest: false, channelId: channelId
+            )
+        }
+
+        coordinator.apply(engine.showBatch([notification(1, body: "Initial delivery")]))
+        let panel = try XCTUnwrap(coordinator.boardPanelForTesting)
+        let initialFrame = panel.frame
+        let initialCardWidth = try XCTUnwrap(panel.cardViewsForTesting.first).frame.width
+        panel.simulateWindowInteractionForTesting(
+            resizeEdges: .right, mouseFrom: .zero, to: NSPoint(x: 300, y: 0), finish: false
+        )
+
+        let draggedFrame = NSRect(origin: initialFrame.origin, size: NSSize(
+            width: initialFrame.width + 300, height: initialFrame.height
+        ))
+        XCTAssertTrue(panel.isWindowInteractionActive)
+        XCTAssertEqual(panel.frame, draggedFrame)
+        XCTAssertEqual(try XCTUnwrap(panel.cardViewsForTesting.first).frame.width, initialCardWidth)
+
+        clock.current = now.addingTimeInterval(1)
+        coordinator.apply(engine.showBatch([notification(2, body: "Delivery during resize")]))
+        XCTAssertEqual(engine.snapshot.cards.count, 1)
+        XCTAssertEqual(engine.snapshot.cards.first?.messages.count, 2)
+        XCTAssertTrue(coordinator.boardPanelForTesting === panel)
+        XCTAssertTrue(panel.isWindowInteractionActive)
+        XCTAssertEqual(panel.frame, draggedFrame, "Delivery must preserve the frame being dragged")
+        XCTAssertTrue(committedFrames.isEmpty)
+        XCTAssertEqual(
+            try XCTUnwrap(panel.cardViewsForTesting.first).frame.width, initialCardWidth,
+            "Delivery must not reflow the card canvas before mouse-up"
+        )
+
+        clock.current = now.addingTimeInterval(2)
+        coordinator.apply(engine.showBatch([notification(3, body: "Another room", channelId: "1002")]))
+        XCTAssertEqual(panel.cardViewsForTesting.count, 1)
+
+        panel.finishWindowInteractionForTesting()
+        XCTAssertEqual(committedFrames, [DisplayRect(nsRect: draggedFrame)])
+        XCTAssertEqual(Set(panel.cardViewsForTesting.compactMap(\.displayedTitleTextForTesting)), ["Room 1001", "Room 1002"])
+        let cardFrames = panel.cardViewsForTesting.map(\.frame)
+        let canvasWidth = try XCTUnwrap(cardFrames.map(\.maxX).max()) - XCTUnwrap(cardFrames.map(\.minX).min())
+        XCTAssertEqual(canvasWidth, initialCardWidth + 300)
+    }
+
     func testHiddenBannerStackRestoresOnlyUnreadBannersOnNewDelivery() throws {
         let now = Date(timeIntervalSince1970: 1_796_173_200)
         let clock = FixedClock(now)

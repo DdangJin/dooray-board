@@ -73,6 +73,20 @@ struct BoardWindowGeometryTests {
         #expect(shrunk.frame == DisplayRect(x: 0, y: 0, width: 1440, height: 875))
     }
 
+    @Test(arguments: [-100.0, 100.0])
+    func v77RestoresSameSavedFrameAfterDisplayReturns(x: Double) {
+        let saved = DisplayRect(x: x, y: 100, width: 800, height: 600)
+        let displays = [left, right]
+        let withoutLeft = BoardWindowGeometry.resolvePlacement(current: nil, saved: saved, target: right, displays: [right])
+        #expect(withoutLeft.frame == DisplayRect(x: 1440, y: 100, width: 800, height: 600))
+        #expect(!withoutLeft.shouldPersist)
+        let cold = BoardWindowGeometry.resolvePlacement(current: nil, saved: saved, target: left, displays: displays)
+        let warm = BoardWindowGeometry.resolvePlacement(current: withoutLeft.frame, saved: saved, target: left, displays: displays)
+        #expect(cold.frame == saved)
+        #expect(!cold.shouldPersist && !warm.shouldPersist)
+        #expect(warm.frame == saved)
+    }
+
     @Test("Holding display is the one with the largest overlap")
     func holdingDisplayUsesLargestOverlap() {
         let straddling = DisplayRect(x: 1200, y: 100, width: 1000, height: 600)

@@ -332,25 +332,32 @@ extension BoardEngine {
 
     public func recentHistory(
         fallbackCandidates: [DoorayNotification] = [],
-        presentedBanners: [DoorayNotification]? = nil
+        presentedBanners: [DoorayNotification]? = nil,
+        isBoardPresented: Bool = true
     ) -> [RecentNotificationMenuItem] {
         lock.lock()
         defer { lock.unlock() }
 
         let settings = settingsStore.load()
         let candidates = mergedRecentCandidatesLocked(fallbackCandidates: fallbackCandidates, settings: settings)
-        return recentHistoryItemsLocked(candidates, displayMode: settings.displayMode, presentedBanners: presentedBanners)
+        return recentHistoryItemsLocked(
+            candidates, displayMode: settings.displayMode, presentedBanners: presentedBanners,
+            isBoardPresented: isBoardPresented
+        )
     }
 
     package func recentHistoryForControls(
-        fallbackCandidates: [DoorayNotification], presentedBanners: [DoorayNotification]
+        fallbackCandidates: [DoorayNotification], presentedBanners: [DoorayNotification], isBoardPresented: Bool
     ) -> (items: [RecentNotificationMenuItem], bannerReplayAllCount: Int) {
         lock.lock()
         defer { lock.unlock() }
 
         let settings = settingsStore.load()
         let candidates = mergedRecentCandidatesLocked(fallbackCandidates: fallbackCandidates, settings: settings)
-        let items = recentHistoryItemsLocked(candidates, displayMode: settings.displayMode, presentedBanners: presentedBanners)
+        let items = recentHistoryItemsLocked(
+            candidates, displayMode: settings.displayMode, presentedBanners: presentedBanners,
+            isBoardPresented: isBoardPresented
+        )
         let replayCount = settings.displayMode == .banner && !_snapshot.isScreenLocked
             ? preparedDisappearedReplayLocked(candidates, maxCount: 5, settings: settings).count
             : 0
@@ -358,14 +365,17 @@ extension BoardEngine {
     }
 
     private func recentHistoryItemsLocked(
-        _ candidates: [DoorayNotification], displayMode: DisplayMode, presentedBanners: [DoorayNotification]?
+        _ candidates: [DoorayNotification], displayMode: DisplayMode, presentedBanners: [DoorayNotification]?,
+        isBoardPresented: Bool
     ) -> [RecentNotificationMenuItem] {
         candidates.map { item in
             let attTitle = item.attachment?.title?.trimmingCharacters(in: .whitespacesAndNewlines)
             let bodyText = item.cleanBody.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
             let snippet = !bodyText.isEmpty ? bodyText : (attTitle ?? "")
             let isVisible: Bool
-            if displayMode == .banner, !_snapshot.isBannerStackHidden, let presentedBanners {
+            if displayMode == .dedicatedBoard, !isBoardPresented {
+                isVisible = false
+            } else if displayMode == .banner, !_snapshot.isBannerStackHidden, let presentedBanners {
                 isVisible = presentedBanners.contains { $0.hasSameLocalDelivery(as: item) }
             } else {
                 isVisible = isRecentNotificationVisibleLocked(item, displayMode: displayMode)

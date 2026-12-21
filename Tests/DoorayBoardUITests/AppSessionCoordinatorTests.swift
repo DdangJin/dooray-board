@@ -1468,6 +1468,74 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertNil(updated.cliDisplayOverride)
     }
 
+    func testTemporaryDisplayResizingPreservesNormalPosition() throws {
+        let secondFrame = DisplayRect(x: -3720, y: -5000, width: 1280, height: 800)
+        let second = DisplayDescriptor(
+            displayId: 2, name: "Offscreen Second", frame: secondFrame, visibleFrame: secondFrame, isPrimary: false
+        )
+        let original = DisplayRect(x: -4980, y: -4970, width: 900, height: 560)
+        let centeredOnSecond = DisplayRect(x: -3530, y: -4880, width: 900, height: 560)
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, targetDisplayName: "Offscreen Display", targetDisplayId: 1,
+            boardPlacement: .window, boardWindowFrame: original
+        ), extraDisplays: [second])
+        defer { h.overlay.stop() }
+
+        h.settings.update { $0.cliDisplayOverride = second.name }
+        h.overlay.apply([.renderBoard(h.engine.snapshot)])
+        XCTAssertEqual(try XCTUnwrap(h.overlay.boardPanelForTesting).frame, NSRect(displayRect: centeredOnSecond))
+        XCTAssertEqual(h.settings.load().targetDisplayId, 1)
+
+        h.coordinator.stepResizeBoardWindow(grow: true)
+        let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        XCTAssertNotEqual(panel.frame, NSRect(displayRect: centeredOnSecond))
+        XCTAssertEqual(h.settings.load().boardWindowFrame, original)
+
+        panel.simulateWindowInteractionForTesting(
+            resizeEdges: .right, mouseFrom: .zero, to: NSPoint(x: 20, y: 0)
+        )
+        XCTAssertEqual(h.settings.load().boardWindowFrame, original)
+        h.overlay.refreshBoardIfEligible()
+        XCTAssertEqual(panel.frame.width, 1048)
+
+        // A resize can change the largest overlap without moving the window to a new target.
+        panel.simulateWindowInteractionForTesting(
+            resizeEdges: .left, mouseFrom: .zero, to: NSPoint(x: -1500, y: 0)
+        )
+        XCTAssertEqual(h.settings.load().boardWindowFrame, original)
+        XCTAssertEqual(h.settings.load().cliDisplayOverride, second.name)
+
+        h.coordinator.applyDisplaySelection("Offscreen Display", displayId: 1)
+        XCTAssertEqual(panel.frame, NSRect(displayRect: original))
+    }
+
+    func testRecentBoardRowFollowsDisplayPresence() throws {
+        let frame = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let primary = DisplayDescriptor(displayId: 1, name: "Primary", frame: frame, visibleFrame: frame, isPrimary: true)
+        let target = DisplayDescriptor(displayId: 2, name: "External", frame: frame, visibleFrame: frame, isPrimary: false)
+        var displays = [primary, target]
+        let h = makeHarness(
+            initialSettings: SettingsSnapshot(displayMode: .dedicatedBoard, targetDisplayName: target.name,
+                                              targetDisplayId: target.displayId, toastDuration: 0),
+            displaysProvider: { displays }
+        )
+        defer { h.overlay.stop() }
+        h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+
+        let note = DoorayNotification(recId: 1, title: "Display Test Room", subtitle: nil, body: "Example",
+                                      priority: .group, deliveredDate: h.clock.now(), isTest: false, channelId: "display-test")
+        h.coordinator.handleWatcherEvent(.notifications([note]))
+        XCTAssertEqual(h.coordinator.recentNotificationMenuItems().first?.isCurrentlyVisible, true)
+        displays = [primary]
+        h.overlay.relayoutIfNeeded()
+        XCTAssertNil(h.overlay.boardPanelForTesting)
+        XCTAssertEqual(h.coordinator.recentNotificationMenuItems().first?.isCurrentlyVisible, false)
+        XCTAssertEqual(h.coordinator.recentHistoryForControls().items.first?.isCurrentlyVisible, false)
+        displays = [primary, target]
+        h.overlay.relayoutIfNeeded()
+        XCTAssertEqual(h.coordinator.recentNotificationMenuItems().first?.isCurrentlyVisible, true)
+    }
+
     func testTemporaryDisplayOverridePreservesEffectiveBoardWindowRestoration() throws {
         let secondFrame = DisplayRect(x: -3720, y: -5000, width: 1280, height: 800)
         let second = DisplayDescriptor(

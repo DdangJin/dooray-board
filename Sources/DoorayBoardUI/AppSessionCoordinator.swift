@@ -801,13 +801,16 @@ public final class AppSessionCoordinator {
 
     func recentHistoryForControls() -> (items: [RecentNotificationMenuItem], bannerReplayAllCount: Int) {
         engine.recentHistoryForControls(
-            fallbackCandidates: watcherFallbackCandidates, presentedBanners: overlayCoordinator.presentedBannerDeliveries
+            fallbackCandidates: watcherFallbackCandidates, presentedBanners: overlayCoordinator.presentedBannerDeliveries,
+            isBoardPresented: overlayCoordinator.isBoardPresented
         )
     }
 
     public func recentNotificationMenuItems() -> [RecentNotificationMenuItem] {
-        engine.recentHistory(fallbackCandidates: watcherFallbackCandidates,
-                             presentedBanners: overlayCoordinator.presentedBannerDeliveries)
+        engine.recentHistory(
+            fallbackCandidates: watcherFallbackCandidates, presentedBanners: overlayCoordinator.presentedBannerDeliveries,
+            isBoardPresented: overlayCoordinator.isBoardPresented
+        )
     }
 
     public func nextReplayableTitle() -> String? {
