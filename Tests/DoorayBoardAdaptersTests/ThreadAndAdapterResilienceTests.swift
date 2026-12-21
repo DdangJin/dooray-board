@@ -2544,6 +2544,110 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.logger.messages.filter { $0.contains("event=gap ") }.count == 1)
     }
 
+    @Test("Sleep during name lookup preserves unread replies from both threads", arguments: [50, 51])
+    func sleepDuringNameLookupPreservesBothThreads(secondCount: Int64) throws {
+        let h = WatcherHarness()
+        defer { h.watcher.stop() }
+        let first = "9101"
+        let second = "9102"
+        let threads: [(String, Int64)] = [(first, 50), (second, secondCount)]
+        h.fetcher.setThreadSnapshot(.init(threads: threads.flatMap { id, _ in
+            threadWatcherSnapshot(id, seq: 0, readSeq: 0, at: h.clock.now()).threads
+        }))
+        h.watcher.seedThreadCandidates([first, second])
+        h.start()
+        h.clock.advance(by: 1)
+
+        h.fetcher.deferLookups(members: true)
+        let snapshot = DoorayThreadChannelsSnapshot(threads: threads.flatMap { id, end in
+            threadWatcherSnapshot(id, seq: end, readSeq: 0, at: h.clock.now(), entries: (1...end).map { seq in
+                h.entry(seq, channel: id, sender: nil, body: "Reply \(id)-\(seq)")
+            }).threads
+        })
+        h.fetcher.setThreadSnapshot(snapshot)
+        h.poll()
+        try #require(h.emitted.isEmpty)
+        h.watcher.setDisplaySleeping(true)
+        h.watcher.flushForTesting()
+        h.fetcher.deferLookups()
+        h.fetcher.resolveNames(["12": "Sender"])
+        h.watcher.flushForTesting()
+        try #require(h.emitted.isEmpty)
+
+        h.watcher.setDisplaySleeping(false)
+        h.watcher.flushForTesting()
+        h.poll()
+        let delivered = h.emitted.elements
+        #expect(delivered.count == 50 + Int(secondCount))
+        for (id, end) in threads {
+            let replies = delivered.filter { $0.channelId == id }
+            #expect(replies.compactMap(\.channelSeq) == Array(1...end))
+            #expect(replies.allSatisfy { $0.sender == "Sender" })
+        }
+    }
+
+    @Test("An expired hole stops retrying once the recoverable gap has arrived")
+    func expiredGapStopsRetryingWithoutLosingRecentReplies() throws {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        h.setFeed(1, read: 1)
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+
+        // Sequence 2 is absent throughout. Only 99 later entries are known so far.
+        for range: ClosedRange<Int64> in [3...51, 52...101] {
+            h.setFeed(range.upperBound, read: 1, entries: range.map { h.entry($0) })
+            stream.send(.changed(channelId: "9101", seq: range.upperBound))
+            h.watcher.flushForTesting()
+        }
+        try #require(h.emitted.elements.compactMap(\.channelSeq) == Array(3...101))
+
+        // When enough newer logs arrive, only the gap at 103 is still recoverable.
+        h.setFeed(104, read: 1, entries: [h.entry(101), h.entry(102), h.entry(104)])
+        h.fetcher.setPage(.init(entries: [h.entry(102), h.entry(104)], hasPrev: true), for: "9101")
+        stream.send(.changed(channelId: "9101", seq: 104))
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == Array(3...102) + [104])
+        h.fetcher.setPage(.init(entries: [h.entry(102), h.entry(103), h.entry(104)], hasPrev: true), for: "9101")
+        h.scheduler.advance(by: 960, drain: h.watcher.flushForTesting)
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == Array(3...102) + [104, 103])
+        #expect(h.reads.isEmpty && h.partialReads.isEmpty)
+
+        let completed = h.fetcher.requestedLogChannels.elements.count
+        h.scheduler.advance(by: 960, drain: h.watcher.flushForTesting)
+        #expect(h.fetcher.requestedLogChannels.elements.count == completed)
+    }
+
+    @Test("An older in-flight page can still fill a hole after newer replies arrive")
+    func inFlightGapPageKeepsReturnedReply() throws {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        h.setFeed(1, read: 1)
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+
+        h.fetcher.deferLookups(logs: true)
+        h.setFeed(3, read: 1, entries: [h.entry(3)])
+        stream.send(.changed(channelId: "9101", seq: 3))
+        h.watcher.flushForTesting()
+        try #require(h.fetcher.pendingPages().map(\.0) == ["9101"])
+
+        for range: ClosedRange<Int64> in [4...53, 54...103] {
+            h.setFeed(range.upperBound, read: 1, entries: range.map { h.entry($0) })
+            stream.send(.changed(channelId: "9101", seq: range.upperBound))
+            h.watcher.flushForTesting()
+        }
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == Array(3...103))
+        h.fetcher.resolvePage(.init(entries: [h.entry(2), h.entry(3)], hasPrev: false), for: "9101")
+        h.watcher.flushForTesting()
+        #expect(h.emitted.elements.compactMap(\.channelSeq) == Array(3...103) + [2])
+        #expect(h.reads.isEmpty && h.partialReads.isEmpty)
+    }
+
     @Test("Replayed socket frames and overview reads respect gap backoff but new replies do not wait")
     func duplicateSocketFrameRespectsLiveGapBackoff() throws {
         let stream = Events()

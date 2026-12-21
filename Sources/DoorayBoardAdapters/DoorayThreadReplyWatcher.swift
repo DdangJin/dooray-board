@@ -2,6 +2,8 @@ import DoorayBoardCore
 import Foundation
 
 public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWatcherPort {
+    private static let maxRecoveryLogs = 100
+
     private struct TrackedThread {
         let channelId: String
         var lastActivityAt: Date
@@ -64,6 +66,22 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 minimumSentAt = nil
             }
         }
+
+        mutating func retireUnrecoverableGap() {
+            let limit = DoorayThreadReplyWatcher.maxRecoveryLogs
+            guard processedAhead.count >= limit else { return }
+            // Count observed logs, not sequence distance. With this many newer logs,
+            // anything before their window has aged out of latest-page recovery.
+            if processedAhead.count == limit, let oldest = processedAhead.min() {
+                lastSeenSeq = oldest - 1
+            } else {
+                let ordered = processedAhead.sorted()
+                let firstRecoverable = ordered.count - limit
+                lastSeenSeq = ordered[firstRecoverable] - 1
+                for seq in ordered.prefix(firstRecoverable) { processedAhead.remove(seq) }
+            }
+            advanceCursor()
+        }
     }
 
     private struct PendingReplyCandidate: Sendable {
@@ -94,7 +112,6 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private let maxPendingReads = 200
     private var expectedSequences: [String: Int64] = [:]
     private var heldReplies: [PendingReplyCandidate] = []
-    private let maxHeldReplies = 100
     private let settingsStore: any SettingsStorePort
     private let memberIdProvider: @Sendable () -> String?
     private let activeChannelIdProvider: @Sendable () -> String?
@@ -1070,6 +1087,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 entry: entry, fromFeed: fromFeed, incarnation: thread.incarnation, followEpoch: thread.followEpoch
             ))
         }
+        // An outstanding page can still supply a reply from its older recovery window.
+        if !logRequestsInFlight.contains(thread.channelId) { thread.retireUnrecoverableGap() }
         return candidates
     }
 
@@ -1151,7 +1170,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     }
 
     private func logLimit(for thread: TrackedFeedThread) -> Int {
-        Int(min(100, max(10, thread.targetSeq - thread.lastSeenSeq)))
+        Int(min(Int64(Self.maxRecoveryLogs), max(10, thread.targetSeq - thread.lastSeenSeq)))
     }
 
     private func pollTrackedThreadsLocked(respectCooldown: Bool, forceAllActive: Bool = false) {
@@ -1300,8 +1319,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         let activeChannel = activeChannelIdProvider()
         let batch = candidates.compactMap { candidate -> DoorayNotification? in
             let id = candidate.entry.channelId
-            // The cursor has already consumed this reply. Keep it until detail can verify
-            // delivery against current read and follow state; a failed fetch cannot do that.
+            // The cursor has already consumed this reply. The log recovery limit does not
+            // apply to accepted replies awaiting detail confirmation across threads.
             if retryDetails[id] != nil || isLowPowerMode || isDisplaySleeping {
                 guard shouldDeliverLocked(candidate, activeChannel: activeChannel, rule: nil) else { return nil }
                 var held = candidate
@@ -1312,9 +1331,6 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             guard shouldDeliverLocked(candidate, activeChannel: activeChannel, rule: mentionRule) else { return nil }
             return makeNotification(for: candidate.entry, nameMap: nameMap, mentionRule: mentionRule,
                                     resolvedSender: candidate.resolvedSender)
-        }
-        if heldReplies.count > maxHeldReplies {
-            heldReplies.removeFirst(heldReplies.count - maxHeldReplies)
         }
         let notifications = recentOSNotifications.isEmpty ? batch : batch.filter { item in
             let selection = item.deliverySelection(
