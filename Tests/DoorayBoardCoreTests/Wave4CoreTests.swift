@@ -286,8 +286,9 @@ struct Wave4CoreTests {
         })
     }
 
-    @Test("Substantive-only summary fingerprint skips trivial acks and keeps stale summary until refreshed")
-    func staleWhileRevalidateAndTrivialAckFingerprint() throws {
+    @Test("Substantive-only summary fingerprint skips trivial acks and keeps stale summary until refreshed",
+          arguments: ["네 확인했습니다", "👍", "👩‍💻", "네 👩‍💻"])
+    func staleWhileRevalidateAndTrivialAckFingerprint(acknowledgment: String) throws {
         var settings = SettingsSnapshot()
         settings.enableOnDeviceSummary = true
         let h = makeHarness(settings: settings)
@@ -331,7 +332,7 @@ struct Wave4CoreTests {
             recId: 3,
             title: "개발팀",
             subtitle: nil,
-            body: "네 확인했습니다",
+            body: acknowledgment,
             sender: "박민수",
             priority: .group,
             deliveredDate: h.clock.now().addingTimeInterval(10),
@@ -339,7 +340,9 @@ struct Wave4CoreTests {
             channelId: "50"
         )
         let effTrivial = h.engine.show(trivialMsg)
-        #expect(h.engine.snapshot.cards.first?.summaryText == "DB 커넥션 풀 초과로 롤백 결정 필요")
+        let afterAck = try #require(h.engine.snapshot.cards.first)
+        #expect(afterAck.summaryText == "DB 커넥션 풀 초과로 롤백 결정 필요")
+        #expect(CardSummaryPolicy.fingerprint(for: afterAck) == fpInitial)
         #expect(!effTrivial.contains { if case .requestCardSummary = $0 { return true }; return false })
 
         // Appending substantive message retains stale summaryText while requesting new summary
@@ -358,6 +361,75 @@ struct Wave4CoreTests {
         #expect(h.engine.snapshot.cards.first?.summaryText == "DB 커넥션 풀 초과로 롤백 결정 필요")
         #expect(effSubstantive.contains { if case .requestCardSummary = $0 { return true }; return false })
         _ = cardId
+    }
+
+    enum AttachmentSummaryReplacement: CaseIterable {
+        case shortURL, longURL, changedPrompt
+    }
+
+    @Test(arguments: AttachmentSummaryReplacement.allCases)
+    func lateSummaryChecksAttachmentEligibility(replacement: AttachmentSummaryReplacement) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, enableOnDeviceSummary: true))
+        let message = DoorayNotification(
+            recId: 1, title: "Release", subtitle: nil, body: "Review release notes",
+            sender: "Sender", priority: .group, deliveredDate: h.clock.now(), isTest: false, channelId: "51",
+            attachment: NotificationAttachment(
+                title: nil, text: "https://example.invalid/" + String(repeating: "a", count: 120),
+                titleLink: nil, colorHex: nil
+            )
+        )
+        func requests(_ effects: [BoardEffect]) -> [String] {
+            effects.compactMap { if case .requestCardSummary(_, let fingerprint) = $0 { fingerprint } else { nil } }
+        }
+
+        let fingerprint = try #require(requests(h.engine.show(message)).first)
+        let card = try #require(h.engine.snapshot.cards.first)
+        h.engine.markCardSummarizing(cardId: card.id, fingerprint: fingerprint)
+        let text = switch replacement {
+        case .shortURL: "https://example.invalid/b"
+        case .longURL: "https://example.invalid/" + String(repeating: "b", count: 120)
+        case .changedPrompt: "Checklist: https://example.invalid/" + String(repeating: "b", count: 120)
+        }
+        let change = h.engine.applyAttachment(
+            notificationId: message.id, channelId: message.channelId,
+            attachment: NotificationAttachment(title: nil, text: text, titleLink: nil, colorHex: nil)
+        )
+        try #require(change.applied)
+        let updated = try #require(h.engine.snapshot.cards.first)
+        try #require(updated.messages.first?.attachment?.text == text)
+        #expect(CardSummaryPolicy.shouldSummarize(updated) == (replacement != .shortURL))
+        #expect(requests(change.effects).count == (replacement == .changedPrompt ? 1 : 0))
+        let cancellations = change.effects.filter { $0 == .cancelCardSummary(cardId: card.id) }
+        #expect(cancellations.count == (replacement == .longURL ? 0 : 1))
+        if replacement == .shortURL {
+            #expect(CardSummaryPolicy.fingerprint(for: updated) == fingerprint)
+            #expect(!updated.isSummarizing)
+            _ = h.engine.markCardSummarizing(cardId: card.id, fingerprint: fingerprint)
+            #expect(h.engine.snapshot.cards.first?.isSummarizing == false)
+        }
+        let originalText = try #require(message.attachment?.text)
+        #expect((CardSummaryPolicy.sanitizeForPrompt(text) == CardSummaryPolicy.sanitizeForPrompt(originalText))
+                == (replacement != .changedPrompt))
+
+        let late = h.engine.applyCardSummary(
+            cardId: card.id, fingerprint: fingerprint, summary: "Review release notes before launch",
+            actionTag: nil, isTransientFailure: false
+        )
+        #expect(h.engine.snapshot.cards.first?.summaryText ==
+                (replacement == .longURL ? "Review release notes before launch" : nil))
+        let renderedSummary = late.compactMap { effect -> String? in
+            if case .renderBoard(let snapshot) = effect { return snapshot.cards.first?.summaryText }
+            return nil
+        }
+        #expect(renderedSummary == (replacement == .longURL ? ["Review release notes before launch"] : []))
+        if replacement == .shortURL {
+            let restored = h.engine.applyAttachment(
+                notificationId: message.id, channelId: message.channelId,
+                attachment: NotificationAttachment(title: nil, text: originalText, titleLink: nil, colorHex: nil)
+            )
+            #expect(requests(restored.effects) == [fingerprint])
+            #expect(h.engine.snapshot.cards.first?.summaryText == nil)
+        }
     }
 
     enum ConfirmationSummaryCase: CaseIterable {
@@ -602,7 +674,7 @@ struct Wave4CoreTests {
         #expect(CardSummaryPolicy.fingerprint(for: updated) != original)
     }
 
-    @Test("Compact mode identity tracks attachment omission and its acknowledgment fallback")
+    @Test("Compact mode identity tracks attachment omission but ignores acknowledgment-only padding")
     func compactSummaryIdentityTracksItsOwnInputs() {
         let date = Date(timeIntervalSince1970: 1_796_173_200)
         let content = DoorayNotification(
@@ -621,11 +693,14 @@ struct Wave4CoreTests {
         pair.messages.insert(acknowledgments[0], at: 0)
         #expect(CardSummaryPolicy.fingerprint(for: card) != CardSummaryPolicy.fingerprint(for: pair))
 
-        var fallback = card
-        fallback.messages.insert(contentsOf: acknowledgments.reversed(), at: 0)
-        let original = CardSummaryPolicy.fingerprint(for: fallback)
-        fallback.messages[0].cleanBody = "감사"
-        #expect(CardSummaryPolicy.fingerprint(for: fallback) != original)
+        var padded = card
+        padded.messages.insert(contentsOf: acknowledgments.reversed(), at: 0)
+        let original = CardSummaryPolicy.fingerprint(for: pair)
+        #expect(CardSummaryPolicy.fingerprint(for: padded) == original)
+        padded.messages[0].cleanBody = "감사"
+        #expect(CardSummaryPolicy.fingerprint(for: padded) == original)
+        padded.messages[3].cleanBody = "배포 취소 요청"
+        #expect(CardSummaryPolicy.fingerprint(for: padded) != original)
     }
 
     @Test("The summary key ignores text outside both prompts, but keeps issue tags from clipped text")

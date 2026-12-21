@@ -747,27 +747,35 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         guard !removed.isEmpty else { return [] }
         recordHandledMessagesLocked(removed)
         logMessagesLocked(removed, category: "toast", event: "dismissed", reason: "user")
-        removeBoardCopiesLocked(removed)
-        var effects: [BoardEffect] = removed.filter { $0.id != notificationId }.map { .dismissBanner($0.id) }
+        var effects: [BoardEffect] = []
+        removeBoardCopiesLocked(removed, to: &effects)
+        effects.append(contentsOf: removed.filter { $0.id != notificationId }.map { .dismissBanner($0.id) })
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         return effects
     }
 
-    func removeBoardCopiesLocked(_ removed: [DoorayNotification]) {
+    func removeBoardCopiesLocked(_ removed: [DoorayNotification], to effects: inout [BoardEffect]) {
         let removedIds = Set(removed.map(\.id))
-        // Ensure a banner that was also merged into board cards (e.g. snooze wake in banner mode) does not resurrect when switching to dedicatedBoard.
+        // A banner may also be on the board (e.g. after a snooze wake in banner mode).
         var cardsMutated = false
-        for cIdx in _snapshot.cards.indices {
-            let before = _snapshot.cards[cIdx].messages.count
+        for cIdx in _snapshot.cards.indices.reversed() {
+            guard _snapshot.cards[cIdx].messages.contains(where: { removedIds.contains($0.id) }) else { continue }
+            let before = _snapshot.cards[cIdx]
             _snapshot.cards[cIdx].messages.removeAll { removedIds.contains($0.id) }
-            if _snapshot.cards[cIdx].messages.count != before {
-                cardsMutated = true
+            cardsMutated = true
+            if _snapshot.cards[cIdx].messages.isEmpty {
+                cancelInFlightSummaryIfNeededLocked(for: before, to: &effects)
+                _snapshot.cards.remove(at: cIdx)
+                autoExpireGraceByCardId.removeValue(forKey: before.id)
+            } else {
+                invalidateChangedSummaryLocked(for: before, at: cIdx, to: &effects)
             }
         }
-        if cardsMutated {
-            _snapshot.cards.removeAll { $0.messages.isEmpty }
-            let liveIds = Set(_snapshot.cards.map(\.id))
-            autoExpireGraceByCardId = autoExpireGraceByCardId.filter { liveIds.contains($0.key) }
+        guard cardsMutated else { return }
+        let settings = settingsStore.load()
+        if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
+            syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
+            effects.append(.renderBoard(_snapshot))
         }
     }
 
@@ -781,10 +789,12 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         }
         recordHandledMessagesLocked(bannerNotifications)
         logMessagesLocked(bannerNotifications, category: "toast", event: "dismissed", reason: "clearVisible")
-        removeBoardCopiesLocked(bannerNotifications)
+        var effects: [BoardEffect] = []
+        removeBoardCopiesLocked(bannerNotifications, to: &effects)
         bannerNotifications.removeAll()
         _snapshot.isBannerStackHidden = false
-        return [.dismissAllBanners, .notifyActiveCountChanged(0)]
+        effects.append(contentsOf: [.dismissAllBanners, .notifyActiveCountChanged(0)])
+        return effects
     }
 
     @discardableResult

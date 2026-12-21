@@ -316,6 +316,58 @@ struct ThreadAndAdapterResilienceTests {
         func send(_ event: ThreadSocketEvent) { sinks.elements.last?(event) }
     }
 
+    @Test(arguments: [1, 6])
+    func summaryRequestIncludesQualifyingMessagesBehindAcknowledgments(ackCount: Int) async throws {
+        let h = WatcherHarness()
+        let board = BoardEngine(clock: h.clock, calendar: StubCal(),
+                                settingsStore: MemSettings(SettingsSnapshot(displayMode: .dedicatedBoard,
+                                                                           enableOnDeviceSummary: true)),
+                                scheduler: h.scheduler)
+        let substantive = ["Reserve the release slot for Thursday at noon.",
+                           "Send the migration checklist to the release reviewer."]
+        let bodies = substantive + Array(repeating: "확인", count: ackCount)
+        let messages = bodies.enumerated().map { index, body in
+            DoorayNotification(recId: Int64(index + 1), title: "Release Planning", subtitle: nil,
+                               body: body, sender: "Sender", cleanBody: body, priority: .group,
+                               deliveredDate: h.clock.now().addingTimeInterval(TimeInterval(index)),
+                               isTest: false, channelId: "9101")
+        }
+        let requests = board.showBatch(messages).compactMap { effect -> (ChannelCard, String)? in
+            if case let .requestCardSummary(card, fingerprint) = effect { return (card, fingerprint) }
+            return nil
+        }
+        let (card, fingerprint) = try #require(requests.last)
+        try #require(CardSummaryPolicy.shouldSummarize(card))
+        try #require(card.messages.count == bodies.count)
+
+        let captured = LockedArray<AppleIntelligenceSummarizer.InferenceRequest>()
+        let summarizer = AppleIntelligenceSummarizer(availabilityOverride: .available, structuredInferencer: { request, _ in
+            captured.append(request)
+            return CardSummaryResult(text: "Review the release plan")
+        })
+        await withCheckedContinuation { continuation in
+            summarizer.summarizeWithOutcome(card: card, fingerprint: fingerprint) { _, _, _ in
+                continuation.resume()
+            }
+        }
+        let inference = try #require(captured.elements.first)
+        let full = inference.prompt.split(separator: "\n").filter { $0.hasPrefix("- ") }
+        let compact = inference.compactPrompt.split(separator: "\n").filter { $0.hasPrefix("- ") }
+        let expected = substantive.map { "- Sender: \($0)" }
+        #expect(full.map(String.init) == expected)
+        #expect(compact.map(String.init) == expected)
+
+        var revised = card
+        revised.messages[0].cleanBody = "감사"
+        #expect(CardSummaryPolicy.fingerprint(for: revised) == fingerprint)
+        revised.messages[revised.messages.count - 1].cleanBody = "Cancel the reserved release slot."
+        #expect(CardSummaryPolicy.fingerprint(for: revised) != fingerprint)
+        for compactMode in [false, true] {
+            #expect(AppleIntelligenceSummarizer.buildPrompt(for: revised, compact: compactMode)
+                .contains("- Sender: Cancel the reserved release slot."))
+        }
+    }
+
     @Test("A root URL used as the untitled thread's topic is masked in both board summary prompts")
     func r6BoardSummaryMasksThreadRootURL() throws {
         let h = WatcherHarness()

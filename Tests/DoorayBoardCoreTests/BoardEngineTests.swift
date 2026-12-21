@@ -50,6 +50,92 @@ private final class StubReadSyncWatcher: ReadSyncWatcherPort {
 
 @Suite("BoardEngine State Machine")
 struct BoardEngineTests {
+    @Test(arguments: ["dismiss", "clear", "snooze", "open", "board dismissal", "unrelated banner", "whole card", "acknowledgment"])
+    func bannerRemovalDoesNotStrandBoardSummary(scenario: String) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, enableOnDeviceSummary: true))
+        let engine = h.engine
+        let bodies = [
+            "Dana: Prepare the deployment checklist before the scheduled maintenance window.",
+            "Lee: Confirm the database backup is available before changing the configuration.",
+            scenario == "acknowledgment" ? "Alex: 확인" : "Alex: Send the service owners an update once the deployment has finished."
+        ]
+        let items = bodies.enumerated().map { index, body in
+            makeNotif(recId: Int64(index + 1), title: "Deployment", body: body,
+                      deliveredDate: h.clock.now().addingTimeInterval(Double(index)), channelId: "101")
+        }
+        func requests(_ effects: [BoardEffect]) -> [String] {
+            effects.compactMap { if case let .requestCardSummary(_, fingerprint) = $0 { return fingerprint }; return nil }
+        }
+
+        let initial = requests(engine.showBatch(items))
+        try #require(initial.count == 1)
+        let fingerprint = initial[0]
+        let cardID = try #require(engine.snapshot.cards.first?.id)
+        _ = engine.markCardsSummarizing([(cardId: cardID, fingerprint: fingerprint)])
+
+        if scenario == "board dismissal" {
+            let effects = engine.dismissCard(cardId: cardID)
+            #expect(effects.contains(.cancelCardSummary(cardId: cardID)))
+            return
+        }
+        engine.setDisplayMode(.banner)
+        if scenario == "unrelated banner" {
+            let unrelated = makeNotif(recId: 10, title: "Other room", body: "Dana: Unrelated note",
+                                      deliveredDate: h.clock.now(), channelId: "202")
+            try #require(presented(engine.show(unrelated)) == [unrelated.id])
+            let effects = engine.dismissBanner(notificationId: unrelated.id)
+            #expect(!effects.contains(.cancelCardSummary(cardId: cardID)))
+            #expect(engine.snapshot.cards.first?.messages.map(\.id) == items.reversed().map(\.id))
+            #expect(requests(engine.setDisplayMode(.dedicatedBoard)).isEmpty)
+            return
+        }
+
+        let removed = try #require(items.last)
+        try #require(presented(engine.replayNotification(id: removed.id)) == [removed.id])
+        if scenario == "whole card" {
+            for item in items.dropLast() {
+                try #require(presented(engine.replayNotification(id: item.id)).contains(item.id))
+            }
+            let removal = engine.dismissVisible()
+            #expect(removal.filter { $0 == .cancelCardSummary(cardId: cardID) }.count == 1)
+            #expect(engine.snapshot.cards.isEmpty)
+            #expect(requests(engine.setDisplayMode(.dedicatedBoard)).isEmpty)
+            return
+        }
+        let removal = switch scenario {
+        case "open": engine.bannerActivationDidSucceed(notificationId: removed.id)
+        case "clear": engine.dismissVisible()
+        case "snooze": engine.snoozeCard(cardId: removed.id, duration: 600)
+        default: engine.dismissBanner(notificationId: removed.id)
+        }
+        let cancellations = removal.filter { $0 == .cancelCardSummary(cardId: cardID) }
+        #expect(requests(removal).isEmpty)
+        if scenario == "acknowledgment" {
+            #expect(cancellations.isEmpty)
+            #expect(engine.snapshot.cards.first?.messages.map(\.id) == items.dropLast().reversed().map(\.id))
+            #expect(requests(engine.setDisplayMode(.dedicatedBoard)).isEmpty)
+            engine.applyCardSummary(cardId: cardID, fingerprint: fingerprint, summary: "Deployment checklist and backup")
+            #expect(engine.snapshot.cards.first?.summaryText == "Deployment checklist and backup")
+            return
+        }
+        #expect(cancellations.count == 1)
+        #expect(engine.snapshot.cards.first?.isSummarizing == false)
+        try #require(engine.snapshot.cards.first?.messages.map(\.id) == items.dropLast().reversed().map(\.id))
+        let replacement = requests(engine.setDisplayMode(.dedicatedBoard))
+        try #require(replacement.count == 1 && replacement[0] != fingerprint)
+        // A coordinator that starts the replacement ignores the old request's completion.
+        engine.applyCardSummary(cardId: cardID, fingerprint: replacement[0], summary: "Deployment checklist and backup")
+
+        if scenario == "snooze" {
+            // Snoozed messages are restored only when explicitly woken or the timer expires.
+            #expect(engine.snapshot.snoozedCards.flatMap(\.card.messages).map(\.id) == [removed.id])
+            return
+        }
+        let replayRequests = requests(engine.replayNotification(id: removed.id))
+        try #require(engine.snapshot.cards.first?.messages.map(\.id) == items.reversed().map(\.id))
+        #expect(replayRequests == [fingerprint])
+    }
+
     @Test func replayOverflowDoesNotInventReceipts() throws {
         let h = makeHarness()
         let items = (1...9).map { i in

@@ -97,7 +97,7 @@ public enum CardSummaryPolicy {
         "감사", "감사합니다", "감사해요", "고맙습니다", "고마워요", "수고하셨습니다", "알겠습니다",
     ]
     private static let punctuationAndSymbols = CharacterSet.punctuationCharacters.union(.symbols)
-        .union(CharacterSet(charactersIn: "\u{FE0E}\u{FE0F}"))
+        .union(CharacterSet(charactersIn: "\u{200D}\u{FE0E}\u{FE0F}"))
     private static let actionTagTrimChars = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters).union(.symbols)
     private static let imageMarkdownRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"!\[[^\]]*\]\([^)]+\)"#,
@@ -171,39 +171,37 @@ public enum CardSummaryPolicy {
         return isBotCard ? "봇" : "참여자"
     }
 
+    package static let compactPromptMessageLimit = 3
+
+    /// Select substantive messages before clipping either prompt window, newest first.
+    package static func promptMessages(for card: ChannelCard) -> [DoorayNotification] {
+        let substantive = Array(card.messages.lazy.filter(isSubstantive).prefix(6))
+        return substantive.isEmpty ? Array(card.messages.prefix(6)) : substantive
+    }
+
     public static func fingerprint(for card: ChannelCard) -> String {
-        // Match buildPrompt's newest-first windows and per-window acknowledgment fallback.
-        let recent = card.messages.prefix(6)
-        let compact = recent.prefix(3)
-        let firstSubstantive = recent.firstIndex(where: isSubstantive)
-        let compactHasSubstantive = firstSubstantive.map { $0 < compact.endIndex } ?? false
+        let recent = promptMessages(for: card)
         let isBotCard = card.highestPriority == .bot
 
         var hasher = Hasher()
         hasher.combine(sanitizeForPrompt(card.title))
         hasher.combine(isBotCard)
-        for index in recent.indices.reversed() {
-            let message = recent[index]
-            let substantive = firstSubstantive.map { index == $0 || (index > $0 && isSubstantive(message)) } ?? false
-            let includedInFull = substantive || firstSubstantive == nil
-            let includedInCompact = compact.indices.contains(index) && (substantive || !compactHasSubstantive)
-            guard includedInFull || includedInCompact else { continue }
-
+        // Compact is a prefix of this newest-first window; only attachment visibility varies
+        // independently of these messages and their full prompt fields.
+        for message in recent.reversed() {
             let body = sanitizeForPrompt(message.cleanBody)
             let mention = message.priority == .mention
             let indicatesIssue = !mention && (body.contains("장애") || body.contains("오류")
                 || body.localizedCaseInsensitiveContains("error") || body.localizedCaseInsensitiveContains("sev1"))
             hasher.combine(message.id)
-            hasher.combine(includedInFull)
-            hasher.combine(includedInCompact)
             hasher.combine(promptSender(message.sender, isBotCard: isBotCard))
             // The 120-character compact body is determined by the 220-character full body.
-            hasher.combine(promptExcerpt(body, limit: includedInFull ? 220 : 120))
+            hasher.combine(promptExcerpt(body, limit: 220))
             hasher.combine(max(1, message.repeatCount))
             hasher.combine(mention)
             hasher.combine(indicatesIssue)
 
-            if includedInFull, let attachment = message.attachment, attachment.hasContent {
+            if let attachment = message.attachment, attachment.hasContent {
                 let text = [attachment.title, attachment.text]
                     .compactMap { $0.map(sanitizeForPrompt) }
                     .filter { !$0.isEmpty }

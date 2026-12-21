@@ -37,13 +37,14 @@ extension BoardEngine {
         if let banner = bannerNotifications.first(where: { $0.id == cardId }) {
             let group = removeBannerGroupLocked(containing: cardId)
             logMessagesLocked(group, category: "toast", event: "snoozed", reason: "user")
-            removeBoardCopiesLocked(group)
+            var effects: [BoardEffect] = []
+            removeBoardCopiesLocked(group, to: &effects)
             let isVIP = settingsStore.load().isVIPChannel(title: banner.title, thread: banner.thread)
             // Card messages are newest-first; the snoozed card keeps every message coalesced into the banner.
             var card = ChannelCard(channelId: banner.channelId, title: banner.title, messages: group.reversed(), isPinned: false, isVIP: isVIP)
             mergeIntoSnoozedCardsLocked(&card, wakeAt: wakeAt)
             let nextWake = rescheduleSnoozeWakeLocked()
-            var effects: [BoardEffect] = [.dismissBanner(banner.id)]
+            effects.append(.dismissBanner(banner.id))
             effects.append(contentsOf: group.map(\.id).filter { $0 != banner.id }.map { .dismissBanner($0) })
             effects.append(contentsOf: [
                 .notifyActiveCountChanged(visibleCountLocked),

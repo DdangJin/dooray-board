@@ -297,24 +297,14 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
     }
 
     public static func buildPrompt(for card: ChannelCard, compact: Bool) -> String {
-        let maxMessages = compact ? 3 : 6
         let maxBodyChars = compact ? 120 : 220
         let maxAttChars = compact ? 80 : 180
-        let rawChronological = Array(card.messages.prefix(maxMessages).reversed())
-        let filteredChronological: [DoorayNotification]
-        if rawChronological.count > 1 {
-            let meaningful = rawChronological.filter { msg in
-                if msg.attachment?.hasContent == true { return true }
-                return !CardSummaryPolicy.isTrivialAcknowledgment(msg.cleanBody)
-            }
-            filteredChronological = meaningful.isEmpty ? rawChronological : meaningful
-        } else {
-            filteredChronological = rawChronological
-        }
+        let messages = CardSummaryPolicy.promptMessages(for: card)
+        let window = compact ? messages.prefix(CardSummaryPolicy.compactPromptMessageLimit) : messages[...]
 
         let isBotCard = (card.highestPriority == .bot)
         var lines: [String] = ["대화방: \(CardSummaryPolicy.sanitizeForPrompt(card.title))", "메시지:"]
-        for msg in filteredChronological {
+        for msg in window.reversed() {
             let sender = CardSummaryPolicy.promptSender(msg.sender, isBotCard: isBotCard)
             let rawBody = CardSummaryPolicy.sanitizeForPrompt(msg.cleanBody)
             let clippedBody = rawBody.count > maxBodyChars ? String(rawBody.prefix(maxBodyChars - 1)) + "…" : rawBody

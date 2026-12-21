@@ -266,6 +266,7 @@ extension BoardEngine {
             if let mIdx = _snapshot.cards[cIdx].messages.firstIndex(where: matchesRequest) {
                 let beforePriority = _snapshot.cards[cIdx].highestPriority
                 let beforeCard = _snapshot.cards[cIdx].isSummarizing || !inFlightSummaryFingerprints.isEmpty
+                    || _snapshot.cards[cIdx].summaryText != nil || _snapshot.cards[cIdx].summaryActionTag != nil
                     ? _snapshot.cards[cIdx] : nil
                 cacheAttachmentLocked(attachment, for: notificationId)
                 let upgradedToMention = attachAndPromoteLocked(
@@ -467,9 +468,11 @@ extension BoardEngine {
 
         var changedAny = false
         for item in items {
-            guard let idx = _snapshot.cards.firstIndex(where: { $0.id == item.cardId }),
-                  CardSummaryPolicy.fingerprint(for: _snapshot.cards[idx]) == item.fingerprint,
-                  !_snapshot.cards[idx].isSummarizing else {
+            guard inFlightSummaryFingerprints.contains(item.fingerprint),
+                  let idx = _snapshot.cards.firstIndex(where: { $0.id == item.cardId }),
+                  !_snapshot.cards[idx].isSummarizing,
+                  CardSummaryPolicy.shouldSummarize(_snapshot.cards[idx]),
+                  CardSummaryPolicy.fingerprint(for: _snapshot.cards[idx]) == item.fingerprint else {
                 continue
             }
             _snapshot.cards[idx].isSummarizing = true
@@ -502,20 +505,18 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
 
-        inFlightSummaryFingerprints.remove(fingerprint)
         let settings = settingsStore.load()
-        let idx = _snapshot.cards.firstIndex(where: { $0.id == cardId })
-        let matchesFingerprint = idx.map { CardSummaryPolicy.fingerprint(for: _snapshot.cards[$0]) == fingerprint } ?? false
+        guard settings.enableOnDeviceSummary,
+              inFlightSummaryFingerprints.contains(fingerprint),
+              let idx = _snapshot.cards.firstIndex(where: { $0.id == cardId }),
+              CardSummaryPolicy.shouldSummarize(_snapshot.cards[idx]),
+              CardSummaryPolicy.fingerprint(for: _snapshot.cards[idx]) == fingerprint else { return [] }
+        inFlightSummaryFingerprints.remove(fingerprint)
 
         if let rawSummary = summary,
            let clean = CardSummaryPolicy.sanitizeSummary(rawSummary) {
             let cleanTag = CardSummaryPolicy.sanitizeActionTag(actionTag)
             cacheSummaryLocked(CardSummaryResult(text: clean, actionTag: cleanTag), for: fingerprint)
-            guard settings.enableOnDeviceSummary,
-                  let idx,
-                  matchesFingerprint else {
-                return []
-            }
             let changed = (_snapshot.cards[idx].summaryText != clean)
                 || (_snapshot.cards[idx].summaryActionTag != cleanTag)
                 || _snapshot.cards[idx].isSummarizing
@@ -532,7 +533,7 @@ extension BoardEngine {
         if !isTransientFailure {
             recordFailedSummaryLocked(fingerprint)
         }
-        if let idx, matchesFingerprint, _snapshot.cards[idx].isSummarizing {
+        if _snapshot.cards[idx].isSummarizing {
             _snapshot.cards[idx].isSummarizing = false
             if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
                 return [.renderBoard(_snapshot)]

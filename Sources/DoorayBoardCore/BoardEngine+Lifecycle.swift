@@ -273,9 +273,12 @@ extension BoardEngine {
         lock.withLock {
             let group = removeBannerGroupLocked(containing: notificationId)
             guard !group.isEmpty else { return [] }
-            removeBoardCopiesLocked(group)
+            var effects: [BoardEffect] = []
+            removeBoardCopiesLocked(group, to: &effects)
             recordHandledMessagesLocked(group)
-            return group.map { .dismissBanner($0.id) } + [.notifyActiveCountChanged(visibleCountLocked)]
+            effects.append(contentsOf: group.map { .dismissBanner($0.id) })
+            effects.append(.notifyActiveCountChanged(visibleCountLocked))
+            return effects
         }
     }
 

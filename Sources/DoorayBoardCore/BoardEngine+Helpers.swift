@@ -168,10 +168,10 @@ extension BoardEngine {
 
         for i in _snapshot.cards.indices {
             guard CardSummaryPolicy.shouldSummarize(_snapshot.cards[i]) else {
-                if _snapshot.cards[i].summaryText != nil || _snapshot.cards[i].summaryActionTag != nil || _snapshot.cards[i].isSummarizing {
-                    _snapshot.cards[i].summaryText = nil
-                    _snapshot.cards[i].summaryActionTag = nil
-                    _snapshot.cards[i].isSummarizing = false
+                let before = _snapshot.cards[i]
+                cancelInFlightSummaryIfNeededLocked(for: before, to: &effects)
+                if before.summaryText != nil || before.summaryActionTag != nil || before.isSummarizing {
+                    clearCardSummary(&_snapshot.cards[i])
                     changedAny = true
                 }
                 continue
@@ -746,6 +746,13 @@ extension BoardEngine {
     }
 
     func invalidateChangedSummaryLocked(for before: ChannelCard, at index: Int, to effects: inout [BoardEffect]) {
+        guard before.summaryText != nil || before.summaryActionTag != nil
+                || before.isSummarizing || !inFlightSummaryFingerprints.isEmpty else { return }
+        guard CardSummaryPolicy.shouldSummarize(_snapshot.cards[index]) else {
+            cancelInFlightSummaryIfNeededLocked(for: before, to: &effects)
+            clearCardSummary(&_snapshot.cards[index])
+            return
+        }
         guard before.isSummarizing || !inFlightSummaryFingerprints.isEmpty else { return }
         let fingerprint = CardSummaryPolicy.fingerprint(for: before)
         guard before.isSummarizing || inFlightSummaryFingerprints.contains(fingerprint),
