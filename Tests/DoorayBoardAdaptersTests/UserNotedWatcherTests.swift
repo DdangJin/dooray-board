@@ -12,6 +12,52 @@ struct UserNotedWatcherTests {
     CREATE TABLE IF NOT EXISTS record (rec_id INTEGER PRIMARY KEY, app_id INTEGER, delivered_date REAL, data BLOB);
     """
 
+    @Test("A database-delivered photo matches its literal upload filename",
+          arguments: ["", " ", "\t", "\u{00A0}"])
+    func literalPhotoFilenameSurvivesWatcher(suffix: String) throws {
+        try withTempDirectory { dir in
+            let dbPath = dir.appendingPathComponent("db").path
+            let clock = FakeClock()
+            let watcher = UserNotedWatcher(
+                dbDirPath: dir.path, clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+            )
+            let emitted = LockedArray<DoorayNotification>()
+            watcher.onEvent = { event in
+                if case .notifications(let batch) = event { emitted.append(contentsOf: batch) }
+            }
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, schemaSQL)
+                execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (1, 'com.dooray.messenger');")
+                insertTestRecord(db, recId: 1, appId: 1, deliveredDate: clock.now(),
+                                 data: makeNotifPlist(title: "History", subtitle: "", body: "Old notification"))
+            }
+            watcher.pollOnceForTesting()
+            try #require(emitted.isEmpty)
+
+            clock.advance(by: 1)
+            let filename = "a.png" + suffix
+            withTempSQLiteDB(at: dbPath) { db in
+                insertTestRecord(db, recId: 2, appId: 1, deliveredDate: clock.now(),
+                                 data: makeNotifPlist(title: "Fixture", subtitle: "", body: "[사진] \(filename)"))
+            }
+            watcher.pollOnceForTesting()
+            try #require(emitted.count == 1)
+            let item = try #require(emitted.elements.first)
+            let channelId = "12"
+            let sentAt = clock.now().timeIntervalSince1970 * 1000
+            func photo(_ id: String, named name: String) -> [String: Any] {
+                ["channelId": channelId, "type": 4, "sentAt": sentAt,
+                 "file": ["id": id, "fileName": name, "mimeType": "image/png"]]
+            }
+            let target = photo("81", named: filename)
+            let lookalike = photo("82", named: suffix.isEmpty ? "a.png " : "a.png")
+            let expected = "/messenger/v2/api/channel/12/file/81"
+            #expect(MediaPreview.path(in: [lookalike, target], for: item, channelId: channelId) == expected)
+            #expect(MediaPreview.path(in: [target], for: item, channelId: channelId) == expected)
+            #expect(MediaPreview.path(in: [lookalike], for: item, channelId: channelId) == nil)
+        }
+    }
+
     @Test("Delivers a reused record ID written before the first poll after an in-place reset")
     func deliversReusedIDBeforeFirstPollAfterCursorReset() throws {
         try withTempDirectory { dir in
@@ -59,6 +105,52 @@ struct UserNotedWatcherTests {
         }
     }
 
+    @Test("Delivers reused record IDs when an in-place reset meets or exceeds the old maximum", arguments: [false, true])
+    func deliversReusedIDsAfterReset(growsPastCursor: Bool) throws {
+        try withTempDirectory { dir in
+            let dbPath = dir.appendingPathComponent("db").path
+            let clock = FakeClock()
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, schemaSQL)
+                execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (1, 'com.dooray.messenger');")
+                for id: Int64 in [1, 30] {
+                    insertTestRecord(db, recId: id, appId: 1, deliveredDate: clock.now(),
+                                     data: makeNotifPlist(title: "History", subtitle: "", body: "Old notification"))
+                }
+            }
+            let watcher = UserNotedWatcher(
+                dbDirPath: dir.path, clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+            )
+            let titles = LockedArray<String>()
+            watcher.onEvent = { event in
+                if case .notifications(let batch) = event {
+                    titles.append(contentsOf: batch.map(\.title))
+                }
+            }
+            watcher.pollOnceForTesting()
+            try #require(watcher.currentStatus == .watching(appId: 1, lastRecId: 30))
+            try #require(titles.isEmpty)
+
+            let inode = StatSnapshot.capture(path: dbPath).inode
+            clock.advance(by: 1)
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, "BEGIN; DELETE FROM record WHERE rec_id > 1;")
+                insertTestRecord(db, recId: 30, appId: 1, deliveredDate: clock.now(),
+                                 data: makeNotifPlist(title: "Fresh", subtitle: "", body: "New notification"))
+                if growsPastCursor {
+                    insertTestRecord(db, recId: 31, appId: 1, deliveredDate: clock.now(),
+                                     data: makeNotifPlist(title: "Later", subtitle: "", body: "Next notification"))
+                }
+                execSQLite(db, "COMMIT;")
+            }
+            try #require(StatSnapshot.capture(path: dbPath).inode == inode)
+            watcher.pollOnceForTesting()
+            watcher.pollOnceForTesting()
+            #expect(watcher.currentStatus == .watching(appId: 1, lastRecId: growsPastCursor ? 31 : 30))
+            #expect(titles.elements == (growsPastCursor ? ["Fresh", "Later"] : ["Fresh"]))
+        }
+    }
+
     @Test("A database replaced between stat and open delivers its new row only once")
     func replacementBetweenStatAndOpen() throws {
         try withTempDirectory { dir in
@@ -95,6 +187,55 @@ struct UserNotedWatcherTests {
 
             #expect(emitted.elements.map(\.recId) == [11])
             #expect(!emitted.elements.contains { $0.osDatabaseEpoch == oldEpoch })
+            #expect(watcher.currentStatus == .watching(appId: 1, lastRecId: 11))
+        }
+    }
+
+    @Test("A replacement snapshot does not replay an already delivered row", arguments: [false, true])
+    func replacementRetainingDeliveredRow(retainsRow: Bool) throws {
+        try withTempDirectory { dir in
+            let dbPath = dir.appendingPathComponent("db").path
+            let nextPath = dir.appendingPathComponent("db.next").path
+            let clock = FakeClock()
+            for path in [dbPath, nextPath] {
+                withTempSQLiteDB(at: path) { db in
+                    execSQLite(db, schemaSQL)
+                    execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (1, 'com.dooray.messenger');")
+                }
+            }
+            let watcher = UserNotedWatcher(
+                dbDirPath: dir.path, clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+            )
+            let emitted = LockedArray<DoorayNotification>()
+            watcher.onEvent = { event in
+                if case .notifications(let batch) = event { emitted.append(contentsOf: batch) }
+            }
+            watcher.pollOnceForTesting()
+            try #require(emitted.isEmpty)
+
+            clock.advance(by: 1)
+            let delivered = clock.now()
+            let row = makeNotifPlist(title: "Fixture", subtitle: "", body: "Row 10")
+            withTempSQLiteDB(at: dbPath) { db in
+                insertTestRecord(db, recId: 10, appId: 1, deliveredDate: delivered, data: row)
+            }
+            watcher.pollOnceForTesting()
+            try #require(emitted.elements.map(\.recId) == [10])
+            emitted.removeAll()
+
+            clock.advance(by: 1)
+            withTempSQLiteDB(at: nextPath) { db in
+                if retainsRow {
+                    insertTestRecord(db, recId: 10, appId: 1, deliveredDate: delivered, data: row)
+                }
+                insertTestRecord(db, recId: 11, appId: 1, deliveredDate: clock.now(),
+                                 data: makeNotifPlist(title: "Fixture", subtitle: "", body: "Row 11"))
+            }
+            try #require(rename(nextPath, dbPath) == 0)
+            watcher.pollOnceForTesting()
+            watcher.pollOnceForTesting()
+
+            #expect(emitted.elements.map(\.recId) == [11])
             #expect(watcher.currentStatus == .watching(appId: 1, lastRecId: 11))
         }
     }
