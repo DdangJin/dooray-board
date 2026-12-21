@@ -663,6 +663,13 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     }
 
     public func purgeCachesOnMemoryPressure(critical: Bool) {
+        if critical {
+            stateLock.withLock {
+                if _recentNotifications.count > 5 {
+                    _recentNotifications = Array(_recentNotifications.prefix(5))
+                }
+            }
+        }
         watchQueue.async { [weak self] in
             guard let self else { return }
             self.recentOSNotifications.removeAll()
@@ -670,11 +677,6 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             if critical {
                 let cutoff = self.clock.now().addingTimeInterval(-3600)
                 self.lastReadAtByChannel = self.lastReadAtByChannel.filter { $0.value >= cutoff }
-                self.stateLock.withLock {
-                    if self._recentNotifications.count > 5 {
-                        self._recentNotifications = Array(self._recentNotifications.prefix(5))
-                    }
-                }
             }
         }
     }

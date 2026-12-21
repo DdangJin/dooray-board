@@ -2200,6 +2200,31 @@ struct ThreadAndAdapterResilienceTests {
         #expect(replayBoard.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq).sorted() == [5, 6])
     }
 
+    @Test("Critical pressure publishes bounded thread history before the caller can rebuild controls")
+    func criticalPressurePublishesTrimmedThreadHistory() {
+        let h = WatcherHarness()
+        defer { h.watcher.stop() }
+        h.setFeed(0, read: 0)
+        h.start()
+        let before = LockedArray<[Int64]>()
+        let after = LockedArray<[Int64]>()
+        h.watcher.onNotifications = { [weak watcher = h.watcher] _ in
+            guard let watcher else { return }
+            before.append(watcher.recentNotifications.compactMap(\.channelSeq))
+            // Run inside the watch queue callback; queued maintenance cannot run until it returns.
+            watcher.purgeCachesOnMemoryPressure(critical: true)
+            after.append(watcher.recentNotifications.compactMap(\.channelSeq))
+        }
+        let now = h.clock.now()
+        h.setFeed(8, read: 0, entries: (1...8).map {
+            h.entry(Int64($0), at: now.addingTimeInterval(Double($0)))
+        })
+        h.poll()
+
+        #expect(before.elements == [[8, 7, 6, 5, 4, 3, 2, 1]])
+        #expect(after.elements == [[8, 7, 6, 5, 4]])
+    }
+
     @Test("Partial remote read preserves new unread replies and rechecks after author lookup")
     func remoteReadWhileRepliesArrive() {
         let h = WatcherHarness()

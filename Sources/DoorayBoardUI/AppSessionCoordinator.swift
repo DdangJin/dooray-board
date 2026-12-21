@@ -692,6 +692,7 @@ public final class AppSessionCoordinator {
         threadReplyWatcher?.purgeCachesOnMemoryPressure(critical: critical)
         summarizer?.purgeCachesOnMemoryPressure(critical: critical)
         applyEffects(engine.purgeCachesOnMemoryPressure(critical: critical))
+        if critical { onStatusIconNeedsUpdate?() }
         logger?.log("app", "memoryPressureHandled", level: .warning, fields: ["critical": .bool(critical)])
     }
 

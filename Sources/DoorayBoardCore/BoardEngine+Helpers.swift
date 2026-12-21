@@ -555,6 +555,15 @@ extension BoardEngine {
         fallbackCandidates: [DoorayNotification],
         settings: SettingsSnapshot
     ) -> [DoorayNotification] {
+        mergeRecentCandidatesLocked(into: &_snapshot.recentNotifications, fallbackCandidates: fallbackCandidates, settings: settings)
+        return _snapshot.recentNotifications
+    }
+
+    func mergeRecentCandidatesLocked(
+        into candidates: inout [DoorayNotification],
+        fallbackCandidates: [DoorayNotification],
+        settings: SettingsSnapshot
+    ) {
         let now = clock.now()
         func excluded(_ item: DoorayNotification, applyPriorityFilter: Bool) -> Bool {
             if settings.isChannelMuted(item, at: now) { return true }
@@ -563,29 +572,28 @@ extension BoardEngine {
                 || (applyPriorityFilter && !isVIP && !settings.filterMode.allows(item.priority))
         }
         guard !fallbackCandidates.isEmpty else {
-            _snapshot.recentNotifications.removeAll { excluded($0, applyPriorityFilter: false) }
-            return _snapshot.recentNotifications
+            candidates.removeAll { excluded($0, applyPriorityFilter: false) }
+            return
         }
 
         // Resolve both sources before filtering. Otherwise an OS copy can bypass the
         // hidden parent learned from its server copy, regardless of which arrives first.
-        let existingIDs = Set(_snapshot.recentNotifications.map(\.id))
+        let existingIDs = Set(candidates.map(\.id))
         for raw in fallbackCandidates {
             var item = resolveChannelIdIfMissingLocked(raw, settings: settings)
             if item.attachment == nil { item.attachment = attachmentCache[item.id] }
             item = reclassifyNotification(item, rule: settings.mentionRule)
-            if let index = item.matchingDeliveryIndex(in: _snapshot.recentNotifications, batch: fallbackCandidates) {
-                _snapshot.recentNotifications[index] = _snapshot.recentNotifications[index].mergingDelivery(item, rule: settings.mentionRule)
+            if let index = item.matchingDeliveryIndex(in: candidates, batch: fallbackCandidates) {
+                candidates[index] = candidates[index].mergingDelivery(item, rule: settings.mentionRule)
             } else {
-                _snapshot.recentNotifications.append(item)
+                candidates.append(item)
             }
         }
-        _snapshot.recentNotifications.removeAll { excluded($0, applyPriorityFilter: !existingIDs.contains($0.id)) }
-        _snapshot.recentNotifications.sort { $0.deliveredDate > $1.deliveredDate }
-        if _snapshot.recentNotifications.count > maxRecentNotifications {
-            _snapshot.recentNotifications.removeLast(_snapshot.recentNotifications.count - maxRecentNotifications)
+        candidates.removeAll { excluded($0, applyPriorityFilter: !existingIDs.contains($0.id)) }
+        candidates.sort { $0.deliveredDate > $1.deliveredDate }
+        if candidates.count > maxRecentNotifications {
+            candidates.removeLast(candidates.count - maxRecentNotifications)
         }
-        return _snapshot.recentNotifications
     }
 
     func isRecentNotificationVisibleLocked(_ item: DoorayNotification, displayMode: DisplayMode) -> Bool {

@@ -420,7 +420,9 @@ extension BoardEngine {
         defer { lock.unlock() }
 
         let settings = settingsStore.load()
-        let candidates = mergedRecentCandidatesLocked(fallbackCandidates: fallbackCandidates, settings: settings)
+        // Keeping controls current must not refill engine history after a pressure purge.
+        var candidates = _snapshot.recentNotifications
+        mergeRecentCandidatesLocked(into: &candidates, fallbackCandidates: fallbackCandidates, settings: settings)
         let items = recentHistoryItemsLocked(
             candidates, displayMode: settings.displayMode, presentedBanners: presentedBanners,
             isBoardPresented: isBoardPresented

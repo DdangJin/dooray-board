@@ -523,6 +523,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
         func purgeCachesOnMemoryPressure(critical: Bool) {
             purgeCalls.append(critical)
+            if critical { recentNotifications = Array(recentNotifications.prefix(5)) }
         }
     }
 
@@ -4059,6 +4060,54 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
         XCTAssertEqual(h.engine.snapshot.snoozedCards.count, 0)
         XCTAssertEqual(h.engine.snapshot.cards.count, 1)
+    }
+
+    func testCriticalPressureRemovesDiscardedPausedArrivalsFromOpenRecentDrawer() throws {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        h.coordinator.togglePause()
+
+        let osItem = bannerNote(600, "OS fallback", room: "os")
+        h.watcher.recentNotifications = [osItem]
+        h.coordinator.handleWatcherEvent(.notifications([osItem]))
+        let replies = (601...608).map { i in
+            let item = bannerNote(Int64(i), "Server reply \(i)", room: "\(i)")
+            return DoorayNotification(
+                recId: 0, title: item.title, subtitle: nil, body: item.body,
+                deliveredDate: item.deliveredDate, isTest: false, channelId: item.channelId, channelSeq: 1
+            )
+        }
+        h.threadReplyWatcher.recentNotifications = Array(replies.reversed())
+        h.threadReplyWatcher.onNotifications?(replies)
+        XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 9)
+
+        let panel = QuickControlPanel(
+            callbacks: h.coordinator.buildQuickControlCallbacks(),
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) }
+        )
+        defer { panel.dismiss() }
+        func state() -> QuickControlState { h.coordinator.buildQuickControlState(displays: []) }
+        h.coordinator.onStatusIconNeedsUpdate = { panel.update(state: state()) }
+        panel.show(
+            anchoredTo: NSRect(x: -4000, y: -4240, width: 48, height: 24), state: state(),
+            visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 800)
+        )
+        panel.simulateRecentDrawerToggleForTesting()
+        let originalRows = panel.recentDrawerRowLabelsListForTesting
+        XCTAssertEqual(originalRows.count, 9)
+        let discardedRow = try XCTUnwrap(originalRows.first { $0.contains("Server reply 601") })
+
+        h.coordinator.handleMemoryPressure(critical: true)
+        XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 5)
+        XCTAssertEqual(h.engine.snapshot.recentNotifications.count, 5)
+        let remainingRows = panel.recentDrawerRowLabelsListForTesting
+        if let staleIndex = remainingRows.firstIndex(of: discardedRow) {
+            panel.simulateRecentRowTapForTesting(index: staleIndex)
+            XCTFail("Offered a discarded server-only arrival; tapping it left \(h.engine.visibleCount) cards visible")
+        }
+        XCTAssertEqual(remainingRows, Array(originalRows.prefix(5)) + Array(originalRows.suffix(1)))
+        panel.simulateRecentRowTapForTesting(index: 0)
+        XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [replies[7].id])
     }
 
     func testTemporaryMuteAndPausedCatchUpCallbackInCoordinator() {

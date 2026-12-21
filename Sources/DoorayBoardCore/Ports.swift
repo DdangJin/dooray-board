@@ -126,6 +126,7 @@ public protocol ThreadReplyWatcherPort: AnyObject {
     func recordOSNotificationDelivered(_ notification: DoorayNotification)
     func recordChannelRead(channelId: String, at observedAt: Date, tenantHost: String?)
     func recordAllRead(before cutoff: Date, tenantHost: String?)
+    /// Publishes any change to `recentNotifications` before returning so controls can refresh immediately.
     func purgeCachesOnMemoryPressure(critical: Bool)
 }
 
