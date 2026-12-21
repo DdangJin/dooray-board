@@ -57,11 +57,7 @@ public final class ServiceManagementLoginItemManager: LoginItemPort, @unchecked 
               let job = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
               job["Label"] as? String == AppConstants.bundleID else { return nil }
 
-        func isEnabled(_ key: String) -> Bool {
-            guard let flag = job[key] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else { return false }
-            return flag.boolValue
-        }
-        guard isEnabled("RunAtLoad") || isEnabled("KeepAlive") else { return nil }
+        guard Self.hasStartupTrigger(job) else { return nil }
 
         // launchd uses Program when present, otherwise the first ProgramArguments entry.
         let arguments = job["ProgramArguments"] as? [String]
@@ -84,7 +80,23 @@ public final class ServiceManagementLoginItemManager: LoginItemPort, @unchecked 
         }
         return matchesInstallation ? plist.path : nil
     }
-
+ 
+    private static func hasStartupTrigger(_ job: [String: Any]) -> Bool {
+        func plistBoolean(_ value: Any?) -> Bool? {
+            guard let flag = value as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else { return nil }
+            return flag.boolValue
+        }
+ 
+        if plistBoolean(job["RunAtLoad"]) == true || plistBoolean(job["KeepAlive"]) == true { return true }
+        guard let keepAlive = job["KeepAlive"] as? [String: Any] else { return false }
+ 
+        // SuccessfulExit implies RunAtLoad in either polarity. PathState can start a job
+        // even before initial demand; only check the rule, not the current filesystem state.
+        if plistBoolean(keepAlive["SuccessfulExit"]) != nil { return true }
+        guard let paths = keepAlive["PathState"] as? [String: Any] else { return false }
+        return paths.contains { !$0.key.isEmpty && plistBoolean($0.value) != nil }
+    }
+ 
     public func register() throws {
         try SMAppService.mainApp.register()
     }

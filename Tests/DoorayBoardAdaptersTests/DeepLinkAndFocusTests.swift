@@ -947,6 +947,19 @@ struct DeepLinkAndFocusTests {
                 ("startup triggers explicitly off", ["RunAtLoad": false, "KeepAlive": false], false),
                 ("RunAtLoad only", ["RunAtLoad": true], true),
                 ("KeepAlive only", ["KeepAlive": true], true),
+                ("SuccessfulExit implies startup", ["KeepAlive": ["SuccessfulExit": true]], true),
+                ("inverse SuccessfulExit still implies startup", ["KeepAlive": ["SuccessfulExit": false]], true),
+                ("PathState can start the job after load", ["KeepAlive": ["PathState": [executable.path: true]]], true),
+                ("PathState does not require initial demand", [
+                    "KeepAlive": ["AfterInitialDemand": true, "PathState": [executable.path: false]],
+                ], true),
+                ("empty KeepAlive dictionary", ["KeepAlive": [String: Any]()], false),
+                ("unknown KeepAlive condition", ["KeepAlive": ["UnknownCondition": true]], false),
+                ("NetworkState is no longer implemented", ["KeepAlive": ["NetworkState": true]], false),
+                ("initial demand is not a startup trigger", ["KeepAlive": ["AfterInitialDemand": true]], false),
+                ("empty PathState", ["KeepAlive": ["PathState": [String: Any]()]], false),
+                ("malformed PathState condition", ["KeepAlive": ["PathState": [executable.path: 1]]], false),
+                ("malformed SuccessfulExit condition", ["KeepAlive": ["SuccessfulExit": 1]], false),
                 ("malformed numeric flags", ["RunAtLoad": 1, "KeepAlive": 1], false),
             ]
             for fixture in startupCases {
