@@ -3247,6 +3247,63 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
+    @Test("Socket authorization accepts only the current session's retry response",
+          arguments: [false, true])
+    func socketAuthorizationAfterSessionRotation(rotateDuringRetry: Bool) async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = "socket-session-\(UUID().uuidString.lowercased()).example.invalid"
+            let cookieDB = dir.appendingPathComponent("Cookies")
+            let replacement = dir.appendingPathComponent("replacement.sqlite")
+            let later = dir.appendingPathComponent("later.sqlite")
+            func fixture(_ url: URL, _ label: String) {
+                withTempSQLiteDB(at: url.path) { db in
+                    execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                    execSQLite(db, "INSERT INTO cookies VALUES ('\(host)', 'SESSION', '\(label)', 100, 100);")
+                }
+            }
+            fixture(cookieDB, "fixture-a")
+            fixture(replacement, "fixture-b")
+            fixture(later, "fixture-c")
+
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            let requests = LockedBox(0)
+            StubURLProtocol.register(host: host) { request in
+                let number = requests.withLock { $0 += 1; return $0 }
+                #expect(request.value(forHTTPHeaderField: "Cookie") == (number == 1 ? "SESSION=fixture-a" : "SESSION=fixture-b"))
+                if number == 1 || rotateDuringRetry {
+                    try FileManager.default.removeItem(at: cookieDB)
+                    try FileManager.default.moveItem(at: number == 1 ? replacement : later, to: cookieDB)
+                }
+                let response = HTTPURLResponse(
+                    url: try #require(request.url), statusCode: number == 1 ? 401 : 200,
+                    httpVersion: nil, headerFields: nil
+                )!
+                let payload = #"{"result":{"content":{"id":"91","accessToken":"synthetic","websocketUrl":"/socket"}}}"#
+                return (response, number == 1 ? Data() : Data(payload.utf8))
+            }
+            defer {
+                session.invalidateAndCancel()
+                StubURLProtocol.unregister(host: host)
+            }
+            let clock = FakeClock()
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB.path, deepLinkResolver: StubDeepLinkResolver(apiHost: host),
+                session: session, clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+            )
+
+            let authorization = await enricher.authorizeThreadSocket()
+            #expect(requests.value == 2)
+            if rotateDuringRetry {
+                #expect(authorization == nil)
+            } else {
+                #expect(authorization?.memberId == "91")
+                #expect(authorization?.request.value(forHTTPHeaderField: "Cookie") == "SESSION=fixture-b")
+            }
+        }
+    }
+
     @Test("Server-only replies retain raw text separately from display text",
           arguments: ["if ready:\n    deploy()", #"{"type":0,"text":"if ready:\n    deploy()"}"#])
     func serverPlainReplyBodyFidelity(wireText: String) async throws {

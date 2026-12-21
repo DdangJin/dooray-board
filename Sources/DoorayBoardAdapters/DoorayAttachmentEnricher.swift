@@ -598,10 +598,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             if let logs, let path = MediaPreview.path(in: logs, for: notification, channelId: channelId),
                !isPhoto || self.reservePhoto(path, for: key.notificationId) {
                 let finishDownload = self.logger?.beginMemoryMeasurement(.imageDownload)
-                self.fetchAuthenticatedWAPIAsync(path: path, operation: .mediaPreview, tenant: tenant) { [weak self] data, success in
+                self.fetchAuthenticatedWAPIAsync(path: path, operation: .mediaPreview, tenant: tenant) { [weak self] data, owner in
                     finishDownload?()
                     guard let self else { return }
-                    let currentData = success && self.observeTenant() == tenant ? data : nil
+                    let currentData = owner == tenant && self.observeTenant() == tenant ? data : nil
                     self.mediaPreview.prepare(currentData, logger: self.logger) { [weak self] preview in
                         self?.enrichQueue.async { [weak self] in
                             guard let self else { return }
@@ -1514,14 +1514,14 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             fetchAuthenticatedWAPIAsync(
                 path: "/messenger/v1/api/channel/\(id)", operation: .threadDetail(id), tenant: tenant,
                 cancellation: request
-            ) { [weak self] data, didSucceed in
+            ) { [weak self] data, owner in
                 self?.enrichQueue.async { [weak self] in
                     guard let self, self.activeThreadDetails[id] === request else { return }
                     self.activeThreadDetails.removeValue(forKey: id)
                     defer { self.startPendingThreadDetails() }
                     guard self.currentTenant() == tenant else { return }
-                    let result = didSucceed ? self.decodeThreadDetail(from: data, channelId: id) : .failed
-                    if didSucceed, case .failed = result {
+                    let result = owner == tenant ? self.decodeThreadDetail(from: data, channelId: id) : .failed
+                    if owner == tenant, case .failed = result {
                         self.logWAPIFailure(.threadDetail(id), reason: "invalidResponse")
                     }
                     let waiters = self.threadDetailWaiters.removeValue(forKey: id)
@@ -1554,16 +1554,16 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                         operation: .socketAuthorization,
                         expectedHost: host, tenant: tenant,
                         cancellation: cancellation
-                    ) { [weak self] data, didSucceed in
-                        guard let queue = self?.enrichQueue, didSucceed else {
+                    ) { [weak self] data, owner in
+                        guard let queue = self?.enrichQueue, let owner else {
                             continuation.resume(returning: nil)
                             return
                         }
                         queue.async { [weak self] in
                             guard !cancellation.isCancelled,
-                                  let self, self.currentTenant() == tenant,
+                                  let self, self.currentTenant() == owner,
                                   let authorization = self.makeThreadSocketAuthorization(from: data, host: host),
-                                  self.observeTenant() == tenant, !cancellation.isCancelled else {
+                                  self.observeTenant() == owner, !cancellation.isCancelled else {
                                 continuation.resume(returning: nil)
                                 return
                             }
@@ -1679,12 +1679,12 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                     path: "/v2/wapi/members?ids=\(queryIds)",
                     operation: .members,
                     tenant: tenant
-                ) { [weak self] data, didSucceed in
+                ) { [weak self] data, owner in
                     guard let self else { return }
                     self.enrichQueue.async { [weak self] in
                         guard let self else { return }
                         let decodedNames: [String: String]?
-                        if self.currentTenant() == tenant, didSucceed, self.purgeGeneration == generationAtStart {
+                        if self.currentTenant() == tenant, owner == tenant, self.purgeGeneration == generationAtStart {
                             decodedNames = self.decodeMemberNamesPayload(from: data)
                         } else {
                             decodedNames = nil
@@ -2026,9 +2026,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             operation: .channelLogs(channelId),
             tenant: tenant,
             onFreshSession: { [weak self] replacement in
-                self?.restartEnrichmentsForFreshSession(request: coalesceKey, tenant: replacement)
+                self?.restartEnrichmentsForFreshSession(request: coalesceKey, tenant: replacement) ?? false
             }
-        ) { [weak self] data, didSucceed in
+        ) { [weak self] data, owner in
             guard let self else { return }
             self.enrichQueue.async { [weak self] in
                 guard let self else { return }
@@ -2037,6 +2037,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                     for waiter in waiters { waiter.completion(nil, false, false) }
                     return
                 }
+                let didSucceed = owner == tenant
                 let decoded = didSucceed ? Self.decodeLogsPayload(from: data) : nil
                 let parsedLogs = decoded?.logs
                 let hasPrev = decoded?.hasPrev ?? false
@@ -2056,13 +2057,16 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     // Only attachments awaiting this rejected log request may retry. Start from
     // scratch under the fresh credential; old logs, cache entries and other
     // callbacks cannot cross the session boundary.
-    private func restartEnrichmentsForFreshSession(request: ChannelLogsRequest, tenant replacement: Tenant) {
-        let retry = inFlightByChannel[request]?.compactMap { waiter -> (EnrichmentKey, EnrichmentFlight)? in
+    private func restartEnrichmentsForFreshSession(request: ChannelLogsRequest, tenant replacement: Tenant) -> Bool {
+        guard let waiters = inFlightByChannel[request], waiters.contains(where: { $0.enrichment != nil }) else {
+            return false
+        }
+        let retry = waiters.compactMap { waiter -> (EnrichmentKey, EnrichmentFlight)? in
             guard let key = waiter.enrichment, let flight = enrichmentFlights[key],
                   flight.generation == request.generation, flight.canRetryWithFreshSession else { return nil }
             enrichmentFlights.removeValue(forKey: key)
             return (key, flight)
-        } ?? []
+        }
         let current = currentTenant()
         for (key, flight) in retry {
             if replacement == current {
@@ -2076,6 +2080,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 }
             }
         }
+        return true
     }
 
     private func logWAPIFailure(
@@ -2126,20 +2131,20 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         expectedHost: String? = nil,
         tenant: Tenant,
         cancellation: WAPIRequestCancellation? = nil,
-        onFreshSession: (@Sendable (Tenant) -> Void)? = nil,
-        completion: @escaping @Sendable (_ data: Data?, _ didSucceed: Bool) -> Void
+        onFreshSession: (@Sendable (Tenant) -> Bool)? = nil,
+        completion: @escaping @Sendable (_ data: Data?, _ owner: Tenant?) -> Void
     ) {
         guard cancellation?.isCancelled != true,
               let host = tenant.host, observeTenant() == tenant,
               expectedHost == nil || host == expectedHost else {
-            completion(nil, false)
+            completion(nil, nil)
             return
         }
         let initialSig = CookieFileSignature.capture(dbPath: cookieDBPath)
         guard !isRejectedSignatureActive(host: host, sig: initialSig),
               let initialCookie = readSessionCookie(host: host, sig: initialSig),
               !isRejectedSignatureActive(host: host, sig: initialSig) else {
-            completion(nil, false)
+            completion(nil, nil)
             return
         }
 
@@ -2148,26 +2153,23 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             cancellation: cancellation
         ) { [weak self] data, statusCode, didSucceed in
             guard let self, cancellation?.isCancelled != true else {
-                completion(nil, false)
+                completion(nil, nil)
                 return
             }
             if Self.authFailureStatusCodes.contains(statusCode) {
                 self.enrichQueue.async { [weak self] in
                     guard let self, cancellation?.isCancelled != true else {
-                        completion(nil, false)
+                        completion(nil, nil)
                         return
                     }
                     let currentSig = CookieFileSignature.capture(dbPath: self.cookieDBPath)
                     let replacement = self.observeTenant()
-                    if self.tenant == tenant, replacement.host == host,
-                       replacement.generation == tenant.generation &+ 1,
-                       currentSig != initialCookie.sig,
-                       !self.isRejectedSignatureActive(host: host, sig: currentSig),
-                       let freshCookie = self.readSessionCookie(host: host, sig: currentSig),
-                       freshCookie.value != initialCookie.value,
-                       let onFreshSession {
-                        onFreshSession(replacement)
-                    } else {
+                    guard self.tenant == tenant, replacement.host == host,
+                          replacement.generation == tenant.generation &+ 1,
+                          currentSig != initialCookie.sig,
+                          !self.isRejectedSignatureActive(host: host, sig: currentSig),
+                          let freshCookie = self.readSessionCookie(host: host, sig: currentSig),
+                          freshCookie.value != initialCookie.value else {
                         _ = self.currentTenant()
                         if cancellation?.isCancelled != true {
                             self.recordRejectedCookie(initialCookie)
@@ -2175,12 +2177,36 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                         if case .threadDetail = operation, cancellation?.isCancelled != true {
                             self.logWAPIFailure(operation, reason: "authorizationRejected", statusCode: statusCode)
                         }
+                        completion(nil, nil)
+                        return
                     }
-                    completion(nil, false)
+                    if onFreshSession?(replacement) == true {
+                        completion(nil, nil)
+                        return
+                    }
+                    // Transport may retry once, but the payload belongs to the
+                    // retry's credential, never to the original request's owner.
+                    guard self.currentTenant() == replacement else {
+                        completion(nil, nil)
+                        return
+                    }
+                    self.performAuthenticatedWAPIRequestAsync(
+                        path: path, operation: operation, cookie: freshCookie, expectedHost: expectedHost,
+                        tenant: replacement, cancellation: cancellation
+                    ) { [weak self] retryData, retryStatus, retrySucceeded in
+                        guard cancellation?.isCancelled != true else {
+                            completion(nil, nil)
+                            return
+                        }
+                        if Self.authFailureStatusCodes.contains(retryStatus) {
+                            self?.recordRejectedCookie(freshCookie)
+                        }
+                        completion(retryData, retrySucceeded ? replacement : nil)
+                    }
                 }
                 return
             }
-            completion(data, didSucceed)
+            completion(data, didSucceed ? tenant : nil)
         }
     }
 
