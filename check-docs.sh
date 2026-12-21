@@ -203,17 +203,17 @@ check_commit() {
 }
 
 install_hook() {
-    local source=.githooks/commit-msg hook dir configured status=0
+    local source=.githooks/commit-msg hook dir
     context=install
     if git config --get core.hooksPath >/dev/null; then
         fatal 'core.hooksPath is set; chain the existing hook manually'
     else
         [[ $? == 1 ]] || fatal 'cannot read hook configuration'
     fi
-    configured=$(git config --get-regexp '^hook\..*\.event$') || status=$?
-    (( status <= 1 )) || fatal 'cannot read configured hook events'
-    if [[ $configured =~ (^|$'\n')[^[:blank:]]+[[:blank:]]+commit-msg($|$'\n') ]]; then
+    if git config --get-regexp '^hook\..*\.event$' '^commit-msg$' >/dev/null; then
         fatal 'a commit-msg event is already configured; chain the existing hook manually'
+    else
+        [[ $? == 1 ]] || fatal 'cannot read configured hook events'
     fi
     hook=$(git rev-parse --git-path hooks/commit-msg) || fatal 'cannot resolve commit-msg hook path'
     [[ -f $source && -x $source ]] || fatal 'run from the repository root with an executable .githooks/commit-msg'

@@ -89,6 +89,7 @@ expect 2 ./check-docs.sh --install
 rm .git/hooks/commit-msg
 expect 2 env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=custom ./check-docs.sh --install
 expect 2 env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=hook.fixture.event GIT_CONFIG_VALUE_0=commit-msg ./check-docs.sh --install
+expect 2 env GIT_CONFIG_COUNT=1 'GIT_CONFIG_KEY_0=hook.code review.event' GIT_CONFIG_VALUE_0=commit-msg ./check-docs.sh --install
 expect 0 ./check-docs.sh --install
 expect 0 ./check-docs.sh --install
 [[ $(<.git/hooks/pre-push) == 'unrelated hook' ]]
