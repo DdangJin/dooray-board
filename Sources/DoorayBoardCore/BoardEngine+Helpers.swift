@@ -1396,8 +1396,14 @@ extension BoardEngine {
         }
     }
 
+    private func canUseNonDMRoomLearning(for item: DoorayNotification) -> Bool {
+        // Shared titles cannot supply room identity, but a channel ID still can.
+        !item.isTest && !item.hasUnverifiedHistoricalOrigin
+            && (!item.hasAmbiguousConversationTitle || item.channelId?.isEmpty == false)
+    }
+
     func recordChannelTypeObservationLocked(_ item: DoorayNotification) {
-        guard !item.isTest, !item.hasUnverifiedHistoricalOrigin else { return }
+        guard canUseNonDMRoomLearning(for: item) else { return }
         let normTitle = ChannelTitleMatcher.normalize(item.title)
         let key = LearnedRoomKey(tenantHost: item.tenantHost, channelId: item.channelId, normalizedTitle: normTitle)
 
@@ -1566,7 +1572,7 @@ extension BoardEngine {
     }
 
     func applyLearnedNonDMClassificationLocked(_ item: DoorayNotification) -> DoorayNotification {
-        guard !item.isTest, !item.hasUnverifiedHistoricalOrigin, item.priority == .dm else { return item }
+        guard item.priority == .dm, canUseNonDMRoomLearning(for: item) else { return item }
         let key = LearnedRoomKey(tenantHost: item.tenantHost, channelId: item.channelId,
                                  normalizedTitle: ChannelTitleMatcher.normalize(item.title))
         guard isKnownNonDMLocked(key) else { return item }

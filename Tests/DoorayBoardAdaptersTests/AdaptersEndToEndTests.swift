@@ -245,6 +245,93 @@ struct AdaptersEndToEndTests {
         }
     }
 
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [false, true])
+    func ambiguousRoomTitleDoesNotHideDirectMessage(mode: DisplayMode, learnBeforeAmbiguity: Bool) throws {
+        try withTempDirectory { dir in
+            let title = "Shared Room"
+            let config = dir.appendingPathComponent("config.json")
+            try Data("""
+                {"tenantDomains":[{"id":"1","default":true,"domain":"alpha.dooray.com"}]}
+                """.utf8).write(to: config)
+            let resolver = DoorayDeepLinkResolver(configPath: config.path)
+            let host = try #require(resolver.apiHost)
+            let log = dir.appendingPathComponent("log.log")
+            try Data().write(to: log)
+
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let store = InMemorySettingsStore(initial: SettingsSnapshot(
+                displayMode: mode, filterMode: .dmAndMentionOnly
+            ))
+            let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: log.path, clock: clock,
+                                           scheduler: scheduler, settingsStore: store, callbackQueue: nil,
+                                           apiHostProvider: { resolver.apiHost })
+            let engine = BoardEngine(clock: clock, calendar: FakeCalendar(), settingsStore: store,
+                                     scheduler: scheduler, deepLinkResolver: resolver, readSyncWatcher: watcher)
+            watcher.onEvent = { event in
+                if case .channelMappingDiscovered(let title, let channelId, let tenantHost) = event {
+                    _ = engine.backfillChannelId(title: title, channelId: channelId, tenantHost: tenantHost)
+                }
+            }
+            watcher.seedForTesting()
+
+            let handle = try FileHandle(forWritingTo: log)
+            defer { try? handle.close() }
+            func logRoom(_ channelId: String) throws {
+                try handle.write(contentsOf: Data("""
+                    [info] 노티 :: {"channelId":"\(channelId)","title":"\(title)"}
+
+                    """.utf8))
+                watcher.readIncrementalForTesting()
+            }
+
+            func notification(_ recId: Int64, _ body: String, channelId: String? = nil) -> DoorayNotification {
+                clock.advance(by: 1)
+                var item = NotificationClassifier.makeNotification(
+                    recId: recId, title: title, subtitle: nil, body: body, deliveredDate: clock.now(),
+                    isTest: false, channelId: channelId, rule: store.load().mentionRule
+                )
+                item.tenantHost = host
+                return item
+            }
+
+            func displayedPriority(_ item: DoorayNotification) -> PriorityTier? {
+                let effects = engine.show(item)
+                if mode == .banner {
+                    return effects.lazy.compactMap { effect -> PriorityTier? in
+                        guard case .showBanner(let shown) = effect, shown.id == item.id else { return nil }
+                        return shown.priority
+                    }.first
+                }
+                return engine.snapshot.cards.lazy.flatMap(\.messages).first { $0.id == item.id }?.priority
+            }
+
+            try logRoom("201")
+            try #require(watcher.lookupChannelId(forTitle: title) == "201")
+            if !learnBeforeAmbiguity { try logRoom("202") }
+
+            let groupBot = notification(1, "Alert Monitor", channelId: "201")
+            try #require(groupBot.priority == .bot)
+            #expect(displayedPriority(groupBot) == nil)
+            if learnBeforeAmbiguity {
+                let sameRoom = notification(2, "I will check the deployment")
+                try #require(sameRoom.priority == .dm)
+                #expect(displayedPriority(sameRoom) == nil)
+                try logRoom("202")
+            }
+
+            try #require(watcher.isTitleMappingAmbiguous(title))
+            #expect(watcher.lookupChannelId(forTitle: title) == nil)
+            let knownGroup = notification(3, "I found the build output", channelId: "201")
+            let knownDM = notification(4, "Meet me after lunch", channelId: "202")
+            let unresolvedDM = notification(5, "Can we talk now")
+            try #require([knownGroup, knownDM, unresolvedDM].allSatisfy { $0.priority == .dm })
+            #expect(displayedPriority(knownGroup) == nil)
+            #expect(displayedPriority(knownDM) == .dm)
+            #expect(displayedPriority(unresolvedDM) == .dm)
+        }
+    }
+
     @Test("DoorayLogWatcher channel backfill + DoorayAttachmentEnricher StubURLProtocol + BoardEngine promotion & read-sync")
     func endToEndBackfillEnrichAndReadSync() async throws {
         try await withTempDirectoryAsync { dir in
