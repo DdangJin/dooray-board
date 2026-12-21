@@ -267,6 +267,114 @@ struct CLIAndLockIntegrationTests {
         }
     }
 
+    private static let iconFiles: [(name: String, pixels: Int)] = [
+        ("icon_16x16.png", 16), ("icon_16x16@2x.png", 32), ("icon_32x32.png", 32), ("icon_32x32@2x.png", 64),
+        ("icon_128x128.png", 128), ("icon_128x128@2x.png", 256), ("icon_256x256.png", 256),
+        ("icon_256x256@2x.png", 512), ("icon_512x512.png", 512), ("icon_512x512@2x.png", 1024),
+    ]
+
+    @Test("Unsafe icon destinations leave all previous files untouched")
+    func iconsetRejectsUnsafeDestinations() throws {
+        let binary = try Self.locateDoorayBoardBinary().deletingLastPathComponent()
+            .appendingPathComponent("DoorayBoardScreenshots")
+        try withTempDirectory { directory in
+            let files = FileManager.default
+            let output = directory.appendingPathComponent("AppIcon.iconset")
+            let blocked = output.appendingPathComponent("icon_512x512@2x.png")
+            try files.createDirectory(at: blocked, withIntermediateDirectories: true)
+
+            let names = Self.iconFiles.dropLast().map(\.name)
+            for name in names { try Data(name.utf8).write(to: output.appendingPathComponent(name)) }
+            let unrelated = output.appendingPathComponent("unrelated.txt")
+            let marker = Data("keep".utf8)
+            try marker.write(to: unrelated)
+
+            let missing = directory.appendingPathComponent("missing.png")
+            for target in [nil, unrelated, missing] as [URL?] {
+                if let target { try files.createSymbolicLink(at: blocked, withDestinationURL: target) }
+                let result = try Self.runSandboxed(
+                    binary: binary, arguments: ["--generate-icon", output.path], in: directory, renderingIn: directory
+                )
+                #expect(result.status == 1)
+                #expect(result.stdout.isEmpty)
+                #expect(result.stderr.contains(blocked.lastPathComponent))
+                let changed = try names.filter {
+                    try Data(contentsOf: output.appendingPathComponent($0)) != Data($0.utf8)
+                }
+                #expect(changed.isEmpty, "Replaced PNGs: \(changed)")
+                if let target {
+                    #expect(try files.destinationOfSymbolicLink(atPath: blocked.path) == target.path)
+                } else {
+                    #expect(try files.contentsOfDirectory(atPath: blocked.path).isEmpty)
+                }
+                #expect(try Data(contentsOf: unrelated) == marker)
+                #expect(Set(try files.contentsOfDirectory(atPath: output.path))
+                    == Set(names + [blocked.lastPathComponent, unrelated.lastPathComponent]))
+                try files.removeItem(at: blocked)
+            }
+            #expect(!files.fileExists(atPath: missing.path))
+
+            let outputLink = directory.appendingPathComponent("linked.iconset")
+            try files.createSymbolicLink(at: outputLink, withDestinationURL: output)
+            let linked = try Self.runSandboxed(
+                binary: binary, arguments: ["--generate-icon", outputLink.path], in: directory, renderingIn: directory
+            )
+            #expect(linked.status == 1)
+            #expect(linked.stdout.isEmpty)
+            #expect(linked.stderr.contains(outputLink.lastPathComponent))
+            #expect(try files.destinationOfSymbolicLink(atPath: outputLink.path) == output.path)
+            #expect(Set(try files.contentsOfDirectory(atPath: output.path)) == Set(names + [unrelated.lastPathComponent]))
+            for name in names {
+                #expect(try Data(contentsOf: output.appendingPathComponent(name)) == Data(name.utf8))
+            }
+            #expect(try Data(contentsOf: unrelated) == marker)
+        }
+    }
+
+    @Test("Iconset publication replaces all ten PNGs or rolls back a late replacement failure")
+    func iconsetPublishesCompleteSet() throws {
+        let binary = try Self.locateDoorayBoardBinary().deletingLastPathComponent()
+            .appendingPathComponent("DoorayBoardScreenshots")
+        try withTempDirectory { directory in
+            let files = FileManager.default
+            let output = directory.appendingPathComponent("AppIcon.iconset")
+            try files.createDirectory(at: output, withIntermediateDirectories: false)
+            let destinations = Self.iconFiles.map { output.appendingPathComponent($0.name) }
+            let originals = [destinations[0], destinations[4], destinations[9]]
+            let marker = Data("keep".utf8)
+            let unrelated = output.appendingPathComponent("unrelated.txt")
+            for url in originals + [unrelated] { try marker.write(to: url) }
+
+            let args = ["--generate-icon", output.lastPathComponent]
+            let failed = try Self.runSandboxed(
+                binary: binary, arguments: args, in: directory, renderingIn: directory,
+                forbidReplacing: destinations[9]
+            )
+            #expect(failed.status == 1)
+            #expect(failed.stdout.isEmpty)
+            #expect(failed.stderr.contains("icon_512x512@2x.png: could not publish PNG"), "\(failed.stderr)")
+            #expect(Set(try files.contentsOfDirectory(atPath: output.path))
+                == Set((originals + [unrelated]).map(\.lastPathComponent)))
+            for url in originals + [unrelated] { #expect(try Data(contentsOf: url) == marker) }
+
+            let succeeded = try Self.runSandboxed(
+                binary: binary, arguments: args, in: directory, renderingIn: directory
+            )
+            #expect(succeeded.status == 0, "\(succeeded.stderr)")
+            #expect(succeeded.stdout.isEmpty)
+            #expect(Set(try files.contentsOfDirectory(atPath: output.path))
+                == Set((destinations + [unrelated]).map(\.lastPathComponent)))
+            for (url, spec) in zip(destinations, Self.iconFiles) {
+                let png = try Data(contentsOf: url)
+                // PNG signature, first chunk length (13), IHDR type, then big-endian width and height.
+                let size = [UInt8(0), 0, UInt8(spec.pixels >> 8), UInt8(truncatingIfNeeded: spec.pixels)]
+                #expect(png.starts(with: [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82] + size + size),
+                        "\(url.lastPathComponent) is not a \(spec.pixels)×\(spec.pixels) PNG")
+            }
+            #expect(try Data(contentsOf: unrelated) == marker)
+        }
+    }
+
     private static let screenshotFiles = [
         "board-multi.png", "board-attachments.png", "board-hero.png", "board-standby.png",
         "banner-mode.png", "banner-expanded.png",

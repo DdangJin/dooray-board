@@ -46,7 +46,7 @@ struct DoorayBoardScreenshotsMain {
 
     private static func renderAll(to outputDir: String) -> Int32 {
         do {
-            try renderAndPublishScreenshots(to: URL(fileURLWithPath: outputDir, isDirectory: true).standardizedFileURL)
+            try publishPNGs(named: Screenshot.allCases.map(\.rawValue), to: outputDir, render: renderScreenshots)
         } catch {
             fputs("Error: \(error)\n", stderr)
             return 1
@@ -68,23 +68,24 @@ struct DoorayBoardScreenshotsMain {
         return RenderFailure(path: url.path, reason: "\(action): \(error.localizedDescription)")
     }
 
-    private static func renderAndPublishScreenshots(to directory: URL) throws {
+    private static func publishPNGs(named filenames: [String], to outputDir: String, render: (URL) throws -> Void) throws {
+        let directory = URL(fileURLWithPath: outputDir, isDirectory: true).standardizedFileURL
         if try itemType(at: directory) == nil { try createOutputDirectory(directory.path) }
         guard try itemType(at: directory) == S_IFDIR else {
             throw RenderFailure(path: directory.path, reason: "could not create directory: expected a real directory")
         }
 
-        let outputs = try Screenshot.allCases.map { screenshot in
-            let destination = screenshot.inDirectory(directory)
+        let outputs = try filenames.map { filename in
+            let destination = directory.appendingPathComponent(filename, isDirectory: false)
             let type = try itemType(at: destination)
             guard type == nil || type == S_IFREG else {
                 throw RenderFailure(path: destination.path, reason: "expected a regular PNG destination, not a link or special file")
             }
-            return (screenshot: screenshot, destination: destination, exists: type != nil)
+            return (filename: filename, destination: destination, exists: type != nil)
         }
 
         // mkdtemp makes a mode-0700 directory on the same filesystem as the final paths.
-        var template = directory.appendingPathComponent(".doorayboard-screenshots.XXXXXX").path.utf8CString
+        var template = directory.appendingPathComponent(".doorayboard-pngs.XXXXXX").path.utf8CString
         let stagedPath = template.withUnsafeMutableBufferPointer { buffer in
             mkdtemp(buffer.baseAddress!).map { String(cString: $0) }
         }
@@ -98,11 +99,11 @@ struct DoorayBoardScreenshotsMain {
         }
 
         NSApplication.shared.setActivationPolicy(.prohibited)
-        try renderScreenshots(to: staging)
+        try render(staging)
 
         let files = outputs.map { output in
-            let staged = output.screenshot.inDirectory(staging)
-            let backup = output.exists ? staging.appendingPathComponent(".previous-\(staged.lastPathComponent)") : nil
+            let staged = staging.appendingPathComponent(output.filename, isDirectory: false)
+            let backup = output.exists ? staging.appendingPathComponent(".previous-\(output.filename)") : nil
             return (staged: staged, destination: output.destination, backup: backup)
         }
         // Keep the original inode without changing the public name or copying any PNG bytes.
@@ -155,6 +156,10 @@ struct DoorayBoardScreenshotsMain {
         guard let png = bitmap.representation(using: .png, properties: [:]) else {
             throw RenderFailure(path: path, reason: "could not encode PNG")
         }
+        try writePNG(png, to: path)
+    }
+
+    private static func writePNG(_ png: Data, to path: String) throws {
         do {
             try png.write(to: URL(fileURLWithPath: path))
         } catch {
@@ -803,15 +808,6 @@ struct DoorayBoardScreenshotsMain {
     }
 
     private static func generateIconset(to iconsetDir: String) -> Int32 {
-        NSApplication.shared.setActivationPolicy(.prohibited)
-
-        do {
-            try createOutputDirectory(iconsetDir)
-        } catch {
-            fputs("Error: \(error)\n", stderr)
-            return 1
-        }
-
         let specs: [(filename: String, pixels: Int)] = [
             ("icon_16x16.png", 16),
             ("icon_16x16@2x.png", 32),
@@ -825,18 +821,19 @@ struct DoorayBoardScreenshotsMain {
             ("icon_512x512@2x.png", 1024),
         ]
 
-        for spec in specs {
-            guard let pngData = renderIconPNG(pixels: spec.pixels) else {
-                fputs("Error: Failed to render \(spec.filename)\n", stderr)
-                return 1
+        do {
+            try publishPNGs(named: specs.map(\.filename), to: iconsetDir) { staging in
+                for spec in specs {
+                    guard let pngData = renderIconPNG(pixels: spec.pixels) else {
+                        throw RenderFailure(path: spec.filename, reason: "could not render PNG")
+                    }
+                    let path = staging.appendingPathComponent(spec.filename, isDirectory: false).path
+                    try writePNG(pngData, to: path)
+                }
             }
-            let dest = (iconsetDir as NSString).appendingPathComponent(spec.filename)
-            do {
-                try pngData.write(to: URL(fileURLWithPath: dest))
-            } catch {
-                fputs("Error: Failed to write \(dest): \(error)\n", stderr)
-                return 1
-            }
+        } catch {
+            fputs("Error: \(error)\n", stderr)
+            return 1
         }
         return 0
     }
