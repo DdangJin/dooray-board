@@ -390,7 +390,9 @@ grep -E 'event=placementGeometry|operation=board(FullScreen|Window)Settle' ~/Lib
 
 설치와 제거 스크립트는 `launchagent-common.sh`와 같은 디렉터리에서 사용합니다.
 앱이 종료되지 않거나 같은 경로의 plist가 다른 작업에 속하면 등록·삭제를 중단합니다. 다른 설치본과 단일 실행 잠금 파일은 지우지 않습니다.
-설치와 제거는 한 번에 하나씩 실행하세요. `Installed and registered`는 등록 성공을 뜻합니다. 실제 실행 여부는 `--status`의 `runningPids`로 확인하세요.
+빌드·업데이트·설치·제거는 한 번에 하나씩 실행하세요. 같은 Label이라도 실행 파일 경로가 다른 작업은 바꾸지 않습니다.
+`Installed and registered`는 등록 성공을 뜻합니다. `--status`의 `runningPids`로 실제 실행 여부를 확인하세요.
+등록 해제 후 프로세스 조회나 종료에 실패하면 자동으로 다시 등록하지 않습니다. 실행 상태를 확인하고 문제가 해결된 뒤 설치를 다시 실행하세요.
 
 ```bash
 ./uninstall.sh

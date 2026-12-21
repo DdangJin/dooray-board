@@ -16,13 +16,45 @@ exec 9< "${PLIST_PATH%/*}"
     flock $directory, LOCK_EX | LOCK_NB or die "Cannot lock the LaunchAgents directory: $!\n";
 ' || exit 1
 
+# Use the same directory inode as build.sh and UpdateBundleSwap, including
+# when the bundle is temporarily missing. Hold it through EXIT rollback.
+exec 10< "${APP_DIR%/*}"
+/usr/bin/perl -MFcntl=:flock -e '
+    open my $directory, "<&=10" or die "Cannot use the installation directory handle: $!\n";
+    flock $directory, LOCK_EX | LOCK_NB
+        or die "Cannot lock the installation directory: $! Retry after the build or update finishes.\n";
+' || exit 1
+
+launchagent_is_ours() {
+    local program_key=Program count index
+    [[ $(plutil -extract Label raw -expect string -n -o - "$PLIST_PATH" 2>/dev/null && printf .) == "$LABEL." ]] || return 1
+    # Match launchd's precedence and the legacy login-item policy's argument checks.
+    if plutil -type ProgramArguments "$PLIST_PATH" >/dev/null 2>&1; then
+        count=$(plutil -extract ProgramArguments raw -expect array -o - "$PLIST_PATH" 2>/dev/null) || return 1
+        (( count > 0 )) || return 1
+        for ((index=0; index<count; index++)); do
+            plutil -extract "ProgramArguments.$index" raw -expect string -o /dev/null "$PLIST_PATH" 2>/dev/null || return 1
+        done
+    fi
+    if ! plutil -type Program "$PLIST_PATH" >/dev/null 2>&1; then program_key=ProgramArguments.0; fi
+    plutil -extract "$program_key" raw -expect string -n -o - "$PLIST_PATH" 2>/dev/null |
+        /usr/bin/perl -MCwd=abs_path -e '
+            local $/;
+            my $program = <STDIN>;
+            exit 1 unless defined($program) && $program =~ m{^/} && $program !~ /\0/;
+            # A stale plist may name the exact executable after its bundle was removed.
+            exit 0 if $program eq $ARGV[0];
+            my $target = abs_path($ARGV[0]);
+            exit(!(defined($target) && -f $program && -x _ && (abs_path($program) // "") eq $target));
+        ' "$APP_BIN"
+}
+
 if [[ -L $PLIST_PATH || ( -e $PLIST_PATH && ! -f $PLIST_PATH ) ]]; then
     echo "Error: Invalid LaunchAgent path: $PLIST_PATH" >&2
     exit 1
 fi
-if [[ -f $PLIST_PATH ]] &&
-    [[ $(plutil -extract Label raw -expect string -n -o - "$PLIST_PATH" 2>/dev/null && printf .) != "$LABEL." ]]; then
-    echo "Error: Refusing to modify a LaunchAgent without Label $LABEL at $PLIST_PATH." >&2
+if [[ -f $PLIST_PATH ]] && ! launchagent_is_ours; then
+    echo "Error: Refusing to modify $PLIST_PATH: expected Label $LABEL and a program pointing to $APP_BIN." >&2
     exit 1
 fi
 if [[ -e $APP_DIR || -L $APP_DIR ]]; then
@@ -98,15 +130,25 @@ confirm_dooray_board_stopped() {
     fi
 }
 
+report_stop_failure() {
+    if (( $1 )); then
+        echo "The LaunchAgent remains unregistered." >&2
+    else
+        echo "No registration changes were made." >&2
+    fi
+    echo "Verify that DoorayBoard has stopped, then rerun ${0##*/}." >&2
+}
+
 stop_dooray_board() {
     local -a app_pids
-    local signal pid attempts
+    local signal pid attempts registration_removed=0
     read_service_registration || exit 1
-    collect_app_pids || exit 1
+    collect_app_pids || { report_stop_failure 0; exit 1; }
     if (( registered )); then
         unregister_dooray_board || exit 1
+        registration_removed=1
         # bootout may have removed the process; never signal the preflight PIDs.
-        collect_app_pids || exit 1
+        collect_app_pids || { report_stop_failure 1; exit 1; }
     fi
     for signal in TERM KILL; do
         if [[ ${#app_pids[@]} == 0 ]]; then return 0; fi
@@ -115,11 +157,12 @@ stop_dooray_board() {
         if [[ $signal == KILL ]]; then attempts=5; fi
         while (( attempts > 0 )); do
             sleep 0.2
-            collect_app_pids || exit 1
+            collect_app_pids || { report_stop_failure "$registration_removed"; exit 1; }
             if [[ ${#app_pids[@]} == 0 ]]; then return 0; fi
             attempts=$((attempts - 1))
         done
     done
     echo "Error: $APP_BIN is still running." >&2
+    report_stop_failure "$registration_removed"
     exit 1
 }

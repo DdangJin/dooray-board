@@ -51,7 +51,12 @@ cleanup_install() {
         if (( previously_registered && (publishing || interrupted) && ! rollback_failed )); then
             if read_service_registration; then
                 if (( ! registered )); then
-                    confirm_dooray_board_stopped && launchctl bootstrap "$DOMAIN" "$PLIST_PATH" || rollback_failed=1
+                    if confirm_dooray_board_stopped; then
+                        launchctl bootstrap "$DOMAIN" "$PLIST_PATH" || rollback_failed=1
+                    else
+                        report_stop_failure 1
+                        rollback_failed=1
+                    fi
                 fi
             else
                 rollback_failed=1
@@ -63,7 +68,7 @@ cleanup_install() {
         echo "Error: Could not restore the previous LaunchAgent state. Recovery files retained in $stage." >&2
         exit 1
     fi
-    rm -rf "$stage"
+    rm -rf "$stage" || echo "Warning: Could not remove LaunchAgent staging files at $stage." >&2
     exit "$result"
 }
 

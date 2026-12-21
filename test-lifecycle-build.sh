@@ -53,7 +53,11 @@ STUB
 cat > bin/rm <<'STUB'
 #!/bin/bash
 set -eu
-[[ $# == 2 && $1 == -rf ]]
+[[ $# == 2 ]]
+if [[ $scenario == competing-uninstall && $1 == -f && $2 == "$HOME/Library/LaunchAgents/io.github.ddangjin.dooray-board.plist" ]]; then
+    exec /bin/rm "$@"
+fi
+[[ $1 == -rf ]]
 case $2 in
     "$sandbox/"*/.dooray-board-install.*)
         if [[ $scenario == cleanup && -d $2/Previous.app ]]; then
@@ -84,7 +88,7 @@ prepare_previous() {
     /usr/bin/plutil -insert CFBundleIdentifier -string io.github.ddangjin.dooray-board "$app/Contents/Info.plist"
 }
 
-cases=(verification cleanup race mixed-writers lost-ownership absolute cdpath newline source-and-release-newline)
+cases=(verification cleanup race mixed-writers lost-ownership competing-uninstall absolute cdpath newline source-and-release-newline)
 failed=0
 passed=0
 for case_name in "${cases[@]}"; do
@@ -186,6 +190,87 @@ for case_name in "${cases[@]}"; do
                     [[ ${#backups[@]} == 1 && $(<"${backups[0]}/Contents/MacOS/DoorayBoard") == previous ]] ||
                         fail 'rollback did not preserve the original bundle for recovery'
                 fi
+                ;;
+            competing-uninstall)
+                prepare_previous "$case_name"
+                cp "$ROOT/uninstall.sh" source-b/
+                sed 's|^APP_DIR=/Applications/DoorayBoard.app$|APP_DIR="$APP_PARENT/DoorayBoard.app"|' \
+                    "$ROOT/launchagent-common.sh" > source-b/launchagent-common.sh
+                grep -Fxq 'APP_DIR="$APP_PARENT/DoorayBoard.app"' source-b/launchagent-common.sh ||
+                    fail 'could not redirect uninstall to the fixture app'
+                mkdir -p "$HOME/Library/LaunchAgents"
+                export label=io.github.ddangjin.dooray-board
+                export plist="$HOME/Library/LaunchAgents/$label.plist"
+                /usr/bin/plutil -create xml1 "$plist"
+                /usr/bin/plutil -insert Label -string "$label" "$plist"
+                /usr/bin/plutil -insert Program -string "$binary" "$plist"
+                touch registered
+                cat > bin/mv <<'STUB'
+#!/bin/bash
+set -eu
+if [[ $1 == -h && $2 == "$APP_PARENT"/.dooray-board-install.*/DoorayBoard.app &&
+      $3 == "$APP_PARENT/DoorayBoard.app" ]]; then
+    backup="${2%/*}/Previous.app/Contents/MacOS/DoorayBoard"
+    [[ $(<"$backup") == previous && ! -e $3 ]]
+    printf 'backed-up\n' >&7
+    read -r -t 12 action <&8
+    [[ $action == publish ]]
+fi
+exec /bin/mv "$@"
+STUB
+                cat > bin/launchctl <<'STUB'
+#!/bin/bash
+set -eu
+touch "$sandbox/uninstall-contacted-launchctl"
+case "$1:$2" in
+    "print:gui/$(id -u)/$label")
+        [[ -f "$sandbox/registered" ]] || exit 113
+        printf 'path = %s\n' "$plist"
+        ;;
+    "print:gui/$(id -u)") ;;
+    "bootout:gui/$(id -u)/$label") /bin/rm -f "$sandbox/registered" ;;
+    *) exit 90 ;;
+esac
+STUB
+                printf '#!/bin/bash\nexit 1\n' > bin/pgrep
+                kill() { touch "$sandbox/unexpected-signal"; return 90; }
+                export -f kill
+                chmod +x bin/mv bin/launchctl bin/pgrep
+                mkfifo uninstall-build-ready uninstall-build-release || fail 'cannot create competing uninstall pipes'
+                exec 7<>uninstall-build-ready 8<>uninstall-build-release
+                /bin/bash source-a/build.sh > build.log 2>&1 &
+                builder=$!
+                lock_status=0
+                if read -r -t 5 ready <&7 && [[ $ready == backed-up ]]; then
+                    /usr/bin/perl -MFcntl=:flock -e '
+                        open my $directory, "<", $ARGV[0] or die $!;
+                        exit(flock($directory, LOCK_EX | LOCK_NB) ? 0 : ($!{EWOULDBLOCK} ? 75 : 1));
+                    ' "$APP_PARENT" || lock_status=$?
+                fi
+                if [[ $lock_status != 75 ]]; then
+                    printf 'publish\n' >&8
+                    wait "$builder" || :
+                    cat build.log >&2
+                    fail 'fixture did not reach publication with the destination lock held'
+                fi
+                uninstall_status=0
+                /bin/bash source-b/uninstall.sh > uninstall.log 2>&1 || uninstall_status=$?
+                during=present
+                if [[ ! -f $plist || ! -e registered ]]; then during=removed; fi
+                printf 'publish\n' >&8
+                wait "$builder" || status=$?
+                [[ ! -e unexpected-signal && $status == 0 && $(<"$binary") == second ]] ||
+                    fail "build exit=$status or signal attempted"
+                if [[ $uninstall_status != 1 || $during != present || -e uninstall-contacted-launchctl ]] ||
+                   ! grep -Fq 'Cannot lock the installation directory' uninstall.log; then
+                    cat uninstall.log >&2
+                    fail "uninstall must reject before touching registration while a build publishes; exit=$uninstall_status, service/plist=$during"
+                fi
+                /bin/bash source-b/uninstall.sh > uninstall.log 2>&1 ||
+                    { cat uninstall.log >&2; fail 'uninstall could not retry after publication'; }
+                [[ ! -e $app && ! -e $plist && ! -e registered && ! -e unexpected-signal ]] ||
+                    fail 'uninstall retry did not remove the published app and its registration'
+                /bin/rm -f bin/mv bin/launchctl bin/pgrep
                 ;;
             *)
                 name='build output'

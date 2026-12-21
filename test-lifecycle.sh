@@ -104,7 +104,8 @@ case ${0##*/} in
         alias) echo "$sandbox/absolute-alias --display Demo"; exit ;;
         esac
         echo "$sandbox/DoorayBoard.app/Contents/MacOS/DoorayBoard --display Demo" ;;
-    rm) for arg do case $arg in -*|"$sandbox"/*|"$HOME"/*) ;; *) exit 90 ;; esac; done
+    rm) if [[ $SCENARIO == stageCleanup && $1 == -rf && $2 == "$HOME/Library/LaunchAgents/"*.plist.* ]]; then exit 9; fi
+        for arg do case $arg in -*|"$sandbox"/*|"$HOME"/*) ;; *) exit 90 ;; esac; done
         exec /bin/rm "$@" ;;
     pkill|kill|sleep) exit 0 ;;
 esac
@@ -148,9 +149,26 @@ run_case() {
         other-registration) printf '%s\n' "$HOME/Library/LaunchAgents/other.plist" > registered-path ;;
         missing) /bin/rm -rf "$app" ;;
         foreign) plutil -replace CFBundleIdentifier -string other "$app/Contents/Info.plist" ;;
-        foreign-plist)
+        foreign-label|foreign-plist|foreign-program-with-args|foreign-plist-missing|bad-program|bad-program-arguments|owned-arguments|owned-program-precedence)
             /bin/rm -f registered
-            plutil -replace Label -string other "$plist"
+            case $SCENARIO in
+                foreign-label) plutil -replace Label -string other "$plist" ;;
+                foreign-plist|foreign-program-with-args|foreign-plist-missing) plutil -replace Program -string "$sandbox/foreign" "$plist" ;;
+                bad-program) plutil -replace Program -integer 1 "$plist" ;;
+                bad-program-arguments) plutil -insert ProgramArguments -array "$plist"; plutil -insert ProgramArguments.0 -integer 1 "$plist" ;;
+                owned-arguments) plutil -remove Program "$plist" ;;
+            esac
+            case $SCENARIO in
+                foreign-program-with-args|bad-program|owned-arguments|owned-program-precedence)
+                    plutil -insert ProgramArguments -array "$plist"
+                    if [[ $SCENARIO == owned-program-precedence ]]; then
+                        plutil -insert ProgramArguments.0 -string "$sandbox/foreign" "$plist"
+                    else
+                        plutil -insert ProgramArguments.0 -string "$app/Contents/MacOS/DoorayBoard" "$plist"
+                    fi
+                    plutil -insert ProgramArguments.1 -string '--quiet' "$plist" ;;
+                foreign-plist-missing) /bin/rm -rf "$app" ;;
+            esac
             cp "$plist" original.plist ;;
         empty) : > "$app/Contents/MacOS/DoorayBoard" ;;
         checkout-newline)
@@ -180,6 +198,7 @@ run_case() {
                     exit 1
                 fi ;;
             bootstrap-fresh) [[ ! -e $plist && ! -e registered ]] || exit 1 ;;
+            foreign-plist-missing) cmp "$plist" original.plist && [[ ! -e $app && ! -e registered ]] || exit 1 ;;
             *) cmp "$plist" original.plist && [[ -d $app ]] || exit 1
                 ! grep -q '^launchctl bootstrap' events || exit 1 ;;
         esac
@@ -195,19 +214,43 @@ run_case() {
     case $SCENARIO in
         unrelated|spoofed) ! grep -Eq '^(p?kill) ' events || exit 1 ;;
         stuck|alias) grep -q 'kill -KILL 99999999' events ;;
-        foreign-plist|empty|other-registration|query)
+        foreign-label|foreign-plist|foreign-program-with-args|foreign-plist-missing|bad-program|bad-program-arguments|empty|other-registration|query)
             if grep -q '^launchctl bootout' events; then
                 printf '%s %s: bootout occurred before preflight passed\n' "$command" "$SCENARIO" >&2
                 cat events >&2
                 exit 1
             fi ;;
     esac
+    case $SCENARIO in
+        query)
+            if [[ $(<registered) != original ]] || ! grep -Fq 'No registration changes were made' output; then
+                printf '%s %s: expected preflight failure guidance and original registration\n' "$command" "$SCENARIO" >&2
+                cat output events >&2
+                exit 1
+            fi ;;
+        query-after|stuck)
+            if [[ -e registered ]] || ! grep -q '^launchctl bootout' events ||
+               ! grep -Fq 'The LaunchAgent remains unregistered' output ||
+               ! grep -Fq "rerun $command.sh" output; then
+                printf '%s %s: expected retry guidance without re-registering\n' "$command" "$SCENARIO" >&2
+                cat output events >&2
+                exit 1
+            fi ;;
+        stageCleanup)
+            if [[ $(<registered) != replacement ]] || ! grep -Eq '^Warning:.*LaunchAgents/.+\.plist\.' output; then
+                printf '%s %s: expected successful registration and a cleanup warning with its path\n' "$command" "$SCENARIO" >&2
+                cat output events >&2
+                exit 1
+            fi ;;
+    esac
     echo "PASS $command $2"
 }
 for command in install-launchagent uninstall; do
-    for scenario in bootout domain stuck relative query query-after foreign foreign-plist link alias other-registration; do run_case "$command" "$scenario" 1; done
-    for scenario in absent raced unrelated normal spoofed checkout-newline; do run_case "$command" "$scenario" 0; done
+    for scenario in bootout domain stuck relative query query-after foreign foreign-label foreign-plist foreign-program-with-args bad-program bad-program-arguments link alias other-registration; do run_case "$command" "$scenario" 1; done
+    for scenario in absent raced unrelated normal spoofed checkout-newline owned-arguments owned-program-precedence; do run_case "$command" "$scenario" 0; done
 done
+run_case install-launchagent stageCleanup 0
+run_case uninstall foreign-plist-missing 1
 run_case install-launchagent empty 1
 run_case uninstall missing 0
 run_case install-launchagent bootstrap 1
