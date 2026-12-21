@@ -45,13 +45,26 @@ strip_swift_comments() {
                     push @context, ")" if $context[-1] eq ")";
                 } elsif ($$source =~ /\G\)/gc) {
                     pop @context if $context[-1] eq ")";
-                } elsif ($$source =~ m{\G(?<=[a-zA-Z0-9_)\]])/}gc) {
-                    # An unspaced slash immediately following an operand is division.
+                } elsif ($$source =~ m{\G(#+)/}gc) {
+                    # Extended regexes may span lines and contain bare slashes.
+                    my $pounds = $1;
+                    last unless $$source =~ m{\G(?:\\.|[^/\\]++|/(?!\Q$pounds\E))*+/\Q$pounds\E}gcs;
+                } elsif ($$source =~ m{\G
+                    (?<=[a-zA-Z0-9_)\]])
+                    (?<!(?<![\w.])(?:if|in))
+                    (?<!(?<![\w.])try)
+                    (?<!(?<![\w.])case)
+                    (?<!(?<![\w.])(?:await|catch|guard|throw|where|while))
+                    (?<!(?<![\w.])(?:return|switch))
+                    /
+                }gcx) {
+                    # An unspaced slash after an operand is division, unlike
+                    # after a keyword that introduces an expression or pattern.
                     next;
-                } elsif ($$source =~ m{\G(?:#+/|/(?=\S))}gc) {
-                    # A slash may start a regex literal, not Swift code.
-                    # Keep the unclassified suffix for the existing checks.
-                    last;
+                } elsif ($$source =~ m{\G/(?=\S)}gc) {
+                    # A bare literal has no unescaped edge spaces or newline.
+                    # Do not use a comment opener to close a candidate literal.
+                    last unless $$source =~ m{\G(?:\\[^\r\n]|[^\s/\\]++|[^\S\r\n](?!/))*+/(?![*/])}gc;
                 } else {
                     $$source =~ m{\G(?:[^/"#()]+|.)}gcs;
                 }

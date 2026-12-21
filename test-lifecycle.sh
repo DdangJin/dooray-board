@@ -1046,8 +1046,36 @@ SWIFT
     printf '%s\n' 'let ratio = 1/2 /* sharingType */' > "$work/Sources/DoorayBoardUI/QuickControlPanel.swift"
     expect_static_rejection 'QuickControlPanel.swift must enforce window sharingType' || failed=1
 
+    panel_source="$ROOT/Sources/DoorayBoardUI/QuickControlPanel.swift"
+    panel="$work/Sources/DoorayBoardUI/QuickControlPanel.swift"
+    for regex in ' /fi\/xture/' ' #/fixture/#' $' ##/\n  fixture /# " /* \\/##\n/##' '/"/'; do
+        printf 'func fixturePattern() -> Regex<Substring> { return%s /* Date() */ }\n' "$regex" > "$fixture"
+        cp "$panel_source" "$panel"
+        if ! /bin/bash "$work/test.sh" > "$work/regex-comment.log" 2>&1; then
+            printf 'A block comment after %s must not violate Core purity.\n' "$regex" >&2
+            cat "$work/regex-comment.log" >&2
+            failed=1
+        fi
+
+        printf 'import Foundation\nfunc fixturePattern() -> Regex<Substring> { return%s /* comment */ }; let value = Date()\n' "$regex" > "$fixture"
+        expect_static_rejection 'DoorayBoardCore purity invariant violated' || failed=1
+
+        printf '%s\n' '// Readable Swift source' > "$fixture"
+        sed '/self\.sharingType =/d' "$panel_source" > "$panel"
+        printf '\nfunc fixturePattern() -> Regex<Substring> { return%s /* sharingType */ }\n' "$regex" >> "$panel"
+        expect_static_rejection 'QuickControlPanel.swift must enforce window sharingType' || failed=1
+
+        cp "$panel_source" "$panel"
+        printf '\nfunc fixturePattern() -> Regex<Substring> { return%s /* sharingType */ }\n' "$regex" >> "$panel"
+        if ! /bin/bash "$work/test.sh" > "$work/regex-comment.log" 2>&1; then
+            printf 'A real sharingType must still satisfy the check alongside %s.\n' "$regex" >&2
+            cat "$work/regex-comment.log" >&2
+            failed=1
+        fi
+    done
+
     [[ $failed == 0 ]] || exit 1
-    printf 'Static scanner: 10 cases passed.\n'
+    printf 'Static scanner: 26 cases passed.\n'
 )
 
 # Exercise the actual publish verification shell and both onboarding surfaces.
