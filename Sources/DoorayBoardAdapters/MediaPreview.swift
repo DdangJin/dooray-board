@@ -15,6 +15,8 @@ final class MediaPreview: @unchecked Sendable {
         var photoID: String?
         let logID = item.channelLogId.flatMap { $0.isEmpty ? nil : $0 }
         let sequence = item.channelSeq.flatMap { $0 > 0 ? $0 : nil }
+        let hasRowIdentity = logID != nil || sequence != nil
+        let acceptsPhotoAlias = kind == .photo && hasRowIdentity
         let photoName = item.hasMediaPlaceholder && item.cleanBody.hasPrefix("[사진] ")
             ? item.cleanBody.dropFirst("[사진] ".count) : nil
         let delivered = item.deliveredDate.timeIntervalSince1970 * 1000
@@ -25,7 +27,7 @@ final class MediaPreview: @unchecked Sendable {
             if let sequence, DoorayChannelLogEntry.positiveSequence(in: log) != sequence { continue }
             let delta = abs(sent.doubleValue - delivered)
             guard delta <= 5000 else { continue }
-            if let sender = item.sender, let name = senderName(in: log), name != sender { continue }
+            if let sender = item.sender, !matchesSender(sender, in: log, acceptsPhotoAlias: acceptsPhotoAlias) { continue }
             // Never follow a prefixUrl or file URL supplied by a message with the session cookie.
             switch kind {
             case .sticker:
@@ -44,7 +46,7 @@ final class MediaPreview: @unchecked Sendable {
                 guard let file = log["file"] as? [String: Any],
                       let mime = file["mimeType"] as? String, mime.lowercased().hasPrefix("image/"),
                       let id = file["id"] as? String, DeepLinkValidator.isStrictAsciiDigits(id) else { continue }
-                if logID == nil, sequence == nil, let photoName {
+                if !hasRowIdentity, let photoName {
                     guard let name = DoorayChannelLogEntry.fileName(in: file), name == photoName else { continue }
                 }
                 // An OS placeholder can stand for either of two nearby photos.
@@ -56,19 +58,23 @@ final class MediaPreview: @unchecked Sendable {
         return ambiguousSticker ? nil : closestSticker?.path
     }
 
-    private static func senderName(in log: [String: Any]) -> String? {
+    private static func matchesSender(_ name: String, in log: [String: Any], acceptsPhotoAlias: Bool) -> Bool {
         func nonblank(_ value: Any?) -> String? {
             guard let name = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !name.isEmpty else { return nil }
             return name
         }
+        if let explicitName = nonblank(log["senderName"]) { return explicitName == name }
         let sender = log["sender"] as? [String: Any]
-        // Keep the two established sender fields ahead of alternate names.
-        return nonblank(log["senderName"])
-            ?? nonblank((sender?["member"] as? [String: Any])?["name"])
-            ?? nonblank(log["customName"])
+        if let memberName = nonblank((sender?["member"] as? [String: Any])?["name"]) {
+            // A server photo notification can carry customName for this exact row.
+            // Do not use that alias to break a sender conflict in a heuristic match.
+            return memberName == name || (acceptsPhotoAlias && nonblank(log["customName"]) == name)
+        }
+        let alternateName = nonblank(log["customName"])
             ?? nonblank((log["bot"] as? [String: Any])?["name"])
             ?? nonblank((sender?["bot"] as? [String: Any])?["name"])
+        return alternateName == nil || alternateName == name
     }
 
     private static let imageLimit = 16 * 1024 * 1024

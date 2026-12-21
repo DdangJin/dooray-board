@@ -138,7 +138,9 @@ struct DoorayAttachmentEnricherTests {
     }
 
     private enum PhotoOwnershipCase: CaseIterable {
-        case repeatedOnly, newRowOnRetry, explicitSequences
+        case repeatedOnly, newRowOnRetry, explicitSequences, confirmedCustomName
+
+        var hasExplicitIdentity: Bool { self == .explicitSequences || self == .confirmedCustomName }
     }
 
     @Test("Coalesced photo deliveries cannot reuse an image, but can retry for a newly visible row",
@@ -156,16 +158,23 @@ struct DoorayAttachmentEnricherTests {
             let first = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAEAAAABAAQAAAACCEkxzAAAAEklEQVR4nGP4DwUMo4xRBukMAOPT/hD4qL4fAAAAAElFTkSuQmCC"))
             let second = try #require(Data(base64Encoded: "R0lGODlhDAAMAPAAAP8A/wAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQADAAAACwAAAAADAAMAAACCoSPqcvtD6OclBUAIfkEAAwAAAAsAAAAAAwADACAAIAAAAAAAgqEj6nL7Q+jnJQVADs="))
             func photo(_ offset: Int) -> [String: Any] {
-                [
+                var row: [String: Any] = [
                     "id": "\(71 + offset)", "seq": 1 + offset, "channelId": "12", "type": 4,
-                    "senderName": "Alice", "sentAt": 1_800_000_000_000 + offset * 1000,
+                    "sentAt": 1_800_000_000_000 + offset * 1000,
                     "file": ["id": "\(81 + offset)", "fileName": "photo-\(offset).png", "mimeType": "image/png"],
                 ]
+                if scenario == .confirmedCustomName {
+                    row["customName"] = "Alice"
+                    row["sender"] = ["member": ["name": "Bob"]]
+                } else {
+                    row["senderName"] = "Alice"
+                }
+                return row
             }
             func page(_ rows: [[String: Any]]) throws -> Data {
                 try JSONSerialization.data(withJSONObject: ["result": ["content": ["logs": rows]]])
             }
-            let initial = try page(scenario == .explicitSequences ? [photo(0), photo(1)] : [photo(0)])
+            let initial = try page(scenario.hasExplicitIdentity ? [photo(0), photo(1)] : [photo(0)])
             let retry = try page(scenario == .newRowOnRetry ? [photo(1)] : [photo(0)])
             let firstRequestGate = DispatchSemaphore(value: 0)
             let logRequests = LockedBox(0)
@@ -203,7 +212,8 @@ struct DoorayAttachmentEnricherTests {
                     at: date.addingTimeInterval(Double(index)), recId: Int64(index + 1)
                 )
                 try #require(item.mediaKind == .photo && item.sender == "Alice")
-                if scenario == .explicitSequences { item.channelSeq = Int64(index + 1) }
+                if scenario.hasExplicitIdentity { item.channelSeq = Int64(index + 1) }
+                if scenario == .confirmedCustomName { item.channelLogId = "\(71 + index)" }
                 return item
             }
             let previews: [Data?] = await withCheckedContinuation { continuation in
@@ -222,7 +232,7 @@ struct DoorayAttachmentEnricherTests {
                 firstRequestGate.signal()
             }
             #expect(previews == [first, scenario == .repeatedOnly ? nil : second])
-            #expect(logRequests.value == (scenario == .explicitSequences ? 1 : 2))
+            #expect(logRequests.value == (scenario.hasExplicitIdentity ? 1 : 2))
             #expect(fileRequests.elements.sorted() == (scenario == .repeatedOnly ? ["81"] : ["81", "82"]))
         }
     }
@@ -299,6 +309,54 @@ struct DoorayAttachmentEnricherTests {
         log["customName"] = nestedName == "발신 예시" ? "다른 발신자" : "발신 예시"
         let expected = matches ? "/messenger/v2/api/channel/12/file/81" : nil
         #expect(MediaPreview.path(in: [log], for: item, channelId: "12") == expected)
+    }
+
+    @Test("A custom photo sender alias needs a matching row identity without an explicit sender conflict")
+    func confirmedPhotoSenderAlias() throws {
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let row: [String: Any] = [
+            "id": "71", "seq": 1, "channelId": "12", "type": 4, "sentAt": 1_800_000_000_000,
+            "customName": "Alice", "sender": ["member": ["name": "Bob"]],
+            "file": ["id": "81", "fileName": "photo.png", "mimeType": "image/png"],
+        ]
+        let expected = "/messenger/v2/api/channel/12/file/81"
+        let osItem = threadWatcherOSNotification("12", title: "테스트", body: "Alice: [사진] photo.png", at: date)
+        try #require(osItem.sender == "Alice" && osItem.mediaKind == .photo)
+        var confirmed = osItem
+        confirmed.channelLogId = "71"
+        confirmed.channelSeq = 1
+        #expect(MediaPreview.path(in: [row], for: confirmed, channelId: "12") == expected)
+
+        var idOnly = confirmed
+        idOnly.channelSeq = nil
+        #expect(MediaPreview.path(in: [row], for: idOnly, channelId: "12") == expected)
+        var sequenceOnly = confirmed
+        sequenceOnly.channelLogId = nil
+        #expect(MediaPreview.path(in: [row], for: sequenceOnly, channelId: "12") == expected)
+        #expect(MediaPreview.path(in: [row], for: osItem, channelId: "12") == nil)
+
+        for conflictingFields: [String: Any] in [
+            ["id": "72"], ["seq": 2], ["channelId": "13"], ["sentAt": 1_800_000_005_001],
+            ["senderName": "Bob"], ["customName": "Charlie"],
+        ] {
+            let conflicting = row.merging(conflictingFields) { _, override in override }
+            #expect(MediaPreview.path(in: [conflicting], for: confirmed, channelId: "12") == nil)
+        }
+
+        var memberName = confirmed
+        memberName.sender = "Bob"
+        #expect(MediaPreview.path(in: [row], for: memberName, channelId: "12") == expected)
+        let otherFile = row.merging(["file": ["id": "82", "fileName": "other.png", "mimeType": "image/png"]]) { _, override in override }
+        #expect(MediaPreview.path(in: [row, otherFile], for: confirmed, channelId: "12") == nil)
+
+        var sticker = threadWatcherOSNotification("12", title: "테스트", body: "Alice: 스티커를 전송했습니다.", at: date)
+        try #require(sticker.sender == "Alice" && sticker.mediaKind == .sticker)
+        sticker.channelLogId = confirmed.channelLogId
+        sticker.channelSeq = confirmed.channelSeq
+        let stickerRow = row.merging([
+            "type": 5, "text": #"{"stickerPackId":16,"stickerId":"01"}"#,
+        ]) { _, override in override }
+        #expect(MediaPreview.path(in: [stickerRow], for: sticker, channelId: "12") == nil)
     }
 
     @Test("Only matching, recent media from the right channel can supply a preview")
