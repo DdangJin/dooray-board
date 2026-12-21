@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import DoorayBoardCore
 import Foundation
@@ -86,6 +87,9 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private let settingsStore: (any SettingsStorePort)?
     private let logger: (any LoggerPort)?
     private let callbackQueue: DispatchQueue?
+    private let apiHostProvider: (@Sendable () -> String?)?
+    private var mappingScope: TitleMappingScope?
+    private var needsTenantLogBaseline = false
 
     private let watchQueue = DispatchQueue(label: "io.github.ddangjin.dooray-board.dooraylog", qos: .utility)
     private let watchQueueKey = DispatchSpecificKey<Bool>()
@@ -134,6 +138,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     private let mapLock = NSLock()
+    private var appliedHost: String?
+    private var tenantGeneration: UInt64 = 0
     private var titleMappings: [String: TitleMapping] = [:]
     private var normalizedTitleKeys: [String: Set<String>] = [:]
     private var strippedTitleKeys: [String: Set<String>] = [:]
@@ -159,10 +165,18 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private var _onEvent: (@Sendable (ReadSyncEvent) -> Void)?
     private var _onSeededTransitions: (@Sendable ([ChannelTransitionRecord], String?) -> Void)?
 
+    public var ownsTitleMappingCache: Bool { apiHostProvider != nil }
+
+    private var currentHost: String? { apiHostProvider?()?.lowercased() }
+
+    // Called with mapLock held. Queries and callbacks must fail closed even
+    // before watchQueue has seen the new host and discarded the old data.
+    private var hasCurrentTenantLocked: Bool {
+        !ownsTitleMappingCache || (appliedHost != nil && appliedHost == currentHost)
+    }
+
     public var activeChannelId: String? {
-        mapLock.lock()
-        defer { mapLock.unlock() }
-        return currentActiveChannelId
+        mapLock.withLock { hasCurrentTenantLocked ? currentActiveChannelId : nil }
     }
 
     public var onEvent: (@Sendable (ReadSyncEvent) -> Void)? {
@@ -200,7 +214,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         scheduler: (any SchedulerPort)? = nil,
         settingsStore: (any SettingsStorePort)? = nil,
         logger: (any LoggerPort)? = nil,
-        callbackQueue: DispatchQueue? = .main
+        callbackQueue: DispatchQueue? = .main,
+        apiHostProvider: (@Sendable () -> String?)? = nil
     ) {
         self.logDirPath = logDirPath
         self.logFilePath = logFilePath
@@ -210,6 +225,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         self.settingsStore = settingsStore
         self.logger = logger
         self.callbackQueue = callbackQueue
+        self.apiHostProvider = apiHostProvider
         self.watchQueue.setSpecific(key: watchQueueKey, value: true)
         self.scheduler = scheduler ?? DispatchScheduler(queue: watchQueue)
     }
@@ -289,11 +305,11 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     public func lookupChannelId(forTitle title: String) -> String? {
         mapLock.lock()
         defer { mapLock.unlock() }
-        return titleMappingLocked(for: title)?.channelId
+        return hasCurrentTenantLocked ? titleMappingLocked(for: title)?.channelId : nil
     }
 
     public func isTitleMappingAmbiguous(_ title: String) -> Bool {
-        mapLock.withLock { titleMappingLocked(for: title) == .ambiguous }
+        mapLock.withLock { hasCurrentTenantLocked && titleMappingLocked(for: title) == .ambiguous }
     }
 
     private func indexTitleKeyLocked(_ title: String) {
@@ -380,6 +396,10 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
 
     public func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date) -> Bool {
         mapLock.lock()
+        guard hasCurrentTenantLocked else {
+            mapLock.unlock()
+            return false
+        }
         let allRead = lastAllReadAt
         let resolvedChId = (channelId?.isEmpty == false) ? channelId : titleMappingLocked(for: title)?.channelId
         let channelRead = resolvedChId.flatMap { lastReadAtByChannel[$0] }
@@ -397,26 +417,29 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     public func recordSimulatedRead(channelId: String?) {
         let now = clock.now()
         mapLock.lock()
+        defer { mapLock.unlock() }
+        guard hasCurrentTenantLocked else { return }
         if let chId = channelId, !chId.isEmpty {
             lastReadAtByChannel[chId] = now
         } else {
             lastAllReadAt = now
         }
-        mapLock.unlock()
     }
 
     private func emit(_ event: ReadSyncEvent) {
-        mapLock.lock()
-        let handler = _onEvent
-        mapLock.unlock()
-        guard let handler else { return }
-        if let callbackQueue {
-            callbackQueue.async {
-                handler(event)
-            }
-        } else {
-            handler(event)
+        guard let handler = onEvent else { return }
+        deliver { handler(event) }
+    }
+
+    private func deliver(_ action: @escaping @Sendable () -> Void) {
+        let generation = mapLock.withLock { tenantGeneration }
+        let callback: @Sendable () -> Void = { [weak self] in
+            guard let self, self.mapLock.withLock({
+                self.tenantGeneration == generation && self.hasCurrentTenantLocked
+            }) else { return }
+            action()
         }
+        if let callbackQueue { callbackQueue.async(execute: callback) } else { callback() }
     }
 
     private func titlesForChannel(_ channelId: String) -> Set<String> {
@@ -517,9 +540,11 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     private func persistMappings(_ snapshot: (unique: [String: String], ambiguous: Set<String>)) {
+        guard mapLock.withLock({ hasCurrentTenantLocked }) else { return }
         settingsStore?.update {
             $0.cachedTitleToChannelId = snapshot.unique
             $0.cachedAmbiguousTitles = snapshot.ambiguous
+            if ownsTitleMappingCache { $0.cachedTitleMappingScope = mappingScope }
         }
     }
 
@@ -618,16 +643,53 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private func seedFromExistingLog() {
         closeCurrentLog()
         cancelPendingAllRead()
+        let cached = settingsStore?.load()
+        let host = currentHost
+        let previousHost = mapLock.withLock { appliedHost }
+        var skipHistory = needsTenantLogBaseline
+        if ownsTitleMappingCache, let host, previousHost != host {
+            var hasher = SHA256()
+            hasher.update(data: Data(host.utf8))
+            let discriminator = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            let previousScope = mappingScope ?? cached?.cachedTitleMappingScope
+            let hasUnscopedMappings = previousScope == nil && (
+                cached?.cachedTitleToChannelId.isEmpty == false || cached?.cachedAmbiguousTitles.isEmpty == false
+            )
+            skipHistory = skipHistory || hasUnscopedMappings
+                || (previousScope != nil && previousScope?.discriminator != discriminator)
+            mappingScope = TitleMappingScope(
+                discriminator: discriminator,
+                historyCutoff: skipHistory ? clock.now() : previousScope?.historyCutoff
+            )
+        }
+        mappingPersistToken?.cancel()
+        mappingPersistToken = nil
         mapLock.lock()
+        if ownsTitleMappingCache, previousHost != host {
+            tenantGeneration &+= 1
+            appliedHost = host
+            titleMappings.removeAll()
+            normalizedTitleKeys.removeAll()
+            strippedTitleKeys.removeAll()
+            longTitleKeys.removeAll()
+            channelIdToTitles.removeAll()
+            titleLastSeenAt.removeAll()
+            lastReadAtByChannel.removeAll()
+            lastAllReadAt = nil
+            currentActiveChannelId = nil
+            currentUnreadCount = nil
+            hasPendingMappingPersist = false
+        }
         recentSeedTransitions.removeAll()
         recentThreadCandidates.removeAll(keepingCapacity: true)
         lastViewReloadAt = nil
         isAwaitingPostReloadChannelSync = false
         mapLock.unlock()
 
-        // 1. Seed from persisted SettingsStore cache
-        let cached = settingsStore?.load()
-        if let cached {
+        guard !ownsTitleMappingCache || host != nil else { return }
+
+        // 1. Seed only a cache already associated with this tenant.
+        if let cached, !skipHistory {
             mapLock.lock()
             for title in cached.cachedAmbiguousTitles where titleMappings[title] == nil {
                 titleMappings[title] = .ambiguous
@@ -645,7 +707,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
 
         // 2. Seed from the newest rotated daily log file (YYYY-MM-DD.log) if present
-        if let entries = try? FileManager.default.contentsOfDirectory(atPath: logDirPath) {
+        if !skipHistory, let entries = try? FileManager.default.contentsOfDirectory(atPath: logDirPath) {
             let dailyLogs = entries.filter { name in
                 name.count == 14 && name.hasSuffix(".log") &&
                 name.range(of: #"^\d{4}-\d{2}-\d{2}\.log$"#, options: .regularExpression) != nil
@@ -656,7 +718,15 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
 
         // 3. Seed from current log.log in 256KB chunks and position cursor at EOF
+        needsTenantLogBaseline = skipHistory
         seedCurrentLogStreaming()
+
+        if skipHistory {
+            mapLock.withLock {
+                lastViewReloadAt = mappingScope?.historyCutoff
+                isAwaitingPostReloadChannelSync = true
+            }
+        }
 
         mapLock.lock()
         pruneMappingsLocked()
@@ -667,20 +737,17 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         let seededTransitions = recentSeedTransitions
         let seededHandler = _onSeededTransitions
         mapLock.unlock()
-        if !recentThreadCandidates.isEmpty { onThreadCandidates?(recentThreadCandidates) }
+        if !recentThreadCandidates.isEmpty, mapLock.withLock({ hasCurrentTenantLocked }) {
+            onThreadCandidates?(recentThreadCandidates)
+        }
 
         if let cached, let snapshot,
-           snapshot.unique != cached.cachedTitleToChannelId || snapshot.ambiguous != cached.cachedAmbiguousTitles {
+           snapshot.unique != cached.cachedTitleToChannelId || snapshot.ambiguous != cached.cachedAmbiguousTitles
+               || (ownsTitleMappingCache && mappingScope != cached.cachedTitleMappingScope) {
             persistMappings(snapshot)
         }
         if let seededHandler, !seededTransitions.isEmpty {
-            if let callbackQueue {
-                callbackQueue.async {
-                    seededHandler(seededTransitions, activeSnapshot)
-                }
-            } else {
-                seededHandler(seededTransitions, activeSnapshot)
-            }
+            deliver { seededHandler(seededTransitions, activeSnapshot) }
         }
         logger?.log("dooray-log", "seeded", fields: [
             "titleCount": .number(titleCount),
@@ -711,12 +778,36 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         currentLog = fh
         currentInode = fdStat.inode
         let totalSize = UInt64(fdStat.size)
-        let mappingStart = totalSize > Self.mappingSeedBytes ? totalSize - Self.mappingSeedBytes : 0
+        if needsTenantLogBaseline {
+            // Existing bytes have no reliable tenant attribution. Keep the normal
+            // cursor anchors, but do not join a trailing old fragment to new input.
+            if (try? skipLogPrefix(totalSize, in: fh)) != nil {
+                lastLogStat = fdStat
+                needsTenantLogBaseline = false
+            }
+            return
+        }
 
+        let mappingStart = totalSize > Self.mappingSeedBytes ? totalSize - Self.mappingSeedBytes : 0
         // Keep scanning transitions from the beginning, but only learn mappings from complete tail records.
-        if (try? readThrough(totalSize, from: fh, emitEvents: false, mappingStart: mappingStart)) == true {
+        if (try? readThrough(totalSize, from: fh, emitEvents: false, mappingStart: mappingStart,
+                             historyCutoff: mappingScope?.historyCutoff)) == true {
             lastLogStat = fdStat
         }
+    }
+
+    private func skipLogPrefix(_ size: UInt64, in fh: FileHandle) throws {
+        let count = Int(min(size, UInt64(Self.cursorAnchorBytes)))
+        guard count > 0 else { return }
+        try fh.seek(toOffset: 0)
+        let head = try fh.read(upToCount: count) ?? Data()
+        try fh.seek(toOffset: size - UInt64(count))
+        let tail = try fh.read(upToCount: count) ?? Data()
+        guard head.count == count, tail.count == count else { throw CocoaError(.fileReadUnknown) }
+        currentOffset = size
+        cursorHead = head
+        cursorTail = tail
+        currentLogRecords.discardingUntilNewline = tail.last != 0x0A
     }
 
     private func seedStaticFile(atPath path: String) {
@@ -743,11 +834,13 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             guard let chunk = try? fh.read(upToCount: count), !chunk.isEmpty else { return }
             remaining -= UInt64(chunk.count)
             records.consume(chunk) { record, _ in
-                processRecord(record, emitEvents: false, archiveSeedAt: seedTime)
+                processRecord(record, emitEvents: false, archiveSeedAt: seedTime,
+                              historyCutoff: mappingScope?.historyCutoff)
             }
         }
         if !records.partial.isEmpty {
-            processRecord(records.partial, emitEvents: false, archiveSeedAt: seedTime)
+            processRecord(records.partial, emitEvents: false, archiveSeedAt: seedTime,
+                          historyCutoff: mappingScope?.historyCutoff)
         }
     }
 
@@ -810,6 +903,14 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         emitEvents: Bool, allowDirWatch: Bool = true, requireStableSnapshot: Bool = false
     ) {
         guard !emitEvents || !allowDirWatch || isRunning else { return }
+        if ownsTitleMappingCache {
+            let host = currentHost
+            if needsTenantLogBaseline || mapLock.withLock({ appliedHost != host }) {
+                seedFromExistingLog()
+                return
+            }
+            guard host != nil else { return }
+        }
         let pathStat = StatSnapshot.capture(path: logFilePath)
         if emitEvents && allowDirWatch {
             if !dirMonitor.isWatching { dirMonitor.ensureWatching() }
@@ -916,7 +1017,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     private func readThrough(
-        _ size: UInt64, from fh: FileHandle, emitEvents: Bool, mappingStart: UInt64 = 0
+        _ size: UInt64, from fh: FileHandle, emitEvents: Bool, mappingStart: UInt64 = 0,
+        historyCutoff: Date? = nil
     ) throws -> Bool {
         guard currentOffset < size else { return true }
         try fh.seek(toOffset: currentOffset)
@@ -928,26 +1030,32 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             updateCursorAnchors(with: chunk)
             currentLogRecords.consume(chunk) { record, end in
                 let recordStart = chunkStart + UInt64(end) - UInt64(record?.count ?? 0)
-                processRecord(record, emitEvents: emitEvents, learnMappings: recordStart >= mappingStart)
+                processRecord(record, emitEvents: emitEvents, learnMappings: recordStart >= mappingStart,
+                              historyCutoff: historyCutoff)
             }
         }
         return true
     }
 
     private func processRecord(
-        _ data: Data?, emitEvents: Bool, learnMappings: Bool = true, archiveSeedAt: Date? = nil
+        _ data: Data?, emitEvents: Bool, learnMappings: Bool = true, archiveSeedAt: Date? = nil,
+        historyCutoff: Date? = nil
     ) {
         guard let data else {
             // An oversized record still occupies one line of block lookahead.
             if archiveSeedAt == nil, pendingBlock != nil { skipPendingBlockLine() }
             return
         }
-        if shouldDecodeLineData(data, includesTransitions: archiveSeedAt == nil) {
-            processLine(
-                String(decoding: data, as: UTF8.self), emitEvents: emitEvents,
-                learnMappings: learnMappings, archiveSeedAt: archiveSeedAt
-            )
+        guard shouldDecodeLineData(data, includesTransitions: archiveSeedAt == nil) else { return }
+        let line = String(decoding: data, as: UTF8.self)
+        if let historyCutoff {
+            let isContinuation = pendingBlock != nil && !line.drop(while: { $0 == " " || $0 == "\t" }).hasPrefix("[")
+            if !isContinuation, logTimestamp(in: line).map({ $0 > historyCutoff }) != true {
+                resetPendingBlock()
+                return
+            }
         }
+        processLine(line, emitEvents: emitEvents, learnMappings: learnMappings, archiveSeedAt: archiveSeedAt)
     }
 
     private func skipPendingBlockLine() {
@@ -1031,7 +1139,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             // The title is only a discovery hint. A detail response must confirm the channel type.
             if title.contains(" | ") {
                 if emitEvents {
-                    onThreadCandidates?([channelId])
+                    if mapLock.withLock({ hasCurrentTenantLocked }) { onThreadCandidates?([channelId]) }
                 } else {
                     recentThreadCandidates.removeAll { $0 == channelId }
                     recentThreadCandidates.append(channelId)

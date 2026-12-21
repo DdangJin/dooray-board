@@ -56,6 +56,7 @@ extension BoardEngine {
         let channelSeq: Int64?
         let memberId: String?
         let settings: SettingsSnapshot
+        let mappingHost: String?
         let bannerNotificationId: UUID?
         let boardCardsMutated: Bool
         let cancelledEffects: [BoardEffect]
@@ -69,6 +70,7 @@ extension BoardEngine {
 
         let settings = settingsStore.load()
         var channelId: String?
+        let mappingHost = currentActivationMappingHost
         let cardTitle: String
         let thread: ThreadIdentity?
         let channelSeq: Int64?
@@ -81,7 +83,10 @@ extension BoardEngine {
             channelSeq = _snapshot.cards[cardIdx].retainedMessages.first?.channelSeq
             cardTitle = _snapshot.cards[cardIdx].title
             channelId = _snapshot.cards[cardIdx].channelId
-            if channelId == nil,
+            if let id = channelId, let anchor = _snapshot.cards[cardIdx].conversationAnchor {
+                channelId = validatedActivationChannelId(id, for: anchor)
+            }
+            if _snapshot.cards[cardIdx].channelId == nil,
                !_snapshot.cards[cardIdx].containsOnlyTest,
                let resolved = lookupChannelIdForTitleLocked(cardTitle, settings: settings),
                !resolved.isEmpty {
@@ -103,7 +108,11 @@ extension BoardEngine {
             thread = banner.thread
             channelSeq = banner.channelSeq
             cardTitle = banner.title
-            channelId = banner.channelId ?? lookupChannelIdForTitleLocked(cardTitle, settings: settings)
+            if let id = banner.channelId {
+                channelId = validatedActivationChannelId(id, for: banner)
+            } else {
+                channelId = lookupChannelIdForTitleLocked(cardTitle, settings: settings)
+            }
             bannerNotificationId = cardId
         } else {
             return nil
@@ -127,12 +136,25 @@ extension BoardEngine {
             channelSeq: channelSeq,
             memberId: activationMemberIDLocked(settings: settings),
             settings: settings,
+            mappingHost: mappingHost,
             bannerNotificationId: bannerNotificationId,
             boardCardsMutated: boardCardsMutated,
             cancelledEffects: preEffects,
             visibleCountAfter: visibleCountLocked,
             snapshotAfter: _snapshot
         )
+    }
+
+    private var currentActivationMappingHost: String? {
+        readSyncWatcher?.ownsTitleMappingCache == true ? deepLinkResolver?.apiHost?.lowercased() : nil
+    }
+
+    private func validatedActivationChannelId(_ id: String, for item: DoorayNotification) -> String? {
+        if item.channelIdInferredFromTitle, readSyncWatcher?.ownsTitleMappingCache == true,
+           readSyncWatcher?.lookupChannelId(forTitle: item.title) != id {
+            return nil
+        }
+        return id
     }
 
     private func activationMemberIDLocked(settings: SettingsSnapshot) -> String? {
@@ -151,7 +173,9 @@ extension BoardEngine {
             preferDeepLink: context.settings.useDeepLinkOnCardClick,
             optionPressed: optionPressed
         ) else { return nil }
-        return deepLinkResolver?.buildChannelURL(channelId: context.navChannelId, memberId: context.memberId)
+        let url = deepLinkResolver?.buildChannelURL(channelId: context.navChannelId, memberId: context.memberId)
+        if readSyncWatcher?.ownsTitleMappingCache == true, url?.host?.lowercased() != context.mappingHost { return nil }
+        return url
     }
 
     private func completeActivation(context: ActivationContext, optionPressed: Bool) -> [BoardEffect] {
@@ -217,8 +241,9 @@ extension BoardEngine {
             guard let recent = candidates.first(where: { $0.id == notificationId }) else {
                 return nil
             }
-            var directChannelId = recent.channelId
-            if directChannelId == nil,
+            let mappingHost = currentActivationMappingHost
+            var directChannelId = recent.channelId.flatMap { validatedActivationChannelId($0, for: recent) }
+            if recent.channelId == nil,
                !recent.isTest,
                let mapped = lookupChannelIdForTitleLocked(recent.title, settings: settings),
                !mapped.isEmpty {
@@ -241,6 +266,7 @@ extension BoardEngine {
                 channelSeq: recent.channelSeq,
                 memberId: activationMemberIDLocked(settings: settings),
                 settings: settings,
+                mappingHost: mappingHost,
                 bannerNotificationId: nil,
                 boardCardsMutated: false,
                 cancelledEffects: [],

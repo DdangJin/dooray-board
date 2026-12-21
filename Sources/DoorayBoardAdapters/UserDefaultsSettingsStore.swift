@@ -3,6 +3,7 @@ import Foundation
 
 /// Preserves 100% round-trip compatibility with the legacy 28 UserDefaults keys (ADR-0005).
 public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStorePort {
+    private static let titleMappingScopeKey = "cachedTitleMappingScope"
     private let defaults: UserDefaults
     private let lock = NSRecursiveLock()
     private var cachedSnapshot: SettingsSnapshot?
@@ -187,7 +188,7 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         let boardWindowAlwaysOnTop = defaults.bool(forKey: SettingsKey.boardWindowAlwaysOnTop.rawValue)
         let boardWindowFrame = readOptionalRect(forKey: SettingsKey.boardWindowFrame.rawValue)
 
-        return SettingsSnapshot(
+        var snapshot = SettingsSnapshot(
             displayMode: displayMode,
             filterMode: filterMode,
             includeChannelMention: includeChannelMention,
@@ -235,6 +236,13 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             cliDisplayOverride: cliDisplayOverride,
             isMacOSFocusActive: isMacOSFocusActive
         )
+        if let encoded = defaults.dictionary(forKey: Self.titleMappingScopeKey),
+           let discriminator = encoded["discriminator"] as? String {
+            snapshot.cachedTitleMappingScope = TitleMappingScope(
+                discriminator: discriminator, historyCutoff: encoded["historyCutoff"] as? Date
+            )
+        }
+        return snapshot
     }
 
     private func saveLocked(_ snapshot: SettingsSnapshot, previous: SettingsSnapshot?) {
@@ -277,6 +285,15 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         }
         if previous == nil || previous?.cachedAmbiguousTitles != snapshot.cachedAmbiguousTitles {
             defaults.set(snapshot.cachedAmbiguousTitles.sorted(), forKey: SettingsKey.cachedAmbiguousTitles.rawValue)
+        }
+        if previous == nil || previous?.cachedTitleMappingScope != snapshot.cachedTitleMappingScope {
+            if let scope = snapshot.cachedTitleMappingScope {
+                var encoded: [String: Any] = ["discriminator": scope.discriminator]
+                if let cutoff = scope.historyCutoff { encoded["historyCutoff"] = cutoff }
+                defaults.set(encoded, forKey: Self.titleMappingScopeKey)
+            } else {
+                defaults.removeObject(forKey: Self.titleMappingScopeKey)
+            }
         }
         if previous == nil || previous?.doorayMemberId != snapshot.doorayMemberId {
             writeOptionalString(snapshot.doorayMemberId, forKey: SettingsKey.doorayMemberId.rawValue)

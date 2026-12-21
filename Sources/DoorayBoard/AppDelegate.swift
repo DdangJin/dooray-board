@@ -70,7 +70,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let doorayLogWatcher = DoorayLogWatcher(
             clock: clock,
             settingsStore: settingsStore,
-            logger: logger
+            logger: logger,
+            apiHostProvider: { deepLinkResolver.apiHost }
         )
         let watcher = UserNotedWatcher(
             clock: clock,

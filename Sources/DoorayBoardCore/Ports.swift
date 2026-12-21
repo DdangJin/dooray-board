@@ -148,6 +148,8 @@ public extension ThreadReplyWatcherPort {
 
 public protocol ReadSyncWatcherPort: AnyObject {
     var activeChannelId: String? { get }
+    /// The watcher validates title mappings against the current tenant, including cache hits.
+    var ownsTitleMappingCache: Bool { get }
     var onEvent: (@Sendable (ReadSyncEvent) -> Void)? { get set }
 
     func start()
@@ -162,6 +164,7 @@ public protocol ReadSyncWatcherPort: AnyObject {
 
 public extension ReadSyncWatcherPort {
     func isTitleMappingAmbiguous(_ title: String) -> Bool { false }
+    var ownsTitleMappingCache: Bool { false }
 }
 
 public protocol FocusModeWatcherPort: AnyObject {

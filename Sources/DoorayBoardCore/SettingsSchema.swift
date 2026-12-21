@@ -387,6 +387,16 @@ public enum AlertPauseState: Equatable, Sendable {
     case quietHoursPaused
 }
 
+package struct TitleMappingScope: Equatable, Sendable {
+    package let discriminator: String
+    package let historyCutoff: Date?
+
+    package init(discriminator: String, historyCutoff: Date?) {
+        self.discriminator = discriminator
+        self.historyCutoff = historyCutoff
+    }
+}
+
 public struct SettingsSnapshot: Equatable, Sendable {
     public var displayMode: DisplayMode
     public var filterMode: FilterMode
@@ -399,6 +409,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
     public var mutedUntilByChannelId: [String: Date]
     public var cachedTitleToChannelId: [String: String]
     public var cachedAmbiguousTitles: Set<String>
+    package var cachedTitleMappingScope: TitleMappingScope?
     public var doorayMemberId: String?
     public var targetDisplayName: String?
     public var targetDisplayId: UInt32?

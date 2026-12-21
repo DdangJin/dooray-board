@@ -225,7 +225,8 @@ extension BoardEngine {
         }
         let settings = settingsStore.load()
         let ambiguous = readSyncWatcher?.isTitleMappingAmbiguous(title) == true
-            || settings.cachedAmbiguousTitles.contains { ChannelTitleMatcher.completeTitlesMatch(title, $0) }
+            || (readSyncWatcher?.ownsTitleMappingCache != true
+                && settings.cachedAmbiguousTitles.contains { ChannelTitleMatcher.completeTitlesMatch(title, $0) })
             || _snapshot.recentNotifications.contains(where: competingDelivery)
             || bannerNotifications.contains(where: competingDelivery)
             || pausedArrivals.contains(where: competingDelivery)

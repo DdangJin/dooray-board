@@ -47,6 +47,7 @@ extension BoardEngine {
     ) -> ChannelTitleMatcher.CachedTitleMapping? {
         if let id = readSyncWatcher?.lookupChannelId(forTitle: title) { return .unique(id) }
         if readSyncWatcher?.isTitleMappingAmbiguous(title) == true { return .ambiguous }
+        if readSyncWatcher?.ownsTitleMappingCache == true { return nil }
         return ChannelTitleMatcher.cachedTitleMapping(
             forTitle: title, in: settings.cachedTitleToChannelId, ambiguousTitles: settings.cachedAmbiguousTitles
         )
@@ -56,10 +57,14 @@ extension BoardEngine {
         _ title: String, channelId: String, knownTitles: Set<String>, settings: SettingsSnapshot
     ) -> Bool {
         guard knownTitles.contains(where: { ChannelTitleMatcher.titlesMatch(title, $0) }) else { return false }
-        return allowsChannelMappingLocked(title, channelId: channelId, settings: settings)
+        let mapping = channelMappingForTitleLocked(title, settings: settings)
+        return mapping == nil || mapping == .unique(channelId)
     }
 
     func allowsChannelMappingLocked(_ title: String, channelId: String, settings: SettingsSnapshot) -> Bool {
+        if readSyncWatcher?.ownsTitleMappingCache == true {
+            return readSyncWatcher?.lookupChannelId(forTitle: title) == channelId
+        }
         let mapping = channelMappingForTitleLocked(title, settings: settings)
         return mapping == nil || mapping == .unique(channelId)
     }

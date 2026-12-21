@@ -137,6 +137,218 @@ struct DoorayLogWatcherTests {
         }
     }
 
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
+    func tenantSwitchDoesNotOpenOldTitleMapping(mode: DisplayMode) throws {
+        try withTempDirectory { dir in
+            let log = dir.appendingPathComponent("log.log")
+            let config = dir.appendingPathComponent("config.json")
+            let title = "Shared Room"
+            try Data("[info] 노티 :: {\"channelId\":\"201\",\"title\":\"Shared Room\"}\n".utf8).write(to: log)
+            try writeTenant("alpha", to: config)
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let settings = InMemorySettingsStore(initial: SettingsSnapshot(
+                displayMode: mode, filterMode: .priorityAll,
+                doorayMemberId: "42", useDeepLinkOnCardClick: true
+            ))
+            let resolver = DoorayDeepLinkResolver(configPath: config.path)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path, clock: clock,
+                scheduler: scheduler, settingsStore: settings, callbackQueue: nil,
+                apiHostProvider: { resolver.apiHost }
+            )
+            watcher.seedForTesting()
+            let engine = BoardEngine(
+                clock: clock, calendar: SystemCalendar(), settingsStore: settings, scheduler: scheduler,
+                deepLinkResolver: resolver, readSyncWatcher: watcher
+            )
+            watcher.onEvent = { event in
+                if case .channelMappingDiscovered(let title, let id) = event {
+                    _ = engine.backfillChannelId(title: title, channelId: id)
+                }
+            }
+            func deliver(_ id: Int64) -> DoorayNotification {
+                let item = NotificationClassifier.makeNotification(
+                    recId: id, title: title, subtitle: nil, body: "Alex: Message \(id)",
+                    deliveredDate: clock.now(), isTest: false, channelId: nil, rule: settings.load().mentionRule
+                )
+                _ = engine.show(item)
+                return item
+            }
+            func activated(_ item: DoorayNotification, as action: ActivationAction) -> Bool {
+                let effects = engine.activateNotification(notificationId: item.id)
+                return effects.contains(.executeActivation(action))
+                    || effects.contains(.executeBannerActivation(action, notificationId: item.id))
+            }
+
+            let existing = deliver(1)
+            let oldURL = try #require(URL(string: "dooray-messenger-pubo://alpha.dooray.com/messenger/channel/201?memberId=42"))
+            try #require(activated(existing, as: .openDeepLink(oldURL)))
+
+            try writeTenant("beta", to: config)
+            try #require(resolver.apiHost == "beta.dooray.com")
+            #expect(activated(existing, as: .activateMessenger))
+            #expect(watcher.lookupChannelId(forTitle: title) == nil)
+            let arriving = deliver(2)
+            #expect(activated(arriving, as: .activateMessenger))
+            watcher.readIncrementalForTesting()
+            #expect(settings.load().cachedTitleToChannelId[title] == nil)
+
+            try append("[info] 노티 :: {\"channelId\":\"301\",\"title\":\"Shared Room\"}\n", to: log.path)
+            watcher.readIncrementalForTesting()
+            let newURL = try #require(URL(string: "dooray-messenger-pubo://beta.dooray.com/messenger/channel/301?memberId=42"))
+            #expect(watcher.lookupChannelId(forTitle: title) == "301")
+            #expect(activated(arriving, as: .openDeepLink(newURL)))
+            #expect(settings.load().cachedTitleToChannelId[title] == "301")
+        }
+    }
+
+    @Test
+    func tenantSwitchDiscardsOldReadsAndPendingHydration() throws {
+        try withTempDirectory { dir in
+            let log = dir.appendingPathComponent("log.log")
+            let config = dir.appendingPathComponent("config.json")
+            try Data().write(to: log)
+            try writeTenant("alpha", to: config)
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let resolver = DoorayDeepLinkResolver(configPath: config.path)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path, clock: clock,
+                scheduler: scheduler, callbackQueue: nil,
+                apiHostProvider: { resolver.apiHost }
+            )
+            let reads = LockedArray<String>()
+            let allReads = LockedArray<Date>()
+            watcher.onEvent = { event in
+                switch event {
+                case .channelRead(let id, _, _): reads.append(id)
+                case .allReadBefore(let date): allReads.append(date)
+                default: break
+                }
+            }
+            watcher.seedForTesting()
+            try append("[info] TenantDataStore.data :: Set\n\"\" -> \"201\"\n", to: log.path)
+            try append("[info] CountStore.data :: Set\n1 -> 0\n[info] TenantDataStore.data :: Set\n", to: log.path)
+            watcher.readIncrementalForTesting()
+            try #require(reads.elements == ["201"])
+            try #require(watcher.isAlreadyRead(channelId: "201", title: "Shared Room", deliveredDate: clock.now()))
+            watcher.recordSimulatedRead(channelId: nil)
+
+            try writeTenant("beta", to: config)
+            try #require(resolver.apiHost == "beta.dooray.com")
+            #expect(watcher.activeChannelId == nil)
+            #expect(!watcher.isAlreadyRead(channelId: "201", title: "Shared Room", deliveredDate: clock.now()))
+            #expect(!watcher.isAlreadyRead(channelId: nil, title: "", deliveredDate: clock.now()))
+            try append("\"201\" -> \"202\"\n", to: log.path)
+            watcher.readIncrementalForTesting()
+            scheduler.advance(by: 1.2, drain: watcher.syncForTesting)
+            #expect(allReads.isEmpty)
+            #expect(reads.elements == ["201"])
+
+            try append("[info] ViewUrlStore.data :: Set\n[info] TenantDataStore.data :: Set\n\"\" -> \"201\"\n", to: log.path)
+            watcher.readIncrementalForTesting()
+            #expect(watcher.activeChannelId == "201")
+            #expect(reads.elements == ["201"])
+            try append("[info] CountStore.data :: Set\n3 -> 2\n", to: log.path)
+            watcher.readIncrementalForTesting()
+            #expect(reads.elements == ["201", "201"])
+        }
+    }
+
+    @Test
+    func queuedReadCannotCrossTenantSwitch() throws {
+        try withTempDirectory { dir in
+            let log = dir.appendingPathComponent("log.log")
+            let config = dir.appendingPathComponent("config.json")
+            try Data().write(to: log)
+            try writeTenant("alpha", to: config)
+            let resolver = DoorayDeepLinkResolver(configPath: config.path)
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let callbacks = DispatchQueue(label: "tenant switch test callbacks")
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler,
+                callbackQueue: callbacks, apiHostProvider: { resolver.apiHost }
+            )
+            let receipts = LockedArray<Date>()
+            watcher.onEvent = { event in
+                if case .allReadBefore(let date) = event { receipts.append(date) }
+            }
+            watcher.seedForTesting()
+
+            func enqueueReadAcrossSwitch() throws {
+                callbacks.suspend()
+                defer { callbacks.resume() }
+                try append("[info] CountStore.data :: Set\n1 -> 0\n", to: log.path)
+                watcher.readIncrementalForTesting()
+                let observedAt = clock.now()
+                scheduler.advance(by: 1.2, drain: watcher.syncForTesting)
+                try #require(watcher.isAlreadyRead(channelId: nil, title: "", deliveredDate: observedAt))
+                try writeTenant("beta", to: config)
+                watcher.readIncrementalForTesting()
+            }
+
+            try enqueueReadAcrossSwitch()
+            callbacks.sync {}
+            #expect(receipts.isEmpty)
+            clock.advance(by: 6)
+            let observedAt = clock.now()
+            try append("[info] CountStore.data :: Set\n1 -> 0\n", to: log.path)
+            watcher.readIncrementalForTesting()
+            scheduler.advance(by: 1.2, drain: watcher.syncForTesting)
+            callbacks.sync {}
+            #expect(receipts.elements == [observedAt])
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func tenantScopedCacheAfterRestart(switchesTenant: Bool) throws {
+        try withTempDirectory { dir in
+            let (suiteName, defaults) = makeIsolatedUserDefaults()
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            let log = dir.appendingPathComponent("log.log")
+            let config = dir.appendingPathComponent("config.json")
+            try writeTenant("alpha", to: config)
+            try Data("[info] 노티 :: {\"channelId\":\"201\",\"title\":\"Old Room\"}\n".utf8).write(to: log)
+            let clock = FakeClock()
+
+            func reopenSettings() throws -> UserDefaultsSettingsStore {
+                UserDefaultsSettingsStore(defaults: try #require(UserDefaults(suiteName: suiteName)))
+            }
+            func makeWatcher(settings: UserDefaultsSettingsStore) -> DoorayLogWatcher {
+                let resolver = DoorayDeepLinkResolver(configPath: config.path)
+                return DoorayLogWatcher(logDirPath: dir.path, logFilePath: log.path, clock: clock,
+                                       settingsStore: settings, callbackQueue: nil,
+                                       apiHostProvider: { resolver.apiHost })
+            }
+            do {
+                let watcher = makeWatcher(settings: try reopenSettings())
+                watcher.seedForTesting()
+                try #require(watcher.lookupChannelId(forTitle: "Old Room") == "201")
+            }
+            // Keep the old records on disk as well as in preferences.
+            if switchesTenant { try writeTenant("beta", to: config) }
+            let settings = try reopenSettings()
+            let restarted = makeWatcher(settings: settings)
+            restarted.seedForTesting()
+            #expect(restarted.lookupChannelId(forTitle: "Old Room") == (switchesTenant ? nil : "201"))
+            #expect(settings.load().cachedTitleToChannelId["Old Room"] == (switchesTenant ? nil : "201"))
+            guard switchesTenant else { return }
+            try append("[info] 노티 :: {\"channelId\":\"301\",\"title\":\"New Room\"}\n", to: log.path)
+            restarted.readIncrementalForTesting()
+            let secondRestart = makeWatcher(settings: try reopenSettings())
+            secondRestart.seedForTesting()
+            #expect(secondRestart.lookupChannelId(forTitle: "Old Room") == nil)
+            #expect(secondRestart.lookupChannelId(forTitle: "New Room") == "301")
+        }
+    }
+
+    private func writeTenant(_ name: String, to config: URL) throws {
+        try "{\"tenantDomains\":[{\"id\":\"1\",\"default\":true,\"domain\":\"\(name).dooray.com\"}]}"
+            .write(to: config, atomically: true, encoding: .utf8)
+    }
+
     @Test("An independent log record ends an unfinished CountStore block",
           arguments: ["[2026-12-02 10:00:02.000] [info]", "[info]"])
     func interruptedSeededCountStoreBlock(prefix: String) throws {
