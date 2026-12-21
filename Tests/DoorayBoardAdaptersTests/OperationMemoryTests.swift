@@ -5,6 +5,27 @@ import Foundation
 import Testing
 
 struct OperationMemoryTests {
+    @Test("A photo preview cannot change the text selected for summary or its fingerprint")
+    func previewIndependentSelection() {
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        var photo = DoorayNotification(recId: 1, title: "Sample", subtitle: nil, body: "확인", cleanBody: "확인",
+                                       deliveredDate: date, isTest: false)
+        photo.isCaptionedPhoto = true
+        let text = DoorayNotification(recId: 2, title: "Sample", subtitle: nil, body: "Review the release schedule.",
+                                      deliveredDate: date, isTest: false)
+        var card = ChannelCard(channelId: "1", title: "Sample", messages: [photo, text])
+        let fingerprint = CardSummaryPolicy.fingerprint(for: card)
+        card.messages[0].attachment = NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil,
+                                                            previewData: Data([1]))
+        #expect(CardSummaryPolicy.fingerprint(for: card) == fingerprint)
+        let input = CardSummaryPolicy.inferenceCard(card)
+        for compact in [true, false] {
+            let prompt = AppleIntelligenceSummarizer.buildPrompt(for: card, compact: compact)
+            #expect(prompt == AppleIntelligenceSummarizer.buildPrompt(for: input, compact: compact))
+            #expect(prompt.contains("Review the release schedule."))
+        }
+    }
+
     @Test("Summary workers keep text and identity but never hold a preview or hidden rows")
     func summaryPayload() async throws {
         let attachment = NotificationAttachment(title: "Report", text: "Review", titleLink: nil, colorHex: nil,

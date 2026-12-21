@@ -380,6 +380,7 @@ grep -F '[memory]' ~/Library/Logs/dooray-board.log | tail -20
 
 **요약 비용 비교**: `[ai] event=inferenceStarted`의 `first`는 요약기에서 처음 시작한 요청인지, `prewarmed`는 준비된 세션을 가져왔는지 나타냅니다.
 모델이 이미 메모리에 있었는지는 이 값만으로 구분할 수 없습니다.
+사진 미리보기만 늦게 도착한 경우에는 요약할 메시지가 바뀌지 않습니다.
 
 **보드 해제 확인**: 열고 닫은 상태를 각각 35초 이상 유지하세요.
 닫은 뒤 약 10초와 30초에 `releaseCheck`가 기록됩니다. `panelAlive=false`, `liveCards=0`이면 닫은 패널과 그때 표시한 카드 뷰가 해제된 것입니다.
