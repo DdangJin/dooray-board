@@ -215,7 +215,9 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
     }
 
     public var canInstallInPlace: Bool {
-        AppUpdatePolicy.canInstallInPlace(bundlePath: bundlePath, homeDirectory: homeDirectory)
+        guard AppUpdatePolicy.canInstallInPlace(bundlePath: bundlePath, homeDirectory: homeDirectory) else { return false }
+        let parent = URL(fileURLWithPath: bundlePath).deletingLastPathComponent().path
+        return access(parent, W_OK | X_OK) == 0
     }
 
     public func checkLatestRelease(

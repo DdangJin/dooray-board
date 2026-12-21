@@ -1,9 +1,37 @@
+import Darwin
 import Foundation
 import Testing
 @testable import DoorayBoardAdapters
 
 struct UpdateBundleSwapTests {
     private enum CopyFailure: Error { case interrupted }
+
+    @Test func nonwritableApplicationsDirectoryDoesNotOfferInPlaceUpdate() throws {
+        try withTempDirectory { home in
+            let fm = FileManager.default
+            let parent = home.appendingPathComponent("Applications", isDirectory: true)
+            let target = parent.appendingPathComponent("DoorayBoard.app", isDirectory: true)
+            try fm.createDirectory(at: parent, withIntermediateDirectories: false)
+            let updater = GitHubReleaseUpdater(bundlePath: target.path, homeDirectory: home.path)
+            try #require(updater.canInstallInPlace)
+
+            try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: parent.path)
+            defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path) }
+            try #require(access(parent.path, W_OK) == -1 && errno == EACCES)
+            do {
+                try UpdateBundleSwap.install(at: target, validateExisting: { _ in
+                    Issue.record("Unexpected validation of a nonexistent installation")
+                }) { _ in
+                    Issue.record("Unexpected preparation in a nonwritable directory")
+                }
+                Issue.record("Expected workspace creation to be denied")
+            } catch {
+                let error = error as NSError
+                #expect(error.domain == NSPOSIXErrorDomain && error.code == Int(EACCES))
+            }
+            #expect(!updater.canInstallInPlace)
+        }
+    }
 
     @Test(arguments: [false, true])
     func failedCopyAndRetryPreserveEarlierRecoveryCopy(installed: Bool) throws {

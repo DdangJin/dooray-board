@@ -995,7 +995,7 @@ struct DeepLinkAndFocusTests {
     }
 
     @Test("GitHubReleaseUpdater checks latest releases offline via StubURLProtocol and rejects checksum mismatches and non-/Applications paths")
-    func gitHubReleaseUpdaterOfflineFlows() async {
+    func gitHubReleaseUpdaterOfflineFlows() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [StubURLProtocol.self]
         let session = URLSession(configuration: config)
@@ -1066,12 +1066,16 @@ struct DeepLinkAndFocusTests {
         }
         #expect(blockedInstall == .failure(.notEligibleBundlePath))
 
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let applications = home.appendingPathComponent("Applications")
+        try FileManager.default.createDirectory(at: applications, withIntermediateDirectories: true)
         let eligibleUpdater = GitHubReleaseUpdater(
             apiBaseURL: URL(string: "https://updater.example.com")!,
             allowedHosts: [host],
             currentVersion: "1.11.0",
-            bundlePath: "/Applications/DoorayBoard.app",
-            homeDirectory: "/Users/tester",
+            bundlePath: applications.appendingPathComponent("DoorayBoard.app").path,
+            homeDirectory: home.path,
             session: session
         )
         #expect(eligibleUpdater.canInstallInPlace)
