@@ -330,7 +330,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public func refreshAppearance() {
         let settings = settingsProvider()
         // Don't repaint a window that's already closing; remove its unmasked surface immediately.
-        if settings.privacyModeEnabled { finishFadingBanners() }
+        if settings.masksNotificationContent { finishFadingBanners() }
         boardPanel?.refreshAppearance(settings: settings)
         for panel in activeBanners {
             panel.updateSettings(settings, updateFrameImmediately: false)
@@ -680,7 +680,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
 
     private var summariesAllowed: Bool {
         let settings = settingsProvider()
-        return settings.displayMode == .banner && settings.enableOnDeviceSummary && !settings.privacyModeEnabled
+        return settings.displayMode == .banner && settings.enableOnDeviceSummary && !settings.masksNotificationContent
             && !isScreenLocked && !latestSnapshot.isScreenLocked && !isDisplaySleeping
             && !settings.isEffectivelyPaused(at: nowProvider(), calendar: calendar)
             && bannerSummarizer?.isAvailable == true && bannerSummarizer?.isThrottled == false
@@ -884,7 +884,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     private func toggleBannerExpansion(_ panel: BannerPanel) {
         guard panel.isVisible, activeBanners.contains(where: { $0 === panel }) else { return }
         let settings = settingsProvider()
-        guard settings.displayMode == .banner, !settings.privacyModeEnabled, !isDisplaySleeping,
+        guard settings.displayMode == .banner, !settings.masksNotificationContent, !isDisplaySleeping,
               !isScreenLocked, !latestSnapshot.isScreenLocked, panel.canExpand,
               let display = resolveTargetDisplay(settings: settings) else { return }
 
@@ -959,7 +959,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     private func layoutBanners(in display: DisplayDescriptor, settings: SettingsSnapshot) {
         defer { if !applyingEffects { refreshBannerSummaries() } }
         if let expandedBanner,
-           !expandedBanner.canExpand || settings.privacyModeEnabled || settings.displayMode != .banner
+           !expandedBanner.canExpand || settings.masksNotificationContent || settings.displayMode != .banner
             || expandedDisplayID != display.displayId {
             clearExpansion()
         }

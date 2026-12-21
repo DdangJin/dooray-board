@@ -141,7 +141,7 @@ macOS 알림과 합치면 수신 순서와 관계없이 macOS 원문을 보존�
 
 - **절대 포커스 비탈취**: `DedicatedBoardPanel`, `BannerPanel`, `QuickControlPanel` 모두 `NonActivatingOverlayPanel`(`.borderless`, `.nonactivatingPanel`, `canBecomeKey/Main = false`, `orderFrontRegardless()`)과 `.darkAqua` 외관을 사용하며 `makeKeyAndOrderFront` 및 UI 타깃 내 `NSApp.activate`를 금지합니다.
 - **제로 티어다운 렌더링 & 일관된 컨트롤 표면**: `BoardCardView`(동적 제목 조회·우선순위/시간대 포함 `MessageTextCacheKey`), `BannerPanel`(`subtitle != nil` 시에도 `글타래` 배지 유지, GPU 2pt 진행률 바), `QuickControlPanel`(영속 글래스 표면, 20건 최근 서랍, `wasPressed` 타일 가드, 스크롤 높이 재측정), `SettingsWindowController`(`.preference` 4탭, 탭 1 프라이버시·탭 2 `bell.slash.fill`·VIP 멱등 추가)가 [`AppSessionCoordinator+ControlSurfaces.swift`](../Sources/DoorayBoardUI/AppSessionCoordinator+ControlSurfaces.swift) 단일 팩토리로 배선됩니다.
-- **손쉬운 사용, 화면 공유 차단 & 프로세스 수명**: `Reduce Motion`, `Increase Contrast`, `Reduce Transparency`, `Differentiate Without Color`, `VoiceOver`(장식 아이콘 제외·8종 카드 액션·`SegmentItemView.accessibilityHelp`)를 실시간 준수합니다. 화면 잠금 시 즉시 숨기고 `hideFromScreenSharing`을 보드·배너·빠른 제어 모두에 적용하며, `/tmp/dooray-board-<uid>.lock`(`O_NOFOLLOW | 0o600`) 및 `-psn_*` 무시를 유지합니다.
+- **손쉬운 사용, 화면 공유 보호 & 프로세스 수명**: `Reduce Motion`, `Increase Contrast`, `Reduce Transparency`, `Differentiate Without Color`, `VoiceOver`(장식 아이콘 제외·8종 카드 액션·`SegmentItemView.accessibilityHelp`)를 실시간 준수합니다. 화면 잠금 시 즉시 숨기고 화면 공유 보호 시 창 공유 제한과 프라이버시 모드의 내용 가림을 함께 적용하며, `/tmp/dooray-board-<uid>.lock`(`O_NOFOLLOW | 0o600`) 및 `-psn_*` 무시를 유지합니다.
 
 ---
 

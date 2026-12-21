@@ -1048,8 +1048,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         undoToastButton.cancelPress()
         undoToastButton.isEnabled = true
         undoToastCustomAction = customAction
-        let displayedMessage = settings.privacyModeEnabled ? (maskedMessage ?? message) : message
-        undoToastMaskedMessage = settings.privacyModeEnabled ? nil : maskedMessage
+        let displayedMessage = settings.masksNotificationContent ? (maskedMessage ?? message) : message
+        undoToastMaskedMessage = settings.masksNotificationContent ? nil : maskedMessage
         undoToastLabel.stringValue = displayedMessage
         undoToastButton.setLeadingSymbol(buttonSymbol, animated: false)
         undoToastButton.setTitle(buttonTitle, toolTip: buttonToolTip)
@@ -1091,7 +1091,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
 
     private func maskOpenUndoToastIfNeeded() {
-        guard settings.privacyModeEnabled, let maskedMessage = undoToastMaskedMessage else { return }
+        guard settings.masksNotificationContent, let maskedMessage = undoToastMaskedMessage else { return }
         undoToastLabel.stringValue = maskedMessage
         undoToastMaskedMessage = nil
     }
@@ -1416,12 +1416,12 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         let pulseHighPriority = pulseHighPriority || deferredCanvasUpdate?.pulseHighPriority == true
         // Keep the latest snapshot, but do not reflow the cards until the resize ends.
         // Masking private content cannot wait for mouse-up.
-        if case .resize? = windowInteraction?.kind, !settings.privacyModeEnabled || canvasMasksPrivateContent {
+        if case .resize? = windowInteraction?.kind, !settings.masksNotificationContent || canvasMasksPrivateContent {
             deferredCanvasUpdate = (highlightedCardId, pulseHighPriority)
             return
         }
         deferredCanvasUpdate = nil
-        canvasMasksPrivateContent = settings.privacyModeEnabled
+        canvasMasksPrivateContent = settings.masksNotificationContent
         if let sv = activeScrollView {
             savedScrollY = sv.contentView.bounds.origin.y
         }
@@ -1523,7 +1523,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                     frame: tickerFrame,
                     botCards: botCards,
                     fontMultiplier: settings.fontScaleMultiplier,
-                    privacyModeEnabled: settings.privacyModeEnabled,
+                    privacyModeEnabled: settings.masksNotificationContent,
                     motionInput: motionInput,
                     onActivate: { [weak self] anchor in
                         self?.showBotTickerMenu(from: anchor, botCards: botCards)
@@ -1538,7 +1538,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                     frame: tickerFrame,
                     botCards: botCards,
                     fontMultiplier: settings.fontScaleMultiplier,
-                    privacyModeEnabled: settings.privacyModeEnabled,
+                    privacyModeEnabled: settings.masksNotificationContent,
                     motionInput: motionInput,
                     onActivate: { [weak self] anchor in
                         self?.showBotTickerMenu(from: anchor, botCards: botCards)
@@ -1806,7 +1806,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                     isExpanded: expandedCardIds.contains(cardId),
                     fontMultiplier: settings.fontScaleMultiplier,
                     useDeepLinkOnCardClick: settings.useDeepLinkOnCardClick,
-                    privacyModeEnabled: settings.privacyModeEnabled,
+                    privacyModeEnabled: settings.masksNotificationContent,
                     mentionMatcher: mentionMatcher,
                     mentionRule: mentionRule,
                     onToggleVIP: { [weak self] in
@@ -1858,9 +1858,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     public func buildBotTickerMenu(for botCards: [ChannelCard]) -> NSMenu {
         let menu = NSMenu()
         for card in botCards {
-            let displayTitle = ConversationLabel.title(card.title, thread: card.thread, masked: settings.privacyModeEnabled)
+            let displayTitle = ConversationLabel.title(card.title, thread: card.thread, masked: settings.masksNotificationContent)
             let snippet: String
-            if settings.privacyModeEnabled {
+            if settings.masksNotificationContent {
                 snippet = ""
             } else {
                 let latest = card.messages.first
@@ -1884,7 +1884,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         let manageRoot = NSMenuItem(title: "개별 관리 (고정 · 링크 · 숨기기 · 닫기)", action: nil, keyEquivalent: "")
         let manageSub = NSMenu()
         for card in botCards {
-            let displayTitle = ConversationLabel.title(card.title, thread: card.thread, masked: settings.privacyModeEnabled)
+            let displayTitle = ConversationLabel.title(card.title, thread: card.thread, masked: settings.masksNotificationContent)
             let subRoot = NSMenuItem(title: "[\(displayTitle)] (\(card.totalMessageCount)건)", action: nil, keyEquivalent: "")
             let sub = NSMenu()
 
@@ -2175,7 +2175,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             animationsPaused: animationsPaused,
             fontMultiplier: settings.fontScaleMultiplier,
             useDeepLinkOnCardClick: settings.useDeepLinkOnCardClick,
-            privacyModeEnabled: settings.privacyModeEnabled,
+            privacyModeEnabled: settings.masksNotificationContent,
             mentionMatcher: mentionMatcher,
             mentionRule: mentionRule,
             motionInputProvider: motionInputProvider,

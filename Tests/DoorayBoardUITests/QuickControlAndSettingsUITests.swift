@@ -479,7 +479,7 @@ final class QuickControlAndSettingsUITests: XCTestCase {
         let tab1Texts = collectSubviews(ofType: NSTextField.self, in: tab1View).map(\.stringValue)
         let tab1Buttons = collectSubviews(ofType: NSButton.self, in: tab1View).map(\.title)
         XCTAssertTrue(tab1Texts.contains("글자 크기"))
-        XCTAssertTrue(tab1Buttons.contains("화면 공유·녹화에서 알림 숨기기"))
+        XCTAssertTrue(tab1Buttons.contains("화면 공유 보호 (내 화면에서도 알림 내용 가리기)"))
 
         controller.setRoomsSearchQueryForTesting("나")
         XCTAssertEqual(controller.hiddenRoomRowTitlesForTesting, ["나방"])

@@ -916,6 +916,7 @@ public final class AppSessionCoordinator {
     public func toggleHideFromScreenSharing() {
         let updated = settingsStore.update { $0.hideFromScreenSharing.toggle() }
         overlayCoordinator.refreshSharingType()
+        overlayCoordinator.refreshAppearance()
         onStatusIconNeedsUpdate?()
         logger?.log("app", "hideFromScreenSharingChanged", fields: ["enabled": .bool(updated.hideFromScreenSharing)])
     }

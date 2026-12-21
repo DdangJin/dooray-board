@@ -1,6 +1,11 @@
 import DoorayBoardCore
 import Foundation
 
+extension SettingsSnapshot {
+    // Window sharing restrictions alone cannot exclude content from modern capture APIs.
+    var masksNotificationContent: Bool { privacyModeEnabled || hideFromScreenSharing }
+}
+
 enum ConversationLabel {
     static func title(_ title: String, thread: ThreadIdentity?, masked: Bool) -> String {
         if masked, let thread {
@@ -109,7 +114,7 @@ public struct DefaultBoardPresenter: BoardPresenterProtocol {
                 relativeTimeText: relativeTimeText,
                 visualDecayAlpha: decayAlpha,
                 unreadCount: card.totalMessageCount,
-                accessibilityLabel: Self.cardAccessibilitySummary(for: card, privacyModeEnabled: settings.privacyModeEnabled),
+                accessibilityLabel: Self.cardAccessibilitySummary(for: card, privacyModeEnabled: settings.masksNotificationContent),
                 summaryText: card.summaryText,
                 summaryActionTag: card.summaryActionTag,
                 isSummarizing: card.isSummarizing
@@ -218,7 +223,7 @@ public struct DefaultBannerPresenter: BannerPresenterProtocol {
             attachment: notification.attachment,
             accessibilityLabel: Self.accessibilitySummary(
                 for: notification,
-                privacyModeEnabled: settings.privacyModeEnabled
+                privacyModeEnabled: settings.masksNotificationContent
             ),
             displayDuration: settings.toastDuration
         )

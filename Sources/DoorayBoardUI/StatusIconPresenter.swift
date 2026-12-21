@@ -140,7 +140,7 @@ public enum StatusIconPresenter {
             var tooltip = visibleHighPriorityCount > 0
                 ? "DoorayBoard (\(countDesc) · 중요 \(visibleHighPriorityCount)건)"
                 : "DoorayBoard (\(countDesc))"
-            if settings.privacyModeEnabled {
+            if settings.masksNotificationContent {
                 tooltip = visibleHighPriorityCount > 0
                     ? "DoorayBoard (\(countDesc) · 중요 \(visibleHighPriorityCount)건 · 내용 가림)"
                     : "DoorayBoard (\(countDesc) · 내용 가림)"

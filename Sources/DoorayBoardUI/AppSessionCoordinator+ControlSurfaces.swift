@@ -83,7 +83,7 @@ extension AppSessionCoordinator {
         )
         state.bannerReplayAllCount = recent.bannerReplayAllCount
         state.settingsThreadParents = engine.settingsThreadParents
-        if !settings.privacyModeEnabled && (!settings.hiddenChannelIds.isEmpty || !settings.mutedUntilByChannelId.isEmpty) {
+        if !settings.masksNotificationContent && (!settings.hiddenChannelIds.isEmpty || !settings.mutedUntilByChannelId.isEmpty) {
             state.mutedConversationTitles = engine.mutedConversationTitles
         }
         return state

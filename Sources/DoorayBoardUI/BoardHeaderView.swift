@@ -446,7 +446,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         self.currentSnoozedSummaries = snoozedCards.sorted { $0.wakeAt < $1.wakeAt }
         self.currentWakeTimeNow = now
         self.currentCalendar = calendar
-        self.currentPrivacyModeEnabled = settings.privacyModeEnabled
+        self.currentPrivacyModeEnabled = settings.masksNotificationContent
 
         let motion = motionInputProvider()
         let rightSpacing: CGFloat = boardWidth < 940 ? 6 : 8
@@ -482,11 +482,11 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         }
 
         if let undoTitle, !undoTitle.isEmpty {
-            let title = ConversationLabel.title(undoTitle, thread: undoThread, masked: settings.privacyModeEnabled)
+            let title = ConversationLabel.title(undoTitle, thread: undoThread, masked: settings.masksNotificationContent)
             undoButton.isHidden = false
             undoButton.toolTip = "'\(title)' 되돌리기"
         } else if let recallTitle, !recallTitle.isEmpty {
-            let title = ConversationLabel.title(recallTitle, thread: recallThread, masked: settings.privacyModeEnabled)
+            let title = ConversationLabel.title(recallTitle, thread: recallThread, masked: settings.masksNotificationContent)
             undoButton.isHidden = false
             undoButton.toolTip = "사라진 최근 알림 다시 보기: '\(title)' (계속 눌러 이전 알림 불러오기)"
         } else {
@@ -499,14 +499,14 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         privacyButton.setLeadingSymbol(settings.privacyModeEnabled ? "lock.fill" : "lock.open", animated: false)
         privacyButton.setAccentTint(settings.privacyModeEnabled ? .systemIndigo : nil)
         privacyButton.toolTip = settings.privacyModeEnabled
-            ? "프라이버시 모드 끄기 (메시지 내용 표시)"
+            ? "프라이버시 모드 끄기"
             : "프라이버시 모드 켜기 (메시지 내용 가리기)"
         if settings.privacyModeEnabled {
             privacyPill.isHidden = false
             privacyPill.onTap = { [weak self] in
                 self?.onTogglePrivacyMode?()
             }
-            privacyPill.toolTip = "프라이버시 모드 켜짐 — 클릭하여 메시지 내용 다시 표시"
+            privacyPill.toolTip = "프라이버시 모드 켜짐 — 클릭하여 프라이버시 모드 끄기"
             privacyPill.layer?.backgroundColor = NSColor.systemIndigo.withAlphaComponent(highContrast ? 0.54 : 0.38).cgColor
             privacyPillLabel.textColor = BoardColors.textPrimary
             privacyPillLabel.stringValue = "내용 가림"

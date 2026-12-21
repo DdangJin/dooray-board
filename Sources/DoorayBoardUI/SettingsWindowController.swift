@@ -62,7 +62,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             case .notifications:
                 ("알림 · 필터", "표시할 메시지를 고르고 알림 소리와 방해 금지 시간을 정합니다.", "bell.badge")
             case .display:
-                ("화면 · 보드", "보드와 배너의 위치, 글자 크기, 화면 공유 시 표시 여부를 정합니다.", "macwindow")
+                ("화면 · 보드", "보드와 배너의 위치, 글자 크기, 화면 공유 보호를 정합니다.", "macwindow")
             case .rooms:
                 ("숨긴 대화방", "숨긴 대화방과 VIP 대화방을 이름으로 찾아 관리합니다.", "bell.slash.fill")
             case .system:
@@ -208,7 +208,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     private let dimStandbyCheckbox = NSButton(checkboxWithTitle: "대기 화면 어둡게 (보드 전용 · 눈부심 방지)", target: nil, action: nil)
     private let durationPopup = NSPopUpButton()
     private let bannerPositionPopup = NSPopUpButton()
-    private let hideFromScreenSharingCheckbox = NSButton(checkboxWithTitle: "화면 공유·녹화에서 알림 숨기기", target: nil, action: nil)
+    private let hideFromScreenSharingCheckbox = NSButton(checkboxWithTitle: "화면 공유 보호 (내 화면에서도 알림 내용 가리기)", target: nil, action: nil)
     private let privacyModeCheckbox = NSButton(checkboxWithTitle: "프라이버시 모드 (메시지 내용 가리기)", target: nil, action: nil)
 
     public var privacyModeCheckboxForTesting: NSButton { privacyModeCheckbox }
@@ -317,7 +317,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
     }
 
     public func refresh(state: QuickControlState) {
-        if state.settings.privacyModeEnabled && !self.state.settings.privacyModeEnabled {
+        if state.settings.masksNotificationContent && !self.state.settings.masksNotificationContent {
             roomsSearchField.abortEditing()
             roomsSearchField.stringValue = ""
         }
@@ -1380,7 +1380,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             return order == .orderedAscending || (order == .orderedSame && lhs < rhs)
         }
 
-        let masked = settings.privacyModeEnabled
+        let masked = settings.masksNotificationContent
         func titleRows(_ keys: some Sequence<String>) -> [RoomsRenderKey.TitleRow] {
             let rows = keys.map { key in
                 let label: String

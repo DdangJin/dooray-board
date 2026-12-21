@@ -151,7 +151,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var layersBehind: [NSView] = []
     var onToggleExpansionRequested: ((BannerPanel) -> Void)?
     var isMenuTracking: Bool { isContextMenuOpen }
-    var canExpand: Bool { !isClosing && !settings.privacyModeEnabled && coalescedMessageCount > 1 }
+    var canExpand: Bool { !isClosing && !settings.masksNotificationContent && coalescedMessageCount > 1 }
     private var stackInset: CGFloat { canExpand && !isExpanded && !compact ? 8 : 0 }
     private var expandedChrome: CGFloat {
         Self.textTopInset + Self.textBottomInset + 2 * Self.textStackSpacing
@@ -1210,7 +1210,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         if let titleLabel = persistentTitleLabel {
             titleLabel.stringValue = ChannelTitleMatcher.displayTitle(
                 threadParts?.parentRoom ?? notification.title,
-                hidingThreadTopic: threadParts == nil && settings.privacyModeEnabled
+                hidingThreadTopic: threadParts == nil && settings.masksNotificationContent
             )
             titleLabel.font = NSFont.systemFont(ofSize: round(14 * mult), weight: .semibold)
         }
@@ -1272,7 +1272,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             }
         }
 
-        let privacyMasked = settings.privacyModeEnabled
+        let privacyMasked = settings.masksNotificationContent
         // A coalescing transition can still hold pixels from the previous, unmasked banner.
         if privacyMasked || MotionPolicy.shouldReduceMotion(input: motionInput) {
             contentHost.layer?.removeAnimation(forKey: "coalesceFade")

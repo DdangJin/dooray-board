@@ -766,6 +766,26 @@ final class EndToEndContractTests: XCTestCase {
         try checkRoomLabels(total: 9)
     }
 
+    func testSharingProtectionMasksAlreadyVisibleContentWithoutChangingPrivacyPreference() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
+        defer { h.overlay.stop() }
+        let item = DoorayNotification(recId: 11, title: "Room", subtitle: nil, body: "Private text",
+                                      deliveredDate: h.clock.now(), isTest: false, channelId: "51")
+        h.coordinator.handleWatcherEvent(.notifications([item]))
+        let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        XCTAssertEqual(panel.bodyTextForTesting, item.cleanBody)
+        h.coordinator.toggleHideFromScreenSharing()
+        XCTAssertFalse(h.settings.load().privacyModeEnabled)
+        XCTAssertEqual(panel.sharingType, .none)
+        XCTAssertFalse(panel.bodyTextForTesting?.contains(item.cleanBody) == true)
+        h.coordinator.toggleHideFromScreenSharing()
+        XCTAssertEqual(panel.bodyTextForTesting, item.cleanBody)
+        h.coordinator.togglePrivacyMode()
+        h.coordinator.toggleHideFromScreenSharing()
+        h.coordinator.toggleHideFromScreenSharing()
+        XCTAssertFalse(panel.bodyTextForTesting?.contains(item.cleanBody) == true)
+    }
+
     func testSurfaceProbeLateThreadConfirmationSeparatesBanners() throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
         defer { h.overlay.stop() }

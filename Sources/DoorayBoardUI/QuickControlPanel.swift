@@ -550,7 +550,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                     count: state.pausedArrivalCount,
                     summary: state.pausedCatchUpSummary,
                     displayMode: state.settings.displayMode,
-                    privacyModeEnabled: state.settings.privacyModeEnabled
+                    privacyModeEnabled: state.settings.masksNotificationContent
                 )
             )
         }
@@ -1218,7 +1218,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
             let baseBadgeText = item.priority == .mention ? "@멘션" : "DM"
             let badgeText = item.thread == nil ? baseBadgeText : "\(baseBadgeText) · 글타래"
             let badgeColor: NSColor = item.priority == .mention ? .systemOrange : .systemBlue
-            let masked = state.settings.privacyModeEnabled
+            let masked = state.settings.masksNotificationContent
             let displayTitle = Self.conversationTitle(item.title, thread: item.thread, masked: masked)
             let rowTitle = masked || item.snippet.isEmpty ? displayTitle : "\(displayTitle) — \(item.snippet)"
             highPriorityRowLabelsForTesting.append(rowTitle)
@@ -1572,7 +1572,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                 badge = isThread ? "\(base) · 글타래" : base
                 badgeColor = .systemTeal
             }
-            let masked = state.settings.privacyModeEnabled
+            let masked = state.settings.masksNotificationContent
             let displayTitle = Self.conversationTitle(entry.title, thread: entry.thread, masked: masked)
             let rowTitle: String
             if masked {
@@ -1692,7 +1692,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     private func buildSecondaryRecoveryRow(state: QuickControlState) -> NSView {
         var views: [NSView] = []
         if state.settings.displayMode == .dedicatedBoard, let latest = state.dismissedHistory.first {
-            let maskedTitle = ConversationLabel.title(latest.title, thread: latest.thread, masked: state.settings.privacyModeEnabled)
+            let maskedTitle = ConversationLabel.title(latest.title, thread: latest.thread, masked: state.settings.masksNotificationContent)
             let undoBtn = PillActionButton(
                 title: String(maskedTitle.prefix(14)),
                 leadingSymbol: "arrow.uturn.backward",
@@ -2027,7 +2027,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         let now = nowProvider()
         for entry in sorted {
             let timeStr = ContextualSnoozeHelper.formatWakeTime(entry.wakeAt, relativeTo: now, calendar: state.calendar)
-            let displayTitle = ConversationLabel.title(entry.card.title, thread: entry.card.thread, masked: state.settings.privacyModeEnabled)
+            let displayTitle = ConversationLabel.title(entry.card.title, thread: entry.card.thread, masked: state.settings.masksNotificationContent)
             let item = NSMenuItem(
                 title: "\(displayTitle) (\(timeStr) 복귀 · 지금 보기)",
                 action: #selector(wakeSnoozedMenuItemSelected(_:)),
