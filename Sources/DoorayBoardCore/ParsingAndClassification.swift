@@ -470,8 +470,7 @@ public enum NotificationClassifier {
     public static func isBotLike(title: String, parsedSender: String?, rawBody: String? = nil, isThread: Bool = false) -> Bool {
         let strippedTitle = ChannelTitleMatcher.strippingMultiTenantPrefix(title)
         if pureBotTitles.contains(title) || pureBotTitles.contains(strippedTitle)
-            || title.lowercased().hasPrefix("dooray!")
-            || strippedTitle.lowercased().hasPrefix("dooray!") {
+            || (!isThread && strippedTitle.lowercased().hasPrefix("dooray!")) {
             return true
         }
         if let sender = parsedSender {

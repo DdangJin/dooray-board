@@ -174,8 +174,9 @@ struct Wave5AdaptersAndCLITests {
         }
     }
 
-    @Test("DoorayThreadReplyWatcher checks attachment mentions and accumulates unread signals against partial OS alerts")
-    func threadWatcherAttachmentMentionsAndUnreadDelta() throws {
+    @Test("DoorayThreadReplyWatcher checks attachment mentions and accumulates unread signals against partial OS alerts",
+          arguments: [true, false])
+    func threadWatcherAttachmentMentionsAndUnreadDelta(mentionsViewer: Bool) throws {
         let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
         let scheduler = FakeScheduler(clock: clock)
         let fetcher = CountingLogsFetcher()
@@ -250,7 +251,7 @@ struct Wave5AdaptersAndCLITests {
         watcher.recordUnreadCountIncreased(activeChannelId: nil)
         watcher.flushForTesting()
 
-        // Prepare bot reply whose mention keyword lives in entry.attachment.text
+        // With no attachment mention, the server's bot flag suppresses the reply.
         fetcher.setPage(
             DoorayChannelLogsPage(
                 entries: [
@@ -260,11 +261,15 @@ struct Wave5AdaptersAndCLITests {
                         seq: 2,
                         type: 0,
                         senderId: "bot-1",
-                        senderName: "DeployBot",
+                        senderName: "Release Service",
                         sentAt: clock.now().addingTimeInterval(1),
                         text: "배포 알림",
                         isBotMessage: true,
-                        attachment: NotificationAttachment(title: "승인 요청", text: "@배포담당 확인 필요", titleLink: nil, colorHex: nil)
+                        attachment: NotificationAttachment(
+                            title: "승인 요청",
+                            text: mentionsViewer ? "@배포담당 확인 필요" : "승인 내용 확인 필요",
+                            titleLink: nil, colorHex: nil
+                        )
                     ),
                 ],
                 hasPrev: false
@@ -277,8 +282,7 @@ struct Wave5AdaptersAndCLITests {
 
         #expect(fetcher.fetchCount(for: "9001") > beforePollCount)
         let all = delivered.elements.flatMap { $0 }
-        #expect(all.count == 1)
-        #expect(all.first?.priority == .mention)
+        #expect(all.map(\.priority) == (mentionsViewer ? [.mention] : []))
     }
 
     @Test("AppUpdatePolicy rejects traversal asset filenames and GitHubReleaseUpdater rejects oversized expectedContentLength")

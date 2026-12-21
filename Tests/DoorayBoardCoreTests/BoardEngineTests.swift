@@ -849,6 +849,26 @@ struct BoardEngineTests {
         #expect(h.engine.snapshot.pausedArrivalCount == 0)
     }
 
+    @Test(arguments: DisplayMode.allCases, ["Dooray! Test", "[TENANT] Dooray! Test", "Monitor Alerts", "Weekly Updates"])
+    func humanOnlyShowsConfirmedHumanThreadReplies(mode: DisplayMode, room: String) {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, filterMode: .humanOnly))
+        let thread = ThreadIdentity(channelId: "9101", parentChannelId: "9100", parentRoom: room, topic: "Review")
+        let reply = NotificationClassifier.makeNotification(
+            recId: 0, title: "\(thread.parentRoom) | \(thread.topic)", subtitle: nil, body: "I reviewed the draft.",
+            deliveredDate: h.clock.now(), isTest: false, channelId: thread.channelId, rule: MentionRule(),
+            explicitSender: "Alex", inferSenderFromBody: false, thread: thread, channelSeq: 3
+        )
+
+        let effects = h.engine.show(reply)
+        switch mode {
+        case .dedicatedBoard:
+            #expect(h.engine.snapshot.cards.flatMap(\.messages).map(\.id) == [reply.id])
+        case .banner:
+            #expect(presented(effects) == [reply.id])
+        }
+        #expect(h.engine.snapshot.recentNotifications.first?.priority == .group)
+    }
+
     @Test(arguments: DisplayMode.allCases, [false, true])
     func humanOnlyPrunesReclassifiedBroadcast(mode: DisplayMode, paused: Bool) {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, filterMode: .humanOnly))

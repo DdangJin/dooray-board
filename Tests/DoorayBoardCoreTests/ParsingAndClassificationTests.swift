@@ -643,6 +643,21 @@ struct ParsingAndClassificationTests {
         #expect(threadBotReply.priority == .bot)
     }
 
+    @Test(arguments: [
+        ("Dooray! Test | Review", "Dooray! Task" as String?, "Update posted", true, PriorityTier.bot),
+        ("Dooray! Test | Review", nil, "GitHub Bot", true, .bot),
+        ("Dooray! Test", "Alex", "Update posted", false, .bot),
+        ("[TENANT] Dooray! News", nil, "Update posted", false, .bot),
+        ("Weekly Updates", "Alex", "Update posted", false, .group),
+    ])
+    func threadTitleExceptionPreservesBotEvidence(
+        title: String, sender: String?, body: String, isThread: Bool, expected: PriorityTier
+    ) {
+        #expect(NotificationClassifier.classify(
+            title: title, rawBody: body, parsedSender: sender, rule: MentionRule(), isThread: isThread
+        ) == expected)
+    }
+
     @Test("Splits thread titles cleanly and preserves explicitSender with colons or brackets in body")
     func splitsThreadTitlesAndPreservesExplicitSender() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
