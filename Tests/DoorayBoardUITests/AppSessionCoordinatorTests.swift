@@ -1862,6 +1862,51 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    func testPausedWebhookAttachmentMentionAppearsInCatchUpBeforeReplay() async throws {
+        for mode in [DisplayMode.dedicatedBoard, .banner] {
+            let settings = SettingsSnapshot(
+                displayMode: mode, filterMode: .priorityAll, mentionKeywords: ["@dev"],
+                isPaused: true, playSoundOnHighPriority: true
+            )
+            let h = makeHarness(initialSettings: settings)
+            defer { h.overlay.stop() }
+            let webhook = NotificationClassifier.makeNotification(
+                recId: 906, title: "Dooray! News", subtitle: nil, body: "build-job",
+                deliveredDate: h.clock.now(), isTest: false, channelId: "9006",
+                rule: settings.mentionRule
+            )
+            XCTAssertEqual(webhook.priority, .bot)
+            let attachment = NotificationAttachment(title: "Build", text: "@dev review", titleLink: nil, colorHex: nil)
+            h.enricher.nextResult = attachment
+
+            h.coordinator.handleWatcherEvent(.notifications([webhook]))
+            h.coordinator.handleWatcherEvent(.notifications([webhook]))
+            XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 1, "\(mode)")
+            XCTAssertEqual(h.enricher.enrichCalls.map(\.0), [webhook.id], "\(mode)")
+            XCTAssertEqual(h.enricher.enrichCalls.map(\.1), ["9006"], "\(mode)")
+
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+            XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 1, "\(mode)")
+            XCTAssertTrue(try XCTUnwrap(h.engine.snapshot.pausedCatchUpSummary).contains("중요 1건"), "\(mode)")
+            XCTAssertTrue(h.engine.snapshot.cards.isEmpty, "\(mode)")
+            XCTAssertEqual(h.overlay.activeBannerCount, 0, "\(mode)")
+            XCTAssertEqual(h.workspace.soundCount, 0, "\(mode)")
+
+            h.coordinator.resumePause()
+            h.coordinator.showPausedArrivals()
+            let presented = mode == .banner
+                ? h.overlay.presentedBannerDeliveries
+                : h.engine.snapshot.cards.flatMap(\.messages)
+            XCTAssertEqual(presented.map(\.id), [webhook.id], "\(mode)")
+            XCTAssertEqual(presented.first?.priority, .mention, "\(mode)")
+            XCTAssertEqual(presented.first?.attachment, attachment, "\(mode)")
+            XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 0, "\(mode)")
+            XCTAssertEqual(h.enricher.enrichCalls.map(\.0), [webhook.id], "\(mode)")
+        }
+    }
+
     func testCLIClearDoesNotDiscardNotificationAwaitingEnrichment() async {
         let h = makeHarness(initialSettings: SettingsSnapshot(
             displayMode: .dedicatedBoard, filterMode: .dmAndMentionOnly, mentionKeywords: ["@김개발"]

@@ -354,6 +354,11 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                         if pausedArrivals.count > maxPausedArrivals {
                             pausedArrivals.removeFirst()
                         }
+                        let isWAPIParsedThread = item.recId == 0 && item.isThread && item.mediaKind == nil
+                        if !isWAPIParsedThread, canQueueForMentionPromotionLocked(item, settings: settings),
+                           let channelId = item.channelId {
+                            pausedEnrichmentRequests.append((item, channelId))
+                        }
                         recordedCount += 1
                         logger?.log("app", "pausedArrivalQueued", fields: item.logFields)
                     }
