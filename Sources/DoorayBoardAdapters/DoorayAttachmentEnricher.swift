@@ -545,11 +545,16 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 return
             }
             let tenant = self.currentTenant()
+            // A retained notification can outlive its tenant. Check ownership before joining any work.
+            guard let host = tenant.host, notification.tenantHost == nil || notification.tenantHost == host else {
+                Self.deliverCompletion(completion, on: cbQueue, id: key.notificationId, attachment: nil)
+                return
+            }
             if self.enrichmentFlights[key] != nil {
                 self.enrichmentFlights[key]?.callbacks.append(completion)
                 return
             }
-            guard tenant.host != nil, (bypassAttemptCache || !self.attemptedKeySet.contains(key)),
+            guard (bypassAttemptCache || !self.attemptedKeySet.contains(key)),
                   DoorayDeepLinkResolver.isStrictAsciiDigits(channelId) else {
                 Self.deliverCompletion(completion, on: cbQueue, id: key.notificationId, attachment: nil)
                 return

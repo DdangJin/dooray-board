@@ -3086,6 +3086,174 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
+    private enum TenantAttachmentPath: CaseIterable {
+        case coldExact, warmExact, coldTextlessFallback, queuedFormerCacheHit
+    }
+
+    @Test("Retained notifications cannot receive attachments from a different tenant",
+          .timeLimit(.minutes(1)), arguments: TenantAttachmentPath.allCases)
+    private func attachmentTenantOwnership(path: TenantAttachmentPath) async throws {
+        try await withTempDirectoryAsync { dir in
+            let suffix = UUID().uuidString.lowercased()
+            let formerHost = "former-\(suffix).example.invalid"
+            let currentHost = "current-\(suffix).example.invalid"
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            let status = dir.appendingPathComponent("config.json")
+            let resolver = DoorayDeepLinkResolver(configPath: status.path)
+            let channel = "903"
+            let requests = LockedArray<String>()
+            func select(_ host: String) throws {
+                try #"{"tenantDomains":[{"domain":"\#(host)"}]}"#.write(to: status, atomically: true, encoding: .utf8)
+                try #require(resolver.apiHost == host)
+            }
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('\(formerHost)', 'SESSION', 'fixture-a', 100, 100);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('\(currentHost)', 'SESSION', 'fixture-b', 100, 100);")
+            }
+            for host in [formerHost, currentHost] {
+                StubURLProtocol.register(host: host) { request in
+                    let url = try #require(request.url)
+                    try #require(url.path == "/messenger/v1/api/channel/\(channel)/logs")
+                    let former = host == formerHost
+                    requests.append(host)
+                    let expectedCookie = former ? "SESSION=fixture-a" : "SESSION=fixture-b"
+                    try #require(request.value(forHTTPHeaderField: "Cookie") == expectedCookie)
+                    let title = former ? "Former attachment" : "Current attachment"
+                    let text = !former && path == .coldTextlessFallback ? "" : #","text":"Build complete""#
+                    let payload = #"{"result":{"content":{"logs":[{"id":"81","channelId":"\#(channel)","seq":1,"sentAt":1800000000000,"attachments":[{"title":"\#(title)"}]\#(text)}]}}}"#
+                    let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+                    return (response, Data(payload.utf8))
+                }
+            }
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            defer {
+                session.invalidateAndCancel()
+                for host in [formerHost, currentHost] { StubURLProtocol.unregister(host: host) }
+            }
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            let clock = FakeClock(initialDate: now)
+            let callbacks = DispatchQueue(label: "attachment-tenant-test")
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: resolver, session: session, clock: clock,
+                scheduler: ImmediateEnrichmentRetry(scheduler: FakeScheduler(clock: clock)), callbackQueue: callbacks
+            )
+            func notification(_ record: Int64, host: String?) -> DoorayNotification {
+                var item = DoorayNotification(
+                    recId: record, title: "Build", subtitle: nil, body: "Build complete", cleanBody: "Build complete",
+                    priority: .bot, deliveredDate: now, isTest: false, channelId: channel, channelLogId: "81", channelSeq: 1
+                )
+                item.tenantHost = host
+                return item
+            }
+            func loadPage() async -> DoorayChannelLogsPage? {
+                await withCheckedContinuation { continuation in
+                    enricher.fetchRecentChannelLogs(channelId: channel, limit: 10, bypassLogCache: false) {
+                        continuation.resume(returning: $0)
+                    }
+                }
+            }
+            func title(for item: DoorayNotification) async -> String? {
+                await withCheckedContinuation { continuation in
+                    enricher.enrich(notification: item, channelId: channel) { id, attachment in
+                        #expect(id == item.id)
+                        continuation.resume(returning: attachment?.title)
+                    }
+                }
+            }
+
+            try select(formerHost)
+            let retained = notification(1, host: resolver.apiHost)
+            try #require(await loadPage()?.entries.first?.attachment?.title == "Former attachment")
+            if path == .queuedFormerCacheHit {
+                // Finish the A cache hit, but don't deliver its callback until B is selected.
+                let lateTitle: String? = await withCheckedContinuation { continuation in
+                    callbacks.suspend()
+                    defer { callbacks.resume() }
+                    enricher.enrich(notification: retained, channelId: channel) { _, attachment in
+                        continuation.resume(returning: attachment?.title)
+                    }
+                    #expect(enricher.attemptedCountForTesting == 1)
+                    #expect(throws: Never.self) { try select(currentHost) }
+                }
+                #expect(lateTitle == nil)
+                #expect(requests.elements == [formerHost])
+                return
+            }
+
+            try select(currentHost)
+            if path == .warmExact {
+                try #require(await loadPage()?.entries.first?.attachment?.title == "Current attachment")
+            }
+            let before = requests.elements
+            #expect(await title(for: retained) == nil)
+            #expect(requests.elements == before)
+
+            let current = notification(2, host: path == .coldTextlessFallback ? nil : resolver.apiHost)
+            #expect(await title(for: current) == "Current attachment")
+            #expect(requests.elements == [formerHost, currentHost])
+        }
+    }
+
+    @Test("A scoped notification can retry after its tenant refreshes the session",
+          .timeLimit(.minutes(1)))
+    func scopedAttachmentAuthRetry() async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = "attachment-auth-\(UUID().uuidString.lowercased()).example.invalid"
+            let database = dir.appendingPathComponent("Cookies")
+            let replacement = dir.appendingPathComponent("replacement.sqlite")
+            for (file, value) in [(database, "fixture-a"), (replacement, "fixture-b")] {
+                withTempSQLiteDB(at: file.path) { db in
+                    execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                    execSQLite(db, "INSERT INTO cookies VALUES ('\(host)', 'SESSION', '\(value)', 100, 100);")
+                }
+            }
+            let requests = LockedBox(0)
+            StubURLProtocol.register(host: host) { request in
+                let url = try #require(request.url)
+                try #require(url.path == "/messenger/v1/api/channel/903/logs")
+                let isFirst = requests.withLock { $0 += 1; return $0 == 1 }
+                let expected = isFirst ? "SESSION=fixture-a" : "SESSION=fixture-b"
+                try #require(request.value(forHTTPHeaderField: "Cookie") == expected)
+                if isFirst {
+                    try FileManager.default.removeItem(at: database)
+                    try FileManager.default.moveItem(at: replacement, to: database)
+                }
+                let response = try #require(HTTPURLResponse(url: url, statusCode: isFirst ? 401 : 200,
+                                                            httpVersion: nil, headerFields: nil))
+                let payload = #"{"result":{"content":{"logs":[{"id":"81","seq":1,"sentAt":1800000000000,"text":"Build complete","attachments":[{"title":"Fresh-session attachment"}]}]}}}"#
+                return (response, isFirst ? Data() : Data(payload.utf8))
+            }
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            defer {
+                session.invalidateAndCancel()
+                StubURLProtocol.unregister(host: host)
+            }
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            let clock = FakeClock(initialDate: now)
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: database.path, deepLinkResolver: StubDeepLinkResolver(apiHost: host), session: session,
+                clock: clock, scheduler: ImmediateEnrichmentRetry(scheduler: FakeScheduler(clock: clock)), callbackQueue: nil
+            )
+            var notification = DoorayNotification(
+                recId: 1, title: "Build", subtitle: nil, body: "Build complete", cleanBody: "Build complete",
+                priority: .bot, deliveredDate: now, isTest: false, channelId: "903", channelLogId: "81", channelSeq: 1
+            )
+            notification.tenantHost = host
+            let title: String? = await withCheckedContinuation { continuation in
+                enricher.enrich(notification: notification, channelId: "903") { _, attachment in
+                    continuation.resume(returning: attachment?.title)
+                }
+            }
+            #expect(requests.value == 2)
+            #expect(title == "Fresh-session attachment")
+        }
+    }
+
     @Test("Retired attachment sequences cannot suppress enrichment in a replacement session",
           .timeLimit(.minutes(1)), arguments: [false, true])
     func retiredAttachmentSequenceDoesNotCrossSessions(sameHost: Bool) async throws {
