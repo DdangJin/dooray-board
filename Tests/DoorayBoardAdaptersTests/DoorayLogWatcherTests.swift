@@ -906,6 +906,62 @@ struct DoorayLogWatcherTests {
         }
     }
 
+    private struct LogCalendar: CalendarPort {
+        let current: LockedBox<Calendar>
+        var calendar: Calendar { current.value }
+    }
+
+    @Test("Read cutoffs use the new local zone without changing previously parsed records")
+    func readCutoffsFollowLocalTimeZoneChanges() throws {
+        try withTempDirectory { dir in
+            let file = dir.appendingPathComponent("log.log")
+            try Data().write(to: file)
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+            let openedAt = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 10)))
+            let logCalendar = LogCalendar(current: LockedBox(calendar))
+            let clock = FakeClock(initialDate: openedAt)
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: file.path, clock: clock, calendar: logCalendar,
+                scheduler: scheduler, callbackQueue: nil
+            )
+            let roomReads = LockedArray<Date>()
+            let allReads = LockedArray<Date>()
+            watcher.onEvent = { event in
+                switch event {
+                case .channelRead(_, _, let observedAt, _): roomReads.append(observedAt)
+                case .allReadBefore(let before, _): allReads.append(before)
+                default: break
+                }
+            }
+            watcher.seedForTesting()
+
+            try append("[2026-12-02 10:00:00.000] [info] TenantDataStore.data :: Set\n\"\" -> \"55501\"\n", to: file.path)
+            watcher.readIncrementalForTesting()
+            try #require(roomReads.elements == [openedAt])
+
+            calendar.timeZone = try #require(TimeZone(identifier: "Asia/Tokyo"))
+            logCalendar.current.value = calendar
+            clock.advance(by: 6)
+            try append("[2026-12-02 19:00:02.000] [info] TenantDataStore.data :: Set\n\"55501\" -> \"55502\"\n", to: file.path)
+            watcher.readIncrementalForTesting()
+
+            #expect(roomReads.elements == [openedAt, openedAt.addingTimeInterval(2)])
+            #expect(watcher.isAlreadyRead(channelId: "55501", title: "First room", deliveredDate: openedAt))
+            #expect(!watcher.isAlreadyRead(channelId: "55501", title: "First room", deliveredDate: openedAt.addingTimeInterval(2)))
+            #expect(watcher.isAlreadyRead(channelId: "55502", title: "Second room", deliveredDate: openedAt.addingTimeInterval(3)))
+            #expect(!watcher.isAlreadyRead(channelId: "55502", title: "Second room", deliveredDate: openedAt.addingTimeInterval(4)))
+
+            try append("[2026-12-02 19:00:05.000] [info] CountStore.data :: Set\n2 -> 0\n", to: file.path)
+            watcher.readIncrementalForTesting()
+            scheduler.advance(by: 1.2)
+            #expect(allReads.elements == [openedAt.addingTimeInterval(5)])
+            #expect(watcher.isAlreadyRead(channelId: "55503", title: "Other room", deliveredDate: openedAt.addingTimeInterval(6)))
+            #expect(!watcher.isAlreadyRead(channelId: "55503", title: "Other room", deliveredDate: openedAt.addingTimeInterval(7)))
+        }
+    }
+
     @Test("CountStore decrement, transient N->0->N cancel, debounce, DEEP LINK reload guard, and hydration")
     func countStoreReloadGuardAndHydration() throws {
         try withTempDirectory { dir in

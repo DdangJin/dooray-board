@@ -71,7 +71,6 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.timeZone = .current
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
         return formatter
     }()
@@ -82,6 +81,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private let reloadAllReadConfirmDelay: TimeInterval
     private let reloadGuardWindow: TimeInterval = 5.0
     private let clock: any ClockPort
+    private let calendar: any CalendarPort
     private let scheduler: any SchedulerPort
     private let settingsStore: (any SettingsStorePort)?
     private let logger: (any LoggerPort)?
@@ -231,6 +231,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         allReadConfirmDelay: TimeInterval = 1.2,
         reloadAllReadConfirmDelay: TimeInterval = 3.0,
         clock: any ClockPort = SystemClock(),
+        calendar: any CalendarPort = SystemCalendar(),
         scheduler: (any SchedulerPort)? = nil,
         settingsStore: (any SettingsStorePort)? = nil,
         logger: (any LoggerPort)? = nil,
@@ -244,6 +245,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         self.allReadConfirmDelay = allReadConfirmDelay
         self.reloadAllReadConfirmDelay = reloadAllReadConfirmDelay
         self.clock = clock
+        self.calendar = calendar
         self.settingsStore = settingsStore
         self.logger = logger
         self.callbackQueue = callbackQueue
@@ -1097,6 +1099,10 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         guard line.first == "[", let end = line.firstIndex(of: "]") else { return nil }
         let field = line[line.index(after: line.startIndex)..<end]
         guard field.utf8.count == 23 else { return nil }
+        let timeZone = calendar.calendar.timeZone
+        if timestampParser.timeZone != timeZone {
+            timestampParser.timeZone = timeZone
+        }
         return timestampParser.date(from: String(field))
     }
 
