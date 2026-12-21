@@ -429,6 +429,17 @@ SH
         [[ $(<"$output/$dmg") == "$1 synthetic image" ]] || fail "expected $1 image"
         (cd "$output" && shasum -a 256 -c SHA256SUMS.txt >/dev/null) || fail 'image and checksum do not match'
     }
+    case_name=coexisting-images
+    output="$work/$case_name"
+    package none 0 universal
+    cp "$output/SHA256SUMS.txt" "$work/universal-checksum"
+    PATH="$work/bin:$PATH" OUTPUT_DIR="$output" DMG_UNIVERSAL=0 SIGN_IDENTITY=- NOTARY_PROFILE='' \
+        DMG_FIXTURE="$work" PACKAGE_WRITER=native FAIL_PHASE=none DMG_BYTES='' DMG_NAME="DoorayBoard-$version-arm64.dmg" \
+        /bin/bash "$work/checkout/package-dmg.sh" > "$work/native.log" 2>&1 || { cat "$work/native.log"; exit 1; }
+    cmp -s "$work/universal-checksum" "$output/SHA256SUMS.txt" || fail 'native package replaced Universal checksum'
+    (cd "$output" && shasum -a 256 -c SHA256SUMS.txt && shasum -a 256 -c SHA256SUMS-arm64.txt) || fail 'both images must verify'
+    package none 0 replacement
+    (cd "$output" && shasum -a 256 -c SHA256SUMS.txt && shasum -a 256 -c SHA256SUMS-arm64.txt) || fail 'replacement lost native checksum'
     case_name=replaced-by-other
     seed_pair
     package "$case_name" 1
@@ -559,7 +570,7 @@ SH
     package none 0
     [[ $(wc -c < "$output/$dmg") -eq "$bytes" ]] || fail 'wrong size at updater limit'
     (cd "$output" && shasum -a 256 -c SHA256SUMS.txt >/dev/null) || fail 'image and checksum do not match'
-    printf 'DMG publication: 20 cases passed (including literal SwiftPM output).\n'
+    printf 'DMG publication: 21 cases passed (including separate native and Universal checksums).\n'
 )
 
 # Build through both slice entry points; old output must not become a new release.

@@ -138,6 +138,7 @@ an explicit reason, not the accuracy of either.
 - Check grouped banners with `swift test -Xswiftc -warnings-as-errors --filter 'BannerMediaTests|BannerExpansionPlacementTests|BannerMessageListViewTests|BannerSummaryTests|BannerCardInputTests|AppSessionCoordinatorTests|IntegrationWiringTests'`.
 
 ## 4. Runtime Verification & Gotchas
+- Universal packages use `SHA256SUMS.txt`. With `DMG_UNIVERSAL=0`, verify the native image against `SHA256SUMS-arm64.txt` or `SHA256SUMS-x86_64.txt` in the same output directory.
 
 Run `./test-lifecycle.sh` on macOS to test installation and removal in an isolated home with simulated launchd and process control.
 Keep the lock file across removals: unlinking a locked inode would let another process acquire a different lock at the same path.

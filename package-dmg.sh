@@ -327,7 +327,11 @@ mkdir -p -- "$OUTPUT_DIR"
 OUTPUT_DIR="$(physical_dir "$OUTPUT_DIR")"
 OUTPUT_DIR="${OUTPUT_DIR%.}"
 DMG_FILENAME="DoorayBoard-${VERSION}-${ARCH_TAG}.dmg"
+# The updater and release workflow reserve SHA256SUMS.txt for the Universal image.
 CHECKSUM_FILENAME=SHA256SUMS.txt
+if [[ "$ARCH_TAG" != universal ]]; then
+    CHECKSUM_FILENAME="SHA256SUMS-$ARCH_TAG.txt"
+fi
 PUBLISH_DIR="$(mktemp -d "$OUTPUT_DIR/.dooray-board-package.XXXXXX")"
 STAGED_DMG="$PUBLISH_DIR/$DMG_FILENAME"
 
