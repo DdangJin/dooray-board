@@ -296,6 +296,66 @@ struct Wave5CoreReliabilityAndFeaturesTests {
         })
     }
 
+    enum PausedWebhookAttachmentChange: CaseIterable {
+        case title, text, link, color, extraCount, extraSearchableText, none
+    }
+
+    @Test("Paused webhook catch-up folds only matching enriched alerts", arguments: PausedWebhookAttachmentChange.allCases)
+    func pausedWebhookAttachmentCoalescing(change: PausedWebhookAttachmentChange) throws {
+        let h = makeTestEngine(initialSettings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, filterMode: .priorityAll, mentionKeywords: ["@oncall"], isPaused: true
+        ))
+        let now = h.clock.now()
+        let alerts = (0..<2).map { index in
+            NotificationClassifier.makeNotification(
+                recId: Int64(101 + index), title: "Grafana Alerts", subtitle: nil,
+                body: "Grafana: [FIRING:1] High CPU Usage",
+                deliveredDate: now.addingTimeInterval(TimeInterval(index * 10)), isTest: false,
+                channelId: "802", attachment: nil, rule: MentionRule()
+            )
+        }
+        let effects = h.engine.showBatch(alerts, bypassFilter: false)
+        let requested = effects.compactMap { effect -> UUID? in
+            if case .requestAttachmentEnrichment(let alert, "802") = effect { return alert.id }
+            return nil
+        }
+        try #require(Set(requested) == Set(alerts.map(\.id)))
+        try #require(h.engine.snapshot.pausedArrivalCount == 2)
+        try #require(h.engine.snapshot.cards.isEmpty)
+
+        let original = NotificationAttachment(
+            title: "CPU alert", text: "Utilization above threshold",
+            titleLink: "https://example.com/alerts/1", colorHex: "#CC0000",
+            extraCount: 1, extraSearchableText: "Region A\nZone 1"
+        )
+        let revised = NotificationAttachment(
+            title: change == .title ? "Capacity alert" : original.title,
+            text: change == .text ? "Utilization returned to normal" : original.text,
+            titleLink: change == .link ? "https://example.com/alerts/2" : original.titleLink,
+            colorHex: change == .color ? "#00AA00" : original.colorHex,
+            extraCount: change == .extraCount ? 2 : original.extraCount,
+            extraSearchableText: change == .extraSearchableText ? "Region B\nZone 2" : original.extraSearchableText
+        )
+        for (alert, attachment) in zip(alerts, [original, revised]) {
+            try #require(h.engine.applyAttachment(notificationId: alert.id, channelId: "802", attachment: attachment).applied)
+        }
+
+        h.settings.update { $0.isPaused = false }
+        _ = h.engine.openPausedArrivals()
+        let rows = try #require(h.engine.snapshot.cards.first?.messages)
+        #expect(h.engine.snapshot.pausedArrivalCount == 0)
+        if change == .none {
+            #expect(rows.map(\.repeatCount) == [2])
+            #expect(rows.map(\.attachment) == [original])
+            _ = h.engine.showBatch([alerts[1]], bypassFilter: false)
+            #expect(h.engine.snapshot.cards.first?.messages.map(\.repeatCount) == [2])
+        } else {
+            #expect(rows.map(\.repeatCount) == [1, 1])
+            #expect(rows.map(\.id) == [alerts[1].id, alerts[0].id])
+            #expect(rows.map(\.attachment) == [revised, original])
+        }
+    }
+
     @Test("Paused catch-up digest counts mentions added by late attachment enrichment")
     func pausedCatchUpDigestReflectsLateAttachmentMention() throws {
         let h = makeTestEngine(initialSettings: SettingsSnapshot(

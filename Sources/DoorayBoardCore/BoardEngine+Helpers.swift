@@ -942,11 +942,9 @@ extension BoardEngine {
               abs(incoming.deliveredDate.timeIntervalSince(existing.deliveredDate)) <= 300.0,
               (existing.sender ?? "") == (incoming.sender ?? ""),
               existing.cleanBody == incoming.cleanBody,
-              (existing.attachment?.title ?? "") == (incoming.attachment?.title ?? ""),
-              (existing.attachment?.text ?? "") == (incoming.attachment?.text ?? ""),
-              existing.attachment?.titleLink == incoming.attachment?.titleLink,
               existing.channelSeq == nil, incoming.channelSeq == nil,
-              existing.mediaKind == nil, incoming.mediaKind == nil else {
+              existing.mediaKind == nil, incoming.mediaKind == nil,
+              existing.attachment == incoming.attachment else {
             return false
         }
         // Avoid merging unenriched placeholder webhooks (empty/bot-name-only body) before WAPI attachment fetch completes.
