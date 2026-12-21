@@ -529,7 +529,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 }
             }
             let isWAPIParsedThread = (item.recId == 0 && item.isThread && item.mediaKind == nil)
-            if !wasCoalesced, !isWAPIParsedThread, NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
+            if (!wasCoalesced || origin == .delivery), !isWAPIParsedThread,
+               NotificationClassifier.shouldEnrich(item), let chId = item.channelId {
                 enrichmentRequests.append((item, chId))
             }
         }

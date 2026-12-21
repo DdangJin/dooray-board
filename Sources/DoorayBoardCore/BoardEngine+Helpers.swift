@@ -223,6 +223,42 @@ extension BoardEngine {
         }
     }
 
+    struct FoldedReceiptSplit {
+        let previous: UUID
+        let receipt: UUID
+        let remainder: UUID?
+    }
+
+    func isolateFoldedReceiptLocked(
+        in messages: inout [DoorayNotification], at index: Int, id: UUID
+    ) -> FoldedReceiptSplit? {
+        var remainder = messages[index]
+        let previous = remainder.id
+        guard let receipt = remainder.separateReceipt(id: id) else { return nil }
+        messages[index] = receipt
+        let hasOtherReceipts = !remainder.foldedReceipts.isEmpty
+        if hasOtherReceipts { messages.insert(remainder, at: index + 1) }
+        return FoldedReceiptSplit(previous: previous, receipt: receipt.id, remainder: hasOtherReceipts ? remainder.id : nil)
+    }
+
+    func inheritBannerAdmissionLocked(_ split: FoldedReceiptSplit) {
+        guard let order = bannerAdmissionOrder[split.previous] else { return }
+        bannerAdmissionOrder[split.receipt] = order
+        if let remainder = split.remainder { bannerAdmissionOrder[remainder] = order }
+    }
+
+    func presentSplitBannerLocked(_ split: FoldedReceiptSplit, to effects: inout [BoardEffect]) {
+        if let receipt = bannerNotifications.firstIndex(where: { $0.id == split.receipt }),
+           let remainder = bannerNotifications.firstIndex(where: { $0.id == split.remainder }),
+           receipt < remainder, bannerNotifications[receipt].deliveredDate > bannerNotifications[remainder].deliveredDate {
+            bannerNotifications.swapAt(receipt, remainder)
+        }
+        guard !_snapshot.isScreenLocked, !_snapshot.isBannerStackHidden else { return }
+        let replacements = bannerNotifications.filter { $0.id == split.receipt || $0.id == split.remainder }
+        let oldDismissal = effects.firstIndex(of: .dismissBanner(split.previous)) ?? effects.endIndex
+        effects.insert(.replaceBannerReceiptRow(split.previous, with: replacements), at: oldDismissal)
+    }
+
     // A second source is not a new arrival; only a newly available slot can wake a due snooze.
     public func correlateReply(_ reply: DoorayNotification, with notificationID: UUID) -> [BoardEffect] {
         lock.lock()
@@ -293,21 +329,31 @@ extension BoardEngine {
             }
             return merged
         }
+        let resolvesReceipt = matchedID != nil || (item.recId == 0 && item.isThread)
         func match(in messages: [DoorayNotification]) -> Int? {
-            if let identity { return messages.firstIndex { $0.id == identity } }
+            if let identity { return messages.firstIndex { $0.containsReceipt(id: identity) } }
             return item.matchingDeliveryIndex(in: messages, batch: batch)
         }
-        func merge(_ messages: inout [DoorayNotification]) -> (index: Int, changed: Bool, previousRoom: String?)? {
+        func merge(_ messages: inout [DoorayNotification]) -> (
+            index: Int, changed: Bool, previousRoom: String?, split: FoldedReceiptSplit?
+        )? {
             guard let index = match(in: messages) else { return nil }
             matched = true
             let previousRoom = room(of: messages[index])
+            let split: FoldedReceiptSplit?
+            if resolvesReceipt, let identity {
+                split = isolateFoldedReceiptLocked(in: &messages, at: index, id: identity)
+            } else {
+                guard messages[index].foldedReceipts.isEmpty else { return (index, false, previousRoom, nil) }
+                split = nil
+            }
             let merged = mergeMessage(messages[index])
             if logger != nil, mergedForLog == nil || (mergedForLog?.channelSeq == nil && merged.channelSeq != nil) {
                 mergedForLog = merged
             }
-            guard merged != messages[index] else { return (index, false, previousRoom) }
+            let changed = split != nil || merged != messages[index]
             messages[index] = merged
-            return (index, true, previousRoom)
+            return (index, changed, previousRoom, split)
         }
         func mutedChannel(_ message: DoorayNotification) -> Bool {
             settings.isChannelMuted(message, at: now)
@@ -322,22 +368,33 @@ extension BoardEngine {
         if let recentIndex, let recent {
             _snapshot.recentNotifications[recentIndex] = mergeMessage(recent)
         }
-        for index in _snapshot.dismissedHistory.indices {
-            if merge(&_snapshot.dismissedHistory[index].retainedMessages)?.changed == true {
-                boundCardRetentionLocked(&_snapshot.dismissedHistory[index])
+        func mergeStoredCard(_ card: inout ChannelCard) {
+            guard let result = merge(&card.retainedMessages), result.changed else { return }
+            if result.split != nil {
+                sortAndCapMessagesLocked(in: &card)
+                clearCardSummary(&card)
+            } else {
+                boundCardRetentionLocked(&card)
             }
         }
+        for index in _snapshot.dismissedHistory.indices {
+            mergeStoredCard(&_snapshot.dismissedHistory[index])
+        }
         for index in mutedCardRestoreBuffer.indices {
-            if merge(&mutedCardRestoreBuffer[index].card.retainedMessages)?.changed == true {
-                boundCardRetentionLocked(&mutedCardRestoreBuffer[index].card)
-            }
+            mergeStoredCard(&mutedCardRestoreBuffer[index].card)
         }
 
         let bannerCountBeforeMerge = bannerNotifications.count
         var bannerRoomChanged = false
         var countChanged = false
         var updatedBannerID: UUID?
-        if let (index, changed, previousRoom) = merge(&bannerNotifications), changed {
+        var splitBanner: FoldedReceiptSplit?
+        if let (index, changed, previousRoom, split) = merge(&bannerNotifications), changed {
+            splitBanner = split
+            if let split {
+                inheritBannerAdmissionLocked(split)
+                countChanged = true
+            }
             let message = bannerNotifications[index]
             if !resolvedReadIDs.contains(message.id) {
                 if excluded(message, category: "toast") {
@@ -356,29 +413,28 @@ extension BoardEngine {
             if matchedID == nil, queued.id == item.id,
                !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) {
                 pausedArrivals.remove(at: index)
-            } else if let (_, changed, _) = merge(&pausedArrivals), changed,
+            } else if let (_, changed, _, _) = merge(&pausedArrivals), changed,
                       !resolvedReadIDs.contains(queued.id), excluded(pausedArrivals[index], category: "app") {
                 pausedArrivals.remove(at: index)
             }
             updatePausedCatchUpSnapshotLocked()
         }
         func wasFolded(in card: ChannelCard) -> Bool {
-            card.retainedMessages.contains { message in
-                let id = identity ?? item.id
-                return message.id != id && (identity == nil
-                    ? message.representsFoldedDelivery(item)
-                    : message.foldedReceipts.contains { $0.id == id })
-            }
+            !resolvesReceipt && identity == nil && card.retainedMessages.contains { $0.representsFoldedDelivery(item) }
         }
 
         var snoozeRemoved = false
         for index in _snapshot.snoozedCards.indices.reversed() {
             if wasFolded(in: _snapshot.snoozedCards[index].card) { matched = true; continue }
-            guard let (messageIndex, changed, previousRoom) = merge(&_snapshot.snoozedCards[index].card.retainedMessages),
+            guard let (messageIndex, changed, previousRoom, split) = merge(&_snapshot.snoozedCards[index].card.retainedMessages),
                   changed else { continue }
             let card = _snapshot.snoozedCards[index].card
             let message = card.retainedMessages[messageIndex]
-            guard !resolvedReadIDs.contains(message.id) else { continue }
+            if resolvedReadIDs.contains(message.id) {
+                // The read pass removes the resolved row before applying retention limits.
+                if split != nil { _snapshot.snoozedCards[index].card.retainedMessages.sort { $0.precedesOnCard($1) } }
+                continue
+            }
             if excluded(message, pinned: card.isPinned, category: "board") {
                 _snapshot.snoozedCards[index].card.retainedMessages.remove(at: messageIndex)
                 if _snapshot.snoozedCards[index].card.retainedMessages.isEmpty {
@@ -390,7 +446,11 @@ extension BoardEngine {
                 queueCorrectedAttachment(message, previousRoom: previousRoom)
             }
             clearCardSummary(&_snapshot.snoozedCards[index].card)
-            boundCardRetentionLocked(&_snapshot.snoozedCards[index].card)
+            if split != nil {
+                sortAndCapMessagesLocked(in: &_snapshot.snoozedCards[index].card)
+            } else {
+                boundCardRetentionLocked(&_snapshot.snoozedCards[index].card)
+            }
             _ = repartitionSnoozedCardLocked(at: index, settings: settings)
         }
         if snoozeRemoved {
@@ -405,7 +465,7 @@ extension BoardEngine {
                 matched = true
                 continue
             }
-            guard let (messageIndex, changed, previousRoom) = merge(&_snapshot.cards[index].retainedMessages),
+            guard let (messageIndex, changed, previousRoom, split) = merge(&_snapshot.cards[index].retainedMessages),
                   changed else { continue }
             let message = _snapshot.cards[index].retainedMessages[messageIndex]
             let previous = before.retainedMessages[messageIndex]
@@ -413,6 +473,7 @@ extension BoardEngine {
             if resolvedReadIDs.contains(message.id) {
                 cancelInFlightSummaryIfNeededLocked(for: before, to: &effects)
                 _snapshot.cards[index].isSummarizing = false
+                if split != nil { _snapshot.cards[index].retainedMessages.sort { $0.precedesOnCard($1) } }
                 continue
             }
             if excluded(message, pinned: before.isPinned, category: "board") {
@@ -434,11 +495,12 @@ extension BoardEngine {
                     _snapshot.cards[index].summaryText = nil
                     _snapshot.cards[index].summaryActionTag = nil
                     _snapshot.cards[index].isSummarizing = false
+                    if split != nil { sortAndCapMessagesLocked(in: &_snapshot.cards[index]) }
                 }
                 countChanged = true
             } else {
                 queueCorrectedAttachment(message, previousRoom: previousRoom)
-                if previous.channelSeq != message.channelSeq || previous.channelId != message.channelId {
+                if split != nil || previous.channelSeq != message.channelSeq || previous.channelId != message.channelId {
                     sortAndCapMessagesLocked(in: &_snapshot.cards[index])
                 } else {
                     boundCardRetentionLocked(&_snapshot.cards[index])
@@ -451,7 +513,9 @@ extension BoardEngine {
         if !resolvedReadIDs.isEmpty { effects += retireResolvedThreadReadsLocked(resolvedReadIDs) }
         if countChanged {
             enforceBannerCapacityLocked(to: &effects)
-            if let updatedBannerID, !_snapshot.isScreenLocked, !_snapshot.isBannerStackHidden,
+            if let splitBanner {
+                presentSplitBannerLocked(splitBanner, to: &effects)
+            } else if let updatedBannerID, !_snapshot.isScreenLocked, !_snapshot.isBannerStackHidden,
                let message = bannerNotifications.first(where: { $0.id == updatedBannerID }) {
                 effects.append(.updateBanner(message))
             }
@@ -953,6 +1017,23 @@ extension BoardEngine {
         card.boundHiddenPayload(rowLimit: maxRetainedMessagesPerCard, textByteLimit: maxHiddenTextBytesPerCard)
     }
 
+    func regroupEnrichedBotReceiptLocked(in card: inout ChannelCard, at index: Int) -> Bool {
+        let incoming = card.retainedMessages[index]
+        guard incoming.priority == .bot, incoming.channelSeq == nil, incoming.channelLogId == nil, incoming.mediaKind == nil,
+              let match = card.retainedMessages.indices.first(where: { other in
+                  guard other != index else { return false }
+                  let existing = card.retainedMessages[other]
+                  return existing.isSameBannerConversation(as: incoming)
+                      && isCoalescableBotRepeat(existing: existing, incoming: incoming)
+              }) else { return false }
+        let keep = card.retainedMessages[match].deliveredDate <= incoming.deliveredDate ? match : index
+        let remove = keep == match ? index : match
+        let repeated = card.retainedMessages[remove]
+        card.retainedMessages[keep].foldBotRepeat(repeated, receiptLimit: maxReceiptsPerCardRow)
+        card.retainedMessages.remove(at: remove)
+        return true
+    }
+
     private func isCoalescableBotRepeat(existing: DoorayNotification, incoming: DoorayNotification) -> Bool {
         guard existing.isTest == incoming.isTest,
               existing.priority == .bot,
@@ -961,6 +1042,7 @@ extension BoardEngine {
               (existing.sender ?? "") == (incoming.sender ?? ""),
               existing.cleanBody == incoming.cleanBody,
               existing.channelSeq == nil, incoming.channelSeq == nil,
+              existing.channelLogId == nil, incoming.channelLogId == nil,
               existing.mediaKind == nil, incoming.mediaKind == nil,
               existing.attachment == incoming.attachment else {
             return false

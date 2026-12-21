@@ -4169,6 +4169,181 @@ struct BoardEngineTests {
         #expect(visible.map(\.recId).sorted() == [400, 401])
     }
 
+    @Test(arguments: ["board", "snoozed", "banner"])
+    func foldedWebhookReceiptsKeepTheirOwnLateAttachments(surface: String) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, enableOnDeviceSummary: true))
+        let engine = h.engine
+        let first = makeNotif(recId: 400, title: "Builds", body: "GitHub Bot: Build completed.",
+                              deliveredDate: h.clock.now(), channelId: "400")
+        let second = makeNotif(recId: 401, title: first.title, body: first.body,
+                               deliveredDate: first.deliveredDate.addingTimeInterval(30), channelId: first.channelId)
+        try #require(first.priority == .bot && second.priority == .bot)
+        try #require(NotificationClassifier.shouldEnrich(first) && NotificationClassifier.shouldEnrich(second))
+        let initialEffects = engine.show(first) + engine.show(second)
+        let requests = initialEffects.compactMap { effect -> UUID? in
+            guard case let .requestAttachmentEnrichment(item, channelId) = effect, channelId == "400" else { return nil }
+            return item.id
+        }
+        #expect(requests == [first.id, second.id])
+        let card = try #require(engine.snapshot.cards.first)
+        try #require(card.messages.map(\.repeatCount) == [2])
+        if surface != "board" {
+            engine.snoozeCard(cardId: card.id, duration: 60)
+            if surface == "banner" {
+                let id = try #require(engine.snapshot.snoozedCards.first?.id)
+                engine.setDisplayMode(.banner)
+                try #require(presented(engine.wakeSnoozedCard(cardId: id)) == [first.id])
+            }
+        }
+
+        let firstAttachment = NotificationAttachment(title: "Build 400", text: "Passed", titleLink: nil, colorHex: nil)
+        let secondAttachment = NotificationAttachment(title: "Build 401", text: "Failed", titleLink: nil, colorHex: nil)
+        let updated = engine.applyAttachment(notificationId: second.id, channelId: second.channelId, attachment: secondAttachment)
+        #expect(updated.applied)
+        if surface == "banner" {
+            #expect(presented(updated.effects).isEmpty)
+            #expect(updated.effects.contains(.replaceBannerReceiptRow(first.id, with: engine.bannerNotifications)))
+            #expect(engine.bannerNotifications.map(\.id) == [first.id, second.id])
+        }
+        #expect(engine.applyAttachment(notificationId: first.id, channelId: first.channelId, attachment: firstAttachment).applied)
+
+        func messages() -> [DoorayNotification] {
+            switch surface {
+            case "snoozed": engine.snapshot.snoozedCards.flatMap(\.card.messages)
+            case "banner": engine.bannerNotifications
+            default: engine.snapshot.cards.flatMap(\.messages)
+            }
+        }
+        #expect(messages().count == 2)
+        #expect(messages().first(where: { $0.id == first.id })?.attachment == firstAttachment)
+        #expect(messages().first(where: { $0.id == second.id })?.attachment == secondAttachment)
+
+        engine.markChannelRead(channelId: "400", knownTitles: [], before: first.deliveredDate)
+        #expect(messages().map(\.id) == [second.id])
+        #expect(messages().first?.attachment == secondAttachment)
+    }
+
+    @Test(arguments: ["board", "snoozed", "banner"], ["correlated later", "server first", "read first"])
+    func lateThreadSequenceRetiresOnlyItsFoldedReceipt(surface: String, order: String) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, enableOnDeviceSummary: true))
+        let engine = h.engine
+        let thread = ThreadIdentity(channelId: "400", parentRoom: "Builds", topic: "Deploy")
+        let first = makeNotif(recId: 400, title: "Builds | Deploy", body: "GitHub Bot: Build completed.",
+                              deliveredDate: h.clock.now(), channelId: thread.channelId)
+        let second = makeNotif(recId: 401, title: first.title, body: first.body,
+                               deliveredDate: first.deliveredDate.addingTimeInterval(30), channelId: thread.channelId)
+        let reply = NotificationClassifier.makeNotification(
+            recId: 0, title: second.title, subtitle: nil, body: second.cleanBody,
+            deliveredDate: second.deliveredDate, isTest: false, channelId: thread.channelId,
+            rule: MentionRule(), explicitSender: second.sender, inferSenderFromBody: false, thread: thread,
+            channelLogId: "501", channelSeq: 5
+        )
+        try #require(first.priority == .bot && second.priority == .bot)
+        try #require(reply.deliverySelection(in: [first, second], batch: [reply], within: 5, diagnose: false).index == 1)
+        if order == "server first" { engine.show(reply) }
+        engine.showBatch([first, second], bypassFilter: false)
+        let card = try #require(engine.snapshot.cards.first)
+        try #require(card.messages.reduce(0) { $0 + $1.repeatCount } == 2)
+        if order != "server first" { try #require(card.messages.map(\.repeatCount) == [2]) }
+        if surface != "board" {
+            engine.snoozeCard(cardId: card.id, duration: 60)
+            if surface == "banner" {
+                let id = try #require(engine.snapshot.snoozedCards.first?.id)
+                engine.setDisplayMode(.banner)
+                engine.wakeSnoozedCard(cardId: id)
+            }
+        }
+        if order == "read first" { engine.markThreadRead(channelId: thread.channelId, through: 5) }
+        if order != "server first" { _ = engine.correlateReply(reply, with: second.id) }
+        if order != "read first" { engine.markThreadRead(channelId: thread.channelId, through: 5) }
+
+        let remaining: [DoorayNotification]
+        switch surface {
+        case "snoozed": remaining = engine.snapshot.snoozedCards.flatMap(\.card.messages)
+        case "banner": remaining = engine.bannerNotifications
+        default: remaining = engine.snapshot.cards.flatMap(\.messages)
+        }
+        #expect(remaining.map(\.id) == [first.id])
+        #expect(remaining.map(\.repeatCount) == [1])
+        #expect(remaining.map(\.deliveredDate) == [first.deliveredDate])
+        #expect(engine.snapshot.dailyHandledCount == 1)
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func summariesFollowResolvedBotReceipts(snoozed: Bool, sameAttachment: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, enableOnDeviceSummary: true))
+        let engine = h.engine
+        let body = "GitHub Bot: Build completed. " + String(repeating: "Review the generated report. ", count: 5)
+        let first = makeNotif(recId: 400, title: "Builds", body: body, deliveredDate: h.clock.now(), channelId: "400")
+        let second = makeNotif(recId: 401, title: first.title, body: first.body,
+                               deliveredDate: first.deliveredDate.addingTimeInterval(30), channelId: first.channelId)
+        let effects = engine.showBatch([first, second], bypassFilter: false)
+        let request = try #require(effects.compactMap { effect -> (ChannelCard, String)? in
+            if case let .requestCardSummary(card, fingerprint) = effect { return (card, fingerprint) }
+            return nil
+        }.first)
+        let (card, fingerprint) = request
+        try #require(card.messages.map(\.repeatCount) == [2])
+        if snoozed { engine.snoozeCard(cardId: card.id, duration: 60) }
+
+        let firstAttachment = NotificationAttachment(title: "Server report", text: "Passed", titleLink: nil, colorHex: nil)
+        let secondAttachment = sameAttachment ? firstAttachment
+            : NotificationAttachment(title: "Server report", text: "Failed", titleLink: nil, colorHex: nil)
+        // Complete the anchor first to cover reidentifying the remainder.
+        let firstResult = engine.applyAttachment(notificationId: first.id, channelId: first.channelId, attachment: firstAttachment)
+        #expect(firstResult.applied)
+        if !snoozed { #expect(firstResult.effects.contains(.cancelCardSummary(cardId: card.id))) }
+        let secondResult = engine.applyAttachment(notificationId: second.id, channelId: second.channelId, attachment: secondAttachment)
+        #expect(secondResult.applied)
+        let finalEffects: [BoardEffect]
+        if snoozed {
+            let entry = try #require(engine.snapshot.snoozedCards.first)
+            #expect(entry.wakeAt == h.clock.now().addingTimeInterval(60))
+            finalEffects = engine.wakeSnoozedCard(cardId: entry.id)
+        } else {
+            finalEffects = secondResult.effects
+        }
+        let revised = try #require(finalEffects.compactMap { effect -> ChannelCard? in
+            if case let .requestCardSummary(card, key) = effect, key != fingerprint { return card }
+            return nil
+        }.first)
+        #expect(revised.messages.map(\.repeatCount) == (sameAttachment ? [2] : [1, 1]))
+        #expect(revised.messages.map(\.attachment?.text) == (sameAttachment ? ["Passed"] : ["Failed", "Passed"]))
+        engine.applyCardSummary(cardId: card.id, fingerprint: fingerprint, summary: "Old report")
+        #expect(engine.snapshot.cards.first?.summaryText == nil)
+    }
+
+    @Test func lateWebhookAttachmentUpdatesOnlyABoundedRetainedReceipt() throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let now = h.clock.now()
+        let burst = (0...256).map { index in
+            makeNotif(recId: Int64(index + 1), title: "Builds", body: "GitHub Bot: Build completed.",
+                      deliveredDate: now.addingTimeInterval(Double(index)), channelId: "400")
+        }
+        engine.showBatch(burst, bypassFilter: false)
+        engine.showBatch((1...10).map { index in
+            makeNotif(recId: Int64(index + 300), title: "Builds", body: "Alex: Deployment step \(index)",
+                      deliveredDate: now.addingTimeInterval(Double(index + 270)), channelId: "400")
+        }, bypassFilter: false)
+        let before = try #require(engine.snapshot.cards.first)
+        try #require(before.retainedMessages.last?.repeatCount == 256 && before.overflowMessageCount == 3)
+        let dropped = burst[0]
+        let kept = burst[1]
+        try #require(engine.snapshot.recentNotifications.allSatisfy { $0.id != kept.id })
+        let attachment = NotificationAttachment(title: "Server report", text: "Failed", titleLink: nil, colorHex: nil)
+        #expect(!engine.applyAttachment(notificationId: dropped.id, channelId: "400", attachment: attachment).applied)
+        #expect(engine.applyAttachment(notificationId: kept.id, channelId: "400", attachment: attachment).applied)
+        let updated = try #require(engine.snapshot.cards.first)
+        #expect(updated.overflowMessageCount == 4)
+        #expect(updated.retainedMessages.last?.id == kept.id)
+        #expect(updated.retainedMessages.last?.attachment == attachment)
+        #expect(updated.retainedMessages.dropLast().last?.repeatCount == 255)
+        engine.markChannelRead(channelId: "400", knownTitles: [], before: kept.deliveredDate)
+        #expect(engine.snapshot.cards.first?.retainedMessages.last?.repeatCount == 255)
+        #expect(engine.snapshot.dailyHandledCount == 1)
+    }
+
     @Test(arguments: [true, false])
     func globalReadCutoffKeepsOnlyNewerBotReceipt(folded: Bool) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))

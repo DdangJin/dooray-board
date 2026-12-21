@@ -223,7 +223,7 @@ public enum RoomMuteTarget: Hashable, Sendable {
 }
 
 public struct DoorayNotification: Equatable, Sendable, Identifiable {
-    public let id: UUID
+    public private(set) var id: UUID
     public private(set) var recId: Int64
     // SQLite row IDs only identify a delivery within a single database registration.
     package var osDatabaseEpoch: UUID?
@@ -383,6 +383,29 @@ extension DoorayNotification {
         }
         attachment = attachment ?? incoming.attachment
         thread = incoming.thread ?? thread
+    }
+
+    // A repeat row shares presentation, not attachment or server identity.
+    // Materialize only the affected receipt when more specific evidence arrives.
+    mutating func separateReceipt(id: UUID) -> Self? {
+        guard let index = foldedReceipts.firstIndex(where: { $0.id == id }) else { return nil }
+        let receipt = foldedReceipts.remove(at: index)
+        var separate = self
+        separate.useReceiptIdentity(receipt)
+        separate.repeatCount = receipt.count
+        separate.foldedReceipts = []
+        if let first = foldedReceipts.first {
+            if self.id == id { useReceiptIdentity(first) }
+            refreshFoldedDisplay()
+        }
+        return separate
+    }
+
+    private mutating func useReceiptIdentity(_ receipt: NotificationReceipt) {
+        id = receipt.id
+        recId = receipt.recId
+        osDatabaseEpoch = receipt.epoch
+        deliveredDate = receipt.date
     }
 
     func forEachReceipt(_ visit: (NotificationReceipt) -> Void) {
@@ -794,8 +817,8 @@ struct NotificationReceipt: Equatable, Sendable {
     let date: Date
     let count: Int
     let tenantHost: String?
-    private let recId: Int64
-    private let epoch: UUID?
+    fileprivate let recId: Int64
+    fileprivate let epoch: UUID?
 
     init(_ message: DoorayNotification) {
         id = message.id

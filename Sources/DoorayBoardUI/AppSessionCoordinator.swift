@@ -371,7 +371,7 @@ public final class AppSessionCoordinator {
                 summarizer?.cancelSummary(forCardId: cardId)
             case .notifyActiveCountChanged, .notifyPromotedToMention:
                 statusNeedsUpdate = true
-            case .renderBoard, .showBanner, .updateBanner, .dismissBanner, .dismissAllBanners:
+            case .renderBoard, .showBanner, .updateBanner, .replaceBannerReceiptRow, .dismissBanner, .dismissAllBanners:
                 didChangeBoardOrBanners = true
             case .executeActivation, .executeBannerActivation, .playHighPrioritySound, .scheduleNextSnoozeWake:
                 break

@@ -254,6 +254,12 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                 bannerDeliveries[idx] = notification
                 needsReconciliation = true
 
+            case .replaceBannerReceiptRow(let id, let replacements):
+                guard !isScreenLocked, !latestSnapshot.isScreenLocked,
+                      let idx = bannerDeliveries.firstIndex(where: { $0.id == id }) else { continue }
+                bannerDeliveries.replaceSubrange(idx...idx, with: replacements)
+                needsReconciliation = true
+
             case .dismissBanner(let id):
                 if let idx = bannerDeliveries.firstIndex(where: { $0.id == id }) {
                     bannerDeliveries.remove(at: idx)
@@ -744,6 +750,12 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         var matches = Array<BannerPanel?>(repeating: nil, count: groups.count)
         var available = old
 
+        func containsDelivery(_ panel: BannerPanel, from group: [DoorayNotification]) -> Bool {
+            group.contains { item in
+                panel.groupedNotifications.contains { $0.id == item.id || $0.containsReceipt(id: item.id) }
+            }
+        }
+
         // Keep the existing controls, scroll position and timer with the conversation
         // the panel represented, even when a late identity change splits or merges it.
         for index in groups.indices {
@@ -757,9 +769,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                 group.contains { $0.id == panel.notification.id }
             }) {
                 matches[index] = available.remove(at: match)
-            } else if let match = available.firstIndex(where: { panel in
-                group.contains { panel.containsNotification(id: $0.id) }
-            }) {
+            } else if let match = available.firstIndex(where: { containsDelivery($0, from: group) }) {
                 matches[index] = available.remove(at: match)
             }
         }
@@ -771,7 +781,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             let panel = makeBannerPanel(group[0], settings: settings)
             panel.awaitingPresentation = true
             panel.setDisplaySleeping(isDisplaySleeping)
-            if let source = old.first(where: { panel in group.contains { panel.containsNotification(id: $0.id) } }) {
+            if let source = old.first(where: { containsDelivery($0, from: group) }) {
                 panel.inheritDismissLifetime(from: source)
             }
             matches[index] = panel
