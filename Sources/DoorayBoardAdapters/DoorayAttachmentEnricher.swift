@@ -140,10 +140,14 @@ public struct DoorayThreadChannelSummary: Equatable, Sendable {
 public struct DoorayThreadChannelsSnapshot: Equatable, Sendable {
     public let threads: [DoorayThreadChannelSummary]
     public let failedChannelIds: Set<String>
+    public let nonThreadChannelIds: Set<String>
 
-    public init(threads: [DoorayThreadChannelSummary], failedChannelIds: Set<String> = []) {
+    public init(
+        threads: [DoorayThreadChannelSummary], failedChannelIds: Set<String> = [], nonThreadChannelIds: Set<String> = []
+    ) {
         self.threads = threads
         self.failedChannelIds = failedChannelIds
+        self.nonThreadChannelIds = nonThreadChannelIds
     }
 }
 
@@ -316,7 +320,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private final class ThreadDetailBatch {
         var remaining: Int
         var summaries: [DoorayThreadChannelSummary] = []
-        var hadSuccessfulLookup = false
+        var nonThreadChannelIds: Set<String> = []
         var failedChannelIds: Set<String>
 
         init(remaining: Int, failedChannelIds: Set<String>) {
@@ -1417,11 +1421,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             let batch = ThreadDetailBatch(remaining: validIds.count, failedChannelIds: invalidIds)
             let collect: (String, ThreadDetail) -> Void = { [weak self] id, result in
                 switch result {
-                case .thread(let summary):
-                    batch.hadSuccessfulLookup = true
-                    batch.summaries.append(summary)
-                case .notThread:
-                    batch.hadSuccessfulLookup = true
+                case .thread(let summary): batch.summaries.append(summary)
+                case .notThread: batch.nonThreadChannelIds.insert(id)
                 case .failed: batch.failedChannelIds.insert(id)
                 }
                 batch.remaining -= 1
@@ -1429,14 +1430,17 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
                 // A failed read must not turn into a successful empty baseline.
                 let snapshot: DoorayThreadChannelsSnapshot?
-                if !batch.hadSuccessfulLookup {
+                if batch.summaries.isEmpty && batch.nonThreadChannelIds.isEmpty {
                     snapshot = nil
                 } else {
                     batch.summaries.sort { lhs, rhs in
                         if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
                         return lhs.channelId > rhs.channelId
                     }
-                    snapshot = DoorayThreadChannelsSnapshot(threads: batch.summaries, failedChannelIds: batch.failedChannelIds)
+                    snapshot = DoorayThreadChannelsSnapshot(
+                        threads: batch.summaries, failedChannelIds: batch.failedChannelIds,
+                        nonThreadChannelIds: batch.nonThreadChannelIds
+                    )
                 }
                 if let self {
                     self.deliverTenantResult(snapshot, fallback: nil, tenant: tenant, completion: completion)

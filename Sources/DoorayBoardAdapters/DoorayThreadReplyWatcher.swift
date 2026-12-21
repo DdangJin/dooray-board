@@ -10,6 +10,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
 
     private struct TrackedFeedThread {
         let channelId: String
+        let incarnation: UInt64
         var parentChannelId: String?
         var parentTitle: String?
         var parentOpponentId: String?
@@ -68,6 +69,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private struct PendingReplyCandidate: Sendable {
         let entry: DoorayChannelLogEntry
         let fromFeed: Bool
+        let incarnation: UInt64
         let followEpoch: UInt64
         var resolvedSender: String?
     }
@@ -131,6 +133,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private var lastFeedPollAt: Date = .distantPast
     private var lastFeedFailureAt: Date = .distantPast
     private var feedThreads: [String: TrackedFeedThread] = [:]
+    private var nextThreadIncarnation: UInt64 = 0
     private var listedThreadIds: Set<String> = []
     private var resumeFeedAfterRequest = false
     private var gapQueue: [String] = []
@@ -571,8 +574,12 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                   }) else { return }
             let hasBody = !notification.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             guard hasBody || notification.channelLogId != nil || notification.channelSeq != nil else { return }
-            if hasBody, self.unreadCheckToken != nil, let pendingAt = self.pendingUnreadObservedAt,
-               notification.deliveredDate >= pendingAt.addingTimeInterval(-1.0) {
+            // Only a delivery in a confirmed thread can cover disconnected thread polling.
+            if hasBody, let pendingAt = self.pendingUnreadObservedAt,
+               notification.deliveredDate >= pendingAt.addingTimeInterval(-1.0),
+               !notification.channelIdInferredFromTitle, let id = notification.channelId,
+               let thread = self.feedThreads[id], thread.isFollowing, self.retryDetails[id] == nil,
+               notification.channelSeq.map({ $0 > thread.lastSeenSeq && !thread.processedAhead.contains($0) }) ?? true {
                 self.osDeliveredDuringUnreadWindow += 1
             }
             var sample = notification
@@ -841,13 +848,31 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 failures.insert(summary.channelId)
             }
         }
-        return .init(threads: threads, failedChannelIds: failures)
+        let nonThreads = snapshot.nonThreadChannelIds.intersection(attempted).subtracting(superseded)
+        return .init(threads: threads, failedChannelIds: failures, nonThreadChannelIds: nonThreads)
+    }
+
+    private func discardNonThreadsLocked(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        for id in ids {
+            feedThreads[id] = nil
+            trackedThreads[id] = nil
+            listedThreadIds.remove(id)
+            pendingDetails.remove(id)
+            expectedSequences[id] = nil
+            socketDiscoveries.remove(id)
+            pendingReads[id] = nil
+        }
+        gapQueue.removeAll { ids.contains($0) }
+        visitedQueue.removeAll { ids.contains($0) }
+        heldReplies.removeAll { ids.contains($0.entry.channelId) }
     }
 
     private func handleThreadChannelsSnapshotLocked(
         _ snapshot: DoorayThreadChannelsSnapshot?, requestedAt: Date, readSyncOnly: Bool, targeted: Bool
     ) {
         let now = clock.now()
+        if let snapshot { discardNonThreadsLocked(snapshot.nonThreadChannelIds) }
         guard let snapshot, !snapshot.threads.isEmpty || snapshot.failedChannelIds.isEmpty else {
             lastFeedFailureAt = now
             scheduleSafetyTimerLocked()
@@ -878,8 +903,10 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             let cutoff = socketDiscovered ? startedAt : firstPostStartDate
             let seed = previous == nil && !readSyncOnly && !socketDiscovered && summary.updatedAt < cutoff
                 && !summary.recentEntries.contains { $0.channelId == id && $0.sentAt >= cutoff }
+            if previous == nil { nextThreadIncarnation &+= 1 }
             var thread = previous ?? TrackedFeedThread(
-                channelId: id, lastSeenSeq: seed ? max(summary.seq, summary.readSeq) : summary.readSeq,
+                channelId: id, incarnation: nextThreadIncarnation,
+                lastSeenSeq: seed ? max(summary.seq, summary.readSeq) : summary.readSeq,
                 lastReadSeq: summary.readSeq, targetSeq: summary.seq,
                 minimumSentAt: seed ? nil : cutoff, startupHistoryCutoff: cutoff, lastActivityAt: now
             )
@@ -1005,7 +1032,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             } else if !thread.processedAhead.insert(entry.seq).inserted {
                 continue
             }
-            candidates.append(PendingReplyCandidate(entry: entry, fromFeed: fromFeed, followEpoch: thread.followEpoch))
+            candidates.append(PendingReplyCandidate(
+                entry: entry, fromFeed: fromFeed, incarnation: thread.incarnation, followEpoch: thread.followEpoch
+            ))
         }
         return candidates
     }
@@ -1037,6 +1066,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 lastPollAt = now
                 trackedThreads[id]?.lastPolledAt = now
             }
+            let incarnation = thread.incarnation
             let followEpoch = thread.followEpoch
             let wasFollowing = thread.isFollowing
             logsFetcher.fetchRecentChannelLogs(channelId: id, limit: logLimit(for: thread), bypassLogCache: true) { [weak self] page in
@@ -1045,7 +1075,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                     guard let self, self.generation == generation, !self.updateTenantLocked() else { return }
                     self.logRequestsInFlight.remove(id)
                     guard self.retryDetails[id] == nil, let current = self.feedThreads[id],
-                          current.followEpoch == followEpoch, current.isFollowing == wasFollowing else {
+                          current.incarnation == incarnation, current.followEpoch == followEpoch,
+                          current.isFollowing == wasFollowing else {
                         self.drainLogQueueLocked()
                         return
                     }
@@ -1146,6 +1177,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         let reason: LogValue?
         if entry.channelId == activeChannel {
             reason = "active"
+        } else if feedThreads[entry.channelId]?.incarnation != candidate.incarnation {
+            reason = "untracked"
         } else if let thread = feedThreads[entry.channelId], entry.seq <= thread.lastReadSeq {
             reason = "read"
         } else if lastAllReadBefore.map({ entry.sentAt <= $0 }) == true {

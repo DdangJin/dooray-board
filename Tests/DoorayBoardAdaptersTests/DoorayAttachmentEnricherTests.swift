@@ -2389,6 +2389,7 @@ struct DoorayAttachmentEnricherTests {
             let ordinaryAndFailed = try #require(await fetch(["21", "24"]))
             #expect(ordinaryAndFailed.threads.isEmpty)
             #expect(ordinaryAndFailed.failedChannelIds == ["24"])
+            #expect(ordinaryAndFailed.nonThreadChannelIds == ["21"])
             #expect(await fetch(["../21"]) == nil)
             let partial = try #require(await fetch(["21", "22", "24", "25"]))
             #expect(partial.threads.map(\.channelId) == ["25"])

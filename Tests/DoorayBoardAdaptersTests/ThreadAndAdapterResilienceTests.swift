@@ -1212,10 +1212,13 @@ struct ThreadAndAdapterResilienceTests {
     private final class ObservedDetailFetcher: ChannelLogsFetching {
         let enricher: DoorayAttachmentEnricher
         let completed: AsyncStream<[String]>.Continuation
+        private let logFixture: (@Sendable (String) -> DoorayChannelLogsPage?)?
 
-        init(enricher: DoorayAttachmentEnricher, completed: AsyncStream<[String]>.Continuation) {
+        init(enricher: DoorayAttachmentEnricher, completed: AsyncStream<[String]>.Continuation,
+             logFixture: (@Sendable (String) -> DoorayChannelLogsPage?)? = nil) {
             self.enricher = enricher
             self.completed = completed
+            self.logFixture = logFixture
         }
 
         func fetchThreadChannels(channelIds: [String], completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void) {
@@ -1229,9 +1232,13 @@ struct ThreadAndAdapterResilienceTests {
             channelId: String, limit: Int, bypassLogCache: Bool,
             completion: @escaping @Sendable (DoorayChannelLogsPage?) -> Void
         ) {
-            enricher.fetchRecentChannelLogs(
-                channelId: channelId, limit: limit, bypassLogCache: bypassLogCache, completion: completion
-            )
+            if let logFixture {
+                completion(logFixture(channelId))
+            } else {
+                enricher.fetchRecentChannelLogs(
+                    channelId: channelId, limit: limit, bypassLogCache: bypassLogCache, completion: completion
+                )
+            }
         }
     }
 
@@ -1354,6 +1361,114 @@ struct ThreadAndAdapterResilienceTests {
                         == (form.matches ? "/messenger/v2/api/channel/9101/file/81" : nil),
                         "Wire sequence \(form.literal)")
             }
+        }
+    }
+
+    @Test("A visited room confirmed ordinary does not produce thread replies",
+          .timeLimit(.minutes(1)), arguments: ["direct", "malformed", "thread"])
+    func visitedRoomDetailSupersedesStaleMembership(detail: String) async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = "visited-detail.example.invalid"
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            Self.makeValidCookiesSQLite(at: cookieDB, host: host)
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let session = Self.makeMockSession()
+            let stage = LockedBox("initial")
+            let requested = LockedArray<String>()
+            StubURLProtocol.register(host: host) { request in
+                let url = request.url!
+                requested.append(url.lastPathComponent)
+                let content: String
+                switch stage.value {
+                case "initial":
+                    content = #"{"type":"thread","channelId":"9101","parentChannelId":"9100","memberId":"42","members":["42"],"seq":1,"readSeq":1}"#
+                case "thread":
+                    content = #"{"type":"thread","channelId":"9101","parentChannelId":"9100","memberId":"42","members":["42"],"seq":2,"readSeq":1}"#
+                case "direct":
+                    content = #"{"type":"direct","channelId":"9101"}"#
+                default:
+                    content = #"{"channelId":"9101"}"#
+                }
+                let data = Data("{\"result\":{\"content\":\(content)}}".utf8)
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, data)
+            }
+            defer { session.invalidateAndCancel(); StubURLProtocol.unregister(host: host) }
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: StubResolver(apiHost: host),
+                session: session, clock: clock, scheduler: scheduler, callbackQueue: nil
+            )
+            let (batches, completed) = AsyncStream<[String]>.makeStream()
+            let logRequests = LockedArray<String>()
+            let emitted = LockedArray<DoorayNotification>()
+            let fetcher = ObservedDetailFetcher(enricher: enricher, completed: completed) { id in
+                logRequests.append(id)
+                return .init(entries: [
+                    .init(id: "m2", channelId: id, seq: 2, type: 0, senderId: "12", senderName: "Sender",
+                          sentAt: clock.now(), text: "New message", isBotMessage: false, attachment: nil)
+                ], hasPrev: false)
+            }
+            let watcher = DoorayThreadReplyWatcher(
+                logsFetcher: fetcher, settingsStore: MemSettings(), memberIdProvider: { nil },
+                activeChannelIdProvider: { nil }, clock: clock, calendar: StubCal(), scheduler: scheduler,
+                callbackQueue: nil, unreadCheckDelay: 1, minPollCooldown: 0, initialLowPowerMode: false
+            )
+            defer { watcher.stop(); completed.finish() }
+            watcher.onNotifications = { emitted.append(contentsOf: $0) }
+            watcher.seedThreadCandidates(["9101"])
+            watcher.start()
+            var batch = batches.makeAsyncIterator()
+            try #require(await batch.next() == ["9101"])
+            watcher.flushForTesting()
+            try #require(watcher.trackedThreadIdsForTesting == ["9101"])
+            try #require(emitted.isEmpty)
+
+            watcher.recordChannelTransition(.init(fromChannelId: "9101", toChannelId: "9200",
+                                                  fromTitle: nil, toKnownTitles: []), activeChannelId: "9200")
+            stage.withLock { $0 = detail }
+            watcher.recordUnreadCountIncreased(activeChannelId: "9200")
+            watcher.flushForTesting()
+            scheduler.advance(by: 1, drain: watcher.flushForTesting)
+            try #require(await batch.next() == ["9101"])
+            watcher.flushForTesting()
+            try #require(requested.elements == ["9101", "9101"])
+
+            #expect(logRequests.elements == (detail == "thread" ? ["9101"] : []))
+            #expect(emitted.elements.compactMap(\.channelSeq) == (detail == "thread" ? [2] : []))
+            #expect(watcher.trackedThreadIdsForTesting == (detail == "direct" ? [] : ["9101"]))
+        }
+    }
+
+    @Test("An unrelated OS delivery does not satisfy disconnected thread polling",
+          arguments: ["none", "unrelated", "title-inferred", "matching"])
+    func unreadDemandNeedsThreadEvidence(osDelivery: String) {
+        let h = WatcherHarness()
+        defer { h.watcher.stop() }
+        h.setFeed(1, read: 1)
+        h.start()
+        h.clock.advance(by: 1)
+        h.setFeed(2, read: 1, entries: [h.entry(2, body: "Thread reply")])
+        h.watcher.recordUnreadCountIncreased(activeChannelId: nil)
+        h.watcher.flushForTesting()
+        if osDelivery != "none" {
+            let matching = osDelivery == "matching"
+            var os = threadWatcherOSNotification(
+                matching || osDelivery == "title-inferred" ? "9101" : "9200",
+                title: osDelivery == "title-inferred" ? "Ordinary room" : "Thread",
+                body: matching || osDelivery == "unrelated" ? "Thread reply" : "Unrelated message", at: h.clock.now()
+            )
+            if matching { os.channelSeq = 2 }
+            os.channelIdInferredFromTitle = osDelivery == "title-inferred"
+            h.watcher.recordOSNotificationDelivered(os)
+            h.watcher.flushForTesting()
+        }
+        h.scheduler.advance(by: 8, drain: h.watcher.flushForTesting)
+        if osDelivery != "matching" {
+            #expect(h.fetcher.feedPollCount() == 2)
+            #expect(h.emitted.elements.compactMap(\.channelSeq) == [2])
+        } else {
+            #expect(h.fetcher.feedPollCount() == 1)
+            #expect(h.emitted.isEmpty)
         }
     }
 
