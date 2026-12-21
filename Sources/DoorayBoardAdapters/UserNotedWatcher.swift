@@ -55,6 +55,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
 
     private enum SQLiteQueryError: Error {
         case code(Int32, String)
+        case cursorChanged
     }
 
     private let dbDirPath: String
@@ -405,13 +406,9 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
     private func checkNow(force: Bool, afterSignatureCapture: () -> Void = {}) {
         refreshKqueueMonitorsAndTimerIfNeededLocked()
         let sig = FileSignature.capture(dbPath: dbPath, walPath: walPath)
-        if !force, let lastSignature, sig == lastSignature {
-            return
-        }
-
         afterSignatureCapture()
 
-        // Pre-check POSIX readability to distinguish TCC denial cleanly without bypassing TCC.
+        // Read access can change without changing the DB or WAL signature.
         if access(dbPath, R_OK) != 0 {
             let err = errno
             lastSignature = nil
@@ -420,6 +417,10 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             } else {
                 setStatus(.error("DB 파일 접근 실패 (errno=\(err))"))
             }
+            return
+        }
+
+        if !force, let lastSignature, sig == lastSignature {
             return
         }
 
@@ -552,7 +553,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
 
         pages: while lastSeenRecId < maxId {
             let page = queryNewNotifications(
-                db: db, appId: resolvedAppId, afterRecId: lastSeenRecId, throughRecId: maxId, scanStartedAt: scanStartedAt
+                db: db, appId: resolvedAppId, after: cursor, throughRecId: maxId, scanStartedAt: scanStartedAt
             )
             switch page {
             case .success(let result):
@@ -596,6 +597,9 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
     private func handleSQLiteError(_ error: SQLiteQueryError) {
         lastSignature = nil
         switch error {
+        case .cursorChanged:
+            // Keep the last delivered checkpoint so the next poll can apply the normal rewind.
+            break
         case .code(let rc, let msg):
             if rc == SQLITE_CANTOPEN || rc == SQLITE_PERM || rc == SQLITE_AUTH {
                 setStatus(.permissionDenied(rc: rc))
@@ -731,13 +735,15 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
     private func queryNewNotifications(
         db: OpaquePointer,
         appId: Int64,
-        afterRecId: Int64,
+        after cursor: RecordCursor?,
         throughRecId: Int64,
         scanStartedAt: TimeInterval
     ) -> Result<NotificationPage, SQLiteQueryError> {
-        let sql = "SELECT rec_id, delivered_date, data FROM record WHERE app_id = ? AND rec_id > ? AND rec_id <= ? ORDER BY rec_id ASC LIMIT 20"
+        // Validate the preceding checkpoint in the same SQLite snapshot as the next 20 rows.
+        let sql = "SELECT rec_id, delivered_date, data FROM record WHERE app_id = ? AND rec_id >= ? AND rec_id <= ? ORDER BY rec_id ASC LIMIT ?"
         return queryNotifications(
-            db: db, sql: sql, bindings: (appId, afterRecId, throughRecId), scanStartedAt: scanStartedAt, rewind: rewind
+            db: db, sql: sql, bindings: (appId, cursor?.recId ?? 1, throughRecId),
+            scanStartedAt: scanStartedAt, expectedCursor: cursor, rewind: rewind
         )
     }
 
@@ -749,6 +755,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         bindings: (Int64, Int64, Int64),
         scanStartedAt: TimeInterval,
         seedLimit: Int? = nil,
+        expectedCursor: RecordCursor? = nil,
         rewind: Rewind? = nil
     ) -> Result<NotificationPage, SQLiteQueryError> {
         var stmt: OpaquePointer?
@@ -763,6 +770,24 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         sqlite3_bind_int64(stmt, 3, bindings.2)
         if seedLimit != nil {
             sqlite3_bind_double(stmt, 4, scanStartedAt)
+        } else {
+            sqlite3_bind_int(stmt, 4, expectedCursor == nil ? 20 : 21)
+        }
+
+        if let expectedCursor {
+            let stepRC = sqlite3_step(stmt)
+            switch stepRC {
+            case SQLITE_ROW:
+                let recId = sqlite3_column_int64(stmt, 0)
+                let deliveredSec = sqlite3_column_double(stmt, 1)
+                guard recId == expectedCursor.recId,
+                      RecordCursor(stmt: stmt, recId: recId, deliveredSec: deliveredSec) == expectedCursor
+                else { return .failure(.cursorChanged) }
+            case SQLITE_DONE:
+                return .failure(.cursorChanged)
+            default:
+                return .failure(.code(stepRC, String(cString: sqlite3_errmsg(db))))
+            }
         }
 
         currentBatchMentionRule = usesCustomFactory ? nil : (settingsStore?.load().mentionRule ?? MentionRule())

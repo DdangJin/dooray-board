@@ -546,6 +546,60 @@ struct UserNotedWatcherTests {
         }
     }
 
+    @Test("A rewind between pages does not skip reused IDs or replay a retained row", arguments: [false, true])
+    func recoversFromRewindBetweenPages(reusesCheckpoint: Bool) throws {
+        try withTempDirectory { dir in
+            let dbPath = dir.appendingPathComponent("db").path
+            let clock = FakeClock()
+            let now = clock.now()
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, schemaSQL)
+                execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (1, 'com.dooray.messenger');")
+            }
+            let watcher = UserNotedWatcher(
+                dbDirPath: dir.path, clock: clock, scheduler: FakeScheduler(clock: clock),
+                callbackQueue: nil
+            )
+            let emitted = LockedArray<DoorayNotification>()
+            watcher.onEvent = { event in
+                guard case .notifications(let batch) = event else { return }
+                let isFirstPage = emitted.elements.isEmpty
+                emitted.append(contentsOf: batch)
+                if isFirstPage {
+                    withTempSQLiteDB(at: dbPath) { db in
+                        execSQLite(db, "BEGIN; DELETE FROM record WHERE rec_id BETWEEN 2 AND 20;")
+                        for id in Int64(2)...Int64(reusesCheckpoint ? 20 : 19) {
+                            insertTestRecord(
+                                db, recId: id, appId: 1, deliveredDate: now,
+                                data: makeNotifPlist(title: "Replacement \(id)", subtitle: "", body: "New message")
+                            )
+                        }
+                        execSQLite(db, "COMMIT;")
+                    }
+                }
+            }
+            watcher.pollOnceForTesting(force: false)
+            withTempSQLiteDB(at: dbPath) { db in
+                for id in Int64(1)...40 {
+                    insertTestRecord(
+                        db, recId: id, appId: 1, deliveredDate: now,
+                        data: makeNotifPlist(title: "Original \(id)", subtitle: "", body: "Original message")
+                    )
+                }
+            }
+
+            watcher.pollOnceForTesting(force: false)
+            watcher.pollOnceForTesting(force: false)
+            watcher.pollOnceForTesting(force: false)
+
+            let original = (1...20).map { "Original \($0)" }
+            let replacements = (2...(reusesCheckpoint ? 20 : 19)).map { "Replacement \($0)" }
+            let tail = (21...40).map { "Original \($0)" }
+            #expect(emitted.elements.map(\.title) == original + replacements + tail)
+            #expect(watcher.currentStatus == .watching(appId: 1, lastRecId: 40))
+        }
+    }
+
     @Test("A failed page resumes after the last delivered page once the query recovers")
     func resumesAfterFailedPage() throws {
         try withTempDirectory { dir in
@@ -584,6 +638,49 @@ struct UserNotedWatcherTests {
             watcher.pollOnceForTesting(force: false)
             #expect(emitted.elements.map(\.recId) == Array(Int64(1)...21))
             #expect(watcher.currentStatus == .watching(appId: 1, lastRecId: 21))
+        }
+    }
+
+    @Test("The fallback timer detects revoked read access without a file signature change")
+    func detectsRevokedReadAccessWithoutStatChange() throws {
+        try withTempDirectory { dir in
+            let dbPath = dir.appendingPathComponent("db").path
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, schemaSQL)
+                execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (1, 'com.dooray.messenger');")
+            }
+
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = UserNotedWatcher(dbDirPath: dir.path, clock: clock, scheduler: scheduler, callbackQueue: nil)
+            let statuses = LockedArray<WatcherStatus>()
+            watcher.onEvent = { event in
+                if case .statusChanged(let status) = event { statuses.append(status) }
+            }
+            watcher.setLowPowerMode(false)
+            watcher.start()
+            watcher.syncForTesting()
+            defer { watcher.stop() }
+            let healthy = WatcherStatus.watching(appId: 1, lastRecId: 0)
+            let denied = WatcherStatus.permissionDenied(rc: SQLITE_CANTOPEN)
+            try #require(watcher.currentStatus == healthy)
+
+            let dbSnapshot = StatSnapshot.capture(path: dbPath)
+            let walSnapshot = StatSnapshot.capture(path: dbPath + "-wal")
+            try #require(chmod(dbPath, 0o000) == 0)
+            defer { _ = chmod(dbPath, 0o600) }
+            try #require(access(dbPath, R_OK) != 0)
+            try #require(StatSnapshot.capture(path: dbPath) == dbSnapshot)
+            try #require(StatSnapshot.capture(path: dbPath + "-wal") == walSnapshot)
+
+            scheduler.advance(by: 15, drain: watcher.syncForTesting)
+            #expect(watcher.currentStatus == denied)
+            #expect(statuses.elements == [healthy, denied])
+
+            try #require(chmod(dbPath, 0o600) == 0)
+            scheduler.advance(by: 3, drain: watcher.syncForTesting)
+            #expect(watcher.currentStatus == healthy)
+            #expect(statuses.elements == [healthy, denied, healthy])
         }
     }
 
