@@ -100,7 +100,7 @@ prepare_previous() {
     /usr/bin/plutil -insert CFBundleIdentifier -string io.github.ddangjin.dooray-board "$app/Contents/Info.plist"
 }
 
-cases=(drift verification cleanup race mixed-writers lost-ownership competing-uninstall absolute cdpath newline source-and-release-newline)
+cases=(linked-bundle linked-contents linked-metadata linked-macos linked-executable drift verification cleanup race mixed-writers lost-ownership competing-uninstall absolute cdpath newline source-and-release-newline)
 failed=0
 passed=0
 for case_name in "${cases[@]}"; do
@@ -109,6 +109,31 @@ for case_name in "${cases[@]}"; do
         export scenario=$case_name writer=second
         status=0
         case $case_name in
+            linked-*)
+                prepare_previous "$case_name"
+                printf 'unrelated data\n' > "$app/keep"
+                case $case_name in
+                    linked-bundle) link="$app" ;;
+                    linked-contents) link="$app/Contents" ;;
+                    linked-metadata) link="$app/Contents/Info.plist" ;;
+                    linked-macos) link="$app/Contents/MacOS" ;;
+                    linked-executable) link="$binary" ;;
+                esac
+                target="$APP_PARENT/link-target"
+                mv "$link" "$target"
+                ln -s "$target" "$link"
+                cp -R "$target" "$APP_PARENT/link-original"
+                /bin/bash source-a/build.sh > build.log 2>&1 || status=$?
+                preserved=no
+                if [[ -L $link && $(readlink "$link") == "$target" &&
+                      -f $app/keep && $(<"$app/keep") == 'unrelated data' ]]; then
+                    preserved=yes
+                fi
+                diff -r "$target" "$APP_PARENT/link-original" || fail "$case_name changed the link target"
+                [[ $status == 1 && $preserved == yes ]] ||
+                    fail "$case_name must preserve the unrelated bundle (exit $status, preserved=$preserved)"
+                grep -Fq 'Refusing to replace' build.log || fail "$case_name did not reach the existing bundle check"
+                ;;
             drift)
                 prepare_previous "$case_name"
                 cp -R source-a source-drift

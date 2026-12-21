@@ -165,7 +165,10 @@ exec 9< "$APP_PARENT"
 '
 
 if [[ -e "$APP_DIR" || -L "$APP_DIR" ]]; then
-    if [[ -L "$APP_DIR" || ! -d "$APP_DIR" ]] ||
+    # Match the LaunchAgent scripts: linked metadata or executable paths do not identify an installed bundle.
+    if [[ -L "$APP_DIR" || ! -d "$APP_DIR" || -L "$APP_DIR/Contents" ||
+          -L "$APP_DIR/Contents/Info.plist" || -L "$APP_DIR/Contents/MacOS" ||
+          -L "$APP_DIR/Contents/MacOS/DoorayBoard" ]] ||
         [[ "$(plutil -extract CFBundleIdentifier raw -o - "$APP_DIR/Contents/Info.plist" 2>/dev/null)" != "$BUNDLE_ID" ]]; then
         echo "Error: Refusing to replace a symbolic link or an unrelated item at $APP_DIR." >&2
         exit 1
