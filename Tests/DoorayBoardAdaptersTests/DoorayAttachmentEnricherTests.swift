@@ -3471,6 +3471,7 @@ struct DoorayAttachmentEnricherTests {
             let session = URLSession(configuration: config)
             let path = LockedBox("/socket%20path")
             let changeHost = LockedBox(false)
+            let memberId = LockedBox("90")
             StubURLProtocol.register(host: host) { request in
                 #expect(request.httpMethod == "GET")
                 #expect(request.url?.path == "/messenger/v1/api/members/me")
@@ -3478,7 +3479,7 @@ struct DoorayAttachmentEnricherTests {
                 #expect(request.value(forHTTPHeaderField: "Cookie") == "SESSION=socket-test-cookie")
                 if changeHost.value { resolver.host.value = "changed.dooray.com" }
                 let data = try JSONSerialization.data(withJSONObject: [
-                    "result": ["content": ["id": "90", "accessToken": "a+&=#%", "websocketUrl": path.value]],
+                    "result": ["content": ["id": memberId.value, "accessToken": "a+&=#%", "websocketUrl": path.value]],
                 ])
                 let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
                 return (response, data)
@@ -3488,7 +3489,9 @@ struct DoorayAttachmentEnricherTests {
             let enricher = DoorayAttachmentEnricher(
                 cookieDBPath: cookieDB, deepLinkResolver: resolver, session: session, callbackQueue: nil
             )
+            let initialGeneration = enricher.observedAccountGeneration
             let authorization = try #require(await enricher.authorizeThreadSocket())
+            #expect(enricher.observedAccountGeneration == initialGeneration)
             let request = authorization.request
             let components = try #require(request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) })
             #expect(authorization.memberId == "90")
@@ -3504,8 +3507,17 @@ struct DoorayAttachmentEnricherTests {
                 #expect(await enricher.authorizeThreadSocket() == nil)
             }
             path.value = "/socket"
+            #expect(await enricher.authorizeThreadSocket()?.memberId == "90")
+            #expect(enricher.observedAccountGeneration == initialGeneration)
+            memberId.value = "91"
+            #expect(await enricher.authorizeThreadSocket()?.memberId == "91")
+            let newGeneration = enricher.observedAccountGeneration
+            #expect(newGeneration != initialGeneration)
+
+            memberId.value = "92"
             changeHost.value = true
             #expect(await enricher.authorizeThreadSocket() == nil)
+            #expect(enricher.observedAccountGeneration == newGeneration)
         }
     }
 

@@ -67,12 +67,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let scheduler = DispatchScheduler(queue: .main)
         let workspace = MacWorkspaceAdapter()
         let deepLinkResolver = DoorayDeepLinkResolver()
-        let doorayLogWatcher = DoorayLogWatcher(
-            clock: clock,
-            settingsStore: settingsStore,
-            logger: logger,
-            apiHostProvider: { deepLinkResolver.apiHost }
-        )
         let watcher = UserNotedWatcher(
             clock: clock,
             logger: logger,
@@ -86,6 +80,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             logger: logger,
             mentionNormalizer: { DoorayTextNormalizer.normalizeMentions($0) },
             isBotLike: { NotificationClassifier.isBotLike(title: $0.title, parsedSender: $0.sender, rawBody: $0.cleanBody, isThread: $0.isThread) }
+        )
+        let doorayLogWatcher = DoorayLogWatcher(
+            clock: clock,
+            settingsStore: settingsStore,
+            logger: logger,
+            apiHostProvider: { deepLinkResolver.apiHost },
+            accountGenerationProvider: { attachmentEnricher.observedAccountGeneration }
         )
         let threadReplyWatcher = DoorayThreadReplyWatcher(
             logsFetcher: attachmentEnricher,

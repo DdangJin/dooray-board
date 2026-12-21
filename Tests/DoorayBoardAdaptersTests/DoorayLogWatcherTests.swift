@@ -363,6 +363,100 @@ struct DoorayLogWatcherTests {
         }
     }
 
+    @Test(arguments: [false, true])
+    func pendingAllReadAcrossSameHostRotation(changesAccount: Bool) throws {
+        try withTempDirectory { dir in
+            let log = dir.appendingPathComponent("log.log")
+            try Data().write(to: log)
+            let host = "same-host.example.invalid"
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let accountGeneration = LockedBox(UInt64(0))
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler,
+                callbackQueue: nil, apiHostProvider: { host }, accountGenerationProvider: { accountGeneration.value }
+            )
+            let engine = BoardEngine(
+                clock: clock, calendar: SystemCalendar(), settingsStore: InMemorySettingsStore(),
+                scheduler: scheduler, readSyncWatcher: watcher
+            )
+            let receipts = LockedArray<Date>()
+            watcher.onEvent = { event in
+                if case .allReadBefore(let before, let tenantHost) = event {
+                    receipts.append(before)
+                    engine.markAllRead(includeTest: false, before: before, tenantHost: tenantHost)
+                }
+            }
+            watcher.seedForTesting()
+            try append("[info] CountStore.data :: Set\n1 -> 0\n[info] CountStore.data :: Set\n", to: log.path)
+            watcher.readIncrementalForTesting()
+            let oldZero = clock.now()
+
+            if changesAccount { accountGeneration.withLock { $0 += 1 } }
+            scheduler.advance(by: 1.2, drain: watcher.syncForTesting)
+            #expect(receipts.elements == (changesAccount ? [] : [oldZero]))
+
+            var arrival = DoorayNotification(
+                recId: 1, title: "Room", subtitle: nil, body: "Incoming alert",
+                deliveredDate: oldZero, isTest: false
+            )
+            arrival.tenantHost = host
+            engine.show(arrival)
+            #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == (changesAccount ? [arrival.id] : []))
+
+            // The old block's value arriving later cannot become a new-account zero.
+            try append("2 -> 0\n", to: log.path)
+            watcher.readIncrementalForTesting()
+            scheduler.advance(by: 3, drain: watcher.syncForTesting)
+            let earlierReceipts = changesAccount ? [] : [oldZero, oldZero.addingTimeInterval(1.2)]
+            #expect(receipts.elements == earlierReceipts)
+
+            let newZero = clock.now()
+            try append("[info] CountStore.data :: Set\n2 -> 0\n", to: log.path)
+            watcher.readIncrementalForTesting()
+            scheduler.advance(by: 3, drain: watcher.syncForTesting)
+            #expect(receipts.elements == earlierReceipts + [newZero])
+        }
+    }
+
+    @Test
+    func queuedAllReadCannotCrossSameHostAccountChange() throws {
+        try withTempDirectory { dir in
+            let log = dir.appendingPathComponent("log.log")
+            try Data().write(to: log)
+            let host = "same-queued-host.example.invalid"
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let accountGeneration = LockedBox(UInt64(0))
+            let callbacks = DispatchQueue(label: "Same-host account receipts")
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler,
+                callbackQueue: callbacks, apiHostProvider: { host }, accountGenerationProvider: { accountGeneration.value }
+            )
+            let receipts = LockedArray<Date>()
+            watcher.onEvent = { event in
+                if case .allReadBefore(let date, _) = event { receipts.append(date) }
+            }
+            watcher.seedForTesting()
+
+            func enqueueReceiptAndChangeAccount() throws {
+                callbacks.suspend()
+                defer { callbacks.resume() }
+                try append("[info] CountStore.data :: Set\n2 -> 0\n", to: log.path)
+                watcher.readIncrementalForTesting()
+                scheduler.advance(by: 1.2, drain: watcher.syncForTesting)
+                try #require(watcher.isAlreadyRead(channelId: nil, title: "", deliveredDate: clock.now()))
+                accountGeneration.withLock { $0 += 1 }
+                let suppressed = watcher.isAlreadyRead(channelId: nil, title: "", deliveredDate: clock.now())
+                #expect(!suppressed)
+            }
+
+            try enqueueReceiptAndChangeAccount()
+            callbacks.sync {}
+            #expect(receipts.isEmpty)
+        }
+    }
+
     @Test("Local CountStore reads affect only the tenant that reported them", arguments: [false, true])
     func localReadPreservesOtherTenantReplies(allRead: Bool) throws {
         try withTempDirectory { dir in

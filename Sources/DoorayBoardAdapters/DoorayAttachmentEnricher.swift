@@ -383,6 +383,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private let tenantLock = NSLock()
     private var observedTenant = Tenant()
     private var observedSession: (signature: CookieFileSignature, value: String?)?
+    private var authenticatedMember: (host: String, id: String)?
+    private var accountGeneration: UInt64 = 0
     private var tenant = Tenant() // Last generation applied to state on enrichQueue.
     private struct EnrichmentKey: Hashable {
         let notificationId: UUID
@@ -812,6 +814,21 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     }
 
     var authenticatedSessionGeneration: UInt64 { observeTenant().generation }
+
+    // A passive snapshot of confirmed same-host account changes. An unobserved
+    // session or a credential rotation by itself does not identify another member.
+    public var observedAccountGeneration: UInt64 { tenantLock.withLock { accountGeneration } }
+
+    private func recordAuthenticatedMember(_ id: String, host: String, owner: Tenant) -> Bool {
+        tenantLock.withLock {
+            guard observedTenant == owner else { return false }
+            if let previous = authenticatedMember, previous.host == host, previous.id != id {
+                accountGeneration &+= 1
+            }
+            authenticatedMember = (host, id)
+            return true
+        }
+    }
 
     // Host alone doesn't identify the authenticated session. Recheck the selected
     // credential only when the cookie files change; unrelated DB writes keep ownership.
@@ -1577,7 +1594,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                             guard !cancellation.isCancelled,
                                   let self, self.currentTenant() == owner,
                                   let authorization = self.makeThreadSocketAuthorization(from: data, host: host),
-                                  self.observeTenant() == owner, !cancellation.isCancelled else {
+                                  self.observeTenant() == owner, !cancellation.isCancelled,
+                                  self.recordAuthenticatedMember(authorization.memberId, host: host, owner: owner) else {
                                 continuation.resume(returning: nil)
                                 return
                             }
