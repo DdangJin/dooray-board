@@ -149,6 +149,11 @@ else
     echo "Signed with certificate: $SIGN_IDENTITY ($SIGN_HASH)"
 fi
 codesign --verify --deep --strict "$STAGED_APP"
+# Validate the executable we will install, not the replaceable SwiftPM output.
+if ! built_version="$("$MACOS_DIR/DoorayBoard" --version)" || [[ "$built_version" != "DoorayBoard $VERSION" ]]; then
+    echo "Error: The built executable does not match the source version $VERSION. Rebuild before installing." >&2
+    exit 1
+fi
 staged_identity="$(stat -f '%d:%i' -- "$STAGED_APP")"
 
 # All writers lock the destination directory, even from separate source trees.

@@ -7,6 +7,7 @@ esac
 CDPATH= cd -- "${script_path%/*}/"
 ROOT=$PWD
 tmp=$(mktemp -d)
+tmp=$(cd -P -- "$tmp" && pwd -P)
 trap 'rm -rf "$tmp"' EXIT
 for name in $(git rev-parse --local-env-vars); do unset "$name"; done
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TEMPLATE_DIR=
@@ -311,7 +312,9 @@ done
 #!/bin/bash
 set -eu
 [[ "$1" == build ]] || exit 1
-if [[ "${!#}" == --show-bin-path ]]; then printf '%s\n' "$DMG_FIXTURE/payload"; fi
+if [[ "${!#}" == --show-bin-path ]]; then
+    printf '%s\n' "$DMG_FIXTURE/payload"$'\n'
+fi
 SH
     printf '#!/bin/bash\nprintf "arm64\\n"\n' > "$work/bin/uname"
     printf '#!/bin/bash\nprintf "fixture icon\\n" > "${!#}"\n' > "$work/bin/iconutil"
@@ -356,10 +359,15 @@ SH
     cat > "$work/bin/mv" <<'SH'
 #!/bin/bash
 set -eu
+[[ -n ${OUTPUT_DIR:-} ]] || exec /bin/mv "$@"
 destination=${!#}
 source=${@:(($# - 1)):1}
 if [[ "$destination" == "$OUTPUT_DIR/SHA256SUMS.txt" && "$source" != */backup/* ]]; then
     case "$FAIL_PHASE" in
+        replaced-by-other)
+            printf 'other writer\n' > "$OUTPUT_DIR/new-image"
+            /bin/mv -f "$OUTPUT_DIR/new-image" "$OUTPUT_DIR/$DMG_NAME"
+            exit 1 ;;
         replace) exit 1 ;;
         signal)
             [[ $PPID == "${FIXTURE_TARGET_PID:-}" ]] || exit 90
@@ -383,9 +391,13 @@ fi
 exec /bin/mv "$@"
 SH
     chmod +x "$work/bin/"* "$work/payload/DoorayBoardScreenshots"
+    mv "$work/payload" "$work/payload"$'\n'
     for arch in arm64 x86_64; do
-        PATH="$work/bin:$PATH" DMG_FIXTURE="$work" \
-            "$work/checkout/package-dmg.sh" --build-slice "$arch" "$work/slices"
+        if ! PATH="$work/bin:$PATH" DMG_FIXTURE="$work" \
+            /bin/bash "$work/checkout/package-dmg.sh" --build-slice "$arch" "$work/slices"; then
+            echo 'Could not build with a SwiftPM bin path ending in a newline.' >&2
+            exit 1
+        fi
     done
     fail() {
         printf 'DMG %s: %s\n' "$case_name" "$*" >&2
@@ -417,6 +429,25 @@ SH
         [[ $(<"$output/$dmg") == "$1 synthetic image" ]] || fail "expected $1 image"
         (cd "$output" && shasum -a 256 -c SHA256SUMS.txt >/dev/null) || fail 'image and checksum do not match'
     }
+    case_name=replaced-by-other
+    seed_pair
+    package "$case_name" 1
+    [[ $(<"$output/$dmg") == 'other writer' ]] || fail "foreign replacement lost: $(<"$output/$dmg")"
+    backups=("$output"/.dooray-board-package.*/backup/"$dmg")
+    [[ ${#backups[@]} == 1 && -f ${backups[0]} && $(<"${backups[0]}") == 'previous synthetic image' ]] ||
+        fail 'previous image was not retained for recovery'
+    (cd "${backups[0]%/*}" && shasum -a 256 -c "$output/SHA256SUMS.txt" >/dev/null) ||
+        fail 'previous checksum was not restored'
+
+    case_name=physical-output
+    mkdir -p "$work/logical/out" "$work/physical/sub"
+    ln -s "$work/physical/sub" "$work/logical/link"
+    output="$work/logical/link/../out"
+    package none 0
+    [[ -f "$work/physical/out/$dmg" && ! -e "$work/logical/out/$dmg" ]] || fail 'package in wrong directory'
+    output="$work/physical/out"
+    check_pair new
+
     for case_name in create verify replace signal diagnostics; do
         seed_pair
         status=1
@@ -528,7 +559,7 @@ SH
     package none 0
     [[ $(wc -c < "$output/$dmg") -eq "$bytes" ]] || fail 'wrong size at updater limit'
     (cd "$output" && shasum -a 256 -c SHA256SUMS.txt >/dev/null) || fail 'image and checksum do not match'
-    printf 'DMG publication: 17 cases passed.\n'
+    printf 'DMG publication: 20 cases passed (including literal SwiftPM output).\n'
 )
 
 # Build through both slice entry points; old output must not become a new release.
@@ -559,7 +590,12 @@ case "${0##*/}" in
             esac
             shift
         done
+        if [[ -n ${ABA_SOURCE:-} ]]; then
+            cp "$ABA_SOURCE" "$SLICE_FIXTURE/previous-version"
+            printf 'static let appVersion = "2.0.0"\n' > "$ABA_SOURCE"
+        fi
         version=$(awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' "$source/Sources/DoorayBoardCore/DomainModels.swift")
+        if [[ -n ${ABA_SOURCE:-} ]]; then cp "$SLICE_FIXTURE/previous-version" "$ABA_SOURCE"; fi
         printf '%s %s\n' "$arch" "$version" > "$SLICE_FIXTURE/payload/DoorayBoard"
         ;;
     iconutil) printf 'fixture icon\n' > "${!#}" ;;
@@ -609,7 +645,35 @@ else
     exec /usr/bin/awk "$@"
 fi
 SH
-    chmod +x "$work/bin/awk"
+    cat > "$work/bin/shasum" <<'SH'
+#!/bin/bash
+set -euo pipefail
+if [[ -n ${RACE_EXPORT:-} && ${!#} == DoorayBoard.arm64 && ! -e "$SLICE_FIXTURE/export-replaced" ]]; then
+    printf 'arm64 2.0.0\n' > "$RACE_EXPORT/DoorayBoard.next"
+    /bin/mv -f "$RACE_EXPORT/DoorayBoard.next" "$RACE_EXPORT/DoorayBoard.arm64"
+    touch "$SLICE_FIXTURE/export-replaced"
+fi
+exec /usr/bin/shasum "$@"
+SH
+    chmod +x "$work/bin/"{awk,shasum}
+
+    ABA_SOURCE="$work/A/Sources/DoorayBoardCore/DomainModels.swift" OUTPUT_DIR="$work/aba" \
+        /bin/bash "$work/A/package-dmg.sh" > "$work/aba.log" 2>&1 || { cat "$work/aba.log" >&2; exit 1; }
+    image="$work/aba/DoorayBoard-1.15.0-universal.dmg"
+    if ! printf 'arm64 1.15.0\nx86_64 1.15.0\nbundle 1.15.0\n' | cmp -s - "$image"; then
+        printf 'Transient version change affected a compiled slice:\n' >&2
+        [[ ! -f "$image" ]] || cat "$image" >&2
+        exit 1
+    fi
+
+    race_export="$work/race-export"
+    mkdir "$race_export"
+    RACE_EXPORT="$race_export" /bin/bash "$work/A/package-dmg.sh" --build-slice arm64 "$race_export"
+    [[ -f "$work/export-replaced" ]] || { echo 'Fixture did not replace the exported slice during hashing.' >&2; exit 1; }
+    if [[ $(<"$race_export/DoorayBoard.arm64") != 'arm64 1.15.0' ]]; then
+        echo 'An external writer substituted a different binary during export.' >&2
+        exit 1
+    fi
 
     slices="$work/reused"
     "$work/A/package-dmg.sh" --build-slice arm64 "$slices"
@@ -686,25 +750,16 @@ SH
     cp -R "$work/A" "$work/version-bump"
     bump_source="$work/version-bump/Sources/DoorayBoardCore/DomainModels.swift"
     bump_output="$work/version-bump-output"
-    status=0
     BUMP_AFTER_READ="$bump_source" OUTPUT_DIR="$bump_output" \
-        "$work/version-bump/package-dmg.sh" > "$work/version-bump.log" 2>&1 || status=$?
+        /bin/bash "$work/version-bump/package-dmg.sh" > "$work/version-bump.log" 2>&1 ||
+        { cat "$work/version-bump.log" >&2; exit 1; }
     [[ -f "$work/bumped" ]] || { echo 'Fixture did not bump the version after the first read.' >&2; exit 1; }
-    if [[ "$status" == 0 ]]; then
-        artifact="$bump_output/DoorayBoard-1.15.0-universal.dmg"
-        if ! printf 'arm64 1.15.0\nx86_64 1.15.0\nbundle 1.15.0\n' | cmp -s - "$artifact"; then
-            echo 'Expected matching executable, bundle and filename versions after version bump.' >&2
-            if [[ -f "$artifact" ]]; then cat "$artifact" >&2; fi
-            failed=1
-        fi
-        (cd "$bump_output" && shasum -a 256 -c SHA256SUMS.txt) || failed=1
-    elif [[ "$status" != 1 || -e "$bump_output/SHA256SUMS.txt" ]] ||
-        compgen -G "$bump_output/*.dmg" >/dev/null ||
-        ! grep -Fq 'Source changed while building' "$work/version-bump.log"; then
-        echo 'Expected rejection of the version bump without release artifacts.' >&2
-        cat "$work/version-bump.log" >&2
+    artifact="$bump_output/DoorayBoard-1.15.0-universal.dmg"
+    if ! printf 'arm64 1.15.0\nx86_64 1.15.0\nbundle 1.15.0\n' | cmp -s - "$artifact"; then
+        echo 'Expected matching executable, bundle and filename versions after version bump.' >&2
         failed=1
     fi
+    (cd "$bump_output" && shasum -a 256 -c SHA256SUMS.txt) || failed=1
 
     race_slices="$work/race-slices"
     "$work/B/package-dmg.sh" --build-slice arm64 "$race_slices"
@@ -721,7 +776,7 @@ SH
     fi
     (cd "$work/raced" && shasum -a 256 -c SHA256SUMS.txt)
     [[ "$failed" == 0 ]] || exit 1
-    printf 'DMG source provenance and script paths: 8 cases passed.\n'
+    printf 'DMG source provenance and script paths: 10 cases passed.\n'
 )
 
 # Run the checker itself without compiling or running Swift code.

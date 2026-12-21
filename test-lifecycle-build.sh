@@ -27,6 +27,16 @@ set -eu
 [[ $1 == build && $2 == --package-path && $3 == "$sandbox/"* && -d $3/Sources ]]
 if [[ ${!#} == --show-bin-path ]]; then
     printf '%s\n' "${fixture_release:-$sandbox/$writer}"
+else
+    file="$3/Sources/DoorayBoardCore/DomainModels.swift"
+    if [[ $scenario == drift ]]; then
+        sed -i '' '/appVersion[[:space:]]*=/s/"[0-9.]*"/"2.0.0"/' "$file"
+    fi
+    version=$(awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' "$file")
+    binary="${fixture_release:-$sandbox/$writer}/DoorayBoard"
+    printf '#!/bin/bash\n[[ "$1" == --version ]] && printf "DoorayBoard %%s\\\\n" %s\n# %s\n' \
+        "$version" "$writer" > "$binary"
+    chmod +x "$binary"
 fi
 STUB
 cat > bin/codesign <<'STUB'
@@ -71,7 +81,9 @@ esac
 exec /bin/rm "$@"
 STUB
 chmod +x bin/*
-for writer in first second; do printf '%s\n' "$writer" > "$writer/DoorayBoard"; done
+for writer in first second; do
+    writer="$writer" scenario=setup swift build --package-path "$sandbox/source-a"
+done
 
 fail() {
     printf 'Build lifecycle: %s\n' "$1" >&2
@@ -88,7 +100,7 @@ prepare_previous() {
     /usr/bin/plutil -insert CFBundleIdentifier -string io.github.ddangjin.dooray-board "$app/Contents/Info.plist"
 }
 
-cases=(verification cleanup race mixed-writers lost-ownership competing-uninstall absolute cdpath newline source-and-release-newline)
+cases=(drift verification cleanup race mixed-writers lost-ownership competing-uninstall absolute cdpath newline source-and-release-newline)
 failed=0
 passed=0
 for case_name in "${cases[@]}"; do
@@ -97,6 +109,21 @@ for case_name in "${cases[@]}"; do
         export scenario=$case_name writer=second
         status=0
         case $case_name in
+            drift)
+                prepare_previous "$case_name"
+                cp -R source-a source-drift
+                mkdir drift-release
+                export fixture_release="$sandbox/drift-release"
+                /bin/bash source-drift/build.sh > build.log 2>&1 || status=$?
+                if [[ $status == 0 ]]; then
+                    label=$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")
+                    compiled=$("$binary" --version)
+                    [[ $compiled == "DoorayBoard $label" ]] || fail "executable $compiled labelled $label"
+                else
+                    [[ $status == 1 && $(<"$binary") == previous ]] &&
+                        grep -Fq 'does not match the source version' build.log ||
+                        fail 'expected version mismatch to leave the prior app installed'
+                fi ;;
             verification)
                 prepare_previous "$case_name"
                 /bin/bash source-a/build.sh > build.log 2>&1 || status=$?
@@ -105,7 +132,7 @@ for case_name in "${cases[@]}"; do
             cleanup)
                 prepare_previous "$case_name"
                 ( /bin/bash source-a/build.sh && touch "$sandbox/restarted" ) > build.log 2>&1 || status=$?
-                [[ -f cleanup-attempted && $(<"$binary") == second ]] || fail 'fixture did not reach post-install backup cleanup'
+                [[ -f cleanup-attempted ]] && cmp -s "$binary" second/DoorayBoard || fail 'fixture did not reach post-install backup cleanup'
                 [[ $status == 0 && -f restarted ]] || fail "post-commit cleanup blocked restart (exit $status)"
                 grep -Fq 'Warning:' build.log || fail 'a retained backup was not reported'
                 backups=("$APP_PARENT"/.dooray-board-install.*/Previous.app)
@@ -119,7 +146,7 @@ for case_name in "${cases[@]}"; do
                 exec 7<>first-ready 8<>first-release 6<>second-ready 5<>second-result
                 writer=first /bin/bash -c 'export FIXTURE_TARGET_PID=$$; exec /bin/bash source-a/build.sh' > first.log 2>&1 &
                 first=$!
-                if ! read -r -t 5 ready <&7 || [[ $ready != swapped || $(<"$binary") != first ]]; then
+                if ! read -r -t 5 ready <&7 || [[ $ready != swapped ]] || ! cmp -s "$binary" first/DoorayBoard; then
                     printf 'interrupt\n' >&8
                     wait "$first" || true
                     fail 'fixture did not pause the first published app'
@@ -133,14 +160,15 @@ for case_name in "${cases[@]}"; do
                 read -r -t 5 staged <&6 || true
                 second_status=
                 read -r -t 1 second_status <&5 || true
-                during=$(<"$binary")
+                cp "$binary" during
                 printf 'interrupt\n' >&8
                 wait "$first" || status=$?
                 wait "$second"
                 if [[ -z $second_status ]]; then read -r -t 1 second_status <&5; fi
-                if [[ $staged != staged || $during != first || $status != 143 || $second_status != 0 || $(<"$binary") != second ]]; then
-                    printf 'Build race: staged=%s during=%s installed=%s first exit=%s second exit=%s\n' \
-                        "$staged" "$during" "$(<"$binary")" "$status" "$second_status" >&2
+                if [[ $staged != staged || $status != 143 || $second_status != 0 ]] ||
+                    ! cmp -s during first/DoorayBoard || ! cmp -s "$binary" second/DoorayBoard; then
+                    printf 'Build race: staged=%s first exit=%s second exit=%s\n' \
+                        "$staged" "$status" "$second_status" >&2
                     exit 1
                 fi
                 ;;
@@ -154,7 +182,7 @@ for case_name in "${cases[@]}"; do
                 exec 7<>"$case_name-ready" 8<>"$case_name-release" 5<>"$case_name-result"
                 writer=first /bin/bash -c 'export FIXTURE_TARGET_PID=$$; exec /bin/bash source-a/build.sh' > first.log 2>&1 &
                 first=$!
-                if ! read -r -t 5 ready <&7 || [[ $ready != swapped || $(<"$binary") != first ]]; then
+                if ! read -r -t 5 ready <&7 || [[ $ready != swapped ]] || ! cmp -s "$binary" first/DoorayBoard; then
                     printf 'interrupt\n' >&8
                     wait "$first" || true
                     fail 'fixture did not pause the published build before verification'
@@ -170,7 +198,7 @@ for case_name in "${cases[@]}"; do
                     updater=$!
                     completed_while_locked=false
                     if read -r -t 1 swap_status <&5; then completed_while_locked=true; fi
-                    during=$(<"$binary")
+                    cp "$binary" during
                 else
                     # A writer outside the locking protocol put a different bundle in place.
                     mv -h "$app" "$APP_PARENT/displaced.app"
@@ -181,8 +209,9 @@ for case_name in "${cases[@]}"; do
                 if [[ $case_name == mixed-writers ]]; then
                     wait "$updater"
                     if ! $completed_while_locked; then read -r -t 1 swap_status <&5; fi
-                    if $completed_while_locked || [[ $during != first || $status != 143 || $swap_status != 0 || $(<"$binary") != update ]]; then
-                        fail "build lock: updater completed early=$completed_while_locked, app during=$during, exit=$status/$swap_status, final=$(<"$binary")"
+                    if $completed_while_locked || ! cmp -s during first/DoorayBoard ||
+                        [[ $status != 143 || $swap_status != 0 || $(<"$binary") != update ]]; then
+                        fail "build lock: updater completed early=$completed_while_locked, exit=$status/$swap_status, final=$(<"$binary")"
                     fi
                 else
                     [[ $status != 0 && $(<"$binary") == update ]] || fail "rollback clobbered a different bundle (exit $status)"
@@ -193,6 +222,7 @@ for case_name in "${cases[@]}"; do
                 ;;
             competing-uninstall)
                 prepare_previous "$case_name"
+                trap '/bin/rm -f "$sandbox/bin/mv" "$sandbox/bin/launchctl" "$sandbox/bin/pgrep"' EXIT
                 cp "$ROOT/uninstall.sh" source-b/
                 sed 's|^APP_DIR=/Applications/DoorayBoard.app$|APP_DIR="$APP_PARENT/DoorayBoard.app"|' \
                     "$ROOT/launchagent-common.sh" > source-b/launchagent-common.sh
@@ -259,7 +289,7 @@ STUB
                 if [[ ! -f $plist || ! -e registered ]]; then during=removed; fi
                 printf 'publish\n' >&8
                 wait "$builder" || status=$?
-                [[ ! -e unexpected-signal && $status == 0 && $(<"$binary") == second ]] ||
+                [[ ! -e unexpected-signal && $status == 0 ]] && cmp -s "$binary" second/DoorayBoard ||
                     fail "build exit=$status or signal attempted"
                 if [[ $uninstall_status != 1 || $during != present || -e uninstall-contacted-launchctl ]] ||
                    ! grep -Fq 'Cannot lock the installation directory' uninstall.log; then
@@ -270,7 +300,6 @@ STUB
                     { cat uninstall.log >&2; fail 'uninstall could not retry after publication'; }
                 [[ ! -e $app && ! -e $plist && ! -e registered && ! -e unexpected-signal ]] ||
                     fail 'uninstall retry did not remove the published app and its registration'
-                /bin/rm -f bin/mv bin/launchctl bin/pgrep
                 ;;
             *)
                 name='build output'

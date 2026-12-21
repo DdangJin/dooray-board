@@ -6,16 +6,16 @@ if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
     exit 1
 fi
 
-absolute_dir() {
+physical_dir() {
     local dir="$1"
     [[ "$dir" == /* ]] || dir="./$dir"
     # The final dot protects trailing newlines from command substitution.
-    CDPATH= cd -- "$dir" && printf '%s.' "$PWD"
+    CDPATH= cd -P -- "$dir" && printf '%s.' "$PWD"
 }
 
 script="${BASH_SOURCE[0]}"
 [[ "$script" == */* ]] || script="./$script"
-SCRIPT_DIR="$(absolute_dir "${script%/*}/")"
+SCRIPT_DIR="$(physical_dir "${script%/*}/")"
 SCRIPT_DIR="${SCRIPT_DIR%.}"
 OUTPUT_DIR="${OUTPUT_DIR:-$SCRIPT_DIR/dist}"
 DMG_UNIVERSAL="${DMG_UNIVERSAL:-1}"
@@ -24,21 +24,41 @@ NOTARY_PROFILE="${NOTARY_PROFILE:-}"
 
 STAGE_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/dooray-board-dmg.XXXXXX")"
 PUBLISH_DIR=
+SLICE_EXPORT=
 replacing=false
 published=false
 
 restore_artifact() {
-    local name="$1" target="$OUTPUT_DIR/$1" backup="$PUBLISH_DIR/backup/$1"
+    local target="$OUTPUT_DIR/$1" backup="$PUBLISH_DIR/backup/$1"
+    local staged="$PUBLISH_DIR/$1" identity="$2"
     # A signal may arrive between a successful move and the next shell command.
-    if [[ ! -e "$PUBLISH_DIR/$name" ]] && ! rm -f "$target"; then
-        echo "Error: Could not remove the incomplete publication at $target." >&2
-        if [[ -e "$backup" ]]; then
-            echo "Backup preserved at $backup." >&2
+    if [[ ! -e "$staged" && ( -e "$target" || -L "$target" ) ]]; then
+        if [[ -L "$target" || "$(stat -f '%d:%i' -- "$target" 2>/dev/null)" != "$identity" ]]; then
+            echo "Error: Refusing to roll back a different item at $target." >&2
+            if [[ -e "$backup" ]]; then
+                echo "Backup preserved at $backup." >&2
+            fi
+            return 1
         fi
-        return 1
+        # Move aside rather than unlink. A writer that ignores the directory
+        # lock can race the check; in that case preserve what was moved.
+        if ! mv -h "$target" "$staged"; then
+            echo "Error: Could not move the incomplete publication at $target." >&2
+            if [[ -e "$backup" ]]; then
+                echo "Backup preserved at $backup." >&2
+            fi
+            return 1
+        fi
+        if [[ -L "$staged" || "$(stat -f '%d:%i' -- "$staged" 2>/dev/null)" != "$identity" ]]; then
+            echo "Error: Item changed during rollback at $target. Preserved at $staged." >&2
+            if [[ -e "$backup" ]]; then
+                echo "Backup preserved at $backup." >&2
+            fi
+            return 1
+        fi
     fi
     if [[ -e "$backup" ]]; then
-        if [[ -e "$target" || -L "$target" ]] || ! mv -h "$backup" "$target"; then
+        if [[ -e "$target" || -L "$target" ]] || ! mv -hn "$backup" "$target" || [[ -e "$backup" ]]; then
             echo "Error: Could not restore $target. Backup preserved at $backup." >&2
             return 1
         fi
@@ -50,13 +70,16 @@ cleanup() {
     trap - EXIT
     trap '' HUP INT TERM
     if $replacing && ! $published; then
-        restore_artifact "$DMG_FILENAME" || restored=false
-        restore_artifact "$CHECKSUM_FILENAME" || restored=false
+        restore_artifact "$DMG_FILENAME" "$dmg_identity" || restored=false
+        restore_artifact "$CHECKSUM_FILENAME" "$checksum_identity" || restored=false
     fi
     if ! $restored; then
         status=1
     elif [[ -n "$PUBLISH_DIR" ]]; then
         rm -rf "$PUBLISH_DIR" || status=1
+    fi
+    if [[ -n "$SLICE_EXPORT" ]]; then
+        rm -rf "$SLICE_EXPORT" || status=1
     fi
     rm -rf "$STAGE_PARENT" || status=1
     # Once committed, a cleanup error cannot turn a published pair into a failed run.
@@ -70,30 +93,25 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-VERSION_SOURCE=Sources/DoorayBoardCore/DomainModels.swift
-version_snapshot="$STAGE_PARENT/version-source"
-mkdir -p "$version_snapshot/${VERSION_SOURCE%/*}"
-cp "$SCRIPT_DIR/$VERSION_SOURCE" "$version_snapshot/$VERSION_SOURCE"
-VERSION="$(awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' "$version_snapshot/$VERSION_SOURCE")"
+# Compile and fingerprint the same private source tree. Checking the live tree
+# before and after SwiftPM cannot see an edit that is reverted during compilation.
+PACKAGE_DIR="$STAGE_PARENT/package"
+mkdir "$PACKAGE_DIR"
+cp -RL "$SCRIPT_DIR/Package.swift" "$SCRIPT_DIR/Sources" "$PACKAGE_DIR/"
+if [[ "${1:-}" != --from-slices && -d "$SCRIPT_DIR/Tests" ]]; then
+    cp -RL "$SCRIPT_DIR/Tests" "$PACKAGE_DIR/"
+fi
+VERSION="$(awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' "$PACKAGE_DIR/Sources/DoorayBoardCore/DomainModels.swift")"
 if [[ -z "$VERSION" ]]; then
     echo "Error: Could not parse appVersion from DomainModels.swift" >&2
     exit 1
 fi
-version_entry="$(CDPATH= cd -- "$version_snapshot" && shasum -a 256 "$VERSION_SOURCE")"
 
-# Hash paths and contents, not timestamps or Git metadata. For the initial ID,
-# use the exact bytes that supplied VERSION, not a second read of the live file.
+# Hash relative paths and contents, not timestamps or Git metadata.
 source_fingerprint() (
-    cd "$SCRIPT_DIR" || exit 1
-    {
-        if [[ $# -eq 0 ]]; then
-            shasum -a 256 "$VERSION_SOURCE"
-        else
-            printf '%s\n' "$1"
-        fi &&
-            shasum -a 256 Package.swift &&
-            find -L Sources -type f ! -path "$VERSION_SOURCE" -exec shasum -a 256 {} +
-    } | LC_ALL=C sort | shasum -a 256 | cut -d ' ' -f 1
+    cd "$PACKAGE_DIR" || exit 1
+    find Package.swift Sources -type f -exec shasum -a 256 {} + |
+        LC_ALL=C sort | shasum -a 256 | cut -d ' ' -f 1
 )
 
 slice_manifest() (
@@ -106,38 +124,27 @@ slice_manifest() (
     fi
 )
 
-SOURCE_ID="$(source_fingerprint "$version_entry")"
+SOURCE_ID="$(source_fingerprint)"
 HOST_ARCH="$(uname -m)"
 build_slice() {
-    local arch="$1" dir="$2" bin current_source
-    local build=(swift build --package-path "$SCRIPT_DIR" -c release)
+    local arch="$1" dir="$2" bin
+    # Separate triples and keep all compiler outputs inside the private tree.
+    local build=(swift build --package-path "$PACKAGE_DIR" -c release --scratch-path "$PACKAGE_DIR/.build/$arch")
     echo "Building ${arch} Binary v${VERSION}..."
     if [[ "$arch" == "$HOST_ARCH" ]]; then
         "${build[@]}" -Xswiftc -warnings-as-errors
     else
-        # SwiftPM can share the host output directory across triples.
-        build+=(--scratch-path "$SCRIPT_DIR/.build/cross-$arch" --triple "$arch-apple-macosx")
+        build+=(--triple "$arch-apple-macosx")
         "${build[@]}" --product DoorayBoard -Xswiftc -warnings-as-errors
     fi
-    bin="$("${build[@]}" --show-bin-path)"
-    mkdir -p -- "$dir"
-    dir="$(absolute_dir "$dir")"
-    dir="${dir%.}"
+    bin="$("${build[@]}" --show-bin-path && printf '.')"
+    bin="${bin%.}"
+    bin="${bin%$'\n'}"
     if [[ "$arch" == "$HOST_ARCH" ]]; then
         "$bin/DoorayBoardScreenshots" --generate-icon "$STAGE_PARENT/AppIcon.iconset"
-        iconutil -c icns "$STAGE_PARENT/AppIcon.iconset" -o "$STAGE_PARENT/AppIcon.$arch.icns"
-    fi
-    current_source="$(source_fingerprint)"
-    if [[ "$current_source" != "$SOURCE_ID" ]]; then
-        echo "Error: Source changed while building the $arch slice; rebuild from unchanged sources." >&2
-        exit 1
+        iconutil -c icns "$STAGE_PARENT/AppIcon.iconset" -o "$dir/AppIcon.$arch.icns"
     fi
     cp "$bin/DoorayBoard" "$dir/DoorayBoard.$arch"
-    if [[ "$arch" == "$HOST_ARCH" ]]; then
-        cp "$STAGE_PARENT/AppIcon.$arch.icns" "$dir/AppIcon.$arch.icns"
-    else
-        rm -f -- "$dir/AppIcon.$arch.icns"
-    fi
     slice_manifest "$dir" "$arch" > "$dir/DoorayBoard.$arch.manifest"
 }
 
@@ -149,7 +156,20 @@ case "${1:-}" in
             echo "Usage: $0 --build-slice <arm64|x86_64> <output-directory>" >&2
             exit 2
         fi
-        build_slice "$2" "$3"
+        arch="$2"
+        mkdir -p -- "$3"
+        slice_output="$(physical_dir "$3")"
+        slice_output="${slice_output%.}"
+        # Record provenance on private bytes; never hash a shared output name.
+        SLICE_EXPORT="$(mktemp -d "$slice_output/.dooray-board-slice.XXXXXX")"
+        build_slice "$arch" "$SLICE_EXPORT"
+        mv -h "$SLICE_EXPORT/DoorayBoard.$arch" "$slice_output/DoorayBoard.$arch"
+        if [[ -f "$SLICE_EXPORT/AppIcon.$arch.icns" ]]; then
+            mv -h "$SLICE_EXPORT/AppIcon.$arch.icns" "$slice_output/AppIcon.$arch.icns"
+        else
+            rm -f -- "$slice_output/AppIcon.$arch.icns"
+        fi
+        mv -h "$SLICE_EXPORT/DoorayBoard.$arch.manifest" "$slice_output/DoorayBoard.$arch.manifest"
         exit 0
         ;;
     --from-slices)
@@ -157,12 +177,13 @@ case "${1:-}" in
             echo "Usage: $0 --from-slices <input-directory>" >&2
             exit 2
         fi
-        slice_input="$(absolute_dir "$2")"
+        slice_input="$(physical_dir "$2")"
         slice_input="${slice_input%.}"
         mkdir "$SLICES"
         DMG_UNIVERSAL=1
         ;;
     "")
+        mkdir "$SLICES"
         build_slice "$HOST_ARCH" "$SLICES"
         if [[ "$DMG_UNIVERSAL" == 1 ]]; then
             case "$HOST_ARCH" in
@@ -303,7 +324,7 @@ DoorayBoard 설치 및 처음 실행 안내
 EOF
 
 mkdir -p -- "$OUTPUT_DIR"
-OUTPUT_DIR="$(absolute_dir "$OUTPUT_DIR")"
+OUTPUT_DIR="$(physical_dir "$OUTPUT_DIR")"
 OUTPUT_DIR="${OUTPUT_DIR%.}"
 DMG_FILENAME="DoorayBoard-${VERSION}-${ARCH_TAG}.dmg"
 CHECKSUM_FILENAME=SHA256SUMS.txt
@@ -358,6 +379,10 @@ for name in "$DMG_FILENAME" "$CHECKSUM_FILENAME"; do
 done
 
 mkdir "$PUBLISH_DIR/backup"
+# Keep both files open until cleanup so a replacement cannot reuse either inode.
+exec 3< "$STAGED_DMG" 4< "$PUBLISH_DIR/$CHECKSUM_FILENAME"
+dmg_identity="$(stat -f '%d:%i' -- "$STAGED_DMG")"
+checksum_identity="$(stat -f '%d:%i' -- "$PUBLISH_DIR/$CHECKSUM_FILENAME")"
 replacing=true
 # Each move stays on one filesystem; the pair is not a single atomic rename.
 for name in "$DMG_FILENAME" "$CHECKSUM_FILENAME"; do
