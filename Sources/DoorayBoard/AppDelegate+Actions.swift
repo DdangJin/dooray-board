@@ -58,8 +58,9 @@ extension AppDelegate {
         sessionCoordinator.switchDisplayMode()
     }
 
-    @objc func togglePrivacyMode() {
-        sessionCoordinator.togglePrivacyMode()
+    @objc func setPrivacyModeFromMenu(_ sender: NSMenuItem) {
+        guard let enabled = sender.representedObject as? Bool else { return }
+        sessionCoordinator.setPrivacyMode(enabled)
     }
 
     @objc func togglePause() {

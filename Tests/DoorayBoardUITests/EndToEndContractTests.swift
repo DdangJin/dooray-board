@@ -1,4 +1,6 @@
 import AppKit
+@testable import DoorayBoard
+import DoorayBoardAdapters
 import DoorayBoardCore
 import DoorayBoardUI
 import XCTest
@@ -1003,6 +1005,169 @@ final class EndToEndContractTests: XCTestCase {
         h.threadReplyWatcher.onThreadsConfirmed?([thread], nil)
         XCTAssertEqual(h.overlay.activeBannerCount, 0)
         XCTAssertFalse(h.coordinator.recentNotificationMenuItems().contains { $0.id == message.id })
+    }
+
+    func testPrivacyCommandClosesTrackedBoardContentMenus() throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        for surface in ["board snoozed", "bot ticker", "quick control snoozed"] {
+            let isTicker = surface == "bot ticker"
+            let h = makeHarness()
+            defer { h.overlay.stop() }
+            let thread = ThreadIdentity(channelId: "102", parentRoom: "Example Parent", topic: "Example Private Topic")
+            let human = DoorayNotification(
+                recId: 101, title: "Example Room", subtitle: nil, body: "Example message",
+                priority: .group, deliveredDate: h.clock.now(), isTest: false, channelId: "101"
+            )
+            let message = DoorayNotification(
+                recId: 102, title: "Example Parent | Example Private Topic", subtitle: nil, body: "Example private snippet",
+                priority: isTicker ? .bot : .group, deliveredDate: h.clock.now(), isTest: false,
+                channelId: "102", thread: thread
+            )
+            h.coordinator.handleWatcherEvent(.notifications([human, message]))
+            if !isTicker {
+                let card = try XCTUnwrap(h.engine.snapshot.cards.first { $0.channelId == "102" })
+                h.coordinator.applyEffects(h.engine.snoozeCard(cardId: card.id, duration: 1800))
+            }
+            let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+            panel.contentView?.layoutSubtreeIfNeeded()
+            let quick: QuickControlPanel?
+            let press: () throws -> Bool
+            if surface == "quick control snoozed" {
+                let control = QuickControlPanel(callbacks: h.coordinator.buildQuickControlCallbacks())
+                quick = control
+                let state = h.coordinator.buildQuickControlState(displays: [h.display])
+                control.show(
+                    anchoredTo: NSRect(x: -4500, y: -4500, width: 32, height: 24), state: state,
+                    visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 800)
+                )
+                press = {
+                    let content = try XCTUnwrap(control.contentView)
+                    content.layoutSubtreeIfNeeded()
+                    let button = try XCTUnwrap(self.allSubviews(in: content).compactMap { $0 as? PillActionButton }
+                        .first { $0.toolTip == "보류 중인 카드 목록 열기" })
+                    return button.accessibilityPerformPress()
+                }
+            } else if !isTicker {
+                quick = nil
+                let pill = try XCTUnwrap(allSubviews(in: panel.headerViewForTesting)
+                    .compactMap { $0 as? ClickablePillView }
+                    .first { $0.accessibilityLabel()?.contains("보류") == true && !$0.isHidden })
+                press = { pill.accessibilityPerformPress() }
+            } else {
+                quick = nil
+                let ticker = try XCTUnwrap(panel.botTickerViewForTesting)
+                press = { ticker.accessibilityPerformPress() }
+            }
+            defer { quick?.dismiss() }
+            if let quick {
+                // Match AppDelegate's status refresh → visible control update boundary.
+                h.coordinator.onStatusIconNeedsUpdate = { [weak quick] in
+                    guard quick?.isVisible == true else { return }
+                    quick?.update(state: h.coordinator.buildQuickControlState(displays: [h.display]))
+                }
+            }
+            defer { h.coordinator.onStatusIconNeedsUpdate = nil }
+
+            let center = NotificationCenter()
+            let command = Notification.Name("SyntheticPrivacyCommand")
+            let commandObserver = center.addObserver(forName: command, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { h.coordinator.handleRemoteCommand("privacy:on") }
+            }
+            defer { center.removeObserver(commandObserver) }
+            @MainActor final class Tracking {
+                var menu: NSMenu?
+                var cleanupTimer: Timer?
+                var deliveryTimer: Timer?
+                var requiredCleanup = false
+                var delivered = false
+                var reopening = false
+            }
+            let tracking = Tracking()
+            let begin = NotificationCenter.default.addObserver(
+                forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main
+            ) { note in
+                // The observer is delivered on the main queue; the menu is only used there.
+                nonisolated(unsafe) let tracked = note.object as? NSMenu
+                MainActor.assumeIsolated {
+                    guard let menu = tracked, tracking.menu == nil else { return }
+                    tracking.menu = menu
+                    let titles = menu.items.flatMap { [$0.title] + ($0.submenu?.items.map(\.title) ?? []) }
+                    XCTAssertEqual(titles.contains { $0.contains(thread.topic) }, !tracking.reopening, surface)
+                    if isTicker {
+                        XCTAssertEqual(titles.contains { $0.contains("Example private snippet") }, !tracking.reopening)
+                    }
+                    let delivery = Timer(timeInterval: 0, repeats: false) { _ in
+                        MainActor.assumeIsolated {
+                            XCTAssertEqual(RunLoop.current.currentMode, .eventTracking)
+                            if tracking.reopening {
+                                tracking.menu?.cancelTrackingWithoutAnimation()
+                                return
+                            }
+                            center.post(name: command, object: nil)
+                            tracking.delivered = h.settings.load().privacyModeEnabled
+                            let cleanup = Timer(timeInterval: 0, repeats: false) { _ in
+                                MainActor.assumeIsolated {
+                                    tracking.requiredCleanup = true
+                                    tracking.menu?.cancelTrackingWithoutAnimation()
+                                }
+                            }
+                            tracking.cleanupTimer = cleanup
+                            RunLoop.main.add(cleanup, forMode: .eventTracking)
+                        }
+                    }
+                    tracking.deliveryTimer = delivery
+                    RunLoop.main.add(delivery, forMode: .common)
+                }
+            }
+            defer {
+                tracking.deliveryTimer?.invalidate()
+                tracking.cleanupTimer?.invalidate()
+                NotificationCenter.default.removeObserver(begin)
+            }
+            XCTAssertTrue(try press(), surface)
+            XCTAssertNotNil(tracking.menu, surface)
+            XCTAssertTrue(tracking.delivered, "Privacy command did not reach the coordinator during \(surface) menu tracking")
+            XCTAssertFalse(tracking.requiredCleanup, "\(surface) menu kept tracking after notification content was masked")
+
+            tracking.reopening = true
+            tracking.menu = nil
+            XCTAssertTrue(try press(), surface)
+            let maskedMenu = try XCTUnwrap(tracking.menu)
+            maskedMenu.performActionForItem(at: 0)
+            if isTicker {
+                XCTAssertEqual(h.workspace.activateCount + h.workspace.openedURLs.count, 1)
+            } else {
+                XCTAssertTrue(h.engine.snapshot.snoozedCards.isEmpty)
+                XCTAssertTrue(h.engine.snapshot.cards.contains { $0.channelId == "102" })
+            }
+        }
+    }
+
+    func testStatusMenuPrivacySelectionHonorsItsLabelAfterRemoteChange() throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let domain = "DoorayBoard.StatusMenuTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let settings = UserDefaultsSettingsStore(defaults: defaults)
+        settings.save(SettingsSnapshot(privacyModeEnabled: false))
+        // Do not start the application, its observers or its watchers.
+        let delegate = AppDelegate(settingsStore: settings)
+        let menu = NSMenu()
+        delegate.menuWillOpen(menu)
+        let enable = try XCTUnwrap(menu.items.first { $0.title == "프라이버시 모드 켜기" })
+        delegate.sessionCoordinator.handleRemoteCommand("privacy:on")
+        XCTAssertTrue(settings.load().privacyModeEnabled)
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(enable.action), to: enable.target, from: enable))
+        XCTAssertTrue(settings.load().privacyModeEnabled, "A still-open Turn On item must not turn privacy off")
+
+        delegate.menuWillOpen(menu)
+        let disable = try XCTUnwrap(menu.items.first { $0.title == "프라이버시 모드 끄기" })
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(disable.action), to: disable.target, from: disable))
+        XCTAssertFalse(settings.load().privacyModeEnabled)
+        delegate.menuWillOpen(menu)
+        let freshEnable = try XCTUnwrap(menu.items.first { $0.title == "프라이버시 모드 켜기" })
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(freshEnable.action), to: freshEnable.target, from: freshEnable))
+        XCTAssertTrue(settings.load().privacyModeEnabled)
     }
 
     // 2. Full-surface Privacy Mode & QuickControlPanel screen-sharing hiding contract

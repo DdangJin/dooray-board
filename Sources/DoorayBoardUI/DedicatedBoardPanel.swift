@@ -51,7 +51,15 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
 
     private var snapshot: BoardSnapshot = BoardSnapshot()
-    private var settings: SettingsSnapshot
+    private var settings: SettingsSnapshot {
+        didSet {
+            if let menu = openUnmaskedBotTickerMenu, settings.masksNotificationContent {
+                openUnmaskedBotTickerMenu = nil
+                menu.cancelTrackingWithoutAnimation()
+            }
+        }
+    }
+    private weak var openUnmaskedBotTickerMenu: NSMenu?
     private let presenter: any BoardPresenterProtocol
     private let mentionMatcher: any MentionRangeMatching
     private let motionInputProvider: @MainActor () -> AccessibilityMotionInput
@@ -1944,7 +1952,9 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         let menu = buildBotTickerMenu(for: botCards)
         let desiredY = anchor.bounds.height + 6 + menu.size.height
         let maxY = max(anchor.bounds.height + 6, frame.height - BoardHeaderView.preferredHeight - 24)
+        if !settings.masksNotificationContent { openUnmaskedBotTickerMenu = menu }
         menu.popUp(positioning: nil, at: NSPoint(x: 12, y: min(desiredY, maxY)), in: anchor)
+        openUnmaskedBotTickerMenu = nil
         botTickerView?.syncHoverFromCursor()
     }
 

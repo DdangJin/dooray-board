@@ -47,6 +47,7 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
     private var currentWakeTimeNow: Date = Date()
     private var currentCalendar: Calendar = .autoupdatingCurrent
     private var currentPrivacyModeEnabled = false
+    private weak var openUnmaskedSnoozedMenu: NSMenu?
     private var isPausedCurrently = false
     private var pauseHelp = "알림 일시정지"
     private var lastReduceTransparency: Bool?
@@ -447,6 +448,10 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         self.currentWakeTimeNow = now
         self.currentCalendar = calendar
         self.currentPrivacyModeEnabled = settings.masksNotificationContent
+        if currentPrivacyModeEnabled, let menu = openUnmaskedSnoozedMenu {
+            openUnmaskedSnoozedMenu = nil
+            menu.cancelTrackingWithoutAnimation()
+        }
 
         let motion = motionInputProvider()
         let rightSpacing: CGFloat = boardWidth < 940 ? 6 : 8
@@ -821,7 +826,9 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
 
     private func showSnoozedMenu() {
         let menu = buildSnoozedMenu()
+        if !currentPrivacyModeEnabled { openUnmaskedSnoozedMenu = menu }
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: snoozedPill)
+        openUnmaskedSnoozedMenu = nil
         snoozedPill.syncHoverFromCursor()
         syncHoverFromCursor()
     }

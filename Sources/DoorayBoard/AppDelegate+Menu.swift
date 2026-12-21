@@ -210,12 +210,13 @@ extension AppDelegate {
         )
         menu.addItem(switchModeItem)
 
-        let privacyTitle = settings.privacyModeEnabled ? "프라이버시 모드 끄기" : "프라이버시 모드 켜기"
+        let enablePrivacy = !settings.privacyModeEnabled
         let privacyItem = makeSymbolMenuItem(
-            title: privacyTitle,
-            symbolName: settings.privacyModeEnabled ? "lock.fill" : "lock.open",
-            action: #selector(togglePrivacyMode)
+            title: enablePrivacy ? "프라이버시 모드 켜기" : "프라이버시 모드 끄기",
+            symbolName: enablePrivacy ? "lock.open" : "lock.fill",
+            action: #selector(setPrivacyModeFromMenu(_:))
         )
+        privacyItem.representedObject = enablePrivacy
         menu.addItem(privacyItem)
 
         menu.addItem(.separator())

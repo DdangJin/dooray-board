@@ -82,7 +82,7 @@ let package = Package(
         ),
         .testTarget(
             name: "DoorayBoardUITests",
-            dependencies: ["DoorayBoardUI", "DoorayBoardCore"],
+            dependencies: ["DoorayBoardUI", "DoorayBoardCore", "DoorayBoardAdapters", "DoorayBoard"],
             swiftSettings: [
                 .swiftLanguageMode(.v6),
             ]

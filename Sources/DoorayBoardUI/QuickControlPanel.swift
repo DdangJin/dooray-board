@@ -212,7 +212,15 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     private let registerEscapeDismiss: ((@escaping @MainActor () -> Void) -> (() -> Void))?
     private let onDismissCallback: (() -> Void)?
 
-    private var currentState: QuickControlState?
+    private var currentState: QuickControlState? {
+        didSet {
+            if let menu = openUnmaskedSnoozedMenu, currentState?.settings.masksNotificationContent == true {
+                openUnmaskedSnoozedMenu = nil
+                menu.cancelTrackingWithoutAnimation()
+            }
+        }
+    }
+    private weak var openUnmaskedSnoozedMenu: NSMenu?
     private var currentAnchorRect: NSRect = .zero
     private var currentVisibleFrameOverride: NSRect?
     private var isRecentDrawerExpanded = false
@@ -2045,12 +2053,14 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         }
         isPopupMenuOpen = true
         removeEscapeDismiss()
+        if !state.settings.masksNotificationContent { openUnmaskedSnoozedMenu = menu }
         if let btn = snoozedMenuButton {
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: btn)
             btn.syncHoverFromCursor()
         } else if let contentView {
             menu.popUp(positioning: nil, at: NSPoint(x: 16, y: 120), in: contentView)
         }
+        openUnmaskedSnoozedMenu = nil
         isPopupMenuOpen = false
         installEscapeDismiss()
     }

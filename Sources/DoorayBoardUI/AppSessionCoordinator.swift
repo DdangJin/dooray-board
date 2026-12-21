@@ -869,10 +869,18 @@ public final class AppSessionCoordinator {
     }
 
     public func togglePrivacyMode() {
-        let updated = settingsStore.update { $0.privacyModeEnabled.toggle() }
+        updatePrivacyMode(nil, logCategory: "app")
+    }
+
+    public func setPrivacyMode(_ enabled: Bool) {
+        updatePrivacyMode(enabled, logCategory: "app")
+    }
+
+    private func updatePrivacyMode(_ enabled: Bool?, logCategory: StaticString) {
+        let updated = settingsStore.update { $0.privacyModeEnabled = enabled ?? !$0.privacyModeEnabled }
         overlayCoordinator.refreshAppearance()
         onStatusIconNeedsUpdate?()
-        logger?.log("app", "privacyModeChanged", fields: ["enabled": .bool(updated.privacyModeEnabled)])
+        logger?.log(logCategory, "privacyModeChanged", fields: ["enabled": .bool(updated.privacyModeEnabled)])
     }
 
     func addVIPRoom(title: String) {
@@ -1621,16 +1629,8 @@ public final class AppSessionCoordinator {
                 onStatusIconNeedsUpdate?()
                 logger?.log("remote", "boardHiddenChanged", fields: ["hidden": .bool(false)])
             }
-        case "privacy:on":
-            settingsStore.update { $0.privacyModeEnabled = true }
-            overlayCoordinator.refreshAppearance()
-            onStatusIconNeedsUpdate?()
-            logger?.log("remote", "privacyModeChanged", fields: ["enabled": .bool(true)])
-        case "privacy:off":
-            settingsStore.update { $0.privacyModeEnabled = false }
-            overlayCoordinator.refreshAppearance()
-            onStatusIconNeedsUpdate?()
-            logger?.log("remote", "privacyModeChanged", fields: ["enabled": .bool(false)])
+        case "privacy:on", "privacy:off":
+            updatePrivacyMode(command == "privacy:on", logCategory: "remote")
         case "privacy:toggle":
             togglePrivacyMode()
         default:
