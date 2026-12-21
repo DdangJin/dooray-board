@@ -196,24 +196,33 @@ unregister_dooray_board() {
     fi
 }
 
+app_pid_matches_executable() {
+    local pid=$1 files line
+    # argv[0] may be a symlink, or may claim the path of a different executable.
+    if ! files=$(lsof -nP -a -p "$pid" -d txt -Fn 2>/dev/null); then
+        if kill -0 "$pid" 2>/dev/null; then echo "Error: Cannot resolve PID $pid." >&2; return 2; fi
+        return 1
+    fi
+    while IFS= read -r line; do
+        if [[ $line == n/* && ( ${line:1} == "$APP_BIN" || ${line:1} -ef "$APP_BIN" ) ]]; then
+            return 0
+        fi
+    done <<< "$files"
+    return 1
+}
+
 collect_app_pids() {
-    local candidates pid files line status=0
+    local candidates pid status=0
     app_pids=()
     candidates=$(pgrep -u "$UID_NUM" -x DoorayBoard) || status=$?
     if [[ $status == 1 ]]; then return 0; fi
     if [[ $status != 0 ]]; then echo 'Error: Process lookup failed.' >&2; return 1; fi
     for pid in $candidates; do
-        # argv[0] may be a symlink, or may claim the path of a different executable.
-        if ! files=$(lsof -nP -a -p "$pid" -d txt -Fn 2>/dev/null); then
-            if kill -0 "$pid" 2>/dev/null; then echo "Error: Cannot resolve PID $pid." >&2; return 1; fi
-            continue
+        if app_pid_matches_executable "$pid"; then
+            app_pids+=("$pid")
+        elif [[ $? == 2 ]]; then
+            return 1
         fi
-        while IFS= read -r line; do
-            if [[ $line == n/* && ( ${line:1} == "$APP_BIN" || ${line:1} -ef "$APP_BIN" ) ]]; then
-                app_pids+=("$pid")
-                break
-            fi
-        done <<< "$files"
     done
 }
 
@@ -250,7 +259,16 @@ stop_dooray_board() {
     fi
     for signal in TERM KILL; do
         if [[ ${#app_pids[@]} == 0 ]]; then return 0; fi
-        for pid in "${app_pids[@]}"; do kill -"$signal" "$pid" 2>/dev/null || true; done
+        for pid in "${app_pids[@]}"; do
+            # Other checks or signals can outlive a candidate. Recheck each target
+            # immediately before signaling; the PID-based kill still isn't atomic with this check.
+            if app_pid_matches_executable "$pid"; then
+                kill -"$signal" "$pid" 2>/dev/null || true
+            elif [[ $? == 2 ]]; then
+                report_stop_failure "$registration_removed"
+                exit 1
+            fi
+        done
         attempts=10
         if [[ $signal == KILL ]]; then attempts=5; fi
         while (( attempts > 0 )); do

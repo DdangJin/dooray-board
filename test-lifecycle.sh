@@ -129,8 +129,15 @@ case ${0##*/} in
     pgrep) [[ $SCENARIO != query && ! -e lookup-error ]] || exit 2
         if [[ $SCENARIO == query-after && ! -e registered ]]; then exit 2; fi
         if [[ $SCENARIO == signal-bootout-stuck && ! -e registered ]]; then echo 99999999; exit 0; fi
-        case $SCENARIO in stuck|relative|alias|unrelated|spoofed) echo 99999999 ;; *) exit 1 ;; esac ;;
+        case $SCENARIO in
+            reuse-during-TERM|reuse-during-KILL)
+                if [[ ! -e pid-reused ]]; then printf '%s\n' 99999998 99999999; else echo 99999999; fi ;;
+            stuck|relative|alias|unrelated|spoofed) echo 99999999 ;;
+            *) exit 1 ;;
+        esac ;;
     lsof) case $SCENARIO in
+        reuse-during-TERM|reuse-during-KILL)
+            if [[ $4 == 99999999 && -e pid-reused ]]; then echo n/other/DoorayBoard; exit; fi ;;
         unrelated|spoofed) echo n/other/DoorayBoard; exit ;;
         alias) echo "n$sandbox/absolute-alias"; exit ;;
         esac
@@ -144,7 +151,13 @@ case ${0##*/} in
     rm) if [[ $SCENARIO == stageCleanup && $1 == -rf && $2 == "$HOME/Library/LaunchAgents/"*.plist.* ]]; then exit 9; fi
         for arg do case $arg in -*|"$sandbox"/*|"$HOME"/*) ;; *) exit 90 ;; esac; done
         exec /bin/rm "$@" ;;
-    pkill|kill|sleep) exit 0 ;;
+    kill)
+        case $SCENARIO in
+            reuse-during-TERM|reuse-during-KILL)
+                # Signaling the first app gives the second PID time to be reused.
+                if [[ $1 == "-${SCENARIO##*-}" && $2 == 99999998 ]]; then touch pid-reused; fi ;;
+        esac ;;
+    pkill|sleep) exit 0 ;;
 esac
 STUB
 chmod +x bin/stub
@@ -172,7 +185,7 @@ seed_launch_case() {
     printf '%s\n' "$plist" > registered-path
     printf '%s\n' "$app/Contents/MacOS/DoorayBoard" > registered-program
     printf 'unrelated\n' > other-agent
-    /bin/rm -f absolute-alias disabled lookup-error registered-argument-zero registered-arguments registered-policy-evidence
+    /bin/rm -f absolute-alias disabled lookup-error pid-reused registered-argument-zero registered-arguments registered-policy-evidence
     : > registered-properties
     : > events
 }
@@ -349,6 +362,16 @@ run_case() {
     fi
     case $SCENARIO in
         unrelated|spoofed) ! grep -Eq '^(p?kill) ' events || exit 1 ;;
+        reuse-during-TERM|reuse-during-KILL)
+            local expected_signals='kill -TERM 99999998'
+            if [[ $SCENARIO == reuse-during-KILL ]]; then
+                expected_signals+=$'\nkill -TERM 99999999\nkill -KILL 99999998'
+            fi
+            if [[ $(grep '^kill ' events) != "$expected_signals" ]]; then
+                printf '%s %s: expected signals only to verified apps; observed:\n' "$command" "$SCENARIO" >&2
+                grep '^kill ' events >&2
+                exit 1
+            fi ;;
         stuck|alias) grep -q 'kill -KILL 99999999' events ;;
         foreign-label|foreign-plist|foreign-program-with-args|foreign-plist-missing|bad-program|bad-program-arguments|empty|other-registration|query)
             if grep -q '^launchctl bootout' events; then
@@ -383,7 +406,7 @@ run_case() {
 }
 for command in install-launchagent uninstall; do
     for scenario in bootout domain stuck relative query query-after foreign foreign-label foreign-plist foreign-program-with-args bad-program bad-program-arguments link alias other-registration other-registered-program other-registered-arguments; do run_case "$command" "$scenario" 1; done
-    for scenario in absent raced unrelated normal spoofed checkout-newline owned-arguments owned-program-precedence owned-registered-arguments owned-registered-program; do run_case "$command" "$scenario" 0; done
+    for scenario in absent raced unrelated normal spoofed reuse-during-TERM reuse-during-KILL checkout-newline owned-arguments owned-program-precedence owned-registered-arguments owned-registered-program; do run_case "$command" "$scenario" 0; done
 done
 run_case install-launchagent stageCleanup 0
 run_case uninstall foreign-plist-missing 1
