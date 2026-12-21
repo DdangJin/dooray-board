@@ -1146,10 +1146,11 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         var cursorY = bottom ? vf.minY + margin : vf.maxY - margin
         for i in panels.indices.reversed() {
             let size = panels[i].cardSize
+            let horizontalMargin = min(margin, max(0, vf.width - size.width))
             let x: CGFloat
             switch position {
-            case .topRight, .bottomRight: x = vf.maxX - size.width - margin
-            case .topLeft: x = vf.minX + margin
+            case .topRight, .bottomRight: x = vf.maxX - size.width - horizontalMargin
+            case .topLeft: x = vf.minX + horizontalMargin
             case .topCenter: x = vf.midX - size.width / 2
             }
             let y = bottom ? cursorY : cursorY - size.height

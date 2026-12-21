@@ -39,6 +39,36 @@ final class BannerExpansionPlacementTests: XCTestCase {
         }
     }
 
+    func testFullWidthBannerKeepsItsFrameAndControlsOnTheTargetDisplay() throws {
+        for position in BannerPosition.allCases {
+            let fixture = Fixture(position: position, duration: 0)
+            fixture.width = 360
+            let coordinator = fixture.coordinator
+            defer { coordinator.stop() }
+            coordinator.apply((1...2).map { .showBanner(fixture.message($0, room: "Group")) })
+            let panel = try XCTUnwrap(coordinator.activeBannerPanelsForTesting.last)
+            let visible = NSRect(displayRect: fixture.rect)
+
+            for expanded in [false, true, false] {
+                if panel.isExpanded != expanded { panel.onToggleExpansionRequested?(panel) }
+                XCTAssertEqual(panel.isExpanded, expanded)
+                XCTAssertTrue(panel.isVisible)
+                XCTAssertEqual(panel.frame.width, BannerPanel.cardWidth)
+                XCTAssertFalse(panel.canBecomeKey)
+                XCTAssertFalse(panel.canBecomeMain)
+                let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+                card.layoutSubtreeIfNeeded()
+                let context = "\(position), expanded: \(expanded)"
+                XCTAssertTrue(visible.contains(panel.frame), "\(context): \(panel.frame) outside \(visible)")
+                XCTAssertFalse(card.actionButtons.isEmpty)
+                for button in card.actionButtons where !button.isHiddenOrHasHiddenAncestor {
+                    let onScreen = panel.convertToScreen(button.convert(button.bounds, to: nil))
+                    XCTAssertTrue(visible.contains(onScreen), "\(context): \(button.toolTip ?? "button") outside \(visible): \(onScreen)")
+                }
+            }
+        }
+    }
+
     func testExpandedStackFitsEveryAnchorAndFontScale() throws {
         for position in [BannerPosition.topLeft, .topCenter, .topRight, .bottomRight] {
             for scale in [70, 100, 160] {
