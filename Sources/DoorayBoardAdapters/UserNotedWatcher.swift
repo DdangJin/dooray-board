@@ -112,7 +112,13 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
     private var rewind: Rewind?
     private let settingsStore: (any SettingsStorePort)?
     private let apiHostProvider: (@Sendable () -> String?)?
+    private var lastScannedOrigin: CaptureOrigin?
     private var currentBatchMentionRule: MentionRule?
+
+    private enum CaptureOrigin: Equatable {
+        case live(host: String?)
+        case unverifiedHistory
+    }
 
     private let maxRecentNotifications = 20
     private let statusLock = NSLock()
@@ -423,9 +429,14 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             return
         }
 
-        if !force, let lastSignature, sig == lastSignature {
+        let currentOrigin = CaptureOrigin.live(host: apiHostProvider?()?.lowercased())
+        let originChanged = lastScannedOrigin.map { $0 != currentOrigin } ?? false
+        if !force, !originChanged, let lastSignature, sig == lastSignature {
             return
         }
+        // The OS rows carry no tenant. On a switch, all rows through this scan's
+        // high-water mark may predate the switch, even if their timestamps look new.
+        let captureOrigin = originChanged ? .unverifiedHistory : currentOrigin
 
         var db: OpaquePointer?
         let openRC = sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY, nil)
@@ -492,7 +503,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         appId = resolvedAppId
         guard let resolvedAppId else {
             shouldEmitOnFirstInit = true
-            finishCheck(signature: sig)
+            finishCheck(signature: sig, origin: currentOrigin)
             setStatus(.appNotFound)
             return
         }
@@ -575,7 +586,8 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
 
         pages: while lastSeenRecId < maxId {
             let page = queryNewNotifications(
-                db: db, appId: resolvedAppId, after: cursor, throughRecId: maxId, scanStartedAt: scanStartedAt
+                db: db, appId: resolvedAppId, after: cursor, throughRecId: maxId,
+                scanStartedAt: scanStartedAt, origin: captureOrigin
             )
             switch page {
             case .success(let result):
@@ -595,7 +607,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         }
         rewind = nil
         recordScanBoundary(at: scanStartedAt, rows: [])
-        finishCheck(signature: sig)
+        finishCheck(signature: sig, origin: currentOrigin)
         setStatus(.watching(appId: resolvedAppId, lastRecId: lastSeenRecId))
     }
 
@@ -609,11 +621,12 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         }
     }
 
-    private func finishCheck(signature: FileSignature) {
+    private func finishCheck(signature: FileSignature, origin: CaptureOrigin) {
         busyRetryToken?.cancel()
         busyRetryToken = nil
         busyRetryCount = 0
         lastSignature = signature
+        lastScannedOrigin = origin
     }
 
     private func handleSQLiteError(_ error: SQLiteQueryError) {
@@ -752,7 +765,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             """
         return queryNotifications(
             db: db, sql: sql, bindings: (appId, throughRecId, Int64(limit) + (expectedCursor == nil ? 0 : 1)),
-            scanStartedAt: scanStartedAt, seedLimit: limit, expectedCursor: expectedCursor
+            scanStartedAt: scanStartedAt, origin: .unverifiedHistory, seedLimit: limit, expectedCursor: expectedCursor
         )
     }
 
@@ -761,13 +774,14 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         appId: Int64,
         after cursor: RecordCursor?,
         throughRecId: Int64,
-        scanStartedAt: TimeInterval
+        scanStartedAt: TimeInterval,
+        origin: CaptureOrigin
     ) -> Result<NotificationPage, SQLiteQueryError> {
         // Validate the preceding checkpoint in the same SQLite snapshot as the next 20 rows.
         let sql = "SELECT rec_id, delivered_date, data FROM record WHERE app_id = ? AND rec_id >= ? AND rec_id <= ? ORDER BY rec_id ASC LIMIT ?"
         return queryNotifications(
             db: db, sql: sql, bindings: (appId, cursor?.recId ?? 1, throughRecId),
-            scanStartedAt: scanStartedAt, expectedCursor: cursor, rewind: rewind
+            scanStartedAt: scanStartedAt, origin: origin, expectedCursor: cursor, rewind: rewind
         )
     }
 
@@ -778,6 +792,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         sql: String,
         bindings: (Int64, Int64, Int64),
         scanStartedAt: TimeInterval,
+        origin: CaptureOrigin,
         seedLimit: Int? = nil,
         expectedCursor: RecordCursor? = nil,
         rewind: Rewind? = nil
@@ -814,8 +829,11 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             }
         }
 
-        // Startup history belongs to the OS database, not necessarily today's Messenger account.
-        let tenantHost = seedLimit == nil ? apiHostProvider?()?.lowercased() : nil
+        let tenantHost: String?
+        switch origin {
+        case .live(let host): tenantHost = host
+        case .unverifiedHistory: tenantHost = nil
+        }
         var tenantDiscriminator: String?
         currentBatchMentionRule = usesCustomFactory ? nil : (settingsStore?.load().mentionRule ?? MentionRule())
         defer { currentBatchMentionRule = nil }
@@ -844,7 +862,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
                         tenantDiscriminator = tenantHost.map(DoorayDeepLinkResolver.tenantDiscriminator(for:))
                     }
                     item.osDatabaseEpoch = osDatabaseEpoch
-                    item.hasUnverifiedHistoricalOrigin = seedLimit != nil
+                    item.hasUnverifiedHistoricalOrigin = origin == .unverifiedHistory
                     item.tenantHost = tenantHost
                     item.tenantDiscriminator = tenantDiscriminator
                     results.append(item)

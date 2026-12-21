@@ -120,6 +120,81 @@ struct ThreadAndAdapterResilienceTests {
         }
     }
 
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
+    func vipParentConfirmationAdmitsOSReplyWithoutServerMatch(mode: DisplayMode) throws {
+        let stream = Events()
+        let h = WatcherHarness(stream: stream)
+        defer { h.watcher.stop() }
+        let engine = BoardEngine(
+            clock: h.clock, calendar: StubCal(),
+            settingsStore: MemSettings(SettingsSnapshot(
+                displayMode: mode, filterMode: .dmAndMentionOnly, vipChannelTitles: ["개발팀"]
+            )),
+            scheduler: h.scheduler
+        )
+        let confirmations = LockedArray<ThreadIdentity>()
+        let matches = LockedArray<UUID>()
+        let shownBanners = LockedArray<UUID>()
+        h.watcher.onThreadsConfirmed = { threads, host in
+            for thread in threads { confirmations.append(thread) }
+            for case .showBanner(let item) in engine.confirmThreads(threads, tenantHost: host) {
+                shownBanners.append(item.id)
+            }
+        }
+        h.watcher.onDeliveryMatched = { reply, id in
+            matches.append(id)
+            for case .showBanner(let item) in engine.correlateReply(reply, with: id) {
+                shownBanners.append(item.id)
+            }
+        }
+        let emitted = h.emitted
+        h.watcher.onNotifications = { items in
+            for item in items { emitted.append(item) }
+            engine.showBatch(items)
+        }
+
+        h.fetcher.setThreadSnapshot(.init(threads: []))
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+        let now = h.clock.now()
+        let os = threadWatcherOSNotification(
+            "9101", title: "개발팀 | 운영", body: "김개발: 배포 결과를 공유합니다.", at: now
+        )
+        engine.show(os)
+        h.watcher.recordOSNotificationDelivered(os)
+        try #require(engine.visibleCount == 0 && engine.snapshot.recentNotifications.isEmpty)
+
+        // A verified detail can identify the parent without returning any reply to match.
+        h.fetcher.setThreadSnapshot(threadWatcherSnapshot("9101", seq: 0, readSeq: 0, at: now, topic: "운영"))
+        stream.send(.changed(channelId: "9101"))
+        h.watcher.flushForTesting()
+        let identity = ThreadIdentity(channelId: "9101", parentRoom: "개발팀", topic: "운영")
+        try #require(confirmations.elements == [identity])
+        try #require(matches.elements.isEmpty && emitted.elements.isEmpty)
+        #expect(engine.visibleCount == 1)
+        #expect(engine.snapshot.recentNotifications.map(\.id) == [os.id])
+        #expect(engine.snapshot.recentNotifications.first?.thread == identity)
+        if mode == .banner {
+            #expect(shownBanners.elements == [os.id])
+        } else {
+            #expect(engine.snapshot.cards.first?.isVIP == true)
+        }
+
+        // A later correlation must update history without reopening a dismissed notification.
+        engine.dismissVisible()
+        let reply = h.entry(1, body: "배포 결과를 공유합니다.", at: now)
+        h.fetcher.setThreadSnapshot(threadWatcherSnapshot("9101", seq: 1, readSeq: 0, at: now, topic: "운영", entries: [reply]))
+        stream.send(.changed(channelId: "9101"))
+        h.watcher.flushForTesting()
+        try #require(matches.elements == [os.id] && emitted.elements.isEmpty)
+        #expect(engine.visibleCount == 0)
+        #expect(engine.snapshot.recentNotifications.map(\.id) == [os.id])
+        #expect(engine.snapshot.recentNotifications.first?.deliveredDate == now)
+        #expect(engine.snapshot.recentNotifications.first?.channelSeq == 1)
+        #expect(shownBanners.elements == (mode == .banner ? [os.id] : []))
+    }
+
     private struct StubCal: CalendarPort {
         let calendar: Calendar = {
             var cal = Calendar(identifier: .gregorian)
@@ -1844,7 +1919,11 @@ struct ThreadAndAdapterResilienceTests {
             let betaFirst = try publish(1, read: 0, body: "beta first")
             #expect(visibleIDs().contains(betaFirst.id), "Alpha's cursor must not suppress a new Beta reply")
             let betaNext = try publish(2, read: 0, body: "beta next")
+            // Only receipts arriving after the OS watcher observes the switch are attributable to Beta.
+            osWatcher.pollOnceForTesting()
             let betaOS = try publishOS(2, title: betaNext.title)
+            #expect(betaOS.tenantHost == "beta.dooray.com")
+            #expect(!betaOS.hasUnverifiedHistoricalOrigin)
             #expect(visibleIDs() == [alphaRead.id, alphaUnread.id, alphaOS.id, betaFirst.id, betaNext.id, betaOS.id],
                     "Reused server message identities must remain distinct")
 

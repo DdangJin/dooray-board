@@ -997,6 +997,121 @@ struct UserNotedWatcherTests {
         }
     }
 
+    @Test("Pending OS notifications keep local history without borrowing a newly observed tenant",
+          arguments: [true, false])
+    func pendingDeliveryAcrossObservedTenantChange(changesHost: Bool) throws {
+        try withTempDirectory { dir in
+            let dbPath = dir.appendingPathComponent("db").path
+            let config = dir.appendingPathComponent("config.json")
+            let log = dir.appendingPathComponent("log.log")
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let alpha = "alpha.dooray.com"
+            let activeHost = changesHost ? "beta.dooray.com" : alpha
+            let title = "Shared room"
+            let body = "[사진] example.png"
+
+            func selectTenant(_ id: String, secondHost: String) throws {
+                try """
+                {"currentTenantId":"\(id)","tenantDomains":[{"id":"a","domain":"\(alpha)"},{"id":"b","domain":"\(secondHost)"}]}
+                """.write(to: config, atomically: true, encoding: .utf8)
+            }
+            try selectTenant("a", secondHost: activeHost)
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, schemaSQL)
+                execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (1, 'com.dooray.messenger');")
+            }
+            let resolver = DoorayDeepLinkResolver(configPath: config.path)
+            let settings = InMemorySettingsStore(initial: SettingsSnapshot(
+                displayMode: .dedicatedBoard, doorayMemberId: "700"
+            ))
+            try Data().write(to: log)
+            let readSync = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler,
+                settingsStore: settings, callbackQueue: nil, apiHostProvider: { resolver.apiHost }
+            )
+            readSync.seedForTesting()
+            let watcher = UserNotedWatcher(
+                dbDirPath: dir.path, clock: clock, scheduler: scheduler, callbackQueue: nil,
+                apiHostProvider: { resolver.apiHost }
+            )
+            let deliveries = LockedArray<DoorayNotification>()
+            watcher.onEvent = { event in
+                if case .notifications(let batch) = event { deliveries.append(contentsOf: batch) }
+            }
+            watcher.pollOnceForTesting(force: false)
+            try #require(watcher.currentStatus == .watching(appId: 1, lastRecId: 0))
+
+            func append(_ recId: Int64) {
+                clock.advance(by: 1)
+                withTempSQLiteDB(at: dbPath) { db in
+                    insertTestRecord(db, recId: recId, appId: 1, deliveredDate: clock.now(),
+                                     data: makeNotifPlist(title: title, subtitle: "", body: body))
+                }
+            }
+            // The SQLite commit precedes the config change; the watcher observes both on its next poll.
+            append(1)
+            try selectTenant(changesHost ? "b" : "a", secondHost: activeHost)
+            try #require(resolver.apiHost == activeHost)
+            // The log watcher independently establishes a valid current-tenant mapping.
+            readSync.readIncrementalForTesting()
+            try Data("[info] 노티 :: {\"channelId\":\"42\",\"title\":\"Shared room\"}\n".utf8).write(to: log)
+            readSync.readIncrementalForTesting()
+            try #require(readSync.lookupChannelId(forTitle: title) == "42")
+            watcher.pollOnceForTesting(force: false)
+            try #require(deliveries.count == 1)
+            let pending = try #require(deliveries.elements.first)
+            #expect(pending.recId == 1)
+            #expect(pending.tenantHost == (changesHost ? nil : activeHost))
+            #expect((pending.tenantDiscriminator == nil) == changesHost)
+            #expect(watcher.recentNotifications.map(\.id) == [pending.id])
+
+            let engine = BoardEngine(
+                clock: clock, calendar: SystemCalendar(), settingsStore: settings, scheduler: scheduler,
+                deepLinkResolver: resolver, readSyncWatcher: readSync
+            )
+            let url = try #require(resolver.buildChannelURL(channelId: "42", memberId: "700"))
+            let effects = engine.showBatch([pending], bypassFilter: false)
+            #expect(effects.contains {
+                if case .requestAttachmentEnrichment(let item, "42") = $0 { return item.id == pending.id }
+                return false
+            } == !changesHost)
+            #expect(engine.activateNotification(notificationId: pending.id).contains(
+                .executeActivation(changesHost ? .activateMessenger : .openDeepLink(url))
+            ))
+            var server = DoorayNotification(
+                recId: 0, title: title, subtitle: nil, body: body, deliveredDate: clock.now(),
+                isTest: false, channelId: "42", channelSeq: 9
+            )
+            server.tenantHost = activeHost
+            #expect(pending.matchesDelivery(of: server) == !changesHost)
+
+            append(2)
+            watcher.pollOnceForTesting(force: false)
+            let fresh = try #require(deliveries.elements.last)
+            #expect(fresh.recId == 2)
+            #expect(fresh.tenantHost == activeHost)
+            #expect(fresh.tenantDiscriminator != nil)
+            #expect(fresh.matchesDelivery(of: server))
+            #expect(engine.showBatch([fresh], bypassFilter: false).contains {
+                if case .requestAttachmentEnrichment(let item, "42") = $0 { return item.id == fresh.id }
+                return false
+            })
+            #expect(engine.activateNotification(notificationId: fresh.id).contains(.executeActivation(.openDeepLink(url))))
+
+            if changesHost {
+                // A config change observed on a quiet poll still establishes the next tenant's boundary.
+                try selectTenant("a", secondHost: activeHost)
+                watcher.pollOnceForTesting(force: false)
+                append(3)
+                watcher.pollOnceForTesting(force: false)
+                #expect(deliveries.elements.last?.tenantHost == alpha)
+            }
+            watcher.pollOnceForTesting(force: false)
+            #expect(deliveries.elements.map(\.recId) == (changesHost ? [1, 2, 3] : [1, 2]))
+        }
+    }
+
     @Test("Cold start seeds recentNotifications up to 20 newest-first without emitting and prepends new arrivals")
     func recentNotificationsSeedAndPrepend() throws {
         try withTempDirectory { dir in

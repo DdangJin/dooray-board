@@ -436,7 +436,7 @@ public final class AppSessionCoordinator {
             applyNotificationEffects { engine.showBatch(items, bypassFilter: false) }
             if let threadReplyWatcher {
                 let recent = engine.snapshot.recentNotifications
-                for var item in items {
+                for var item in items where !item.hasUnverifiedHistoricalOrigin {
                     if item.channelId == nil, let id = doorayLogWatcher.lookupChannelId(forTitle: item.title) {
                         item.channelId = id
                         item.channelIdInferredFromTitle = true
