@@ -249,8 +249,9 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     var hasAmbiguousConversationTitle = false
     public var attachment: NotificationAttachment?
     public var repeatCount: Int
-    // Keep only recent receipt identities, not another copy of the message payload.
-    var foldedReceipts: [NotificationReceipt] = []
+    // A folded row keeps its individual receipts, including the first delivery.
+    // Its public ID remains a stable row identifier even after a partial read.
+    private(set) var foldedReceipts: [NotificationReceipt] = []
     public var thread: ThreadIdentity?
     public var channelLogId: String?
     public var channelSeq: Int64?
@@ -326,10 +327,7 @@ extension DoorayNotification {
     }
 
     mutating func foldBotRepeat(_ incoming: Self, receiptLimit: Int) {
-        foldedReceipts.append(NotificationReceipt(id: incoming.id, date: incoming.deliveredDate))
-        foldedReceipts.retainNewest(receiptLimit)
-        repeatCount += incoming.repeatCount
-        deliveredDate = max(deliveredDate, incoming.deliveredDate)
+        mergeFoldedReceipts(from: incoming, limit: receiptLimit)
         subtitle = incoming.subtitle ?? subtitle
         sender = sender ?? incoming.sender
         if channelId == nil {
@@ -338,6 +336,76 @@ extension DoorayNotification {
         }
         attachment = attachment ?? incoming.attachment
         thread = incoming.thread ?? thread
+    }
+
+    func forEachReceipt(_ visit: (NotificationReceipt) -> Void) {
+        if foldedReceipts.isEmpty { visit(NotificationReceipt(self)) }
+        else { foldedReceipts.forEach(visit) }
+    }
+
+    func representsFoldedDelivery(_ other: Self) -> Bool {
+        foldedReceipts.contains { $0.represents(other) }
+    }
+
+    func sharesFoldedDelivery(with other: Self) -> Bool {
+        representsFoldedDelivery(other) || other.representsFoldedDelivery(self)
+            || foldedReceipts.contains { receipt in
+                other.foldedReceipts.contains { $0.sameDelivery(as: receipt) }
+            }
+    }
+
+    mutating func mergeFoldedReceipts(from other: Self, limit: Int) {
+        if foldedReceipts.isEmpty { foldedReceipts = [NotificationReceipt(self)] }
+        other.forEachReceipt { receipt in
+            if !foldedReceipts.contains(where: { $0.sameDelivery(as: receipt) }) { foldedReceipts.append(receipt) }
+        }
+        if foldedReceipts.count > limit {
+            foldedReceipts.sort { $0.date > $1.date }
+            foldedReceipts.removeLast(foldedReceipts.count - limit)
+        }
+        refreshFoldedDisplay()
+    }
+
+    /// Returns whether the row has no receipts left. The callback is shared by
+    /// sequence reads, date cutoffs and expiry, even when the row is hidden.
+    mutating func removeReceipts(where remove: (NotificationReceipt) -> Bool) -> Bool {
+        if foldedReceipts.isEmpty { return remove(NotificationReceipt(self)) }
+        let before = foldedReceipts.count
+        foldedReceipts.removeAll(where: remove)
+        if foldedReceipts.isEmpty { return true }
+        if foldedReceipts.count != before { refreshFoldedDisplay() }
+        return false
+    }
+
+    private mutating func refreshFoldedDisplay() {
+        repeatCount = foldedReceipts.reduce(0) { $0 + $1.count }
+        if let newest = foldedReceipts.max(by: { $0.date < $1.date }) { deliveredDate = newest.date }
+    }
+
+    mutating func discardPreview() {
+        guard let attachment, attachment.previewData != nil else { return }
+        self.attachment = NotificationAttachment(
+            title: attachment.title, text: attachment.text, titleLink: attachment.titleLink,
+            colorHex: attachment.colorHex, extraCount: attachment.extraCount,
+            extraSearchableText: attachment.extraSearchableText
+        )
+    }
+
+    var retainedTextBytes: Int {
+        body.utf8.count + cleanBody.utf8.count + title.utf8.count
+            + (sender?.utf8.count ?? 0) + (subtitle?.utf8.count ?? 0)
+            + (thread?.parentRoom.utf8.count ?? 0) + (thread?.topic.utf8.count ?? 0)
+            + (attachment?.title?.utf8.count ?? 0) + (attachment?.text?.utf8.count ?? 0)
+            + (attachment?.extraSearchableText?.utf8.count ?? 0)
+            + (attachment?.titleLink?.utf8.count ?? 0)
+    }
+
+    func precedesOnCard(_ other: Self) -> Bool {
+        if deliveredDate != other.deliveredDate { return deliveredDate > other.deliveredDate }
+        let channel = conversationChannelId
+        let otherChannel = other.conversationChannelId
+        if channel != otherChannel { return (channel ?? "") < (otherChannel ?? "") }
+        return (channelSeq ?? 0) > (other.channelSeq ?? 0)
     }
 
     func mergingDelivery(_ other: Self) -> Self {
@@ -644,55 +712,42 @@ extension DoorayNotification {
 struct NotificationReceipt: Equatable, Sendable {
     let id: UUID
     let date: Date
-}
+    let count: Int
+    private let recId: Int64
+    private let epoch: UUID?
 
-extension Array where Element == NotificationReceipt {
-    mutating func retainNewest(_ limit: Int) {
-        while count > limit, let oldest = indices.min(by: { self[$0].date < self[$1].date }) {
-            remove(at: oldest)
-        }
+    init(_ message: DoorayNotification) {
+        id = message.id
+        date = message.deliveredDate
+        count = message.repeatCount
+        recId = message.recId
+        epoch = message.osDatabaseEpoch
+    }
+
+    func represents(_ message: DoorayNotification) -> Bool {
+        id == message.id || (recId > 0 && recId == message.recId && epoch == message.osDatabaseEpoch)
+    }
+
+    func sameDelivery(as other: Self) -> Bool {
+        id == other.id || (recId > 0 && recId == other.recId && epoch == other.epoch)
     }
 }
 
-// Enough to apply the same read receipt to a retained row or an overflow entry,
-// without retaining its body, attachment or preview.
 struct NotificationReadMetadata: Equatable, Sendable {
     let receipt: NotificationReceipt
     let channelId: String?
     let channelSeq: Int64?
     let channelIdInferredFromTitle: Bool
-    let verifiedMuteParentId: String?
     let title: String
     let isTest: Bool
 
-    init(_ message: DoorayNotification) {
-        receipt = NotificationReceipt(id: message.id, date: message.deliveredDate)
+    init(_ message: DoorayNotification, receipt: NotificationReceipt? = nil) {
+        self.receipt = receipt ?? NotificationReceipt(message)
         channelId = message.thread?.channelId ?? message.channelId
-        channelSeq = message.channelSeq
+        channelSeq = self.receipt.id == message.id ? message.channelSeq : nil
         channelIdInferredFromTitle = message.channelIdInferredFromTitle
-        verifiedMuteParentId = message.verifiedMuteParentId
         title = message.title
         isTest = message.isTest
-    }
-}
-
-struct OverflowedMessage: Equatable, Sendable {
-    let readMetadata: NotificationReadMetadata
-    var receipt: NotificationReceipt { readMetadata.receipt }
-    let repeatCount: Int
-    let foldedReceipts: [NotificationReceipt]
-    let protectedPayload: DoorayNotification?
-
-    init(_ message: DoorayNotification) {
-        readMetadata = NotificationReadMetadata(message)
-        repeatCount = message.repeatCount
-        foldedReceipts = message.foldedReceipts
-        // Keep the payload only when auto-expiry may need to bring this row back.
-        protectedPayload = message.priority.isHighPriority || message.isTest ? message : nil
-    }
-
-    func represents(_ id: UUID) -> Bool {
-        receipt.id == id || foldedReceipts.contains { $0.id == id }
     }
 }
 
@@ -700,31 +755,55 @@ public struct ChannelCard: Equatable, Sendable, Identifiable {
     public let id: UUID
     public var channelId: String?
     public var title: String
-    public var messages: [DoorayNotification]
+    // One collection owns all eligible rows. Presentation gets at most the
+    // rendered prefix, and removing a row automatically reveals its successor.
+    var retainedMessages: [DoorayNotification]
+    package var messageDisplayLimit: Int?
+    var renderedCount: Int { min(retainedMessages.count, messageDisplayLimit ?? retainedMessages.count) }
+
+    public var messages: [DoorayNotification] {
+        get { renderedCount == retainedMessages.count ? retainedMessages : Array(retainedMessages.prefix(renderedCount)) }
+        set { retainedMessages.replaceSubrange(..<renderedCount, with: newValue) }
+    }
     public var isPinned: Bool
     public var summaryText: String?
     public var summaryActionTag: String?
     public var isSummarizing: Bool
-    public var overflowMessageCount: Int {
-        didSet {
-            if overflowMessageCount == 0 { overflowedMessages.removeAll() }
+    public var overflowMessageCount: Int { retainedMessages.count - renderedCount }
+
+    mutating func boundHiddenPayload(rowLimit: Int, textByteLimit: Int) {
+        let visible = renderedCount
+        guard visible < retainedMessages.count else { return }
+        var remaining = textByteLimit
+        var next = visible
+        for index in visible..<retainedMessages.count {
+            if next == rowLimit { break }
+            let cost = retainedMessages[index].retainedTextBytes
+            guard cost <= remaining else { continue }
+            remaining -= cost
+            if next != index || retainedMessages[index].attachment?.previewData != nil {
+                var message = retainedMessages[index]
+                message.discardPreview()
+                retainedMessages[next] = message
+            }
+            next += 1
         }
+        if next < retainedMessages.count { retainedMessages.removeSubrange(next...) }
     }
-    var overflowedMessages: [OverflowedMessage] = []
     public var isVIP: Bool
 
-    public var thread: ThreadIdentity? { messages.first?.thread }
+    public var thread: ThreadIdentity? { retainedMessages.first?.thread }
 
     public var threadComponents: (parentRoom: String, threadTopic: String)? {
-        messages.first?.threadComponents
+        retainedMessages.first?.threadComponents
     }
 
     public var isThread: Bool { thread != nil }
 
     var conversationAnchor: DoorayNotification? {
-        guard let latest = messages.first else { return nil }
+        guard let latest = retainedMessages.first else { return nil }
         guard latest.conversationChannelId == nil, let channelId else { return latest }
-        return messages.first { $0.conversationChannelId == channelId } ?? latest
+        return retainedMessages.first { $0.conversationChannelId == channelId } ?? latest
     }
 
     public func isSameConversation(as notification: DoorayNotification) -> Bool {
@@ -732,24 +811,77 @@ public struct ChannelCard: Equatable, Sendable, Identifiable {
         return notification.isSameConversation(as: anchor, otherChannelId: channelId, otherTitle: title)
     }
 
-    public var totalMessageCount: Int {
-        messages.count + overflowMessageCount
-    }
+    public var totalMessageCount: Int { retainedMessages.count }
 
     public var latestDate: Date? {
-        messages.first?.deliveredDate
+        retainedMessages.first?.deliveredDate
+    }
+
+    @discardableResult
+    mutating func removeReceipts(where shouldRemove: (DoorayNotification, NotificationReceipt) -> Bool) -> Bool {
+        var next = 0
+        var changed = false
+        var reordered = false
+        for index in retainedMessages.indices {
+            let old = retainedMessages[index]
+            var message = old
+            if message.removeReceipts(where: { shouldRemove(old, $0) }) {
+                changed = true
+                continue
+            }
+            if message.repeatCount != old.repeatCount {
+                changed = true
+                reordered = reordered || message.deliveredDate != old.deliveredDate
+                retainedMessages[next] = message
+            } else if next != index {
+                retainedMessages[next] = old
+            }
+            next += 1
+        }
+        if next < retainedMessages.count { retainedMessages.removeSubrange(next...) }
+        if reordered { retainedMessages.sort { $0.precedesOnCard($1) } }
+        return changed
+    }
+
+    package var highPriorityCounts: (mentions: Int, directMessages: Int) {
+        var mentions = 0
+        var directMessages = 0
+        for message in retainedMessages {
+            switch message.priority {
+            case .mention: mentions += 1
+            case .dm: directMessages += 1
+            default: break
+            }
+        }
+        return (mentions, directMessages)
+    }
+
+    package var highPriorityMessageCount: Int {
+        let counts = highPriorityCounts
+        return counts.mentions + counts.directMessages
+    }
+
+    package var earliestHighPriorityDate: Date? {
+        var earliest: Date?
+        for message in retainedMessages where message.priority.isHighPriority {
+            message.forEachReceipt { receipt in
+                if earliest == nil || receipt.date < earliest! { earliest = receipt.date }
+            }
+        }
+        return earliest
     }
 
     public var highestPriority: PriorityTier {
-        guard var best = messages.first?.priority else { return .group }
-        for msg in messages.dropFirst() where msg.priority < best {
+        guard var best = retainedMessages.first?.priority else { return .group }
+        for msg in retainedMessages.dropFirst() where msg.priority < best {
             best = msg.priority
+            if best == .mention { break }
         }
         return best
     }
 
     public var containsOnlyTest: Bool {
-        !messages.isEmpty && messages.allSatisfy(\.isTest)
+        !retainedMessages.isEmpty && retainedMessages.allSatisfy(\.isTest)
     }
 
     public init(
@@ -761,18 +893,16 @@ public struct ChannelCard: Equatable, Sendable, Identifiable {
         summaryText: String? = nil,
         summaryActionTag: String? = nil,
         isSummarizing: Bool = false,
-        overflowMessageCount: Int = 0,
         isVIP: Bool = false
     ) {
         self.id = id
         self.channelId = channelId
         self.title = title
-        self.messages = messages
+        self.retainedMessages = messages
         self.isPinned = isPinned
         self.summaryText = summaryText
         self.summaryActionTag = summaryActionTag
         self.isSummarizing = isSummarizing
-        self.overflowMessageCount = max(0, overflowMessageCount)
         self.isVIP = isVIP
     }
 }

@@ -410,10 +410,7 @@ public final class BoardCardView: AccessibleCardContainerView {
         let resolvedNow = now ?? nowProvider()
         let resolvedCalendar = calendar ?? self.calendar
         let latestDate = card.latestDate ?? resolvedNow
-        let earliestP1Date = card.messages
-            .filter { $0.priority.isHighPriority }
-            .map(\.deliveredDate)
-            .min()
+        let earliestP1Date = card.earliestHighPriorityDate
         let info = BoardTimeAndDecay.formatCardTimeText(
             date: latestDate,
             priority: card.highestPriority,

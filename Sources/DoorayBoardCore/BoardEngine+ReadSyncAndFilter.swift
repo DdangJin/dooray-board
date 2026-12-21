@@ -90,39 +90,46 @@ extension BoardEngine {
         for message in _snapshot.recentNotifications where shouldRemove(message) {
             readRecentIDs.insert(message.id)
         }
-        for idx in _snapshot.cards.indices {
-            if removeReadOverflow(from: &_snapshot.cards[idx], matching: matchesRead) { boardChanged = true }
-            let removed = _snapshot.cards[idx].messages.filter(shouldRemove)
-            guard !removed.isEmpty else { continue }
-            boardChanged = true
-            let beforeCard = _snapshot.cards[idx]
-            recordHandledMessagesLocked(removed)
-            logMessagesLocked(removed, category: "board", event: "readRemoved", reason: reason)
-            cancelInFlightSummaryIfNeededLocked(for: beforeCard, to: &effects)
-            _snapshot.cards[idx].messages.removeAll(where: shouldRemove)
-            clearCardSummary(&_snapshot.cards[idx])
-            if _snapshot.cards[idx].messages.isEmpty {
-                autoExpireGraceByCardId.removeValue(forKey: beforeCard.id)
+        func removingReadReceipts(from before: ChannelCard) -> ChannelCard? {
+            var updated = before
+            var handled: [(UUID, PriorityTier)] = []
+            guard updated.removeReceipts(where: { message, receipt in
+                guard matchesRead(NotificationReadMetadata(message, receipt: receipt)) else { return false }
+                if !message.isTest { handled.append((receipt.id, message.priority)) }
+                logDecisionLocked("board", "readRemoved", item: message, reason: reason)
+                return true
+            }) else { return nil }
+            if !handled.isEmpty {
+                recordHandledReceiptsLocked { record in
+                    for (id, priority) in handled { record(id, priority) }
+                }
             }
+            clearCardSummary(&updated)
+            boundCardRetentionLocked(&updated)
+            return updated
+        }
+
+        for idx in _snapshot.cards.indices {
+            let beforeCard = _snapshot.cards[idx]
+            guard let updated = removingReadReceipts(from: beforeCard) else { continue }
+            boardChanged = true
+            cancelInFlightSummaryIfNeededLocked(for: beforeCard, to: &effects)
+            _snapshot.cards[idx] = updated
+            if updated.retainedMessages.isEmpty { autoExpireGraceByCardId.removeValue(forKey: beforeCard.id) }
         }
         if boardChanged {
-            _snapshot.cards.removeAll { $0.messages.isEmpty }
+            _snapshot.cards.removeAll { $0.retainedMessages.isEmpty }
         }
 
         let beforeSnoozed = _snapshot.snoozedCards.count
         var snoozedChanged = false
         for idx in _snapshot.snoozedCards.indices {
-            if removeReadOverflow(from: &_snapshot.snoozedCards[idx].card, matching: matchesRead) { snoozedChanged = true }
-            let removed = _snapshot.snoozedCards[idx].card.messages.filter(shouldRemove)
-            guard !removed.isEmpty else { continue }
+            guard let updated = removingReadReceipts(from: _snapshot.snoozedCards[idx].card) else { continue }
             snoozedChanged = true
-            recordHandledMessagesLocked(removed)
-            logMessagesLocked(removed, category: "board", event: "readRemoved", reason: reason)
-            _snapshot.snoozedCards[idx].card.messages.removeAll(where: shouldRemove)
-            clearCardSummary(&_snapshot.snoozedCards[idx].card)
+            _snapshot.snoozedCards[idx].card = updated
         }
         if snoozedChanged {
-            _snapshot.snoozedCards.removeAll { $0.card.messages.isEmpty }
+            _snapshot.snoozedCards.removeAll { $0.card.retainedMessages.isEmpty }
             if _snapshot.snoozedCards.count != beforeSnoozed {
                 effects.append(.scheduleNextSnoozeWake(at: rescheduleSnoozeWakeLocked()))
             }
@@ -130,18 +137,10 @@ extension BoardEngine {
 
         var muteUndoPruned = false
         for idx in mutedCardRestoreBuffer.indices.reversed() {
-            if removeReadOverflow(from: &mutedCardRestoreBuffer[idx], matching: matchesRead) { muteUndoPruned = true }
-            let removed = mutedCardRestoreBuffer[idx].messages.filter(shouldRemove)
-            guard !removed.isEmpty else { continue }
+            guard let updated = removingReadReceipts(from: mutedCardRestoreBuffer[idx]) else { continue }
             muteUndoPruned = true
-            recordHandledMessagesLocked(removed)
-            logMessagesLocked(removed, category: "board", event: "readRemoved", reason: reason)
-            if removed.count == mutedCardRestoreBuffer[idx].messages.count {
-                mutedCardRestoreBuffer.remove(at: idx)
-            } else {
-                mutedCardRestoreBuffer[idx].messages.removeAll(where: shouldRemove)
-                clearCardSummary(&mutedCardRestoreBuffer[idx])
-            }
+            if updated.retainedMessages.isEmpty { mutedCardRestoreBuffer.remove(at: idx) }
+            else { mutedCardRestoreBuffer[idx] = updated }
         }
 
         let matchingBanners = bannerNotifications.filter(shouldRemove)
@@ -188,17 +187,6 @@ extension BoardEngine {
         return effects
     }
 
-    private func removeReadOverflow(
-        from card: inout ChannelCard, matching matchesRead: (NotificationReadMetadata) -> Bool
-    ) -> Bool {
-        let before = card.overflowedMessages.count
-        card.overflowedMessages.removeAll { matchesRead($0.readMetadata) }
-        let removed = before - card.overflowedMessages.count
-        guard removed > 0 else { return false }
-        card.overflowMessageCount -= removed
-        return true
-    }
-
     func clearCardSummary(_ card: inout ChannelCard) {
         card.summaryText = nil
         card.summaryActionTag = nil
@@ -236,9 +224,9 @@ extension BoardEngine {
             || _snapshot.recentNotifications.contains(where: competingDelivery)
             || bannerNotifications.contains(where: competingDelivery)
             || pausedArrivals.contains(where: competingDelivery)
-            || _snapshot.cards.contains { $0.messages.contains(where: competingDelivery) }
-            || _snapshot.snoozedCards.contains { $0.card.messages.contains(where: competingDelivery) }
-            || _snapshot.dismissedHistory.contains { $0.messages.contains(where: competingDelivery) }
+            || _snapshot.cards.contains { $0.retainedMessages.contains(where: competingDelivery) }
+            || _snapshot.snoozedCards.contains { $0.card.retainedMessages.contains(where: competingDelivery) }
+            || _snapshot.dismissedHistory.contains { $0.retainedMessages.contains(where: competingDelivery) }
             || mutedTitleAliases.contains {
                 guard let otherId = $0.channelId else { return false }
                 return competingRoom($0.title, otherId, $0.thread)
@@ -402,11 +390,11 @@ extension BoardEngine {
         }
         for cards in [_snapshot.cards, _snapshot.dismissedHistory, mutedCardRestoreBuffer] {
             for card in cards where card.title == title {
-                if let item = card.messages.first, !item.isTest, !record(item.thread) { return nil }
+                if let item = card.retainedMessages.first, !item.isTest, !record(item.thread) { return nil }
             }
         }
         for entry in _snapshot.snoozedCards where entry.card.title == title {
-            if let item = entry.card.messages.first, !item.isTest, !record(item.thread) { return nil }
+            if let item = entry.card.retainedMessages.first, !item.isTest, !record(item.thread) { return nil }
         }
         if thread == nil {
             for alias in mutedTitleAliases where alias.title == title {
@@ -450,8 +438,8 @@ extension BoardEngine {
             let card = _snapshot.cards[index]
             let (removed, remaining) = splitCardForMuteLocked(card, target: target)
             guard let removed else { continue }
-            logMessagesLocked(removed.messages, category: "board", event: "filterRemoved", reason: "mutedChannel")
-            rememberMutedTitleAliasLocked(removed.title, item: removed.messages.first)
+            logMessagesLocked(removed.retainedMessages, category: "board", event: "filterRemoved", reason: "mutedChannel")
+            rememberMutedTitleAliasLocked(removed.title, item: removed.retainedMessages.first)
             recordMutedCardForUndoLocked(removed)
             cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
             if let remaining {
@@ -466,8 +454,8 @@ extension BoardEngine {
         for index in _snapshot.snoozedCards.indices.reversed() {
             let (removed, remaining) = splitCardForMuteLocked(_snapshot.snoozedCards[index].card, target: target)
             guard let removed else { continue }
-            logMessagesLocked(removed.messages, category: "board", event: "filterRemoved", reason: "mutedChannel")
-            rememberMutedTitleAliasLocked(removed.title, item: removed.messages.first)
+            logMessagesLocked(removed.retainedMessages, category: "board", event: "filterRemoved", reason: "mutedChannel")
+            rememberMutedTitleAliasLocked(removed.title, item: removed.retainedMessages.first)
             if let remaining { _snapshot.snoozedCards[index].card = remaining }
             else { _snapshot.snoozedCards.remove(at: index) }
         }
@@ -478,7 +466,7 @@ extension BoardEngine {
         for index in _snapshot.dismissedHistory.indices.reversed() {
             let (removed, remaining) = splitCardForMuteLocked(_snapshot.dismissedHistory[index], target: target)
             guard let removed else { continue }
-            rememberMutedTitleAliasLocked(removed.title, item: removed.messages.first)
+            rememberMutedTitleAliasLocked(removed.title, item: removed.retainedMessages.first)
             if let remaining { _snapshot.dismissedHistory[index] = remaining }
             else { _snapshot.dismissedHistory.remove(at: index) }
         }
@@ -521,29 +509,21 @@ extension BoardEngine {
         case .title(let title):
             return ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: card.title, targetTitle: title, thread: card.thread)
                 ? (card, nil) : (nil, card)
-        case .conversation(let id):
-            guard card.messages.contains(where: target.matches) else { return (nil, card) }
+        case .conversation:
+            guard card.retainedMessages.contains(where: target.matches) else { return (nil, card) }
             // Grouping can include title-inferred messages. Never remove those as part of an ID rule.
-            let retained = card.messages.filter { !target.matches($0) }
+            let retained = card.retainedMessages.filter { !target.matches($0) }
             guard let latest = retained.first else { return (card, nil) }
-            let removedMessages = card.messages.filter(target.matches)
+            let removedMessages = card.retainedMessages.filter(target.matches)
             let removedLatest = removedMessages[0]
             var removed = ChannelCard(channelId: removedLatest.conversationChannelId, title: removedLatest.title,
                                       messages: removedMessages, isPinned: card.isPinned, isVIP: card.isVIP)
             var remaining = card
-            remaining.messages = retained
+            remaining.retainedMessages = retained
             remaining.channelId = latest.verifiedMuteChannelId
             remaining.title = latest.title
             clearCardSummary(&remaining)
-            func matchesOverflow(_ overflow: OverflowedMessage) -> Bool {
-                let metadata = overflow.readMetadata
-                return !metadata.isTest && !metadata.channelIdInferredFromTitle
-                    && (metadata.channelId == id || metadata.verifiedMuteParentId == id)
-            }
-            removed.overflowedMessages = card.overflowedMessages.filter(matchesOverflow)
-            removed.overflowMessageCount = removed.overflowedMessages.count
-            remaining.overflowMessageCount -= removed.overflowMessageCount
-            remaining.overflowedMessages.removeAll(where: matchesOverflow)
+            removed.messageDisplayLimit = card.messageDisplayLimit
             return (removed, remaining)
         }
     }
@@ -573,37 +553,36 @@ extension BoardEngine {
         let filtersMessages = settings.filterMode != .priorityAll || hasMutedKeywords
 
         for i in _snapshot.cards.indices.reversed() {
-            let cardVIP = settings.isVIPChannel(title: _snapshot.cards[i].title, thread: _snapshot.cards[i].messages.first?.thread)
+            let cardVIP = settings.isVIPChannel(title: _snapshot.cards[i].title, thread: _snapshot.cards[i].retainedMessages.first?.thread)
             if _snapshot.cards[i].isVIP != cardVIP { _snapshot.cards[i].isVIP = cardVIP }
             guard filtersMessages, !_snapshot.cards[i].isPinned, !cardVIP else { continue }
 
             let original = _snapshot.cards[i]
-            _snapshot.cards[i].messages.removeAll {
+            _snapshot.cards[i].retainedMessages.removeAll {
                 shouldRemoveMessageLocked($0, settings: settings, isVIP: cardVIP, category: "board")
             }
-            guard _snapshot.cards[i].messages.count != original.messages.count else { continue }
+            guard _snapshot.cards[i].totalMessageCount != original.totalMessageCount else { continue }
             cancelInFlightSummaryIfNeededLocked(for: original, to: &effects)
-            if _snapshot.cards[i].messages.isEmpty {
+            if _snapshot.cards[i].retainedMessages.isEmpty {
                 _snapshot.cards.remove(at: i)
                 autoExpireGraceByCardId.removeValue(forKey: original.id)
             } else {
                 clearCardSummary(&_snapshot.cards[i])
-                _snapshot.cards[i].overflowMessageCount = 0
             }
         }
 
         let beforeSnoozed = _snapshot.snoozedCards.count
         for i in _snapshot.snoozedCards.indices.reversed() {
             let card = _snapshot.snoozedCards[i].card
-            let cardVIP = settings.isVIPChannel(title: card.title, thread: card.messages.first?.thread)
+            let cardVIP = settings.isVIPChannel(title: card.title, thread: card.retainedMessages.first?.thread)
             if card.isVIP != cardVIP { _snapshot.snoozedCards[i].card.isVIP = cardVIP }
             guard filtersMessages, !card.isPinned, !cardVIP else { continue }
-            _snapshot.snoozedCards[i].card.messages.removeAll {
+            _snapshot.snoozedCards[i].card.retainedMessages.removeAll {
                 shouldRemoveMessageLocked($0, settings: settings, isVIP: cardVIP, category: "board")
             }
-            if _snapshot.snoozedCards[i].card.messages.isEmpty {
+            if _snapshot.snoozedCards[i].card.retainedMessages.isEmpty {
                 _snapshot.snoozedCards.remove(at: i)
-            } else if _snapshot.snoozedCards[i].card.messages.count != card.messages.count {
+            } else if _snapshot.snoozedCards[i].card.totalMessageCount != card.totalMessageCount {
                 clearCardSummary(&_snapshot.snoozedCards[i].card)
             }
         }
@@ -660,12 +639,12 @@ extension BoardEngine {
         for cIdx in _snapshot.cards.indices {
             let beforeCard = _snapshot.cards[cIdx]
             var changed = false
-            for mIdx in _snapshot.cards[cIdx].messages.indices {
-                let updated = reclassifyNotification(_snapshot.cards[cIdx].messages[mIdx], rule: rule)
-                if updated.priority != _snapshot.cards[cIdx].messages[mIdx].priority {
+            for mIdx in _snapshot.cards[cIdx].retainedMessages.indices {
+                let updated = reclassifyNotification(_snapshot.cards[cIdx].retainedMessages[mIdx], rule: rule)
+                if updated.priority != _snapshot.cards[cIdx].retainedMessages[mIdx].priority {
                     changed = true
                 }
-                _snapshot.cards[cIdx].messages[mIdx] = updated
+                _snapshot.cards[cIdx].retainedMessages[mIdx] = updated
             }
             if changed {
                 cancelInFlightSummaryIfNeededLocked(for: beforeCard, to: &cancelledEffects)
@@ -675,9 +654,9 @@ extension BoardEngine {
             }
         }
         for sIdx in _snapshot.snoozedCards.indices {
-            for mIdx in _snapshot.snoozedCards[sIdx].card.messages.indices {
-                _snapshot.snoozedCards[sIdx].card.messages[mIdx] = reclassifyNotification(
-                    _snapshot.snoozedCards[sIdx].card.messages[mIdx],
+            for mIdx in _snapshot.snoozedCards[sIdx].card.retainedMessages.indices {
+                _snapshot.snoozedCards[sIdx].card.retainedMessages[mIdx] = reclassifyNotification(
+                    _snapshot.snoozedCards[sIdx].card.retainedMessages[mIdx],
                     rule: rule
                 )
             }
@@ -692,20 +671,20 @@ extension BoardEngine {
             }
         }
         for hIdx in _snapshot.dismissedHistory.indices {
-            for mIdx in _snapshot.dismissedHistory[hIdx].messages.indices {
-                _snapshot.dismissedHistory[hIdx].messages[mIdx] = reclassifyNotification(
-                    _snapshot.dismissedHistory[hIdx].messages[mIdx],
+            for mIdx in _snapshot.dismissedHistory[hIdx].retainedMessages.indices {
+                _snapshot.dismissedHistory[hIdx].retainedMessages[mIdx] = reclassifyNotification(
+                    _snapshot.dismissedHistory[hIdx].retainedMessages[mIdx],
                     rule: rule
                 )
             }
         }
         for cIdx in mutedCardRestoreBuffer.indices {
             var changed = false
-            for mIdx in mutedCardRestoreBuffer[cIdx].messages.indices {
-                let previous = mutedCardRestoreBuffer[cIdx].messages[mIdx]
+            for mIdx in mutedCardRestoreBuffer[cIdx].retainedMessages.indices {
+                let previous = mutedCardRestoreBuffer[cIdx].retainedMessages[mIdx]
                 let updated = reclassifyNotification(previous, rule: rule)
                 if updated.priority != previous.priority {
-                    mutedCardRestoreBuffer[cIdx].messages[mIdx] = updated
+                    mutedCardRestoreBuffer[cIdx].retainedMessages[mIdx] = updated
                     changed = true
                 }
             }
@@ -740,14 +719,12 @@ extension BoardEngine {
         var earliest: Date?
         for card in _snapshot.cards {
             if card.isPinned { continue }
-            if keepP1 && settings.isVIPChannel(title: card.title, thread: card.messages.first?.thread) { continue }
+            if keepP1 && settings.isVIPChannel(title: card.title, thread: card.retainedMessages.first?.thread) { continue }
             let grace = autoExpireGraceByCardId[card.id] ?? .distantPast
-            for msg in card.messages where !msg.isTest {
-                if keepP1 && msg.priority.isHighPriority { continue }
-                let effectiveDate = max(msg.deliveredDate, grace)
-                let fireAt = effectiveDate.addingTimeInterval(expireSeconds + 1.0)
-                if earliest == nil || fireAt < earliest! {
-                    earliest = fireAt
+            for msg in card.retainedMessages where !msg.isTest && !(keepP1 && msg.priority.isHighPriority) {
+                msg.forEachReceipt { receipt in
+                    let fireAt = max(receipt.date, grace).addingTimeInterval(expireSeconds + 1.0)
+                    if earliest == nil || fireAt < earliest! { earliest = fireAt }
                 }
             }
         }
@@ -780,52 +757,31 @@ extension BoardEngine {
         let keepP1 = settings.keepHighPriorityOnAutoExpire
 
         var effects: [BoardEffect] = [.notifyActiveCountChanged(visibleCountLocked)]
-        var removedMessages = 0
+        var removedReceipts = false
         for idx in _snapshot.cards.indices {
-            if _snapshot.cards[idx].isPinned { continue }
-            let originalCard = _snapshot.cards[idx]
-            if keepP1 && settings.isVIPChannel(title: originalCard.title, thread: originalCard.messages.first?.thread) { continue }
-            let grace = autoExpireGraceByCardId[_snapshot.cards[idx].id] ?? .distantPast
-            func expires(at date: Date, message: DoorayNotification?) -> Bool {
-                if let message, message.isTest || (keepP1 && message.priority.isHighPriority) { return false }
-                return max(date, grace) < cutoff
-            }
-            var card = originalCard
-            card.messages.removeAll { message in
-                guard expires(at: message.deliveredDate, message: message) else { return false }
+            let original = _snapshot.cards[idx]
+            if original.isPinned || (keepP1 && settings.isVIPChannel(title: original.title, thread: original.thread)) { continue }
+            let grace = autoExpireGraceByCardId[original.id] ?? .distantPast
+            var updated = original
+            guard updated.removeReceipts(where: { message, receipt in
+                guard !message.isTest, !(keepP1 && message.priority.isHighPriority),
+                      max(receipt.date, grace) < cutoff else { return false }
                 logDecisionLocked("board", "dismissed", item: message, reason: "expired")
                 return true
-            }
-            let removedVisible = originalCard.messages.count - card.messages.count
-            card.overflowedMessages.removeAll { expires(at: $0.receipt.date, message: $0.protectedPayload) }
-            let removedOverflow = originalCard.overflowedMessages.count - card.overflowedMessages.count
-            guard removedVisible > 0 || removedOverflow > 0 else { continue }
-
-            removedMessages += removedVisible + removedOverflow
-            card.overflowMessageCount -= removedOverflow
-            if removedVisible > 0 {
-                let remainingVisible = card.messages.count
-                for index in card.overflowedMessages.indices.reversed() {
-                    guard card.messages.count < maxMessagesPerCard else { break }
-                    guard let payload = card.overflowedMessages[index].protectedPayload,
-                          keepP1 || payload.isTest else { continue }
-                    card.overflowedMessages.remove(at: index)
-                    card.overflowMessageCount -= 1
-                    card.messages.append(payload)
-                }
-                if card.messages.count != remainingVisible { sortAndCapMessagesLocked(in: &card) }
-                cancelInFlightSummaryIfNeededLocked(for: originalCard, to: &effects)
-                clearCardSummary(&card)
-            }
-            _snapshot.cards[idx] = card
+            }) else { continue }
+            removedReceipts = true
+            cancelInFlightSummaryIfNeededLocked(for: original, to: &effects)
+            clearCardSummary(&updated)
+            boundCardRetentionLocked(&updated)
+            _snapshot.cards[idx] = updated
         }
         let beforeCards = _snapshot.cards.count
-        _snapshot.cards.removeAll { $0.messages.isEmpty }
+        _snapshot.cards.removeAll { $0.retainedMessages.isEmpty }
         let removedCards = beforeCards - _snapshot.cards.count
         let liveCardIds = Set(_snapshot.cards.map(\.id))
         autoExpireGraceByCardId = autoExpireGraceByCardId.filter { liveCardIds.contains($0.key) }
 
-        guard removedMessages > 0 || removedCards > 0 else {
+        guard removedReceipts || removedCards > 0 else {
             if rolledOver && settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
                 return [.renderBoard(_snapshot)]
             }

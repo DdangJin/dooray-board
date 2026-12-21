@@ -228,6 +228,91 @@ struct BoardEngineTests {
         }
     }
 
+    enum UnreadCapacityCase: CaseIterable {
+        case visibleOnly, overflow, replay
+    }
+
+    @Test(arguments: UnreadCapacityCase.allCases)
+    func autoExpiryUsesOverflowedUnreadDeliveryDates(scenario: UnreadCapacityCase) throws {
+        let settings = SettingsSnapshot(
+            displayMode: .dedicatedBoard, filterMode: .priorityAll,
+            autoExpireOption: .minutes30, keepHighPriorityOnAutoExpire: false
+        )
+        let h = makeHarness(settings: settings)
+        let initial = h.clock.now()
+        let old = makeNotif(recId: 1, title: "Example", body: "Sender: Old",
+                            deliveredDate: initial, channelId: "201")
+        h.engine.show(old)
+        h.clock.advance(by: 10 * 60)
+        let freshCount = scenario == .visibleOnly ? 7 : 8
+        let fresh = (1...freshCount).map { index in
+            makeNotif(recId: Int64(index + 1), title: old.title, body: "Sender: Fresh \(index)",
+                      deliveredDate: h.clock.now(), channelId: old.channelId)
+        }
+        h.engine.showBatch(fresh)
+        let before = try #require(h.engine.snapshot.cards.first)
+        try #require(before.totalMessageCount == freshCount + 1)
+        try #require(before.messages.contains { $0.id == old.id } == (scenario == .visibleOnly))
+        h.clock.advance(by: 21 * 60)
+
+        if scenario == .replay {
+            h.engine.replayNotification(id: old.id)
+            try #require(h.engine.snapshot.cards.first?.messages.contains { $0.id == old.id } == true)
+            let graceExpiry = h.clock.now().addingTimeInterval(30 * 60 + 1)
+            #expect(h.engine.nextAutoExpireDate(settings: settings, now: h.clock.now()) == graceExpiry)
+            h.engine.pruneExpiredNotifications()
+            #expect(h.engine.snapshot.cards.first?.totalMessageCount == freshCount + 1)
+            h.clock.advance(by: 30 * 60 + 1)
+            h.engine.pruneExpiredNotifications()
+            #expect(h.engine.snapshot.cards.isEmpty)
+            return
+        }
+
+        #expect(h.engine.nextAutoExpireDate(settings: settings, now: h.clock.now()) ==
+            initial.addingTimeInterval(30 * 60 + 1))
+        h.engine.pruneExpiredNotifications()
+        let after = try #require(h.engine.snapshot.cards.first)
+        #expect(after.totalMessageCount == freshCount)
+        #expect(Set(after.messages.map(\.id)) == Set(fresh.map(\.id)))
+        #expect(h.engine.nextAutoExpireDate(settings: settings, now: h.clock.now()) ==
+            initial.addingTimeInterval(40 * 60 + 1))
+    }
+
+    @Test(arguments: UnreadCapacityCase.allCases)
+    func lateAttachmentExclusionPreservesUnrelatedUnread(scenario: UnreadCapacityCase) throws {
+        let h = makeHarness(settings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, filterMode: .priorityAll, mutedKeywords: ["[ad]"]
+        ))
+        let initial = h.clock.now()
+        let siblingCount = scenario == .visibleOnly ? 7 : 8
+        let siblings = (1...siblingCount).map { index in
+            makeNotif(recId: Int64(index), title: "Example", body: "Sender: Message \(index)",
+                      deliveredDate: initial.addingTimeInterval(Double(index)), channelId: "201")
+        }
+        let target = makeNotif(recId: 20, title: "Example", body: "사진을 보냈습니다.",
+                               deliveredDate: initial.addingTimeInterval(20), channelId: "201")
+        let delivery = h.engine.showBatch(siblings + [target])
+        try #require(delivery.contains(.requestAttachmentEnrichment(notification: target, channelId: "201")))
+        if scenario == .replay {
+            h.engine.replayNotification(id: siblings[0].id)
+        }
+        let before = try #require(h.engine.snapshot.cards.first)
+        try #require(before.totalMessageCount == siblingCount + 1)
+        try #require(before.messages.contains { $0.id == target.id })
+        try #require(before.messages.contains { $0.id == siblings[0].id } == (scenario != .overflow))
+
+        let result = h.engine.applyAttachment(
+            notificationId: target.id, channelId: target.channelId,
+            attachment: NotificationAttachment(title: "[ad] Renewal", text: nil, titleLink: nil, colorHex: nil)
+        )
+        #expect(result.applied)
+        let after = try #require(h.engine.snapshot.cards.first)
+        #expect(after.totalMessageCount == siblingCount)
+        #expect(!after.messages.contains { $0.id == target.id })
+        let survivingVisible = Set(before.messages.map(\.id)).subtracting([target.id])
+        #expect(survivingVisible.isSubset(of: Set(after.messages.map(\.id))))
+    }
+
     @Test func boundedAllReadPreservesNewerOverflowAfterReplay() throws {
         let h = makeHarness()
         let items = (1...9).map { index in
@@ -728,6 +813,25 @@ struct BoardEngineTests {
             #expect(unresolved.messages.map(\.id) == [items[1].id])
             #expect(restored.id != unresolved.id)
         }
+    }
+
+    @Test(arguments: [true, false], [true, false])
+    func latestVerifiedReplyFollowsSequenceAtEqualDates(equalDates: Bool, ascendingArrival: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let thread = ThreadIdentity(channelId: "9101", parentRoom: "Ops", topic: "Status")
+        let now = h.clock.now()
+        let sequences: [Int64] = ascendingArrival ? [5, 6] : [6, 5]
+        for seq in sequences {
+            let reply = DoorayNotification(
+                recId: 0, title: "Ops | Status", subtitle: nil, body: "Reply \(seq)", sender: "Sender",
+                deliveredDate: equalDates || seq == 5 ? now : now.addingTimeInterval(1),
+                isTest: false, channelId: thread.channelId, thread: thread, channelSeq: seq
+            )
+            h.engine.show(reply)
+        }
+        try #require(h.engine.snapshot.cards.count == 1)
+        let messages = try #require(h.engine.snapshot.cards.first?.messages)
+        #expect(messages.compactMap(\.channelSeq) == [6, 5])
     }
 
     @Test(arguments: ["manual", "timer"])
@@ -1252,7 +1356,7 @@ struct BoardEngineTests {
     }
 
     @Test(arguments: [false, true])
-    func v77LateTitleAmbiguitySeparatesBanners(conflictingMapping: Bool) throws {
+    func lateTitleAmbiguitySeparatesBanners(conflictingMapping: Bool) throws {
         let title = "Weekly Updates"
         let watcher = StubReadSyncWatcher()
         watcher.titleToChannelId[title] = "101"
@@ -2954,6 +3058,29 @@ struct BoardEngineTests {
 
         let visible = mode == .banner ? h.engine.bannerNotifications : h.engine.snapshot.cards.flatMap(\.messages)
         #expect(visible.map(\.recId).sorted() == [400, 401])
+    }
+
+    @Test(arguments: [true, false])
+    func globalReadCutoffKeepsOnlyNewerBotReceipt(folded: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let cutoff = h.clock.now()
+        let old = makeNotif(recId: 400, title: "Grafana Alerts", body: "Grafana: [FIRING:1] High CPU Usage on api-node-01",
+                            deliveredDate: cutoff, channelId: "400")
+        let newerBody = folded ? old.body : "Grafana: [FIRING:1] High memory usage on api-node-01"
+        let newer = makeNotif(recId: 401, title: old.title, body: newerBody,
+                              deliveredDate: cutoff.addingTimeInterval(30), channelId: old.channelId)
+        h.engine.show(old)
+        h.engine.show(newer)
+        let before = try #require(h.engine.snapshot.cards.first?.messages)
+        try #require(before.map(\.repeatCount) == (folded ? [2] : [1, 1]))
+
+        h.engine.markAllRead(before: cutoff)
+
+        let after = try #require(h.engine.snapshot.cards.first?.messages)
+        #expect(after.map(\.deliveredDate) == [newer.deliveredDate])
+        #expect(after.map(\.repeatCount) == [1])
+        h.engine.markAllRead(before: newer.deliveredDate)
+        #expect(h.engine.snapshot.cards.isEmpty)
     }
 
     @Test("Replay and redelivery do not inflate a visible bot burst", arguments: [true, false])

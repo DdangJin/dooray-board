@@ -11,7 +11,7 @@ extension BoardEngine {
     ) -> Bool {
         guard !_snapshot.isScreenLocked else { return false }
         let priority = groupPriority ?? card.highestPriority
-        let preserved = protectedIDs.union(card.messages.lazy.map(\.id))
+        let preserved = protectedIDs.union(card.retainedMessages.lazy.map(\.id))
         let previousBanners = bannerNotifications
         let previousOrder = bannerAdmissionOrder
         let previousNextAdmission = nextBannerAdmission
@@ -26,12 +26,12 @@ extension BoardEngine {
                 effects.removeSubrange(effectStart...)
             }
         }
-        for message in card.messages.reversed() where message.id != preferredID {
+        for message in card.retainedMessages.reversed() where message.id != preferredID {
             guard upsertBannerLocked(message, groupPriority: priority, userRequested: userRequested,
                                      preserving: preserved, to: &effects) else { return false }
             appendBannerPresentationLocked(message, to: &effects)
         }
-        if let preferredID, let message = card.messages.first(where: { $0.id == preferredID }) {
+        if let preferredID, let message = card.retainedMessages.first(where: { $0.id == preferredID }) {
             guard upsertBannerLocked(message, groupPriority: priority, userRequested: userRequested,
                                      preserving: preserved, to: &effects) else { return false }
             appendBannerPresentationLocked(message, to: &effects)
@@ -73,7 +73,7 @@ extension BoardEngine {
 
         guard let idx = _snapshot.cards.firstIndex(where: { $0.id == cardId }) else { return [] }
         var card = _snapshot.cards.remove(at: idx)
-        logMessagesLocked(card.messages, category: "board", event: "snoozed", reason: "user")
+        logMessagesLocked(card.retainedMessages, category: "board", event: "snoozed", reason: "user")
         var effects: [BoardEffect] = []
         cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
         card.isSummarizing = false
@@ -114,7 +114,7 @@ extension BoardEngine {
             return []
         }
         let entry = _snapshot.snoozedCards.remove(at: idx)
-        logMessagesLocked(entry.card.messages, category: "board", event: "snoozeWoke", reason: "user")
+        logMessagesLocked(entry.card.retainedMessages, category: "board", event: "snoozeWoke", reason: "user")
         var effects: [BoardEffect] = []
         let targetId = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
         let nextWake = rescheduleSnoozeWakeLocked()
@@ -150,7 +150,7 @@ extension BoardEngine {
         let nextWake = rescheduleSnoozeWakeLocked()
         var effects: [BoardEffect] = []
         for entry in all {
-            logMessagesLocked(entry.card.messages, category: "board", event: "snoozeWoke", reason: "wakeAll")
+            logMessagesLocked(entry.card.retainedMessages, category: "board", event: "snoozeWoke", reason: "wakeAll")
             _ = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
         }
         sortAndCapCardsLocked(effects: &effects)
@@ -204,7 +204,7 @@ extension BoardEngine {
         var anyHighPriority = false
         var effects: [BoardEffect] = []
         for entry in due {
-            logMessagesLocked(entry.card.messages, category: "board", event: "snoozeWoke", reason: "due")
+            logMessagesLocked(entry.card.retainedMessages, category: "board", event: "snoozeWoke", reason: "due")
             lastId = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
             if entry.card.highestPriority.isHighPriority {
                 anyHighPriority = true

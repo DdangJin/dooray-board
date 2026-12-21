@@ -11,12 +11,12 @@ extension BoardEngine {
             return cached
         }
         for card in _snapshot.cards {
-            if let att = card.messages.first(where: { $0.id == id })?.attachment {
+            if let att = card.retainedMessages.first(where: { $0.id == id })?.attachment {
                 return att
             }
         }
         for entry in _snapshot.snoozedCards {
-            if let att = entry.card.messages.first(where: { $0.id == id })?.attachment {
+            if let att = entry.card.retainedMessages.first(where: { $0.id == id })?.attachment {
                 return att
             }
         }
@@ -24,7 +24,7 @@ extension BoardEngine {
             return att
         }
         for card in _snapshot.dismissedHistory {
-            if let att = card.messages.first(where: { $0.id == id })?.attachment {
+            if let att = card.retainedMessages.first(where: { $0.id == id })?.attachment {
                 return att
             }
         }
@@ -107,11 +107,12 @@ extension BoardEngine {
         }
         func updateCard(_ card: inout ChannelCard, enrich: Bool = false) -> Bool {
             var updated = false
-            for i in card.messages.indices {
-                if update(&card.messages[i], enrich: enrich) { updated = true }
+            for i in card.retainedMessages.indices {
+                if update(&card.retainedMessages[i], enrich: enrich) { updated = true }
             }
-            guard updated, let latest = card.messages.first else { return false }
-            card.channelId = card.messages.allSatisfy { $0.channelId == latest.channelId } ? latest.channelId : nil
+            guard updated, let latest = card.retainedMessages.first else { return false }
+            card.channelId = card.retainedMessages.allSatisfy { $0.channelId == latest.channelId } ? latest.channelId : nil
+            boundCardRetentionLocked(&card)
             card.isVIP = settings.isVIPChannel(title: card.title, thread: latest.thread)
             return true
         }
@@ -125,8 +126,8 @@ extension BoardEngine {
         }
         for i in _snapshot.dismissedHistory.indices.reversed() {
             guard updateCard(&_snapshot.dismissedHistory[i]) else { continue }
-            _snapshot.dismissedHistory[i].messages.removeAll(where: muted)
-            if _snapshot.dismissedHistory[i].messages.isEmpty { _snapshot.dismissedHistory.remove(at: i) }
+            _snapshot.dismissedHistory[i].retainedMessages.removeAll(where: muted)
+            if _snapshot.dismissedHistory[i].retainedMessages.isEmpty { _snapshot.dismissedHistory.remove(at: i) }
             else { clearIneligibleSummary(&_snapshot.dismissedHistory[i]) }
         }
         for i in _snapshot.cards.indices.reversed() {
@@ -143,7 +144,7 @@ extension BoardEngine {
         for i in _snapshot.snoozedCards.indices.reversed() {
             guard updateCard(&_snapshot.snoozedCards[i].card, enrich: true) else { continue }
             for index in repartitionSnoozedCardLocked(at: i, settings: settings).reversed() {
-                if let latest = _snapshot.snoozedCards[index].card.messages.first, muted(latest) {
+                if let latest = _snapshot.snoozedCards[index].card.retainedMessages.first, muted(latest) {
                     _snapshot.snoozedCards.remove(at: index)
                     snoozeRemoved = true
                 } else {
@@ -188,7 +189,7 @@ extension BoardEngine {
         updatePausedCatchUpSnapshotLocked()
         repartitionBoardCardsLocked(settings: settings, to: &effects)
         for i in _snapshot.cards.indices.reversed() {
-            guard let latest = _snapshot.cards[i].messages.first, muted(latest) else { continue }
+            guard let latest = _snapshot.cards[i].retainedMessages.first, muted(latest) else { continue }
             var card = _snapshot.cards.remove(at: i)
             cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
             clearCardSummary(&card)
@@ -236,12 +237,22 @@ extension BoardEngine {
         let combined = [attachment.title ?? "", attachment.text ?? "", attachment.extraSearchableText ?? ""].joined(separator: "\n")
         let mentionsUser = NotificationClassifier.containsMentionKeyword(in: combined, rule: settings.mentionRule)
 
-        func updateStoredCopy(_ messages: inout [DoorayNotification]) {
-            guard let index = messages.firstIndex(where: matchesRequest) else { return }
+        @discardableResult
+        func updateStoredCopy(_ messages: inout [DoorayNotification]) -> Bool {
+            guard let index = messages.firstIndex(where: matchesRequest) else { return false }
             _ = attachAndPromoteLocked(&messages[index], attachment: attachment, mentionsUser: mentionsUser)
+            return true
         }
-        for index in _snapshot.dismissedHistory.indices { updateStoredCopy(&_snapshot.dismissedHistory[index].messages) }
-        for index in mutedCardRestoreBuffer.indices { updateStoredCopy(&mutedCardRestoreBuffer[index].messages) }
+        for index in _snapshot.dismissedHistory.indices {
+            if updateStoredCopy(&_snapshot.dismissedHistory[index].retainedMessages) {
+                boundCardRetentionLocked(&_snapshot.dismissedHistory[index])
+            }
+        }
+        for index in mutedCardRestoreBuffer.indices {
+            if updateStoredCopy(&mutedCardRestoreBuffer[index].retainedMessages) {
+                boundCardRetentionLocked(&mutedCardRestoreBuffer[index])
+            }
+        }
         updateStoredCopy(&_snapshot.recentNotifications)
 
         let matchedPausedArrival = pausedArrivals.firstIndex(where: matchesRequest)
@@ -269,30 +280,29 @@ extension BoardEngine {
 
         // 1. Active board cards
         for cIdx in _snapshot.cards.indices {
-            if let mIdx = _snapshot.cards[cIdx].messages.firstIndex(where: matchesRequest) {
+            if let mIdx = _snapshot.cards[cIdx].retainedMessages.firstIndex(where: matchesRequest) {
                 let beforePriority = _snapshot.cards[cIdx].highestPriority
                 let beforeCard = _snapshot.cards[cIdx].isSummarizing || !inFlightSummaryFingerprints.isEmpty
                     || _snapshot.cards[cIdx].summaryText != nil || _snapshot.cards[cIdx].summaryActionTag != nil
                     ? _snapshot.cards[cIdx] : nil
                 cacheAttachmentLocked(attachment, for: notificationId)
                 let upgradedToMention = attachAndPromoteLocked(
-                    &_snapshot.cards[cIdx].messages[mIdx],
+                    &_snapshot.cards[cIdx].retainedMessages[mIdx],
                     attachment: attachment,
                     mentionsUser: mentionsUser
                 )
-                let updatedMsg = _snapshot.cards[cIdx].messages[mIdx]
+                let updatedMsg = _snapshot.cards[cIdx].retainedMessages[mIdx]
                 let cardId = _snapshot.cards[cIdx].id
                 var effects: [BoardEffect] = []
                 let cardIsVIP = _snapshot.cards[cIdx].isVIP || settings.isVIPChannel(title: _snapshot.cards[cIdx].title, thread: _snapshot.cards[cIdx].thread)
                 if !_snapshot.cards[cIdx].isPinned
                     && shouldRemoveMessageLocked(updatedMsg, settings: settings, isVIP: cardIsVIP, category: "board") {
                     if let beforeCard { cancelInFlightSummaryIfNeededLocked(for: beforeCard, to: &effects) }
-                    _snapshot.cards[cIdx].messages.remove(at: mIdx)
+                    _snapshot.cards[cIdx].retainedMessages.remove(at: mIdx)
                     _snapshot.cards[cIdx].summaryText = nil
                     _snapshot.cards[cIdx].summaryActionTag = nil
                     _snapshot.cards[cIdx].isSummarizing = false
-                    _snapshot.cards[cIdx].overflowMessageCount = 0
-                    if _snapshot.cards[cIdx].messages.isEmpty {
+                    if _snapshot.cards[cIdx].retainedMessages.isEmpty {
                         _snapshot.cards.remove(at: cIdx)
                         autoExpireGraceByCardId.removeValue(forKey: cardId)
                     }
@@ -308,6 +318,8 @@ extension BoardEngine {
                     }
                     return result(true, effects)
                 }
+                let beforeRetentionCount = _snapshot.cards[cIdx].totalMessageCount
+                boundCardRetentionLocked(&_snapshot.cards[cIdx])
                 if let beforeCard {
                     invalidateChangedSummaryLocked(for: beforeCard, at: cIdx, to: &effects)
                 }
@@ -316,8 +328,9 @@ extension BoardEngine {
                 }
                 let isTest = updatedMsg.isTest
                 let afterPriority = _snapshot.cards[cIdx].highestPriority
-                if afterPriority != beforePriority {
-                    sortAndCapCardsLocked(effects: &effects)
+                let retentionCountChanged = _snapshot.cards[cIdx].totalMessageCount != beforeRetentionCount
+                if afterPriority != beforePriority { sortAndCapCardsLocked(effects: &effects) }
+                if upgradedToMention || afterPriority != beforePriority || retentionCountChanged {
                     effects.append(.notifyActiveCountChanged(visibleCountLocked))
                 }
                 _snapshot.highlightedCardId = upgradedToMention ? cardId : nil
@@ -341,22 +354,22 @@ extension BoardEngine {
 
         // 2. Snoozed cards
         for sIdx in _snapshot.snoozedCards.indices {
-            if let mIdx = _snapshot.snoozedCards[sIdx].card.messages.firstIndex(where: matchesRequest) {
+            if let mIdx = _snapshot.snoozedCards[sIdx].card.retainedMessages.firstIndex(where: matchesRequest) {
                 cacheAttachmentLocked(attachment, for: notificationId)
                 let upgradedToMention = attachAndPromoteLocked(
-                    &_snapshot.snoozedCards[sIdx].card.messages[mIdx],
+                    &_snapshot.snoozedCards[sIdx].card.retainedMessages[mIdx],
                     attachment: attachment,
                     mentionsUser: mentionsUser
                 )
-                let promotedMsg = _snapshot.snoozedCards[sIdx].card.messages[mIdx]
+                let promotedMsg = _snapshot.snoozedCards[sIdx].card.retainedMessages[mIdx]
                 let isTest = promotedMsg.isTest
 
                 var effects: [BoardEffect] = []
                 let cardIsVIP = _snapshot.snoozedCards[sIdx].card.isVIP || settings.isVIPChannel(title: _snapshot.snoozedCards[sIdx].card.title, thread: _snapshot.snoozedCards[sIdx].card.thread)
                 if !_snapshot.snoozedCards[sIdx].card.isPinned
                     && shouldRemoveMessageLocked(promotedMsg, settings: settings, isVIP: cardIsVIP, category: "board") {
-                    _snapshot.snoozedCards[sIdx].card.messages.remove(at: mIdx)
-                    if _snapshot.snoozedCards[sIdx].card.messages.isEmpty {
+                    _snapshot.snoozedCards[sIdx].card.retainedMessages.remove(at: mIdx)
+                    if _snapshot.snoozedCards[sIdx].card.retainedMessages.isEmpty {
                         _snapshot.snoozedCards.remove(at: sIdx)
                         effects.append(.scheduleNextSnoozeWake(at: rescheduleSnoozeWakeLocked()))
                     } else {
@@ -367,9 +380,10 @@ extension BoardEngine {
                     }
                     return result(true, effects)
                 }
+                boundCardRetentionLocked(&_snapshot.snoozedCards[sIdx].card)
                 if upgradedToMention && !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) {
                     let entry = _snapshot.snoozedCards.remove(at: sIdx)
-                    logMessagesLocked(entry.card.messages, category: "board", event: "snoozeWoke", reason: "mentionPromotion")
+                    logMessagesLocked(entry.card.retainedMessages, category: "board", event: "snoozeWoke", reason: "mentionPromotion")
                     let nextWake = rescheduleSnoozeWakeLocked()
                     let wokenId = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
                     sortAndCapCardsLocked(effects: &effects)
@@ -435,7 +449,7 @@ extension BoardEngine {
                 let item = pending.item
                 var effects = showBatchLocked([item], bypassFilter: false, origin: .enrichment)
                 let accepted = _snapshot.cards.contains(where: { card in
-                    card.messages.contains(where: { $0.id == item.id })
+                    card.retainedMessages.contains(where: { $0.id == item.id })
                 }) || bannerNotifications.contains(where: { $0.id == item.id })
                 if accepted {
                     effects.append(.notifyPromotedToMention)

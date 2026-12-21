@@ -24,7 +24,7 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
     func testExpandedCardScrollToBottomOverflowRepeatNarrowMuteAndAttachmentHost() throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         var messages: [DoorayNotification] = []
-        for idx in 0..<8 {
+        for idx in 0..<12 {
             messages.append(
                 DoorayNotification(
                     recId: Int64(200 - idx),
@@ -48,14 +48,8 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
                 )
             )
         }
-        let card = ChannelCard(
-            channelId: "ch-1",
-            title: "배포알림방",
-            messages: messages,
-            isPinned: true,
-            overflowMessageCount: 4,
-            isVIP: false
-        )
+        var card = ChannelCard(channelId: "ch-1", title: "배포알림방", messages: messages, isPinned: true)
+        card.messageDisplayLimit = 8
         let cardView = BoardCardView(
             frame: NSRect(x: 0, y: 0, width: 320, height: 280),
             card: card,

@@ -66,9 +66,7 @@ public struct DefaultBoardPresenter: BoardPresenterProtocol {
         calendar: Calendar,
         motionInput: AccessibilityMotionInput
     ) -> BoardViewState {
-        let highMessageCount = snapshot.cards.reduce(0) { acc, card in
-            acc + card.messages.filter { $0.priority.isHighPriority }.count
-        }
+        let highMessageCount = snapshot.cards.reduce(0) { $0 + $1.highPriorityMessageCount }
         let header = BoardHeaderViewState(
             roomCount: snapshot.cards.count,
             highPriorityCount: highMessageCount,

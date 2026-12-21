@@ -89,6 +89,37 @@ final class EndToEndContractTests: XCTestCase {
         }
     }
 
+    func testBoardHeaderCountsOlderMentionAndDMRows() {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        let settings = h.settings.load()
+        let now = h.clock.now()
+        let panel = DedicatedBoardPanel(
+            frame: NSRect(x: -5000, y: -5000, width: 1280, height: 800),
+            settings: settings,
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true, differentiateWithoutColor: true) },
+            snoozeOptionsProvider: { [] }, displaysProvider: { [h.display] }, nowProvider: { now }
+        )
+        defer { panel.close() }
+        let messages = (0..<10).map { index in
+            let priority: PriorityTier = index == 0 ? .mention : (index == 1 ? .dm : .group)
+            return DoorayNotification(
+                recId: Int64(index + 1), title: "Example Room", subtitle: nil, body: "Update \(index)",
+                priority: priority,
+                deliveredDate: now.addingTimeInterval(Double(index)), isTest: false, channelId: "101"
+            )
+        }
+        h.engine.showBatch(messages)
+        let snapshot = h.engine.snapshot
+        XCTAssertEqual(snapshot.cards.first?.messages.count, 8)
+        XCTAssertEqual(h.engine.visibleHighPriorityCount, 2)
+        let controls = h.coordinator.buildQuickControlState(displays: [h.display])
+        XCTAssertEqual(controls.highPriorityItems.map(\.priority), [.mention])
+        panel.update(snapshot: snapshot, settings: settings)
+        let labels = allSubviews(in: panel.headerViewForTesting).compactMap { ($0 as? NSTextField)?.stringValue }
+        XCTAssertTrue(labels.contains("@멘션 1 · DM 1"), "\(labels)")
+    }
+
     private final class FixedClock: @unchecked Sendable, ClockPort {
         var current: Date
         init(_ date: Date) { self.current = date }

@@ -571,13 +571,9 @@ public final class BoardHeaderView: HoverTrackingHeaderView {
         var dmMsgCount = 0
         for card in cards {
             totalMsgs += card.totalMessageCount
-            for message in card.messages {
-                switch message.priority {
-                case .mention: mentionMsgCount += 1
-                case .dm: dmMsgCount += 1
-                default: break
-                }
-            }
+            let counts = card.highPriorityCounts
+            mentionMsgCount += counts.mentions
+            dmMsgCount += counts.directMessages
         }
 
         if !cards.isEmpty {

@@ -240,6 +240,27 @@ struct ReadSyncAndFilterTests {
         #expect(engine.snapshot.pausedCatchUpSummary == nil)
     }
 
+    @Test(arguments: [false, true])
+    func humanOnlyCountsOnlyEligibleOverflow(oldestIsBot: Bool) throws {
+        let (engine, store) = makeEngine(SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll))
+        let oldest = message(1, priority: oldestIsBot ? .bot : .group)
+        let retained = (2...9).map { message(Int64($0)) }
+        for arrival in [oldest] + retained {
+            engine.show(arrival)
+        }
+
+        let before = try #require(engine.snapshot.cards.first)
+        try #require(before.messages.map(\.id) == retained.reversed().map(\.id))
+        try #require(before.totalMessageCount == 9)
+
+        store.update { $0.filterMode = .humanOnly }
+        engine.applyFilterChanges()
+
+        let after = try #require(engine.snapshot.cards.first)
+        #expect(after.messages.map(\.id) == before.messages.map(\.id))
+        #expect(after.totalMessageCount == (oldestIsBot ? 8 : 9))
+    }
+
     @Test func partialReadKeepsNewerAndUnknownMessagesInTheSameCard() {
         let (engine, _) = makeEngine()
         let thread = ThreadIdentity(channelId: "101", parentRoom: "개발팀", topic: "운영")
@@ -345,6 +366,129 @@ struct ReadSyncAndFilterTests {
         #expect(remaining.count == 5)
         #expect(Set(remaining.map(\.id)) == Set(arrivals.map(\.id)).subtracting(presented.map(\.id)))
         #expect(engine.snapshot.pausedArrivalCount == 0)
+    }
+
+    @Test(arguments: [28, 29, 50])
+    func readPrefixAfterHistoryEviction(count: Int) throws {
+        let (engine, _) = makeEngine(SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll))
+        let thread = ThreadIdentity(channelId: "101", parentRoom: "Example", topic: "Review")
+        let replies = (1...count).map { message(Int64($0), seq: Int64($0), thread: thread) }
+        engine.showBatch(replies, bypassFilter: false)
+        try #require(engine.snapshot.cards.first?.totalMessageCount == count)
+        engine.markThreadRead(channelId: thread.channelId, through: 1)
+        #expect(engine.snapshot.cards.first?.totalMessageCount == count - 1)
+        engine.markThreadRead(channelId: thread.channelId, through: Int64(count - 8))
+        #expect(engine.snapshot.cards.first?.totalMessageCount == 8)
+    }
+
+    @Test(arguments: [8, 9])
+    func lateReadAndKeywordOverflow(count: Int) throws {
+        let thread = ThreadIdentity(channelId: "101", parentRoom: "Example", topic: "Review")
+        for lateRead in [false, true] {
+            let (engine, store) = makeEngine(SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll))
+            let items = (1...count).map { message(Int64($0), thread: thread) }
+            engine.showBatch(items, bypassFilter: false)
+            try #require(engine.snapshot.cards.first?.totalMessageCount == count)
+            if lateRead {
+                engine.show(message(1, seq: 1, thread: thread))
+                try #require(engine.snapshot.recentNotifications.contains { $0.id == items[0].id && $0.channelSeq == 1 })
+                engine.markThreadRead(channelId: thread.channelId, through: 1)
+            } else {
+                store.update { $0.mutedKeywords = [items.last!.body] }
+                engine.applyFilterChanges()
+            }
+            #expect(engine.snapshot.cards.first?.totalMessageCount == count - 1, "lateRead=\(lateRead)")
+        }
+    }
+
+    @Test(arguments: [8, 9])
+    func selectiveReadKeepsUnsequencedOldest(count: Int) throws {
+        let (engine, _) = makeEngine(SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll))
+        let thread = ThreadIdentity(channelId: "101", parentRoom: "Example", topic: "Review")
+        let unknown = message(1, thread: thread)
+        let replies = (2...count).map { message(Int64($0), seq: Int64($0), thread: thread) }
+        engine.showBatch([unknown] + replies, bypassFilter: false)
+        try #require(engine.snapshot.cards.first?.totalMessageCount == count)
+        engine.markThreadRead(channelId: thread.channelId, through: Int64(count))
+        #expect(engine.snapshot.cards.first?.messages.map(\.id) == [unknown.id])
+        engine.markChannelRead(channelId: thread.channelId, knownTitles: [])
+        #expect(engine.snapshot.dailyHandledCount == count)
+    }
+
+    @Test(arguments: [8, 9])
+    func handledReadIncludesOlderRows(count: Int) throws {
+        let (engine, _) = makeEngine(SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll))
+        let replies = (1...count).map { message(Int64($0), priority: .dm) }
+        engine.showBatch(replies, bypassFilter: false)
+        try #require(engine.snapshot.cards.first?.totalMessageCount == count)
+        #expect(engine.visibleHighPriorityCount == count)
+        engine.markAllRead()
+        #expect(engine.snapshot.cards.isEmpty)
+        #expect(engine.snapshot.dailyHandledCount == count)
+        #expect(engine.snapshot.dailyHandledHighPriorityCount == count)
+    }
+
+    @Test(arguments: [0, 1])
+    func replayThenUndoCountsEachReceiptOnce(index: Int) throws {
+        let (engine, _) = makeEngine(SettingsSnapshot(displayMode: .dedicatedBoard))
+        let items = (1...9).map { message(Int64($0)) }
+        engine.showBatch(items, bypassFilter: false)
+        let original = try #require(engine.snapshot.cards.first)
+        engine.dismissCard(cardId: original.id)
+        engine.replayNotification(id: items[index].id)
+        try #require(engine.snapshot.cards.first?.totalMessageCount == 1)
+        _ = engine.restoreLastDismissed()
+        #expect(engine.snapshot.cards.first?.totalMessageCount == 9)
+    }
+
+    @Test func receiptCapacityRetiresRowsWithoutLeavingUnaccountableCounts() throws {
+        let (engine, _) = makeEngine(SettingsSnapshot(displayMode: .dedicatedBoard))
+        let thread = ThreadIdentity(channelId: "101", parentRoom: "Example", topic: "Review")
+        let replies = (1...260).map { message(Int64($0), seq: Int64($0), thread: thread) }
+        engine.showBatch(replies, bypassFilter: false)
+
+        let card = try #require(engine.snapshot.cards.first)
+        #expect(card.messages.map(\.channelSeq) == Array((253...260).reversed()).map(Int64.init))
+        #expect(card.totalMessageCount == 256)
+
+        engine.markThreadRead(channelId: thread.channelId, through: 5)
+        #expect(engine.snapshot.cards.first?.totalMessageCount == 255)
+        #expect(engine.snapshot.dailyHandledCount == 1)
+        engine.markAllRead()
+        #expect(engine.snapshot.cards.isEmpty)
+        #expect(engine.snapshot.dailyHandledCount == 256)
+    }
+
+    enum HiddenRowTransition: CaseIterable {
+        case active, snoozed, muted, dismissed
+    }
+
+    @Test(arguments: HiddenRowTransition.allCases)
+    func olderEligibleRowsReturnAfterNewerRowsAreRemoved(transition: HiddenRowTransition) throws {
+        let (engine, store) = makeEngine(SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll))
+        let older = message(1, priority: .dm, body: "Review decision")
+        let newer = (2...10).map { message(Int64($0), body: "[broadcast] Update \($0)") }
+        engine.showBatch([older] + newer, bypassFilter: false)
+        let card = try #require(engine.snapshot.cards.first)
+        try #require(card.messages.count == 8 && card.totalMessageCount == 10)
+        switch transition {
+        case .active: break
+        case .snoozed: engine.snoozeCard(cardId: card.id, duration: 600)
+        case .muted: engine.muteChannelTemporarily(title: room, duration: 600)
+        case .dismissed: engine.dismissCard(cardId: card.id)
+        }
+        store.update { $0.mutedKeywords = ["[broadcast]"] }
+        engine.applyFilterChanges()
+        switch transition {
+        case .active: break
+        case .snoozed: engine.wakeSnoozedCard(cardId: card.id)
+        case .muted: engine.undoTemporaryMuteChannel(title: room)
+        case .dismissed: _ = engine.restoreLastDismissed()
+        }
+        let restored = try #require(engine.snapshot.cards.first)
+        #expect(restored.messages.map(\.id) == [older.id])
+        #expect(restored.totalMessageCount == 1)
+        #expect(engine.visibleHighPriorityCount == 1)
     }
 
     @Test func partialReadKeepsLaterIdenticalSequencedThreadBotReply() {

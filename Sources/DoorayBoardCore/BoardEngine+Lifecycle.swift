@@ -78,7 +78,7 @@ extension BoardEngine {
 
         if let cardIdx = _snapshot.cards.firstIndex(where: { $0.id == cardId }) {
             thread = _snapshot.cards[cardIdx].thread
-            channelSeq = _snapshot.cards[cardIdx].messages.first?.channelSeq
+            channelSeq = _snapshot.cards[cardIdx].retainedMessages.first?.channelSeq
             cardTitle = _snapshot.cards[cardIdx].title
             channelId = _snapshot.cards[cardIdx].channelId
             if channelId == nil,
@@ -90,9 +90,9 @@ extension BoardEngine {
                     let beforeCount = _snapshot.cards.count
                     let beforeIds = _snapshot.cards.map(\.id)
                     _snapshot.cards[cardIdx].channelId = resolved
-                    for j in _snapshot.cards[cardIdx].messages.indices where _snapshot.cards[cardIdx].messages[j].channelId == nil {
-                        _snapshot.cards[cardIdx].messages[j].channelId = resolved
-                        _snapshot.cards[cardIdx].messages[j].channelIdInferredFromTitle = true
+                    for j in _snapshot.cards[cardIdx].retainedMessages.indices where _snapshot.cards[cardIdx].retainedMessages[j].channelId == nil {
+                        _snapshot.cards[cardIdx].retainedMessages[j].channelId = resolved
+                        _snapshot.cards[cardIdx].retainedMessages[j].channelIdInferredFromTitle = true
                     }
                     mergeCardsWithSameChannelIdLocked(to: &preEffects)
                     sortAndCapCardsLocked(effects: &preEffects)
@@ -209,7 +209,7 @@ extension BoardEngine {
             if bannerNotifications.contains(where: { $0.id == notificationId }) {
                 return .cardOrBanner(notificationId)
             }
-            if let card = _snapshot.cards.first(where: { $0.id == notificationId || $0.messages.contains(where: { $0.id == notificationId }) }) {
+            if let card = _snapshot.cards.first(where: { $0.id == notificationId || $0.retainedMessages.contains(where: { $0.id == notificationId }) }) {
                 return .cardOrBanner(card.id)
             }
             let settings = settingsStore.load()
@@ -685,9 +685,9 @@ extension BoardEngine {
             failedSummaryFingerprints.removeAll()
             failedSummaryFingerprintOrder.removeAll()
             var liveIds: Set<UUID> = []
-            for card in _snapshot.cards { liveIds.formUnion(card.messages.map(\.id)) }
-            for entry in _snapshot.snoozedCards { liveIds.formUnion(entry.card.messages.map(\.id)) }
-            for card in _snapshot.dismissedHistory { liveIds.formUnion(card.messages.map(\.id)) }
+            for card in _snapshot.cards { liveIds.formUnion(card.retainedMessages.map(\.id)) }
+            for entry in _snapshot.snoozedCards { liveIds.formUnion(entry.card.retainedMessages.map(\.id)) }
+            for card in _snapshot.dismissedHistory { liveIds.formUnion(card.retainedMessages.map(\.id)) }
             for msg in _snapshot.recentNotifications { liveIds.insert(msg.id) }
             for msg in bannerNotifications { liveIds.insert(msg.id) }
             attachmentCache = attachmentCache.filter { liveIds.contains($0.key) }

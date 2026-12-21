@@ -53,6 +53,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     let maxVisibleBanners = 4
     let maxBoardCards = 30
     let maxMessagesPerCard = 8
+    let maxRetainedMessagesPerCard = 256
+    let maxHiddenTextBytesPerCard = 512 * 1024
+    let maxReceiptsPerCardRow = 256
     let maxDismissedHistory = 15
     let maxRecentNotifications = 20
     let maxPausedArrivals = 50
@@ -167,7 +170,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if _snapshot.displayMode == .dedicatedBoard {
-            return _snapshot.cards.reduce(0) { $0 + $1.messages.count { $0.priority.isHighPriority } }
+            return _snapshot.cards.reduce(0) { $0 + $1.highPriorityMessageCount }
         }
         return bannerNotifications.count { $0.priority.isHighPriority }
     }
@@ -195,7 +198,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 .filter { $0.highestPriority.isHighPriority }
                 .prefix(8)
                 .map { card in
-                    let latest = card.messages.first
+                    let latest = card.retainedMessages.first
                     let snippet = latest?.cleanBody.replacingOccurrences(of: "\n", with: " ") ?? ""
                     return HighPriorityMenuItem(
                         id: card.id,
@@ -224,7 +227,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         for card in _snapshot.cards where card.highestPriority.isHighPriority {
             let key = card.channelId ?? ChannelTitleMatcher.normalize(card.title)
             guard seenChannelKeys.insert(key).inserted else { continue }
-            let latest = card.messages.first
+            let latest = card.retainedMessages.first
             let snippet = latest?.cleanBody.replacingOccurrences(of: "\n", with: " ") ?? ""
             items.append(HighPriorityMenuItem(
                 id: card.id,
@@ -758,8 +761,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         guard let idx = _snapshot.cards.firstIndex(where: { $0.id == cardId }) else { return [] }
         let removed = _snapshot.cards.remove(at: idx)
         autoExpireGraceByCardId.removeValue(forKey: cardId)
-        recordHandledMessagesLocked(removed.messages)
-        logMessagesLocked(removed.messages, category: "board", event: "dismissed", reason: "user")
+        recordHandledMessagesLocked(removed.retainedMessages)
+        logMessagesLocked(removed.retainedMessages, category: "board", event: "dismissed", reason: "user")
         archiveDismissedLocked(removed)
         _snapshot.highlightedCardId = nil
         _snapshot.pulseHighPriority = false
@@ -791,11 +794,10 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         // A banner may also be on the board (e.g. after a snooze wake in banner mode).
         var cardsMutated = false
         for cIdx in _snapshot.cards.indices.reversed() {
-            guard _snapshot.cards[cIdx].messages.contains(where: { removedIds.contains($0.id) }) else { continue }
             let before = _snapshot.cards[cIdx]
-            _snapshot.cards[cIdx].messages.removeAll { removedIds.contains($0.id) }
+            guard _snapshot.cards[cIdx].removeReceipts(where: { _, receipt in removedIds.contains(receipt.id) }) else { continue }
             cardsMutated = true
-            if _snapshot.cards[cIdx].messages.isEmpty {
+            if _snapshot.cards[cIdx].retainedMessages.isEmpty {
                 cancelInFlightSummaryIfNeededLocked(for: before, to: &effects)
                 _snapshot.cards.remove(at: cIdx)
                 autoExpireGraceByCardId.removeValue(forKey: before.id)
@@ -843,8 +845,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         for card in _snapshot.cards where includePinned || !card.isPinned {
             autoExpireGraceByCardId.removeValue(forKey: card.id)
             cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
-            recordHandledMessagesLocked(card.messages)
-            logMessagesLocked(card.messages, category: "board", event: "dismissed", reason: "clearBoard")
+            recordHandledMessagesLocked(card.retainedMessages)
+            logMessagesLocked(card.retainedMessages, category: "board", event: "dismissed", reason: "clearBoard")
         }
         for card in _snapshot.cards.reversed() where includePinned || !card.isPinned {
             archiveDismissedLocked(card)
@@ -869,7 +871,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
         if !_snapshot.snoozedCards.isEmpty {
             for entry in _snapshot.snoozedCards {
-                logMessagesLocked(entry.card.messages, category: "board", event: "dismissed", reason: "clearSnoozed")
+                logMessagesLocked(entry.card.retainedMessages, category: "board", event: "dismissed", reason: "clearSnoozed")
             }
             _snapshot.snoozedCards.removeAll()
             _ = rescheduleSnoozeWakeLocked()
@@ -907,8 +909,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         for card in targets {
             autoExpireGraceByCardId.removeValue(forKey: card.id)
             cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
-            recordHandledMessagesLocked(card.messages)
-            logMessagesLocked(card.messages, category: "board", event: "dismissed", reason: "clearBots")
+            recordHandledMessagesLocked(card.retainedMessages)
+            logMessagesLocked(card.retainedMessages, category: "board", event: "dismissed", reason: "clearBots")
         }
         for card in targets.reversed() {
             archiveDismissedLocked(card)
@@ -949,12 +951,12 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         var effects: [BoardEffect] = []
         var targetId: UUID?
         for var partition in ([restored] + separated).reversed() {
-            partition.messages.removeAll { message in
-                !message.isTest && settings.isChannelMuted(message.title, at: now, thread: message.thread)
+            partition.retainedMessages.removeAll { message in
+                !message.isTest && settings.isChannelMuted(message, at: now)
             }
             filterCardForUndoLocked(&partition, settings: settings)
-            guard !partition.messages.isEmpty else { continue }
-            logMessagesLocked(partition.messages, category: "board", event: "dismissRestored", reason: "user")
+            guard !partition.retainedMessages.isEmpty else { continue }
+            logMessagesLocked(partition.retainedMessages, category: "board", event: "dismissRestored", reason: "user")
             targetId = mergeRestoredOrWokenCardLocked(partition, to: &effects)
         }
         guard let targetId else { return (nil, [.renderBoard(_snapshot)]) }
