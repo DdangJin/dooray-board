@@ -866,13 +866,23 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         return effects
     }
 
+    package func dismissActiveNotifications() -> [BoardEffect] {
+        lock.lock()
+        defer { lock.unlock() }
+        return dismissAllLocked(includeDeferred: false)
+    }
+
     @discardableResult
     public func dismissAll() -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
+        return dismissAllLocked(includeDeferred: true)
+    }
+
+    private func dismissAllLocked(includeDeferred: Bool) -> [BoardEffect] {
         _snapshot.isBannerStackHidden = false
 
-        if !_snapshot.snoozedCards.isEmpty {
+        if includeDeferred && !_snapshot.snoozedCards.isEmpty {
             for entry in _snapshot.snoozedCards {
                 logMessagesLocked(entry.card.retainedMessages, category: "board", event: "dismissed", reason: "clearSnoozed")
             }
@@ -888,16 +898,16 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             logMessagesLocked(bannerNotifications, category: "toast", event: "dismissed", reason: "clearAll")
             bannerNotifications.removeAll()
         }
-        pendingFilteredForEnrichment.removeAll()
-        pendingFilteredOrder.removeAll()
-        pausedArrivals.removeAll()
-        updatePausedCatchUpSnapshotLocked()
-        effects.append(contentsOf: [
-            .dismissAllBanners,
-            .scheduleNextSnoozeWake(at: nil),
-            .notifyActiveCountChanged(0),
-            .renderBoard(_snapshot),
-        ])
+        effects.append(.dismissAllBanners)
+        if includeDeferred {
+            pendingFilteredForEnrichment.removeAll()
+            pendingFilteredOrder.removeAll()
+            pausedArrivals.removeAll()
+            updatePausedCatchUpSnapshotLocked()
+            effects.append(.scheduleNextSnoozeWake(at: nil))
+        }
+        effects.append(.notifyActiveCountChanged(0))
+        effects.append(.renderBoard(_snapshot))
         return effects
     }
 

@@ -1817,6 +1817,71 @@ final class AppSessionCoordinatorTests: XCTestCase {
         return cardID
     }
 
+    func testCLIClearRemovesActiveCardsAndPreservesDeferredNotifications() throws {
+        for mode in [DisplayMode.dedicatedBoard, .banner] {
+            let h = makeHarness()
+            defer { h.overlay.stop() }
+
+            let pinnedID = try showOnlyPinnedCard(in: h)
+            let deferred = bannerNote(902, "Remind me later", room: "9002")
+            h.coordinator.handleWatcherEvent(.notifications([deferred]))
+            let card = try XCTUnwrap(h.engine.snapshot.cards.first { $0.messages.first?.id == deferred.id })
+            h.coordinator.applyEffects(h.engine.snoozeCard(cardId: card.id, duration: 60))
+            let snooze = try XCTUnwrap(h.engine.snapshot.snoozedCards.first)
+
+            h.coordinator.selectDisplayMode(mode)
+            let active = bannerNote(903, "Clear this alert", room: "9003")
+            h.coordinator.handleWatcherEvent(.notifications([active]))
+            if mode == .banner {
+                XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), [active.id])
+            } else {
+                XCTAssertEqual(h.engine.snapshot.cards.count, 2)
+            }
+
+            h.coordinator.togglePause()
+            let buffered = bannerNote(904, "Arrived while paused", room: "9004")
+            h.coordinator.handleWatcherEvent(.notifications([buffered]))
+            XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 1)
+
+            h.coordinator.handleClearCommand()
+
+            XCTAssertTrue(h.engine.snapshot.cards.isEmpty, "\(mode)")
+            XCTAssertTrue(h.engine.snapshot.dismissedHistory.contains { $0.id == pinnedID }, "\(mode)")
+            XCTAssertEqual(h.overlay.activeBannerCount, 0, "\(mode)")
+            XCTAssertEqual(h.engine.snapshot.snoozedCards, [snooze], "\(mode)")
+            XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 1, "\(mode)")
+
+            h.coordinator.resumePause()
+            h.coordinator.showPausedArrivals()
+            h.clock.current = snooze.wakeAt
+            h.coordinator.applyEffects(h.engine.wakeDueSnoozedCards())
+            let delivered = mode == .banner
+                ? h.overlay.presentedBannerDeliveries
+                : h.engine.snapshot.cards.flatMap(\.messages)
+            XCTAssertEqual(Set(delivered.map(\.id)), Set([buffered.id, deferred.id]), "\(mode)")
+        }
+    }
+
+    func testCLIClearDoesNotDiscardNotificationAwaitingEnrichment() async {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, filterMode: .dmAndMentionOnly, mentionKeywords: ["@김개발"]
+        ))
+        defer { h.overlay.stop() }
+        h.enricher.nextResult = NotificationAttachment(title: "Review", text: "@김개발 확인", titleLink: nil, colorHex: nil)
+        var pending = bannerNote(905, "New task comment", room: "9005")
+        pending.priority = .bot
+        h.coordinator.handleWatcherEvent(.notifications([pending]))
+        XCTAssertTrue(h.engine.snapshot.cards.isEmpty)
+        XCTAssertEqual(h.enricher.enrichCalls.map(\.0), [pending.id])
+
+        h.coordinator.handleClearCommand()
+
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [pending.id])
+    }
+
     func testClearHotKeyPreservesOnlyPinnedCard() throws {
         let h = makeHarness()
         defer { h.overlay.stop() }

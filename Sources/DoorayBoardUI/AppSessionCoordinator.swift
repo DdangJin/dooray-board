@@ -1580,7 +1580,7 @@ public final class AppSessionCoordinator {
 
     public func handleClearCommand() {
         logger?.log("cli", "clearReceived")
-        applyEffects(engine.dismissAll())
+        applyEffects(engine.dismissActiveNotifications())
     }
 
     public func handleSimulateRead(all: Bool, channelId: String?) {

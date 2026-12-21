@@ -96,7 +96,8 @@ public enum CLIParser {
         --attachment-color <hex>   Attachment accent color (e.g. #6a7dd0)
         --attachment-link <url>    Attachment clickable URL (http/https)
                                    Attachment color/link require a nonblank attachment title or text
-      --clear                      Clear all cards from the board
+      --clear                      Clear all active cards and banners, including pinned cards
+                                   Keeps snoozed cards and arrivals buffered while paused
       --pause                      Pause incoming notifications on the running instance
       --resume                     Resume incoming notifications on the running instance
       --hide                       Hide the dedicated board panel on the running instance

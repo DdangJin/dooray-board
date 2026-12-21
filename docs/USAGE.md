@@ -248,6 +248,7 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 `--dry-run`은 원격 제어 전용입니다. 방식이 충돌하면 아무 작업도 하지 않고 종료 코드 2를 반환합니다.
 원격 제어의 성공 문구는 요청을 보냈다는 뜻입니다. 실행 중인 앱이 받아 처리했는지는 확인하지 않습니다.
 `--dry-run`에서 대화방 ID가 `all`이나 `none`이면 `channel:"all"` 또는 `channel:"none"`으로 구분합니다.
+`--clear`는 고정 카드를 포함해 현재 보드 카드와 배너를 지웁니다. 보류한 알림과 일시정지 중 대기 목록은 유지합니다.
 
 `--display`의 화면 이름과 `--channel-id`, `--simulate-read-channel`, `--probe-enrich`의 대화방 ID는 공백만으로 지정할 수 없습니다.
 `--attachment-color` 또는 `--attachment-link`를 쓰려면 `--attachment-title`이나 `--attachment-text`에 표시할 내용을 지정하세요.
