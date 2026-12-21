@@ -1,3 +1,4 @@
+import Darwin
 import DoorayBoardCore
 import Foundation
 import Testing
@@ -35,11 +36,28 @@ struct CLIAndLockIntegrationTests {
     }
 
     private static func runSandboxed(
-        binary: URL, arguments: [String], in directory: URL? = nil
+        binary: URL, arguments: [String], in directory: URL? = nil,
+        renderingIn output: URL? = nil, forbidReplacing protectedFile: URL? = nil
     ) throws -> (status: Int32, stdout: String, stderr: String) {
         let process = Process()
-        // Even if parsing accepts a bad command, block live IPC, network access, and file writes.
-        let profile = "(version 1) (allow default) (deny mach-lookup) (deny network*) (deny file-write*)"
+        // Screen capture needs AppKit services, but all writes stay under the synthetic fixture.
+        var profile = "(version 1) (allow default) (deny network*) (deny file-write*)"
+        if let output {
+            func kernelPath(_ url: URL) throws -> String {
+                guard let path = realpath(url.path, nil) else {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                defer { free(path) }
+                return String(cString: path)
+            }
+            profile += " (allow file-write* (subpath \(try kernelPath(output).debugDescription)))"
+            if let protectedFile {
+                profile += " (deny file-write-unlink (literal \(try kernelPath(protectedFile).debugDescription)))"
+            }
+        } else {
+            // Even if parsing accepts a bad command, block live IPC.
+            profile += " (deny mach-lookup)"
+        }
         process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
         process.arguments = ["-p", profile, binary.path] + arguments
 
@@ -246,6 +264,104 @@ struct CLIAndLockIntegrationTests {
                 #expect(result.status == 0)
                 #expect(result.stdout.contains("Usage: DoorayBoardScreenshots"))
             }
+        }
+    }
+
+    private static let screenshotFiles = [
+        "board-multi.png", "board-attachments.png", "board-hero.png", "board-standby.png",
+        "banner-mode.png", "banner-expanded.png",
+    ]
+
+    @Test("Unsafe screenshot destinations leave the whole previous set untouched")
+    func screenshotRejectsUnsafeDestinations() throws {
+        let binary = try Self.locateDoorayBoardBinary().deletingLastPathComponent()
+            .appendingPathComponent("DoorayBoardScreenshots")
+        try withTempDirectory { directory in
+            let files = FileManager.default
+            let output = directory.appendingPathComponent("screenshots")
+            try files.createDirectory(at: output, withIntermediateDirectories: false)
+            let originals = Self.screenshotFiles.dropLast().map { output.appendingPathComponent($0) }
+            let original = Data("original".utf8)
+            for url in originals { try original.write(to: url) }
+
+            let last = output.appendingPathComponent("banner-expanded.png")
+            let referent = directory.appendingPathComponent("untouched.png")
+            let missing = directory.appendingPathComponent("missing.png")
+            try original.write(to: referent)
+            try files.createDirectory(at: last, withIntermediateDirectories: false)
+            for target in [nil, referent, missing] as [URL?] {
+                if let target { try files.createSymbolicLink(at: last, withDestinationURL: target) }
+                let result = try Self.runSandboxed(
+                    binary: binary, arguments: ["--output", output.path], in: directory, renderingIn: directory
+                )
+                #expect(result.status == 1)
+                #expect(result.stdout.isEmpty)
+                #expect(result.stderr.contains("banner-expanded.png"))
+                for url in originals {
+                    #expect(try Data(contentsOf: url) == original, "\(url.lastPathComponent) was replaced")
+                }
+                if let target {
+                    #expect(try files.destinationOfSymbolicLink(atPath: last.path) == target.path)
+                } else {
+                    #expect(try files.contentsOfDirectory(atPath: last.path).isEmpty)
+                }
+                #expect(Set(try files.contentsOfDirectory(atPath: output.path)) == Set(Self.screenshotFiles))
+                try files.removeItem(at: last)
+            }
+            #expect(try Data(contentsOf: referent) == original)
+            #expect(!files.fileExists(atPath: missing.path))
+
+            let outputLink = directory.appendingPathComponent("linked-screenshots")
+            try files.createSymbolicLink(at: outputLink, withDestinationURL: output)
+            let linked = try Self.runSandboxed(
+                binary: binary, arguments: ["--output", outputLink.path], in: directory, renderingIn: directory
+            )
+            #expect(linked.status == 1)
+            #expect(linked.stdout.isEmpty)
+            #expect(linked.stderr.contains("linked-screenshots"))
+            #expect(try files.destinationOfSymbolicLink(atPath: outputLink.path) == output.path)
+            #expect(Set(try files.contentsOfDirectory(atPath: output.path)) == Set(Self.screenshotFiles.dropLast()))
+            for url in originals { #expect(try Data(contentsOf: url) == original) }
+        }
+    }
+
+    @Test("Screenshot publication replaces all six PNGs or rolls back a late replacement failure")
+    func screenshotPublishesCompleteSet() throws {
+        let binary = try Self.locateDoorayBoardBinary().deletingLastPathComponent()
+            .appendingPathComponent("DoorayBoardScreenshots")
+        try withTempDirectory { directory in
+            let files = FileManager.default
+            let destinations = Self.screenshotFiles.map { directory.appendingPathComponent($0) }
+            // Include both paths to be restored and paths that must remain absent.
+            let originals = [destinations[0], destinations[2], destinations[5]]
+            let original = Data("original".utf8)
+            for url in originals { try original.write(to: url) }
+            let unrelated = directory.appendingPathComponent("unrelated.txt")
+            try original.write(to: unrelated)
+
+            let failed = try Self.runSandboxed(
+                binary: binary, arguments: ["--output", "."], in: directory, renderingIn: directory,
+                forbidReplacing: destinations[5]
+            )
+            #expect(failed.status == 1)
+            #expect(failed.stdout.isEmpty)
+            #expect(failed.stderr.contains("banner-expanded.png: could not publish PNG"), "\(failed.stderr)")
+            #expect(Set(try files.contentsOfDirectory(atPath: directory.path))
+                == Set((originals + [unrelated]).map(\.lastPathComponent)))
+            for url in originals { #expect(try Data(contentsOf: url) == original) }
+
+            let succeeded = try Self.runSandboxed(
+                binary: binary, arguments: ["--output", "."], in: directory, renderingIn: directory
+            )
+            #expect(succeeded.status == 0, "\(succeeded.stderr)")
+            #expect(succeeded.stdout.contains("Rendered 6 screenshots"))
+            #expect(Set(try files.contentsOfDirectory(atPath: directory.path))
+                == Set((destinations + [unrelated]).map(\.lastPathComponent)))
+            for url in destinations {
+                let data = try Data(contentsOf: url)
+                #expect(data.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]), "\(url.lastPathComponent) is not a PNG")
+            }
+            #expect(try Data(contentsOf: unrelated) == original)
         }
     }
 

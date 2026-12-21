@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import DoorayBoardCore
 import DoorayBoardUI
 import Foundation
@@ -30,18 +31,116 @@ struct DoorayBoardScreenshotsMain {
         var description: String { "\(path): \(reason)" }
     }
 
-    private static func renderAll(to outputDir: String) -> Int32 {
-        NSApplication.shared.setActivationPolicy(.prohibited)
+    private enum Screenshot: String, CaseIterable {
+        case boardMulti = "board-multi.png"
+        case boardAttachments = "board-attachments.png"
+        case boardHero = "board-hero.png"
+        case boardStandby = "board-standby.png"
+        case bannerMode = "banner-mode.png"
+        case bannerExpanded = "banner-expanded.png"
 
+        func inDirectory(_ directory: URL) -> URL {
+            directory.appendingPathComponent(rawValue, isDirectory: false)
+        }
+    }
+
+    private static func renderAll(to outputDir: String) -> Int32 {
         do {
-            try createOutputDirectory(outputDir)
-            try renderScreenshots(to: outputDir)
+            try renderAndPublishScreenshots(to: URL(fileURLWithPath: outputDir, isDirectory: true).standardizedFileURL)
         } catch {
             fputs("Error: \(error)\n", stderr)
             return 1
         }
-        print("Rendered 6 screenshots cleanly to \(outputDir)")
+        print("Rendered \(Screenshot.allCases.count) screenshots cleanly to \(outputDir)")
         return 0
+    }
+
+    private static func itemType(at url: URL) throws -> mode_t? {
+        var info = stat()
+        if lstat(url.path, &info) == 0 { return info.st_mode & S_IFMT }
+        let code = errno
+        if code == ENOENT { return nil }
+        throw filesystemFailure(at: url, action: "could not inspect path", code: code)
+    }
+
+    private static func filesystemFailure(at url: URL, action: String, code: Int32) -> RenderFailure {
+        let error = NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+        return RenderFailure(path: url.path, reason: "\(action): \(error.localizedDescription)")
+    }
+
+    private static func renderAndPublishScreenshots(to directory: URL) throws {
+        if try itemType(at: directory) == nil { try createOutputDirectory(directory.path) }
+        guard try itemType(at: directory) == S_IFDIR else {
+            throw RenderFailure(path: directory.path, reason: "could not create directory: expected a real directory")
+        }
+
+        let outputs = try Screenshot.allCases.map { screenshot in
+            let destination = screenshot.inDirectory(directory)
+            let type = try itemType(at: destination)
+            guard type == nil || type == S_IFREG else {
+                throw RenderFailure(path: destination.path, reason: "expected a regular PNG destination, not a link or special file")
+            }
+            return (screenshot: screenshot, destination: destination, exists: type != nil)
+        }
+
+        // mkdtemp makes a mode-0700 directory on the same filesystem as the final paths.
+        var template = directory.appendingPathComponent(".doorayboard-screenshots.XXXXXX").path.utf8CString
+        let stagedPath = template.withUnsafeMutableBufferPointer { buffer in
+            mkdtemp(buffer.baseAddress!).map { String(cString: $0) }
+        }
+        guard let stagedPath else {
+            throw filesystemFailure(at: directory, action: "could not create private staging directory", code: errno)
+        }
+        let staging = URL(fileURLWithPath: stagedPath, isDirectory: true)
+        var keepStaging = false
+        defer {
+            if !keepStaging { try? FileManager.default.removeItem(at: staging) }
+        }
+
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        try renderScreenshots(to: staging)
+
+        let files = outputs.map { output in
+            let staged = output.screenshot.inDirectory(staging)
+            let backup = output.exists ? staging.appendingPathComponent(".previous-\(staged.lastPathComponent)") : nil
+            return (staged: staged, destination: output.destination, backup: backup)
+        }
+        // Keep the original inode without changing the public name or copying any PNG bytes.
+        for file in files {
+            if let backup = file.backup, link(file.destination.path, backup.path) != 0 {
+                throw filesystemFailure(at: file.destination, action: "could not preserve previous PNG", code: errno)
+            }
+        }
+
+        var published = 0
+        do {
+            for file in files {
+                guard rename(file.staged.path, file.destination.path) == 0 else {
+                    throw filesystemFailure(at: file.destination, action: "could not publish PNG", code: errno)
+                }
+                published += 1
+            }
+        } catch {
+            var unrestored: [String] = []
+            for file in files.prefix(published).reversed() {
+                let result = if let backup = file.backup {
+                    rename(backup.path, file.destination.path)
+                } else {
+                    unlink(file.destination.path)
+                }
+                if result != 0 {
+                    unrestored.append(file.destination.lastPathComponent)
+                }
+            }
+            if !unrestored.isEmpty {
+                keepStaging = true
+                throw RenderFailure(
+                    path: staging.path,
+                    reason: "\(error); could not roll back \(unrestored.joined(separator: ", ")); staging retained"
+                )
+            }
+            throw error
+        }
     }
 
     private static func createOutputDirectory(_ path: String) throws {
@@ -63,7 +162,7 @@ struct DoorayBoardScreenshotsMain {
         }
     }
 
-    private static func renderScreenshots(to outputDir: String) throws {
+    private static func renderScreenshots(to outputDir: URL) throws {
         var kstCalendar = Calendar(identifier: .gregorian)
         kstCalendar.timeZone = TimeZone(secondsFromGMT: 9 * 3600) ?? .current
         let now = kstCalendar.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 10, minute: 13, second: 0))
@@ -253,7 +352,7 @@ struct DoorayBoardScreenshotsMain {
             displays: syntheticDisplays,
             now: now,
             calendar: kstCalendar,
-            to: (outputDir as NSString).appendingPathComponent("board-multi.png")
+            to: Screenshot.boardMulti.inDirectory(outputDir).path
         )
 
         let doorayNewsAtt = NotificationAttachment(
@@ -333,7 +432,7 @@ struct DoorayBoardScreenshotsMain {
             displays: syntheticDisplays,
             now: now,
             calendar: kstCalendar,
-            to: (outputDir as NSString).appendingPathComponent("board-attachments.png")
+            to: Screenshot.boardAttachments.inDirectory(outputDir).path
         )
 
         let heroCard = ChannelCard(
@@ -377,7 +476,7 @@ struct DoorayBoardScreenshotsMain {
             displays: syntheticDisplays,
             now: now,
             calendar: kstCalendar,
-            to: (outputDir as NSString).appendingPathComponent("board-hero.png")
+            to: Screenshot.boardHero.inDirectory(outputDir).path
         )
 
         let standbySnapshot = BoardSnapshot(
@@ -393,7 +492,7 @@ struct DoorayBoardScreenshotsMain {
             displays: syntheticDisplays,
             now: now,
             calendar: kstCalendar,
-            to: (outputDir as NSString).appendingPathComponent("board-standby.png")
+            to: Screenshot.boardStandby.inDirectory(outputDir).path
         )
 
         let bannerSettings = SettingsSnapshot(
@@ -453,10 +552,10 @@ struct DoorayBoardScreenshotsMain {
         defer { panels.forEach { $0.close() } }
         try renderBannerShowcasePNG(
             size: NSSize(width: 1600, height: 900), banners: panels,
-            to: (outputDir as NSString).appendingPathComponent("banner-mode.png")
+            to: Screenshot.bannerMode.inDirectory(outputDir).path
         )
         group.setExpanded(true, maxHeight: 480)
-        let expandedPath = (outputDir as NSString).appendingPathComponent("banner-expanded.png")
+        let expandedPath = Screenshot.bannerExpanded.inDirectory(outputDir).path
         try writePNG(captureBanner(group, path: expandedPath), to: expandedPath)
     }
 
@@ -540,7 +639,8 @@ struct DoorayBoardScreenshotsMain {
                     tinted.draw(in: NSRect(x: size.width - 134, y: size.height - 22, width: 15, height: 15))
                 }
             }
-            NSString(string: "3    10:13")
+            let notificationCount = banners.reduce(0) { $0 + $1.coalescedMessageCount }
+            NSString(string: "\(notificationCount)    10:13")
                 .draw(at: NSPoint(x: size.width - 114, y: size.height - 21), withAttributes: rightMenuAttr)
 
             // Subtle mock focused editor window on the left so banners visibly float top-right without stealing focus

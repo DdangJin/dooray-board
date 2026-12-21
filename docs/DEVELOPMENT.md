@@ -87,6 +87,9 @@ even when the path rules do not flag them.
 Generate synthetic examples with `out=$(mktemp -d)` and
 `swift run DoorayBoardScreenshots --output "$out"`. Compare the affected PNGs
 visually and copy only the ones that need updating.
+Use a real directory with regular PNG files. The generator rejects linked or special
+destinations and restores earlier files if a later replacement fails. Do not run two
+generators against the same output directory.
 
 Commit the relevant docs and images with the code. If the existing explanation
 is still accurate or a control has no screenshot, explain why for each missing
