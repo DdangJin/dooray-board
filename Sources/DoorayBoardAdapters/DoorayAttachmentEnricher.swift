@@ -280,7 +280,12 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let generation: UInt64
     }
 
-    private var inFlightByChannel: [ChannelLogsRequest: [(_ logs: [[String: Any]]?, _ hasPrev: Bool, _ didSucceed: Bool) -> Void]] = [:]
+    private struct ChannelLogsWaiter {
+        let completion: (_ logs: [[String: Any]]?, _ hasPrev: Bool, _ didSucceed: Bool) -> Void
+        let enrichment: EnrichmentKey?
+    }
+
+    private var inFlightByChannel: [ChannelLogsRequest: [ChannelLogsWaiter]] = [:]
     private enum ThreadDetail {
         case thread(DoorayThreadChannelSummary)
         case notThread
@@ -331,7 +336,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
     private var threadDetailWaiters: [String: [(String, ThreadDetail) -> Void]] = [:]
     private var pendingThreadDetails: Set<String> = []
-    private var activeThreadDetailCount = 0
+    private var activeThreadDetails: [String: WAPIRequestCancellation] = [:]
     private var detailOfflineUntil: Date = .distantPast
     private var recoveryGeneration: UInt64 = 0
     // Like thread details, member-name batches and their waiters are owned by enrichQueue until deinit.
@@ -371,6 +376,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     // Tenant changes end result ownership; memory pressure only invalidates cache generations.
     private let tenantLock = NSLock()
     private var observedTenant = Tenant()
+    private var observedSession: (signature: CookieFileSignature, value: String?)?
     private var tenant = Tenant() // Last generation applied to state on enrichQueue.
     private struct EnrichmentKey: Hashable {
         let notificationId: UUID
@@ -383,6 +389,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let generation: UInt64
         let notification: DoorayNotification
         let channelId: String
+        let canRetryWithFreshSession: Bool
         var callbacks: [@Sendable (UUID, NotificationAttachment?) -> Void]
         var retry: (serial: UInt64, token: any SchedulerToken)?
     }
@@ -483,8 +490,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         let leftoverChannelWaiters = Array(inFlightByChannel.values.joined())
         inFlightByChannel.removeAll()
         for waiter in leftoverChannelWaiters {
-            waiter(nil, false, false)
+            waiter.completion(nil, false, false)
         }
+        for request in activeThreadDetails.values { request.cancel() }
         for (id, waiters) in threadDetailWaiters {
             for waiter in waiters {
                 waiter(id, .failed)
@@ -540,25 +548,34 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 Self.deliverCompletion(completion, on: cbQueue, id: key.notificationId, attachment: nil)
                 return
             }
-
-            let generation = self.purgeGeneration
-            self.enrichmentFlights[key] = EnrichmentFlight(
-                generation: generation, notification: notification, channelId: channelId, callbacks: [completion]
+            self.startEnrichment(
+                notification: notification, key: key, tenant: tenant, callbacks: [completion],
+                canRetryWithFreshSession: true
             )
-            // Join an ongoing fetch so its earlier deliveries match first. Only an exact
-            // text match is strong enough to claim a row without looking for fresher logs.
-            let request = ChannelLogsRequest(channelId: channelId, limit: Self.enrichmentLogLimit, generation: generation)
-            if notification.mediaKind == nil, self.inFlightByChannel[request] == nil,
-               let cached = self.cachedLogs(channelId: channelId, limit: 0),
-               let attachment = self.matchEnrichmentAttachmentLocked(
-                   in: cached.logs, for: notification, channelId: channelId, scope: .cached
-               ) {
-                self.finishEnrichment(key, generation: generation, attachment: attachment, markAttempted: true)
-                return
-            }
-
-            self.performEnrichLocked(notification: notification, key: key, tenant: tenant, generation: generation, mayRetry: true)
         }
+    }
+
+    private func startEnrichment(
+        notification: DoorayNotification, key: EnrichmentKey, tenant: Tenant,
+        callbacks: [@Sendable (UUID, NotificationAttachment?) -> Void], canRetryWithFreshSession: Bool
+    ) {
+        let generation = purgeGeneration
+        enrichmentFlights[key] = EnrichmentFlight(
+            generation: generation, notification: notification, channelId: key.channelId,
+            canRetryWithFreshSession: canRetryWithFreshSession, callbacks: callbacks
+        )
+        // Join an ongoing fetch so its earlier deliveries match first. Only an exact
+        // text match is strong enough to claim a row without looking for fresher logs.
+        let request = ChannelLogsRequest(channelId: key.channelId, limit: Self.enrichmentLogLimit, generation: generation)
+        if notification.mediaKind == nil, inFlightByChannel[request] == nil,
+           let cached = cachedLogs(channelId: key.channelId, limit: 0),
+           let attachment = matchEnrichmentAttachmentLocked(
+               in: cached.logs, for: notification, channelId: key.channelId, scope: .cached
+           ) {
+            finishEnrichment(key, generation: generation, attachment: attachment, markAttempted: true)
+            return
+        }
+        performEnrichLocked(notification: notification, key: key, tenant: tenant, generation: generation, mayRetry: true)
     }
 
     private func performEnrichLocked(
@@ -569,8 +586,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         mayRetry: Bool
     ) {
         let channelId = key.channelId
-        fetchChannelLogsOnQueue(channelId: channelId, limit: Self.enrichmentLogLimit, bypassLogCache: true, tenant: tenant) { [weak self] logs, didSucceed in
-            guard let self else { return }
+        fetchChannelLogsOnQueue(
+            channelId: channelId, limit: Self.enrichmentLogLimit, bypassLogCache: true, tenant: tenant, enrichment: key
+        ) { [weak self] logs, didSucceed in
+            guard let self, self.enrichmentFlights[key]?.generation == generation else { return }
             guard self.purgeGeneration == generation else {
                 self.finishEnrichment(key, generation: generation, attachment: nil)
                 return
@@ -781,12 +800,30 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         cachedLogBytes = 0
     }
 
-    // Observe changes even when an old request is the first to finish, or a result has
-    // already been queued for delivery. An observed A → B → A has three distinct owners.
+    // Host alone doesn't identify the authenticated session. Recheck the selected
+    // credential only when the cookie files change; unrelated DB writes keep ownership.
     private func observeTenant() -> Tenant {
         tenantLock.withLock {
             let host = DoorayDeepLinkResolver.sanitizeDomain(deepLinkResolver.apiHost)?.lowercased()
-            if host != observedTenant.host {
+            let hostChanged = host != observedTenant.host
+            if hostChanged {
+                observedSession = nil
+            }
+            var sessionChanged = false
+            if let host {
+                let signature = CookieFileSignature.capture(dbPath: cookieDBPath)
+                if observedSession?.signature != signature {
+                    let value = readSessionCookie(host: host, sig: signature)?.value
+                    sessionChanged = value != observedSession?.value
+                    // Retry observation if a transient read failed and wasn't a confirmed miss.
+                    if value != nil || cookieLock.withLock({ cachedCookieMiss?.host == host && cachedCookieMiss?.sig == signature }) {
+                        observedSession = (signature, value)
+                    } else {
+                        observedSession = nil
+                    }
+                }
+            }
+            if hostChanged || sessionChanged {
                 observedTenant = Tenant(host: host, generation: observedTenant.generation &+ 1)
             }
             return observedTenant
@@ -813,8 +850,11 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
         detailOfflineUntil = .distantPast
         let oldDetails = threadDetailWaiters
+        let oldRequests = activeThreadDetails
         threadDetailWaiters.removeAll()
         pendingThreadDetails.removeAll()
+        activeThreadDetails.removeAll()
+        for request in oldRequests.values { request.cancel() }
         cancelEnrichmentFlights()
         for (id, waiters) in oldDetails {
             for waiter in waiters { waiter(id, .failed) }
@@ -1468,12 +1508,16 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             }
             return
         }
-        while activeThreadDetailCount < 4, let id = pendingThreadDetails.popFirst() {
-            activeThreadDetailCount += 1
-            fetchAuthenticatedWAPIAsync(path: "/messenger/v1/api/channel/\(id)", operation: .threadDetail(id), tenant: tenant) { [weak self] data, didSucceed in
+        while activeThreadDetails.count < 4, let id = pendingThreadDetails.popFirst() {
+            let request = WAPIRequestCancellation()
+            activeThreadDetails[id] = request
+            fetchAuthenticatedWAPIAsync(
+                path: "/messenger/v1/api/channel/\(id)", operation: .threadDetail(id), tenant: tenant,
+                cancellation: request
+            ) { [weak self] data, didSucceed in
                 self?.enrichQueue.async { [weak self] in
-                    guard let self else { return }
-                    self.activeThreadDetailCount -= 1
+                    guard let self, self.activeThreadDetails[id] === request else { return }
+                    self.activeThreadDetails.removeValue(forKey: id)
                     defer { self.startPendingThreadDetails() }
                     guard self.currentTenant() == tenant else { return }
                     let result = didSucceed ? self.decodeThreadDetail(from: data, channelId: id) : .failed
@@ -1519,7 +1563,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                             guard !cancellation.isCancelled,
                                   let self, self.currentTenant() == tenant,
                                   let authorization = self.makeThreadSocketAuthorization(from: data, host: host),
-                                  !cancellation.isCancelled else {
+                                  self.observeTenant() == tenant, !cancellation.isCancelled else {
                                 continuation.resume(returning: nil)
                                 return
                             }
@@ -1949,9 +1993,12 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         limit: Int,
         bypassLogCache: Bool,
         tenant: Tenant,
+        enrichment: EnrichmentKey? = nil,
         completion: @escaping (_ logs: [[String: Any]]?, _ didSucceed: Bool) -> Void
     ) {
-        fetchChannelLogsPayloadOnQueue(channelId: channelId, limit: limit, bypassLogCache: bypassLogCache, tenant: tenant) { logs, _, didSucceed in
+        fetchChannelLogsPayloadOnQueue(
+            channelId: channelId, limit: limit, bypassLogCache: bypassLogCache, tenant: tenant, enrichment: enrichment
+        ) { logs, _, didSucceed in
             completion(logs, didSucceed)
         }
     }
@@ -1961,6 +2008,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         limit: Int,
         bypassLogCache: Bool,
         tenant: Tenant,
+        enrichment: EnrichmentKey? = nil,
         completion: @escaping (_ logs: [[String: Any]]?, _ hasPrev: Bool, _ didSucceed: Bool) -> Void
     ) {
         if !bypassLogCache, let cached = cachedLogs(channelId: channelId, limit: limit) {
@@ -1969,23 +2017,24 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
 
         let coalesceKey = ChannelLogsRequest(channelId: channelId, limit: limit, generation: purgeGeneration)
-        if inFlightByChannel[coalesceKey] != nil {
-            inFlightByChannel[coalesceKey]?.append(completion)
-            return
-        }
-        inFlightByChannel[coalesceKey] = [completion]
+        let waiter = ChannelLogsWaiter(completion: completion, enrichment: enrichment)
+        inFlightByChannel[coalesceKey, default: []].append(waiter)
+        guard inFlightByChannel[coalesceKey]?.count == 1 else { return }
 
         fetchAuthenticatedWAPIAsync(
             path: "/messenger/v1/api/channel/\(channelId)/logs?limit=\(limit)",
             operation: .channelLogs(channelId),
-            tenant: tenant
+            tenant: tenant,
+            onFreshSession: { [weak self] replacement in
+                self?.restartEnrichmentsForFreshSession(request: coalesceKey, tenant: replacement)
+            }
         ) { [weak self] data, didSucceed in
             guard let self else { return }
             self.enrichQueue.async { [weak self] in
                 guard let self else { return }
                 let waiters = self.inFlightByChannel.removeValue(forKey: coalesceKey) ?? []
                 guard self.currentTenant() == tenant else {
-                    for waiter in waiters { waiter(nil, false, false) }
+                    for waiter in waiters { waiter.completion(nil, false, false) }
                     return
                 }
                 let decoded = didSucceed ? Self.decodeLogsPayload(from: data) : nil
@@ -1998,7 +2047,32 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                     self.logWAPIFailure(.channelLogs(channelId), reason: "invalidResponse")
                 }
                 for waiter in waiters {
-                    waiter(parsedLogs, hasPrev, resolvedSuccess)
+                    waiter.completion(parsedLogs, hasPrev, resolvedSuccess)
+                }
+            }
+        }
+    }
+
+    // Only attachments awaiting this rejected log request may retry. Start from
+    // scratch under the fresh credential; old logs, cache entries and other
+    // callbacks cannot cross the session boundary.
+    private func restartEnrichmentsForFreshSession(request: ChannelLogsRequest, tenant replacement: Tenant) {
+        let retry = inFlightByChannel[request]?.compactMap { waiter -> (EnrichmentKey, EnrichmentFlight)? in
+            guard let key = waiter.enrichment, let flight = enrichmentFlights[key],
+                  flight.generation == request.generation, flight.canRetryWithFreshSession else { return nil }
+            enrichmentFlights.removeValue(forKey: key)
+            return (key, flight)
+        } ?? []
+        let current = currentTenant()
+        for (key, flight) in retry {
+            if replacement == current {
+                startEnrichment(
+                    notification: flight.notification, key: key, tenant: replacement,
+                    callbacks: flight.callbacks, canRetryWithFreshSession: false
+                )
+            } else {
+                for callback in flight.callbacks {
+                    Self.deliverCompletion(callback, on: callbackQueue, id: key.notificationId, attachment: nil)
                 }
             }
         }
@@ -2052,6 +2126,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         expectedHost: String? = nil,
         tenant: Tenant,
         cancellation: WAPIRequestCancellation? = nil,
+        onFreshSession: (@Sendable (Tenant) -> Void)? = nil,
         completion: @escaping @Sendable (_ data: Data?, _ didSucceed: Bool) -> Void
     ) {
         guard cancellation?.isCancelled != true,
@@ -2083,37 +2158,25 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                         return
                     }
                     let currentSig = CookieFileSignature.capture(dbPath: self.cookieDBPath)
-                    if self.currentTenant() == tenant,
+                    let replacement = self.observeTenant()
+                    if self.tenant == tenant, replacement.host == host,
+                       replacement.generation == tenant.generation &+ 1,
                        currentSig != initialCookie.sig,
                        !self.isRejectedSignatureActive(host: host, sig: currentSig),
                        let freshCookie = self.readSessionCookie(host: host, sig: currentSig),
                        freshCookie.value != initialCookie.value,
-                       !self.isRejectedSignatureActive(host: host, sig: currentSig) {
-                        self.performAuthenticatedWAPIRequestAsync(
-                            path: path, operation: operation, cookie: freshCookie, expectedHost: expectedHost, tenant: tenant,
-                            cancellation: cancellation
-                        ) { [weak self] retryData, retryCode, retrySucceed in
-                            guard cancellation?.isCancelled != true else {
-                                completion(nil, false)
-                                return
-                            }
-                            if Self.authFailureStatusCodes.contains(retryCode) {
-                                self?.recordRejectedCookie(freshCookie)
-                                if case .threadDetail = operation {
-                                    self?.logWAPIFailure(operation, reason: "authorizationRejected", statusCode: retryCode)
-                                }
-                            }
-                            completion(retryData, retrySucceed)
-                        }
+                       let onFreshSession {
+                        onFreshSession(replacement)
                     } else {
+                        _ = self.currentTenant()
                         if cancellation?.isCancelled != true {
                             self.recordRejectedCookie(initialCookie)
                         }
-                        if case .threadDetail = operation {
+                        if case .threadDetail = operation, cancellation?.isCancelled != true {
                             self.logWAPIFailure(operation, reason: "authorizationRejected", statusCode: statusCode)
                         }
-                        completion(nil, false)
                     }
+                    completion(nil, false)
                 }
                 return
             }

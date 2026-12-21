@@ -1969,12 +1969,20 @@ struct DoorayAttachmentEnricherTests {
         static let enrichmentHost = "delayed-enrichment.dooray.com"
         static let offlineHost = "offline-details.dooray.com"
         static let formerTenantHost = "former-detail-tenant.example.invalid"
+        static let saturatedTenantHost = "saturated-detail-tenant.example.invalid"
+        static let sameHostDetails = "held-account-detail.example.invalid"
+        static let sameHostLogsAndNames = "held-account-logs-names.example.invalid"
         static let enrichment = AsyncStream<Response>.makeStream()
         static let offline = AsyncStream<Response>.makeStream()
         static let formerTenant = AsyncStream<Response>.makeStream()
+        static let saturated = AsyncStream<Response>.makeStream()
+        static let sameAccountHost = AsyncStream<Response>.makeStream()
+        static let sameAccountLogsAndNames = AsyncStream<Response>.makeStream()
 
         override class func canInit(with request: URLRequest) -> Bool {
             request.url?.host == enrichmentHost || request.url?.host == formerTenantHost
+                || request.url?.host == saturatedTenantHost || request.url?.host == sameHostDetails
+                || request.url?.host == sameHostLogsAndNames
                 || (request.url?.host == offlineHost && request.url?.lastPathComponent == "30")
         }
 
@@ -1985,6 +1993,9 @@ struct DoorayAttachmentEnricherTests {
             switch request.url?.host {
             case Self.enrichmentHost: Self.enrichment.continuation.yield(response)
             case Self.formerTenantHost: Self.formerTenant.continuation.yield(response)
+            case Self.saturatedTenantHost: Self.saturated.continuation.yield(response)
+            case Self.sameHostDetails: Self.sameAccountHost.continuation.yield(response)
+            case Self.sameHostLogsAndNames: Self.sameAccountLogsAndNames.continuation.yield(response)
             default: Self.offline.continuation.yield(response)
             }
         }
@@ -2736,6 +2747,228 @@ struct DoorayAttachmentEnricherTests {
             var subsequent = fetchParent().makeAsyncIterator()
             #expect(await subsequent.next().flatMap { $0 } == "91")
             #expect(requests.value == [path, path])
+        }
+    }
+
+    @Test("Changing the session on a shared host discards cached names and logs", .timeLimit(.minutes(1)))
+    func sameHostAccountCacheOwnership() async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = "account-cache.example.invalid"
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('\(host)', 'SESSION', 'fixture-a', 100, 100);")
+            }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: configuration)
+            let requests = LockedArray<String>()
+            StubURLProtocol.register(host: host) { request in
+                let url = try #require(request.url)
+                let label = request.value(forHTTPHeaderField: "Cookie") == "SESSION=fixture-a" ? "Former" : "Current"
+                requests.append(label)
+                let payload = url.path == "/v2/wapi/members"
+                    ? #"{"result":{"contents":[{"id":"901","name":"\#(label) member"}]}}"#
+                    : #"{"result":{"content":{"logs":[{"seq":3,"sentAt":1800000000000,"text":"\#(label) message"}]}}}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            }
+            defer {
+                session.invalidateAndCancel()
+                StubURLProtocol.unregister(host: host)
+            }
+            let clock = FakeClock()
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host), session: session,
+                clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+            )
+            func member() async -> String? {
+                await withCheckedContinuation { continuation in
+                    enricher.resolveMemberNames(memberIds: ["901"]) { continuation.resume(returning: $0["901"]) }
+                }
+            }
+            func message() async -> String? {
+                await withCheckedContinuation { continuation in
+                    enricher.fetchRecentChannelLogs(channelId: "901", limit: 5, bypassLogCache: false) {
+                        continuation.resume(returning: $0?.entries.first?.text)
+                    }
+                }
+            }
+            try #require(await member() == "Former member")
+            try #require(await message() == "Former message")
+            #expect(await member() == "Former member")
+            #expect(await message() == "Former message")
+            #expect(requests.elements == ["Former", "Former"])
+
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "UPDATE cookies SET last_access_utc = 200;")
+            }
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 100)], ofItemAtPath: cookieDB)
+            #expect(await member() == "Former member")
+            #expect(await message() == "Former message")
+            #expect(requests.elements == ["Former", "Former"])
+
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "UPDATE cookies SET value = 'fixture-b';")
+            }
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 200)], ofItemAtPath: cookieDB)
+            #expect(await member() == "Current member")
+            #expect(await message() == "Current message")
+            #expect(requests.elements == ["Former", "Former", "Current", "Current"])
+        }
+    }
+
+    @Test("Late names and channel logs cannot cross sessions before a replacement request", .timeLimit(.minutes(1)))
+    func sameHostLateNamesAndLogs() async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = DeferredWAPIResponse.sameHostLogsAndNames
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('\(host)', 'SESSION', 'fixture-a', 100, 100);")
+            }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [DeferredWAPIResponse.self]
+            let session = URLSession(configuration: configuration)
+            defer { session.invalidateAndCancel() }
+            let clock = FakeClock()
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host), session: session,
+                clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+            )
+            let (nameResults, names) = AsyncStream<[String: String]>.makeStream()
+            let (logResults, logs) = AsyncStream<DoorayChannelLogsPage?>.makeStream()
+            var requests = DeferredWAPIResponse.sameAccountLogsAndNames.stream.makeAsyncIterator()
+            enricher.resolveMemberNames(memberIds: ["901"]) { names.yield($0); names.finish() }
+            let oldNames = try #require(await requests.next())
+            enricher.fetchRecentChannelLogs(channelId: "901", limit: 5) { logs.yield($0); logs.finish() }
+            let oldLogs = try #require(await requests.next())
+
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "UPDATE cookies SET value = 'fixture-b';")
+            }
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 100)], ofItemAtPath: cookieDB)
+            oldNames.send(#"{"result":{"contents":[{"id":"901","name":"Former member"}]}}"#)
+            oldLogs.send(#"{"result":{"content":{"logs":[{"seq":3,"sentAt":1800000000000,"text":"Former message"}]}}}"#)
+            var receivedNames = nameResults.makeAsyncIterator()
+            var receivedLogs = logResults.makeAsyncIterator()
+            #expect(await receivedNames.next() == [:])
+            #expect(try #require(await receivedLogs.next()) == nil)
+        }
+    }
+
+    @Test("A held detail from a replaced same-host session cannot satisfy a new lookup", .timeLimit(.minutes(1)))
+    func sameHostAccountHeldDetailOwnership() async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = DeferredWAPIResponse.sameHostDetails
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('\(host)', 'SESSION', 'fixture-a', 100, 100);")
+            }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [DeferredWAPIResponse.self]
+            let session = URLSession(configuration: configuration)
+            defer { session.invalidateAndCancel() }
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host), session: session,
+                clock: clock, scheduler: scheduler, callbackQueue: nil
+            )
+            func fetch(onResult: @escaping @Sendable () -> Void = {}) -> AsyncStream<String?> {
+                let (results, result) = AsyncStream<String?>.makeStream()
+                enricher.fetchThreadChannels(channelIds: ["31"]) {
+                    onResult()
+                    result.yield($0?.threads.first?.parentChannelId)
+                    result.finish()
+                }
+                return results
+            }
+
+            let finishedOld = LockedBox(false)
+            var oldResults = fetch { finishedOld.withLock { $0 = true } }.makeAsyncIterator()
+            var requests = DeferredWAPIResponse.sameAccountHost.stream.makeAsyncIterator()
+            let old = try #require(await requests.next())
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "UPDATE cookies SET value = 'fixture-b';")
+            }
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 100)], ofItemAtPath: cookieDB)
+            var currentResults = fetch().makeAsyncIterator()
+            _ = enricher.attemptedCountForTesting
+            if finishedOld.value {
+                let current = try #require(await requests.next())
+                #expect(current.transport.request.value(forHTTPHeaderField: "Cookie") == "SESSION=fixture-b")
+                current.send(#"{"result":{"content":{"type":"thread","channelId":"31","parentChannelId":"91"}}}"#)
+            } else {
+                // Release the previous transport so the incorrect coalescing fails without waiting for timeouts.
+                old.send(#"{"result":{"content":{"type":"thread","channelId":"31","parentChannelId":"90"}}}"#)
+            }
+            #expect(try #require(await oldResults.next()) == nil)
+            #expect(try #require(await currentResults.next()) == "91")
+        }
+    }
+
+    @Test("Obsolete tenants release all detail slots while the current tenant keeps its four-request bound",
+          .timeLimit(.minutes(1)))
+    func obsoleteTenantReleasesDetailSlots() async throws {
+        try await withTempDirectoryAsync { dir in
+            let formerHost = DeferredWAPIResponse.saturatedTenantHost
+            let currentHost = "replacement-detail-tenant.example.invalid"
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            let config = dir.appendingPathComponent("config.json")
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                for host in [formerHost, currentHost] {
+                    execSQLite(db, "INSERT INTO cookies VALUES ('\(host)', 'SESSION', 'fixture', 100, 100);")
+                }
+            }
+            func select(_ host: String) throws {
+                try #"{"tenantDomains":[{"domain":"\#(host)"}]}"#.write(to: config, atomically: true, encoding: .utf8)
+            }
+            try select(formerHost)
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [DeferredWAPIResponse.self, StubURLProtocol.self]
+            let session = URLSession(configuration: configuration)
+            StubURLProtocol.register(host: currentHost) { request in
+                let url = try #require(request.url)
+                let payload = #"{"result":{"content":{"type":"thread","channelId":"\#(url.lastPathComponent)","parentChannelId":"91"}}}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            }
+            defer {
+                session.invalidateAndCancel()
+                StubURLProtocol.unregister(host: currentHost)
+            }
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: DoorayDeepLinkResolver(configPath: config.path),
+                session: session, clock: clock, scheduler: scheduler, callbackQueue: nil
+            )
+            let (oldResults, oldResult) = AsyncStream<DoorayThreadChannelsSnapshot?>.makeStream()
+            enricher.fetchThreadChannels(channelIds: ["31", "32", "33", "34", "35"]) {
+                oldResult.yield($0); oldResult.finish()
+            }
+            var requests = DeferredWAPIResponse.saturated.stream.makeAsyncIterator()
+            var held: [DeferredWAPIResponse.Response] = []
+            for _ in 0..<4 { held.append(try #require(await requests.next())) }
+            try #require(scheduler.pendingCount == 4)
+
+            try select(currentHost)
+            let replacement = try #require(held.first?.transport.request.url?.lastPathComponent)
+            let (newResults, newResult) = AsyncStream<DoorayThreadChannelsSnapshot?>.makeStream()
+            enricher.fetchThreadChannels(channelIds: [replacement]) {
+                newResult.yield($0); newResult.finish()
+            }
+            _ = enricher.attemptedCountForTesting
+            let wasBlocked = scheduler.pendingCount == 4
+            #expect(!wasBlocked, "Obsolete watchdogs must be cancelled before replacement admission")
+            if wasBlocked {
+                scheduler.advance(by: 6.5, drain: { _ = enricher.attemptedCountForTesting })
+            }
+            var old = oldResults.makeAsyncIterator()
+            var current = newResults.makeAsyncIterator()
+            #expect(try #require(await old.next()) == nil)
+            #expect(try #require(await current.next())?.threads.first?.parentChannelId == "91")
         }
     }
 
