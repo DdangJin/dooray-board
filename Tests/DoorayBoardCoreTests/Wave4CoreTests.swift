@@ -468,6 +468,32 @@ struct Wave4CoreTests {
         #expect(h.engine.snapshot.cards.first?.summaryText == "Verify checklist before launch")
     }
 
+    @Test func partialSnoozedExclusionInvalidatesSummary() throws {
+        var settings = SettingsSnapshot()
+        settings.enableOnDeviceSummary = true
+        settings.mutedKeywords = ["exclude"]
+        let h = makeHarness(settings: settings)
+        let messages = (1...2).map { DoorayNotification(recId: Int64($0), title: "Example", subtitle: nil,
+            body: String(repeating: "Review the release \($0). ", count: 8), sender: "Example",
+            priority: .group, deliveredDate: h.clock.now().addingTimeInterval(Double($0)), isTest: false, channelId: "50") }
+        h.engine.showBatch(messages)
+        let card = try #require(h.engine.snapshot.cards.first)
+        h.engine.applyCardSummary(cardId: card.id, fingerprint: CardSummaryPolicy.fingerprint(for: card),
+                                  summary: "Old information", actionTag: "Review", isTransientFailure: false)
+        h.engine.snoozeCard(cardId: card.id, duration: 3600)
+        let before = try #require(h.engine.snapshot.snoozedCards.first)
+        try #require(before.card.summaryText != nil && before.card.summaryActionTag != nil)
+        let changes = h.engine.applyAttachment(
+            notificationId: messages[0].id, channelId: "50",
+            attachment: NotificationAttachment(title: "exclude", text: nil, titleLink: nil, colorHex: nil)
+        )
+        let remaining = try #require(h.engine.snapshot.snoozedCards.first)
+        #expect(remaining.card.messages.map(\.id) == [messages[1].id])
+        #expect(remaining.wakeAt == before.wakeAt)
+        #expect(remaining.card.summaryText == nil && remaining.card.summaryActionTag == nil)
+        #expect(changes.effects.contains(.renderBoard(h.engine.snapshot)))
+    }
+
     @Test("An equal-length attachment revision replaces its request without applying the old response")
     func equalLengthAttachmentRevisionRejectsLateSummary() throws {
         var settings = SettingsSnapshot()

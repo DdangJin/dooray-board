@@ -1266,11 +1266,14 @@ extension BoardEngine {
             let combined = [att.title ?? "", att.text ?? "", att.extraSearchableText ?? ""].joined(separator: "\n")
             if NotificationClassifier.containsMentionKeyword(in: combined, rule: rule) {
                 prio = .mention
-            } else if prio == .dm,
-                      updated.sender == nil,
-                      NotificationClassifier.isStandaloneWebhookBroadcastCandidate(updated.cleanBody) {
-                prio = .bot
             }
+        }
+        // Mention rules can override a learned broadcast, but reapplying the rules
+        // must not turn an already identified standalone broadcast back into a DM or group.
+        if prio != .mention, updated.sender == nil,
+           (msg.priority == .bot || (prio == .dm && updated.attachment != nil)),
+           NotificationClassifier.isStandaloneWebhookBroadcastCandidate(updated.cleanBody) {
+            prio = .bot
         }
         updated.priority = prio
         return applyLearnedNonDMClassificationLocked(updated)
@@ -1461,6 +1464,14 @@ extension BoardEngine {
             let prio = _snapshot.recentNotifications[rIdx].priority
             if prio == .dm || prio == .group {
                 _snapshot.recentNotifications[rIdx].priority = .bot
+            }
+        }
+
+        for index in pausedArrivals.indices where matchingIds.contains(pausedArrivals[index].id) {
+            let priority = pausedArrivals[index].priority
+            if priority == .dm || priority == .group {
+                pausedArrivals[index].priority = .bot
+                boardDirty = true
             }
         }
 

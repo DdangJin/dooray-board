@@ -22,6 +22,42 @@ struct ReadSyncAndFilterTests {
         #expect(engine.snapshot.cards.flatMap(\.messages).map(\.body) == [dismissed.body])
     }
 
+    @Test(arguments: [false, true], [false, true])
+    func mutedUndoUsesCurrentMentionRule(temporaryMute: Bool, removeKeyword: Bool) throws {
+        let keyword = "@deploy"
+        let initialKeywords = removeKeyword ? [keyword] : ["@other"]
+        let (engine, store) = makeEngine(SettingsSnapshot(
+            displayMode: .dedicatedBoard, filterMode: .priorityAll, mentionKeywords: initialKeywords
+        ))
+        let item = NotificationClassifier.makeNotification(
+            recId: 1, title: "Release room", subtitle: nil, body: "Sender: Review \(keyword)",
+            deliveredDate: now, isTest: false, channelId: "101", attachment: nil,
+            rule: MentionRule(keywords: initialKeywords)
+        )
+        engine.show(item)
+        try #require(engine.snapshot.cards.first?.highestPriority == (removeKeyword ? .mention : .group))
+        if temporaryMute {
+            engine.muteChannelTemporarily(title: item.title, duration: 600)
+        } else {
+            engine.hideChannel(title: item.title)
+        }
+        try #require(engine.snapshot.cards.isEmpty)
+
+        store.update {
+            $0.mentionKeywords = removeKeyword ? ["@other"] : [keyword]
+            $0.filterMode = .dmAndMentionOnly
+        }
+        engine.reclassifyAll()
+        if temporaryMute {
+            engine.undoTemporaryMuteChannel(title: item.title)
+        } else {
+            engine.undoMuteChannel(title: item.title)
+        }
+
+        #expect(store.load().hiddenChannelTitles.isEmpty && store.load().mutedUntilByTitle.isEmpty)
+        #expect(engine.snapshot.cards.flatMap(\.messages).map(\.priority) == (removeKeyword ? [] : [.mention]))
+    }
+
     enum KeywordUndoPath: CaseIterable {
         case active, dismissed, hidden, temporarilyMuted
     }
@@ -163,6 +199,47 @@ struct ReadSyncAndFilterTests {
         )
     }
 
+    @Test(arguments: [false, true])
+    func pausedCatchUpCountsOnlyEligibleLateAttachments(excluded: Bool) throws {
+        let keyword = "[ad]"
+        let (engine, store) = makeEngine(SettingsSnapshot(
+            displayMode: .dedicatedBoard, filterMode: .humanOnly,
+            mentionKeywords: ["@dev"], isPaused: true, mutedKeywords: [keyword]
+        ))
+        let candidate = message(1, priority: .bot, body: "Build complete")
+        let request = try #require(engine.show(candidate).compactMap { effect -> (DoorayNotification, String)? in
+            guard case .requestAttachmentEnrichment(let item, let channelId) = effect else { return nil }
+            return (item, channelId)
+        }.first)
+        try #require(request.0.id == candidate.id && request.1 == candidate.channelId)
+        try #require(engine.snapshot.pausedArrivalCount == 0)
+
+        // Keep the requested response in flight while the updated filter admits a redelivery.
+        store.update { $0.filterMode = .priorityAll }
+        engine.applyFilterChanges()
+        engine.show(candidate)
+        try #require(engine.snapshot.pausedArrivalCount == 1)
+        try #require(engine.snapshot.pausedCatchUpSummary != nil)
+        try #require(engine.snapshot.cards.isEmpty)
+
+        let title = excluded ? "\(keyword) Renewal" : "Release notes"
+        let change = engine.applyAttachment(
+            notificationId: request.0.id, channelId: request.1,
+            attachment: NotificationAttachment(title: title, text: nil, titleLink: nil, colorHex: nil)
+        )
+
+        #expect(change.effects.contains(.notifyActiveCountChanged(0)) == excluded)
+        #expect(engine.snapshot.pausedArrivalCount == (excluded ? 0 : 1))
+        #expect(engine.snapshot.pausedCatchUpSummary == (excluded ? nil : "일시정지 중 알림 1건 · 주요: \(room)"))
+
+        store.update { $0.isPaused = false }
+        engine.openPausedArrivals()
+        #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == (excluded ? [] : [candidate.id]))
+        #expect(engine.snapshot.cards.flatMap(\.messages).compactMap(\.attachment?.title) == (excluded ? [] : [title]))
+        #expect(engine.snapshot.pausedArrivalCount == 0)
+        #expect(engine.snapshot.pausedCatchUpSummary == nil)
+    }
+
     @Test func partialReadKeepsNewerAndUnknownMessagesInTheSameCard() {
         let (engine, _) = makeEngine()
         let thread = ThreadIdentity(channelId: "101", parentRoom: "개발팀", topic: "운영")
@@ -212,6 +289,30 @@ struct ReadSyncAndFilterTests {
         #expect(try card().totalMessageCount == 9)
         engine.markThreadRead(channelId: thread.channelId, through: 2)
         #expect(try card().totalMessageCount == 8)
+    }
+
+    @Test(arguments: [false, true])
+    func snoozedPromotionDuringPause(paused: Bool) throws {
+        let (engine, store) = makeEngine(SettingsSnapshot(displayMode: .banner, mentionKeywords: ["@dev"]))
+        let item = message(1, body: "사진을 보냈습니다.")
+        let shown = engine.show(item)
+        try #require(shown.contains(.requestAttachmentEnrichment(notification: item, channelId: "101")))
+        engine.snoozeCard(cardId: item.id, duration: 600)
+        let wakeAt = try #require(engine.snapshot.snoozedCards.first?.wakeAt)
+        store.update { $0.isPaused = paused }
+        let effects = engine.applyAttachment(
+            notificationId: item.id, channelId: "101",
+            attachment: NotificationAttachment(title: "@dev", text: nil, titleLink: nil, colorHex: nil)
+        ).effects
+        #expect(engine.snapshot.snoozedCards.count == (paused ? 1 : 0))
+        #expect(engine.visibleCount == (paused ? 0 : 1))
+        #expect(effects.contains(.notifyPromotedToMention) == !paused)
+        if paused {
+            let waiting = try #require(engine.snapshot.snoozedCards.first)
+            #expect(waiting.wakeAt == wakeAt)
+            #expect(waiting.card.messages.first?.priority == .mention)
+            #expect(waiting.card.messages.first?.attachment?.title == "@dev")
+        }
     }
 
     @Test func partialReadKeepsLaterIdenticalSequencedThreadBotReply() {

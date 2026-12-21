@@ -313,6 +313,41 @@ struct BoardEngineTests {
         #expect(visibleMessages().map(\.cleanBody).isEmpty)
     }
 
+    @Test(arguments: DisplayMode.allCases, [FilterMode.humanOnly, .priorityAll])
+    func pausedCatchUpHonorsBroadcastFilter(mode: DisplayMode, filter: FilterMode) throws {
+        try checkPausedCatchUpBroadcast(mode: mode, filter: filter, sameBroadcast: true)
+        try checkPausedCatchUpBroadcast(mode: mode, filter: filter, sameBroadcast: false)
+    }
+
+    private func checkPausedCatchUpBroadcast(mode: DisplayMode, filter: FilterMode, sameBroadcast: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, filterMode: filter, isPaused: true))
+        let first = makeNotif(
+            recId: 530, title: "Room A", body: "커스텀알람", deliveredDate: h.clock.now(), channelId: "9101"
+        )
+        _ = h.engine.show(first)
+        try #require(h.engine.snapshot.pausedArrivalCount == 1)
+        h.clock.advance(by: 2)
+        let second = makeNotif(
+            recId: 531, title: "Room B", body: sameBroadcast ? first.body : "별도알람",
+            deliveredDate: h.clock.now(), channelId: "9102"
+        )
+        _ = h.engine.show(second)
+        let firstPriority = h.engine.snapshot.recentNotifications.first { $0.id == first.id }?.priority
+        try #require(firstPriority == (sameBroadcast ? .bot : .dm))
+        let excluded = sameBroadcast && filter == .humanOnly
+        #expect(h.engine.snapshot.pausedArrivalCount == (excluded ? 0 : 2))
+        _ = h.store.update { $0.isPaused = false }
+
+        let effects = h.engine.openPausedArrivals()
+        let shown = mode == .banner ? effects.compactMap {
+            if case .showBanner(let item) = $0 { return item }
+            return nil
+        } : h.engine.snapshot.cards.flatMap(\.messages)
+        #expect(shown.map(\.title).sorted() == (excluded ? [] : ["Room A", "Room B"]))
+        #expect(shown.allSatisfy { $0.priority == (sameBroadcast ? .bot : .dm) })
+        #expect(h.engine.snapshot.pausedArrivalCount == 0)
+    }
+
     @Test(arguments: DisplayMode.allCases, [false, true])
     func humanOnlyPrunesReclassifiedBroadcast(mode: DisplayMode, paused: Bool) {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, filterMode: .humanOnly))
@@ -652,6 +687,50 @@ struct BoardEngineTests {
             updated.attachment = expected
             #expect(result.effects.contains(.updateBanner(updated)))
         }
+    }
+
+    @Test(arguments: [true, false])
+    func pausedCatchUpRejectsStaleInferredRoomAttachment(stale: Bool) throws {
+        let title = "Example | Topic"
+        let roomA = "123"
+        let roomB = "456"
+        let watcher = StubReadSyncWatcher()
+        watcher.titleToChannelId[title] = roomA
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .dmAndMentionOnly,
+                                                       mentionKeywords: ["@담당"]), readSyncWatcher: watcher)
+        h.store.update { $0.isPaused = true }
+        let os = makeNotif(recId: 47, title: title, body: "Sender: 사진을 보냈습니다.", deliveredDate: h.clock.now())
+        let request = try #require(h.engine.show(os).compactMap { effect -> DoorayNotification? in
+            guard case let .requestAttachmentEnrichment(item, channel) = effect, channel == roomA else { return nil }
+            return item
+        }.first)
+        try #require(request.id == os.id && request.channelIdInferredFromTitle)
+        try #require(h.engine.snapshot.pausedArrivalCount == 0)
+
+        h.store.update { $0.filterMode = .priorityAll }
+        h.engine.applyFilterChanges()
+        h.engine.show(os)
+        try #require(h.engine.snapshot.pausedArrivalCount == 1 && h.engine.snapshot.cards.isEmpty)
+        let thread = ThreadIdentity(channelId: roomB, parentRoom: "Example", topic: "Topic")
+        let reply = DoorayNotification(recId: 0, title: title, subtitle: nil, body: "[사진] actual.png",
+                                       sender: "Sender", deliveredDate: os.deliveredDate, isTest: false,
+                                       channelId: roomB, thread: thread, channelLogId: "900", channelSeq: 3)
+        _ = h.engine.correlateReply(reply, with: os.id)
+        try #require(h.engine.snapshot.recentNotifications.first?.channelId == roomB)
+        try #require(h.engine.snapshot.pausedArrivalCount == 1 && h.engine.snapshot.cards.isEmpty)
+
+        let preview = NotificationAttachment(title: stale ? "other-room.png" : "actual.png", text: nil,
+                                             titleLink: nil, colorHex: nil, previewData: Data([1, 2, 3]))
+        let result = h.engine.applyAttachment(notificationId: request.id, channelId: stale ? roomA : roomB,
+                                              attachment: preview)
+        #expect(result.applied == !stale)
+        h.store.update { $0.isPaused = false }
+        h.engine.openPausedArrivals()
+
+        try #require(h.engine.snapshot.pausedArrivalCount == 0)
+        let restored = try #require(h.engine.snapshot.cards.first?.messages.first)
+        #expect(restored.id == os.id && restored.channelId == roomB && restored.cleanBody == reply.cleanBody)
+        #expect(restored.attachment == (stale ? nil : preview))
     }
 
     @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
@@ -1475,6 +1554,31 @@ struct BoardEngineTests {
         _ = h.engine.restoreLastDismissed()
         #expect(h.engine.snapshot.cards.count == 3)
         #expect(h.engine.snapshot.cards[1].id == groupId)
+    }
+
+    @Test(arguments: [false, true])
+    func unpinReappliesHumanOnlyFilter(isVIP: Bool) throws {
+        let room = "Dooray! News"
+        let h = makeHarness(settings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, vipChannelTitles: isVIP ? [room] : []
+        ))
+        let engine = h.engine
+        let bot = makeNotif(recId: 1, title: room, body: "Comment", deliveredDate: h.clock.now())
+
+        engine.show(bot)
+        let card = try #require(engine.snapshot.cards.first)
+        try #require(card.highestPriority == .bot)
+        engine.togglePin(cardId: card.id)
+        h.store.update { $0.filterMode = .humanOnly }
+        engine.applyFilterChanges()
+        try #require(engine.snapshot.cards.first?.isPinned == true)
+
+        engine.togglePin(cardId: card.id)
+
+        let expectedReceiptIDs: [Int64] = isVIP ? [1] : []
+        let visibleReceiptIDs = engine.snapshot.cards.flatMap(\.messages).map(\.recId)
+        #expect(visibleReceiptIDs == expectedReceiptIDs)
+        #expect(!engine.snapshot.cards.contains { $0.isPinned })
     }
 
     @Test("Snooze, backfillChannelId, cachedAttachment, and mention-promotion auto-wake")

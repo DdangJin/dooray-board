@@ -509,12 +509,15 @@ extension BoardEngine {
         }
         enforceBannerCapacityLocked(to: &effects)
 
-        if hasMutedKeywords {
-            prunePausedArrivalsLocked { item in
-                let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
-                guard isNotificationMutedByKeywordLocked(item, settings: settings, isVIP: isVIP) else { return false }
-                logDecisionLocked("app", "filterRemoved", item: item, reason: "mutedKeyword")
-                return true
+        if !pausedArrivals.isEmpty {
+            if filtersMessages {
+                prunePausedArrivalsLocked { item in
+                    shouldRemoveMessageLocked(item, settings: settings,
+                                              isVIP: settings.isVIPChannel(title: item.title, thread: item.thread),
+                                              category: "app")
+                }
+            } else {
+                updatePausedCatchUpSnapshotLocked()
             }
         }
         return effects
@@ -584,6 +587,18 @@ extension BoardEngine {
                 )
             }
         }
+        for cIdx in mutedCardRestoreBuffer.indices {
+            var changed = false
+            for mIdx in mutedCardRestoreBuffer[cIdx].messages.indices {
+                let previous = mutedCardRestoreBuffer[cIdx].messages[mIdx]
+                let updated = reclassifyNotification(previous, rule: rule)
+                if updated.priority != previous.priority {
+                    mutedCardRestoreBuffer[cIdx].messages[mIdx] = updated
+                    changed = true
+                }
+            }
+            if changed { clearCardSummary(&mutedCardRestoreBuffer[cIdx]) }
+        }
         for rIdx in _snapshot.recentNotifications.indices {
             _snapshot.recentNotifications[rIdx] = reclassifyNotification(
                 _snapshot.recentNotifications[rIdx],
@@ -594,7 +609,6 @@ extension BoardEngine {
             for idx in pausedArrivals.indices {
                 pausedArrivals[idx] = reclassifyNotification(pausedArrivals[idx], rule: rule)
             }
-            updatePausedCatchUpSnapshotLocked()
         }
         var effects = cancelledEffects + applyFilterChangesLocked()
         if !_snapshot.isScreenLocked, settingsStore.load().displayMode != .dedicatedBoard {

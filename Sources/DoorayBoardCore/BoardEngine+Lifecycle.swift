@@ -556,10 +556,7 @@ extension BoardEngine {
                 return nil
             }
             let isVIP = initialSettings.isVIPChannel(title: item.title, thread: item.thread)
-            if isNotificationMutedByKeywordLocked(item, settings: initialSettings, isVIP: isVIP) {
-                return nil
-            }
-            if !isVIP && !initialSettings.filterMode.allows(item.priority) {
+            if shouldRemoveMessageLocked(item, settings: initialSettings, isVIP: isVIP, category: "app") {
                 return nil
             }
             if !(item.isThread && item.channelSeq != nil), let readSyncWatcher,

@@ -711,6 +711,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
         guard let idx = _snapshot.cards.firstIndex(where: { $0.id == cardId }) else { return [] }
         _snapshot.cards[idx].isPinned.toggle()
+        if !_snapshot.cards[idx].isPinned { return applyFilterChangesLocked() }
         sortAndCapCardsLocked()
         _snapshot.highlightedCardId = nil
         _snapshot.pulseHighPriority = false

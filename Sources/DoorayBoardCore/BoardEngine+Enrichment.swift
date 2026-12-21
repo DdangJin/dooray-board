@@ -238,11 +238,19 @@ extension BoardEngine {
         for index in mutedCardRestoreBuffer.indices { updateStoredCopy(&mutedCardRestoreBuffer[index].messages) }
         updateStoredCopy(&_snapshot.recentNotifications)
 
+        let matchedPausedArrival = pausedArrivals.firstIndex(where: matchesRequest)
         var digestChanged = false
-        if let index = pausedArrivals.firstIndex(where: { $0.id == notificationId }) {
+        if let index = matchedPausedArrival {
             let wasImportant = pausedArrivals[index].priority.isHighPriority
             _ = attachAndPromoteLocked(&pausedArrivals[index], attachment: attachment, mentionsUser: mentionsUser)
-            digestChanged = wasImportant != pausedArrivals[index].priority.isHighPriority
+            let updated = pausedArrivals[index]
+            let isVIP = settings.isVIPChannel(title: updated.title, thread: updated.thread)
+            if shouldRemoveMessageLocked(updated, settings: settings, isVIP: isVIP, category: "app") {
+                pausedArrivals.remove(at: index)
+                digestChanged = true
+            } else {
+                digestChanged = wasImportant != updated.priority.isHighPriority
+            }
             if digestChanged { updatePausedCatchUpSnapshotLocked() }
         }
         func result(_ applied: Bool, _ effects: [BoardEffect] = []) -> (applied: Bool, effects: [BoardEffect]) {
@@ -343,15 +351,16 @@ extension BoardEngine {
                     _snapshot.snoozedCards[sIdx].card.messages.remove(at: mIdx)
                     if _snapshot.snoozedCards[sIdx].card.messages.isEmpty {
                         _snapshot.snoozedCards.remove(at: sIdx)
-                        let nextWake = rescheduleSnoozeWakeLocked()
-                        effects.append(.scheduleNextSnoozeWake(at: nextWake))
-                        if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
-                            effects.append(.renderBoard(_snapshot))
-                        }
+                        effects.append(.scheduleNextSnoozeWake(at: rescheduleSnoozeWakeLocked()))
+                    } else {
+                        clearCardSummary(&_snapshot.snoozedCards[sIdx].card)
+                    }
+                    if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
+                        effects.append(.renderBoard(_snapshot))
                     }
                     return result(true, effects)
                 }
-                if upgradedToMention {
+                if upgradedToMention && !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) {
                     let entry = _snapshot.snoozedCards.remove(at: sIdx)
                     logMessagesLocked(entry.card.messages, category: "board", event: "snoozeWoke", reason: "mentionPromotion")
                     let nextWake = rescheduleSnoozeWakeLocked()
@@ -424,7 +433,7 @@ extension BoardEngine {
                 if accepted {
                     effects.append(.notifyPromotedToMention)
                 }
-                return result(accepted, effects)
+                return result(accepted || matchedPausedArrival != nil, effects)
             }
             if pending.item.recId > 0 {
                 pending.awaitingAttachment = false
@@ -434,7 +443,7 @@ extension BoardEngine {
             }
         }
 
-        return result(false)
+        return result(matchedPausedArrival != nil)
     }
 
     @discardableResult
