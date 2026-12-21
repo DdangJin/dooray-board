@@ -7,7 +7,8 @@ if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
 fi
 
 CERT_NAME="${SIGN_IDENTITY:-DoorayBoard Local Signer}"
-KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
+KEYCHAIN_DIR="$HOME/Library/Keychains"
+KEYCHAIN="$KEYCHAIN_DIR/login.keychain-db"
 
 # Prefer macOS built-in LibreSSL (/usr/bin/openssl) because OpenSSL 3+/4+
 # defaults to PBES2/AES-256 PKCS#12 archives that macOS `security import` rejects.
@@ -35,6 +36,14 @@ matching_signing_fingerprints() {
         }
     '
 }
+
+# Serialize setup for the login keychain, even from separate source trees.
+# Bash retains the directory lock from the first lookup through EXIT cleanup.
+exec 9< "$KEYCHAIN_DIR"
+/usr/bin/perl -MFcntl=:flock -e '
+    open my $directory, "<&=9" or die "Cannot use the keychain directory handle: $!\n";
+    flock $directory, LOCK_EX or die "Cannot lock the keychain directory: $!\n";
+'
 
 EXISTING_IDS="$(security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null || true)"
 EXISTING_FINGERPRINTS="$(matching_signing_fingerprints <<<"$EXISTING_IDS")"

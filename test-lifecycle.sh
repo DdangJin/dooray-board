@@ -1512,13 +1512,14 @@ SH
 )
 
 # Exercise signer setup using synthetic certificate identifiers only.
+/bin/bash "$ROOT/Tests/test-signing-setup-race.sh"
 (
     work="$tmp/signing-verification"
     export HOME="$work/home" TMPDIR="$work" SIGN_IDENTITY='Fixture Signer'
     export SIGNING_FIXTURE="$work"
     export KEYED_FINGERPRINT=1010101010101010101010101010101010101010
     export KEYLESS_FINGERPRINT=2020202020202020202020202020202020202020
-    mkdir -p "$work/bin" "$HOME"
+    mkdir -p "$work/bin" "$HOME/Library/Keychains"
     sed 's|/usr/bin/openssl|${SIGNING_FIXTURE}/bin/openssl|g' "$ROOT/setup-signing-cert.sh" > "$work/setup.sh"
     cat > "$work/bin/mktemp" <<'SH'
 #!/bin/bash

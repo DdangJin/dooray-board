@@ -173,6 +173,7 @@ for case_name in "${cases[@]}"; do
                     setup-unique-login) scenario=signer-login ;;
                     setup-repeated-fingerprint) scenario=signer-repeated-login ;;
                 esac
+                mkdir -p "$HOME/Library/Keychains"
                 : > setup-calls
                 PATH="$sandbox/read-only-bin:$PATH" setup_read_only=yes SIGN_IDENTITY= \
                     /bin/bash source-a/setup-signing-cert.sh > setup.log 2>&1 || status=$?
