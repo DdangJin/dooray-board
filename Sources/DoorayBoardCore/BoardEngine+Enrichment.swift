@@ -327,6 +327,14 @@ extension BoardEngine {
             return (applied, effects)
         }
 
+        func appendActiveMentionPromotionEffects(isTest: Bool, to effects: inout [BoardEffect]) {
+            effects.append(.notifyPromotedToMention)
+            // An automatic attachment update must not spend the sound cooldown during pause.
+            if !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) {
+                appendHighPrioritySoundIfNeededLocked(isTest: isTest, settings: settings, now: now, to: &effects)
+            }
+        }
+
         // 1. Active board cards
         for cIdx in _snapshot.cards.indices {
             if let mIdx = _snapshot.cards[cIdx].retainedMessages.firstIndex(where: matchesRequest) {
@@ -381,7 +389,6 @@ extension BoardEngine {
                 if let bIdx = bannerNotifications.firstIndex(where: matchesRequest) {
                     bannerNotifications[bIdx] = updatedMsg
                 }
-                let isTest = updatedMsg.isTest
                 let afterPriority = _snapshot.cards[cIdx].highestPriority
                 let retentionCountChanged = _snapshot.cards[cIdx].totalMessageCount != beforeRetentionCount
                 if afterPriority != beforePriority { sortAndCapCardsLocked(effects: &effects) }
@@ -400,8 +407,7 @@ extension BoardEngine {
                     else { effects.append(.updateBanner(updatedMsg)) }
                 }
                 if upgradedToMention {
-                    effects.append(.notifyPromotedToMention)
-                    appendHighPrioritySoundIfNeededLocked(isTest: isTest, settings: settings, now: now, to: &effects)
+                    appendActiveMentionPromotionEffects(isTest: updatedMsg.isTest, to: &effects)
                 }
                 return result(true, effects)
             }
@@ -497,8 +503,7 @@ extension BoardEngine {
                 else { effects.append(.updateBanner(updated)) }
             }
             if upgradedToMention {
-                effects.append(.notifyPromotedToMention)
-                appendHighPrioritySoundIfNeededLocked(isTest: updated.isTest, settings: settings, now: now, to: &effects)
+                appendActiveMentionPromotionEffects(isTest: updated.isTest, to: &effects)
             }
             return result(true, effects)
         }

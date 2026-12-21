@@ -2063,6 +2063,74 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    func testLateAttachmentMentionRespectsPauseWithoutSilencingExplicitReplay() async throws {
+        for mode in [DisplayMode.dedicatedBoard, .banner] {
+            for pauseMinutes in [nil, -1, 15] as [Int?] {
+                let context = "\(mode), pause minutes: \(String(describing: pauseMinutes))"
+                let settings = SettingsSnapshot(
+                    displayMode: mode, filterMode: .priorityAll, mentionKeywords: ["@dev"],
+                    toastDuration: 0, playSoundOnHighPriority: true
+                )
+                let h = makeHarness(initialSettings: settings)
+                defer { h.overlay.stop() }
+
+                func mention(_ recId: Int64, channelId: String) -> DoorayNotification {
+                    NotificationClassifier.makeNotification(
+                        recId: recId, title: "Room \(recId)", subtitle: nil, body: "Sender: @dev review",
+                        deliveredDate: h.clock.now(), isTest: false, channelId: channelId,
+                        rule: settings.mentionRule
+                    )
+                }
+                func presented() -> [DoorayNotification] {
+                    mode == .banner ? h.overlay.presentedBannerDeliveries : h.engine.snapshot.cards.flatMap(\.messages)
+                }
+
+                h.coordinator.handleWatcherEvent(.notifications([mention(1, channelId: "9001")]))
+                XCTAssertEqual(h.workspace.soundCount, 1, context)
+                h.clock.current = h.clock.now().addingTimeInterval(3)
+
+                let webhook = NotificationClassifier.makeNotification(
+                    recId: 2, title: "Dooray! News", subtitle: nil, body: "build-job",
+                    deliveredDate: h.clock.now(), isTest: false, channelId: "9002",
+                    rule: settings.mentionRule
+                )
+                let attachment = NotificationAttachment(title: "Build", text: "@dev review", titleLink: nil, colorHex: nil)
+                h.enricher.nextResult = attachment
+                h.coordinator.handleWatcherEvent(.notifications([webhook]))
+                XCTAssertEqual(h.enricher.enrichCalls.map(\.0), [webhook.id], context)
+                XCTAssertEqual(try XCTUnwrap(presented().first { $0.id == webhook.id }).priority, .bot, context)
+
+                if let pauseMinutes {
+                    h.coordinator.pause(minutes: pauseMinutes)
+                    XCTAssertTrue(h.settings.load().isEffectivelyPaused(at: h.clock.now(), calendar: h.calendar.calendar))
+                }
+                // Drain the coordinator's attachment callback, queued before the pause transition.
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.main.async { continuation.resume() }
+                }
+
+                let promoted = try XCTUnwrap(presented().first { $0.id == webhook.id })
+                XCTAssertEqual(promoted.priority, .mention, context)
+                XCTAssertEqual(promoted.attachment, attachment, context)
+                let expectedSounds = pauseMinutes == nil ? 2 : 1
+                XCTAssertEqual(h.workspace.soundCount, expectedSounds, "Late attachment cue: \(context)")
+
+                if pauseMinutes != nil {
+                    let queued = mention(3, channelId: "9003")
+                    h.coordinator.handleWatcherEvent(.notifications([queued]))
+                    XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 1, context)
+                    XCTAssertFalse(presented().contains { $0.id == queued.id }, context)
+                    let beforeReplay = h.workspace.soundCount
+
+                    h.coordinator.showPausedArrivals()
+                    XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 0, context)
+                    XCTAssertTrue(presented().contains { $0.id == queued.id }, context)
+                    XCTAssertEqual(h.workspace.soundCount, beforeReplay + 1, "Explicit replay cue: \(context)")
+                }
+            }
+        }
+    }
+
     func testPausedWebhookAttachmentMentionAppearsInCatchUpBeforeReplay() async throws {
         for mode in [DisplayMode.dedicatedBoard, .banner] {
             let settings = SettingsSnapshot(
