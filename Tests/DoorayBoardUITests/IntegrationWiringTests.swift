@@ -668,6 +668,62 @@ final class IntegrationWiringTests: XCTestCase {
         }
     }
 
+    func testSnoozeDeadlineCrossedBetweenBannerAndEngine() throws {
+        let calendar = FixedCalendar()
+        let opened = try XCTUnwrap(calendar.calendar.date(from: DateComponents(
+            year: 2026, month: 12, day: 2, hour: 13
+        )))
+        let deadline = opened.addingTimeInterval(3600)
+        let frame = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let display = DisplayDescriptor(displayId: 1, name: "Test", frame: frame, visibleFrame: frame, isPrimary: true)
+        let cases: [(label: String, panelOffset: TimeInterval, coreOffset: TimeInterval, dispatches: Int, saved: Bool)] = [
+            ("future at both checks", -2, -1, 1, true),
+            ("expired at panel check", 0, 1, 0, false),
+            ("deadline crossed after panel check", -1, 1, 1, false),
+        ]
+        for sample in cases {
+            let clock = FixedClock(opened)
+            let settings = MemorySettings(SettingsSnapshot(displayMode: .banner, toastDuration: 0))
+            let engine = BoardEngine(clock: clock, calendar: calendar, settingsStore: settings, scheduler: InlineScheduler())
+            let overlay = OverlayCoordinator(
+                displaysProvider: { [display] }, settingsProvider: { settings.load() },
+                motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+                nowProvider: { clock.now() }, calendar: calendar.calendar
+            )
+            defer { overlay.stop() }
+
+            let note = DoorayNotification(recId: 1, title: "Room", subtitle: nil, body: "Message",
+                                          deliveredDate: opened, isTest: false, channelId: "1")
+            var dispatches = 0
+            overlay.onCardSnooze = { [weak overlay] id, schedule in
+                dispatches += 1
+                XCTAssertEqual(id, note.id)
+                XCTAssertEqual(schedule, .at(deadline))
+                XCTAssertEqual(clock.now(), deadline.addingTimeInterval(sample.panelOffset))
+                // The panel's real menu action has accepted the schedule; Core has not checked it yet.
+                clock.current = deadline.addingTimeInterval(sample.coreOffset)
+                let effects = engine.snoozeCard(cardId: id, schedule: schedule)
+                XCTAssertEqual(effects.isEmpty, !sample.saved, sample.label)
+                overlay?.apply(effects)
+            }
+            overlay.apply(engine.showBatch([note], bypassFilter: true))
+            let panel = try XCTUnwrap(overlay.activeBannerPanelsForTesting.first)
+            XCTAssertTrue(panel.isVisible)
+            let root = panel.contextMenuForTesting()
+            let menu = try XCTUnwrap(root.items.first { $0.title == "나중에 다시 보기" }?.submenu)
+            let index = try XCTUnwrap(menu.items.firstIndex { $0.title == "오늘 오후 2시 (14:00)" })
+
+            clock.current = deadline.addingTimeInterval(sample.panelOffset)
+            menu.performActionForItem(at: index)
+
+            XCTAssertEqual(dispatches, sample.dispatches, sample.label)
+            XCTAssertEqual(engine.snapshot.snoozedCards.first?.wakeAt, sample.saved ? deadline : nil, sample.label)
+            XCTAssertEqual(engine.visibleCount, sample.saved ? 0 : 1, sample.label)
+            XCTAssertEqual(overlay.activeBannerPanelsForTesting.filter(\.isVisible).map(\.notification.id),
+                           sample.saved ? [] : [note.id], sample.label)
+        }
+    }
+
     func testSnoozedBannerRestoresItsWholeConversationAndClosesWithoutBoardRemainder() throws {
         let now = Date(timeIntervalSince1970: 1_796_173_200)
         let clock = FixedClock(now)

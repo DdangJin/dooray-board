@@ -315,6 +315,38 @@ struct ReadSyncAndFilterTests {
         }
     }
 
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
+    func catchUpKeepsUnpresentedRooms(mode: DisplayMode) throws {
+        let (engine, store) = makeEngine(SettingsSnapshot(displayMode: mode, filterMode: .priorityAll, isPaused: true))
+        let cap = mode == .banner ? 4 : 30
+        let arrivals = (1...(cap + 5)).map { message(Int64($0), title: "Room \($0)", channelId: String($0)) }
+        engine.showBatch(arrivals, bypassFilter: false)
+        try #require(engine.snapshot.pausedArrivalCount == cap + 5)
+        store.update { $0.isPaused = false }
+        func catchUp() -> [DoorayNotification] {
+            let effects = engine.openPausedArrivals()
+            if mode == .dedicatedBoard { return engine.snapshot.cards.flatMap(\.messages) }
+            return effects.compactMap {
+                if case let .showBanner(item) = $0 { return item }
+                return nil
+            }
+        }
+        let presented = catchUp()
+        #expect(engine.visibleCount == cap)
+        #expect(engine.snapshot.pausedArrivalCount == 5)
+
+        engine.dismissVisible()
+        var remaining = catchUp()
+        if mode == .banner {
+            #expect(engine.snapshot.pausedArrivalCount == 1)
+            engine.dismissVisible()
+            remaining += catchUp()
+        }
+        #expect(remaining.count == 5)
+        #expect(Set(remaining.map(\.id)) == Set(arrivals.map(\.id)).subtracting(presented.map(\.id)))
+        #expect(engine.snapshot.pausedArrivalCount == 0)
+    }
+
     @Test func partialReadKeepsLaterIdenticalSequencedThreadBotReply() {
         let settings = SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll)
         let (engine, _) = makeEngine(settings)

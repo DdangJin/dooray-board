@@ -3,23 +3,41 @@ import Foundation
 // MARK: - Snooze & Wake
 
 extension BoardEngine {
+    @discardableResult
     func restoreBannerGroupLocked(
         _ card: ChannelCard, preferredID: UUID?, groupPriority: PriorityTier? = nil,
         userRequested: Bool = false, preserving protectedIDs: Set<UUID> = [],
         to effects: inout [BoardEffect]
-    ) {
-        guard !_snapshot.isScreenLocked else { return }
+    ) -> Bool {
+        guard !_snapshot.isScreenLocked else { return false }
         let priority = groupPriority ?? card.highestPriority
+        let preserved = protectedIDs.union(card.messages.lazy.map(\.id))
+        let previousBanners = bannerNotifications
+        let previousOrder = bannerAdmissionOrder
+        let previousNextAdmission = nextBannerAdmission
+        let effectStart = effects.count
+        var committed = false
+        defer {
+            // Title-only messages can join a different live group than their known-ID siblings.
+            if !committed {
+                bannerNotifications = previousBanners
+                bannerAdmissionOrder = previousOrder
+                nextBannerAdmission = previousNextAdmission
+                effects.removeSubrange(effectStart...)
+            }
+        }
         for message in card.messages.reversed() where message.id != preferredID {
             guard upsertBannerLocked(message, groupPriority: priority, userRequested: userRequested,
-                                     preserving: protectedIDs, to: &effects) else { return }
+                                     preserving: preserved, to: &effects) else { return false }
             appendBannerPresentationLocked(message, to: &effects)
         }
-        if let preferredID, let message = card.messages.first(where: { $0.id == preferredID }),
-           upsertBannerLocked(message, groupPriority: priority, userRequested: userRequested,
-                              preserving: protectedIDs, to: &effects) {
+        if let preferredID, let message = card.messages.first(where: { $0.id == preferredID }) {
+            guard upsertBannerLocked(message, groupPriority: priority, userRequested: userRequested,
+                                     preserving: preserved, to: &effects) else { return false }
             appendBannerPresentationLocked(message, to: &effects)
         }
+        committed = true
+        return true
     }
 
     @discardableResult

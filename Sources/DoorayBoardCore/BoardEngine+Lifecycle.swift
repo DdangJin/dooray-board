@@ -442,31 +442,21 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
 
-        let initialSettings = settingsStore.load()
-        let candidates = mergedRecentCandidatesLocked(fallbackCandidates: fallbackCandidates, settings: initialSettings)
+        guard !_snapshot.isScreenLocked else { return [] }
+        let settings = settingsStore.load()
+        let candidates = mergedRecentCandidatesLocked(fallbackCandidates: fallbackCandidates, settings: settings)
         guard !candidates.isEmpty else { return [] }
 
-        let target: DoorayNotification
-        if initialSettings.displayMode == .dedicatedBoard {
-            target = _snapshot.nextReplayableNotification ?? candidates[0]
-        } else {
-            guard let idx = nextDisappearedBannerIndexLocked(in: candidates) else { return [] }
-            target = candidates[idx]
-            bannerReplayCursor = (idx + 1) % candidates.count
-        }
-
-        let settings = settingsStore.update { current in
-            if current.displayMode == .dedicatedBoard && current.isBoardHidden {
-                current.isBoardHidden = false
-            }
-        }
-        _snapshot.displayMode = settings.displayMode
-        _snapshot.isBoardHidden = settings.isBoardHidden
-
-        let replayed = prepareForReplayLocked(target, settings: settings)
-        let effects = showBatchLocked([replayed], bypassFilter: true, origin: .replay)
         if settings.displayMode == .dedicatedBoard {
-            grantReplayGraceLocked(for: [replayed])
+            let target = _snapshot.nextReplayableNotification ?? candidates[0]
+            return showBatchLocked([prepareForReplayLocked(target, settings: settings)], bypassFilter: true, origin: .replay)
+        }
+
+        guard let idx = nextDisappearedBannerIndexLocked(in: candidates) else { return [] }
+        let target = prepareForReplayLocked(candidates[idx], settings: settings)
+        let effects = showBatchLocked([target], bypassFilter: true, origin: .replay)
+        if isRecentNotificationVisibleLocked(target, displayMode: .banner) {
+            bannerReplayCursor = (idx + 1) % candidates.count
         }
         return effects
     }
@@ -476,24 +466,12 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
 
-        let initialSettings = settingsStore.load()
-        let candidates = mergedRecentCandidatesLocked(fallbackCandidates: fallbackCandidates, settings: initialSettings)
+        guard !_snapshot.isScreenLocked else { return [] }
+        let settings = settingsStore.load()
+        let candidates = mergedRecentCandidatesLocked(fallbackCandidates: fallbackCandidates, settings: settings)
         guard let target = candidates.first(where: { $0.id == id }) else { return [] }
 
-        let settings = settingsStore.update { current in
-            if current.displayMode == .dedicatedBoard && current.isBoardHidden {
-                current.isBoardHidden = false
-            }
-        }
-        _snapshot.displayMode = settings.displayMode
-        _snapshot.isBoardHidden = settings.isBoardHidden
-
-        let replayed = prepareForReplayLocked(target, settings: settings)
-        let effects = showBatchLocked([replayed], bypassFilter: true, origin: .replay)
-        if settings.displayMode == .dedicatedBoard {
-            grantReplayGraceLocked(for: [replayed])
-        }
-        return effects
+        return showBatchLocked([prepareForReplayLocked(target, settings: settings)], bypassFilter: true, origin: .replay)
     }
 
     private func preparedDisappearedReplayLocked(
@@ -524,32 +502,10 @@ extension BoardEngine {
         defer { lock.unlock() }
 
         guard maxCount > 0, !_snapshot.isScreenLocked else { return [] }
-        let initialSettings = settingsStore.load()
-        let candidates = mergedRecentCandidatesLocked(fallbackCandidates: fallbackCandidates, settings: initialSettings)
-        let prepared = preparedDisappearedReplayLocked(candidates, maxCount: maxCount, settings: initialSettings)
-        guard !prepared.isEmpty else { return [] }
-
-        let settings = settingsStore.update { current in
-            if current.displayMode == .dedicatedBoard && current.isBoardHidden {
-                current.isBoardHidden = false
-            }
-        }
-        _snapshot.displayMode = settings.displayMode
-        _snapshot.isBoardHidden = settings.isBoardHidden
-
-        var effects = showBatchLocked(prepared, bypassFilter: true, origin: .replay, keepReplayBatch: true)
-        if !pausedArrivals.isEmpty {
-            let restored = Set(prepared.filter { isRecentNotificationVisibleLocked($0, displayMode: settings.displayMode) }.map(\.id))
-            prunePausedArrivalsLocked { restored.contains($0.id) }
-            if settings.displayMode == .dedicatedBoard {
-                effects.removeAll { if case .renderBoard = $0 { return true }; return false }
-                effects.append(.renderBoard(_snapshot))
-            }
-        }
-        if settings.displayMode == .dedicatedBoard {
-            grantReplayGraceLocked(for: prepared)
-        }
-        return effects
+        let settings = settingsStore.load()
+        let candidates = mergedRecentCandidatesLocked(fallbackCandidates: fallbackCandidates, settings: settings)
+        let prepared = preparedDisappearedReplayLocked(candidates, maxCount: maxCount, settings: settings)
+        return showBatchLocked(prepared, bypassFilter: true, origin: .replay)
     }
 
     @discardableResult
@@ -567,20 +523,17 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
 
-        let buffered = pausedArrivals
-        pausedArrivals.removeAll()
-        updatePausedCatchUpSnapshotLocked()
-        guard !buffered.isEmpty else { return [] }
+        guard !_snapshot.isScreenLocked, !pausedArrivals.isEmpty else { return [] }
 
-        let initialSettings = settingsStore.load()
+        let settings = settingsStore.load()
         let now = clock.now()
-        let prepared = buffered.compactMap { bufferedItem -> DoorayNotification? in
-            let item = prepareForReplayLocked(bufferedItem, settings: initialSettings)
-            if isChannelMutedLocked(item.title, settings: initialSettings, now: now, thread: item.thread) {
+        let prepared = pausedArrivals.compactMap { bufferedItem -> DoorayNotification? in
+            let item = prepareForReplayLocked(bufferedItem, settings: settings)
+            if isChannelMutedLocked(item.title, settings: settings, now: now, thread: item.thread) {
                 return nil
             }
-            let isVIP = initialSettings.isVIPChannel(title: item.title, thread: item.thread)
-            if shouldRemoveMessageLocked(item, settings: initialSettings, isVIP: isVIP, category: "app") {
+            let isVIP = settings.isVIPChannel(title: item.title, thread: item.thread)
+            if shouldRemoveMessageLocked(item, settings: settings, isVIP: isVIP, category: "app") {
                 return nil
             }
             if !(item.isThread && item.channelSeq != nil), let readSyncWatcher,
@@ -589,23 +542,16 @@ extension BoardEngine {
             }
             return item
         }
+        // Filtered or read deliveries are no longer eligible. Capacity alone must not discard them.
+        if prepared.count < pausedArrivals.count {
+            let eligibleIDs = Set(prepared.map(\.id))
+            prunePausedArrivalsLocked { !eligibleIDs.contains($0.id) }
+        }
         guard !prepared.isEmpty else {
             return [.notifyActiveCountChanged(visibleCountLocked)]
         }
 
-        let settings = settingsStore.update { current in
-            if current.displayMode == .dedicatedBoard && current.isBoardHidden {
-                current.isBoardHidden = false
-            }
-        }
-        _snapshot.displayMode = settings.displayMode
-        _snapshot.isBoardHidden = settings.isBoardHidden
-
-        let effects = showBatchLocked(prepared, bypassFilter: true, origin: .replay)
-        if settings.displayMode == .dedicatedBoard {
-            grantReplayGraceLocked(for: prepared)
-        }
-        return effects
+        return showBatchLocked(prepared, bypassFilter: true, origin: .replay)
     }
 
     @discardableResult

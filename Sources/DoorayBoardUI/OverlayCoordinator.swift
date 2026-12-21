@@ -11,6 +11,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
 
     private var bannerDeliveries: [DoorayNotification] = []
     private var activeBanners: [BannerPanel] = []
+    private weak var snoozingBanner: BannerPanel?
     private var fadingBanners: [ObjectIdentifier: BannerPanel] = [:]
     private var bannerDisplayMissing = false
     var bannerSummarizer: (any MessageSummarizerPort)?
@@ -395,6 +396,13 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         }
     }
 
+    func prioritizeSpaceHiddenBanner(id: UUID) {
+        guard let index = activeBanners.firstIndex(where: { $0.isSpaceHidden && $0.containsNotification(id: id) }) else { return }
+        // Layout sheds the oldest panels first. Move the panel, not its deliveries or its timer.
+        activeBanners.append(activeBanners.remove(at: index))
+        if navigationPanels.isEmpty { clearExpansion() }
+    }
+
     public func relayoutIfNeeded() {
         let settings = settingsProvider()
         if settings.displayMode == .dedicatedBoard {
@@ -772,7 +780,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             newPanels.append(panel)
         }
         for panel in available {
-            if panel.navigating && panel.isVisible { retireBanner(panel) }
+            if panel.navigating && panel.isVisible && panel !== snoozingBanner { retireBanner(panel) }
             else { dismiss(panel, animated: false, relayout: false) }
         }
 
@@ -800,11 +808,17 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         relayoutIfNeeded()
     }
 
+    private func requestSnooze(_ panel: BannerPanel, schedule: SnoozeSchedule) {
+        guard activeBanners.contains(where: { $0 === panel }) else { return }
+        // Core can reject an expired schedule. Only its dismissal effects may remove the panel.
+        snoozingBanner = panel
+        defer { snoozingBanner = nil }
+        onCardSnooze?(panel.notification.id, schedule)
+    }
+
     private func makeBannerPanel(_ notification: DoorayNotification, settings: SettingsSnapshot) -> BannerPanel {
         let snoozeHandler: ((BannerPanel) -> Void)? = onCardSnooze != nil ? { [weak self] p in
-            guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }
-            self.dismissFromUser(p)
-            self.onCardSnooze?(p.notification.id, .after(30 * 60))
+            self?.requestSnooze(p, schedule: .after(30 * 60))
         } : nil
 
         let panel = BannerPanel(
@@ -838,9 +852,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             self.onBannerActivated?(p.notification, optionPressed)
         }
         panel.onSnoozeScheduleRequested = onCardSnooze != nil ? { [weak self] p, schedule in
-            guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }
-            self.dismissFromUser(p)
-            self.onCardSnooze?(p.notification.id, schedule)
+            self?.requestSnooze(p, schedule: schedule)
         } : nil
         panel.onMuteChannelRequested = onChannelMute != nil ? { [weak self] p in
             guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }

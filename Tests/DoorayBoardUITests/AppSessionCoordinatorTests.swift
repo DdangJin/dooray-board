@@ -3893,6 +3893,32 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.engine.visibleCount, 4)
     }
 
+    func testReplayMakesSpaceHiddenBannerVisible() throws {
+        let rect = DisplayRect(x: -5000, y: -5000, width: 640, height: 340)
+        let display = DisplayDescriptor(displayId: 1, name: "Example", frame: rect, visibleFrame: rect, isPrimary: true)
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0), displaysProvider: { [display] })
+        defer { h.overlay.stop() }
+        let notes = (1...4).map { bannerNote(Int64($0), "Update \($0)", room: String($0)) }
+        let reply = bannerNote(5, "Another message in the first room", room: "1")
+        h.coordinator.handleWatcherEvent(.notifications(notes + [reply]))
+        let originalPanels = h.overlay.activeBannerPanelsForTesting
+        let target = try XCTUnwrap(originalPanels.first { $0.containsNotification(id: notes[0].id) })
+        let history = h.engine.snapshot.recentNotifications
+        XCTAssertTrue(target.isSpaceHidden)
+        XCTAssertEqual(h.overlay.activeBannerCount, 4)
+
+        h.coordinator.replayNotification(id: notes[0].id)
+
+        XCTAssertTrue(target.isVisible)
+        XCTAssertEqual(target.groupedNotifications.map(\.id), [notes[0].id, reply.id])
+        XCTAssertEqual(Set(h.overlay.activeBannerPanelsForTesting.map(ObjectIdentifier.init)),
+                       Set(originalPanels.map(ObjectIdentifier.init)))
+        XCTAssertEqual(Set(h.overlay.activeBannerPanelsForTesting.flatMap(\.groupedNotifications).map(\.id)),
+                       Set((notes + [reply]).map(\.id)))
+        XCTAssertEqual(h.engine.snapshot.recentNotifications, history)
+        XCTAssertEqual(h.engine.visibleCount, 4)
+    }
+
     func testBannerDrawerShowsHowManyAlertsCanActuallyBeReplayed() throws {
         func buttons(in view: NSView) -> [PillActionButton] {
             (view as? PillActionButton).map { [$0] } ?? view.subviews.flatMap(buttons(in:))

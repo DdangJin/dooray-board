@@ -2787,10 +2787,11 @@ final class BannerAndBoardUITests: XCTestCase {
                                attachment: NotificationAttachment(title: "문서", text: nil, titleLink: url.absoluteString, colorHex: nil))
         }
         var events: [String] = []
-        overlay.onCardSnooze = { id, schedule in
+        overlay.onCardSnooze = { [weak overlay] id, schedule in
             XCTAssertEqual(id, notes[1].id)
             XCTAssertEqual(schedule, .after(1800))
             events.append("snooze")
+            overlay?.apply(notes.map { .dismissBanner($0.id) })
         }
         overlay.onActivationAction = { action in
             XCTAssertEqual(action, .openExternalURL(url))

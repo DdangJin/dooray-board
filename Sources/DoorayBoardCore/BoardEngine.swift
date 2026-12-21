@@ -285,8 +285,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     func showBatchLocked(
         _ notifications: [DoorayNotification],
         bypassFilter: Bool,
-        origin: BatchOrigin,
-        keepReplayBatch: Bool = false
+        origin: BatchOrigin
     ) -> [BoardEffect] {
         let recordInRecentHistory = origin != .replay
         guard !notifications.isEmpty else { return [] }
@@ -384,13 +383,13 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 settings: settings,
                 now: now,
                 bypassFilter: bypassFilter,
-                origin: origin,
-                keepReplayBatch: keepReplayBatch
+                origin: origin
             )
         }
 
         var effects: [BoardEffect] = []
         var acceptedCount = 0
+        var replayCandidates: [DoorayNotification] = []
         var lastTargetCardId: UUID?
         var anyHighPriority = false
         var hasNonTestHighPriority = false
@@ -460,6 +459,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             )
             logger?.log("board", "accepted", fields: item.logFields.merging(["coalesced": .bool(wasCoalesced)], uniquingKeysWith: { _, value in value }))
             acceptedCount += 1
+            if origin == .replay { replayCandidates.append(item) }
             lastTargetCardId = cardId
             if item.priority.isHighPriority {
                 anyHighPriority = true
@@ -502,14 +502,27 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             effects.append(contentsOf: pruneStateForFilterLocked())
         }
         sortAndCapCardsLocked(effects: &effects)
-        _snapshot.highlightedCardId = lastTargetCardId
-        _snapshot.pulseHighPriority = anyHighPriority
+        if origin == .replay {
+            let admitted = commitReplayAdmissionLocked(replayCandidates, mode: .dedicatedBoard)
+            if let last = admitted.last {
+                if _snapshot.isBoardHidden {
+                    _snapshot.isBoardHidden = settingsStore.update { $0.isBoardHidden = false }.isBoardHidden
+                }
+                grantReplayGraceLocked(for: admitted)
+                _snapshot.highlightedCardId = findCardIndexLocked(last).map { _snapshot.cards[$0].id }
+                _snapshot.pulseHighPriority = admitted.contains { $0.priority.isHighPriority }
+            }
+            hasNonTestHighPriority = admitted.contains { $0.priority.isHighPriority && !$0.isTest }
+        } else {
+            _snapshot.highlightedCardId = lastTargetCardId
+            _snapshot.pulseHighPriority = anyHighPriority
+        }
 
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         if hasNonTestHighPriority && origin != .correlation {
             appendHighPrioritySoundIfNeededLocked(isTest: false, settings: settings, now: now, to: &effects)
         }
-        if !_snapshot.isScreenLocked && !settings.isBoardHidden {
+        if !_snapshot.isScreenLocked && !_snapshot.isBoardHidden {
             syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
             logger?.log("board", "renderRequested", level: .debug, fields: ["cardCount": .number(_snapshot.cards.count), "acceptedCount": .number(acceptedCount)])
             effects.append(.renderBoard(_snapshot))
@@ -517,21 +530,31 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         return effects
     }
 
+    private func commitReplayAdmissionLocked(_ notifications: [DoorayNotification], mode: DisplayMode) -> [DoorayNotification] {
+        let admitted = notifications.filter { isRecentNotificationVisibleLocked($0, displayMode: mode) }
+        if !admitted.isEmpty && !pausedArrivals.isEmpty {
+            let admittedIDs = Set(admitted.map(\.id))
+            prunePausedArrivalsLocked { admittedIDs.contains($0.id) }
+        }
+        return admitted
+    }
+
     private func showBannerBatchLocked(
         _ notifications: [DoorayNotification],
         settings: SettingsSnapshot,
         now: Date,
         bypassFilter: Bool,
-        origin: BatchOrigin,
-        keepReplayBatch: Bool
+        origin: BatchOrigin
     ) -> [BoardEffect] {
         let recordInRecentHistory = origin != .replay
+        let keepReplayBatch = origin == .replay && notifications.count > 1
         var effects: [BoardEffect] = []
         var wokeSnoozed = false
         var hasNonTestHighPriority = false
         var boardDirty = false
         var enrichmentRequests: [(DoorayNotification, String)] = []
         var presentationEffects: [BoardEffect] = []
+        var replayCandidates: [DoorayNotification] = []
         var updatedBannerNotifications: [DoorayNotification] = []
 
         for raw in notifications {
@@ -614,6 +637,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 hasNonTestHighPriority = true
             }
             guard admitted else { continue }
+            if origin == .replay { replayCandidates.append(item) }
             logger?.log("toast", "accepted", fields: item.logFields)
             presentationEffects.append(.showBanner(item))
         }
@@ -626,9 +650,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         guard !_snapshot.isScreenLocked else { return filterEffects }
 
         if keepReplayBatch {
-            let replayIDs = Set(notifications.map(\.id))
+            let replayIDs = Set(replayCandidates.map(\.id))
             enforceBannerCapacityLocked(preserving: replayIDs, to: &effects)
-            for item in notifications {
+            for item in replayCandidates where bannerNotifications.contains(where: { $0.id == item.id }) {
                 if wakeMatchingSnoozedCardIfNeededLocked(
                     item, restoringBanners: true, userRequested: true, preserving: replayIDs, to: &presentationEffects
                 ) {
@@ -659,9 +683,17 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 effects.append(.updateBanner(current))
             }
         }
+        let replayAdmitted: Bool
+        if origin == .replay {
+            let admitted = commitReplayAdmissionLocked(replayCandidates, mode: .banner)
+            replayAdmitted = !admitted.isEmpty
+            hasNonTestHighPriority = admitted.contains { $0.priority.isHighPriority && !$0.isTest }
+        } else {
+            replayAdmitted = false
+        }
         if !presentationEffects.isEmpty || wokeSnoozed {
             if _snapshot.isBannerStackHidden {
-                let reveal = !presentationEffects.isEmpty && origin == .replay
+                let reveal = replayAdmitted
                     || (origin == .delivery && !bypassFilter && presentationEffects.contains { effect in
                         guard case let .showBanner(item) = effect, !item.isTest else { return false }
                         return bannerNotifications.contains { $0.id == item.id }

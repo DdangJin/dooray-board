@@ -1039,15 +1039,16 @@ extension BoardEngine {
     ) -> Bool {
         var wokeAny = false
         while let idx = _snapshot.snoozedCards.firstIndex(where: { matchesCardConversationLocked($0.card, item: item) }) {
-            let entry = _snapshot.snoozedCards.remove(at: idx)
+            let entry = _snapshot.snoozedCards[idx]
             if restoringBanners {
-                restoreBannerGroupLocked(
+                guard restoreBannerGroupLocked(
                     entry.card, preferredID: nil, groupPriority: min(entry.card.highestPriority, item.priority),
                     userRequested: userRequested, preserving: protectedIDs, to: &effects
-                )
+                ) else { break }
             } else {
                 _ = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
             }
+            _snapshot.snoozedCards.remove(at: idx)
             wokeAny = true
             logMessagesLocked(entry.card.messages, category: "board", event: "snoozeWoke", reason: "newMessage")
         }

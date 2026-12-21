@@ -1172,6 +1172,46 @@ struct BoardEngineTests {
         #expect(engine.visibleCount == 4)
     }
 
+    @Test(arguments: [3, 4])
+    func incomingBotPreservesSnoozedGroupAtBannerCapacity(activeDMCount: Int) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let engine = h.engine
+        let now = h.clock.now()
+        func bot(_ number: Int) -> DoorayNotification {
+            makeNotif(recId: Int64(number), title: "Grafana Alerts",
+                      body: "Grafana: [FIRING:1] Alert \(number)",
+                      deliveredDate: now.addingTimeInterval(Double(number)), channelId: "123")
+        }
+        let older = [bot(1), bot(2)]
+        let incoming = bot(7)
+        try #require((older + [incoming]).allSatisfy { $0.priority == .bot })
+        engine.showBatch(older)
+        engine.snoozeCard(cardId: older[1].id, duration: 60)
+        let snooze = try #require(engine.snapshot.snoozedCards.first)
+        try #require(snooze.card.messages.map(\.recId) == [2, 1])
+        let dms = (3..<(3 + activeDMCount)).map { number in
+            makeNotif(recId: Int64(number), title: "Person \(number)", body: "Direct message \(number)",
+                      deliveredDate: now, channelId: String(number))
+        }
+        try #require(dms.allSatisfy { $0.priority == .dm })
+        engine.showBatch(dms)
+        try #require(engine.visibleCount == activeDMCount)
+
+        let effects = engine.show(incoming)
+        #expect(engine.bannerNotifications.filter { $0.priority == .dm }.map(\.id) == dms.map(\.id))
+        if activeDMCount == 4 {
+            #expect(presented(effects).isEmpty)
+            #expect(engine.bannerNotifications.map(\.id) == dms.map(\.id))
+            let pending = try #require(engine.snapshot.snoozedCards.first)
+            #expect(pending.wakeAt == snooze.wakeAt)
+            #expect(Set(older.map(\.id)).isSubset(of: Set(pending.card.messages.map(\.id))))
+        } else {
+            #expect(presented(effects) == (older + [incoming]).map(\.id))
+            #expect(engine.snapshot.snoozedCards.isEmpty)
+            #expect(engine.visibleCount == 4)
+        }
+    }
+
     @Test(arguments: [true, false])
     func idlessBoardGroupingRespectsKnownTitleAmbiguity(knownAmbiguous: Bool) throws {
         let title = "Weekly Updates"
@@ -1236,6 +1276,62 @@ struct BoardEngineTests {
         h.engine.dismissBanner(notificationId: second.id)
         #expect(h.engine.bannerNotifications.map(\.recId) == (conflictingMapping ? [1] : []))
         #expect(h.engine.snapshot.dailyHandledCount == (conflictingMapping ? 1 : 2))
+    }
+
+    @Test(arguments: DisplayMode.allCases, [false, true])
+    func pausedReplayLeavesOnlyUnselectedCatchUp(mode: DisplayMode, hidden: Bool) throws {
+        for action in ["all", "individual", "latest"] {
+            let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
+            let seed = makeNotif(recId: 1, title: "Seed room", body: "Alex: Earlier notice",
+                                 deliveredDate: h.clock.now(), channelId: "101")
+            h.engine.show(seed)
+            if hidden {
+                if mode == .banner {
+                    h.engine.setBannerStackHidden(true)
+                    try #require(h.engine.snapshot.isBannerStackHidden)
+                } else {
+                    h.engine.setBoardHidden(true)
+                    try #require(h.engine.snapshot.isBoardHidden)
+                }
+            }
+
+            h.store.update { $0.isPaused = true }
+            let older = makeNotif(recId: 2, title: "Older room", body: "Blair: First paused notice",
+                                  deliveredDate: h.clock.now().addingTimeInterval(1), channelId: "202")
+            let newer = makeNotif(recId: 3, title: "Newer room", body: "Dana: Second paused notice",
+                                  deliveredDate: h.clock.now().addingTimeInterval(2), channelId: "303")
+            h.engine.showBatch([older, newer])
+            try #require(h.engine.snapshot.pausedArrivalCount == 2)
+            h.store.update { $0.isPaused = false }
+
+            let replay: [BoardEffect]
+            if action == "all" {
+                replay = h.engine.replayAllDisappeared(maxCount: 1)
+            } else if action == "individual" {
+                replay = h.engine.replayNotification(id: newer.id)
+            } else {
+                replay = h.engine.replayLatest()
+            }
+            if mode == .banner {
+                #expect(presented(replay) == (hidden ? [seed.id, newer.id] : [newer.id]), "replay: \(action)")
+                #expect(!h.engine.snapshot.isBannerStackHidden, "replay: \(action)")
+            } else {
+                #expect(h.engine.snapshot.cards.flatMap(\.messages).map(\.recId).sorted() == [1, 3], "replay: \(action)")
+                #expect(!h.engine.snapshot.isBoardHidden, "replay: \(action)")
+                #expect(replay.compactMap {
+                    if case let .renderBoard(snapshot) = $0 { return snapshot.pausedArrivalCount }
+                    return nil
+                }.last == 1, "replay: \(action)")
+            }
+            #expect(h.engine.snapshot.pausedArrivalCount == 1, "replay: \(action)")
+            let catchUp = h.engine.openPausedArrivals()
+            if mode == .banner {
+                #expect(presented(catchUp) == [older.id], "replay: \(action)")
+            } else {
+                #expect(h.engine.snapshot.cards.flatMap(\.messages).map(\.recId).sorted() == [1, 2, 3], "replay: \(action)")
+            }
+            #expect(h.engine.snapshot.pausedArrivalCount == 0, "replay: \(action)")
+        }
     }
 
     @Test func hiddenStackOnlyRevealsSurvivingDeliveries() {
