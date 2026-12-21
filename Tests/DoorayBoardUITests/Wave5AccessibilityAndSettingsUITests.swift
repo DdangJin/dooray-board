@@ -70,7 +70,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
             nowProvider: { now },
             onActivate: { _ in },
             onDismiss: {},
-            onMute: {},
+            onMute: { _ in },
             onTogglePin: {},
             onToggleVIP: {},
             onSnooze: { _ in },
@@ -394,7 +394,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
             nowProvider: { now },
             onActivate: { _ in },
             onDismiss: {},
-            onMute: {},
+            onMute: { _ in },
             onTogglePin: {},
             onOpenAttachmentLink: { _ in }
         )
@@ -433,7 +433,7 @@ final class Wave5AccessibilityAndSettingsUITests: XCTestCase {
             nowProvider: { now },
             onActivate: { _ in },
             onDismiss: {},
-            onMute: {},
+            onMute: { _ in },
             onTogglePin: {},
             onOpenAttachmentLink: { _ in }
         )

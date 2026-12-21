@@ -64,7 +64,7 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
             motionInputProvider: { AccessibilityMotionInput() },
             onActivate: { _ in },
             onDismiss: {},
-            onMute: {},
+            onMute: { _ in },
             onTogglePin: {},
             onOpenAttachmentLink: { _ in }
         )
@@ -212,7 +212,7 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
             motionInputProvider: { AccessibilityMotionInput() },
             onActivate: { _ in },
             onDismiss: {},
-            onMute: {},
+            onMute: { _ in },
             onTogglePin: {},
             onToggleVIP: { vipToggled = true },
             onOpenAttachmentLink: { _ in }
@@ -413,7 +413,7 @@ final class Wave4ErgonomicsAndUXUITests: XCTestCase {
             motionInputProvider: { AccessibilityMotionInput(increaseContrast: true) },
             onActivate: { _ in },
             onDismiss: {},
-            onMute: {},
+            onMute: { _ in },
             onTogglePin: {},
             onOpenAttachmentLink: { _ in }
         )

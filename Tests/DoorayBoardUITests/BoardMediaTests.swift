@@ -137,7 +137,7 @@ final class BoardMediaTests: XCTestCase {
             frame: NSRect(origin: .zero, size: size), card: card, isHighlighted: false,
             scale: dense ? .compact : .medium, isDense: dense,
             motionInputProvider: { AccessibilityMotionInput(reduceMotion: reduceMotion, reduceTransparency: true) },
-            nowProvider: { now }, onActivate: { _ in }, onDismiss: {}, onMute: {}, onTogglePin: {},
+            nowProvider: { now }, onActivate: { _ in }, onDismiss: {}, onMute: { _ in }, onTogglePin: {},
             onOpenAttachmentLink: { _ in }
         )
     }

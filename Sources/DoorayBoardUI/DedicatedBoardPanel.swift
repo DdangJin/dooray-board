@@ -1918,7 +1918,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 let muteSub = NSMenuItem(title: target.actionTitle(isThread: card.isThread),
                                          action: #selector(botTickerMuteChannel(_:)), keyEquivalent: "")
                 muteSub.target = self
-                muteSub.representedObject = item
+                muteSub.representedObject = target
                 if let img = NSImage(systemSymbolName: "bell.slash.fill", accessibilityDescription: nil) {
                     muteSub.image = img
                 }
@@ -1978,8 +1978,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
 
     @objc private func botTickerMuteChannel(_ sender: NSMenuItem) {
-        guard let item = sender.representedObject as? DoorayNotification,
-              let target = resolveRoomMuteTarget(item) else { return }
+        guard let target = sender.representedObject as? RoomMuteTarget else { return }
         onChannelMute?(target)
     }
 
@@ -2140,9 +2139,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         }
     }
 
-    private func muteCardRoom(_ cardId: UUID, duration: TimeInterval? = nil) {
-        guard let card = snapshot.cards.first(where: { $0.id == cardId }), let item = card.messages.first,
-              let target = resolveRoomMuteTarget(item) else { return }
+    private func muteCardRoom(_ cardId: UUID, target: RoomMuteTarget, duration: TimeInterval? = nil) {
+        guard let card = snapshot.cards.first(where: { $0.id == cardId }) else { return }
         let temporarily = duration != nil
         showRoomUndoToast(
             title: card.title,
@@ -2208,8 +2206,10 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 )
                 self.onCardDismiss?(cardId)
             },
-            onMute: { [weak self] in self?.muteCardRoom(cardId) },
-            onMuteTemporarily: { [weak self] duration in self?.muteCardRoom(cardId, duration: duration) },
+            onMute: { [weak self] target in self?.muteCardRoom(cardId, target: target) },
+            onMuteTemporarily: { [weak self] target, duration in
+                self?.muteCardRoom(cardId, target: target, duration: duration)
+            },
             onTogglePin: { [weak self] in
                 self?.onCardTogglePin?(cardId)
             },

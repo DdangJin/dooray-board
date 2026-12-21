@@ -383,8 +383,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     public var onSnoozeRequested: ((BannerPanel) -> Void)?
     public var onSnoozeScheduleRequested: ((BannerPanel, SnoozeSchedule) -> Void)?
     var resolveRoomMuteTarget: (DoorayNotification) -> RoomMuteTarget? = { .title($0.title) }
-    public var onMuteChannelRequested: ((BannerPanel) -> Void)?
-    public var onMuteChannelTemporarilyRequested: ((BannerPanel, TimeInterval) -> Void)?
+    public var onMuteChannelRequested: ((BannerPanel, RoomMuteTarget) -> Void)?
+    public var onMuteChannelTemporarilyRequested: ((BannerPanel, RoomMuteTarget, TimeInterval) -> Void)?
     public var onToggleVIPRequested: ((BannerPanel) -> Void)?
 
     public static let cardWidth: CGFloat = 360
@@ -1829,10 +1829,11 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         if let muteTarget, onMuteChannelRequested != nil {
             let muteItem = NSMenuItem(
                 title: muteTarget.actionTitle(isThread: notification.isThread),
-                action: #selector(contextMuteChannel),
+                action: #selector(contextMuteChannel(_:)),
                 keyEquivalent: ""
             )
             muteItem.target = self
+            muteItem.representedObject = muteTarget
             menu.addItem(muteItem)
         }
 
@@ -1843,12 +1844,14 @@ public final class BannerPanel: NonActivatingOverlayPanel {
                 keyEquivalent: ""
             )
             let muteSub = NSMenu()
-            let mute1h = NSMenuItem(title: "1시간 동안 알림 끄기", action: #selector(contextMute1Hour), keyEquivalent: "")
+            let mute1h = NSMenuItem(title: "1시간 동안 알림 끄기", action: #selector(contextMute1Hour(_:)), keyEquivalent: "")
             mute1h.target = self
+            mute1h.representedObject = muteTarget
             muteSub.addItem(mute1h)
 
-            let mute8h = NSMenuItem(title: "오늘 하루 알림 끄기 (8시간)", action: #selector(contextMuteToday), keyEquivalent: "")
+            let mute8h = NSMenuItem(title: "오늘 하루 알림 끄기 (8시간)", action: #selector(contextMuteToday(_:)), keyEquivalent: "")
             mute8h.target = self
+            mute8h.representedObject = muteTarget
             muteSub.addItem(mute8h)
 
             muteRoot.submenu = muteSub
@@ -1922,19 +1925,19 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         }
     }
 
-    @objc private func contextMuteChannel() {
-        guard !isClosing else { return }
-        onMuteChannelRequested?(self)
+    @objc private func contextMuteChannel(_ sender: NSMenuItem) {
+        guard !isClosing, let target = sender.representedObject as? RoomMuteTarget else { return }
+        onMuteChannelRequested?(self, target)
     }
 
-    @objc private func contextMute1Hour() {
-        guard !isClosing else { return }
-        onMuteChannelTemporarilyRequested?(self, 3600)
+    @objc private func contextMute1Hour(_ sender: NSMenuItem) {
+        guard !isClosing, let target = sender.representedObject as? RoomMuteTarget else { return }
+        onMuteChannelTemporarilyRequested?(self, target, 3600)
     }
 
-    @objc private func contextMuteToday() {
-        guard !isClosing else { return }
-        onMuteChannelTemporarilyRequested?(self, 8 * 3600)
+    @objc private func contextMuteToday(_ sender: NSMenuItem) {
+        guard !isClosing, let target = sender.representedObject as? RoomMuteTarget else { return }
+        onMuteChannelTemporarilyRequested?(self, target, 8 * 3600)
     }
 
     @objc private func contextHideBannerStack() {

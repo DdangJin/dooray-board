@@ -409,7 +409,7 @@ final class BannerAndBoardUITests: XCTestCase {
             scale: .medium,
             onActivate: { _ in },
             onDismiss: {},
-            onMute: {},
+            onMute: { _ in },
             onTogglePin: {},
             onSnooze: { _ in },
             onOpenAttachmentLink: { _ in }
@@ -676,7 +676,7 @@ final class BannerAndBoardUITests: XCTestCase {
         var activations: [Bool] = []
         let view = BoardCardView(
             frame: NSRect(x: 0, y: 0, width: 520, height: 300), card: card, isHighlighted: true, scale: .large,
-            onActivate: { activations.append($0) }, onDismiss: {}, onMute: {}, onTogglePin: {},
+            onActivate: { activations.append($0) }, onDismiss: {}, onMute: { _ in }, onTogglePin: {},
             onSnooze: { _ in }, onOpenAttachmentLink: { _ in }
         )
         panel.contentView = view
@@ -742,7 +742,7 @@ final class BannerAndBoardUITests: XCTestCase {
             snoozeOptionsProvider: { [("오늘 오후 2시 (14:00)", Date(timeIntervalSince1970: 3600))] },
             onActivate: { activatedOption = $0 },
             onDismiss: { dismissed = true },
-            onMute: { muted = true },
+            onMute: { _ in muted = true },
             onTogglePin: { toggledPin = true },
             onSnooze: { _ in },
             onOpenAttachmentLink: { openedURL = $0 }
@@ -1019,7 +1019,7 @@ final class BannerAndBoardUITests: XCTestCase {
             scale: .hero,
             onActivate: { _ in },
             onDismiss: {},
-            onMute: {},
+            onMute: { _ in },
             onTogglePin: {},
             onSnooze: { _ in },
             onOpenAttachmentLink: { _ in }
@@ -1056,7 +1056,7 @@ final class BannerAndBoardUITests: XCTestCase {
             scale: .hero,
             onActivate: { _ in },
             onDismiss: {},
-            onMute: {},
+            onMute: { _ in },
             onTogglePin: {},
             onSnooze: { _ in },
             onOpenAttachmentLink: { _ in }
@@ -1218,7 +1218,7 @@ final class BannerAndBoardUITests: XCTestCase {
                 scale: scale,
                 onActivate: { _ in },
                 onDismiss: {},
-                onMute: {},
+                onMute: { _ in },
                 onTogglePin: {},
                 onSnooze: { _ in },
                 onOpenAttachmentLink: { _ in }
@@ -1415,7 +1415,7 @@ final class BannerAndBoardUITests: XCTestCase {
             scale: .large,
             onActivate: { _ in cardActivated = true },
             onDismiss: {},
-            onMute: {},
+            onMute: { _ in },
             onTogglePin: {},
             onOpenAttachmentLink: { _ in attOpened = true }
         )
@@ -1569,7 +1569,7 @@ final class BannerAndBoardUITests: XCTestCase {
             scale: .medium,
             onActivate: { _ in activatedCount += 1 },
             onDismiss: { dismissedCount += 1 },
-            onMute: {},
+            onMute: { _ in },
             onTogglePin: {},
             onSnooze: { snoozedSchedule = $0 },
             onOpenAttachmentLink: { _ in }
@@ -1626,7 +1626,7 @@ final class BannerAndBoardUITests: XCTestCase {
             motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
             onActivate: { _ in XCTFail("A trackpad swipe must not activate the card") },
             onDismiss: { dismissals += 1 },
-            onMute: {}, onTogglePin: {},
+            onMute: { _ in }, onTogglePin: {},
             onSnooze: { _ in XCTFail("A rightward swipe must not snooze the card") },
             onOpenAttachmentLink: { _ in }
         )
@@ -1674,7 +1674,7 @@ final class BannerAndBoardUITests: XCTestCase {
                 motionInputProvider: { AccessibilityMotionInput(reduceMotion: reduceMotion) },
                 onActivate: { _ in XCTFail("A cancelled swipe must not activate the card") },
                 onDismiss: { XCTFail("A cancelled swipe must not dismiss the card") },
-                onMute: {}, onTogglePin: {},
+                onMute: { _ in }, onTogglePin: {},
                 onSnooze: { _ in XCTFail("A cancelled swipe must not snooze the card") },
                 onOpenAttachmentLink: { _ in }
             )
@@ -1868,7 +1868,7 @@ final class BannerAndBoardUITests: XCTestCase {
                 motionInputProvider: { AccessibilityMotionInput(increaseContrast: highContrast) },
                 onActivate: { _ in },
                 onDismiss: {},
-                onMute: {},
+                onMute: { _ in },
                 onTogglePin: {},
                 onOpenAttachmentLink: { _ in }
             )
@@ -2217,7 +2217,7 @@ final class BannerAndBoardUITests: XCTestCase {
             scale: .medium,
             onActivate: { _ in activated += 1 },
             onDismiss: {},
-            onMute: {},
+            onMute: { _ in },
             onTogglePin: {},
             onSnooze: { _ in },
             onOpenAttachmentLink: { _ in },
@@ -2352,7 +2352,7 @@ final class BannerAndBoardUITests: XCTestCase {
             nowProvider: { now },
             onActivate: { _ in },
             onDismiss: {},
-            onMute: {},
+            onMute: { _ in },
             onTogglePin: {},
             onOpenAttachmentLink: { _ in }
         )
@@ -2535,8 +2535,8 @@ final class BannerAndBoardUITests: XCTestCase {
 
         banner.onActivateRequested = { _, opt in activatedOptions.append(opt) }
         banner.onSnoozeScheduleRequested = { _, schedule in snoozedSchedules.append(schedule) }
-        banner.onMuteChannelRequested = { _ in mutedCount += 1 }
-        banner.onMuteChannelTemporarilyRequested = { _, dur in tempMutedDurations.append(dur) }
+        banner.onMuteChannelRequested = { _, _ in mutedCount += 1 }
+        banner.onMuteChannelTemporarilyRequested = { _, _, dur in tempMutedDurations.append(dur) }
         banner.onToggleVIPRequested = { _ in toggledVIPCount += 1 }
         banner.onDismissRequested = { _ in dismissedCount += 1 }
 
@@ -2961,7 +2961,7 @@ final class BannerAndBoardUITests: XCTestCase {
                 nowProvider: { now },
                 onActivate: { _ in },
                 onDismiss: {},
-                onMute: {},
+                onMute: { _ in },
                 onTogglePin: {},
                 onOpenAttachmentLink: { _ in }
             )

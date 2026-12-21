@@ -93,7 +93,7 @@ final class MessageCopyMenuTests: XCTestCase {
         let card = ChannelCard(channelId: "77", title: "Review Room", messages: [notification(link: link)])
         return BoardCardView(
             frame: NSRect(x: 0, y: 0, width: 420, height: 260), card: card, isHighlighted: false, scale: .medium,
-            onActivate: { _ in }, onDismiss: {}, onMute: {}, onTogglePin: {}, onSnooze: { _ in },
+            onActivate: { _ in }, onDismiss: {}, onMute: { _ in }, onTogglePin: {}, onSnooze: { _ in },
             onOpenAttachmentLink: { _ in }, onToggleExpand: {}
         )
     }
@@ -110,7 +110,7 @@ final class MessageCopyMenuTests: XCTestCase {
         let channel = ChannelCard(channelId: "77", title: first.title, messages: [attachmentOnly, first])
         let board = BoardCardView(
             frame: NSRect(x: 0, y: 0, width: 420, height: 260), card: channel, isHighlighted: false, scale: .medium,
-            onActivate: { _ in }, onDismiss: {}, onMute: {}, onTogglePin: {}, onSnooze: { _ in },
+            onActivate: { _ in }, onDismiss: {}, onMute: { _ in }, onTogglePin: {}, onSnooze: { _ in },
             onOpenAttachmentLink: { _ in }, onToggleExpand: {}
         )
         let panel = BannerPanel(notification: first, settings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
@@ -150,7 +150,7 @@ final class MessageCopyMenuTests: XCTestCase {
         card.messageDisplayLimit = 8
         return BoardCardView(
             frame: NSRect(x: 0, y: 0, width: 420, height: 260), card: card, isHighlighted: false,
-            scale: .medium, isExpanded: true, onActivate: { _ in }, onDismiss: {}, onMute: {}, onTogglePin: {},
+            scale: .medium, isExpanded: true, onActivate: { _ in }, onDismiss: {}, onMute: { _ in }, onTogglePin: {},
             onSnooze: { _ in }, onOpenAttachmentLink: { _ in }, onToggleExpand: {}
         )
     }

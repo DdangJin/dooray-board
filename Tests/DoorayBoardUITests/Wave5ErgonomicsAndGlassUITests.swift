@@ -52,7 +52,7 @@ final class Wave5ErgonomicsAndGlassUITests: XCTestCase {
             nowProvider: { now },
             onActivate: { _ in },
             onDismiss: {},
-            onMute: {},
+            onMute: { _ in },
             onTogglePin: {},
             onOpenAttachmentLink: { _ in }
         )

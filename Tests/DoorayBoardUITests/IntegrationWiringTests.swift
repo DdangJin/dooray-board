@@ -743,7 +743,7 @@ final class IntegrationWiringTests: XCTestCase {
                         frame: NSRect(x: 0, y: 0, width: 520, height: 300),
                         card: card, isHighlighted: false, scale: .large,
                         nowProvider: { clock.now() }, calendar: cal.calendar,
-                        onActivate: { _ in }, onDismiss: {}, onMute: {}, onTogglePin: {},
+                        onActivate: { _ in }, onDismiss: {}, onMute: { _ in }, onTogglePin: {},
                         onSnooze: { engine.snoozeCard(cardId: card.id, schedule: $0) },
                         onOpenAttachmentLink: { _ in }
                     )

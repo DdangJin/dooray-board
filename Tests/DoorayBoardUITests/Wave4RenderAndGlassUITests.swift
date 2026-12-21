@@ -44,7 +44,7 @@ final class Wave4RenderAndGlassUITests: XCTestCase {
             motionInputProvider: { AccessibilityMotionInput() },
             onActivate: { _ in },
             onDismiss: {},
-            onMute: {},
+            onMute: { _ in },
             onTogglePin: {},
             onOpenAttachmentLink: { _ in }
         )

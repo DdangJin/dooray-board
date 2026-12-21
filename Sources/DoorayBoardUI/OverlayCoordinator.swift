@@ -853,15 +853,13 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             self?.requestSnooze(p, schedule: schedule)
         } : nil
         panel.resolveRoomMuteTarget = resolveRoomMuteTarget
-        panel.onMuteChannelRequested = onChannelMute != nil ? { [weak self] p in
-            guard let self, self.activeBanners.contains(where: { $0 === p }),
-                  let target = self.resolveRoomMuteTarget(p.notification) else { return }
+        panel.onMuteChannelRequested = onChannelMute != nil ? { [weak self] p, target in
+            guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }
             if p.navigating { self.endBannerNavigation() }
             self.onChannelMute?(target)
         } : nil
-        panel.onMuteChannelTemporarilyRequested = onChannelMuteTemporarily != nil ? { [weak self] p, duration in
-            guard let self, self.activeBanners.contains(where: { $0 === p }),
-                  let target = self.resolveRoomMuteTarget(p.notification) else { return }
+        panel.onMuteChannelTemporarilyRequested = onChannelMuteTemporarily != nil ? { [weak self] p, target, duration in
+            guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }
             if p.navigating { self.endBannerNavigation() }
             self.onChannelMuteTemporarily?(target, duration)
         } : nil
