@@ -368,6 +368,81 @@ final class IntegrationWiringTests: XCTestCase {
         XCTAssertEqual(engine.snapshot.dailyHandledCount, afterRead.dailyHandledCount)
     }
 
+    func testBoardStaysOffSameNamedMonitorWhenTargetDisconnects() throws {
+        try assertDisplayOwnershipAfterDisconnect(mode: .dedicatedBoard)
+    }
+
+    func testBannerStaysOffSameNamedMonitorWhenTargetDisconnects() throws {
+        try assertDisplayOwnershipAfterDisconnect(mode: .banner)
+    }
+
+    private func assertDisplayOwnershipAfterDisconnect(mode: DisplayMode) throws {
+        let now = Date(timeIntervalSince1970: 1_796_173_200)
+        let primaryFrame = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let targetFrame = DisplayRect(x: -3720, y: -5000, width: 1280, height: 800)
+        let primary = DisplayDescriptor(
+            displayId: 1, name: "External", frame: primaryFrame, visibleFrame: primaryFrame, isPrimary: true
+        )
+        let target = DisplayDescriptor(
+            displayId: 2, name: primary.name, frame: targetFrame, visibleFrame: targetFrame, isPrimary: false
+        )
+        let reconnected = DisplayDescriptor(
+            displayId: target.displayId, name: "\(target.name) (1)",
+            frame: targetFrame, visibleFrame: targetFrame, isPrimary: false
+        )
+        @MainActor final class Connection {
+            var displays: [DisplayDescriptor]
+            init(_ displays: [DisplayDescriptor]) { self.displays = displays }
+        }
+        let connection = Connection([primary, target])
+        let settings = SettingsSnapshot(
+            displayMode: mode, targetDisplayName: target.name, targetDisplayId: target.displayId,
+            toastDuration: 0, enableOnDeviceSummary: false
+        )
+        let overlay = OverlayCoordinator(
+            displaysProvider: { connection.displays }, settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            nowProvider: { now }
+        )
+        defer { overlay.stop() }
+
+        let note = DoorayNotification(
+            recId: 101, title: "Room", subtitle: nil, body: "Message",
+            cleanBody: "Message", priority: .dm, deliveredDate: now, isTest: false, channelId: "101"
+        )
+        let bounds = NSRect(displayRect: targetFrame)
+        switch mode {
+        case .dedicatedBoard:
+            let card = ChannelCard(channelId: "101", title: note.title, messages: [note])
+            overlay.apply([.renderBoard(BoardSnapshot(cards: [card], displayMode: mode))])
+            XCTAssertEqual(try XCTUnwrap(overlay.boardPanelForTesting).frame, bounds)
+
+            connection.displays = [primary]
+            overlay.relayoutIfNeeded()
+            XCTAssertNil(overlay.boardPanelForTesting, "The board must close, not move to the same-named primary.")
+
+            connection.displays = [primary, reconnected]
+            overlay.relayoutIfNeeded()
+            let restored = try XCTUnwrap(overlay.boardPanelForTesting)
+            XCTAssertEqual(restored.frame, bounds)
+            XCTAssertEqual(restored.cardViewsForTesting.count, 1)
+        case .banner:
+            overlay.apply([.showBanner(note)])
+            let panel = try XCTUnwrap(overlay.activeBannerPanelsForTesting.first)
+            XCTAssertTrue(panel.isVisible)
+            XCTAssertTrue(bounds.contains(panel.frame))
+
+            connection.displays = [primary]
+            overlay.relayoutIfNeeded()
+            XCTAssertFalse(panel.isVisible, "The banner must hide, not move to the same-named primary.")
+
+            connection.displays = [primary, reconnected]
+            overlay.relayoutIfNeeded()
+            XCTAssertTrue(panel.isVisible)
+            XCTAssertTrue(bounds.contains(panel.frame))
+        }
+    }
+
     func testHiddenBannerStackRestoresWithFirstDisplayedDeliveryAfterReconnect() {
         @MainActor final class Connection {
             var isConnected = true
