@@ -244,7 +244,7 @@ public final class AppSessionCoordinator {
 
         focusWatcher.onFocusStateChanged = { [weak self] isActive in
             Self.dispatchToMain { [weak self] in
-                // A synchronous wake check can overtake a queued notification.
+                // A synchronous refresh can overtake a queued notification.
                 guard let self, self.focusWatcher.isFocusActive == isActive else { return }
                 self.handleFocusStateChanged(isActive)
             }
@@ -578,11 +578,7 @@ public final class AppSessionCoordinator {
         doorayLogWatcher.setDisplaySleeping(false)
         threadReplyWatcher?.setDisplaySleeping(false)
         focusWatcher.setDisplaySleeping(false)
-        let settings = settingsStore.load()
-        if settings.syncWithMacOSFocus {
-            let isActive = focusWatcher.refreshFocusState()
-            if isActive != settings.isMacOSFocusActive { updateFocusState(isActive) }
-        }
+        refreshSyncedFocusState()
         let wasDisplaySleeping = engine.snapshot.isDisplaySleeping
         overlayCoordinator.setDisplaySleeping(false)
         applyEffects(engine.setDisplaySleeping(false))
@@ -597,9 +593,18 @@ public final class AppSessionCoordinator {
     }
 
     public func handleClockChanged() {
+        // A wall-clock jump can cross an assertion's end before its timer fires.
+        refreshSyncedFocusState()
         handlePauseStateTransition()
         applyEffects(engine.wakeDueSnoozedCards())
         refreshCalendarLabels()
+    }
+
+    private func refreshSyncedFocusState() {
+        let settings = settingsStore.load()
+        guard settings.syncWithMacOSFocus else { return }
+        let isActive = focusWatcher.refreshFocusState()
+        if isActive != settings.isMacOSFocusActive { updateFocusState(isActive) }
     }
 
     public func handleTimeZoneChanged() {

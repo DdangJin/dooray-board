@@ -1,4 +1,5 @@
 import AppKit
+import DoorayBoardAdapters
 import DoorayBoardCore
 @testable import DoorayBoardUI
 import XCTest
@@ -321,8 +322,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
     }
 
     private final class FixedClock: @unchecked Sendable, ClockPort {
-        var current: Date
-        init(_ date: Date) { self.current = date }
+        private let lock = NSLock()
+        private var date: Date
+        var current: Date {
+            get { lock.withLock { date } }
+            set { lock.withLock { date = newValue } }
+        }
+        init(_ date: Date) { self.date = date }
         func now() -> Date { current }
     }
 
@@ -699,7 +705,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
         displaysProvider: (() -> [DisplayDescriptor])? = nil,
         logger: (any LoggerPort)? = nil,
         bannerCalendar: Calendar? = nil,
-        canResolveDeepLink: Bool = true
+        canResolveDeepLink: Bool = true,
+        makeFocusWatcher: ((FixedClock) -> any FocusModeWatcherPort)? = nil
     ) -> Harness {
         let clock = FixedClock(now)
         let cal = FixedCalendar()
@@ -759,7 +766,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             workspace: workspace,
             watcher: watcher,
             doorayLogWatcher: readSync,
-            focusWatcher: focus,
+            focusWatcher: makeFocusWatcher?(clock) ?? focus,
             attachmentEnricher: enricher,
             threadReplyWatcher: threadReplyWatcher,
             summarizer: summarizer,
@@ -1615,6 +1622,44 @@ final class AppSessionCoordinatorTests: XCTestCase {
             XCTAssertEqual(h.overlay.activeBannerCount, syncEnabled ? 0 : 1)
             XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, syncEnabled ? 1 : 0)
         }
+    }
+
+    func testClockJumpPastTimedFocusExpiryResumesBannerDelivery() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let assertions = directory.appendingPathComponent("Assertions.json")
+        let start = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        let end = start.addingTimeInterval(10)
+        let endRef = end.timeIntervalSinceReferenceDate
+        try Data(#"{"data":[{"storeAssertionRecords":[{"assertionDetails":{"assertionDetailsUserVisibleEndDate":\#(endRef)}}]}]}"#.utf8)
+            .write(to: assertions)
+
+        let h = makeHarness(now: start, initialSettings: SettingsSnapshot(
+            displayMode: .banner, toastDuration: 0, syncWithMacOSFocus: true
+        ), makeFocusWatcher: { clock in
+            // Only the wall clock changes; the original expiry callback has not fired.
+            FocusModeWatcher(dndDirPath: directory.path, assertionsPath: assertions.path,
+                             clock: clock, scheduler: InlineScheduler())
+        })
+        defer {
+            h.coordinator.focusWatcher.stop()
+            h.overlay.stop()
+        }
+        h.coordinator.initializeFocusState()
+        XCTAssertTrue(h.settings.load().isMacOSFocusActive)
+
+        h.clock.current = end.addingTimeInterval(-1)
+        h.coordinator.handleClockChanged()
+        XCTAssertTrue(h.settings.load().isMacOSFocusActive, "Focus is still active before its end date")
+
+        // No file changes, wake events, expiry callbacks, or event-loop yields.
+        h.clock.current = end.addingTimeInterval(1)
+        h.coordinator.handleClockChanged()
+        XCTAssertFalse(h.settings.load().isMacOSFocusActive, "The clock change crossed the Focus end date")
+        let note = bannerNote(1, "Arrived after timed Focus", room: "101")
+        h.coordinator.handleWatcherEvent(.notifications([note]))
+        XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), [note.id])
     }
 
     func testWakeKeepsDueSnoozeQueuedWhenFocusChangesDuringSleep() {
