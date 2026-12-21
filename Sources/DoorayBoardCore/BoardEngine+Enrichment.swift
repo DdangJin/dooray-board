@@ -343,6 +343,30 @@ extension BoardEngine {
             }
         }
 
+        func updateBanner(at index: Int, to effects: inout [BoardEffect]) -> (changed: Bool, promoted: DoorayNotification?) {
+            let split = isolateForAttachment(&bannerNotifications, at: index)
+            if let split { inheritBannerAdmissionLocked(split) }
+            let beforePriority = bannerNotifications[index].priority
+            let upgradedToMention = attachAndReclassifyLocked(&bannerNotifications[index], attachment: attachment, rule: rule)
+            let updated = bannerNotifications[index]
+            let isVIP = settings.isVIPChannel(title: updated.title, thread: updated.thread)
+            if shouldRemoveMessageLocked(updated, settings: settings, isVIP: isVIP, category: "toast") {
+                bannerNotifications.remove(at: index)
+                effects.append(.dismissBanner(updated.id))
+                if let split { presentSplitBannerLocked(split, to: &effects) }
+                retryDueBannerSnoozesLocked(to: &effects)
+                return (true, nil)
+            }
+            if let split {
+                enforceBannerCapacityLocked(to: &effects)
+                presentSplitBannerLocked(split, to: &effects)
+            } else if settings.displayMode != .dedicatedBoard, !_snapshot.isScreenLocked {
+                if attachment.previewData == nil { appendBannerPresentationLocked(updated, to: &effects) }
+                else { effects.append(.updateBanner(updated)) }
+            }
+            return (beforePriority != updated.priority || split != nil, upgradedToMention ? updated : nil)
+        }
+
         // 1. Active board cards
         for cIdx in _snapshot.cards.indices {
             if let mIdx = _snapshot.cards[cIdx].retainedMessages.firstIndex(where: matchesRequest) {
@@ -352,9 +376,6 @@ extension BoardEngine {
                     ? _snapshot.cards[cIdx] : nil
                 let beforeRetentionCount = _snapshot.cards[cIdx].totalMessageCount
                 let split = isolateForAttachment(&_snapshot.cards[cIdx].retainedMessages, at: mIdx)
-                let bannerIndex = bannerNotifications.firstIndex(where: matchesRequest)
-                let bannerSplit = bannerIndex.flatMap { isolateForAttachment(&bannerNotifications, at: $0) }
-                if let bannerSplit { inheritBannerAdmissionLocked(bannerSplit) }
                 cacheAttachmentLocked(attachment, for: notificationId)
                 let upgradedToMention = attachAndReclassifyLocked(
                     &_snapshot.cards[cIdx].retainedMessages[mIdx],
@@ -365,71 +386,55 @@ extension BoardEngine {
                 let cardId = _snapshot.cards[cIdx].id
                 var effects: [BoardEffect] = []
                 let cardIsVIP = _snapshot.cards[cIdx].isVIP || settings.isVIPChannel(title: _snapshot.cards[cIdx].title, thread: _snapshot.cards[cIdx].thread)
-                if !_snapshot.cards[cIdx].isPinned
-                    && shouldRemoveMessageLocked(updatedMsg, settings: settings, isVIP: cardIsVIP, category: "board") {
+                let removedBoardMessage = !_snapshot.cards[cIdx].isPinned
+                    && shouldRemoveMessageLocked(updatedMsg, settings: settings, isVIP: cardIsVIP, category: "board")
+                let removedCard: Bool
+                let boardChanged: Bool
+                if removedBoardMessage {
                     if let beforeCard { cancelInFlightSummaryIfNeededLocked(for: beforeCard, to: &effects) }
                     _snapshot.cards[cIdx].retainedMessages.remove(at: mIdx)
-                    _snapshot.cards[cIdx].summaryText = nil
-                    _snapshot.cards[cIdx].summaryActionTag = nil
-                    _snapshot.cards[cIdx].isSummarizing = false
-                    let removedCard = _snapshot.cards[cIdx].retainedMessages.isEmpty
+                    clearCardSummary(&_snapshot.cards[cIdx])
+                    removedCard = _snapshot.cards[cIdx].retainedMessages.isEmpty
                     if removedCard {
                         _snapshot.cards.remove(at: cIdx)
                         autoExpireGraceByCardId.removeValue(forKey: cardId)
+                    } else if split != nil {
+                        sortAndCapMessagesLocked(in: &_snapshot.cards[cIdx])
                     }
-                    if let bannerIndex {
-                        bannerNotifications.remove(at: bannerIndex)
-                        effects.append(.dismissBanner(notificationId))
-                    }
-                    if split != nil, !removedCard { sortAndCapMessagesLocked(in: &_snapshot.cards[cIdx]) }
-                    if let bannerSplit { presentSplitBannerLocked(bannerSplit, to: &effects) }
                     sortAndCapCardsLocked(effects: &effects)
-                    if bannerIndex != nil { retryDueBannerSnoozesLocked(to: &effects) }
-                    if !effects.contains(.notifyActiveCountChanged(visibleCountLocked)) {
-                        effects.append(.notifyActiveCountChanged(visibleCountLocked))
-                    }
-                    if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
-                        syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
-                        effects.append(.renderBoard(_snapshot))
-                    }
-                    if removedCard { retryBoardRecoveriesLocked(to: &effects) }
-                    return result(true, effects)
-                }
-                let regrouped = regroupEnrichedBotReceiptLocked(in: &_snapshot.cards[cIdx], at: mIdx)
-                if split != nil || regrouped {
-                    sortAndCapMessagesLocked(in: &_snapshot.cards[cIdx])
+                    boardChanged = true
                 } else {
-                    boundCardRetentionLocked(&_snapshot.cards[cIdx])
+                    removedCard = false
+                    let regrouped = regroupEnrichedBotReceiptLocked(in: &_snapshot.cards[cIdx], at: mIdx)
+                    if split != nil || regrouped {
+                        sortAndCapMessagesLocked(in: &_snapshot.cards[cIdx])
+                    } else {
+                        boundCardRetentionLocked(&_snapshot.cards[cIdx])
+                    }
+                    if let beforeCard {
+                        invalidateChangedSummaryLocked(for: beforeCard, at: cIdx, to: &effects)
+                    }
+                    let priorityChanged = _snapshot.cards[cIdx].highestPriority != beforePriority
+                    boardChanged = upgradedToMention || priorityChanged
+                        || _snapshot.cards[cIdx].totalMessageCount != beforeRetentionCount
+                    if priorityChanged { sortAndCapCardsLocked(effects: &effects) }
+                    _snapshot.highlightedCardId = upgradedToMention ? cardId : nil
+                    _snapshot.pulseHighPriority = upgradedToMention
                 }
-                if let beforeCard {
-                    invalidateChangedSummaryLocked(for: beforeCard, at: cIdx, to: &effects)
-                }
-                if let bannerIndex {
-                    _ = attachAndReclassifyLocked(&bannerNotifications[bannerIndex], attachment: attachment, rule: rule)
-                }
-                if let bannerSplit {
-                    enforceBannerCapacityLocked(to: &effects)
-                    presentSplitBannerLocked(bannerSplit, to: &effects)
-                }
-                let afterPriority = _snapshot.cards[cIdx].highestPriority
-                let retentionCountChanged = _snapshot.cards[cIdx].totalMessageCount != beforeRetentionCount
-                if afterPriority != beforePriority { sortAndCapCardsLocked(effects: &effects) }
-                if upgradedToMention || afterPriority != beforePriority || retentionCountChanged {
-                    effects.append(.notifyActiveCountChanged(visibleCountLocked))
-                }
-                _snapshot.highlightedCardId = upgradedToMention ? cardId : nil
-                _snapshot.pulseHighPriority = upgradedToMention
 
+                // A pin protects the board card, not the separately presented banner.
+                let bannerChanged = bannerNotifications.firstIndex(where: matchesRequest)
+                    .map { updateBanner(at: $0, to: &effects).changed } ?? false
+                if boardChanged || bannerChanged {
+                    let countEffect = BoardEffect.notifyActiveCountChanged(visibleCountLocked)
+                    if !effects.contains(countEffect) { effects.append(countEffect) }
+                }
                 if settings.displayMode == .dedicatedBoard && !_snapshot.isScreenLocked && !settings.isBoardHidden {
                     syncSummaryAndAppendRequestsLocked(settings: settings, to: &effects)
                     effects.append(.renderBoard(_snapshot))
-                } else if settings.displayMode != .dedicatedBoard, !_snapshot.isScreenLocked,
-                          bannerSplit == nil, let bannerIndex {
-                    let banner = bannerNotifications[bannerIndex]
-                    if attachment.previewData == nil { appendBannerPresentationLocked(banner, to: &effects) }
-                    else { effects.append(.updateBanner(banner)) }
                 }
-                if upgradedToMention {
+                if removedCard { retryBoardRecoveriesLocked(to: &effects) }
+                if !removedBoardMessage && upgradedToMention {
                     appendActiveMentionPromotionEffects(isTest: updatedMsg.isTest, to: &effects)
                 }
                 return result(true, effects)
@@ -505,42 +510,15 @@ extension BoardEngine {
 
         // 3. Active banner notifications
         if let bIdx = bannerNotifications.firstIndex(where: matchesRequest) {
-            let split = isolateForAttachment(&bannerNotifications, at: bIdx)
-            if let split { inheritBannerAdmissionLocked(split) }
-            let beforePriority = bannerNotifications[bIdx].priority
             cacheAttachmentLocked(attachment, for: notificationId)
-            let upgradedToMention = attachAndReclassifyLocked(
-                &bannerNotifications[bIdx],
-                attachment: attachment,
-                rule: rule
-            )
-            let updated = bannerNotifications[bIdx]
             var effects: [BoardEffect] = []
-            let isVIP = settings.isVIPChannel(title: updated.title, thread: updated.thread)
-            let mutedByKeyword = isNotificationMutedByKeywordLocked(updated, settings: settings, isVIP: isVIP)
-            if mutedByKeyword || (!isVIP && !settings.filterMode.allows(updated.priority) && !updated.isTest) {
-                logDecisionLocked("toast", "filterRemoved", item: updated, reason: mutedByKeyword ? "mutedKeyword" : "priority")
-                bannerNotifications.remove(at: bIdx)
-                effects.append(.dismissBanner(updated.id))
-                if let split { presentSplitBannerLocked(split, to: &effects) }
-                retryDueBannerSnoozesLocked(to: &effects)
-                if !effects.contains(.notifyActiveCountChanged(visibleCountLocked)) {
-                    effects.append(.notifyActiveCountChanged(visibleCountLocked))
-                }
-                return result(true, effects)
+            let (changed, promoted) = updateBanner(at: bIdx, to: &effects)
+            if changed {
+                let countEffect = BoardEffect.notifyActiveCountChanged(visibleCountLocked)
+                if !effects.contains(countEffect) { effects.append(countEffect) }
             }
-            if beforePriority != updated.priority || split != nil {
-                effects.append(.notifyActiveCountChanged(visibleCountLocked))
-            }
-            if let split {
-                enforceBannerCapacityLocked(to: &effects)
-                presentSplitBannerLocked(split, to: &effects)
-            } else if !_snapshot.isScreenLocked {
-                if attachment.previewData == nil { appendBannerPresentationLocked(updated, to: &effects) }
-                else { effects.append(.updateBanner(updated)) }
-            }
-            if upgradedToMention {
-                appendActiveMentionPromotionEffects(isTest: updated.isTest, to: &effects)
+            if let promoted {
+                appendActiveMentionPromotionEffects(isTest: promoted.isTest, to: &effects)
             }
             return result(true, effects)
         }

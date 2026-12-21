@@ -253,6 +253,57 @@ struct Wave5CoreReliabilityAndFeaturesTests {
         #expect(bannerEffects.contains(.dismissBanner(webhookBanner.id)))
     }
 
+    @Test(arguments: FilterMode.allCases, [false, true])
+    func lateBotDowngradeFiltersBannerWithoutRemovingPinnedBoardCopy(mode: FilterMode, hidden: Bool) throws {
+        let h = makeTestEngine(initialSettings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: mode))
+        let webhook = NotificationClassifier.makeNotification(
+            recId: 802, title: "업무", subtitle: nil, body: "project-label",
+            deliveredDate: h.clock.now(), isTest: false, channelId: "802", attachment: nil,
+            rule: MentionRule(keywords: [])
+        )
+        try #require(webhook.priority == .dm)
+        let arrival = h.engine.showBatch([webhook], bypassFilter: false)
+        try #require(arrival.contains {
+            if case .requestAttachmentEnrichment(let item, "802") = $0 { return item.id == webhook.id }
+            return false
+        })
+        let card = try #require(h.engine.snapshot.cards.first)
+        h.engine.togglePin(cardId: card.id)
+        h.engine.snoozeCard(cardId: card.id, duration: 60)
+        h.engine.switchDisplayMode()
+        let wake = h.engine.wakeSnoozedCard(cardId: card.id)
+        try #require(wake.contains(.showBanner(webhook)))
+        try #require(h.engine.snapshot.cards.first?.isPinned == true)
+        if hidden {
+            try #require(h.engine.setBannerStackHidden(true).contains(.dismissAllBanners))
+        }
+
+        let attachment = NotificationAttachment(title: "배포 안내", text: "일반 정보", titleLink: nil, colorHex: nil)
+        let (applied, effects) = h.engine.applyAttachment(
+            notificationId: webhook.id, channelId: webhook.channelId, attachment: attachment
+        )
+        try #require(applied)
+        let retained = try #require(h.engine.snapshot.cards.first { $0.id == card.id })
+        #expect(retained.isPinned)
+        #expect(retained.messages.first?.id == webhook.id)
+        #expect(retained.messages.first?.priority == .bot)
+        #expect(retained.messages.first?.attachment == attachment)
+        #expect(h.engine.snapshot.recentNotifications.first { $0.id == webhook.id }?.priority == .bot)
+
+        let allowsBot = mode == .priorityAll
+        #expect(effects.contains(.dismissBanner(webhook.id)) == !allowsBot)
+        #expect(effects.contains(.notifyActiveCountChanged(allowsBot ? 1 : 0)))
+        let presentations = effects + (hidden ? h.engine.setBannerStackHidden(false) : [])
+        let shown = presentations.compactMap { effect -> DoorayNotification? in
+            if case .showBanner(let item) = effect, item.id == webhook.id { return item }
+            return nil
+        }
+        #expect(shown.map(\.priority) == (allowsBot ? [.bot] : []))
+
+        h.engine.switchDisplayMode()
+        #expect(h.engine.snapshot.cards.first { $0.id == card.id }?.isPinned == true)
+    }
+
     @Test("Dedicated paused catch-up buffer preserves >20 arrivals, updates count, respects broadcast filters, and computes digest")
     func dedicatedPausedBufferAndCatchUpDigest() {
         let h = makeTestEngine(initialSettings: SettingsSnapshot(filterMode: .humanOnly, isPaused: true))
