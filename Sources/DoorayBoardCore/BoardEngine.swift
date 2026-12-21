@@ -194,6 +194,21 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         return !_snapshot.recentNotifications.isEmpty
     }
 
+    private enum HighPriorityRoomKey: Hashable {
+        case channel(tenantHost: String?, id: String)
+        case title(tenantHost: String?, normalized: String)
+
+        init?(anchor: DoorayNotification, channelId: String?, title: String) {
+            if let channelId {
+                self = .channel(tenantHost: anchor.tenantHost, id: channelId)
+            } else {
+                // An ambiguous title cannot identify a room across separate banner groups or cards.
+                guard !anchor.hasAmbiguousConversationTitle else { return nil }
+                self = .title(tenantHost: anchor.tenantHost, normalized: ChannelTitleMatcher.normalize(title))
+            }
+        }
+    }
+
     public var activeHighPriorityItems: [HighPriorityMenuItem] {
         lock.lock()
         defer { lock.unlock() }
@@ -214,12 +229,13 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 }
         }
         var items: [HighPriorityMenuItem] = []
-        var seenChannelKeys: Set<String> = []
+        var seenRooms: Set<HighPriorityRoomKey> = []
         for group in bannerGroupsLocked.reversed() {
             let groupPriority = Self.bannerGroupPriority(group)
             guard groupPriority.isHighPriority, let notif = group.last else { continue }
-            let key = notif.channelId ?? ChannelTitleMatcher.normalize(notif.title)
-            guard seenChannelKeys.insert(key).inserted else { continue }
+            let channelId = notif.conversationChannelId ?? group.lazy.compactMap(\.conversationChannelId).first
+            if let key = HighPriorityRoomKey(anchor: notif, channelId: channelId, title: notif.title),
+               !seenRooms.insert(key).inserted { continue }
             items.append(HighPriorityMenuItem(
                 id: notif.id,
                 title: notif.title,
@@ -229,8 +245,10 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             ))
         }
         for card in _snapshot.cards where card.highestPriority.isHighPriority {
-            let key = card.channelId ?? ChannelTitleMatcher.normalize(card.title)
-            guard seenChannelKeys.insert(key).inserted else { continue }
+            guard let anchor = card.conversationAnchor else { continue }
+            let channelId = card.channelId ?? anchor.conversationChannelId
+            if let key = HighPriorityRoomKey(anchor: anchor, channelId: channelId, title: card.title),
+               !seenRooms.insert(key).inserted { continue }
             let latest = card.retainedMessages.first
             let snippet = latest?.cleanBody.replacingOccurrences(of: "\n", with: " ") ?? ""
             items.append(HighPriorityMenuItem(

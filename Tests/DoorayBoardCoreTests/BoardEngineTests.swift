@@ -1826,6 +1826,47 @@ struct BoardEngineTests {
         #expect(h.engine.snapshot.dailyHandledCount == (knownAmbiguous ? 1 : 2))
     }
 
+    @Test(arguments: [true, false])
+    func importantBannerShortcutsRespectTitleAmbiguity(knownAmbiguous: Bool) throws {
+        let title = "Weekly Updates"
+        let watcher = StubReadSyncWatcher()
+        if knownAmbiguous { watcher.ambiguousTitles.insert(title) }
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner), readSyncWatcher: watcher)
+        let first = DoorayNotification(recId: 1, title: title, subtitle: nil, body: "Schedule posted", priority: .dm,
+                                       deliveredDate: h.clock.now(), isTest: false)
+        let second = DoorayNotification(recId: 2, title: title, subtitle: nil, body: "Notes published", priority: .dm,
+                                        deliveredDate: h.clock.now().addingTimeInterval(1), isTest: false)
+
+        h.engine.showBatch([first, second])
+
+        let banners = h.engine.bannerNotifications
+        try #require(banners.map(\.id) == [first.id, second.id])
+        try #require(banners.allSatisfy { $0.channelId == nil && $0.priority.isHighPriority })
+        try #require(h.engine.visibleCount == (knownAmbiguous ? 2 : 1))
+        #expect(h.engine.activeHighPriorityItems.map(\.id) == (knownAmbiguous ? [second.id, first.id] : [second.id]))
+    }
+
+    @Test(arguments: [true, false])
+    func bannerAndRetainedCardShortcutsRespectChannelTenant(sameTenant: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let title = "Weekly Updates"
+        var earlier = DoorayNotification(recId: 1, title: title, subtitle: nil, body: "Schedule posted", priority: .dm,
+                                         deliveredDate: h.clock.now(), isTest: false, channelId: "901")
+        earlier.tenantHost = "a.example.com"
+        h.engine.show(earlier)
+        let card = try #require(h.engine.snapshot.cards.first)
+        try #require(card.highestPriority.isHighPriority)
+        h.engine.setDisplayMode(.banner)
+        var later = DoorayNotification(recId: 2, title: title, subtitle: nil, body: "Notes published", priority: .dm,
+                                       deliveredDate: h.clock.now().addingTimeInterval(1), isTest: false, channelId: "901")
+        later.tenantHost = sameTenant ? earlier.tenantHost : "b.example.com"
+        h.engine.show(later)
+
+        try #require(h.engine.snapshot.cards.map(\.id) == [card.id])
+        try #require(h.engine.bannerNotifications.map(\.id) == [later.id])
+        #expect(h.engine.activeHighPriorityItems.map(\.id) == (sameTenant ? [later.id] : [later.id, card.id]))
+    }
+
     @Test(arguments: [false, true])
     func lateTitleAmbiguitySeparatesBanners(conflictingMapping: Bool) throws {
         let title = "Weekly Updates"
