@@ -813,6 +813,14 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
 
     private func seedCurrentLogStreaming() {
         guard let fh = openRegularLog(atPath: logFilePath) else {
+            if needsTenantLogBaseline {
+                // Only a verified absence establishes an empty baseline.
+                // An unreadable file or a dangling link may still hide history.
+                var entry = stat()
+                if lstat(logFilePath, &entry) == -1, errno == ENOENT {
+                    needsTenantLogBaseline = false
+                }
+            }
             logger?.log("dooray-log", "logFileMissing")
             return
         }

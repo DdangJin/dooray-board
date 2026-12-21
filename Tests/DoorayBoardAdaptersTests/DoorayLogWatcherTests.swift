@@ -140,13 +140,42 @@ struct DoorayLogWatcherTests {
     @Test("First launch opens only Messenger until a fresh mapping can be attributed",
           arguments: [DisplayMode.dedicatedBoard, .banner])
     func firstLaunchDoesNotAttributeUnknownLogHistory(mode: DisplayMode) throws {
+        try assertFirstLaunchMapping(mode: mode, initialLog: .existing)
+    }
+
+    @Test("A log created after verified absence backfills the first room mapping",
+          arguments: [DisplayMode.dedicatedBoard, .banner])
+    func firstLaunchLearnsFromFirstCreatedLog(mode: DisplayMode) throws {
+        try assertFirstLaunchMapping(mode: mode, initialLog: .missing)
+    }
+
+    @Test("A permission failure at startup does not verify the existing log",
+          arguments: [DisplayMode.dedicatedBoard, .banner])
+    func firstLaunchSkipsInitiallyInaccessibleLog(mode: DisplayMode) throws {
+        try assertFirstLaunchMapping(mode: mode, initialLog: .inaccessible)
+    }
+
+    private enum InitialLog {
+        case existing, missing, inaccessible
+    }
+
+    private func assertFirstLaunchMapping(mode: DisplayMode, initialLog: InitialLog) throws {
         try withTempDirectory { dir in
             let log = dir.appendingPathComponent("log.log")
             let archivedLog = dir.appendingPathComponent("2026-12-01.log")
             let config = dir.appendingPathComponent("config.json")
             let liveTitle = "Shared Room"
             let archivedTitle = "Archived Room"
-            try Data("[info] 노티 :: {\"channelId\":\"201\",\"title\":\"Shared Room\"}\n".utf8).write(to: log)
+            if initialLog != .missing {
+                try Data("[info] 노티 :: {\"channelId\":\"201\",\"title\":\"Shared Room\"}\n".utf8).write(to: log)
+            }
+            if initialLog == .inaccessible {
+                try #require(chmod(log.path, 0) == 0)
+                let fd = open(log.path, O_RDONLY)
+                let openError = errno
+                if fd >= 0 { close(fd) }
+                try #require(fd == -1 && openError == EACCES)
+            }
             try Data("[info] 노티 :: {\"channelId\":\"202\",\"title\":\"Archived Room\"}\n".utf8).write(to: archivedLog)
             try writeTenant("beta", to: config)
             let clock = FakeClock()
@@ -195,7 +224,20 @@ struct DoorayLogWatcherTests {
                     _ = engine.backfillChannelId(title: title, channelId: id, tenantHost: tenantHost)
                 }
             }
-            try append("[info] 노티 :: {\"channelId\":\"301\",\"title\":\"Shared Room\"}\n", to: log.path)
+            if initialLog == .inaccessible {
+                watcher.readIncrementalForTesting()
+                try #require(chmod(log.path, 0o600) == 0)
+                watcher.readIncrementalForTesting()
+                #expect(watcher.lookupChannelId(forTitle: liveTitle) == nil)
+                #expect(activates(fresh, as: .activateMessenger, in: engine))
+            }
+
+            let record = "[info] 노티 :: {\"channelId\":\"301\",\"title\":\"Shared Room\"}\n"
+            if initialLog == .missing {
+                try Data(record.utf8).write(to: log)
+            } else {
+                try append(record, to: log.path)
+            }
             watcher.readIncrementalForTesting()
             let freshURL = try #require(URL(string: "dooray-messenger-pubo://beta.dooray.com/messenger/channel/301?memberId=42"))
             #expect(activates(fresh, as: .openDeepLink(freshURL), in: engine))
