@@ -950,12 +950,14 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         if let old = currentLog, fdStat.inode != currentInode {
             // The monitored path can already point at the replacement by the time debounce fires.
             drainPreviousLiveLog(old, emitEvents: emitEvents)
+            // A complete reload marker can still describe a room restored in the new file.
             resetLiveEpoch(emitEvents: emitEvents)
         }
         currentLog = fh
         currentInode = fdStat.inode
 
         if try fileSize < currentOffset || !cursorMatches(fh) {
+            mapLock.withLock { isAwaitingPostReloadChannelSync = false }
             resetLiveEpoch(emitEvents: emitEvents)
         }
         guard try ingestThrough(fileSize, from: fh, emitEvents: emitEvents) else { return false }
@@ -974,7 +976,6 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
 
     private func resetLiveEpoch(emitEvents: Bool) {
         resetLogCursor()
-        mapLock.withLock { isAwaitingPostReloadChannelSync = false }
         cancelPendingAllRead()
         if emitEvents {
             fileMonitor.reset()

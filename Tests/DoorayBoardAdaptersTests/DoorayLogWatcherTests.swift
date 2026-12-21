@@ -1096,6 +1096,78 @@ struct DoorayLogWatcherTests {
         }
     }
 
+    enum ReloadAcrossRotation: Sendable {
+        case observed, drained, atWindowEnd, expired, future, consumed, absent
+    }
+
+    @Test("A complete recent reload marker survives inode replacement until the first room restores",
+          arguments: [ReloadAcrossRotation.observed, .drained, .atWindowEnd, .expired, .future, .consumed, .absent])
+    func reloadHydrationAcrossRotation(_ placement: ReloadAcrossRotation) throws {
+        try withTempDirectory { dir in
+            let live = dir.appendingPathComponent("log.log")
+            let rotated = dir.appendingPathComponent("log.log.old")
+            let replacement = dir.appendingPathComponent("log.next")
+            try Data().write(to: live)
+            let timestamp = DateFormatter()
+            timestamp.locale = Locale(identifier: "en_US_POSIX")
+            timestamp.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+            let markerText = "2026-12-02 10:00:00.000"
+            let markerTime = try #require(timestamp.date(from: markerText))
+            let clock = FakeClock(initialDate: markerTime)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: live.path, clock: clock,
+                scheduler: FakeScheduler(clock: clock), callbackQueue: nil
+            )
+            let reads = LockedArray<String>()
+            let transitions = LockedArray<String>()
+            watcher.onEvent = { event in
+                switch event {
+                case .channelRead(let id, _, _, _): reads.append(id)
+                case .channelTransition(let transition): transitions.append(transition.toChannelId)
+                default: break
+                }
+            }
+            watcher.seedForTesting()
+
+            if placement != .absent {
+                try append("[\(markerText)] [info] DEEP LINK :: loading room\n", to: live.path)
+            }
+            if placement == .consumed {
+                try append("[info] TenantDataStore.data :: Set\n\"\" -> \"55501\"\n", to: live.path)
+            }
+            if placement != .drained { watcher.readIncrementalForTesting() }
+            try #require(reads.isEmpty)
+
+            let hydrationDelay: TimeInterval = switch placement {
+            case .atWindowEnd: 5
+            case .expired: 5.001
+            case .future: -0.001
+            default: 1
+            }
+            let roomTime = markerTime.addingTimeInterval(hydrationDelay)
+            // Read the file outside the reload window. The transition carries its own observation time.
+            clock.advance(by: 8)
+            let roomHeader = "[\(timestamp.string(from: roomTime))] [info] TenantDataStore.data :: Set\n"
+            try Data((roomHeader + "\"\" -> \"55502\"\n").utf8).write(to: replacement)
+            try #require(rename(live.path, rotated.path) == 0)
+            try #require(rename(replacement.path, live.path) == 0)
+            watcher.readIncrementalForTesting()
+            watcher.readIncrementalForTesting()
+
+            let isHydration = placement == .observed || placement == .drained || placement == .atWindowEnd
+            #expect(watcher.activeChannelId == "55502")
+            #expect(transitions.elements == (placement == .consumed ? ["55501", "55502"] : ["55502"]))
+            #expect(reads.elements == (isHydration ? [] : ["55502"]))
+            #expect(watcher.isAlreadyRead(channelId: "55502", title: "Room", deliveredDate: roomTime) == !isHydration)
+
+            try append("[info] CountStore.data :: Set\n5 -> 3\n", to: live.path)
+            try append("[info] TenantDataStore.data :: Set\n\"55502\" -> \"55503\"\n", to: live.path)
+            watcher.readIncrementalForTesting()
+            watcher.readIncrementalForTesting()
+            #expect(reads.elements == (isHydration ? ["55502", "55503"] : ["55502", "55502", "55503"]))
+        }
+    }
+
     enum LiveLogReplacement: Sendable {
         case immediate, missing, directory, gapThenRestore
     }
