@@ -83,18 +83,7 @@ extension AppDelegate {
             NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
             alert.messageText = "기존 LaunchAgent 자동 시작 설정이 있습니다"
-            alert.informativeText = """
-                설정 파일을 찾았지만 LaunchAgent의 등록·실행 상태는 확인하지 않았습니다. 앱의 로그인 항목으로 전환하려면 터미널에서 sudo 없이 아래 명령을 실행하세요.
-
-                launchctl bootout gui/$(id -u)/\(AppConstants.bundleID)
-
-                명령이 실패하면 파일을 그대로 두세요. 현재 로그인 세션에 접근할 수 있고 LaunchAgent가 등록되어 있지 않음을 확인한 경우에만 계속하세요. 확인할 수 없다면 전환하지 마세요.
-
-                등록 해제가 성공했거나 미등록 상태를 확인했다면 Finder에서 아래 파일을 LaunchAgents 폴더 밖으로 옮긴 뒤 앱에서 ‘로그인 시 자동 시작’을 다시 선택하세요.
-
-                설정 파일 위치:
-                \(plistPath)
-                """
+            alert.informativeText = Self.legacyLaunchAgentMigrationInstructions(plistPath: plistPath)
             alert.alertStyle = .informational
             alert.addButton(withTitle: "확인")
             alert.window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
@@ -112,6 +101,29 @@ extension AppDelegate {
                 loginItemManager.openSystemSettingsLoginItems()
             }
         }
+    }
+
+    static func legacyLaunchAgentMigrationInstructions(plistPath: String) -> String {
+        let domain = "gui/$(id -u)"
+        let service = "\(domain)/\(AppConstants.bundleID)"
+        return """
+            설정 파일을 찾았지만 LaunchAgent의 등록·실행 상태는 확인하지 않았습니다. 터미널에서 sudo 없이 먼저 등록 상태를 조회하세요.
+
+            launchctl print \(service)
+
+            등록된 작업의 path가 아래 설정 파일을 가리키는지 확인하세요.
+            설정 파일: \(plistPath)
+
+            등록된 작업의 program(없으면 arguments의 첫 항목)과 설정 파일의 Program(없으면 ProgramArguments의 첫 항목)이 같은 설치본의 DoorayBoard.app/Contents/MacOS/DoorayBoard를 가리키는지도 확인하세요. Label이나 설정 파일만 보고 판단하지 마세요.
+
+            경로가 다르거나 확인할 수 없으면 등록을 해제하지 마세요. 작업이 없다는 결과가 나왔을 때는 launchctl print \(domain)도 성공해야 미등록으로 판단할 수 있습니다.
+
+            등록된 작업의 두 경로가 모두 일치함을 확인한 경우에만 다음 명령을 실행하세요.
+
+            launchctl bootout \(service)
+
+            등록 해제 명령을 실행했다면 위 조회 명령으로 다시 미등록 상태를 확인하세요. 미등록을 확인한 경우에만 Finder에서 설정 파일을 LaunchAgents 폴더 밖으로 옮긴 뒤 앱에서 ‘로그인 시 자동 시작’을 다시 선택하세요.
+            """
     }
 
     func promptCustomDisplayName() {

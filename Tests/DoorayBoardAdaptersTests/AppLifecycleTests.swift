@@ -2,6 +2,10 @@ import Foundation
 import Testing
 
 struct AppLifecycleTests {
+    @Test func legacyLoginMigrationRequiresLoadedJobIdentity() throws {
+        try runFixture("LegacyLoginMigration")
+    }
+
     @Test func staleLaunchAgentPlistDoesNotSuppressRelaunch() throws {
         try runFixture("UpdateRelaunch")
     }
