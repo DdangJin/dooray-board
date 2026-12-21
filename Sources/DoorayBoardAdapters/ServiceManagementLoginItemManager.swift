@@ -1,3 +1,4 @@
+import CoreFoundation
 import DoorayBoardCore
 import Foundation
 import ServiceManagement
@@ -55,6 +56,12 @@ public final class ServiceManagementLoginItemManager: LoginItemPort, @unchecked 
               let data = try? Data(contentsOf: plist),
               let job = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
               job["Label"] as? String == AppConstants.bundleID else { return nil }
+
+        func isEnabled(_ key: String) -> Bool {
+            guard let flag = job[key] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else { return false }
+            return flag.boolValue
+        }
+        guard isEnabled("RunAtLoad") || isEnabled("KeepAlive") else { return nil }
 
         // launchd uses Program when present, otherwise the first ProgramArguments entry.
         let arguments = job["ProgramArguments"] as? [String]

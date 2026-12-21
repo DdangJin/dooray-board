@@ -717,7 +717,7 @@ struct DeepLinkAndFocusTests {
                 LoginItemPolicy.menuState(
                     status: .notRegistered,
                     location: manager.locationState,
-                    hasLegacyLaunchAgent: manager.legacyLaunchAgentPath != nil
+                    hasLegacyStartupConfiguration: manager.legacyLaunchAgentPath != nil
                 )
             }
 
@@ -730,6 +730,26 @@ struct DeepLinkAndFocusTests {
             ], format: .xml, options: 0)
             try valid.write(to: plist)
             #expect(menuState().isChecked)
+
+            // None of these fixtures is registered with launchd; only their startup configuration differs.
+            let startupCases: [(name: String, triggers: [String: Any], configured: Bool)] = [
+                ("no startup triggers", [:], false),
+                ("startup triggers explicitly off", ["RunAtLoad": false, "KeepAlive": false], false),
+                ("RunAtLoad only", ["RunAtLoad": true], true),
+                ("KeepAlive only", ["KeepAlive": true], true),
+                ("malformed numeric flags", ["RunAtLoad": 1, "KeepAlive": 1], false),
+            ]
+            for fixture in startupCases {
+                var job: [String: Any] = [
+                    "Label": AppConstants.bundleID,
+                    "ProgramArguments": [executable.path],
+                ]
+                for (key, value) in fixture.triggers { job[key] = value }
+                try PropertyListSerialization.data(fromPropertyList: job, format: .xml, options: 0).write(to: plist)
+
+                #expect((manager.legacyLaunchAgentPath != nil) == fixture.configured, "\(fixture.name): configured legacy startup")
+                #expect(menuState().isChecked == fixture.configured, "\(fixture.name): automatic startup checkbox")
+            }
 
             try Data().write(to: plist)
             #expect(!menuState().isChecked, "zero-byte plist")

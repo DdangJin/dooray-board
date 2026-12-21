@@ -786,7 +786,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.coordinator.selectDuration(7.5)
 
         h.loginItem.legacyLaunchAgentPath = path
-        XCTAssertEqual(h.coordinator.toggleLaunchAtLogin(), .legacyLaunchAgentActive(plistPath: path))
+        XCTAssertEqual(h.coordinator.toggleLaunchAtLogin(), .legacyLaunchAgentConfigured(plistPath: path))
 
         let checked = expectation(description: "update check finishes")
         let error = AppUpdateError.network(detail)
@@ -2071,14 +2071,15 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.coordinator.toggleLaunchAtLogin(), .blockedByLocation(.mountedVolume))
         XCTAssertEqual(h.loginItem.registerCount, 2)
 
-        // 4. Legacy LaunchAgent plist active blocks double-registration
+        // 4. A configured legacy plist blocks new registration without assuming a running job.
         h.loginItem.locationState = .eligible
-        h.loginItem.legacyLaunchAgentPath = "/Users/tester/Library/LaunchAgents/io.github.ddangjin.dooray-board.plist"
-        XCTAssertEqual(
-            h.coordinator.toggleLaunchAtLogin(),
-            .legacyLaunchAgentActive(plistPath: "/Users/tester/Library/LaunchAgents/io.github.ddangjin.dooray-board.plist")
-        )
+        let legacyPath = "/Users/tester/Library/LaunchAgents/io.github.ddangjin.dooray-board.plist"
+        h.loginItem.legacyLaunchAgentPath = legacyPath
+        XCTAssertEqual(h.coordinator.loginItemMenuState()?.isChecked, true)
+        XCTAssertEqual(h.coordinator.toggleLaunchAtLogin(), .legacyLaunchAgentConfigured(plistPath: legacyPath))
+        XCTAssertEqual(h.loginItem.status, .notRegistered)
         XCTAssertEqual(h.loginItem.registerCount, 2)
+        XCTAssertEqual(h.loginItem.unregisterCount, 1)
     }
 
     func testAppUpdaterHybridModeAAndModeBWiring() {

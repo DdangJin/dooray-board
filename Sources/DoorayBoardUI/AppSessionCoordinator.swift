@@ -940,7 +940,7 @@ public final class AppSessionCoordinator {
         return LoginItemPolicy.menuState(
             status: mgr.status,
             location: mgr.locationState,
-            hasLegacyLaunchAgent: mgr.legacyLaunchAgentPath != nil
+            hasLegacyStartupConfiguration: mgr.legacyLaunchAgentPath != nil
         )
     }
 
@@ -975,7 +975,7 @@ public final class AppSessionCoordinator {
             }
             if let legacyPath = mgr.legacyLaunchAgentPath {
                 logger?.log("app", "launchAtLoginBlocked", level: .warning, fields: ["reason": "legacyLaunchAgent"])
-                return .legacyLaunchAgentActive(plistPath: legacyPath)
+                return .legacyLaunchAgentConfigured(plistPath: legacyPath)
             }
             do {
                 try mgr.register()

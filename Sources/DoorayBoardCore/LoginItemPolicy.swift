@@ -47,7 +47,7 @@ public enum LoginItemToggleResult: Equatable, Sendable {
     case updated(LoginItemStatus)
     case requiresApproval
     case blockedByLocation(LoginItemLocationState)
-    case legacyLaunchAgentActive(plistPath: String)
+    case legacyLaunchAgentConfigured(plistPath: String)
     case failed(String)
 }
 
@@ -73,7 +73,7 @@ public enum LoginItemPolicy {
     public static func menuState(
         status: LoginItemStatus,
         location: LoginItemLocationState,
-        hasLegacyLaunchAgent: Bool
+        hasLegacyStartupConfiguration: Bool
     ) -> LoginItemMenuState {
         switch status {
         case .enabled:
@@ -102,13 +102,13 @@ public enum LoginItemPolicy {
                     toolTip: "DMG·임시 경로에서는 자동 시작을 등록할 수 없습니다. 응용 프로그램(/Applications) 폴더로 이동 후 설정하세요."
                 )
             }
-            if hasLegacyLaunchAgent {
+            if hasLegacyStartupConfiguration {
                 return LoginItemMenuState(
-                    title: "로그인 시 자동 시작 (LaunchAgent 사용 중)",
+                    title: "로그인 시 자동 시작 (LaunchAgent 설정 있음)",
                     isChecked: true,
                     isMixed: false,
                     isEnabled: true,
-                    toolTip: "기존 LaunchAgent plist로 자동 시작 중입니다. 클릭해 전환 안내를 확인하세요."
+                    toolTip: "기존 LaunchAgent 파일에서 자동 시작 설정을 찾았습니다. 등록·실행 상태는 확인하지 않았습니다. 클릭해 전환 방법을 확인하세요."
                 )
             }
             return LoginItemMenuState(

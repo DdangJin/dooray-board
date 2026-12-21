@@ -249,6 +249,7 @@ public extension MessageSummarizerPort {
 public protocol LoginItemPort: Sendable {
     var status: LoginItemStatus { get }
     var locationState: LoginItemLocationState { get }
+    /// Path to a legacy automatic-start configuration; does not imply a loaded or running job.
     var legacyLaunchAgentPath: String? { get }
     func register() throws
     func unregister() throws

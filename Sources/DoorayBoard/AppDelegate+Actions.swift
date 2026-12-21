@@ -78,11 +78,22 @@ extension AppDelegate {
             alert.addButton(withTitle: "확인")
             alert.window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
             alert.runModal()
-        case .legacyLaunchAgentActive(let plistPath):
+        case .legacyLaunchAgentConfigured(let plistPath):
             NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
-            alert.messageText = "기존 LaunchAgent가 활성화되어 있습니다"
-            alert.informativeText = "현재 LaunchAgent(\(plistPath))로 자동 시작이 관리되고 있습니다.\n'로그인 시 자동 시작(SMAppService)'으로 전환하려면 아래 명령으로 LaunchAgent를 해제한 뒤 다시 선택해 주세요:\n\nlaunchctl bootout gui/$(id -u)/\(AppConstants.bundleID)\nrm \"\(plistPath)\""
+            alert.messageText = "기존 LaunchAgent 자동 시작 설정이 있습니다"
+            alert.informativeText = """
+                설정 파일을 찾았지만 LaunchAgent의 등록·실행 상태는 확인하지 않았습니다. 앱의 로그인 항목으로 전환하려면 터미널에서 sudo 없이 아래 명령을 실행하세요.
+
+                launchctl bootout gui/$(id -u)/\(AppConstants.bundleID)
+
+                명령이 실패하면 파일을 그대로 두세요. 현재 로그인 세션에 접근할 수 있고 LaunchAgent가 등록되어 있지 않음을 확인한 경우에만 계속하세요. 확인할 수 없다면 전환하지 마세요.
+
+                등록 해제가 성공했거나 미등록 상태를 확인했다면 Finder에서 아래 파일을 LaunchAgents 폴더 밖으로 옮긴 뒤 앱에서 ‘로그인 시 자동 시작’을 다시 선택하세요.
+
+                설정 파일 위치:
+                \(plistPath)
+                """
             alert.alertStyle = .informational
             alert.addButton(withTitle: "확인")
             alert.window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 2)
