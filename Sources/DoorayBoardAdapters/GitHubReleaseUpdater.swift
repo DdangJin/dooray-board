@@ -412,7 +412,8 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
             try UpdateBundleSwap.install(at: URL(fileURLWithPath: bundlePath), validateExisting: { installedApp in
                 guard let plist = Self.bundleInfo(at: installedApp),
                       (plist["CFBundleIdentifier"] as? String) == AppConstants.bundleID,
-                      let installedVersion = plist["CFBundleShortVersionString"] as? String else {
+                      let installedVersion = plist["CFBundleShortVersionString"] as? String,
+                      Self.hasUnlinkedExecutablePath(in: installedApp) else {
                     throw AppUpdateError.installFailed("설치 위치에서 DoorayBoard의 식별자 또는 버전을 확인할 수 없습니다. 기존 앱은 교체하지 않았습니다.")
                 }
                 guard AppUpdatePolicy.isNewer(remoteVersion: release.version, currentVersion: installedVersion) else {
@@ -452,9 +453,26 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
     }
 
     private static func bundleInfo(at app: URL) -> [String: Any]? {
-        let plistURL = app.appendingPathComponent("Contents/Info.plist")
-        guard let data = try? Data(contentsOf: plistURL) else { return nil }
+        let contents = app.appendingPathComponent("Contents", isDirectory: true)
+        let plistURL = contents.appendingPathComponent("Info.plist")
+        // Do not let another bundle's metadata authorize this directory's replacement.
+        var entry = stat()
+        guard lstat(contents.path, &entry) == 0, (entry.st_mode & S_IFMT) == S_IFDIR,
+              lstat(plistURL.path, &entry) == 0, (entry.st_mode & S_IFMT) == S_IFREG,
+              let data = try? Data(contentsOf: plistURL) else { return nil }
         return try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+    }
+
+    private static func hasUnlinkedExecutablePath(in app: URL) -> Bool {
+        // Match build.sh's ownership boundary, while allowing a missing executable to be repaired.
+        let macOS = app.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        var entry = stat()
+        if lstat(macOS.path, &entry) != 0 { return errno == ENOENT }
+        guard (entry.st_mode & S_IFMT) == S_IFDIR else { return false }
+
+        let executable = macOS.appendingPathComponent("DoorayBoard")
+        if lstat(executable.path, &entry) != 0 { return errno == ENOENT }
+        return (entry.st_mode & S_IFMT) != S_IFLNK
     }
 
     private func validateExecutable(in stagedApp: URL, plist: [String: Any]) throws(AppUpdateError) {

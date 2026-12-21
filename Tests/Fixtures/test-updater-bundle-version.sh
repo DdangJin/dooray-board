@@ -219,6 +219,55 @@ if case .failure(.installFailed) = linked {
 }
 
 try FileManager.default.removeItem(at: target)
+
+let files = FileManager.default
+let backupPlist = try Data(contentsOf: plistURL(linkedApp))
+for (relativePath, identifier) in [
+    ("Contents/Info.plist", foreignID),
+    ("Contents", foreignID),
+    ("Contents/MacOS", AppConstants.bundleID),
+    ("Contents/MacOS/DoorayBoard", AppConstants.bundleID),
+] {
+    try writeBundle(target, version: fixture.currentVersion)
+    let marker = target.appendingPathComponent("unrelated-data")
+    let markerData = Data("preserve this directory".utf8)
+    let entry = target.appendingPathComponent(relativePath)
+    let backupEntry = linkedApp.appendingPathComponent(relativePath)
+    fixture.afterCopy = {
+        // Replace a valid destination after the incoming signature gate.
+        // The installed entry itself is never signature-checked.
+        try files.removeItem(at: target)
+        try writeBundle(target, version: fixture.currentVersion, identifier: identifier)
+        try markerData.write(to: marker)
+        try files.removeItem(at: entry)
+        try files.createSymbolicLink(at: entry, withDestinationURL: backupEntry)
+    }
+
+    let outcome = fixture.install(release: release(payloadVersion))
+    if case .failure(.installFailed) = outcome {
+        let preservedData = try? Data(contentsOf: marker)
+        let preservedLink = try? files.destinationOfSymbolicLink(atPath: entry.path)
+        expect(preservedData == markerData && preservedLink == backupEntry.path,
+               "\(relativePath): replacement directory was not preserved")
+    } else {
+        expect(false, "\(relativePath): linked installed entry accepted; replacement marker still exists: \(files.fileExists(atPath: marker.path))")
+    }
+    let backupData = try Data(contentsOf: plistURL(linkedApp))
+    expect(backupData == backupPlist, "\(relativePath): independent backup was changed")
+    try files.removeItem(at: target)
+}
+fixture.afterCopy = nil
+
+try writeBundle(target, version: fixture.currentVersion)
+try files.removeItem(at: executableURL(target))
+let repaired = fixture.install(release: release(payloadVersion))
+if case .success = repaired {
+    let installed = try bundleField(target)
+    expect(installed == payloadVersion, "an installation with a missing executable was not repaired")
+} else {
+    expect(false, "an installation with a missing executable could not be updated: \(repaired)")
+}
+try files.removeItem(at: target)
 let missing = fixture.install(release: release(payloadVersion))
 if case .success = missing {
     let installed = try bundleField(target)
