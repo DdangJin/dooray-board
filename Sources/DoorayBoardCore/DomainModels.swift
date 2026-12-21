@@ -1069,17 +1069,23 @@ public struct DisplayDescriptor: Equatable, Sendable {
 }
 
 public enum ScreenMatcher {
+    public static func defaultDisplay(from displays: [DisplayDescriptor]) -> DisplayDescriptor? {
+        displays.dropFirst().first ?? displays.first
+    }
+
     public static func defaultDisplayName(from displays: [DisplayDescriptor]) -> String {
-        displays.dropFirst().first?.name
-            ?? displays.first?.name
-            ?? "Built-in Retina Display"
+        defaultDisplay(from: displays)?.name ?? "Built-in Retina Display"
     }
 
     public static func resolveTargetDisplay(
-        named targetName: String,
+        named targetName: String?,
         preferredDisplayId: UInt32?,
         in displays: [DisplayDescriptor]
     ) -> DisplayDescriptor? {
+        if targetName == nil, preferredDisplayId == nil {
+            return defaultDisplay(from: displays)
+        }
+        let targetName = targetName ?? defaultDisplayName(from: displays)
         if let preferredDisplayId {
             // A saved ID must still have the same name, allowing macOS duplicate-display numbering.
             guard let preferred = displays.first(where: { $0.displayId == preferredDisplayId }),

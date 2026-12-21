@@ -2316,6 +2316,61 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertNotEqual(banner.frame.origin.y, initialFrame.origin.y)
     }
 
+    func testAutomaticDisplayFollowsHotpluggedSecondaryWithDuplicateName() throws {
+        let firstFrame = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let secondFrame = DisplayRect(x: -3720, y: -5000, width: 1280, height: 800)
+        let primary = DisplayDescriptor(displayId: 1, name: "Offscreen Display", frame: firstFrame,
+                                        visibleFrame: firstFrame, isPrimary: true)
+        let secondary = DisplayDescriptor(displayId: 2, name: primary.name, frame: secondFrame,
+                                          visibleFrame: secondFrame, isPrimary: false)
+        for mode in [DisplayMode.dedicatedBoard, .banner] {
+            var displays = [primary]
+            let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: mode, toastDuration: 0),
+                                displaysProvider: { displays })
+            defer { h.overlay.stop() }
+            h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+
+            func visibleDisplayID() -> UInt32? {
+                let panel: NSPanel? = mode == .dedicatedBoard
+                    ? h.overlay.boardPanelForTesting
+                    : h.overlay.activeBannerPanelsForTesting.first
+                guard let panel, panel.isVisible else { return nil }
+                return BoardWindowGeometry.holdingDisplay(for: DisplayRect(nsRect: panel.frame), in: displays)?.displayId
+            }
+
+            h.coordinator.handleWatcherEvent(.notifications([bannerNote(1, "Display test", room: "101")]))
+            XCTAssertEqual(visibleDisplayID(), primary.displayId, "\(mode): sole display")
+
+            displays.append(secondary)
+            h.overlay.relayoutIfNeeded()
+            XCTAssertEqual(visibleDisplayID(), secondary.displayId, "\(mode): automatic secondary")
+            XCTAssertEqual(h.coordinator.buildQuickControlState(displays: displays).resolvedDisplay?.displayId,
+                           secondary.displayId, "\(mode): automatic target in controls")
+            if mode == .dedicatedBoard {
+                let menu = try XCTUnwrap(h.overlay.boardPanelForTesting).displayMenuForTesting()
+                let selected = menu.items.filter { $0.state == .on }.compactMap {
+                    ($0.representedObject as? [String: Any])?["id"] as? UInt32
+                }
+                XCTAssertEqual(selected, [secondary.displayId], "Automatic target in the board display menu")
+            }
+            XCTAssertNil(h.settings.load().targetDisplayId, "Hotplug must not make an explicit selection")
+
+            h.coordinator.applyDisplaySelection(primary.name, displayId: primary.displayId)
+            XCTAssertEqual(visibleDisplayID(), primary.displayId, "\(mode): explicitly selected primary")
+            h.coordinator.applyDisplaySelection(secondary.name, displayId: secondary.displayId)
+            XCTAssertEqual(visibleDisplayID(), secondary.displayId, "\(mode): explicitly selected secondary")
+
+            displays = [primary]
+            h.overlay.relayoutIfNeeded()
+            XCTAssertNil(visibleDisplayID(), "\(mode): selected display disconnected")
+            XCTAssertNil(h.coordinator.buildQuickControlState(displays: displays).resolvedDisplay,
+                         "\(mode): same-name primary must not replace disconnected target")
+            displays.append(secondary)
+            h.overlay.relayoutIfNeeded()
+            XCTAssertEqual(visibleDisplayID(), secondary.displayId, "\(mode): selected display reconnected")
+        }
+    }
+
     func testApplyDisplaySelectionClearsCLIOverride() {
         let h = makeHarness(initialSettings: SettingsSnapshot(
             targetDisplayName: "Old Display",

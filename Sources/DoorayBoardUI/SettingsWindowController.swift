@@ -1329,11 +1329,7 @@ public final class SettingsWindowController: NSWindowController, NSSearchFieldDe
             return item
         }
 
-        let matchedDisplay = ScreenMatcher.resolveTargetDisplay(
-            named: state.targetDisplayName,
-            preferredDisplayId: state.settings.effectiveTargetDisplayId,
-            in: state.displays
-        )
+        let matchedDisplay = state.resolvedDisplay
 
         var selectedItem: NSMenuItem?
         for display in state.displays {

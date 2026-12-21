@@ -253,7 +253,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if currentSettings.targetDisplayName == nil,
            currentSettings.cliDisplayOverride == nil,
            displays.count > 1,
-           let defDisplay = displays.dropFirst().first {
+           let defDisplay = ScreenMatcher.defaultDisplay(from: displays) {
             settingsStore.update { settings in
                 settings.targetDisplayName = defDisplay.name
                 settings.targetDisplayId = defDisplay.displayId
@@ -262,11 +262,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
 
         let updatedSettings = settingsStore.load()
-        let targetName = updatedSettings.cliDisplayOverride
-            ?? updatedSettings.targetDisplayName
-            ?? ScreenMatcher.defaultDisplayName(from: displays)
         if let resolved = ScreenMatcher.resolveTargetDisplay(
-            named: targetName,
+            named: updatedSettings.cliDisplayOverride ?? updatedSettings.targetDisplayName,
             preferredDisplayId: updatedSettings.effectiveTargetDisplayId,
             in: displays
         ) {
@@ -380,11 +377,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 guard let self else { return }
                 let settings = self.settingsStore.load()
                 let displays = ScreenBridge.descriptors()
-                let target = settings.cliDisplayOverride
-                    ?? settings.targetDisplayName
-                    ?? ScreenMatcher.defaultDisplayName(from: displays)
                 if let resolved = ScreenMatcher.resolveTargetDisplay(
-                    named: target,
+                    named: settings.cliDisplayOverride ?? settings.targetDisplayName,
                     preferredDisplayId: settings.effectiveTargetDisplayId,
                     in: displays
                 ) {

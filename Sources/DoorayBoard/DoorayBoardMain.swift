@@ -31,7 +31,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     let displayScope = "savedSettingsOnly"
     let targetName = settings.targetDisplayName ?? ScreenMatcher.defaultDisplayName(from: displays)
     let resolved = ScreenMatcher.resolveTargetDisplay(
-        named: targetName,
+        named: settings.targetDisplayName,
         preferredDisplayId: settings.targetDisplayId,
         in: displays
     )

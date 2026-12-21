@@ -45,9 +45,7 @@ extension AppSessionCoordinator {
         let now = clock.now()
         let cal = calendar.calendar
         let snapshot = engine.snapshot
-        let targetName = settings.cliDisplayOverride
-            ?? settings.targetDisplayName
-            ?? ScreenMatcher.defaultDisplayName(from: displays)
+        let targetName = settings.cliDisplayOverride ?? settings.targetDisplayName
         let resolvedDisplay = ScreenMatcher.resolveTargetDisplay(
             named: targetName,
             preferredDisplayId: settings.effectiveTargetDisplayId,
@@ -61,7 +59,7 @@ extension AppSessionCoordinator {
             watcherStatus: snapshot.watcherStatus,
             displays: displays,
             resolvedDisplay: resolvedDisplay,
-            targetDisplayName: targetName,
+            targetDisplayName: targetName ?? ScreenMatcher.defaultDisplayName(from: displays),
             highPriorityItems: engine.activeHighPriorityItems,
             totalHighPriorityRoomCount: engine.totalHighPriorityRoomCount,
             recentItems: recent.items,
