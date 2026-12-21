@@ -274,16 +274,18 @@ extension AppDelegate {
             helper.arguments = [
                 "-c",
                 """
-                i=0
-                while kill -0 "$1" 2>/dev/null; do
-                    [ "$i" -lt 50 ] || exit 1
-                    /bin/sleep 0.2
-                    i=$((i + 1))
-                done
-                /usr/bin/open "$2" && exit 0
-                printf '자동 재시작 실패. 다음 위치의 DoorayBoard를 직접 열어 주세요: %s\\n' "$2" >&2
+                wait_for_exit() {
+                    i=0
+                    while kill -0 "$1" 2>/dev/null; do
+                        [ "$i" -lt 50 ] || return 1
+                        /bin/sleep 0.2
+                        i=$((i + 1))
+                    done
+                }
+                wait_for_exit "$1" && /usr/bin/open "$2" && exit 0
+                printf '자동 재시작 실패. 기존 앱을 종료한 뒤 다음 위치의 DoorayBoard를 직접 열어 주세요: %s\\n' "$2" >&2
                 /usr/bin/osascript -e 'on run argv' \
-                    -e 'display alert "DoorayBoard 자동 재시작 실패" message ("새 버전은 설치되었습니다. 다음 위치의 앱을 직접 열어 주세요:" & return & item 1 of argv) as warning giving up after 60' \
+                    -e 'display alert "DoorayBoard 자동 재시작 실패" message ("새 버전은 설치되었습니다. 기존 앱을 종료한 뒤 다음 위치의 앱을 직접 열어 주세요:" & return & item 1 of argv) as warning giving up after 60' \
                     -e 'end run' "$2" >/dev/null
                 exit 1
                 """,

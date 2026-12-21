@@ -10,6 +10,10 @@ struct AppLifecycleTests {
         try runFixture("UpdateRelaunch", fixtureArguments: ["--restart-policy"])
     }
 
+    @Test func relaunchTimeoutShowsManualRestartGuidanceWithoutOpeningBundle() throws {
+        try runFixture("UpdateRelaunch", fixtureArguments: ["--parent-timeout"])
+    }
+
     @Test func screenLockDismissesQuickControl() throws {
         try runFixture("ScreenLock")
     }

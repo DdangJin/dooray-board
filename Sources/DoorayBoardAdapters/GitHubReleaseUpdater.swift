@@ -348,13 +348,24 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         let tempDir = fm.temporaryDirectory.appendingPathComponent("dooray-board-update-\(UUID().uuidString)")
         let mountDir = tempDir.appendingPathComponent("mnt")
         let localDMG = tempDir.appendingPathComponent(dmgFilename)
-        var didAttach = false
+        enum ImageState { case detached, attached, detachFailed }
+        var imageState = ImageState.detached
 
         defer {
-            if didAttach {
-                _ = runProcess("/usr/bin/hdiutil", arguments: ["detach", mountDir.path, "-force"])
+            if imageState == .detached {
+                try? fm.removeItem(at: tempDir)
             }
-            try? fm.removeItem(at: tempDir)
+        }
+
+        func detachImage() throws(AppUpdateError) {
+            let result = runProcess("/usr/bin/hdiutil", arguments: ["detach", mountDir.path, "-force"])
+            guard result.exitCode == 0 else {
+                imageState = .detachFailed
+                throw .installFailed(
+                    "업데이트 디스크 이미지를 분리하지 못했습니다. 디스크 유틸리티에서 \(mountDir.path)의 이미지를 추출한 뒤 \(tempDir.path) 폴더를 삭제하고 다시 시도해 주세요."
+                )
+            }
+            imageState = .detached
         }
 
         do {
@@ -373,58 +384,73 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
             return .failure(err)
         }
 
-        // 3. Attach read-only, verify codesign, copy, and swap atomically
-
+        // 3. Attach read-only and verify the update before staging it.
         let attachRes = runProcess("/usr/bin/hdiutil", arguments: [
             "attach", "-nobrowse", "-readonly", "-mountpoint", mountDir.path, localDMG.path,
         ])
         guard attachRes.exitCode == 0 else {
             return .failure(.installFailed("DMG 마운트 실패 (\(attachRes.stderr))"))
         }
-        didAttach = true
-
+        imageState = .attached
         let mountedApp = mountDir.appendingPathComponent("DoorayBoard.app")
-        guard fm.fileExists(atPath: mountedApp.path) else {
-            return .failure(.missingAsset)
-        }
 
-        let verifyRes = runProcess("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", mountedApp.path])
-        guard verifyRes.exitCode == 0 else {
-            return .failure(.invalidSignature)
-        }
-        let infoRes = runProcess("/usr/bin/codesign", arguments: ["-dv", mountedApp.path])
-        let mayNeedTCCRegrant = AppUpdatePolicy.isAdHocSignature(codesignOutput: infoRes.stderr)
-
-        // 4. Prepare a private sibling copy before replacing the installed path.
         do {
-            try UpdateBundleSwap.install(at: URL(fileURLWithPath: bundlePath)) { stagedAppURL in
+            guard fm.fileExists(atPath: mountedApp.path) else {
+                throw AppUpdateError.missingAsset
+            }
+            let verifyRes = runProcess("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", mountedApp.path])
+            guard verifyRes.exitCode == 0 else {
+                throw AppUpdateError.invalidSignature
+            }
+            let infoRes = runProcess("/usr/bin/codesign", arguments: ["-dv", mountedApp.path])
+            let mayNeedTCCRegrant = AppUpdatePolicy.isAdHocSignature(codesignOutput: infoRes.stderr)
+
+            // Prepare a private sibling copy and detach before replacing the installed app.
+            try UpdateBundleSwap.install(at: URL(fileURLWithPath: bundlePath), validateExisting: { installedApp in
+                guard let plist = Self.bundleInfo(at: installedApp),
+                      (plist["CFBundleIdentifier"] as? String) == AppConstants.bundleID,
+                      let installedVersion = plist["CFBundleShortVersionString"] as? String else {
+                    throw AppUpdateError.installFailed("설치 위치에서 DoorayBoard의 식별자 또는 버전을 확인할 수 없습니다. 기존 앱은 교체하지 않았습니다.")
+                }
+                guard AppUpdatePolicy.isNewer(remoteVersion: release.version, currentVersion: installedVersion) else {
+                    throw AppUpdateError.installFailed("설치된 앱보다 새 버전인지 확인할 수 없어 기존 앱을 교체하지 않았습니다.")
+                }
+            }) { stagedAppURL in
                 let copyRes = runProcess("/usr/bin/ditto", arguments: [mountedApp.path, stagedAppURL.path])
                 guard copyRes.exitCode == 0 else {
                     throw AppUpdateError.installFailed("앱 복사 실패 (\(copyRes.stderr))")
                 }
-                let plistURL = stagedAppURL.appendingPathComponent("Contents/Info.plist")
-                guard let data = try? Data(contentsOf: plistURL),
-                      let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                guard let plist = Self.bundleInfo(at: stagedAppURL),
                       (plist["CFBundleIdentifier"] as? String) == AppConstants.bundleID,
                       (plist["CFBundleShortVersionString"] as? String) == release.version,
                       (plist["CFBundleVersion"] as? String) == release.version else {
                     throw AppUpdateError.installFailed("다운로드한 앱의 식별자 또는 버전이 업데이트 정보와 일치하지 않습니다.")
                 }
                 _ = runProcess("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", stagedAppURL.path])
+                try detachImage()
             }
-        } catch let error as AppUpdateError {
-            return .failure(error)
-        } catch {
-            return .failure(.installFailed(error.localizedDescription))
-        }
 
-        logger?.log("updater", "installed", fields: ["mayNeedTCCRegrant": .bool(mayNeedTCCRegrant)])
-        return .success(AppUpdateInstallResult(
-            installedVersion: release.version,
-            bundlePath: bundlePath,
-            requiresRelaunch: true,
-            mayNeedTCCRegrant: mayNeedTCCRegrant
-        ))
+            logger?.log("updater", "installed", fields: ["mayNeedTCCRegrant": .bool(mayNeedTCCRegrant)])
+            return .success(AppUpdateInstallResult(
+                installedVersion: release.version,
+                bundlePath: bundlePath,
+                requiresRelaunch: true,
+                mayNeedTCCRegrant: mayNeedTCCRegrant
+            ))
+        } catch {
+            if imageState == .attached {
+                // A failure before staging still needs to release the image.
+                do { try detachImage() }
+                catch { return .failure(error) }
+            }
+            return .failure(error as? AppUpdateError ?? .installFailed(error.localizedDescription))
+        }
+    }
+
+    private static func bundleInfo(at app: URL) -> [String: Any]? {
+        let plistURL = app.appendingPathComponent("Contents/Info.plist")
+        guard let data = try? Data(contentsOf: plistURL) else { return nil }
+        return try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
     }
 
     private func transferSync(

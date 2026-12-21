@@ -27,6 +27,10 @@ private final class InstallFixture {
     let dmg = Data("synthetic DMG bytes".utf8)
     let allowedHosts: Set<String> = ["fixture.example.invalid"]
     let currentVersion = "1.15.0"
+    var afterCopy: (() throws -> Void)?
+    var detachFailureMount: URL?
+    var failDetach = false
+    var failSignature = false
     var bundlePath: String { home.appendingPathComponent("Applications/DoorayBoard.app").path }
     var canInstallInPlace: Bool {
         AppUpdatePolicy.canInstallInPlace(bundlePath: bundlePath, homeDirectory: home.path)
@@ -81,12 +85,20 @@ private final class InstallFixture {
             case ("/usr/bin/hdiutil", "attach"):
                 let mount = URL(fileURLWithPath: arguments[4])
                 try FileManager.default.copyItem(at: artifact, to: mount.appendingPathComponent("DoorayBoard.app"))
-            case ("/usr/bin/hdiutil", "detach"), ("/usr/bin/codesign", "--verify"), ("/usr/bin/xattr", "-dr"):
+            case ("/usr/bin/hdiutil", "detach"):
+                if failDetach {
+                    detachFailureMount = URL(fileURLWithPath: arguments[1])
+                    return (1, "", "fixture busy")
+                }
+            case ("/usr/bin/codesign", "--verify"):
+                if failSignature { return (1, "", "fixture invalid signature") }
+            case ("/usr/bin/xattr", "-dr"):
                 break
             case ("/usr/bin/codesign", "-dv"):
                 return (0, "", "Signature=adhoc")
             case ("/usr/bin/ditto", _):
                 try FileManager.default.copyItem(atPath: arguments[0], toPath: arguments[1])
+                try afterCopy?()
             default:
                 preconditionFailure("Unexpected subprocess request: \(executable)")
             }
@@ -119,9 +131,9 @@ private func writeBundle(_ app: URL, version: String, buildVersion: String? = ni
     try data.write(to: plist)
 }
 
-private func bundleVersion(_ app: URL) throws -> String {
+private func bundleField(_ app: URL, _ key: String = "CFBundleShortVersionString") throws -> String {
     let object = try PropertyListSerialization.propertyList(from: Data(contentsOf: plistURL(app)), options: [], format: nil)
-    return (object as? [String: String])?["CFBundleShortVersionString"] ?? "(missing)"
+    return (object as? [String: String])?[key] ?? "(missing)"
 }
 
 private let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true).resolvingSymlinksInPath()
@@ -140,12 +152,82 @@ private let advertisedVersion = "1.17.0"
 try writeBundle(fixture.artifact, version: payloadVersion)
 try writeBundle(target, version: fixture.currentVersion)
 let control = fixture.install(release: release(payloadVersion))
-let controlVersion = try bundleVersion(target)
+let controlVersion = try bundleField(target)
 guard case .success(let result) = control, result.installedVersion == payloadVersion, controlVersion == payloadVersion else {
     print("Matching-label control failed: \(control); bundle \(controlVersion)")
     exit(2)
 }
 print("Matching-label control: reported \(payloadVersion); installed bundle \(controlVersion)")
+
+var regressionFailures = 0
+@MainActor private func expect(_ condition: Bool, _ diagnostic: String) {
+    if !condition {
+        regressionFailures += 1
+        print("Assertion failed: \(diagnostic)")
+    }
+}
+
+let foreignID = "invalid.fixture.other-app"
+for (name, version, identifier) in [
+    ("newer app", advertisedVersion, AppConstants.bundleID),
+    ("same version", payloadVersion, AppConstants.bundleID),
+    ("foreign bundle", "1.14.0", foreignID),
+    ("unreadable version", "unknown", AppConstants.bundleID),
+] {
+    try writeBundle(target, version: fixture.currentVersion)
+    // Synthetic concurrent publisher changes the destination after preparation,
+    // before the updater may replace it.
+    fixture.afterCopy = { try writeBundle(target, version: version, identifier: identifier) }
+    let outcome = fixture.install(release: release(payloadVersion))
+    let actualVersion = try bundleField(target)
+    let actualID = try bundleField(target, "CFBundleIdentifier")
+    if case .failure(.installFailed) = outcome {
+        expect(actualVersion == version && actualID == identifier, "\(name) not preserved")
+    } else {
+        expect(false, "\(name) was not rejected: \(outcome)")
+    }
+}
+fixture.afterCopy = nil
+
+try FileManager.default.removeItem(at: target)
+let linkedApp = root.appendingPathComponent("linked.app")
+try writeBundle(linkedApp, version: fixture.currentVersion)
+try FileManager.default.createSymbolicLink(at: target, withDestinationURL: linkedApp)
+let linked = fixture.install(release: release(payloadVersion))
+if case .failure(.installFailed) = linked {
+    let linkDestination = try FileManager.default.destinationOfSymbolicLink(atPath: target.path)
+    expect(linkDestination == linkedApp.path, "destination link changed")
+} else {
+    expect(false, "a symlink to a DoorayBoard bundle was not rejected: \(linked)")
+}
+
+try FileManager.default.removeItem(at: target)
+let missing = fixture.install(release: release(payloadVersion))
+if case .success = missing {
+    let installed = try bundleField(target)
+    expect(installed == payloadVersion, "missing-destination recovery did not install the prepared version")
+} else {
+    expect(false, "missing-destination recovery failed: \(missing)")
+}
+
+fixture.failDetach = true
+for failSignature in [false, true] {
+    try writeBundle(target, version: fixture.currentVersion)
+    fixture.failSignature = failSignature
+    let outcome = fixture.install(release: release(payloadVersion))
+    let installed = try bundleField(target)
+    let mount = fixture.detachFailureMount!
+    expect(installed == fixture.currentVersion, "destination changed despite failed detach (\(failSignature))")
+    expect(FileManager.default.fileExists(atPath: mount.appendingPathComponent("DoorayBoard.app").path),
+           "cleanup removed the simulated mounted bundle (\(failSignature))")
+    if case .failure(.installFailed(let detail)) = outcome {
+        expect(detail.contains(mount.path), "detach failure lacks the mount path for recovery: \(detail)")
+    } else {
+        expect(false, "failed detach did not report recovery guidance: \(outcome)")
+    }
+}
+fixture.failSignature = false
+fixture.failDetach = false
 
 for (name, version, buildVersion, identifier) in [
     ("release label", payloadVersion, payloadVersion, AppConstants.bundleID),
@@ -155,13 +237,15 @@ for (name, version, buildVersion, identifier) in [
     try writeBundle(fixture.artifact, version: version, buildVersion: buildVersion, identifier: identifier)
     try writeBundle(target, version: fixture.currentVersion)
     let mismatched = fixture.install(release: release(advertisedVersion))
-    let actualVersion = try bundleVersion(target)
+    let actualVersion = try bundleField(target)
     guard case .failure(.installFailed) = mismatched, actualVersion == fixture.currentVersion else {
         print("Assertion failed (\(name)): expected rejection and bundle \(fixture.currentVersion); actual \(mismatched); bundle \(actualVersion)")
         exit(1)
     }
     print("Mismatched \(name) rejected; original bundle preserved")
 }
+if regressionFailures != 0 { exit(1) }
+print("Publication ownership and failed-detach recovery verified")
 SWIFT
 } > "$work/main.swift"
 core="$repo/Sources/DoorayBoardCore"

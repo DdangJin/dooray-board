@@ -82,10 +82,11 @@ struct UpdateRelaunchFixture {
             precondition(calls == ["helper"], "keep the current process alive when the helper fails")
         }
 
+        let parentTimesOut = CommandLine.arguments.contains("--parent-timeout")
         let parentMarker = directory.appendingPathComponent("parent-running")
         try Data().write(to: parentMarker)
         let fakeOpen = directory.appendingPathComponent("fake-open")
-        try "#!/bin/sh\nprintf '%s\\n' \"$1\"\nexit 23\n".write(to: fakeOpen, atomically: true, encoding: .utf8)
+        try "#!/bin/bash\nprintf '%s\\n' \"$1\"\nexit 23\n".write(to: fakeOpen, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeOpen.path)
         let gate = Pipe()
         let attemptedBundle = Pipe()
@@ -97,12 +98,12 @@ struct UpdateRelaunchFixture {
                 return
             }
             var arguments = process.arguments!
-            // Run the helper's control flow only after synthetic parent exit. Neither
-            // kill nor open can reach the workstation.
+            // Run the helper with a synthetic parent and no live process or UI operations.
             arguments[1] = """
                 IFS= read -r released || exit 98
                 parent_marker=$3
                 kill() { [ -f "$parent_marker" ]; }
+                wait_for_parent() { :; }
                 show_alert() {
                     for arg do last=$arg; done
                     printf 'alert:%s\\n' "$last" >&2
@@ -110,7 +111,9 @@ struct UpdateRelaunchFixture {
                 """ + "\n" + arguments[1]
                     .replacingOccurrences(of: "/usr/bin/open", with: "\"$4\"")
                     .replacingOccurrences(of: "/usr/bin/osascript", with: "show_alert")
+                    .replacingOccurrences(of: "/bin/sleep", with: "wait_for_parent")
             arguments += [parentMarker.path, fakeOpen.path]
+            process.executableURL = URL(fileURLWithPath: "/bin/bash")
             process.arguments = arguments
             process.standardInput = gate
             process.standardOutput = attemptedBundle
@@ -118,17 +121,19 @@ struct UpdateRelaunchFixture {
             try process.run()
             shell = process
         }, terminate: {
-            try! FileManager.default.removeItem(at: parentMarker)
-            gate.fileHandleForWriting.write(Data("parent exited\n".utf8))
+            if !parentTimesOut { try! FileManager.default.removeItem(at: parentMarker) }
+            gate.fileHandleForWriting.write(Data("start helper\n".utf8))
             gate.fileHandleForWriting.closeFile()
         })
         let child = shell!
         child.waitUntilExit()
-        precondition(String(decoding: attemptedBundle.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self) == "\(bundle)\n",
-                     "the post-exit helper must attempt the updated bundle")
+        let openedBundle = String(decoding: attemptedBundle.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        precondition(openedBundle == (parentTimesOut ? "" : "\(bundle)\n"),
+                     "the helper must attempt to open the updated bundle only after its parent exits")
         let diagnostic = String(decoding: guidance.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         if child.terminationStatus == 0 || !diagnostic.contains("직접 열어 주세요") || !diagnostic.contains("alert:\(bundle)\n") {
-            let failure = "Expected manual restart guidance after synthetic parent exit and open failure; helper exit \(child.terminationStatus), stderr: \(diagnostic)\n"
+            let reason = parentTimesOut ? "parent timeout" : "open failure"
+            let failure = "Expected manual restart guidance after \(reason); helper exit \(child.terminationStatus), stderr: \(String(reflecting: diagnostic))\n"
             FileHandle.standardError.write(Data(failure.utf8))
             exit(EXIT_FAILURE)
         }

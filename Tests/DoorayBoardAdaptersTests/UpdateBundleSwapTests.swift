@@ -15,7 +15,7 @@ struct UpdateBundleSwapTests {
             if installed { try writeBundle("old", at: target) }
 
             #expect(throws: CopyFailure.interrupted) {
-                try UpdateBundleSwap.install(at: target) { staged in
+                try UpdateBundleSwap.install(at: target, validateExisting: { _ in }) { staged in
                     try writeBundle("partial", at: staged)
                     throw CopyFailure.interrupted
                 }
@@ -27,7 +27,7 @@ struct UpdateBundleSwapTests {
                 #expect(!FileManager.default.fileExists(atPath: target.path))
             }
 
-            try UpdateBundleSwap.install(at: target) { staged in
+            try UpdateBundleSwap.install(at: target, validateExisting: { _ in }) { staged in
                 try writeBundle("new", at: staged)
             }
             #expect(try readBundle(at: target) == script("new"))
@@ -90,7 +90,7 @@ struct UpdateBundleSwapTests {
     }
 
     private func script(_ version: String) -> String {
-        "#!/bin/sh\nprintf '%s\\n' '\(version)'\n"
+        "#!/bin/bash\nprintf '%s\\n' '\(version)'\n"
     }
 
     private func readBundle(at bundle: URL) throws -> String {

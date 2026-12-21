@@ -2,7 +2,11 @@ import Darwin
 import Foundation
 
 enum UpdateBundleSwap {
-    static func install(at target: URL, prepare: (URL) throws -> Void) throws {
+    static func install(
+        at target: URL,
+        validateExisting: (URL) throws -> Void,
+        prepare: (URL) throws -> Void
+    ) throws {
         let workspace = target.deletingLastPathComponent()
             .appendingPathComponent(".DoorayBoard.update.\(UUID().uuidString)", isDirectory: true)
         guard mkdir(workspace.path, 0o700) == 0 else {
@@ -14,10 +18,10 @@ enum UpdateBundleSwap {
 
         let staged = workspace.appendingPathComponent(target.lastPathComponent, isDirectory: true)
         try prepare(staged)
-        try publish(staged, at: target)
+        try publish(staged, at: target, validateExisting: validateExisting)
     }
 
-    static func publish(_ staged: URL, at target: URL) throws {
+    static func publish(_ staged: URL, at target: URL, validateExisting: (URL) throws -> Void) throws {
         // build.sh holds this same directory lock through verification and rollback.
         let directory = open(target.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard directory >= 0 else {
@@ -28,16 +32,27 @@ enum UpdateBundleSwap {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
 
-        // If a target exists, publish both names in one syscall. Never move the
-        // installed app out of the way first, even if the volume cannot exchange.
-        guard renamex_np(staged.path, target.path, UInt32(RENAME_SWAP)) != 0 else { return }
-        let failure = errno
-        guard failure == ENOENT else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(failure))
+        // Inspect the destination after taking the same lock as other publishers.
+        // lstat sees even dangling symbolic links, which do not belong to us.
+        var entry = stat()
+        let flags: UInt32
+        if lstat(target.path, &entry) == 0 {
+            guard (entry.st_mode & S_IFMT) == S_IFDIR else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTDIR))
+            }
+            try validateExisting(target)
+            // Exchange names without ever making the installed path absent.
+            flags = UInt32(RENAME_SWAP)
+        } else {
+            let failure = errno
+            guard failure == ENOENT else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(failure))
+            }
+            // Recover an absent installation without clobbering an arrival.
+            flags = UInt32(RENAME_EXCL)
         }
 
-        // Recover a missing installation without clobbering a concurrent arrival.
-        guard renamex_np(staged.path, target.path, UInt32(RENAME_EXCL)) == 0 else {
+        guard renamex_np(staged.path, target.path, flags) == 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
     }
