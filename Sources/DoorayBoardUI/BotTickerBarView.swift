@@ -48,7 +48,7 @@ public final class BotTickerBarView: AccessibleCardContainerView {
         layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
         layer?.borderWidth = 1.0
-        toolTip = "클릭하여 봇/뉴스 알림 목록 보기 (우클릭: 모두 비우기)"
+        toolTip = "클릭하여 봇/뉴스 알림 목록 보기"
 
         badgeContainer.translatesAutoresizingMaskIntoConstraints = false
         badgeContainer.wantsLayer = true
@@ -244,15 +244,6 @@ public final class BotTickerBarView: AccessibleCardContainerView {
         }
         if bounds.contains(pt) {
             onActivate(self)
-        }
-    }
-
-    override public func rightMouseDown(with event: NSEvent) {}
-
-    override public func rightMouseUp(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
-        if bounds.contains(pt) {
-            onDismissAll()
         }
     }
 }

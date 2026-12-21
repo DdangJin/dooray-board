@@ -26,6 +26,56 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.recId), [2])
     }
 
+    func testTickerSecondaryClickKeepsBotCardsAndCloseButtonClearsThem() throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        let now = h.clock.now()
+        let human = DoorayNotification(
+            recId: 1, title: "Example Room", subtitle: nil, body: "Human message",
+            priority: .group, deliveredDate: now, isTest: false, channelId: "101"
+        )
+        let bots = (202...217).map { room in
+            DoorayNotification(
+                recId: Int64(room), title: "Example Alerts \(room)", subtitle: nil,
+                body: "Status changed", sender: "Example Bot", priority: .bot,
+                deliveredDate: now, isTest: false, channelId: String(room)
+            )
+        }
+        h.coordinator.handleWatcherEvent(.notifications([human] + bots))
+        let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        let ticker = try XCTUnwrap(panel.botTickerViewForTesting)
+        panel.contentView?.layoutSubtreeIfNeeded()
+        let close = ticker.closeButtonForTesting
+        let bodyPoint = ticker.convert(NSPoint(x: 4, y: ticker.bounds.midY), to: nil)
+        let closePoint = close.convert(NSPoint(x: close.bounds.midX, y: close.bounds.midY), to: nil)
+
+        func click(at point: NSPoint, down: NSEvent.EventType, up: NSEvent.EventType) throws {
+            for type in [down, up] {
+                let event = try XCTUnwrap(NSEvent.mouseEvent(
+                    with: type, location: point, modifierFlags: [], timestamp: 0,
+                    windowNumber: panel.windowNumber, context: nil, eventNumber: 1,
+                    clickCount: 1, pressure: 1
+                ))
+                panel.sendEvent(event)
+            }
+        }
+
+        let originalIDs = Set(h.engine.snapshot.cards.map(\.id))
+        XCTAssertEqual(originalIDs.count, 17)
+        for point in [bodyPoint, closePoint] {
+            try click(at: point, down: .rightMouseDown, up: .rightMouseUp)
+            let snapshot = h.engine.snapshot
+            guard Set(snapshot.cards.map(\.id)) == originalIDs, snapshot.dismissedHistory.isEmpty else {
+                return XCTFail("Secondary click left \(snapshot.cards.count) of 17 visible cards and \(snapshot.dismissedHistory.count) in undo history")
+            }
+        }
+
+        try click(at: closePoint, down: .leftMouseDown, up: .leftMouseUp)
+        XCTAssertEqual(h.engine.snapshot.cards.map(\.channelId), ["101"])
+        XCTAssertFalse(h.engine.snapshot.dismissedHistory.isEmpty)
+    }
+
     func testDedicatedBoardAggregatesIncludeOverflowWithoutExpandingBotRepeats() throws {
         let h = makeHarness()
         defer { h.overlay.stop() }
