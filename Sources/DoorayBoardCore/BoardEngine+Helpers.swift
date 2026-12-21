@@ -287,6 +287,7 @@ extension BoardEngine {
         let identity = matchedID ?? recent?.id
         let settings = settingsStore.load()
         let now = clock.now()
+        let boardCountBeforeMerge = _snapshot.cards.count
         var matched = false
         var mergedForLog: DoorayNotification?
         var resolvedReadIDs: Set<UUID> = []
@@ -531,7 +532,7 @@ extension BoardEngine {
         if countChanged || boardChanged { effects.append(.notifyActiveCountChanged(visibleCountLocked)) }
 
         // Retry only after retiring all copies and updating the live banner's grouping.
-        if bannerNotifications.count < bannerCountBeforeMerge
+        if bannerNotifications.count < bannerCountBeforeMerge || _snapshot.cards.count < boardCountBeforeMerge
             || (bannerRoomChanged && _snapshot.snoozedCards.first.map { $0.wakeAt <= now } == true
                 && bannerGroupsLocked.count < maxVisibleBanners) {
             retryDueBannerSnoozesLocked(to: &effects)
@@ -1198,10 +1199,10 @@ extension BoardEngine {
         var wokeAny = false
         while let idx = _snapshot.snoozedCards.firstIndex(where: { matchesCardConversationLocked($0.card, item: item) }) {
             let entry = _snapshot.snoozedCards[idx]
-            guard restoreBannerGroupLocked(
-                entry.card, preferredID: nil, groupPriority: min(entry.card.highestPriority, item.priority),
+            guard restoreSnoozedBannerLocked(
+                entry.card, groupPriority: min(entry.card.highestPriority, item.priority),
                 userRequested: userRequested, preserving: protectedIDs, to: &effects
-            ) else { break }
+            ) != nil else { break }
             _snapshot.snoozedCards.remove(at: idx)
             wokeAny = true
             logMessagesLocked(entry.card.retainedMessages, category: "board", event: "snoozeWoke", reason: "newMessage")

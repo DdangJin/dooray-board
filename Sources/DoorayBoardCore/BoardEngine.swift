@@ -742,7 +742,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
 
         if wokeSnoozed {
             let nextWake = rescheduleSnoozeWakeLocked()
-            sortAndCapCardsLocked()
+            sortAndCapCardsLocked(effects: &effects)
             effects.append(.scheduleNextSnoozeWake(at: nextWake))
         }
         for (reqItem, chId) in enrichmentRequests {
@@ -772,6 +772,10 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         }
         if !presentationEffects.isEmpty || wokeSnoozed {
             if _snapshot.isBannerStackHidden {
+                effects.append(contentsOf: presentationEffects.filter {
+                    if case .cancelCardSummary = $0 { return true }
+                    return false
+                })
                 let reveal = replayAdmitted
                     || (origin == .delivery && !bypassFilter && presentationEffects.contains { effect in
                         guard case let .showBanner(item) = effect, !item.isTest else { return false }

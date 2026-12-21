@@ -209,8 +209,10 @@ extension BoardEngine {
                 sortAndCapCardsLocked(effects: &effects)
             }
             if retryRecoveries {
-                if removedBannerRows { retryDueBannerSnoozesLocked(to: &effects) }
-                if _snapshot.cards.count < boardCountBeforeRead { retryBoardRecoveriesLocked(to: &effects) }
+                let freedBoardSlot = _snapshot.cards.count < boardCountBeforeRead
+                // A pinned wake in banner mode needs space on both surfaces.
+                if removedBannerRows || freedBoardSlot { retryDueBannerSnoozesLocked(to: &effects) }
+                if freedBoardSlot { retryBoardRecoveriesLocked(to: &effects) }
             }
         }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
@@ -590,10 +592,11 @@ extension BoardEngine {
         for removedBanner in removedBanners {
             effects.append(.dismissBanner(removedBanner.id))
         }
-        if !removedBanners.isEmpty { retryDueBannerSnoozesLocked(to: &effects) }
+        let freedBoardSlot = _snapshot.cards.count < boardCountBeforeMute
+        if !removedBanners.isEmpty || freedBoardSlot { retryDueBannerSnoozesLocked(to: &effects) }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         effects.append(.renderBoard(_snapshot))
-        if _snapshot.cards.count < boardCountBeforeMute { retryBoardRecoveriesLocked(to: &effects) }
+        if freedBoardSlot { retryBoardRecoveriesLocked(to: &effects) }
         return effects
     }
 

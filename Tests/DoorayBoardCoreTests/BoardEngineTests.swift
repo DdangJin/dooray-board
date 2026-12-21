@@ -2068,6 +2068,127 @@ struct BoardEngineTests {
         #expect(h.scheduler.pendingCount == (action == "bulk" ? 1 : 0))
     }
 
+    @Test(arguments: BannerWake.allCases)
+    func pinnedBannerWakeProtectsFullBoard(wake: BannerWake) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let item = makeNotif(recId: 1, title: "Deferred", body: "Sender: @김개발 please review",
+                             deliveredDate: h.clock.now(), channelId: "1")
+        try #require(item.priority == .mention)
+        engine.show(item)
+        let original = try #require(engine.snapshot.cards.first)
+        engine.togglePin(cardId: original.id)
+        engine.snoozeCard(cardId: original.id, duration: 60)
+        let entry = try #require(engine.snapshot.snoozedCards.first)
+        let pins = try fillPinnedBoard(engine, now: h.clock.now())
+        engine.setDisplayMode(.banner)
+
+        switch wake {
+        case .selected: #expect(engine.wakeSnoozedCard(cardId: entry.id).isEmpty)
+        case .all: #expect(engine.wakeAllSnoozedCards().isEmpty)
+        case .due: h.scheduler.advance(by: 60)
+        }
+        #expect(Set(engine.snapshot.cards.map(\.id)) == pins)
+        #expect(engine.snapshot.snoozedCards.map(\.id) == [entry.id])
+        #expect(engine.snapshot.snoozedCards.map(\.wakeAt) == [entry.wakeAt])
+        #expect(engine.visibleCount == 0)
+
+        h.scheduler.advance(by: 120)
+        #expect(h.scheduler.pendingCount == 0)
+        #expect(engine.wakeDueSnoozedCards().isEmpty)
+        let opening = try #require(engine.snapshot.cards.first)
+        engine.markChannelRead(channelId: try #require(opening.channelId), knownTitles: [])
+        #expect(engine.visibleCount == 1)
+        #expect(engine.snapshot.snoozedCards.isEmpty)
+        engine.setDisplayMode(.dedicatedBoard)
+        #expect(Set(engine.snapshot.cards.map(\.id)) == pins.subtracting([opening.id]).union([original.id]))
+        #expect(engine.snapshot.cards.allSatisfy { $0.isPinned })
+        #expect(engine.snapshot.cards.first { $0.id == original.id }?.messages.map(\.id) == [item.id])
+        #expect(engine.snapshot.dismissedHistory.isEmpty)
+        #expect(h.scheduler.pendingCount == 0)
+    }
+
+    @Test(arguments: [false, true])
+    func incomingBannerWakeKeepsOriginalPin(fullBoard: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let older = makeNotif(recId: 1, title: "Deferred", body: "Sender: @김개발 please review",
+                              deliveredDate: h.clock.now(), channelId: "1")
+        engine.show(older)
+        let original = try #require(engine.snapshot.cards.first)
+        engine.togglePin(cardId: original.id)
+        engine.snoozeCard(cardId: original.id, duration: 60)
+        let entry = try #require(engine.snapshot.snoozedCards.first)
+        let pins = try fillPinnedBoard(engine, now: h.clock.now(), count: fullBoard ? 30 : 29)
+        engine.setDisplayMode(.banner)
+        h.clock.advance(by: 1)
+        let newer = makeNotif(recId: 2, title: older.title, body: "Sender: Follow-up",
+                              deliveredDate: h.clock.now(), channelId: older.channelId)
+        let effects = engine.show(newer)
+
+        var remainingPins = pins
+        if fullBoard {
+            #expect(presented(effects) == [newer.id])
+            #expect(engine.snapshot.snoozedCards.map(\.id) == [entry.id])
+            #expect(Set(engine.snapshot.cards.map(\.id)) == pins)
+            h.scheduler.advance(by: 60)
+            #expect(h.scheduler.pendingCount == 0)
+            let opening = try #require(engine.snapshot.cards.first)
+            remainingPins.remove(opening.id)
+            engine.markChannelRead(channelId: try #require(opening.channelId), knownTitles: [])
+        } else {
+            #expect(presented(effects) == [older.id, newer.id])
+        }
+
+        #expect(engine.visibleCount == 1)
+        #expect(engine.snapshot.snoozedCards.isEmpty)
+        engine.setDisplayMode(.dedicatedBoard)
+        #expect(Set(engine.snapshot.cards.map(\.id)) == remainingPins.union([original.id]))
+        #expect(engine.snapshot.cards.allSatisfy { $0.isPinned })
+        #expect(engine.snapshot.cards.first { $0.id == original.id }?.messages.map(\.id) == [newer.id, older.id])
+        #expect(engine.snapshot.dismissedHistory.isEmpty)
+        #expect(h.scheduler.pendingCount == 0)
+    }
+
+    @Test func resnoozingWokenPinnedBannerKeepsPinButDismissUndoDoesNotRepin() throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
+        let engine = h.engine
+        let item = makeNotif(recId: 1, title: "Deferred", body: "Sender: Earlier message",
+                             deliveredDate: h.clock.now(), channelId: "1")
+        engine.show(item)
+        let original = try #require(engine.snapshot.cards.first)
+        engine.togglePin(cardId: original.id)
+        engine.snoozeCard(cardId: original.id, duration: 60)
+        engine.setDisplayMode(.banner)
+        engine.wakeSnoozedCard(cardId: original.id)
+        try #require(engine.visibleCount == 1)
+
+        engine.snoozeCard(cardId: item.id, duration: 90)
+        #expect(engine.visibleCount == 0)
+        let pending = try #require(engine.snapshot.snoozedCards.first)
+        #expect(engine.snapshot.snoozedCards.count == 1)
+        #expect(pending.card.isPinned)
+        #expect(pending.card.id == original.id)
+        #expect(engine.snapshot.cards.isEmpty)
+        #expect(engine.snapshot.dismissedHistory.isEmpty)
+
+        engine.setDisplayMode(.dedicatedBoard)
+        h.scheduler.advance(by: 90)
+        let woken = try #require(engine.snapshot.cards.first)
+        #expect(woken.id == original.id)
+        #expect(woken.isPinned)
+        #expect(woken.messages.map(\.id) == [item.id])
+        #expect(engine.snapshot.snoozedCards.isEmpty)
+        #expect(h.scheduler.pendingCount == 0)
+
+        engine.dismissCard(cardId: woken.id)
+        #expect(engine.restoreLastDismissed().restoredTitle == item.title)
+        #expect(engine.snapshot.cards.map(\.id) == [woken.id])
+        #expect(engine.snapshot.cards.flatMap(\.messages).map(\.id) == [item.id])
+        #expect(engine.snapshot.cards.first?.isPinned == false)
+        #expect(engine.snapshot.dismissedHistory.isEmpty)
+    }
+
     @Test func undoMergesIntoPinnedConversationEvenAtCapacity() throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard))
         let engine = h.engine

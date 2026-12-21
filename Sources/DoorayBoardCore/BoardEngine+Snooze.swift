@@ -3,13 +3,12 @@ import Foundation
 // MARK: - Snooze & Wake
 
 extension BoardEngine {
-    @discardableResult
-    func restoreBannerGroupLocked(
-        _ card: ChannelCard, preferredID: UUID?, groupPriority: PriorityTier? = nil,
-        userRequested: Bool = false, preserving protectedIDs: Set<UUID> = [],
-        to effects: inout [BoardEffect]
-    ) -> Bool {
-        guard !_snapshot.isScreenLocked else { return false }
+    func restoreSnoozedBannerLocked(
+        _ card: ChannelCard, preferredID: UUID? = nil, groupPriority: PriorityTier? = nil,
+        userRequested: Bool = false, mirrorUnpinned: Bool = false,
+        preserving protectedIDs: Set<UUID> = [], to effects: inout [BoardEffect]
+    ) -> UUID? {
+        guard !_snapshot.isScreenLocked else { return nil }
         let priority = groupPriority ?? card.highestPriority
         let preserved = protectedIDs.union(card.retainedMessages.lazy.map(\.id))
         let previousBanners = bannerNotifications
@@ -18,7 +17,7 @@ extension BoardEngine {
         let effectStart = effects.count
         var committed = false
         defer {
-            // Title-only messages can join a different live group than their known-ID siblings.
+            // A group can span multiple live banner groups, and a pin also needs board admission.
             if !committed {
                 bannerNotifications = previousBanners
                 bannerAdmissionOrder = previousOrder
@@ -28,16 +27,25 @@ extension BoardEngine {
         }
         for message in card.retainedMessages.reversed() where message.id != preferredID {
             guard let banner = upsertBannerLocked(message, groupPriority: priority, userRequested: userRequested,
-                                                  preserving: preserved, to: &effects) else { return false }
+                                                  preserving: preserved, to: &effects) else { return nil }
             appendBannerPresentationLocked(banner, to: &effects)
         }
         if let preferredID, let message = card.retainedMessages.first(where: { $0.id == preferredID }) {
             guard let banner = upsertBannerLocked(message, groupPriority: priority, userRequested: userRequested,
-                                                  preserving: preserved, to: &effects) else { return false }
+                                                  preserving: preserved, to: &effects) else { return nil }
             appendBannerPresentationLocked(banner, to: &effects)
         }
+        let targetID: UUID
+        if card.isPinned {
+            guard let admitted = admitBoardRecoveryLocked(card, to: &effects) else { return nil }
+            targetID = admitted
+        } else if mirrorUnpinned {
+            targetID = mergeRestoredOrWokenCardLocked(card, to: &effects)
+        } else {
+            targetID = card.id
+        }
         committed = true
-        return true
+        return targetID
     }
 
     @discardableResult
@@ -56,10 +64,19 @@ extension BoardEngine {
             let group = removeBannerGroupLocked(containing: cardId)
             logMessagesLocked(group, category: "toast", event: "snoozed", reason: "user")
             var effects: [BoardEffect] = []
-            removeBoardCopiesLocked(group, to: &effects)
             let isVIP = settingsStore.load().isVIPChannel(title: banner.title, thread: banner.thread)
             // Card messages are newest-first; the snoozed card keeps every message coalesced into the banner.
             var card = ChannelCard(channelId: banner.channelId, title: banner.title, messages: group.reversed(), isPinned: false, isVIP: isVIP)
+            if let index = findCardIndexLocked(banner), _snapshot.cards[index].isPinned,
+               _snapshot.cards[index].retainedMessages.contains(where: { row in
+                   group.contains { row.hasSameLocalDelivery(as: $0) || row.sharesFoldedDelivery(with: $0) }
+               }) {
+                // Re-snoozing a banner restored from the board moves its pin back to the snooze.
+                var pinned = removeCardForSnoozeLocked(at: index, to: &effects)
+                mergeCardData(into: &pinned, from: card, updateTitleFromLatest: true)
+                card = pinned
+            }
+            removeBoardCopiesLocked(group, to: &effects)
             mergeIntoSnoozedCardsLocked(&card, wakeAt: wakeAt)
             effects.append(.dismissBanner(banner.id))
             effects.append(contentsOf: group.map(\.id).filter { $0 != banner.id }.map { .dismissBanner($0) })
@@ -70,12 +87,9 @@ extension BoardEngine {
         }
 
         guard let idx = _snapshot.cards.firstIndex(where: { $0.id == cardId }) else { return [] }
-        var card = _snapshot.cards.remove(at: idx)
-        logMessagesLocked(card.retainedMessages, category: "board", event: "snoozed", reason: "user")
         var effects: [BoardEffect] = []
-        cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
-        card.isSummarizing = false
-        autoExpireGraceByCardId.removeValue(forKey: cardId)
+        var card = removeCardForSnoozeLocked(at: idx, to: &effects)
+        logMessagesLocked(card.retainedMessages, category: "board", event: "snoozed", reason: "user")
         mergeIntoSnoozedCardsLocked(&card, wakeAt: wakeAt)
 
         let nextWake = rescheduleSnoozeWakeLocked()
@@ -88,6 +102,14 @@ extension BoardEngine {
         ])
         retryBoardRecoveriesLocked(to: &effects)
         return effects
+    }
+
+    private func removeCardForSnoozeLocked(at index: Int, to effects: inout [BoardEffect]) -> ChannelCard {
+        var card = _snapshot.cards.remove(at: index)
+        cancelInFlightSummaryIfNeededLocked(for: card, to: &effects)
+        card.isSummarizing = false
+        autoExpireGraceByCardId.removeValue(forKey: card.id)
+        return card
     }
 
     private func mergeIntoSnoozedCardsLocked(_ card: inout ChannelCard, wakeAt: Date) {
@@ -212,9 +234,8 @@ extension BoardEngine {
         to effects: inout [BoardEffect]
     ) -> UUID? {
         if mode == .banner {
-            guard restoreBannerGroupLocked(card, preferredID: preferredID, userRequested: userRequested,
-                                           preserving: recovered, to: &effects) else { return nil }
-            return mergeRestoredOrWokenCardLocked(card, to: &effects)
+            return restoreSnoozedBannerLocked(card, preferredID: preferredID, userRequested: userRequested,
+                                              mirrorUnpinned: true, preserving: recovered, to: &effects)
         }
         return admitBoardRecoveryLocked(card, preserving: recovered, to: &effects)
     }
