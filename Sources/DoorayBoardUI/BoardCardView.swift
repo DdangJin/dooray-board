@@ -2038,6 +2038,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     private func applySwipeVisualOffset(_ offset: CGFloat, animated: Bool = false) {
         swipeVisualGeneration &+= 1
         let generation = swipeVisualGeneration
+        swipeUnderlayView?.layer?.removeAnimation(forKey: "swipeHintFade")
         let reduceMotion = MotionPolicy.shouldReduceMotion(input: motionInputProvider())
         let targetView = cardForegroundView ?? mainStackView
         if offset == 0 {
@@ -2064,17 +2065,20 @@ public final class BoardCardView: AccessibleCardContainerView {
                     targetView.layer?.add(spring, forKey: "swipeSnap")
                 }
 
-                NSAnimationContext.runAnimationGroup({ ctx in
-                    ctx.duration = 0.18
-                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                    swipeDismissLabel?.animator().alphaValue = 0
-                    swipeSnoozeLabel?.animator().alphaValue = 0
-                }, completionHandler: { [weak self] in
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 1.0
+                fade.toValue = 0.0
+                fade.duration = 0.18
+                fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                CATransaction.begin()
+                CATransaction.setCompletionBlock { [weak self] in
                     MainActor.assumeIsolated {
                         guard let self, self.swipeVisualGeneration == generation else { return }
                         self.swipeUnderlayView?.isHidden = true
                     }
-                })
+                }
+                swipeUnderlayView?.layer?.add(fade, forKey: "swipeHintFade")
+                CATransaction.commit()
             } else {
                 targetView?.layer?.removeAnimation(forKey: "swipeSnap")
                 targetView?.layer?.setAffineTransform(.identity)
