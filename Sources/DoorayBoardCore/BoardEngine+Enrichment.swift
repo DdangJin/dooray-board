@@ -32,45 +32,54 @@ extension BoardEngine {
     }
 
     @discardableResult
-    public func backfillChannelId(title: String, channelId: String) -> (backfilled: [DoorayNotification], effects: [BoardEffect]) {
+    public func backfillChannelId(title: String, channelId: String, tenantHost: String? = nil)
+        -> (backfilled: [DoorayNotification], effects: [BoardEffect])
+    {
         lock.lock()
         defer { lock.unlock() }
 
-        guard !channelId.isEmpty else { return ([], []) }
+        guard !channelId.isEmpty, tenantHost == nil || tenantHost == deepLinkResolver?.apiHost?.lowercased() else {
+            return ([], [])
+        }
 
-        return reconcileChannelsLocked(mapping: (title, channelId))
+        return reconcileChannelsLocked(mapping: (title, channelId), tenantHost: tenantHost)
     }
 
     @discardableResult
-    public func confirmThreads(_ threads: [ThreadIdentity]) -> [BoardEffect] {
+    public func confirmThreads(_ threads: [ThreadIdentity], tenantHost: String? = nil) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
         var changed = false
-        for thread in threads where !thread.channelId.isEmpty && confirmedThreads[thread.channelId] != thread {
+        for thread in threads where !thread.channelId.isEmpty {
+            let key = TenantChannelKey(tenantHost: tenantHost, channelId: thread.channelId)
+            guard confirmedThreads[key] != thread else { continue }
             changed = true
-            confirmedThreads[thread.channelId] = thread
-            confirmedThreadOrder.removeAll { $0 == thread.channelId }
-            confirmedThreadOrder.append(thread.channelId)
+            confirmedThreads[key] = thread
+            confirmedThreadOrder.removeAll { $0 == key }
+            confirmedThreadOrder.append(key)
             if confirmedThreadOrder.count > 500 {
                 confirmedThreads.removeValue(forKey: confirmedThreadOrder.removeFirst())
             }
         }
-        return changed ? reconcileChannelsLocked(mapping: nil).effects : []
+        return changed ? reconcileChannelsLocked(mapping: nil, tenantHost: tenantHost).effects : []
     }
 
-    private func reconcileChannelsLocked(mapping: (title: String, id: String)?) -> (backfilled: [DoorayNotification], effects: [BoardEffect]) {
+    private func reconcileChannelsLocked(mapping: (title: String, id: String)?, tenantHost: String?)
+        -> (backfilled: [DoorayNotification], effects: [BoardEffect])
+    {
         let settings = settingsStore.load()
         let now = clock.now()
         var backfilled: [DoorayNotification] = []
         var effects: [BoardEffect] = []
         var changed = false
         var changedBanners = Set<UUID>()
+        let canUseCurrentMapping = tenantHost == nil || tenantHost == deepLinkResolver?.apiHost?.lowercased()
         func muted(_ message: DoorayNotification) -> Bool {
             !message.isTest && settings.isChannelMuted(message, at: now)
         }
         func update(_ message: inout DoorayNotification, enrich: Bool = false, observeEnvelope: Bool = false) -> Bool {
-            guard !message.isTest else { return false }
-            let titleMapping = message.channelId == nil || message.channelIdInferredFromTitle
+            guard !message.isTest, message.tenantHost == tenantHost else { return false }
+            let titleMapping = canUseCurrentMapping && (message.channelId == nil || message.channelIdInferredFromTitle)
                 ? channelMappingForTitleLocked(message.title, settings: settings) : nil
             if message.channelIdInferredFromTitle, let channelId = message.channelId,
                let titleMapping, titleMapping != .unique(channelId) {
@@ -96,7 +105,8 @@ extension BoardEngine {
                 changed = true
                 return true
             }
-            if let thread = confirmedThreads[id], thread != message.thread {
+            if let thread = confirmedThreads[TenantChannelKey(tenantHost: tenantHost, channelId: id)],
+               thread != message.thread {
                 if let issue = message.confirmThread(thread), observeEnvelope {
                     envelopeAnomalies.record(issue, source: "os", logger: logger)
                 }

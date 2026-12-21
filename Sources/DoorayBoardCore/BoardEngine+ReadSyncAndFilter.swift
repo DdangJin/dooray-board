@@ -31,7 +31,7 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
 
-        let key = ThreadReadKey(tenantHost: tenantHost, channelId: channelId)
+        let key = TenantChannelKey(tenantHost: tenantHost, channelId: channelId)
         let advancesRead = seq > threadReadThrough[key, default: 0]
         if advancesRead {
             threadReadThrough[key] = seq
@@ -212,27 +212,29 @@ extension BoardEngine {
 
         let title = item.title
         let id = item.verifiedMuteChannelId
-        var firstId = id
-        func isDistinct(_ candidate: String) -> Bool {
-            if let firstId { return firstId != candidate }
-            firstId = candidate
+        var firstKey = id.map { TenantChannelKey(tenantHost: item.tenantHost, channelId: $0) }
+        func isDistinct(_ candidate: String, tenantHost: String?) -> Bool {
+            let candidateKey = TenantChannelKey(tenantHost: tenantHost, channelId: candidate)
+            if let firstKey { return firstKey != candidateKey }
+            firstKey = candidateKey
             return false
         }
-        func competingRoom(_ otherTitle: String, _ otherId: String, _ thread: ThreadIdentity?) -> Bool {
-            if ChannelTitleMatcher.matchesTitleSettingKey(title, title: otherTitle, thread: thread), isDistinct(otherId) {
+        func competingRoom(_ otherTitle: String, _ otherId: String, _ tenantHost: String?, _ thread: ThreadIdentity?) -> Bool {
+            if ChannelTitleMatcher.matchesTitleSettingKey(title, title: otherTitle, thread: thread),
+               isDistinct(otherId, tenantHost: tenantHost) {
                 return true
             }
             guard !item.isThread, let thread, let parentId = thread.parentChannelId,
                   DeepLinkValidator.isStrictAsciiDigits(parentId),
                   ChannelTitleMatcher.completeTitlesMatch(title, thread.parentRoom) else { return false }
-            return isDistinct(parentId)
+            return isDistinct(parentId, tenantHost: tenantHost)
         }
         func competingDelivery(_ other: DoorayNotification) -> Bool {
             guard other.id != item.id, let otherId = other.verifiedMuteChannelId else { return false }
-            return competingRoom(other.title, otherId, other.thread)
+            return competingRoom(other.title, otherId, other.tenantHost, other.thread)
         }
         let settings = settingsStore.load()
-        let ambiguous = readSyncWatcher?.isTitleMappingAmbiguous(title) == true
+        let ambiguous = (canUseCurrentTitleMapping(for: item) && readSyncWatcher?.isTitleMappingAmbiguous(title) == true)
             || (readSyncWatcher?.ownsTitleMappingCache != true
                 && settings.cachedAmbiguousTitles.contains { ChannelTitleMatcher.completeTitlesMatch(title, $0) })
             || _snapshot.recentNotifications.contains(where: competingDelivery)
@@ -243,11 +245,13 @@ extension BoardEngine {
             || _snapshot.dismissedHistory.contains { $0.retainedMessages.contains(where: competingDelivery) }
             || mutedTitleAliases.contains {
                 guard let otherId = $0.channelId else { return false }
-                return competingRoom($0.title, otherId, $0.thread)
+                return competingRoom($0.title, otherId, $0.tenantHost, $0.thread)
             }
         if !ambiguous { return .title(title) }
-        // An inferred or missing ID cannot choose between verified same-name rooms.
-        return id.map(RoomMuteTarget.conversation)
+        // An ambiguous title requires verified room identity. A tenant-scoped source also requires its opaque scope.
+        guard let id, item.tenantDiscriminator != nil
+                || (item.tenantHost == nil && readSyncWatcher?.ownsTitleMappingCache != true) else { return nil }
+        return .conversation(RoomMuteTarget.conversationKey(id, tenantDiscriminator: item.tenantDiscriminator))
     }
 
     package var settingsThreadParents: [String: String] {
@@ -275,7 +279,12 @@ extension BoardEngine {
         defer { lock.unlock() }
         var result: [String: String] = [:]
         for alias in mutedTitleAliases {
-            if let id = alias.channelId { result[id] = alias.title }
+            if let id = alias.channelId {
+                result[id] = alias.title
+                if let discriminator = alias.tenantDiscriminator {
+                    result[RoomMuteTarget.conversationKey(id, tenantDiscriminator: discriminator)] = alias.title
+                }
+            }
         }
         return result
     }
@@ -461,9 +470,10 @@ extension BoardEngine {
         guard let item, !item.isTest else { return }
         let channelId = item.verifiedMuteChannelId
         mutedTitleAliases.removeAll {
-            $0.title == title && $0.channelId == channelId && $0.thread?.channelId == item.thread?.channelId
+            $0.title == title && $0.channelId == channelId && $0.tenantHost == item.tenantHost
+                && $0.thread?.channelId == item.thread?.channelId
         }
-        mutedTitleAliases.append((title, channelId, item.thread))
+        mutedTitleAliases.append((title, channelId, item.tenantHost, item.tenantDiscriminator, item.thread))
         if mutedTitleAliases.count > 100 {
             mutedTitleAliases.removeFirst()
         }

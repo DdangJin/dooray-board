@@ -79,6 +79,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private let apiHostProvider: (@Sendable () -> String?)?
     private let sessionObserver: (any AuthenticatedSessionObserving)?
     private var tenantHost: String?
+    private var tenantDiscriminator: String?
     private var sessionGeneration: UInt64?
     private var socketGeneration: UInt64 = 0
     private var socketStarted = false
@@ -116,7 +117,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private var _onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
     private var _onThreadRead: (@Sendable (String, Int64, Set<String>, Date, String?) -> Void)?
     private var _onThreadReadThrough: (@Sendable (String, Int64, String?) -> Void)?
-    private var _onThreadsConfirmed: (@Sendable ([ThreadIdentity]) -> Void)?
+    private var _onThreadsConfirmed: (@Sendable ([ThreadIdentity], String?) -> Void)?
     private var _onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)?
     private var generation: UInt64 = 0
     private var _recentNotifications: [DoorayNotification] = []
@@ -182,7 +183,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         set { stateLock.withLock { _onThreadReadThrough = newValue } }
     }
 
-    public var onThreadsConfirmed: (@Sendable ([ThreadIdentity]) -> Void)? {
+    public var onThreadsConfirmed: (@Sendable ([ThreadIdentity], String?) -> Void)? {
         get { stateLock.withLock { _onThreadsConfirmed } }
         set { stateLock.withLock { _onThreadsConfirmed = newValue } }
     }
@@ -256,6 +257,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             self.isRunning = true
             self.watcherStartedAt = self.clock.now()
             self.tenantHost = self.apiHostProvider?()?.lowercased()
+            self.tenantDiscriminator = self.tenantHost.map(DoorayDeepLinkResolver.tenantDiscriminator(for:))
             self.sessionGeneration = self.sessionObserver?.authenticatedSessionGeneration
             self.updateSocketLocked()
             self.scheduleSafetyTimerLocked()
@@ -370,6 +372,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         stopSocketLocked()
         changeViewerLocked(to: nil, retaining: hostChanged ? [] : accountReconciliationCandidates)
         if hostChanged {
+            tenantDiscriminator = host.map(DoorayDeepLinkResolver.tenantDiscriminator(for:))
             watcherStartedAt = clock.now()
             feedBaselined = false
         }
@@ -1397,6 +1400,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             notification.priority = .mention
         }
         notification.tenantHost = tenantHost
+        notification.tenantDiscriminator = tenantDiscriminator
         notification.isCaptionedPhoto = entry.isImageFile && body == entry.text
         return notification
     }
@@ -1475,7 +1479,10 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             }
             return _onThreadsConfirmed
         }
-        if let handler { dispatchCallback { handler(threads) } }
+        if let handler {
+            let host = tenantHost
+            dispatchCallback { handler(threads, host) }
+        }
     }
 
 }

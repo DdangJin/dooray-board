@@ -97,7 +97,7 @@ public struct ChannelTransitionRecord: Equatable, Sendable {
 }
 
 public enum ReadSyncEvent: Equatable, Sendable {
-    case channelMappingDiscovered(title: String, channelId: String)
+    case channelMappingDiscovered(title: String, channelId: String, tenantHost: String? = nil)
     case channelRead(channelId: String, knownTitles: Set<String>, observedAt: Date, tenantHost: String? = nil)
     case allRead
     case allReadBefore(Date, tenantHost: String? = nil)
@@ -109,7 +109,7 @@ public enum ReadSyncEvent: Equatable, Sendable {
 public protocol ThreadReplyWatcherPort: AnyObject {
     var recentNotifications: [DoorayNotification] { get }
     var onNotifications: (@Sendable ([DoorayNotification]) -> Void)? { get set }
-    var onThreadsConfirmed: (@Sendable ([ThreadIdentity]) -> Void)? { get set }
+    var onThreadsConfirmed: (@Sendable (_ threads: [ThreadIdentity], _ tenantHost: String?) -> Void)? { get set }
     var onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)? { get set }
     var onThreadRead: (@Sendable (_ channelId: String, _ seq: Int64, _ knownTitles: Set<String>, _ unsequencedCutoff: Date, _ tenantHost: String?) -> Void)? { get set }
     var onThreadReadThrough: (@Sendable (_ channelId: String, _ seq: Int64, _ tenantHost: String?) -> Void)? { get set }

@@ -196,9 +196,9 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             hiddenChannelTitles: hiddenChannelTitles,
             mutedUntilByTitle: loadTemporaryMutes(.mutedUntilByTitle),
             hiddenChannelIds: Set((defaults.stringArray(forKey: SettingsKey.mutedChannelIds.rawValue) ?? [])
-                .filter { DeepLinkValidator.isStrictAsciiDigits($0) }),
+                .filter(RoomMuteTarget.isValidConversationKey)),
             mutedUntilByChannelId: loadTemporaryMutes(.mutedUntilByChannelId)
-                .filter { DeepLinkValidator.isStrictAsciiDigits($0.key) },
+                .filter { RoomMuteTarget.isValidConversationKey($0.key) },
             cachedTitleToChannelId: cachedTitleToChannelId,
             cachedAmbiguousTitles: cachedAmbiguousTitles,
             doorayMemberId: doorayMemberId,
@@ -272,11 +272,11 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             defaults.set(encoded, forKey: SettingsKey.mutedUntilByTitle.rawValue)
         }
         if previous == nil || previous?.hiddenChannelIds != snapshot.hiddenChannelIds {
-            defaults.set(snapshot.hiddenChannelIds.filter { DeepLinkValidator.isStrictAsciiDigits($0) }.sorted(),
+            defaults.set(snapshot.hiddenChannelIds.filter(RoomMuteTarget.isValidConversationKey).sorted(),
                          forKey: SettingsKey.mutedChannelIds.rawValue)
         }
         if previous == nil || previous?.mutedUntilByChannelId != snapshot.mutedUntilByChannelId {
-            let encoded = snapshot.mutedUntilByChannelId.filter { DeepLinkValidator.isStrictAsciiDigits($0.key) }
+            let encoded = snapshot.mutedUntilByChannelId.filter { RoomMuteTarget.isValidConversationKey($0.key) }
                 .mapValues { $0.timeIntervalSince1970 }
             defaults.set(encoded, forKey: SettingsKey.mutedUntilByChannelId.rawValue)
         }

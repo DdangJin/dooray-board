@@ -191,14 +191,33 @@ public struct ThreadIdentity: Equatable, Sendable {
 
 public enum RoomMuteTarget: Hashable, Sendable {
     case title(String)
+    // Unqualified numeric keys are retained for existing rules without a recorded tenant.
     case conversation(String)
+
+    static func conversationKey(_ id: String, tenantDiscriminator: String?) -> String {
+        tenantDiscriminator.map { "\($0)/\(id)" } ?? id
+    }
+
+    package static func isValidConversationKey(_ key: String) -> Bool {
+        guard let separator = key.firstIndex(of: "/") else {
+            return DeepLinkValidator.isStrictAsciiDigits(key)
+        }
+        let discriminator = key[..<separator].utf8
+        return discriminator.count == 64
+            && discriminator.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+            && DeepLinkValidator.isStrictAsciiDigits(String(key[key.index(after: separator)...]))
+    }
 
     func matches(_ item: DoorayNotification) -> Bool {
         switch self {
         case .title(let title):
             return ChannelTitleMatcher.matchesRoomOrParent(candidateTitle: item.title, targetTitle: title, thread: item.thread)
-        case .conversation(let id):
-            return item.verifiedMuteChannelId == id || item.verifiedMuteParentId == id
+        case .conversation(let key):
+            func matchesID(_ id: String?) -> Bool {
+                guard let id else { return false }
+                return key == id || key == Self.conversationKey(id, tenantDiscriminator: item.tenantDiscriminator)
+            }
+            return matchesID(item.verifiedMuteChannelId) || matchesID(item.verifiedMuteParentId)
         }
     }
 }
@@ -261,6 +280,8 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public var channelSeq: Int64?
     // The host at ingestion, never looked up again when a read or replay is applied.
     package var tenantHost: String?
+    // Stable adapter-provided scope for durable preferences; never displayed.
+    package var tenantDiscriminator: String?
 
     package var isCaptionedPhoto = false
     package var hasMediaPlaceholder: Bool { !isCaptionedPhoto && MediaKind(body: cleanBody) != nil }
@@ -512,7 +533,7 @@ extension DoorayNotification {
     fileprivate func isSameConversation(
         as other: DoorayNotification, otherChannelId: String? = nil, otherTitle: String? = nil
     ) -> Bool {
-        guard isTest == other.isTest else { return false }
+        guard isTest == other.isTest, tenantHost == other.tenantHost else { return false }
         if let channelId = conversationChannelId, let otherId = other.conversationChannelId ?? otherChannelId {
             return channelId == otherId
         }

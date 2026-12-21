@@ -421,7 +421,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         var onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
         var onThreadRead: (@Sendable (String, Int64, Set<String>, Date, String?) -> Void)?
         var onThreadReadThrough: (@Sendable (String, Int64, String?) -> Void)?
-        var onThreadsConfirmed: (@Sendable ([ThreadIdentity]) -> Void)?
+        var onThreadsConfirmed: (@Sendable ([ThreadIdentity], String?) -> Void)?
         var onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)?
         var transitions: [ChannelTransitionRecord] = []
         var unreadIncreaseCalls = 0
@@ -1056,6 +1056,63 @@ final class AppSessionCoordinatorTests: XCTestCase {
                 }
             }
         }
+    }
+
+    func testScopedRoomMutesShowRoomLabelsAndUnmuteOnlyTheSelectedScope() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .banner, toastDuration: 0, enableOnDeviceSummary: false
+        ))
+        defer { h.overlay.stop() }
+        h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+
+        func item(_ record: Int64, host: String, scope: String) -> DoorayNotification {
+            var result = DoorayNotification(
+                recId: record, title: "Shared Room", subtitle: nil, body: "Message \(record)",
+                deliveredDate: h.clock.now().addingTimeInterval(Double(record)),
+                isTest: false, channelId: "901"
+            )
+            result.tenantHost = host
+            result.tenantDiscriminator = scope
+            return result
+        }
+        let alphaScope = String(repeating: "a", count: 64)
+        let betaScope = String(repeating: "b", count: 64)
+        let alpha = item(1, host: "alpha.example", scope: alphaScope)
+        let beta = item(2, host: "beta.example", scope: betaScope)
+        h.coordinator.handleWatcherEvent(.notifications([alpha, beta]))
+        for delivery in [alpha, beta] {
+            let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.id == delivery.id })
+            let menu = panel.contextMenuForTesting()
+            let index = try XCTUnwrap(menu.items.firstIndex { $0.title == "이 대화방만 숨기기" })
+            menu.performActionForItem(at: index)
+        }
+        XCTAssertEqual(h.settings.load().hiddenChannelIds, ["\(alphaScope)/901", "\(betaScope)/901"])
+
+        let controller = SettingsWindowController(
+            state: h.coordinator.buildQuickControlState(displays: []),
+            callbacks: h.coordinator.buildSettingsWindowCallbacks()
+        )
+        defer { controller.close() }
+        controller.selectTabForTesting(index: 2)
+        let page = try XCTUnwrap(controller.tabViewForTesting.selectedTabViewItem?.view)
+        func rows(_ view: NSView) -> [(String, NSButton)] {
+            var result: [(String, NSButton)] = []
+            if let row = view as? NSStackView,
+               let title = row.arrangedSubviews.first as? NSTextField,
+               let button = row.arrangedSubviews.last as? NSButton, button.title == "해제" {
+                result.append((title.stringValue, button))
+            }
+            return result + view.subviews.flatMap(rows)
+        }
+        let roomRows = rows(page)
+        XCTAssertEqual(Set(roomRows.map(\.0)), ["Shared Room (개별 대화방 1)", "Shared Room (개별 대화방 2)"])
+        try XCTUnwrap(roomRows.first { $0.0 == "Shared Room (개별 대화방 1)" }?.1).performClick(nil)
+        XCTAssertEqual(h.settings.load().hiddenChannelIds, ["\(betaScope)/901"])
+
+        let newAlpha = item(3, host: "alpha.example", scope: alphaScope)
+        let newBeta = item(4, host: "beta.example", scope: betaScope)
+        h.coordinator.handleWatcherEvent(.notifications([newAlpha, newBeta]))
+        XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.id), [newAlpha.id])
     }
 
     func testSettingsSeparatesSameTitleTemporaryMutesAndKeepsExplicitNameRules() throws {
@@ -3391,7 +3448,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let drain = expectation(description: "thread confirmation, reads, and replies arrive on main in order")
         // Offscreen AppKit animations can occupy the global worker pool across test cases.
         Thread.detachNewThread {
-            watcher.onThreadsConfirmed?([thread])
+            watcher.onThreadsConfirmed?([thread], tenantHost)
             watcher.onNotifications?([reply5])
             watcher.onThreadReadThrough?(thread.channelId, 5, tenantHost)
             watcher.onNotifications?([reply6])

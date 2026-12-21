@@ -278,7 +278,9 @@ struct DoorayThreadReplyWatcherTests {
         #expect(emitted.elements.isEmpty)
 
         let confirmations = LockedArray<ThreadIdentity>()
-        watcher.onThreadsConfirmed = { for thread in $0 { confirmations.append(thread) } }
+        watcher.onThreadsConfirmed = { threads, _ in
+            for thread in threads { confirmations.append(thread) }
+        }
         logsFetcher.setThreadSnapshot(threadWatcherSnapshot(
             threadId, seq: 2, readSeq: 2, at: t0, parent: "Monitor Alerts | KR", topic: "메모리 읽기 에러 발생"
         ))

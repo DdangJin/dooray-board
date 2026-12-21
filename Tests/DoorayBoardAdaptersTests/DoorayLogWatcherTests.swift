@@ -35,7 +35,7 @@ struct DoorayLogWatcherTests {
 
             let discovered = LockedArray<(String, String)>()
             watcher.onEvent = { event in
-                if case .channelMappingDiscovered(let title, let chId) = event {
+                if case .channelMappingDiscovered(let title, let chId, _) = event {
                     discovered.append((title, chId))
                 }
             }
@@ -106,7 +106,7 @@ struct DoorayLogWatcherTests {
             let title = "Release Room"
             let discovered = LockedArray<String>()
             watcher.onEvent = { event in
-                if case .channelMappingDiscovered(let title, let channelId) = event {
+                if case .channelMappingDiscovered(let title, let channelId, _) = event {
                     discovered.append(channelId)
                     _ = engine.backfillChannelId(title: title, channelId: channelId)
                 }
@@ -163,15 +163,16 @@ struct DoorayLogWatcherTests {
                 deepLinkResolver: resolver, readSyncWatcher: watcher
             )
             watcher.onEvent = { event in
-                if case .channelMappingDiscovered(let title, let id) = event {
-                    _ = engine.backfillChannelId(title: title, channelId: id)
+                if case .channelMappingDiscovered(let title, let id, let tenantHost) = event {
+                    _ = engine.backfillChannelId(title: title, channelId: id, tenantHost: tenantHost)
                 }
             }
             func deliver(_ id: Int64) -> DoorayNotification {
-                let item = NotificationClassifier.makeNotification(
+                var item = NotificationClassifier.makeNotification(
                     recId: id, title: title, subtitle: nil, body: "Alex: Message \(id)",
                     deliveredDate: clock.now(), isTest: false, channelId: nil, rule: settings.load().mentionRule
                 )
+                item.tenantHost = resolver.apiHost
                 _ = engine.show(item)
                 return item
             }
@@ -1045,7 +1046,7 @@ struct DoorayLogWatcherTests {
             )
             let discoveries = LockedArray<String>()
             watcher.onEvent = { event in
-                if case .channelMappingDiscovered(_, let id) = event { discoveries.append(id) }
+                if case .channelMappingDiscovered(_, let id, _) = event { discoveries.append(id) }
             }
             watcher.seedForTesting()
             try #require(watcher.lookupChannelId(forTitle: "Old room") == "55501")

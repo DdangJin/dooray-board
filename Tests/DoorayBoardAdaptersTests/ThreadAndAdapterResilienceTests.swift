@@ -75,8 +75,8 @@ struct ThreadAndAdapterResilienceTests {
             scheduler: h.scheduler
         )
         let events = LockedArray<String>()
-        h.watcher.onThreadsConfirmed = { threads in
-            engine.confirmThreads(threads)
+        h.watcher.onThreadsConfirmed = { threads, tenantHost in
+            engine.confirmThreads(threads, tenantHost: tenantHost)
             if threads.contains(where: { $0.channelId == "9101" && $0.parentRoom == "개발팀" && $0.topic == "운영" }) {
                 events.append("confirmed")
             }
@@ -565,7 +565,7 @@ struct ThreadAndAdapterResilienceTests {
         let matchedIDs = LockedArray<UUID>()
         let correctedRequests = LockedArray<DoorayNotification>()
         let roomB = "9101"
-        h.watcher.onThreadsConfirmed = { _ = board.confirmThreads($0) }
+        h.watcher.onThreadsConfirmed = { _ = board.confirmThreads($0, tenantHost: $1) }
         h.watcher.onDeliveryMatched = { reply, id in
             for case let .requestAttachmentEnrichment(item, channel) in board.correlateReply(reply, with: id)
                 where channel == roomB {
@@ -929,7 +929,7 @@ struct ThreadAndAdapterResilienceTests {
         let h = WatcherHarness(stream: stream)
         defer { h.watcher.stop() }
         let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(), scheduler: h.scheduler)
-        h.watcher.onThreadsConfirmed = { _ = board.confirmThreads($0) }
+        h.watcher.onThreadsConfirmed = { _ = board.confirmThreads($0, tenantHost: $1) }
         h.watcher.onNotifications = { _ = board.showBatch($0, bypassFilter: false) }
         h.watcher.onThreadReadThrough = { id, seq, host in _ = board.markThreadRead(channelId: id, through: seq, tenantHost: host) }
         h.watcher.onThreadRead = { id, seq, titles, cutoff, host in
@@ -991,7 +991,7 @@ struct ThreadAndAdapterResilienceTests {
         let h = WatcherHarness()
         defer { h.watcher.stop() }
         let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(), scheduler: h.scheduler)
-        h.watcher.onThreadsConfirmed = { _ = board.confirmThreads($0) }
+        h.watcher.onThreadsConfirmed = { _ = board.confirmThreads($0, tenantHost: $1) }
         h.watcher.onThreadReadThrough = { id, seq, host in _ = board.markThreadRead(channelId: id, through: seq, tenantHost: host) }
         let fullReads = h.reads
         h.watcher.onThreadRead = { id, seq, titles, cutoff, host in

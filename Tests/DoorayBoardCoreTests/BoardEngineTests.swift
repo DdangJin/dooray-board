@@ -14,6 +14,15 @@ private struct StubDeepLinkResolver: DeepLinkResolverPort {
     }
 }
 
+private final class SwitchingDeepLinkResolver: @unchecked Sendable, DeepLinkResolverPort {
+    var apiHost: String? = "alpha.example"
+    var nextURLHost: String?
+
+    func buildChannelURL(channelId: String?, memberId: String?) -> URL? {
+        DeepLinkValidator.buildChannelURL(domain: nextURLHost ?? apiHost, channelId: channelId, memberId: memberId)
+    }
+}
+
 private final class StubWorkspace: @unchecked Sendable, WorkspacePort {
     var isRunning = true
     var motionInput = AccessibilityMotionInput()
@@ -30,6 +39,7 @@ private final class StubReadSyncWatcher: ReadSyncWatcherPort {
     var onEvent: (@Sendable (ReadSyncEvent) -> Void)?
     var titleToChannelId: [String: String] = [:]
     var ambiguousTitles: Set<String> = []
+    var ownsTitleMappingCache = false
     var alreadyReadHandler: ((String?, String, Date) -> Bool)?
 
     func start() {}
@@ -50,6 +60,177 @@ private final class StubReadSyncWatcher: ReadSyncWatcherPort {
 
 @Suite("BoardEngine State Machine")
 struct BoardEngineTests {
+    @Test(arguments: ["board", "banner", "history"], ["selected", "switched", "resolver changed", "missing title mapping"])
+    func notificationActivationUsesOrigin(surface: String, scenario: String) throws {
+        let resolver = SwitchingDeepLinkResolver()
+        let watcher = StubReadSyncWatcher()
+        watcher.ownsTitleMappingCache = true
+        let h = makeHarness(
+            settings: SettingsSnapshot(
+                displayMode: surface == "board" ? .dedicatedBoard : .banner,
+                doorayMemberId: "123456", useDeepLinkOnCardClick: true
+            ),
+            deepLinkResolver: resolver, readSyncWatcher: watcher
+        )
+        let hasID = scenario != "missing title mapping"
+        var item = makeNotif(recId: 1, title: "Weekly Updates", body: "Alex: Schedule posted",
+                             deliveredDate: h.clock.now(), channelId: hasID ? "901" : nil)
+        item.tenantHost = "alpha.example"
+        h.engine.show(item)
+        let target = surface == "board" ? try #require(h.engine.snapshot.cards.first?.id) : item.id
+        if surface == "history" { h.engine.dismissBanner(notificationId: item.id) }
+        if scenario == "switched" || !hasID { resolver.apiHost = "beta.example" }
+        if !hasID { watcher.titleToChannelId[item.title] = "901" }
+        if scenario == "resolver changed" { resolver.nextURLHost = "beta.example" }
+
+        if surface != "history" {
+            #expect(h.engine.opensRoomOnActivation(cardId: target) == (scenario == "selected"))
+        }
+        let effects = h.engine.activateNotification(notificationId: target)
+        let action = try #require(effects.compactMap { effect -> ActivationAction? in
+            switch effect {
+            case .executeActivation(let action), .executeBannerActivation(let action, _): action
+            default: nil
+            }
+        }.first)
+        if scenario == "selected" {
+            guard case .openDeepLink(let url) = action else {
+                Issue.record("Expected navigation to the originating room")
+                return
+            }
+            #expect(url.host == "alpha.example")
+            #expect(url.path.hasSuffix("/901"))
+        } else {
+            #expect(action == .activateMessenger)
+        }
+    }
+
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner],
+          ["same origin", "different origins", "same title without IDs", "known and unqualified"])
+    func groupingAndDismissalRespectNotificationOrigin(mode: DisplayMode, scenario: String) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
+        let title = "Weekly Updates"
+        let explicit = scenario != "same title without IDs"
+        var first = makeNotif(recId: 1, title: title, body: "Alex: Schedule posted",
+                              deliveredDate: h.clock.now(), channelId: explicit ? "901" : nil)
+        var second = makeNotif(recId: 2, title: title, body: "Blair: Notes published",
+                               deliveredDate: h.clock.now().addingTimeInterval(1),
+                               channelId: explicit && scenario != "known and unqualified" ? "901" : nil)
+        first.tenantHost = "alpha.example"
+        second.tenantHost = switch scenario {
+        case "same origin": "alpha.example"
+        case "known and unqualified": nil
+        default: "beta.example"
+        }
+        h.engine.showBatch([first, second])
+        let sameOrigin = scenario == "same origin"
+        #expect(h.engine.visibleCount == (sameOrigin ? 1 : 2))
+        switch mode {
+        case .banner:
+            h.engine.dismissBanner(notificationId: second.id)
+        case .dedicatedBoard:
+            let card = try #require(h.engine.snapshot.cards.first { $0.messages.contains { $0.id == second.id } })
+            h.engine.dismissCard(cardId: card.id)
+        }
+        #expect(h.engine.recentHistory().filter(\.isCurrentlyVisible).map(\.id) == (sameOrigin ? [] : [first.id]))
+        #expect(h.engine.snapshot.dailyHandledCount == (sameOrigin ? 2 : 1))
+    }
+
+    @Test(arguments: ["title discovery", "thread confirmation"])
+    func reconciliationOnlyUpdatesDeliveriesFromItsOrigin(event: String) throws {
+        let resolver = SwitchingDeepLinkResolver()
+        let watcher = StubReadSyncWatcher()
+        watcher.ownsTitleMappingCache = true
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard),
+                            deepLinkResolver: resolver, readSyncWatcher: watcher)
+        let title = "Weekly Updates | Notes"
+        let explicitID = event == "thread confirmation" ? "901" : nil
+        var first = makeNotif(recId: 1, title: title, body: "Alex: Schedule posted",
+                              deliveredDate: h.clock.now(), channelId: explicitID)
+        first.tenantHost = "alpha.example"
+        h.engine.show(first)
+
+        resolver.apiHost = "beta.example"
+        if event == "thread confirmation" {
+            h.engine.confirmThreads([ThreadIdentity(channelId: "901", parentRoom: "Weekly Updates", topic: "Notes")],
+                                    tenantHost: "beta.example")
+            #expect(h.engine.snapshot.cards.first?.thread == nil)
+        } else {
+            watcher.titleToChannelId[title] = "901"
+            h.engine.backfillChannelId(title: title, channelId: "901", tenantHost: "beta.example")
+            #expect(h.engine.snapshot.cards.first?.channelId == nil)
+        }
+
+        var second = makeNotif(recId: 2, title: title, body: "Blair: Notes published",
+                               deliveredDate: h.clock.now().addingTimeInterval(1), channelId: explicitID)
+        second.tenantHost = "beta.example"
+        h.engine.show(second)
+        let messages = h.engine.snapshot.cards.flatMap(\.messages)
+        let old = try #require(messages.first { $0.id == first.id })
+        let current = try #require(messages.first { $0.id == second.id })
+        #expect(old.channelId == explicitID)
+        #expect(old.thread == nil)
+        #expect(current.channelId == "901")
+        #expect(current.isThread == (event == "thread confirmation"))
+    }
+
+    @Test(arguments: [true, false])
+    func serverStableDeliveryIDsAreTenantScoped(sameOrigin: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let title = "Weekly Updates"
+        let body = "Alex: Follow-up"
+        var first = makeNotif(recId: 0, title: title, body: body, deliveredDate: h.clock.now(), channelId: "901")
+        var second = makeNotif(recId: 0, title: title, body: body,
+                               deliveredDate: h.clock.now().addingTimeInterval(1), channelId: "901")
+        first.tenantHost = "alpha.example"
+        second.tenantHost = sameOrigin ? "alpha.example" : "beta.example"
+        first.channelLogId = "42"
+        second.channelLogId = "42"
+        first.channelSeq = 42
+        second.channelSeq = 42
+        h.engine.showBatch([first, second])
+        #expect(h.engine.bannerNotifications.count == (sameOrigin ? 1 : 2))
+        #expect(h.engine.visibleCount == (sameOrigin ? 1 : 2))
+        h.engine.bannerActivationDidSucceed(notificationId: first.id)
+        #expect(h.engine.bannerNotifications.map(\.id) == (sameOrigin ? [] : [second.id]))
+    }
+
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [false, true])
+    func explicitRoomMuteOnlyAffectsItsOrigin(mode: DisplayMode, temporary: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
+        func item(_ record: Int64, _ host: String, _ title: String, _ channel: String) -> DoorayNotification {
+            var notification = makeNotif(recId: record, title: title, body: "Alex: Note \(record)",
+                                         deliveredDate: h.clock.now().addingTimeInterval(Double(record)),
+                                         channelId: channel)
+            notification.tenantHost = host
+            notification.tenantDiscriminator = String(repeating: host == "alpha.example" ? "a" : "b", count: 64)
+            return notification
+        }
+        let room = item(1, "alpha.example", "Weekly Updates", "901")
+        let alias = item(2, "alpha.example", "Weekly Updates", "902")
+        let other = item(3, "beta.example", "Announcements", "901")
+        h.engine.showBatch([room, alias, other])
+
+        let target = try #require(h.engine.roomMuteTarget(for: room))
+        guard case .conversation = target else {
+            Issue.record("Expected an explicit room action, not a title rule")
+            return
+        }
+        _ = h.engine.muteRoom(target, duration: temporary ? 600 : nil)
+        #expect(Set(h.engine.recentHistory().filter(\.isCurrentlyVisible).map(\.id)) == [alias.id, other.id])
+
+        let freshFromOther = item(4, "beta.example", other.title, "901")
+        let freshFromMutedRoom = item(5, "alpha.example", room.title, "901")
+        h.engine.showBatch([freshFromOther, freshFromMutedRoom])
+        let visible = Set(h.engine.recentHistory().filter(\.isCurrentlyVisible).map(\.id))
+        #expect(visible.contains(freshFromOther.id))
+        #expect(!visible.contains(freshFromMutedRoom.id))
+        _ = h.engine.undoRoomMute(target, temporarily: temporary)
+        let freshFromUnmutedRoom = item(6, "alpha.example", room.title, "901")
+        h.engine.show(freshFromUnmutedRoom)
+        #expect(h.engine.recentHistory().filter(\.isCurrentlyVisible).contains { $0.id == freshFromUnmutedRoom.id })
+    }
+
     @Test(arguments: ["dismiss", "clear", "snooze", "open", "board dismissal", "unrelated banner", "whole card", "acknowledgment"])
     func bannerRemovalDoesNotStrandBoardSummary(scenario: String) throws {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, enableOnDeviceSummary: true))

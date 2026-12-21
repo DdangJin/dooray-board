@@ -659,7 +659,12 @@ public struct SettingsSnapshot: Equatable, Sendable {
     func isChannelMuted(_ item: DoorayNotification, at now: Date) -> Bool {
         if !hiddenChannelIds.isEmpty || !mutedUntilByChannelId.isEmpty {
             func muted(_ id: String) -> Bool {
-                hiddenChannelIds.contains(id) || (mutedUntilByChannelId[id].map { $0 > now } ?? false)
+                func isActive(_ key: String) -> Bool {
+                    hiddenChannelIds.contains(key) || (mutedUntilByChannelId[key].map { $0 > now } ?? false)
+                }
+                if isActive(id) { return true }
+                guard let discriminator = item.tenantDiscriminator else { return false }
+                return isActive(RoomMuteTarget.conversationKey(id, tenantDiscriminator: discriminator))
             }
             if let id = item.verifiedMuteChannelId, muted(id) { return true }
             if let parent = item.verifiedMuteParentId, muted(parent) { return true }

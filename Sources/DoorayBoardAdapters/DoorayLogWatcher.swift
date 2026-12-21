@@ -1,4 +1,3 @@
-import CryptoKit
 import Darwin
 import DoorayBoardCore
 import Foundation
@@ -648,9 +647,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         let previousHost = mapLock.withLock { appliedHost }
         var skipHistory = needsTenantLogBaseline
         if ownsTitleMappingCache, let host, previousHost != host {
-            var hasher = SHA256()
-            hasher.update(data: Data(host.utf8))
-            let discriminator = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            let discriminator = DoorayDeepLinkResolver.tenantDiscriminator(for: host)
             let previousScope = mappingScope ?? cached?.cachedTitleMappingScope
             let hasUnscopedMappings = previousScope == nil && (
                 cached?.cachedTitleToChannelId.isEmpty == false || cached?.cachedAmbiguousTitles.isEmpty == false
@@ -1147,7 +1144,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 }
             }
             if emitEvents {
-                emit(.channelMappingDiscovered(title: title, channelId: channelId))
+                emit(.channelMappingDiscovered(title: title, channelId: channelId, tenantHost: mapLock.withLock { appliedHost }))
             }
         }
     }

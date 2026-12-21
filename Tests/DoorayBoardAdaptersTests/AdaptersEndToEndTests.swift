@@ -180,7 +180,7 @@ struct AdaptersEndToEndTests {
             _ = engine.showBatch([inferred, explicit])
             #expect(engine.snapshot.cards.flatMap(\.messages).allSatisfy { $0.channelId == "201" })
             watcher.onEvent = { event in
-                if case .channelMappingDiscovered(let title, let channelId) = event {
+                if case .channelMappingDiscovered(let title, let channelId, _) = event {
                     _ = engine.backfillChannelId(title: title, channelId: channelId)
                 }
             }
@@ -368,7 +368,7 @@ struct AdaptersEndToEndTests {
 
             let discovered = LockedBox<(String, String)?>(nil)
             logWatcher.onEvent = { event in
-                if case .channelMappingDiscovered(let title, let channelId) = event {
+                if case .channelMappingDiscovered(let title, let channelId, _) = event {
                     discovered.value = (title, channelId)
                 }
             }

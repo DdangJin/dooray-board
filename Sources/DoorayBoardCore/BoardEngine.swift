@@ -88,8 +88,8 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var inFlightSummaryFingerprints: Set<String> = []
     var failedSummaryFingerprints: Set<String> = []
     var failedSummaryFingerprintOrder: [String] = []
-    var confirmedThreads: [String: ThreadIdentity] = [:]
-    var confirmedThreadOrder: [String] = []
+    var confirmedThreads: [TenantChannelKey: ThreadIdentity] = [:]
+    var confirmedThreadOrder: [TenantChannelKey] = []
     var bannerNotifications: [DoorayNotification] = []
     var bannerAdmissionOrder: [UUID: UInt64] = [:]
     var nextBannerAdmission: UInt64 = 0
@@ -102,7 +102,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var autoExpireGraceByCardId: [UUID: Date] = [:]
     var pausedArrivals: [DoorayNotification] = []
     var mutedCardRestoreBuffer: [ChannelCard] = []
-    var mutedTitleAliases: [(title: String, channelId: String?, thread: ThreadIdentity?)] = []
+    var mutedTitleAliases: [(title: String, channelId: String?, tenantHost: String?, tenantDiscriminator: String?, thread: ThreadIdentity?)] = []
     struct StandaloneBodyObservation {
         let body: String
         let channelKey: String
@@ -122,12 +122,12 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     var _recentTitles: [String] = []
     var bannerReplayCursor: Int = 0
     var readRecentIDs: Set<UUID> = []
-    struct ThreadReadKey: Hashable {
+    struct TenantChannelKey: Hashable {
         let tenantHost: String?
         let channelId: String
     }
-    var threadReadThrough: [ThreadReadKey: Int64] = [:]
-    var threadReadThroughOrder: [ThreadReadKey] = []
+    var threadReadThrough: [TenantChannelKey: Int64] = [:]
+    var threadReadThroughOrder: [TenantChannelKey] = []
     var lastSoundDate: Date = .distantPast
     var snoozeWakeToken: (any SchedulerToken)?
 

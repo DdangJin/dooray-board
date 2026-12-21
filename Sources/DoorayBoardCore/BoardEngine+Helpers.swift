@@ -19,7 +19,7 @@ extension BoardEngine {
 
     func resolveChannelIdIfMissingLocked(_ notification: DoorayNotification, settings: SettingsSnapshot) -> DoorayNotification {
         var copy = notification
-        if copy.channelId == nil, copy.thread == nil {
+        if copy.channelId == nil, copy.thread == nil, canUseCurrentTitleMapping(for: copy) {
             let mapping = channelMappingForTitleLocked(copy.title, settings: settings)
             if let id = mapping?.id {
                 copy.channelId = id
@@ -29,13 +29,20 @@ extension BoardEngine {
                 copy.hasAmbiguousConversationTitle = true
             }
         }
-        if !copy.isTest, let id = copy.channelId, let thread = confirmedThreads[id], copy.thread != thread {
+        if !copy.isTest, let id = copy.channelId,
+           let thread = confirmedThreads[TenantChannelKey(tenantHost: copy.tenantHost, channelId: id)],
+           copy.thread != thread {
             if let issue = copy.confirmThread(thread) {
                 envelopeAnomalies.record(issue, source: "os", logger: logger)
             }
             copy = reclassifyNotification(copy, rule: settings.mentionRule)
         }
         return copy
+    }
+
+    func canUseCurrentTitleMapping(for item: DoorayNotification) -> Bool {
+        guard let origin = item.tenantHost else { return true }
+        return origin == deepLinkResolver?.apiHost?.lowercased()
     }
 
     func lookupChannelIdForTitleLocked(_ title: String, settings: SettingsSnapshot) -> String? {
@@ -256,7 +263,7 @@ extension BoardEngine {
         }
         func alreadyRead(_ message: DoorayNotification) -> Bool {
             guard let channel = message.conversationChannelId, let seq = message.channelSeq, seq > 0,
-                  let through = threadReadThrough[ThreadReadKey(tenantHost: message.tenantHost, channelId: channel)]
+                  let through = threadReadThrough[TenantChannelKey(tenantHost: message.tenantHost, channelId: channel)]
             else { return false }
             return seq <= through
         }
@@ -814,8 +821,10 @@ extension BoardEngine {
 
     func matchesCardConversationLocked(_ card: ChannelCard, item: DoorayNotification) -> Bool {
         if let anchor = card.conversationAnchor, !anchor.hasSameLocalDelivery(as: item),
-           (anchor.conversationChannelId == nil && readSyncWatcher?.isTitleMappingAmbiguous(anchor.title) == true)
-            || (item.conversationChannelId == nil && readSyncWatcher?.isTitleMappingAmbiguous(item.title) == true) {
+           (anchor.conversationChannelId == nil && canUseCurrentTitleMapping(for: anchor)
+            && readSyncWatcher?.isTitleMappingAmbiguous(anchor.title) == true)
+            || (item.conversationChannelId == nil && canUseCurrentTitleMapping(for: item)
+                && readSyncWatcher?.isTitleMappingAmbiguous(item.title) == true) {
             return false
         }
         return card.isSameConversation(as: item)
@@ -1019,7 +1028,8 @@ extension BoardEngine {
     static func matchingBannerGroupIndex(in groups: [[DoorayNotification]], for item: DoorayNotification) -> Int? {
         let incomingID = item.conversationChannelId
         var titleMatch: Int?
-        for (index, group) in groups.enumerated() where group[0].isTest == item.isTest {
+        for (index, group) in groups.enumerated()
+            where group[0].isTest == item.isTest && group[0].tenantHost == item.tenantHost {
             if let incomingID, let knownID = group.lazy.compactMap(\.conversationChannelId).first {
                 if knownID == incomingID { return index }
             } else if titleMatch == nil, group[0].isSameBannerConversation(as: item) {
@@ -1225,6 +1235,7 @@ extension BoardEngine {
         card.isVIP = settings.isVIPChannel(title: latest.title, thread: latest.thread)
         guard card.retainedMessages.dropFirst().contains(where: {
             latest.hasAmbiguousConversationTitle || $0.hasAmbiguousConversationTitle
+                || $0.tenantHost != latest.tenantHost
                 || $0.conversationChannelId != latest.conversationChannelId || $0.thread != latest.thread
         }) else { return [] }
         let groups = Self.groupBanners(card.retainedMessages)

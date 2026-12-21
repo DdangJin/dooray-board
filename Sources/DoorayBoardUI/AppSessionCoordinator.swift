@@ -262,10 +262,10 @@ public final class AppSessionCoordinator {
                 self.applyNotificationEffects { self.engine.correlateReply(reply, with: id) }
             }
         }
-        threadReplyWatcher?.onThreadsConfirmed = { [weak self] threads in
+        threadReplyWatcher?.onThreadsConfirmed = { [weak self] threads, tenantHost in
             Self.dispatchToMain { [weak self] in
                 guard let self else { return }
-                self.applyNotificationEffects { self.engine.confirmThreads(threads) }
+                self.applyNotificationEffects { self.engine.confirmThreads(threads, tenantHost: tenantHost) }
             }
         }
         threadReplyWatcher?.onNotifications = { [weak self] items in
@@ -458,8 +458,8 @@ public final class AppSessionCoordinator {
 
     public func handleReadSyncEvent(_ event: ReadSyncEvent) {
         switch event {
-        case .channelMappingDiscovered(let title, let channelId):
-            applyNotificationEffects { engine.backfillChannelId(title: title, channelId: channelId).effects }
+        case .channelMappingDiscovered(let title, let channelId, let tenantHost):
+            applyNotificationEffects { engine.backfillChannelId(title: title, channelId: channelId, tenantHost: tenantHost).effects }
             overlayCoordinator.refreshBannerOpenActionTitle()
         case .channelRead(let channelId, let knownTitles, let observedAt, let tenantHost):
             threadReplyWatcher?.recordChannelRead(channelId: channelId, at: observedAt, tenantHost: tenantHost)

@@ -17,6 +17,8 @@ struct AdaptersHarnessTests {
         let overrideDate = Date(timeIntervalSince1970: 1_800_003_600)
         let focusOverrideDate = Date(timeIntervalSince1970: 1_800_007_200)
         let mutedUntilDate = Date(timeIntervalSince1970: 1_800_010_800)
+        let scopedHidden = "\(DoorayDeepLinkResolver.tenantDiscriminator(for: "alpha.example"))/55502"
+        let scopedTemporary = "\(DoorayDeepLinkResolver.tenantDiscriminator(for: "beta.example"))/55503"
 
         let input = SettingsSnapshot(
             displayMode: .banner,
@@ -25,8 +27,8 @@ struct AdaptersHarnessTests {
             mentionKeywords: ["@김개발", "긴급"],
             hiddenChannelTitles: ["잡담방", "알림방"],
             mutedUntilByTitle: ["임시뮤트방": mutedUntilDate],
-            hiddenChannelIds: ["55502"],
-            mutedUntilByChannelId: ["55503": mutedUntilDate],
+            hiddenChannelIds: ["55502", scopedHidden],
+            mutedUntilByChannelId: ["55503": mutedUntilDate, scopedTemporary: mutedUntilDate],
             cachedTitleToChannelId: ["프로덕션 배포방": "55501"],
             cachedAmbiguousTitles: ["동명이방"],
             doorayMemberId: "998877",
@@ -69,11 +71,20 @@ struct AdaptersHarnessTests {
             #expect(defaults.object(forKey: key.rawValue) != nil, "Expected raw key \(key.rawValue) to be written")
         }
         #expect(defaults.stringArray(forKey: "mutedTitles") == ["알림방", "잡담방"])
-        #expect(defaults.stringArray(forKey: SettingsKey.mutedChannelIds.rawValue) == ["55502"])
-        #expect(defaults.dictionary(forKey: SettingsKey.mutedUntilByChannelId.rawValue)?.keys.sorted() == ["55503"])
+        #expect(Set(defaults.stringArray(forKey: SettingsKey.mutedChannelIds.rawValue) ?? []) == ["55502", scopedHidden])
+        #expect(Set(defaults.dictionary(forKey: SettingsKey.mutedUntilByChannelId.rawValue)?.keys.map { $0 } ?? [])
+                == ["55503", scopedTemporary])
 
         let loaded = store.load()
         #expect(loaded == input)
+
+        store.update {
+            $0.hiddenChannelIds.insert("alpha.example/55502")
+            $0.mutedUntilByChannelId["beta.example/55503"] = mutedUntilDate
+        }
+        let reloaded = UserDefaultsSettingsStore(defaults: defaults).load()
+        #expect(reloaded.hiddenChannelIds == input.hiddenChannelIds)
+        #expect(reloaded.mutedUntilByChannelId == input.mutedUntilByChannelId)
 
         store.update { $0.enableOnDeviceSummary = false }
         #expect(store.load().enableOnDeviceSummary == false)

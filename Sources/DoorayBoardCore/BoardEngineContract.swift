@@ -133,7 +133,7 @@ public protocol BoardEngineProtocol: AnyObject {
     @discardableResult
     func wakeDueSnoozedCards() -> [BoardEffect]
     @discardableResult
-    func backfillChannelId(title: String, channelId: String) -> (backfilled: [DoorayNotification], effects: [BoardEffect])
+    func backfillChannelId(title: String, channelId: String, tenantHost: String?) -> (backfilled: [DoorayNotification], effects: [BoardEffect])
     @discardableResult
     func applyAttachment(notificationId: UUID, channelId: String?, attachment: NotificationAttachment) -> (applied: Bool, effects: [BoardEffect])
     @discardableResult

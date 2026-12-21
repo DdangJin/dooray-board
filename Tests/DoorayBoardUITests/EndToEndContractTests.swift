@@ -227,7 +227,7 @@ final class EndToEndContractTests: XCTestCase {
         var onNotifications: (@Sendable ([DoorayNotification]) -> Void)?
         var onThreadRead: (@Sendable (String, Int64, Set<String>, Date, String?) -> Void)?
         var onThreadReadThrough: (@Sendable (String, Int64, String?) -> Void)?
-        var onThreadsConfirmed: (@Sendable ([ThreadIdentity]) -> Void)?
+        var onThreadsConfirmed: (@Sendable ([ThreadIdentity], String?) -> Void)?
         var onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)?
         func start() {}
         func stop() {}
@@ -603,7 +603,7 @@ final class EndToEndContractTests: XCTestCase {
 
             let mapping = ReadSyncEvent.channelMappingDiscovered(title: title, channelId: thread.channelId)
             if confirmationFirst {
-                h.threadReplyWatcher.onThreadsConfirmed?([thread])
+                h.threadReplyWatcher.onThreadsConfirmed?([thread], nil)
             } else {
                 h.coordinator.handleReadSyncEvent(mapping)
             }
@@ -611,7 +611,7 @@ final class EndToEndContractTests: XCTestCase {
             if confirmationFirst {
                 h.coordinator.handleReadSyncEvent(mapping)
             } else {
-                h.threadReplyWatcher.onThreadsConfirmed?([thread])
+                h.threadReplyWatcher.onThreadsConfirmed?([thread], nil)
             }
             let confirmed = try XCTUnwrap(h.engine.snapshot.cards.first)
             XCTAssertEqual(h.engine.snapshot.cards.count, 1)
@@ -801,7 +801,7 @@ final class EndToEndContractTests: XCTestCase {
         h.coordinator.handleWatcherEvent(.notifications([candidate, unmapped]))
         XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map { $0.groupedNotifications.map(\.recId) }, [[1, 2]])
 
-        h.threadReplyWatcher.onThreadsConfirmed?([thread])
+        h.threadReplyWatcher.onThreadsConfirmed?([thread], nil)
         XCTAssertEqual(h.engine.visibleCount, 2)
         let panels = h.overlay.activeBannerPanelsForTesting
         XCTAssertEqual(Set(panels.map { $0.groupedNotifications.map(\.recId) }), [[1], [2]])
@@ -836,7 +836,7 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertEqual(banner.titleTextForTesting, title)
         XCTAssertFalse(banner.isThreadBadgeVisibleForTesting)
 
-        h.threadReplyWatcher.onThreadsConfirmed?([thread])
+        h.threadReplyWatcher.onThreadsConfirmed?([thread], nil)
         XCTAssertEqual(h.overlay.activeBannerCount, 1)
         XCTAssertTrue(h.overlay.activeBannerPanelsForTesting.first === banner)
         XCTAssertEqual(banner.notification.id, message.id)
@@ -882,7 +882,7 @@ final class EndToEndContractTests: XCTestCase {
         let watcherStatus = WatcherStatus.watching(appId: 59, lastRecId: 812)
         h.watcher.onEvent?(.statusChanged(watcherStatus))
         h.watcher.onEvent?(.notifications([os]))
-        h.threadReplyWatcher.onThreadsConfirmed?([thread])
+        h.threadReplyWatcher.onThreadsConfirmed?([thread], nil)
         let banner = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
         XCTAssertEqual(banner.notification.thread, thread)
 
@@ -950,7 +950,7 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertFalse(protectedBanner.isThreadBadgeVisibleForTesting)
         XCTAssertFalse(DefaultBannerPresenter.accessibilitySummary(for: message, privacyModeEnabled: true).contains(thread.topic))
 
-        h.threadReplyWatcher.onThreadsConfirmed?([thread])
+        h.threadReplyWatcher.onThreadsConfirmed?([thread], nil)
         XCTAssertEqual(h.overlay.activeBannerCount, 0)
         XCTAssertFalse(h.coordinator.recentNotificationMenuItems().contains { $0.id == message.id })
     }

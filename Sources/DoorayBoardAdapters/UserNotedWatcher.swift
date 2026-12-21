@@ -815,6 +815,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         }
 
         let tenantHost = apiHostProvider?()?.lowercased()
+        var tenantDiscriminator: String?
         currentBatchMentionRule = usesCustomFactory ? nil : (settingsStore?.load().mentionRule ?? MentionRule())
         defer { currentBatchMentionRule = nil }
 
@@ -838,8 +839,12 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
                 guard remainingSeedRows > 0 else { continue }
                 remainingSeedRows -= 1
                 if var item = parseNotificationRow(stmt: stmt, recId: recId, deliveredSec: deliveredSec) {
+                    if results.isEmpty {
+                        tenantDiscriminator = tenantHost.map(DoorayDeepLinkResolver.tenantDiscriminator(for:))
+                    }
                     item.osDatabaseEpoch = osDatabaseEpoch
                     item.tenantHost = tenantHost
+                    item.tenantDiscriminator = tenantDiscriminator
                     results.append(item)
                 }
             } else if stepRC == SQLITE_DONE {

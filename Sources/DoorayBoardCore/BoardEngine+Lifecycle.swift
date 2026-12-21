@@ -57,6 +57,7 @@ extension BoardEngine {
         let memberId: String?
         let settings: SettingsSnapshot
         let mappingHost: String?
+        let originHost: String?
         let bannerNotificationId: UUID?
         let boardCardsMutated: Bool
         let cancelledEffects: [BoardEffect]
@@ -70,7 +71,8 @@ extension BoardEngine {
 
         let settings = settingsStore.load()
         var channelId: String?
-        let mappingHost = currentActivationMappingHost
+        let mappingHost = deepLinkResolver?.apiHost?.lowercased()
+        let originHost: String?
         let cardTitle: String
         let thread: ThreadIdentity?
         let channelSeq: Int64?
@@ -82,11 +84,13 @@ extension BoardEngine {
             thread = _snapshot.cards[cardIdx].thread
             channelSeq = _snapshot.cards[cardIdx].retainedMessages.first?.channelSeq
             cardTitle = _snapshot.cards[cardIdx].title
-            channelId = _snapshot.cards[cardIdx].channelId
-            if let id = channelId, let anchor = _snapshot.cards[cardIdx].conversationAnchor {
+            let anchor = _snapshot.cards[cardIdx].conversationAnchor
+            originHost = anchor?.tenantHost
+            let mayNavigate = originHost == nil || originHost == mappingHost
+            if mayNavigate, let id = _snapshot.cards[cardIdx].channelId, let anchor {
                 channelId = validatedActivationChannelId(id, for: anchor)
             }
-            if _snapshot.cards[cardIdx].channelId == nil,
+            if mayNavigate, _snapshot.cards[cardIdx].channelId == nil,
                !_snapshot.cards[cardIdx].containsOnlyTest,
                let resolved = lookupChannelIdForTitleLocked(cardTitle, settings: settings),
                !resolved.isEmpty {
@@ -108,10 +112,13 @@ extension BoardEngine {
             thread = banner.thread
             channelSeq = banner.channelSeq
             cardTitle = banner.title
-            if let id = banner.channelId {
-                channelId = validatedActivationChannelId(id, for: banner)
-            } else {
-                channelId = lookupChannelIdForTitleLocked(cardTitle, settings: settings)
+            originHost = banner.tenantHost
+            if originHost == nil || originHost == mappingHost {
+                if let id = banner.channelId {
+                    channelId = validatedActivationChannelId(id, for: banner)
+                } else {
+                    channelId = lookupChannelIdForTitleLocked(cardTitle, settings: settings)
+                }
             }
             bannerNotificationId = cardId
         } else {
@@ -119,7 +126,7 @@ extension BoardEngine {
         }
 
         var navChannelId = channelId
-        if navChannelId == nil, let parentTitle = thread?.parentRoom {
+        if originHost == nil || originHost == mappingHost, navChannelId == nil, let parentTitle = thread?.parentRoom {
             navChannelId = lookupChannelIdForTitleLocked(parentTitle, settings: settings)
             if navChannelId == nil {
                 let strippedParent = ChannelTitleMatcher.strippingMultiTenantPrefix(parentTitle)
@@ -137,16 +144,13 @@ extension BoardEngine {
             memberId: activationMemberIDLocked(settings: settings),
             settings: settings,
             mappingHost: mappingHost,
+            originHost: originHost,
             bannerNotificationId: bannerNotificationId,
             boardCardsMutated: boardCardsMutated,
             cancelledEffects: preEffects,
             visibleCountAfter: visibleCountLocked,
             snapshotAfter: _snapshot
         )
-    }
-
-    private var currentActivationMappingHost: String? {
-        readSyncWatcher?.ownsTitleMappingCache == true ? deepLinkResolver?.apiHost?.lowercased() : nil
     }
 
     private func validatedActivationChannelId(_ id: String, for item: DoorayNotification) -> String? {
@@ -173,8 +177,10 @@ extension BoardEngine {
             preferDeepLink: context.settings.useDeepLinkOnCardClick,
             optionPressed: optionPressed
         ) else { return nil }
-        let url = deepLinkResolver?.buildChannelURL(channelId: context.navChannelId, memberId: context.memberId)
-        if readSyncWatcher?.ownsTitleMappingCache == true, url?.host?.lowercased() != context.mappingHost { return nil }
+        guard let url = deepLinkResolver?.buildChannelURL(channelId: context.navChannelId, memberId: context.memberId) else { return nil }
+        let urlHost = url.host?.lowercased()
+        if let originHost = context.originHost, urlHost != originHost { return nil }
+        if readSyncWatcher?.ownsTitleMappingCache == true, urlHost != context.mappingHost { return nil }
         return url
     }
 
@@ -241,16 +247,17 @@ extension BoardEngine {
             guard let recent = candidates.first(where: { $0.id == notificationId }) else {
                 return nil
             }
-            let mappingHost = currentActivationMappingHost
-            var directChannelId = recent.channelId.flatMap { validatedActivationChannelId($0, for: recent) }
-            if recent.channelId == nil,
+            let mappingHost = deepLinkResolver?.apiHost?.lowercased()
+            let mayNavigate = recent.tenantHost == nil || recent.tenantHost == mappingHost
+            var directChannelId = mayNavigate ? recent.channelId.flatMap { validatedActivationChannelId($0, for: recent) } : nil
+            if mayNavigate, recent.channelId == nil,
                !recent.isTest,
                let mapped = lookupChannelIdForTitleLocked(recent.title, settings: settings),
                !mapped.isEmpty {
                 directChannelId = mapped
             }
             var navChannelId = directChannelId
-            if navChannelId == nil, let parentTitle = recent.thread?.parentRoom {
+            if mayNavigate, navChannelId == nil, let parentTitle = recent.thread?.parentRoom {
                 navChannelId = lookupChannelIdForTitleLocked(parentTitle, settings: settings)
                 if navChannelId == nil {
                     let strippedParent = ChannelTitleMatcher.strippingMultiTenantPrefix(parentTitle)
@@ -267,6 +274,7 @@ extension BoardEngine {
                 memberId: activationMemberIDLocked(settings: settings),
                 settings: settings,
                 mappingHost: mappingHost,
+                originHost: recent.tenantHost,
                 bannerNotificationId: nil,
                 boardCardsMutated: false,
                 cancelledEffects: [],

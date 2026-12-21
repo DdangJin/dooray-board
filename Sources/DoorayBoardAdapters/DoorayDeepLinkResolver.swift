@@ -1,3 +1,4 @@
+import CryptoKit
 import DoorayBoardCore
 import Foundation
 
@@ -15,6 +16,13 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
 
     public var apiHost: String? {
         resolveDomain()
+    }
+
+    // Local preferences need a stable scope, not the raw tenant domain.
+    package static func tenantDiscriminator(for host: String) -> String {
+        var hasher = SHA256()
+        hasher.update(data: Data(host.utf8))
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     public func buildChannelURL(channelId: String?, memberId: String?) -> URL? {
