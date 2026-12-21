@@ -1292,7 +1292,8 @@ struct DeepLinkAndFocusTests {
             """
             try Data(activeJSON.utf8).write(to: URL(fileURLWithPath: assertionsPath))
             let deadline = Date().addingTimeInterval(1.0)
-            while !watcher.isFocusActive && Date() < deadline {
+            // The watcher publishes its state before invoking the observer.
+            while (!watcher.isFocusActive || !stateChanges.elements.contains(true)) && Date() < deadline {
                 RunLoop.current.run(until: Date().addingTimeInterval(0.02))
             }
             #expect(watcher.isFocusActive)
