@@ -1,14 +1,14 @@
 # DoorayBoard v1.15.0 실사용 검증표
 
-**다음 시작점: [작업별 메모리 계측](#작업별-메모리-계측)에서 새 빌드의 S02 기록을 확인한다.**
-12월 17일의 [장시간 관찰](#수집-종료-결과)은 종료됐다. 새 빌드의 앱 로그와 구분한다.
+**다음 시작점: [확장 계측 설치 결과](#확장-계측-설치-결과)에서 새 실행의 S02 기록을 확인한다.**
+12월 17일 장시간 관찰과 12월 21일 15:15:59 이전 앱 기록은 비교 자료로만 쓴다.
 
 | 항목 | 상태 |
 | --- | --- |
 | 기준 버전 | [v1.15.0](https://github.com/DdangJin/dooray-board/releases/tag/v1.15.0) · `1abf51f` · 2026-12-16 설치 |
 | 설치 시 확인 | 서명·LaunchAgent·알림 DB 접근 정상, 알림 활성, WebSocket 연결 후 `pong` 수신 |
 | 첨부 수정본 | 2026-12-16 14:18 KST에 `991c6de` 설치 확인. 표시 버전은 `1.15.0`으로 같지만 공개 태그에는 수정 미포함 |
-| 최근 설치 | 2026-12-20 12:12 KST · `1.15.0` 로컬 빌드 `c72475a` · 작업별 메모리 계측 |
+| 최근 설치 | 2026-12-21 15:15:59 KST · `1.15.0` 로컬 빌드 · `426d4e5`에 `perf/summary-board-lifetime`의 `2d81491`까지 계측 변경 적용 |
 | 실사용 판정 | 44개 중 2개 통과(P0-02·P0-04). 자동 재연결은 관찰했고, 네트워크 전환 조건과 실제 첨부 병합은 재검증 대상 |
 | 다음 할 일 | S01~S03 판정 후 P0-01·P0-03·A08a·A08b 확인. 레드닷이 꺼진 상태에서 사람의 사진·파일 답글 수신 전후와 배너 건수를 대조 |
 
@@ -313,6 +313,32 @@ grep -F '[memory]' "$HOME/Library/Logs/dooray-board.log" | tail -30
 
 12월 20일 설치본은 작업 중에만 표본을 수집했다. 별도 8시간 관찰은 다시 시작하지 않았다.
 
+#### 확장 계측 설치 결과
+
+**S02 보류.** 코드 서명과 실행 파일 UUID 일치, LaunchAgent 실행, 알림 DB 접근, 15:16:09 첫 `pong`을 확인했다.
+설치 직후 PID는 `12446`, UUID는 `927A33B9-75FF-3C8C-AEA3-A8AF1EFF0748`이다.
+재시작했다면 현재 PID와 실행 시각을 다시 확인한다.
+
+| 15:15:59 최초 기록 | Physical Footprint 증감(KiB) | 다른 계측과 중복 |
+| --- | ---: | --- |
+| `unscoped` | +4,880 | 작업 사이 |
+| `aiSessionCreate` | +960 | 예 |
+| `aiPrewarm` | +16 | 예 |
+| `notificationDB` | +1,408 | 예 |
+| `socketAuthorization` | +2,960 | 예 |
+| `wapiParse` | 0 | 아니요 |
+
+```bash
+LOG="$HOME/Library/Logs/dooray-board.log"
+pid=$(pgrep -x DoorayBoard)
+awk -v pid="$pid" '$2=="[memory]" && $0 ~ (" pid=" pid "( |$)")' "$LOG" | tail -40
+awk -v pid="$pid" '$2=="[app]" && $4=="event=started" {live=($0 ~ (" pid=" pid "( |$)"))} live && $4=="event=releaseCheck"' "$LOG" | tail -6
+```
+
+- 같은 실행의 `threadDetailRequest`, `channelLogsRequest`, `memberRequest` 실사용 표본을 추가 확인한다. 일반 반복 기록은 `suppressed`를 함께 본다.
+- 작업 사이에는 화면이 켜진 동안 약 5초마다 확인한다. `unscoped`는 4 MiB 이상 증감 또는 누적 최고값 갱신이며 다음 작업의 할당량이 아니다.
+- 합성 시험에서 Instruments의 `DoorayBoardOperation` 시작·종료 1,001쌍을 확인했다. Allocations 연결 실패로 실제 할당 호출 경로는 확인하지 못했다.
+
 #### S02 계측 작업 사이의 증가
 
 - 12월 21일 14:28:21부터 14:30:49까지 누적 최고값이 27.94 MiB에서 105.55 MiB로 바뀌었다. 최초 AI 요청은 14:32:52에 시작했다.
@@ -321,7 +347,8 @@ grep -F '[memory]' "$HOME/Library/Logs/dooray-board.log" | tail -30
 #### S02 AI 추론과 전용 보드 해제
 
 12월 21일 14:31:21 보드 숨김 후 10초와 30초 모두 `panelAlive=false`, `liveCards=0`, `totalCards=2`였다.
-실사용 1회에서 해제를 확인했다. 반복 검증은 2회 더 필요하다.
+15:00:37 디스플레이 연결 해제로 닫힌 보드도 10초·30초 뒤 패널과 카드 7개가 모두 해제됐다.
+두 사례는 확장 계측 설치 전이며 닫기 조건이 다르다. 같은 조건의 3회 반복 검증은 보류한다.
 
 - 같은 PID에서 `inferenceStarted`의 `first`와 `prewarmed`를 확인하고 입력 준비, 세션 생성, 사전 준비, 응답 구간의 `sampleMaxKiB`와 `beforeKiB`를 비교한다.
 - 보드 열기·닫기를 각 35초 이상 유지하며 3회 반복한다. `boardOpenFollowUp`과 `boardCloseFollowUp`의 10초 구간, 같은 `interval`의 30초 `recovery`를 대조한다.
