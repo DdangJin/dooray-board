@@ -605,8 +605,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         fetchChannelLogsOnQueue(
             channelId: channelId, limit: Self.enrichmentLogLimit, bypassLogCache: true, tenant: tenant, enrichment: key
         ) { [weak self] logs, didSucceed in
-            guard let self, self.enrichmentFlights[key]?.generation == generation else { return }
-            guard self.purgeGeneration == generation else {
+            guard let self, let flight = self.enrichmentFlights[key], flight.generation == generation else { return }
+            let requiredAccount = flight.requiredAccount
+            guard self.purgeGeneration == generation,
+                  self.hasConfirmedAccount(requiredAccount, for: tenant) else {
                 self.finishEnrichment(key, generation: generation, attachment: nil)
                 return
             }
@@ -617,7 +619,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 self.fetchAuthenticatedWAPIAsync(path: path, operation: .mediaPreview, tenant: tenant) { [weak self] data, owner in
                     finishDownload?()
                     guard let self else { return }
-                    let currentData = owner == tenant && self.observeTenant() == tenant ? data : nil
+                    let currentData = owner == tenant && self.observeTenant() == tenant
+                        && self.hasConfirmedAccount(requiredAccount, for: tenant) ? data : nil
                     self.mediaPreview.prepare(currentData, logger: self.logger) { [weak self] preview in
                         self?.enrichQueue.async { [weak self] in
                             guard let self else { return }
@@ -692,6 +695,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 let earlier = flight.notification
                 let interval = notification.deliveredDate.timeIntervalSince(earlier.deliveredDate)
                 return flight.retry != nil && flight.generation == purgeGeneration && flight.channelId == channelId
+                    && hasConfirmedAccount(flight.requiredAccount, for: tenant)
                     && earlier.mediaKind == nil && interval > 0 && interval <= Self.attachmentBurstWindow
                     && earlier.cleanBody.caseInsensitiveCompare(notification.cleanBody) == .orderedSame
                     && Self.normalizedAttachmentSender(earlier.sender) == sender
@@ -724,7 +728,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         guard enrichmentFlights[key]?.generation == generation,
               let flight = enrichmentFlights.removeValue(forKey: key) else { return }
         flight.retry?.token.cancel()
-        let isCurrent = purgeGeneration == generation
+        let isCurrent = purgeGeneration == generation && hasConfirmedAccount(flight.requiredAccount, for: tenant)
         if isCurrent && markAttempted { markAttemptedLocked(key) }
         for callback in flight.callbacks {
             deliverTenantResult(isCurrent ? attachment : nil, fallback: nil, tenant: tenant, requiredAccount: flight.requiredAccount) {
@@ -824,13 +828,34 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     // session or a credential rotation by itself does not identify another member.
     public var observedAccountGeneration: UInt64 { tenantLock.withLock { accountGeneration } }
 
-    private func recordAuthenticatedMember(_ id: String, host: String, owner: Tenant) -> Bool {
+    // Last confirmed profile for log ownership; does not observe or read credentials.
+    package func observedAccountDiscriminator(forHost host: String) -> String? {
         tenantLock.withLock {
+            guard let member = authenticatedMember, member.owner.host == host else { return nil }
+            return member.discriminator
+        }
+    }
+
+    private func confirmedAccount(for tenant: Tenant) -> String? {
+        tenantLock.withLock {
+            guard let member = authenticatedMember, member.owner == tenant else { return nil }
+            return member.discriminator
+        }
+    }
+
+    private func hasConfirmedAccount(_ required: String?, for tenant: Tenant) -> Bool {
+        guard let required else { return true }
+        return confirmedAccount(for: tenant) == required
+    }
+
+    private func recordAuthenticatedMember(_ id: String, host: String, owner: Tenant) -> Bool {
+        let discriminator = DoorayDeepLinkResolver.accountDiscriminator(host: host, memberId: id)
+        return tenantLock.withLock {
             guard observedTenant == owner else { return false }
-            if let previous = authenticatedMember, previous.host == host, previous.id != id {
+            if let previous = authenticatedMember, previous.owner.host == host, previous.discriminator != discriminator {
                 accountGeneration &+= 1
             }
-            authenticatedMember = (host, id)
+            authenticatedMember = (owner, discriminator)
             return true
         }
     }
