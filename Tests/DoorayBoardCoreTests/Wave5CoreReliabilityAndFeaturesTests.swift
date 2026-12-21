@@ -4,8 +4,11 @@ import Testing
 
 private struct FakeDeepLinkResolver: DeepLinkResolverPort {
     let apiHost: String?
+    var requiresMemberId = false
+
     func buildChannelURL(channelId: String?, memberId: String?) -> URL? {
         guard let apiHost, let channelId, DeepLinkValidator.isStrictAsciiDigits(channelId) else { return nil }
+        if requiresMemberId, !DeepLinkValidator.isStrictAsciiDigits(memberId) { return nil }
         var urlStr = "dooray-messenger-pubo://\(apiHost)/messenger/channel/\(channelId)"
         if let memberId, !memberId.isEmpty {
             urlStr += "?memberId=\(memberId)"
@@ -16,7 +19,7 @@ private struct FakeDeepLinkResolver: DeepLinkResolverPort {
 
 private final class LocalStubWorkspace: @unchecked Sendable, WorkspacePort {
     func isDoorayMessengerRunning() -> Bool { true }
-    func activateDoorayMessenger() {}
+    func activateDoorayMessenger() -> Bool { true }
     func openURL(_ url: URL) -> Bool { true }
     func accessibilityMotionInput() -> AccessibilityMotionInput { AccessibilityMotionInput() }
     func playHighPrioritySound() {}
@@ -331,6 +334,71 @@ struct Wave5CoreReliabilityAndFeaturesTests {
         #expect(h.engine.snapshot.pausedCatchUpSummary == nil)
 
         #expect(updated == "일시정지 중 알림 1건 · 중요 1건 · 주요: CI방")
+    }
+
+    @Test
+    func localizedNewsMemberIDNavigatesFromEveryOpenPath() throws {
+        let expected = try #require(URL(string: "dooray-messenger-pubo://example.dooray.com/messenger/channel/8888?memberId=999999"))
+        for title in ["Dooray! 뉴스", "두레이! 뉴스", "[TENANT] 두레이! 뉴스"] {
+            let actions = try roomNavigationActions(cachedTitles: [title: "999999"])
+            #expect(actions.allSatisfy { $0 == .openDeepLink(expected) }, Comment(rawValue: title))
+        }
+    }
+
+    @Test
+    func roomNavigationMemberIDControls() throws {
+        let english = try #require(URL(string: "dooray-messenger-pubo://example.dooray.com/messenger/channel/8888?memberId=999999"))
+        let configured = try #require(URL(string: "dooray-messenger-pubo://example.dooray.com/messenger/channel/8888?memberId=111111"))
+        let englishActions = try roomNavigationActions(cachedTitles: ["Dooray! News": "999999"])
+        let configuredActions = try roomNavigationActions(cachedTitles: ["Dooray! 뉴스": "999999"], configuredMemberID: "111111")
+        let unknownActions = try roomNavigationActions(cachedTitles: ["Other title": "999999"])
+        #expect(englishActions.allSatisfy { $0 == .openDeepLink(english) })
+        #expect(configuredActions.allSatisfy { $0 == .openDeepLink(configured) })
+        #expect(unknownActions.allSatisfy { $0 == .activateMessenger })
+    }
+
+    private func roomNavigationActions(
+        cachedTitles: [String: String],
+        configuredMemberID: String? = nil
+    ) throws -> [ActivationAction] {
+        let h = makeTestEngine(
+            initialSettings: SettingsSnapshot(
+                cachedTitleToChannelId: cachedTitles,
+                doorayMemberId: configuredMemberID
+            ),
+            deepLinkResolver: FakeDeepLinkResolver(apiHost: "example.dooray.com", requiresMemberId: true)
+        )
+        let notification = DoorayNotification(
+            recId: 501, title: "Sample Room", subtitle: nil, body: "Sample message",
+            priority: .group, deliveredDate: h.clock.now(), isTest: false, channelId: "8888"
+        )
+
+        func action(from effects: [BoardEffect]) throws -> ActivationAction {
+            let activation = effects.compactMap { effect -> ActivationAction? in
+                switch effect {
+                case .executeActivation(let action), .executeBannerActivation(let action, _): action
+                default: nil
+                }
+            }
+            #expect(activation.count == 1)
+            return try #require(activation.first)
+        }
+
+        let recentEffects = h.engine.activateNotification(
+            notificationId: notification.id, fallbackCandidates: [notification]
+        )
+        _ = h.engine.showBatch([notification], bypassFilter: false)
+        let cardID = try #require(h.engine.snapshot.cards.first?.id)
+        let cardEffects = h.engine.activateCard(cardId: cardID)
+        _ = h.engine.setDisplayMode(.banner)
+        let banner = DoorayNotification(
+            recId: 502, title: notification.title, subtitle: nil, body: "New message",
+            priority: .group, deliveredDate: h.clock.now(), isTest: false, channelId: "8888"
+        )
+        _ = h.engine.showBatch([banner], bypassFilter: false)
+        let bannerEffects = h.engine.activateCard(cardId: banner.id)
+        let hotKeyEffects = h.engine.openTopPriorityCard(topmostBannerId: banner.id).effects
+        return try [cardEffects, recentEffects, bannerEffects, hotKeyEffects].map(action(from:))
     }
 
     @Test("Grace-aware nextAutoExpireDate, VIP sync, dismissedHistory backfill, and Dooray! News memberId fallback")

@@ -139,6 +139,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     private var canvasMasksPrivateContent = false
 
     public var onCardActivate: ((UUID, Bool) -> Void)?
+    var opensRoomOnActivation: ((UUID) -> Bool)?
     public var onCardDismiss: ((UUID) -> Void)?
     public var onChannelMute: ((String) -> Void)?
     public var onChannelMuteTemporarily: ((String, TimeInterval) -> Void)?
@@ -2134,7 +2135,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             keywords: settings.mentionKeywords,
             includeChannelMention: settings.includeChannelMention
         )
-        return BoardCardView(
+        let view = BoardCardView(
             frame: frame,
             card: card,
             isHighlighted: isHighlighted,
@@ -2230,6 +2231,10 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             },
             onToggleExpand: onToggleExpand
         )
+        if let opensRoomOnActivation {
+            view.opensRoomOnActivation = { opensRoomOnActivation(cardId) }
+        }
+        return view
     }
 
     private func animateCardEntrance(_ cardView: NSView) {

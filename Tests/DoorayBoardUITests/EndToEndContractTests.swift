@@ -265,7 +265,10 @@ final class EndToEndContractTests: XCTestCase {
         var openedURLs: [URL] = []
         var activateCount = 0
         func isDoorayMessengerRunning() -> Bool { true }
-        func activateDoorayMessenger() { activateCount += 1 }
+        func activateDoorayMessenger() -> Bool {
+            activateCount += 1
+            return true
+        }
         func openURL(_ url: URL) -> Bool {
             openedURLs.append(url)
             return true

@@ -17,7 +17,7 @@ private struct ContractDeepLinkResolver: DeepLinkResolverPort {
 private final class ContractWorkspace: @unchecked Sendable, WorkspacePort {
     var openedURLs: [URL] = []
     func isDoorayMessengerRunning() -> Bool { true }
-    func activateDoorayMessenger() {}
+    func activateDoorayMessenger() -> Bool { true }
     func openURL(_ url: URL) -> Bool {
         openedURLs.append(url)
         return true

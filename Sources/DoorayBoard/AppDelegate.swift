@@ -89,16 +89,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             logsFetcher: attachmentEnricher,
             settingsStore: settingsStore,
             memberIdProvider: {
-                let configured = settingsStore.load().doorayMemberId
-                if let configured, !configured.isEmpty {
-                    return configured
-                }
-                for candidate in ["Dooray! News", "Dooray! 뉴스", "두레이! 뉴스"] {
-                    if let resolved = doorayLogWatcher.lookupChannelId(forTitle: candidate) {
-                        return resolved
-                    }
-                }
-                return nil
+                DoorayMemberID.resolve(
+                    configured: settingsStore.load().doorayMemberId, lookup: doorayLogWatcher.lookupChannelId(forTitle:)
+                )
             },
             activeChannelIdProvider: { doorayLogWatcher.activeChannelId },
             clock: clock,

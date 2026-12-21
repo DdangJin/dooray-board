@@ -99,13 +99,15 @@ public final class AppSessionCoordinator {
             }
         }
 
+        overlayCoordinator.opensRoomOnActivation = { [engine] id in
+            engine.opensRoomOnActivation(cardId: id)
+        }
         overlayCoordinator.onActivationAction = { [workspace] action in
             switch action {
             case .openDeepLink(let url), .openExternalURL(let url):
                 return workspace.openURL(url)
             case .activateMessenger:
-                workspace.activateDoorayMessenger()
-                return true
+                return workspace.activateDoorayMessenger()
             }
         }
         overlayCoordinator.onBannerActivationSucceeded = { [weak self] id in
@@ -157,10 +159,6 @@ public final class AppSessionCoordinator {
         overlayCoordinator.onWakeAllSnoozed = { [weak self] in
             guard let self else { return }
             self.applyEffects(self.engine.wakeAllSnoozedCards())
-        }
-        overlayCoordinator.onCardOpenLink = { [weak self] id, url in
-            guard let self, self.workspace.openURL(url) else { return }
-            self.completeBannerActivation(notificationId: id)
         }
         overlayCoordinator.onDismissBotCards = { [weak self] in
             guard let self else { return }
@@ -455,6 +453,7 @@ public final class AppSessionCoordinator {
         switch event {
         case .channelMappingDiscovered(let title, let channelId):
             applyNotificationEffects { engine.backfillChannelId(title: title, channelId: channelId).effects }
+            overlayCoordinator.refreshBannerOpenActionTitle()
         case .channelRead(let channelId, let knownTitles, let observedAt):
             threadReplyWatcher?.recordChannelRead(channelId: channelId, at: observedAt)
             applyEffects(engine.markChannelRead(
@@ -469,6 +468,7 @@ public final class AppSessionCoordinator {
             applyEffects(engine.markAllRead(includeTest: false, before: before))
         case .channelTransition(let transition):
             threadReplyWatcher?.recordChannelTransition(transition, activeChannelId: doorayLogWatcher.activeChannelId)
+            overlayCoordinator.refreshBannerOpenActionTitle()
         case .unreadCountIncreased(let oldCount, let newCount):
             threadReplyWatcher?.recordUnreadCountIncreased(
                 delta: max(1, newCount - oldCount),
@@ -609,6 +609,7 @@ public final class AppSessionCoordinator {
     }
 
     public func handleExternalWindowActivationOrSpaceChange() {
+        overlayCoordinator.refreshBannerOpenActionTitle()
         overlayCoordinator.bringBannersToFrontIfNeeded()
     }
 

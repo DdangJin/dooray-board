@@ -140,6 +140,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var listHeight: NSLayoutConstraint?
     private var messageList: BannerMessageListView?
     private var footer: NSStackView?
+    private var openButton: PillActionButton?
     private var linkButton: PillActionButton?
     private var expandedAttachmentURL: URL? {
         didSet {
@@ -371,6 +372,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     public var onDismissRequested: ((BannerPanel) -> Void)?
     public var onActivateRequested: ((BannerPanel, Bool) -> Void)?
     public var onOpenAttachmentLinkRequested: ((BannerPanel, URL) -> Void)?
+    var opensRoomOnActivation: ((UUID) -> Bool)?
     public var onSnoozeRequested: ((BannerPanel) -> Void)?
     public var onSnoozeScheduleRequested: ((BannerPanel, SnoozeSchedule) -> Void)?
     public var onMuteChannelRequested: ((BannerPanel) -> Void)?
@@ -802,6 +804,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         } else {
             let created = BannerCardView(frame: rootRect)
             created.wantsLayer = true
+            created.openActionTitle = { [weak self] in self?.openActionTitle ?? "대화방 열기" }
             created.motionInputProvider = { [weak self] in
                 self?.motionInputProvider() ?? AccessibilityMotionInput()
             }
@@ -1516,11 +1519,23 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         if display { displayIfNeeded() }
     }
 
+    private var openActionTitle: String {
+        (opensRoomOnActivation?(notification.id) ?? settings.useDeepLinkOnCardClick)
+            ? "대화방 열기" : "두레이 메신저 열기"
+    }
+
+    func refreshOpenActionTitle() {
+        guard isExpanded, let openButton else { return }
+        let title = openActionTitle
+        guard openButton.title != title else { return }
+        openButton.setTitle(title, toolTip: title)
+        messageList?.toolTip = "클릭하여 \(title)"
+    }
+
     private func installExpansion(in stack: NSStackView, card: BannerCardView) {
         expansionColumn = stack
         let list = messageList ?? BannerMessageListView(frame: .zero)
         list.card = card
-        list.toolTip = "클릭하여 대화방 열기"
         list.isHidden = false
         messageList = list
         list.removeFromSuperview()
@@ -1530,6 +1545,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         list.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         if let footer {
             linkButton?.cancelPress()
+            refreshOpenActionTitle()
             stack.addArrangedSubview(footer)
             return
         }
@@ -1537,9 +1553,12 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         let collapse = PillActionButton(title: "접기", leadingSymbol: "chevron.up", toolTip: "메시지 접기") { [weak self] in
             self?.toggleExpansion()
         }
-        let open = PillActionButton(title: "대화방 열기", trailingSymbol: "arrow.up.right", toolTip: "대화방 열기") { [weak card] in
+        let title = openActionTitle
+        list.toolTip = "클릭하여 \(title)"
+        let open = PillActionButton(title: title, trailingSymbol: "arrow.up.right", toolTip: title) { [weak card] in
             card?.onActivate?(false)
         }
+        openButton = open
         let link = PillActionButton(leadingSymbol: "link", toolTip: "첨부 링크 열기") { [weak self] in
             guard let self, let url = self.expandedAttachmentURL else { return }
             self.onOpenAttachmentLinkRequested?(self, url)
@@ -1733,8 +1752,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private func buildContextMenu() -> NSMenu {
         let menu = NSMenu()
 
-        let openTitle = settings.useDeepLinkOnCardClick ? "대화방 열기" : "두레이 메신저 열기"
-        let openItem = NSMenuItem(title: openTitle, action: #selector(contextOpenBanner(_:)), keyEquivalent: "")
+        let openItem = NSMenuItem(title: openActionTitle, action: #selector(contextOpenBanner(_:)), keyEquivalent: "")
         openItem.target = self
         menu.addItem(openItem)
 

@@ -48,6 +48,7 @@ public final class BannerCardView: AccessibleCardContainerView {
     var onHideBannerStack: (() -> Void)? {
         didSet { if onHideBannerStack == nil { cancelGestures() } }
     }
+    var openActionTitle: () -> String = { "대화방 열기" }
     var messageCount = 1
     var isExpanded = false {
         didSet {
@@ -122,7 +123,7 @@ public final class BannerCardView: AccessibleCardContainerView {
                 ? "원문을 스크롤해 읽거나 동작 메뉴에서 메시지를 접을 수 있습니다."
                 : "원문을 읽으려면 동작 메뉴에서 메시지 펼치기를 선택하세요."
         }
-        return "동작 메뉴에서 대화방 열기 또는 닫기를 선택하세요."
+        return "동작 메뉴에서 \(openActionTitle()) 또는 닫기를 선택하세요."
     }
 
     public func applyDragVisualForTesting(deltaX: CGFloat) {
@@ -180,7 +181,7 @@ public final class BannerCardView: AccessibleCardContainerView {
             })
         }
         if onActivate != nil {
-            actions.append(NSAccessibilityCustomAction(name: "대화방 열기") { [weak self] in
+            actions.append(NSAccessibilityCustomAction(name: openActionTitle()) { [weak self] in
                 guard let self, let activate = self.onActivate else { return false }
                 self.logger?.log("activate", "bannerOpenRequested", fields: ["input": "accessibilityAction"])
                 activate(false)

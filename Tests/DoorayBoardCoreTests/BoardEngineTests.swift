@@ -19,7 +19,7 @@ private final class StubWorkspace: @unchecked Sendable, WorkspacePort {
     var motionInput = AccessibilityMotionInput()
 
     func isDoorayMessengerRunning() -> Bool { isRunning }
-    func activateDoorayMessenger() {}
+    func activateDoorayMessenger() -> Bool { true }
     func openURL(_ url: URL) -> Bool { true }
     func accessibilityMotionInput() -> AccessibilityMotionInput { motionInput }
     func playHighPrioritySound() {}

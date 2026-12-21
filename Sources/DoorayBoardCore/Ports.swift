@@ -279,7 +279,7 @@ public protocol HotKeyPort: AnyObject {
 
 public protocol WorkspacePort: Sendable {
     func isDoorayMessengerRunning() -> Bool
-    func activateDoorayMessenger()
+    func activateDoorayMessenger() -> Bool
     func openURL(_ url: URL) -> Bool
     func accessibilityMotionInput() -> AccessibilityMotionInput
     func playHighPrioritySound()

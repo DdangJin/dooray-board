@@ -11,6 +11,14 @@ public final class BoardCardView: AccessibleCardContainerView {
     private var isExpanded: Bool
     private var fontMultiplier: Double
     private var useDeepLinkOnCardClick: Bool
+    var opensRoomOnActivation: (() -> Bool)?
+
+    private var openActionTitle: String {
+        if opensRoomOnActivation?() ?? useDeepLinkOnCardClick {
+            return card.isThread ? "글타래 열기" : "대화방 열기"
+        }
+        return "Dooray 메신저 열기"
+    }
     private var privacyModeEnabled: Bool
     private var mentionRule: MentionRule
     private var mentionBuilder: MentionAttributedTextBuilder
@@ -1848,7 +1856,7 @@ public final class BoardCardView: AccessibleCardContainerView {
 
     override public func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
         var actions: [NSAccessibilityCustomAction] = [
-            NSAccessibilityCustomAction(name: card.isThread ? "글타래 열기" : "대화방 열기") { [weak self] in
+            NSAccessibilityCustomAction(name: openActionTitle) { [weak self] in
                 self?.onActivate(false)
                 return true
             },
@@ -2100,7 +2108,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     private func buildContextMenu() -> NSMenu {
         let menu = NSMenu()
         let openItem = NSMenuItem(
-            title: useDeepLinkOnCardClick ? (card.isThread ? "글타래 열기" : "대화방 열기") : "Dooray 메신저 열기",
+            title: openActionTitle,
             action: #selector(contextOpenCard(_:)),
             keyEquivalent: ""
         )

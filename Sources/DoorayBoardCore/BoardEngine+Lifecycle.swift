@@ -2,6 +2,18 @@ import Foundation
 
 // MARK: - Activation, Deep-Link Policy & Display Lifecycle
 
+public enum DoorayMemberID {
+    private static let newsTitles = ["Dooray! News", "Dooray! 뉴스", "두레이! 뉴스"]
+
+    public static func resolve(configured: String?, lookup: (String) -> String?) -> String? {
+        if let configured, !configured.isEmpty { return configured }
+        for title in newsTitles {
+            if let id = lookup(title) { return id }
+        }
+        return nil
+    }
+}
+
 extension BoardEngine {
     public static func shouldUseDeepLink(
         channelId: String?,
@@ -29,8 +41,15 @@ extension BoardEngine {
         return completeActivation(context: context, optionPressed: optionPressed)
     }
 
+    package func opensRoomOnActivation(cardId: UUID) -> Bool {
+        guard let context = prepareActivationContext(cardId: cardId, backfillCard: false) else { return false }
+        return activationURL(
+            context: context, optionPressed: false,
+            isRunning: workspace?.isDoorayMessengerRunning() ?? true, activeChannelId: readSyncWatcher?.activeChannelId
+        ) != nil
+    }
+
     private struct ActivationContext {
-        let cardTitle: String
         let navChannelId: String?
         let directChannelId: String?
         let threadId: String?
@@ -44,7 +63,7 @@ extension BoardEngine {
         let snapshotAfter: BoardSnapshot
     }
 
-    private func prepareActivationContext(cardId: UUID) -> ActivationContext? {
+    private func prepareActivationContext(cardId: UUID, backfillCard: Bool = true) -> ActivationContext? {
         lock.lock()
         defer { lock.unlock() }
 
@@ -66,17 +85,19 @@ extension BoardEngine {
                !_snapshot.cards[cardIdx].containsOnlyTest,
                let resolved = lookupChannelIdForTitleLocked(cardTitle, settings: settings),
                !resolved.isEmpty {
-                let beforeCount = _snapshot.cards.count
-                let beforeIds = _snapshot.cards.map(\.id)
                 channelId = resolved
-                _snapshot.cards[cardIdx].channelId = resolved
-                for j in _snapshot.cards[cardIdx].messages.indices where _snapshot.cards[cardIdx].messages[j].channelId == nil {
-                    _snapshot.cards[cardIdx].messages[j].channelId = resolved
-                    _snapshot.cards[cardIdx].messages[j].channelIdInferredFromTitle = true
+                if backfillCard {
+                    let beforeCount = _snapshot.cards.count
+                    let beforeIds = _snapshot.cards.map(\.id)
+                    _snapshot.cards[cardIdx].channelId = resolved
+                    for j in _snapshot.cards[cardIdx].messages.indices where _snapshot.cards[cardIdx].messages[j].channelId == nil {
+                        _snapshot.cards[cardIdx].messages[j].channelId = resolved
+                        _snapshot.cards[cardIdx].messages[j].channelIdInferredFromTitle = true
+                    }
+                    mergeCardsWithSameChannelIdLocked(to: &preEffects)
+                    sortAndCapCardsLocked(effects: &preEffects)
+                    boardCardsMutated = (_snapshot.cards.count != beforeCount) || (_snapshot.cards.map(\.id) != beforeIds)
                 }
-                mergeCardsWithSameChannelIdLocked(to: &preEffects)
-                sortAndCapCardsLocked(effects: &preEffects)
-                boardCardsMutated = (_snapshot.cards.count != beforeCount) || (_snapshot.cards.map(\.id) != beforeIds)
             }
         } else if let banner = bannerNotifications.first(where: { $0.id == cardId }) {
             thread = banner.thread
@@ -99,20 +120,12 @@ extension BoardEngine {
             }
         }
 
-        let memberId: String?
-        if let configured = settings.doorayMemberId, !configured.isEmpty {
-            memberId = configured
-        } else {
-            memberId = lookupChannelIdForTitleLocked("Dooray! News", settings: settings)
-        }
-
         return ActivationContext(
-            cardTitle: cardTitle,
             navChannelId: navChannelId,
             directChannelId: channelId,
             threadId: thread?.channelId,
             channelSeq: channelSeq,
-            memberId: memberId,
+            memberId: activationMemberIDLocked(settings: settings),
             settings: settings,
             bannerNotificationId: bannerNotificationId,
             boardCardsMutated: boardCardsMutated,
@@ -122,19 +135,34 @@ extension BoardEngine {
         )
     }
 
+    private func activationMemberIDLocked(settings: SettingsSnapshot) -> String? {
+        DoorayMemberID.resolve(configured: settings.doorayMemberId) { title in
+            lookupChannelIdForTitleLocked(title, settings: settings)
+        }
+    }
+
+    private func activationURL(
+        context: ActivationContext, optionPressed: Bool, isRunning: Bool, activeChannelId: String?
+    ) -> URL? {
+        guard Self.shouldUseDeepLink(
+            channelId: context.navChannelId,
+            activeChannelId: activeChannelId,
+            isDoorayRunning: isRunning,
+            preferDeepLink: context.settings.useDeepLinkOnCardClick,
+            optionPressed: optionPressed
+        ) else { return nil }
+        return deepLinkResolver?.buildChannelURL(channelId: context.navChannelId, memberId: context.memberId)
+    }
+
     private func completeActivation(context: ActivationContext, optionPressed: Bool) -> [BoardEffect] {
         // External workspace / deepLinkResolver I/O executes cleanly outside BoardEngine.lock
         let isRunning = workspace?.isDoorayMessengerRunning() ?? true
         let activeCh = readSyncWatcher?.activeChannelId
 
         let action: ActivationAction
-        if Self.shouldUseDeepLink(
-            channelId: context.navChannelId,
-            activeChannelId: activeCh,
-            isDoorayRunning: isRunning,
-            preferDeepLink: context.settings.useDeepLinkOnCardClick,
-            optionPressed: optionPressed
-        ), let url = deepLinkResolver?.buildChannelURL(channelId: context.navChannelId, memberId: context.memberId) {
+        if let url = activationURL(
+            context: context, optionPressed: optionPressed, isRunning: isRunning, activeChannelId: activeCh
+        ) {
             action = .openDeepLink(url)
             logger?.log("activate", "deepLink", fields: [
                 "hasChannelId": .bool(context.navChannelId != nil),
@@ -206,19 +234,12 @@ extension BoardEngine {
                     }
                 }
             }
-            let memberId: String?
-            if let configured = settings.doorayMemberId, !configured.isEmpty {
-                memberId = configured
-            } else {
-                memberId = lookupChannelIdForTitleLocked("Dooray! News", settings: settings)
-            }
             let context = ActivationContext(
-                cardTitle: recent.title,
                 navChannelId: navChannelId,
                 directChannelId: directChannelId,
                 threadId: recent.thread?.channelId,
                 channelSeq: recent.channelSeq,
-                memberId: memberId,
+                memberId: activationMemberIDLocked(settings: settings),
                 settings: settings,
                 bannerNotificationId: nil,
                 boardCardsMutated: false,

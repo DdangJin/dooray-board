@@ -5,6 +5,63 @@ import XCTest
 
 @MainActor
 final class AppSessionCoordinatorTests: XCTestCase {
+    func testActivationLabelsMatchConfiguredOpenDestination() throws {
+        for (enabled, running, activeChannel, canResolve, opensRoom) in [
+            (true, true, nil as String?, true, true),
+            (false, true, nil, true, false),
+            (false, false, nil, true, true),
+            (true, true, "42", true, false),
+            (true, true, nil, false, false)
+        ] {
+            for surface in ["banner menu", "banner footer", "banner VoiceOver", "board VoiceOver"] {
+                let mode: DisplayMode = surface.hasPrefix("banner") ? .banner : .dedicatedBoard
+                let h = makeHarness(initialSettings: SettingsSnapshot(
+                    displayMode: mode, toastDuration: 0, useDeepLinkOnCardClick: enabled
+                ), canResolveDeepLink: canResolve)
+                defer { h.overlay.stop() }
+                h.workspace.doorayRunning = running
+                h.readSyncWatcher.activeChannelId = activeChannel
+                h.coordinator.handleWatcherEvent(.notifications([
+                    bannerNote(1, "First reply"), bannerNote(2, "Second reply")
+                ]))
+
+                if mode == .banner {
+                    let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+                    try XCTUnwrap(panel.onToggleExpansionRequested)(panel)
+                    XCTAssertTrue(panel.isExpanded)
+                    let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+                    let menu = panel.contextMenuForTesting()
+                    let expected = opensRoom ? "대화방 열기" : "두레이 메신저 열기"
+                    XCTAssertEqual(menu.items.first?.title, expected)
+                    switch surface {
+                    case "banner menu":
+                        menu.performActionForItem(at: 0)
+                    case "banner footer":
+                        let open = try XCTUnwrap(card.actionButtons.compactMap { $0 as? PillActionButton }
+                            .first { $0.title.hasSuffix("열기") })
+                        XCTAssertEqual(open.title, expected)
+                        XCTAssertEqual(open.toolTip, expected)
+                        XCTAssertEqual(open.accessibilityLabel(), expected)
+                        XCTAssertTrue(open.accessibilityPerformPress())
+                    default:
+                        let open = try XCTUnwrap(card.accessibilityCustomActions()?.first { $0.name.hasSuffix("열기") })
+                        XCTAssertEqual(open.name, expected)
+                        XCTAssertTrue(open.handler?() == true)
+                    }
+                } else {
+                    let card = try XCTUnwrap(h.overlay.boardPanelForTesting?.cardViewsForTesting.first)
+                    let expected = opensRoom ? "대화방 열기" : "Dooray 메신저 열기"
+                    XCTAssertEqual(card.contextMenuForTesting().items.first?.title, expected)
+                    let open = try XCTUnwrap(card.accessibilityCustomActions()?.first { $0.name.hasSuffix("열기") })
+                    XCTAssertEqual(open.name, expected)
+                    XCTAssertTrue(open.handler?() == true)
+                }
+                XCTAssertEqual(h.workspace.openedURLs.map(\.path), opensRoom ? ["/messenger/channel/42"] : [], surface)
+                XCTAssertEqual(h.workspace.activateCount, opensRoom ? 0 : 1, surface)
+            }
+        }
+    }
+
     func testOpeningWokenBannerDoesNotRestoreItWhenSwitchingToBoard() throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner))
         defer { h.overlay.stop() }
@@ -30,18 +87,18 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(board.cardViewsForTesting.count, 0)
     }
 
-    private func attachmentBannerFixture() throws -> (Harness, BannerPanel, URL) {
+    private func attachmentBannerFixture(messageCount: Int = 2) throws -> (Harness, BannerPanel, URL) {
         let h = makeHarness(initialSettings: SettingsSnapshot(
             displayMode: .banner, filterMode: .priorityAll, toastDuration: 0
         ))
         h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
         let url = try XCTUnwrap(URL(string: "https://example.invalid/tasks/77"))
-        let items = ["First reply", "Second reply"].enumerated().map { index, body in
+        let items = ["First reply", "Second reply"].suffix(messageCount).enumerated().map { index, body in
             NotificationClassifier.makeNotification(
                 recId: Int64(index + 1), title: "Project", subtitle: nil, body: body,
                 deliveredDate: h.clock.now().addingTimeInterval(Double(index - 2)),
                 isTest: false, channelId: "77",
-                attachment: index == 1
+                attachment: index == messageCount - 1
                     ? NotificationAttachment(title: "Task #77", text: nil, titleLink: url.absoluteString, colorHex: nil)
                     : nil,
                 rule: h.settings.load().mentionRule
@@ -49,8 +106,58 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
         h.coordinator.handleWatcherEvent(.notifications(items))
         let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
-        XCTAssertEqual(panel.coalescedMessageCount, 2)
+        XCTAssertEqual(panel.coalescedMessageCount, messageCount)
         return (h, panel, try XCTUnwrap(panel.notification.attachment?.validLinkURL))
+    }
+
+    func testAttachmentOpenEndsVoiceOverNavigationWithoutAppResign() throws {
+        for messageCount in [1, 2] {
+            for openAttachment in [true, false] {
+                let (h, panel, url) = try attachmentBannerFixture(messageCount: messageCount)
+                defer { h.overlay.stop() }
+                let target = try XCTUnwrap(h.overlay.beginBannerNavigation())
+                XCTAssertTrue(target.window === panel)
+                XCTAssertTrue(h.overlay.takeBannerFocusTarget(applicationActive: true) === target)
+                let next = bannerNote(3, "Queued message", room: "88")
+                h.coordinator.handleWatcherEvent(.notifications([next]))
+                let waiting = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first { $0.notification.id == next.id })
+                XCTAssertFalse(waiting.isVisible)
+
+                let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+                let open: () -> Bool
+                if openAttachment {
+                    if messageCount > 1 {
+                        let expand = try XCTUnwrap(card.accessibilityCustomActions()?.first { $0.name.hasSuffix("펼치기") })
+                        XCTAssertTrue(expand.handler?() == true)
+                        let link = try XCTUnwrap(card.actionButtons.first { $0.toolTip == "첨부 링크 열기" })
+                        open = link.accessibilityPerformPress
+                    } else {
+                        let link = try XCTUnwrap(card.attachmentBoxes.first)
+                        open = link.accessibilityPerformPress
+                    }
+                } else {
+                    let action = try XCTUnwrap(card.accessibilityCustomActions()?.first { $0.name == "대화방 열기" })
+                    open = { action.handler?() == true }
+                }
+                h.workspace.openURLResult = false
+                XCTAssertTrue(open())
+                XCTAssertTrue(h.overlay.bannerAccessibilityFocus === target)
+                XCTAssertTrue(panel.isVisible)
+                XCTAssertFalse(waiting.isVisible)
+                XCTAssertEqual(h.engine.snapshot.dailyHandledCount, 0)
+
+                h.workspace.openURLResult = true
+                XCTAssertTrue(open())
+                let context = "messages=\(messageCount), attachment=\(openAttachment)"
+                XCTAssertEqual(h.workspace.openedURLs.map(\.path),
+                               Array(repeating: openAttachment ? url.path : "/messenger/channel/77", count: 2), context)
+                XCTAssertEqual(h.engine.snapshot.dailyHandledCount, messageCount, context)
+                XCTAssertEqual(h.overlay.activeBannerPanelsForTesting.map(\.notification.id), [next.id], context)
+                XCTAssertNil(h.overlay.bannerAccessibilityFocus, context)
+                XCTAssertFalse(panel.isVisible, context)
+                XCTAssertTrue(waiting.isVisible, context)
+            }
+        }
     }
 
     func testBannerDeepLinkRejectionKeepsExpandedGroupAvailable() throws {
@@ -82,6 +189,49 @@ final class AppSessionCoordinatorTests: XCTestCase {
             XCTAssertEqual(h.overlay.activeBannerCount, 0)
             XCTAssertEqual(h.engine.visibleCount, 0)
             XCTAssertEqual(h.engine.snapshot.dailyHandledCount, 2)
+        }
+    }
+
+    func testRejectedMessengerOpenKeepsBannerAvailable() throws {
+        for (running, viaHotKey) in [(false, false), (false, true), (true, false), (true, true)] {
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: .banner, filterMode: .priorityAll, toastDuration: 0
+            ))
+            defer { h.overlay.stop() }
+            h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+            h.workspace.doorayRunning = running
+            let notification = DoorayNotification(
+                recId: 1, title: "Project", subtitle: nil, body: "Review starts after lunch",
+                deliveredDate: h.clock.now(), isTest: false, channelId: nil
+            )
+            h.coordinator.handleWatcherEvent(.notifications([notification]))
+            let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+            let open = {
+                if viaHotKey {
+                    try XCTUnwrap(h.hotKeys.onAction)(.openTopPriorityRoom)
+                } else {
+                    try XCTUnwrap(panel.onActivateRequested)(panel, false)
+                }
+            }
+
+            h.workspace.activateResult = false
+            try open()
+            XCTAssertEqual(h.workspace.activateCount, 1)
+            XCTAssertTrue(h.workspace.openedURLs.isEmpty)
+            XCTAssertEqual(h.workspace.doorayRunning, running)
+            XCTAssertEqual(h.overlay.activeBannerCount, 1, "Preserve the banner if Messenger rejects the request")
+            XCTAssertEqual(h.engine.visibleCount, 1, "Keep the unopened notification available")
+            XCTAssertEqual(h.engine.snapshot.dailyHandledCount, 0, "Do not count a rejected request as handled")
+
+            guard h.overlay.activeBannerCount == 1 else { continue }
+            h.workspace.activateResult = true
+            try open()
+            XCTAssertEqual(h.workspace.activateCount, 2)
+            XCTAssertTrue(h.workspace.openedURLs.isEmpty)
+            XCTAssertTrue(h.workspace.doorayRunning)
+            XCTAssertEqual(h.overlay.activeBannerCount, 0)
+            XCTAssertEqual(h.engine.visibleCount, 0)
+            XCTAssertEqual(h.engine.snapshot.dailyHandledCount, 1)
         }
     }
 
@@ -439,6 +589,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
     private final class FakeWorkspace: @unchecked Sendable, WorkspacePort {
         var doorayRunning = true
+        var activateResult = true
         var openedURLs: [URL] = []
         var openURLResult = true
         var activateCount = 0
@@ -446,7 +597,11 @@ final class AppSessionCoordinatorTests: XCTestCase {
         var motionInput = AccessibilityMotionInput()
 
         func isDoorayMessengerRunning() -> Bool { doorayRunning }
-        func activateDoorayMessenger() { activateCount += 1 }
+        func activateDoorayMessenger() -> Bool {
+            activateCount += 1
+            if activateResult { doorayRunning = true }
+            return activateResult
+        }
         func openURL(_ url: URL) -> Bool {
             openedURLs.append(url)
             return openURLResult
@@ -490,7 +645,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
         extraDisplays: [DisplayDescriptor] = [],
         displaysProvider: (() -> [DisplayDescriptor])? = nil,
         logger: (any LoggerPort)? = nil,
-        bannerCalendar: Calendar? = nil
+        bannerCalendar: Calendar? = nil,
+        canResolveDeepLink: Bool = true
     ) -> Harness {
         let clock = FixedClock(now)
         let cal = FixedCalendar()
@@ -526,7 +682,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             calendar: cal,
             settingsStore: settings,
             scheduler: InlineScheduler(),
-            deepLinkResolver: FakeDeepLinkResolver(),
+            deepLinkResolver: canResolveDeepLink ? FakeDeepLinkResolver() : nil,
             workspace: workspace,
             readSyncWatcher: readSync
         )

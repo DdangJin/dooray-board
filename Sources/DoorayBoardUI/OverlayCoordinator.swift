@@ -61,6 +61,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     private let calendar: Calendar
 
     public var onActivationAction: ((ActivationAction) -> Bool)?
+    var opensRoomOnActivation: ((UUID) -> Bool)?
     var onBannerActivationSucceeded: ((UUID) -> Void)?
     public var onPlayHighPrioritySound: (() -> Void)?
     public var onBannerDismissed: ((DoorayNotification) -> Void)?
@@ -78,7 +79,6 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     public var onCardSnooze: ((UUID, SnoozeSchedule) -> Void)?
     public var onWakeSnoozedCard: ((UUID) -> Void)?
     public var onWakeAllSnoozed: (() -> Void)?
-    public var onCardOpenLink: ((UUID, URL) -> Void)?
     public var onDismissBotCards: (() -> Void)?
     public var onHideBoard: (() -> Void)?
     public var onSelectDisplay: ((String, UInt32?) -> Void)?
@@ -338,6 +338,10 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         }
     }
 
+    func refreshBannerOpenActionTitle() {
+        expandedBanner?.refreshOpenActionTitle()
+    }
+
     public func refreshSharingType() {
         let hide = settingsProvider().hideFromScreenSharing
         boardPanel?.updateSharingType(hideFromScreenSharing: hide)
@@ -554,6 +558,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
 
     private func wireBoardCallbacks(_ panel: DedicatedBoardPanel) {
         panel.onCardActivate = { [weak self] id, opt in self?.onCardActivate?(id, opt) }
+        panel.opensRoomOnActivation = opensRoomOnActivation
         panel.onCardDismiss = { [weak self] id in self?.onCardDismiss?(id) }
         panel.onChannelMute = { [weak self] title in self?.onChannelMute?(title) }
         panel.onChannelMuteTemporarily = { [weak self] title, dur in self?.onChannelMuteTemporarily?(title, dur) }
@@ -563,7 +568,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         panel.onCardSnooze = { [weak self] id, schedule in self?.onCardSnooze?(id, schedule) }
         panel.onWakeSnoozedCard = { [weak self] id in self?.onWakeSnoozedCard?(id) }
         panel.onWakeAllSnoozed = { [weak self] in self?.onWakeAllSnoozed?() }
-        panel.onCardOpenLink = { [weak self] id, url in self?.onCardOpenLink?(id, url) }
+        panel.onCardOpenLink = { [weak self] _, url in self?.apply([.executeActivation(.openExternalURL(url))]) }
         panel.onDismissBotCards = { [weak self] in self?.onDismissBotCards?() }
         panel.onHideBoard = { [weak self] in self?.onHideBoard?() }
         panel.onSelectDisplay = { [weak self] name, dispId in self?.onSelectDisplay?(name, dispId) }
@@ -811,6 +816,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             onSnoozeRequested: snoozeHandler
         )
         panel.logger = logger
+        panel.opensRoomOnActivation = opensRoomOnActivation
         panel.onHideBannerStackRequested = { [weak self, weak panel] in
             guard let self, let panel, self.activeBanners.contains(where: { $0 === panel }) else { return }
             self.onHideBannerStack?()
@@ -848,11 +854,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         } : nil
         panel.onOpenAttachmentLinkRequested = { [weak self] p, url in
             guard let self, self.activeBanners.contains(where: { $0 === p }) else { return }
-            if let onCardOpenLink = self.onCardOpenLink {
-                onCardOpenLink(p.notification.id, url)
-            } else {
-                _ = self.onActivationAction?(.openExternalURL(url))
-            }
+            self.apply([.executeBannerActivation(.openExternalURL(url), notificationId: p.notification.id)])
         }
 
         return panel

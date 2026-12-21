@@ -908,8 +908,12 @@ final class IntegrationWiringTests: XCTestCase {
         )
         defer { coordinator.stop() }
 
-        coordinator.onCardOpenLink = { [weak coordinator] id, url in
+        coordinator.onActivationAction = { action in
+            guard case .openExternalURL(let url) = action else { return false }
             openedURLs.append(url)
+            return true
+        }
+        coordinator.onBannerActivationSucceeded = { [weak coordinator] id in
             coordinator?.apply(engine.bannerActivationDidSucceed(notificationId: id))
         }
 

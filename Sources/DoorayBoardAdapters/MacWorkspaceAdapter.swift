@@ -9,13 +9,12 @@ public struct MacWorkspaceAdapter: WorkspacePort {
         !NSRunningApplication.runningApplications(withBundleIdentifier: AppConstants.doorayBundleID).isEmpty
     }
 
-    public func activateDoorayMessenger() {
+    public func activateDoorayMessenger() -> Bool {
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: AppConstants.doorayBundleID)
         if let app = running.first {
-            app.activate()
-        } else {
-            NSWorkspace.shared.open(URL(fileURLWithPath: AppConstants.doorayAppPath))
+            return app.activate()
         }
+        return NSWorkspace.shared.open(URL(fileURLWithPath: AppConstants.doorayAppPath))
     }
 
     public func openURL(_ url: URL) -> Bool {
