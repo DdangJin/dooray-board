@@ -129,6 +129,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     private var hoverPinnedForTesting = false
     private var isContextMenuOpen = false
     private var isClosing = false
+    private var isDisplaySleeping = false
     var awaitingPresentation = false
     private(set) var navigating = false
     private(set) var isExpanded = false
@@ -175,6 +176,12 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         guard compact != value else { return }
         compact = value
         render(applyFrame: false)
+    }
+
+    func setDisplaySleeping(_ sleeping: Bool) {
+        guard isDisplaySleeping != sleeping else { return }
+        isDisplaySleeping = sleeping
+        syncPauseState()
     }
 
     func setSpaceHidden(_ hidden: Bool) {
@@ -1700,7 +1707,8 @@ public final class BannerPanel: NonActivatingOverlayPanel {
     }
 
     private var dismissPaused: Bool {
-        isHovered || isContextMenuOpen || navigating || isExpanded || isSpaceHidden || isClosing || awaitingPresentation
+        isHovered || isContextMenuOpen || navigating || isExpanded || isSpaceHidden || isClosing
+            || awaitingPresentation || isDisplaySleeping
     }
 
     private var elapsedDismissTime: TimeInterval {

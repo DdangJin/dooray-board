@@ -365,11 +365,12 @@ final class BannerExpansionPlacementTests: XCTestCase {
             }
             XCTAssertFalse(panel.isExpanded, transition)
             XCTAssertFalse(coordinator.isMonitoringBannerExpansion, transition)
-            if transition == "display gone" {
-                XCTAssertFalse(panel.isVisible)
+            if transition == "sleep" || transition == "display gone" {
+                if transition == "display gone" { XCTAssertFalse(panel.isVisible) }
                 XCTAssertFalse(panel.hasDismissTimerForTesting)
                 fixture.uptime += 60
                 fixture.displayAvailable = true
+                coordinator.setDisplaySleeping(false)
                 coordinator.relayoutIfNeeded()
                 XCTAssertTrue(panel.isVisible)
                 XCTAssertTrue(panel.hasDismissTimerForTesting)

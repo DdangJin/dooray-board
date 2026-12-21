@@ -3272,6 +3272,131 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    func testQueuedBannerDoesNotExpireBeforeDisplayWake() async throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .banner, toastDuration: 0.05, playSoundOnHighPriority: true
+        ))
+        defer { h.overlay.stop() }
+        h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+        var note = bannerNote(1, "Review the draft")
+        note.priority = .mention
+
+        let expiry = expectation(description: "The scheduled countdown dismisses the banner")
+        let dismiss = try XCTUnwrap(h.overlay.onBannerDismissed)
+        var expiredWhileSleeping = false
+        h.overlay.onBannerDismissed = { notification in
+            dismiss(notification)
+            expiredWhileSleeping = h.engine.snapshot.isDisplaySleeping
+            expiry.fulfill()
+        }
+
+        try await deliverQueuedNotificationAfterDisplaySleep(note, in: h)
+        XCTAssertTrue(h.engine.snapshot.isDisplaySleeping)
+        XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty)
+        XCTAssertEqual(h.workspace.soundCount, 1)
+        // Drive the real timer if the sleeping arrival incorrectly armed it.
+        let armedDuringSleep = h.overlay.activeBannerPanelsForTesting.contains(where: \.hasDismissTimerForTesting)
+        if armedDuringSleep || expiredWhileSleeping {
+            let result = await XCTWaiter.fulfillment(of: [expiry], timeout: 1)
+            XCTAssertEqual(result, .completed)
+        }
+        XCTAssertFalse(expiredWhileSleeping, "The actual banner timer fired before display wake")
+        XCTAssertEqual(h.engine.snapshot.dailyHandledCount, 0)
+
+        h.coordinator.handleDisplayOrSystemWake()
+        XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), [note.id])
+        XCTAssertEqual(h.workspace.soundCount, 1)
+        guard !armedDuringSleep, !expiredWhileSleeping else { return }
+        let result = await XCTWaiter.fulfillment(of: [expiry], timeout: 1)
+        XCTAssertEqual(result, .completed)
+        XCTAssertEqual(h.overlay.activeBannerCount, 0)
+        XCTAssertEqual(h.engine.snapshot.dailyHandledCount, 1)
+    }
+
+    func testQueuedBannerCoalescesWithoutExpiringExistingPanelDuringSleep() async throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 10))
+        defer { h.overlay.stop() }
+        let first = bannerNote(1, "Review the draft")
+        let second = bannerNote(2, "Send the revised version")
+        h.coordinator.handleWatcherEvent(.notifications([first]))
+        let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        XCTAssertTrue(panel.hasDismissTimerForTesting)
+
+        try await deliverQueuedNotificationAfterDisplaySleep(second, in: h)
+        XCTAssertEqual(panel.groupedNotifications.map(\.id), [first.id, second.id])
+        XCTAssertFalse(panel.hasDismissTimerForTesting)
+
+        h.coordinator.handleDisplayOrSystemWake()
+        XCTAssertTrue(h.overlay.activeBannerPanelsForTesting.first === panel)
+        XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), [first.id, second.id])
+        XCTAssertTrue(panel.hasDismissTimerForTesting)
+    }
+
+    func testDisplayWakeDoesNotReviveClosedOrReadBanners() async throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
+        defer { h.overlay.stop() }
+        let first = bannerNote(1, "Review the draft", room: "42")
+        let pending = bannerNote(2, "Send the revised version", room: "43")
+        h.coordinator.handleWatcherEvent(.notifications([first]))
+        let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        let close = try XCTUnwrap(panel.onDismissRequested)
+
+        try await deliverQueuedNotificationAfterDisplaySleep(pending, in: h)
+        XCTAssertEqual(h.engine.visibleCount, 2)
+        close(panel)
+        h.coordinator.handleReadSyncEvent(.channelRead(
+            channelId: "43", knownTitles: [], observedAt: pending.deliveredDate
+        ))
+        XCTAssertEqual(h.engine.snapshot.dailyHandledCount, 2)
+
+        h.coordinator.handleDisplayOrSystemWake()
+        let current = bannerNote(3, "Review the next draft", room: "42")
+        h.coordinator.handleWatcherEvent(.notifications([current]))
+        close(panel)
+        XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), [current.id])
+        XCTAssertEqual(h.engine.snapshot.dailyHandledCount, 2)
+    }
+
+    func testQueuedBannerRespectsLockHiddenStackAndPause() async throws {
+        for transition in ["lock", "hide", "pause"] {
+            let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
+            defer { h.overlay.stop() }
+            let note = bannerNote(1, "Review the draft")
+            if transition == "pause" { h.coordinator.toggleManualPause() }
+            try await deliverQueuedNotificationAfterDisplaySleep(note, in: h)
+            if transition == "lock" { h.coordinator.handleScreenLocked() }
+            if transition == "hide" { h.coordinator.setBannerStackHidden(true) }
+
+            h.coordinator.handleDisplayOrSystemWake()
+            XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty, transition)
+            switch transition {
+            case "lock":
+                h.coordinator.handleScreenUnlocked()
+                XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty)
+            case "hide":
+                XCTAssertTrue(h.engine.snapshot.isBannerStackHidden)
+                h.coordinator.setBannerStackHidden(false)
+                XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), [note.id])
+            default:
+                XCTAssertEqual(h.engine.snapshot.pausedArrivalCount, 1)
+                h.coordinator.toggleManualPause()
+                XCTAssertTrue(h.overlay.presentedBannerDeliveries.isEmpty)
+            }
+        }
+    }
+
+    private func deliverQueuedNotificationAfterDisplaySleep(_ note: DoorayNotification, in h: Harness) async throws {
+        let callback = try XCTUnwrap(h.watcher.onEvent)
+        // Match the main-queue delivery and the synchronous sleep observer transition.
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                callback(.notifications([note]))
+                continuation.resume()
+            }
+            h.coordinator.handleDisplaySleeping()
+        }
+    }
+
     func testDisplaySleepDoesNotRearmMaintenanceUntilWake() {
         let h = makeHarness()
         defer { h.overlay.stop() }

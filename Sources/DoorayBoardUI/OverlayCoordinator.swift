@@ -315,11 +315,9 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         isDisplaySleeping = sleeping
         if sleeping { interruptPlacementSampling() }
         boardPanel?.setDisplaySleeping(sleeping)
-        defer { refreshBannerSummaries() }
-        if sleeping, expandedBanner != nil {
-            clearExpansion()
-            relayoutIfNeeded()
-        }
+        for panel in activeBanners { panel.setDisplaySleeping(sleeping) }
+        if sleeping { clearExpansion() }
+        refreshBannerSummaries()
     }
 
     public func stop() {
@@ -409,7 +407,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         if settings.displayMode == .dedicatedBoard {
             renderBoardIfEligible(latestSnapshot)
         }
-        guard !activeBanners.isEmpty || !navigationPanels.isEmpty else { return }
+        // Arrivals can still be reconciled after the sleep notification, but only wake can present them.
+        guard !isDisplaySleeping, !activeBanners.isEmpty || !navigationPanels.isEmpty else { return }
         guard let display = resolveTargetDisplay(settings: settings) else {
             bannerDisplayMissing = true
             for panel in activeBanners {
@@ -775,6 +774,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             let group = groups[index]
             let panel = makeBannerPanel(group[0], settings: settings)
             panel.awaitingPresentation = true
+            panel.setDisplaySleeping(isDisplaySleeping)
             if let source = old.first(where: { panel in group.contains { panel.containsNotification(id: $0.id) } }) {
                 panel.inheritDismissLifetime(from: source)
             }
@@ -790,7 +790,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
             guard let panel = match, panel.groupedNotifications != group else { continue }
             let arrival = group.first { $0.id == arrivingID && !panel.containsNotification(id: $0.id) }
             let previousCount = panel.coalescedMessageCount
-            panel.replaceBannerGroup(group, settings: settings, animatingArrival: arrival != nil)
+            panel.replaceBannerGroup(group, settings: settings, animatingArrival: arrival != nil && !isDisplaySleeping)
             if let arrival {
                 logger?.log("toast", "coalesced", fields: arrival.logFields)
                 if panel.coalescedMessageCount > previousCount {
