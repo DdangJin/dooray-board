@@ -218,7 +218,10 @@ public enum CardSummaryPolicy {
     }
 
     private static func isSubstantive(_ message: DoorayNotification) -> Bool {
-        message.attachment?.hasContent == true || !isTrivialAcknowledgment(message.cleanBody)
+        if message.hasMediaPlaceholder {
+            return message.attachment?.title?.isEmpty == false || message.attachment?.text?.isEmpty == false
+        }
+        return message.attachment?.hasContent == true || !isTrivialAcknowledgment(message.cleanBody)
     }
 
     private static func promptExcerpt(_ text: String, limit: Int) -> String {

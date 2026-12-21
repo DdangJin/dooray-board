@@ -900,6 +900,7 @@ extension BoardEngine {
               existing.cleanBody == incoming.cleanBody,
               (existing.attachment?.title ?? "") == (incoming.attachment?.title ?? ""),
               (existing.attachment?.text ?? "") == (incoming.attachment?.text ?? ""),
+              existing.attachment?.titleLink == incoming.attachment?.titleLink,
               existing.channelSeq == nil, incoming.channelSeq == nil,
               existing.mediaKind == nil, incoming.mediaKind == nil else {
             return false

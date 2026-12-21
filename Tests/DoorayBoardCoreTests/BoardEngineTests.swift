@@ -1187,6 +1187,48 @@ struct BoardEngineTests {
         }
     }
 
+    @Test(arguments: [false, true])
+    func migratedBotAttachmentLinks(sameLink: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner))
+        let links = ["https://example.invalid/first", "https://example.invalid/\(sameLink ? "first" : "second")"]
+        var ids: [UUID] = []
+        for (index, link) in links.enumerated() {
+            let item = makeNotif(recId: Int64(index + 1), title: "Grafana Alerts", body: "Grafana: [FIRING:1] Alert",
+                                 deliveredDate: h.clock.now(), channelId: "123")
+            try #require(item.priority == .bot)
+            let request = try #require(h.engine.show(item).compactMap { effect -> (UUID, String)? in
+                guard case let .requestAttachmentEnrichment(notification, channel) = effect else { return nil }
+                return (notification.id, channel)
+            }.first)
+            let attachment = NotificationAttachment(title: "Incident", text: "Investigate", titleLink: link, colorHex: nil)
+            try #require(h.engine.applyAttachment(notificationId: request.0, channelId: request.1, attachment: attachment).applied)
+            ids.append(item.id)
+            h.clock.advance(by: 1)
+        }
+        try #require(h.engine.bannerNotifications.map(\.id) == ids)
+        try #require(h.engine.bannerNotifications.compactMap { $0.attachment?.titleLink } == links)
+        h.engine.switchDisplayMode()
+        let rows = h.engine.snapshot.cards.flatMap(\.messages)
+        #expect(rows.compactMap { $0.attachment?.titleLink } == (sameLink ? [links[0]] : links.reversed().map { $0 }))
+    }
+
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner], [false, true])
+    func stickerOnlyDoesNotRequestBoardSummary(mode: DisplayMode, substantive: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, enableOnDeviceSummary: true))
+        let items = (1...3).map { index in
+            makeNotif(recId: Int64(index), title: "Example",
+                      body: substantive ? "Sender: Compare report \(index)" : "Sender: 스티커를 보냈습니다.",
+                      deliveredDate: h.clock.now().addingTimeInterval(Double(index)), channelId: "123")
+        }
+        try #require(items.allSatisfy { ($0.mediaKind == .sticker) == !substantive })
+        let effects = h.engine.showBatch(items)
+        let requests = effects.filter {
+            if case .requestCardSummary = $0 { return true }
+            return false
+        }
+        #expect(requests.count == (mode == .dedicatedBoard && substantive ? 1 : 0))
+    }
+
     private func makeHarness(
         settings: SettingsSnapshot = SettingsSnapshot(mentionKeywords: ["@김개발"]),
         deepLinkResolver: (any DeepLinkResolverPort)? = StubDeepLinkResolver(),
