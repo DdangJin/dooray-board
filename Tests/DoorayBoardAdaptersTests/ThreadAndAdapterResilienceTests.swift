@@ -1257,6 +1257,75 @@ struct ThreadAndAdapterResilienceTests {
         #expect(board.snapshot.dailyHandledCount == 1)
     }
 
+    @Test("A full thread read clears ID-less OS deliveries only when the tracked title is unique",
+          arguments: [true, false])
+    func fullThreadReadPreservesAmbiguousOSDelivery(sharedTitle: Bool) throws {
+        let stream = Events()
+        let host = "thread-read.example.dooray.com"
+        let h = WatcherHarness(stream: stream, apiHostProvider: { host })
+        defer { h.watcher.stop() }
+        let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(),
+                                scheduler: h.scheduler, deepLinkResolver: StubResolver(apiHost: host))
+        h.watcher.onThreadsConfirmed = { board.confirmThreads($0, tenantHost: $1) }
+        h.watcher.onThreadReadThrough = { board.markThreadRead(channelId: $0, through: $1, tenantHost: $2) }
+        h.watcher.onThreadRead = { id, seq, titles, cutoff, tenantHost in
+            board.markThreadRead(channelId: id, through: seq, knownTitles: titles,
+                                 unsequencedThrough: cutoff, tenantHost: tenantHost)
+        }
+        h.watcher.onDeliveryMatched = { _ = board.correlateReply($0, with: $1) }
+        h.watcher.onNotifications = { board.showBatch($0, bypassFilter: false) }
+
+        let firstID = "9101"
+        let secondID = "9102"
+        let firstTopic = "운영"
+        let secondTopic = sharedTitle ? firstTopic : "점검"
+        let title = "개발팀 | \(firstTopic)"
+        h.fetcher.setThreadSnapshot(.init(threads: []))
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+        for (id, topic) in [(firstID, firstTopic), (secondID, secondTopic)] {
+            h.fetcher.setThreadSnapshot(threadWatcherSnapshot(id, seq: 3, readSeq: 3, at: h.clock.now(), topic: topic))
+            stream.send(.changed(channelId: id))
+            h.watcher.flushForTesting()
+            try #require(h.watcher.isConfirmedThread(channelId: id, tenantHost: host))
+        }
+
+        h.clock.advance(by: 1)
+        let at = h.clock.now()
+        let unresolvedBody = "아직 남은 답글"
+        func os(_ id: String?, title: String, body: String, recId: Int64) -> DoorayNotification {
+            var item = threadWatcherOSNotification(id, title: title, body: body, at: at, recId: recId)
+            item.tenantHost = host
+            return item
+        }
+        let unresolved = os(nil, title: title, body: "김개발: \(unresolvedBody)", recId: 1)
+        let first = os(firstID, title: title, body: "첫 글타래의 답글", recId: 2)
+        let second = os(secondID, title: "개발팀 | \(secondTopic)", body: "둘째 글타래의 답글", recId: 3)
+        func visible() -> [DoorayNotification] { board.snapshot.cards.flatMap(\.messages) }
+        board.showBatch([unresolved, first, second], bypassFilter: false)
+        for item in [unresolved, first, second] { h.watcher.recordOSNotificationDelivered(item) }
+        h.watcher.flushForTesting()
+        try #require(Set(visible().map(\.id)) == [unresolved.id, first.id, second.id])
+        try #require(visible().first(where: { $0.id == unresolved.id })?.channelId == nil)
+
+        h.fetcher.setThreadSnapshot(threadWatcherSnapshot(firstID, seq: 4, readSeq: 4, at: at, topic: firstTopic))
+        let read = #"{"type":"channelMemberReadSeqUpdate","content":{"channelId":"\#(firstID)","memberId":"42","readSeq":4}}"#
+        for event in ThreadSocket.decode(Data(read.utf8), memberId: "42").events { stream.send(event) }
+        h.watcher.flushForTesting()
+        #expect(Set(visible().map(\.id)) == (sharedTitle ? [unresolved.id, second.id] : [second.id]))
+        #expect(board.snapshot.dailyHandledCount == (sharedTitle ? 1 : 2))
+
+        if sharedTitle {
+            let reply = h.entry(4, channel: secondID, body: unresolvedBody, at: at)
+            h.fetcher.setThreadSnapshot(threadWatcherSnapshot(secondID, seq: 4, readSeq: 3,
+                                                              at: at, topic: secondTopic, entries: [reply]))
+            stream.send(.changed(channelId: secondID, seq: 4))
+            h.watcher.flushForTesting()
+            #expect(visible().first(where: { $0.id == unresolved.id })?.channelId == secondID)
+        }
+    }
+
     @Test("First thread detail retires an OS card only if remotely read through the tail",
           arguments: [Int64(4), Int64(5)])
     func firstThreadDetailReconcilesOSRead(readSeq: Int64) {

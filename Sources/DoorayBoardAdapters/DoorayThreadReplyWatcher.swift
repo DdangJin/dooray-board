@@ -1058,8 +1058,14 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 "complete": .bool(event.title != nil),
             ])
             if let title = event.title {
+                // A targeted detail may omit a tracked sibling with the same title.
+                // Keep the full receipt for ID-resolved deliveries, but omit the ambiguous title.
+                let ambiguousTitle = feedThreads.values.contains { thread in
+                    thread.channelId != event.id && ChannelTitleMatcher.titlesMatch(title, Self.title(for: thread.identity))
+                }
                 // A reply delivered after the detail request began may not be in its snapshot.
-                emitThreadRead(channelId: event.id, through: event.seq, knownTitles: [title], unsequencedThrough: requestedAt)
+                emitThreadRead(channelId: event.id, through: event.seq,
+                               knownTitles: ambiguousTitle ? [] : [title], unsequencedThrough: requestedAt)
             } else {
                 emitThreadReadThrough(channelId: event.id, through: event.seq)
             }
