@@ -20,6 +20,7 @@ for source in "$sandbox/source-a" "$sandbox/source-b" "$source_with_newline"; do
     cp "$ROOT/build.sh" "$source/"
     cp "$ROOT/Sources/DoorayBoardCore/DomainModels.swift" "$source/Sources/DoorayBoardCore/"
 done
+cp "$ROOT/setup-signing-cert.sh" source-a/
 
 cat > bin/swift <<'STUB'
 #!/bin/bash
@@ -42,6 +43,9 @@ STUB
 cat > bin/security <<'STUB'
 #!/bin/bash
 set -eu
+if [[ ${setup_read_only:-} == yes ]]; then
+    printf 'security %s\n' "$1" >> "$sandbox/setup-calls"
+fi
 [[ $1 == find-identity && $2 == -v && $3 == -p && $4 == codesigning ]]
 if [[ $# == 5 ]]; then
     [[ $5 == "$HOME/Library/Keychains/login.keychain-db" ]]
@@ -50,6 +54,8 @@ if [[ $# == 5 ]]; then
             printf '  1) %s "DoorayBoard Local Signer"\n     1 valid identities found\n' "$login_hash" ;;
         signer-ambiguous-login)
             printf '  1) %s "DoorayBoard Local Signer"\n  2) %s "DoorayBoard Local Signer"\n     2 valid identities found\n' "$login_hash" "$other_hash" ;;
+        signer-repeated-login)
+            printf '  1) %s "DoorayBoard Local Signer"\n  2) %s "DoorayBoard Local Signer"\n     2 valid identities found\n' "$login_hash" "$(printf '%s' "$login_hash" | tr '[:upper:]' '[:lower:]')" ;;
         signer-no-login|signer-unique-external) printf '     0 valid identities found\n' ;;
         *) exit 90 ;;
     esac
@@ -123,7 +129,13 @@ case $2 in
 esac
 exec /bin/rm "$@"
 STUB
-chmod +x bin/*
+mkdir read-only-bin
+cat > read-only-bin/mktemp <<'STUB'
+#!/bin/bash
+printf 'mktemp\n' >> "$sandbox/setup-calls"
+exit 99
+STUB
+chmod +x bin/* read-only-bin/mktemp
 for writer in first second; do
     writer="$writer" scenario=setup swift build --package-path "$sandbox/source-a"
 done
@@ -144,7 +156,8 @@ prepare_previous() {
 }
 
 cases=(linked-bundle linked-contents linked-metadata linked-macos linked-executable drift verification cleanup race mixed-writers lost-ownership competing-uninstall absolute cdpath newline source-and-release-newline
-       signer-login signer-explicit-login signer-ambiguous-login signer-no-login signer-unique-external signer-ambiguous signer-unavailable signer-duplicate signer-fingerprint)
+       signer-login signer-explicit-login signer-ambiguous-login signer-repeated-login signer-no-login signer-unique-external signer-ambiguous signer-unavailable signer-duplicate signer-fingerprint
+       setup-ambiguous-login setup-unique-login setup-repeated-fingerprint)
 failed=0
 passed=0
 for case_name in "${cases[@]}"; do
@@ -153,12 +166,36 @@ for case_name in "${cases[@]}"; do
         export scenario=$case_name writer=second
         status=0
         case $case_name in
+            setup-*)
+                export login_hash=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA other_hash=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
+                case $case_name in
+                    setup-ambiguous-login) scenario=signer-ambiguous-login ;;
+                    setup-unique-login) scenario=signer-login ;;
+                    setup-repeated-fingerprint) scenario=signer-repeated-login ;;
+                esac
+                : > setup-calls
+                PATH="$sandbox/read-only-bin:$PATH" setup_read_only=yes SIGN_IDENTITY= \
+                    /bin/bash source-a/setup-signing-cert.sh > setup.log 2>&1 || status=$?
+                [[ $(<setup-calls) == 'security find-identity' ]] ||
+                    fail "$case_name must only query signing identities"
+                case $case_name in
+                    setup-ambiguous-login)
+                        [[ $status == 1 ]] ||
+                            fail "$case_name must reject two distinct fingerprints for the same name (exit=$status)"
+                        grep -Fiq 'ambiguous' setup.log || fail "$case_name did not report the ambiguity"
+                        ! grep -Fq 'already exists' setup.log || fail "$case_name reported success"
+                        ;;
+                    *)
+                        [[ $status == 0 ]] && grep -Fq 'already exists' setup.log ||
+                            fail "$case_name must accept the existing unique identity (exit=$status)"
+                        ;;
+                esac ;;
             signer-*)
                 prepare_previous "$case_name"
                 export login_hash=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA other_hash=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
                 identity='Fixture Signer'
                 case $case_name in
-                    signer-login|signer-ambiguous-login|signer-no-login|signer-unique-external) identity= ;;
+                    signer-login|signer-ambiguous-login|signer-repeated-login|signer-no-login|signer-unique-external) identity= ;;
                     signer-explicit-login) identity='DoorayBoard Local Signer' ;;
                     signer-fingerprint) identity=$login_hash ;;
                 esac

@@ -23,7 +23,21 @@ if [[ ! -x "$OPENSSL_BIN" ]]; then
 fi
 
 EXISTING_IDS="$(security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null || true)"
-if grep -Fq "\"$CERT_NAME\"" <<<"$EXISTING_IDS"; then
+# Like build.sh, match the exact name and count distinct fingerprints, not rows.
+EXISTING_COUNT="$(CERT_NAME="$CERT_NAME" awk '
+    BEGIN { name = "\"" ENVIRON["CERT_NAME"] "\"" }
+    $1 ~ /^[0-9]+\)$/ && length($2) == 40 && $2 ~ /^[[:xdigit:]]+$/ {
+        fingerprint = toupper($2)
+        sub(/^[[:space:]]*[0-9]+\)[[:space:]]+[[:xdigit:]]+[[:space:]]+/, "")
+        if ($0 == name && !seen[fingerprint]++) count++
+    }
+    END { print count + 0 }
+' <<<"$EXISTING_IDS")"
+if (( EXISTING_COUNT > 1 )); then
+    echo "Error: Signing identity '$CERT_NAME' is ambiguous in $KEYCHAIN. Specify the intended fingerprint in SIGN_IDENTITY when running ./build.sh." >&2
+    exit 1
+fi
+if (( EXISTING_COUNT == 1 )); then
     echo "Code signing identity '$CERT_NAME' already exists in $KEYCHAIN."
     exit 0
 fi
