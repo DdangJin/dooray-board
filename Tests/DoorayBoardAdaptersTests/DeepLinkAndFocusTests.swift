@@ -566,6 +566,42 @@ struct DeepLinkAndFocusTests {
         }
     }
 
+    @Test("Status rejects an older launch marker for a reused PID")
+    func statusRejectsReusedPID() throws {
+        try withTempDirectory { dir in
+            let file = dir.appendingPathComponent("board.log")
+            let previousLog = """
+            [2001-01-01T00:00:00.000Z] [app] level=info event=started pid=8101
+            [2001-01-01T00:00:01.000Z] [thread-socket] level=info event=connected
+
+            """
+            try previousLog.write(to: file, atomically: true, encoding: .utf8)
+
+            let launchedAt = Date(timeIntervalSinceReferenceDate: 757_382_400.0014)
+            let current = ConsoleLogger(filePath: file.path, retryClock: { .now() }, write: { _, _ in
+                throw CocoaError(.fileWriteOutOfSpace)
+            })
+            current.log("app", "started", fields: ["pid": .number(8101)])
+            current.flush()
+
+            let previous = ConsoleLogger.latestEvents(at: file.path, runningPIDs: [8101], launchedAt: .distantPast)
+            try #require(previous["thread-socket"]?.hasSuffix("event=connected") == true)
+            #expect(ConsoleLogger.latestEvents(at: file.path, runningPIDs: [8102], launchedAt: launchedAt).isEmpty)
+            #expect(ConsoleLogger.latestEvents(at: file.path, runningPIDs: [8101], launchedAt: launchedAt).isEmpty)
+            #expect(ConsoleLogger.latestEvents(at: file.path, runningPIDs: [8101]).isEmpty)
+
+            let currentLog = """
+            [2025-01-01T00:00:00.001Z] [app] level=info event=started pid=8101
+            [2025-01-01T00:00:01.000Z] [watcher] level=info event=status state=watching
+
+            """
+            try (previousLog + currentLog).write(to: file, atomically: true, encoding: .utf8)
+            let recovered = ConsoleLogger.latestEvents(at: file.path, runningPIDs: [8101], launchedAt: launchedAt)
+            #expect(recovered["watcher"]?.hasSuffix("state=watching") == true)
+            #expect(recovered["thread-socket"] == nil)
+        }
+    }
+
     @Test("Status excludes the previous launch after a startup write failure", arguments: [false, true])
     func logStartupWriteRecovery(shortWrite: Bool) throws {
         try withTempDirectory { dir in
@@ -578,6 +614,7 @@ struct DeepLinkAndFocusTests {
                 try #require(ConsoleLogger.latestEvents(at: file.path)["thread-socket"]?.hasSuffix("event=connected") == true)
             }
 
+            let launchedAt = Date.now
             let start = DispatchTime.now()
             let time = LockedBox(start)
             let writes = LockedBox(0)
@@ -591,17 +628,17 @@ struct DeepLinkAndFocusTests {
             })
             current.log("app", "started", fields: ["pid": .number(8102)])
             current.flush()
-            #expect(ConsoleLogger.latestEvents(at: file.path, runningPIDs: [8102])["thread-socket"] == nil)
+            #expect(ConsoleLogger.latestEvents(at: file.path, runningPIDs: [8102], launchedAt: launchedAt)["thread-socket"] == nil)
 
             time.value = start + .seconds(30)
             current.log("thread-socket", "retryDropped")
             current.flush()
-            #expect(ConsoleLogger.latestEvents(at: file.path, runningPIDs: [8102])["thread-socket"] == nil)
+            #expect(ConsoleLogger.latestEvents(at: file.path, runningPIDs: [8102], launchedAt: launchedAt)["thread-socket"] == nil)
 
             time.value = start + .seconds(60)
             current.log("watcher", "status", fields: ["state": "watching"])
             current.flush()
-            let recovered = ConsoleLogger.latestEvents(at: file.path, runningPIDs: [8102])
+            let recovered = ConsoleLogger.latestEvents(at: file.path, runningPIDs: [8102], launchedAt: launchedAt)
             #expect(recovered["watcher"]?.hasSuffix("event=status state=watching") == true)
             #expect(recovered["thread-socket"] == nil)
             let text = try String(contentsOf: file, encoding: .utf8)

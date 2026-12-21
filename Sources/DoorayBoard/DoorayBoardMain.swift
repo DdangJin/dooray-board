@@ -27,12 +27,12 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     let pidsText = running.isEmpty ? "none" : running.map { "\($0.processIdentifier)" }.joined(separator: ", ")
 
     let displays = ScreenBridge.descriptors()
-    let targetName = settings.cliDisplayOverride
-        ?? settings.targetDisplayName
-        ?? ScreenMatcher.defaultDisplayName(from: displays)
+    // A separate CLI invocation cannot see the running app's in-memory --display override.
+    let displayScope = "savedSettingsOnly"
+    let targetName = settings.targetDisplayName ?? ScreenMatcher.defaultDisplayName(from: displays)
     let resolved = ScreenMatcher.resolveTargetDisplay(
         named: targetName,
-        preferredDisplayId: settings.effectiveTargetDisplayId,
+        preferredDisplayId: settings.targetDisplayId,
         in: displays
     )
     let screens = displays.map { d in
@@ -80,6 +80,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
             "boardHidden": settings.isBoardHidden,
             "targetDisplay": targetName,
             "resolvedDisplay": resolved?.name ?? NSNull(),
+            "displayScope": displayScope,
             "connectedDisplays": displays.map { d in
                 [
                     "name": d.name,
@@ -143,6 +144,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     print("displayStyle: \(settings.displayMode.rawValue)")
     print("boardHidden: \(settings.isBoardHidden)")
     print("targetDisplay: \(targetName) -> \(resolved?.name ?? "disconnected")")
+    print("displayScope: \(displayScope) (live --display override not reported)")
     print("connectedDisplays: \(screens.isEmpty ? "none" : screens.joined(separator: "; "))")
     print("filterMode: \(settings.filterMode.rawValue) (includeChannelMention=\(settings.includeChannelMention))")
     print("mentionKeywordsCount: \(settings.mentionKeywords.count)")
@@ -221,7 +223,7 @@ struct DoorayBoardMain {
         let hasSimulateRead = cli.simulateReadAll || cli.simulateReadChannel != nil
 
         if cli.dryRun {
-            print("DRY-RUN remote=\(remoteCommands) clear=\(cli.clear) simulateRead=\(cli.simulateReadAll ? "all" : (cli.simulateReadChannel ?? "none")) sendTest=\(cli.sendTest)")
+            print("DRY-RUN remote=\(remoteCommands) clear=\(cli.clear) simulateRead=\(cli.dryRunSimulateReadScope) sendTest=\(cli.sendTest)")
             exit(0)
         }
 
@@ -235,7 +237,7 @@ struct DoorayBoardMain {
                 )
             }
             if !remoteCommands.isEmpty {
-                print("Sent remote command(s) [\(remoteCommands.joined(separator: ", "))] to running DoorayBoard instance.")
+                print("Posted remote command request(s) [\(remoteCommands.joined(separator: ", "))]; receipt not confirmed.")
             }
 
             if cli.clear {
@@ -245,7 +247,7 @@ struct DoorayBoardMain {
                     userInfo: nil,
                     deliverImmediately: true
                 )
-                print("Sent clear command to running DoorayBoard instance.")
+                print("Posted clear request; receipt not confirmed.")
             }
 
             if hasSimulateRead {
@@ -261,7 +263,7 @@ struct DoorayBoardMain {
                     userInfo: userInfo,
                     deliverImmediately: true
                 )
-                print("Sent simulate-read command to running DoorayBoard instance.")
+                print("Posted simulate-read request; receipt not confirmed.")
             }
 
             if cli.sendTest {
@@ -280,7 +282,7 @@ struct DoorayBoardMain {
                     userInfo: userInfo,
                     deliverImmediately: true
                 )
-                print("Sent test notification to running DoorayBoard instance.")
+                print("Posted test notification request; receipt not confirmed.")
             }
 
             RunLoop.current.run(until: Date().addingTimeInterval(0.1))
@@ -318,7 +320,7 @@ struct DoorayBoardMain {
             exit(1)
         }
 
-        if let display = cli.display, !display.isEmpty {
+        if let display = cli.display {
             settingsStore.update { $0.cliDisplayOverride = display }
         }
 

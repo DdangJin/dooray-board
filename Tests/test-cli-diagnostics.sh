@@ -1,0 +1,157 @@
+#!/bin/bash
+set -euo pipefail
+case ${BASH_SOURCE[0]} in
+    /*) script_path=${BASH_SOURCE[0]} ;;
+    *) script_path=./${BASH_SOURCE[0]} ;;
+esac
+CDPATH= cd -- "${script_path%/*}/.."
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+
+# Exercise the command-line entry point with no AppKit, live notification center,
+# process lookup, default preferences, or host probes. Exit returns to the harness.
+{
+    printf '%s\n' 'import DoorayBoardCore' 'import Foundation' 'import Darwin'
+    awk '/^@MainActor$/ { actor = $0; next }
+        /^private func printStatus\(/ { print actor; emit = 1 }
+        emit && /^@main$/ { exit }
+        emit { print }' Sources/DoorayBoard/DoorayBoardMain.swift
+    printf '%s\n' '@MainActor func handleRemoteOptions(_ cli: CLIOptions) {'
+    awk '/^        var remoteCommands:/ { emit = 1 }
+        /^        if let probeChannel/ { exit }
+        emit && /RunLoop.current.run/ { next }
+        emit { sub(/exit\(0\)/, "return"); print }' Sources/DoorayBoard/DoorayBoardMain.swift
+    cat <<'SWIFT'
+}
+
+struct UserDefaultsSettingsStore {
+    let saved: SettingsSnapshot
+    func load() -> SettingsSnapshot { saved }
+}
+struct SystemClock { func now() -> Date { Date(timeIntervalSince1970: 1_700_000_000) } }
+struct SystemCalendar { let calendar = Calendar(identifier: .gregorian) }
+func NSHomeDirectory() -> String { "/dev/null" }
+struct FocusModeWatcher {
+    enum State { case active, inactive }
+    static func parseAssertionsData(_ data: Data, now: Date) -> State { .inactive }
+}
+struct NSRunningApplication {
+    let processIdentifier = pid_t(-1)
+    let launchDate: Date? = nil
+    static func runningApplications(withBundleIdentifier _: String) -> [Self] { [Self()] }
+}
+struct ProcessInfo {
+    static let processInfo = Self()
+    let isLowPowerModeEnabled = false
+}
+@MainActor enum ScreenBridge {
+    static var connected: [DisplayDescriptor] = []
+    static func descriptors() -> [DisplayDescriptor] { connected }
+}
+struct ConsoleLogger {
+    static func latestEvents(at path: String, runningPIDs: [Int32], launchedAt: Date?) -> [String: String] { [:] }
+}
+enum ReadOnlySQLiteProbe {
+    case ok, permissionDenied(Int32), error(Int32)
+    static func canOpenReadOnly(at path: String) -> Self { .ok }
+}
+struct AppleIntelligenceSummarizer { let availability = SummarizerAvailability.unsupportedOS }
+struct DoorayDeepLinkResolver { let apiHost: String? = nil }
+struct DoorayAttachmentEnricher { func hasSessionCookie(forHost _: String?) -> Bool { false } }
+struct ServiceManagementLoginItemManager {
+    let status = LoginItemStatus.notRegistered
+    let legacyLaunchAgentPath: String? = nil
+}
+@MainActor struct DistributedNotificationCenter {
+    static func `default`() -> Self { Self() }
+    func postNotificationName(_ name: Notification.Name, object: String?,
+                              userInfo: [AnyHashable: Any]?, deliverImmediately: Bool) {
+        Probe.posts.append((name.rawValue, userInfo))
+    }
+}
+@MainActor enum Probe {
+    static var posts: [(String, [AnyHashable: Any]?)] = []
+    static var lines: [String] = []
+    static var failures = 0
+}
+@MainActor func print(_ line: String) { Probe.lines.append(line) }
+@MainActor func expect(_ condition: Bool, _ message: String) {
+    guard !condition else { return }
+    Swift.print("FAIL: \(message)")
+    Probe.failures += 1
+}
+func parse(_ args: [String]) -> Result<CLIOptions, CLIParseError> { CLIParser.parse(["probe"] + args) }
+
+for blank in ["", " \t\n", "\u{00a0}"] {
+    expect(parse(["--display", blank]) == .failure(.invalidValue(flag: "--display", value: blank)),
+           "blank display \(String(reflecting: blank)) must be rejected by the parser")
+}
+expect(parse(["--display"]) == .failure(.missingValue(flag: "--display")), "missing display value")
+let display = try parse(["--display", "Override B"]).get().display
+expect(display == "Override B", "named display is a valid startup override")
+
+for (args, scope) in [
+    ([], "none"), (["--simulate-read-all"], "all"),
+    (["--simulate-read-channel", " all "], #"channel:"all""#),
+    (["--simulate-read-channel", "none"], #"channel:"none""#),
+    (["--simulate-read-channel", "demo-dm"], "demo-dm"),
+    (["--simulate-read-channel", "demo\troom\nnext"], #"channel:"demo\troom\nnext""#),
+    (["--simulate-read-channel", "demo room"], #"channel:"demo room""#),
+    (["--simulate-read-channel", "demo\u{2028}next"], #"channel:"demo\u{2028}next""#),
+    (["--simulate-read-channel", #"channel:"all""#], #"channel:"channel:\"all\"""#),
+] {
+    Probe.lines.removeAll()
+    handleRemoteOptions(try parse(["--dry-run"] + args).get())
+    expect(Probe.lines == ["DRY-RUN remote=[] clear=false simulateRead=\(scope) sendTest=false"],
+           "dry-run scope \(scope), got \(Probe.lines)")
+}
+expect(Probe.posts.isEmpty, "dry-run must not post")
+Probe.lines.removeAll()
+handleRemoteOptions(try parse(["--pause", "--hide", "--clear", "--simulate-read-channel", "all",
+                              "--send-test", "--title", "Synthetic"]).get())
+expect(Probe.posts.map { $0.0 } == [AppConstants.remoteControlNotificationName, AppConstants.remoteControlNotificationName,
+                                    AppConstants.clearNotificationName, AppConstants.simulateReadNotificationName,
+                                    AppConstants.testNotificationName], "post each request once in source order")
+expect(Probe.posts.first?.1?["command"] as? String == "pause", "preserve remote command payload")
+let read = Probe.posts.first { $0.0 == AppConstants.simulateReadNotificationName }?.1
+expect(read?["channelId"] as? String == "all" && read?["all"] == nil, "post literal ID instead of all-read")
+expect(Probe.lines == [
+    "Posted remote command request(s) [pause, hide]; receipt not confirmed.",
+    "Posted clear request; receipt not confirmed.",
+    "Posted simulate-read request; receipt not confirmed.",
+    "Posted test notification request; receipt not confirmed.",
+], "report submission without claiming a recipient: \(Probe.lines)")
+
+let bounds = DisplayRect(x: 0, y: 0, width: 800, height: 600)
+let saved = DisplayDescriptor(displayId: 1, name: "Saved A", frame: bounds, visibleFrame: bounds, isPrimary: true)
+let temporary = DisplayDescriptor(displayId: 2, name: "Override B", frame: bounds, visibleFrame: bounds, isPrimary: false)
+let settings = SettingsSnapshot(targetDisplayName: saved.name, targetDisplayId: saved.displayId, cliDisplayOverride: display)
+let store = UserDefaultsSettingsStore(saved: settings)
+for (connected, resolution) in [([saved, temporary], saved.name), ([temporary], nil)] {
+    ScreenBridge.connected = connected
+    Probe.lines.removeAll()
+    printStatus(settingsStore: store, jsonOutput: false)
+    expect(Probe.lines.contains("targetDisplay: Saved A -> \(resolution ?? "disconnected")"), "text resolves saved display only")
+    expect(Probe.lines.contains("displayScope: savedSettingsOnly (live --display override not reported)"),
+           "text identifies display lookup scope")
+    Probe.lines.removeAll()
+    printStatus(settingsStore: store, jsonOutput: true)
+    let payload = try JSONSerialization.jsonObject(with: Data(Probe.lines.joined().utf8)) as? [String: Any]
+    expect(payload?["targetDisplay"] as? String == saved.name, "legacy JSON target key shows saved display")
+    expect(resolution.map { payload?["resolvedDisplay"] as? String == $0 } ?? (payload?["resolvedDisplay"] is NSNull),
+           "legacy JSON resolution key is null when saved display is disconnected")
+    expect(payload?["displayScope"] as? String == "savedSettingsOnly", "JSON identifies display lookup scope")
+}
+expect(store.load().cliDisplayOverride == temporary.name && store.load().targetDisplayName == saved.name,
+       "status does not write or clear the temporary override")
+exit(Probe.failures == 0 ? 0 : 1)
+SWIFT
+} > "$work/main.swift"
+
+swiftc -j 2 -swift-version 6 -warnings-as-errors -whole-module-optimization -package-name DoorayBoard \
+    -emit-library -static -emit-module -module-name DoorayBoardCore \
+    -emit-module-path "$work/DoorayBoardCore.swiftmodule" \
+    Sources/DoorayBoardCore/*.swift -o "$work/libDoorayBoardCore.a"
+swiftc -j 2 -swift-version 6 -warnings-as-errors -I "$work" \
+    "$work/main.swift" Sources/DoorayBoard/CLIOptions.swift "$work/libDoorayBoardCore.a" -o "$work/cli-probe"
+"$work/cli-probe"

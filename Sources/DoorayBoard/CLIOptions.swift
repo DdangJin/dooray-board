@@ -38,6 +38,22 @@ public struct CLIOptions: Equatable, Sendable {
             || simulateReadAll || simulateReadChannel != nil || sendTest
     }
 
+    var dryRunSimulateReadScope: String {
+        if simulateReadAll { return "all" }
+        guard let channel = simulateReadChannel else { return "none" }
+        let scalars = channel.unicodeScalars
+        guard channel == "all" || channel == "none" || scalars.contains(where: {
+            $0 == "\"" || $0.properties.isWhitespace
+                || $0.properties.generalCategory == .control || $0.properties.generalCategory == .format
+        }) else { return channel }
+
+        var literal = "channel:\""
+        for scalar in scalars {
+            literal += scalar.escaped(asASCII: true)
+        }
+        return literal + "\""
+    }
+
     public init() {}
 }
 
@@ -203,7 +219,11 @@ public enum CLIParser {
                 }
             case "--display":
                 switch requireValue(for: arg) {
-                case .success(let value): opts.display = value
+                case .success(let value):
+                    guard !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        return .failure(.invalidValue(flag: arg, value: value))
+                    }
+                    opts.display = value
                 case .failure(let err): return .failure(err)
                 }
             case "--simulate-read-channel":

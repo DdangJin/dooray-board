@@ -22,6 +22,7 @@ SH
 chmod +x "$tmp/bin/sha256sum"
 export PATH="$tmp/bin:$PATH"
 
+/bin/bash "$ROOT/Tests/test-cli-diagnostics.sh"
 /bin/bash "$ROOT/test-lifecycle-build.sh"
 (
 export sandbox="$tmp/launch" HOME="$tmp/home"

@@ -182,6 +182,9 @@ struct AdaptersHarnessTests {
             #expect(defaults.object(forKey: SettingsKey.displayStyle.rawValue) == nil)
             #expect(store.load().cliDisplayOverride == "TempDisplay")
             #expect(store.load().isMacOSFocusActive == true)
+            let separateStore = UserDefaultsSettingsStore(defaults: defaults)
+            #expect(separateStore.load().cliDisplayOverride == nil)
+            #expect(separateStore.load().targetDisplayName == "Primary")
         }
     }
 

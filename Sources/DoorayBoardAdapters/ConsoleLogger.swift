@@ -170,23 +170,36 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
         try append(event, at: Date(), to: file)
     }
 
-    /// Only return records in this app's structured format, not legacy free text or stderr.
+    /// Only return structured records. A running-process lookup requires its launch time as well as its PID.
     public static func latestEvents(at path: String, runningPIDs: [Int32]? = nil, launchedAt: Date? = nil) -> [String: String] {
-        if runningPIDs?.isEmpty == true { return [:] }
+        if let runningPIDs, runningPIDs.isEmpty || launchedAt == nil { return [:] }
         guard let file = handle(path, writing: false), let end = try? file.seekToEnd() else { return [:] }
         let limit: UInt64 = 64 * 1024
         if end > limit { try? file.seek(toOffset: end - limit) }
         else { try? file.seek(toOffset: 0) }
         guard let data = try? file.read(upToCount: Int(limit)),
               let newline = data.lastIndex(of: 0x0a) else { return [:] }
+        let isAtOrAfterLaunch: ((Substring) -> Bool)? = launchedAt.map { launch in
+            // Compare in whole milliseconds: the parsed Date can be a fraction below the encoded millisecond.
+            let cutoffMillis = floor(launch.timeIntervalSinceReferenceDate * 1_000)
+            let parser = ISO8601DateFormatter()
+            parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return { line in
+                guard let end = line.firstIndex(of: "]"),
+                      let date = parser.date(from: String(line[..<end].dropFirst())) else { return false }
+                return (date.timeIntervalSinceReferenceDate * 1_000).rounded() >= cutoffMillis
+            }
+        }
         let record = #/^\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{12}(?:Z|[+-][0-9]{2}:[0-9]{2})\] \[([a-z-]+)\] level=(?:debug|info|warning|error) event=([a-zA-Z0-9_-]+)(?: [A-Za-z0-9_-]+=[a-zA-Z0-9_.-]+)*$/#
         var result: [String: String] = [:]
         for line in String(decoding: data[..<newline], as: UTF8.self).split(separator: "\n").reversed() {
             guard let match = line.wholeMatch(of: record) else { continue }
             let category = String(match.1)
             if category == "app", match.2 == "started" {
-                if let runningPIDs, !runningPIDs.contains(where: { line.split(separator: " ").contains("pid=\($0)") }) {
-                    return [:]
+                if let runningPIDs {
+                    let fields = line.split(separator: " ")
+                    guard runningPIDs.contains(where: { fields.contains("pid=\($0)") }),
+                          isAtOrAfterLaunch?(line) == true else { return [:] }
                 }
                 return result
             }
@@ -200,13 +213,6 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
         }
         // Rotation can remove the launch marker. Only keep records newer than the running app.
         guard runningPIDs != nil else { return result }
-        guard let launchedAt else { return [:] }
-        let parser = ISO8601DateFormatter()
-        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return result.filter { _, line in
-            guard let end = line.firstIndex(of: "]"),
-                  let date = parser.date(from: String(line[..<end].dropFirst())) else { return false }
-            return date >= launchedAt
-        }
+        return result.filter { _, line in isAtOrAfterLaunch?(line[...]) == true }
     }
 }

@@ -233,8 +233,10 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 `--status [--json]`, `--probe-enrich`, `--display`, 원격 제어 중 한 가지 방식만 선택하세요.
 원격 제어 옵션끼리는 함께 쓸 수 있지만 `--simulate-read-all`과 `--simulate-read-channel`은 함께 쓸 수 없습니다.
 `--dry-run`은 원격 제어 전용입니다. 방식이 충돌하면 아무 작업도 하지 않고 종료 코드 2를 반환합니다.
+원격 제어의 성공 문구는 요청을 보냈다는 뜻입니다. 실행 중인 앱이 받아 처리했는지는 확인하지 않습니다.
+`--dry-run`에서 대화방 ID가 `all`이나 `none`이면 `channel:"all"` 또는 `channel:"none"`으로 구분합니다.
 
-`--channel-id`, `--simulate-read-channel`, `--probe-enrich`에는 공백만으로 된 대화방 ID를 지정할 수 없습니다.
+`--display`의 화면 이름과 `--channel-id`, `--simulate-read-channel`, `--probe-enrich`의 대화방 ID는 공백만으로 지정할 수 없습니다.
 `--attachment-color` 또는 `--attachment-link`를 쓰려면 `--attachment-title`이나 `--attachment-text`에 표시할 내용을 지정하세요.
 `--attachment-link`에는 호스트가 있는 `http://` 또는 `https://` 주소만 사용할 수 있습니다.
 테스트 알림 본문이 옵션처럼 시작하면 `--body="-- 다음 항목"`처럼 등호로 값을 붙이세요.
@@ -291,6 +293,7 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 ## 6. 로그 확인 & 문제 해결
 
 `--status`와 `--status --json`은 최근 로그 64 KiB에서 이번 실행의 마지막 기록을 찾습니다. 실시간 상태가 아니므로 시각도 확인하세요.
+`displayScope: savedSettingsOnly`는 저장한 화면 설정을 기준으로 조회했다는 뜻입니다. 실행 중인 앱에만 적용한 `--display`는 반영하지 않습니다.
 
 | 항목 | 확인할 내용 |
 |---|---|
