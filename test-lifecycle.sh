@@ -926,6 +926,203 @@ SH
     printf 'Release tag verification: 10 cases passed.\n'
 )
 
+# A failed version bump must leave every input unchanged.
+(
+    work="$tmp/bump-write-failure"
+    mkdir -p "$work"/{bin,docs,Sources/DoorayBoardCore}
+    cd "$work"
+    cp "$ROOT/"{bump-version.sh,build.sh} .
+    files=(README.md AGENTS.md docs/PARITY_MATRIX.md docs/USAGE.md Sources/DoorayBoardCore/DomainModels.swift)
+    cp "$ROOT/"{README.md,AGENTS.md} .
+    cp "$ROOT/docs/"{PARITY_MATRIX.md,USAGE.md} docs/
+    cp "$ROOT/Sources/DoorayBoardCore/DomainModels.swift" Sources/DoorayBoardCore/
+    version=$(awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' "${files[4]}")
+    candidate=98.7.6
+    [[ "$version" != "$candidate" ]] || candidate=98.7.7
+    export BUMP_FIXTURE="$work"
+    cat > bin/bump-event <<'SH'
+#!/bin/bash
+set -eu
+# Both the original sed and the staged rename can update the live README.
+[[ ${!#} == README.md ]] || exit 0
+case "${BUMP_EVENT:-}" in
+    fail) touch "$BUMP_FIXTURE/publish-rejected"; exit 48 ;;
+    HUP|INT|TERM)
+        # The fixture driver signals only the bump child it launched.
+        printf 'ready\n' > "$BUMP_FIXTURE/ready"
+        read -r _ < "$BUMP_FIXTURE/resume" ;;
+esac
+SH
+    cat > bin/sed <<'SH'
+#!/bin/bash
+set -eu
+if [[ ${FAIL_BUMP_WRITE:-0} == 1 && $1 == -i ]]; then
+    if [[ -e "$BUMP_FIXTURE/first-edit" ]]; then
+        touch "$BUMP_FIXTURE/write-rejected"
+        exit 47
+    fi
+    /usr/bin/sed "$@"
+    touch "$BUMP_FIXTURE/first-edit"
+    exit 0
+fi
+/usr/bin/sed "$@"
+"$BUMP_FIXTURE/bin/bump-event" "$@"
+SH
+    cat > bin/mv <<'SH'
+#!/bin/bash
+set -eu
+/bin/mv "$@"
+[[ $2 == */original/* ]] || "$BUMP_FIXTURE/bin/bump-event" "$@"
+SH
+    chmod +x bin/{sed,mv,bump-event}
+    export PATH="$work/bin:$PATH"
+
+    status=0
+    FAIL_BUMP_WRITE=1 /bin/bash ./bump-version.sh "$candidate" > failed.log 2>&1 || status=$?
+    if [[ ! -e write-rejected || "$status" == 0 ]]; then
+        printf 'Version bump: expected injected failure and nonzero exit (actual exit %s).\n' "$status" >&2
+        exit 1
+    fi
+    failed=0
+    assert_restored() {
+        local file
+        for file in "${files[@]}"; do
+            if ! cmp -s "$ROOT/$file" "$file"; then
+                printf 'Version bump (%s): expected %s unchanged; actual file differs (exit %s).\n' "$1" "$file" "$status" >&2
+                failed=1
+            fi
+            cp "$ROOT/$file" "$file"
+        done
+    }
+    assert_restored staging
+    status=0
+    BUMP_EVENT=fail /bin/bash ./bump-version.sh "$candidate" > publish.log 2>&1 || status=$?
+    [[ -e publish-rejected && "$status" == 48 ]]
+    assert_restored publication
+
+    mkfifo ready resume
+    for signal in HUP INT TERM; do
+        status=0
+        BUMP_EVENT="$signal" /usr/bin/perl -e '
+            use strict;
+            use warnings;
+            my ($pid, $finished);
+            local $SIG{ALRM} = sub { die "Timed out waiting for the version bump fixture\n" };
+            local $SIG{CHLD} = sub {
+                local $?;
+                $finished = $? if waitpid($pid, 1) == $pid;
+                die "Version bump exited before reaching the signal fixture\n" if defined $finished && !-e "signalled";
+            };
+            alarm 5;
+            $pid = fork // die $!;
+            if (!$pid) {
+                $SIG{$_} = "DEFAULT" for qw(HUP INT TERM);
+                exec "/bin/bash", "./bump-version.sh", @ARGV or die $!;
+            }
+            open my $ready, "<", "ready" or die $!;
+            die "Missing readiness marker\n" unless <$ready> eq "ready\n";
+            open my $marker, ">", "signalled" or die $!;
+            close $marker or die $!;
+            kill $ENV{BUMP_EVENT}, $pid or die $!;
+            open my $resume, ">", "resume" or die $!;
+            print {$resume} "resume\n";
+            close $resume or die $!;
+            if (!defined $finished) {
+                waitpid($pid, 0);
+                $finished //= $?;
+            }
+            exit($finished & 127 ? 128 + ($finished & 127) : $finished >> 8);
+        ' "$candidate" > signal.log 2>&1 || status=$?
+        [[ -e signalled ]] || { cat signal.log >&2; exit 1; }
+        case "$signal:$status" in
+            HUP:129|INT:130|TERM:143) ;;
+            *) printf 'Version bump (%s): unexpected exit %s.\n' "$signal" "$status" >&2; failed=1 ;;
+        esac
+        rm signalled
+        assert_restored "$signal"
+    done
+    /bin/bash ./bump-version.sh "$candidate" > control.log 2>&1
+    /bin/bash ./bump-version.sh --check >> control.log 2>&1
+    [[ $(awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' "${files[4]}") == "$candidate" ]]
+    printf 'Version bump control: all version sources agree after a successful bump.\n'
+    [[ "$failed" == 0 ]]
+)
+
+# Exercise the fresh-identity path without invoking OpenSSL, codesign or Keychain.
+(
+    work="$tmp/signing-verification"
+    export HOME="$work/home" TMPDIR="$work" SIGN_IDENTITY='Fixture Signer'
+    export SIGNING_FIXTURE="$work"
+    mkdir -p "$work/bin" "$HOME"
+    sed 's|/usr/bin/openssl|${SIGNING_FIXTURE}/bin/openssl|g' "$ROOT/setup-signing-cert.sh" > "$work/setup.sh"
+    cat > "$work/bin/mktemp" <<'SH'
+#!/bin/bash
+set -eu
+[[ $# == 1 && $1 == -d ]] || exit 99
+exec /usr/bin/mktemp -d "$SIGNING_FIXTURE/setup.XXXXXXXX"
+SH
+    cat > "$work/bin/openssl" <<'SH'
+#!/bin/bash
+set -eu
+case "$1" in
+    rand) echo fixture ;;
+    version) echo 'Fixture SSL' ;;
+    req|pkcs12)
+        while [[ $# -gt 1 ]]; do
+            if [[ $1 == -out ]]; then
+                [[ $2 == "$SIGNING_FIXTURE/"* ]] || exit 99
+                : > "$2"
+                exit 0
+            fi
+            shift
+        done
+        exit 99 ;;
+    *) exit 99 ;;
+esac
+SH
+    cat > "$work/bin/security" <<'SH'
+#!/bin/bash
+set -eu
+case "$1" in
+    find-identity)
+        if [[ -e "$SIGNING_FIXTURE/trusted" ]]; then
+            touch "$SIGNING_FIXTURE/verified"
+            if [[ "$VALID_IDENTITY" != 0 ]]; then printf '1) "%s"\n' "$SIGN_IDENTITY"; fi
+            if [[ "$VALID_IDENTITY" == error ]]; then exit 12; fi
+        fi ;;
+    find-certificate) exit 1 ;;
+    import) [[ -f $2 ]]; touch "$SIGNING_FIXTURE/imported" ;;
+    add-trusted-cert)
+        [[ -e "$SIGNING_FIXTURE/imported" && -f ${!#} ]]
+        touch "$SIGNING_FIXTURE/trusted" ;;
+    *) exit 99 ;;
+esac
+SH
+    chmod +x "$work/bin/"{mktemp,openssl,security}
+    export PATH="$work/bin:/usr/bin:/bin"
+
+    failed=0
+    for verification in 0 error; do
+        status=0
+        VALID_IDENTITY="$verification" /bin/bash "$work/setup.sh" > "$work/failed.log" 2>&1 || status=$?
+        [[ -e "$work/verified" ]]
+        if [[ "$status" == 0 ]] || grep -q '^Done\.' "$work/failed.log" ||
+            ! grep -Fq 'not registered as a valid codesigning identity' "$work/failed.log"; then
+            printf 'Signing setup (%s): expected verification failure without completion (exit %s).\n' \
+                "$verification" "$status" >&2
+            cat "$work/failed.log" >&2
+            failed=1
+        fi
+        rm "$work/"{imported,trusted,verified}
+    done
+    VALID_IDENTITY=1 /bin/bash "$work/setup.sh" > "$work/control.log" 2>&1
+    [[ -e "$work/verified" ]]
+    grep -q '^Done\.' "$work/control.log"
+    grep -Fq "\"$SIGN_IDENTITY\"" "$work/control.log"
+    printf 'Signing control: verified fake identity exits successfully.\n'
+    [[ "$failed" == 0 ]]
+)
+
 # Publication tests run the workflow shell; no GitHub account or network is used.
 (
     set -euo pipefail
@@ -1079,8 +1276,8 @@ SH
     publish_case() {
         local outcome=0
         : > mutations
-        bash -eo pipefail verify.sh > "$work/log" 2>&1
-        CASE="$1" bash -eo pipefail publish.sh >> "$work/log" 2>&1 || outcome=$?
+        /bin/bash -eo pipefail verify.sh > "$work/log" 2>&1
+        CASE="$1" /bin/bash -eo pipefail publish.sh >> "$work/log" 2>&1 || outcome=$?
         if [[ -z "$2" ]]; then
             if [[ "$outcome" == 0 && $(<mutations) == "$3" ]]; then return; fi
         elif [[ "$outcome" != 0 && $(<mutations) == "$3" ]] &&
@@ -1180,7 +1377,45 @@ SH
     (EXPECTED_SHA="$MOVED_SHA" publish_case published-recorded-sha 'Published release' '') || failed=1
     assert_published_pair
 
+    # A valid checksum does not make an empty local image publishable.
+    cp "dist/$dmg" original.dmg
+    : > "dist/$dmg"
+    (cd dist && shasum -a 256 "$dmg" > SHA256SUMS.txt)
+    seed_release absent
+    : > mutations
+    outcome=0
+    /bin/bash -eo pipefail verify.sh > "$work/log" 2>&1 || outcome=$?
+    if [[ "$outcome" == 0 ]] || ! grep -Fq 'DMG is empty' "$work/log"; then
+        printf 'Verify empty local image: expected rejection (exit %s).\n' "$outcome" >&2
+        cat "$work/log" >&2
+        failed=1
+    fi
+    outcome=0
+    CASE=empty-local /bin/bash -eo pipefail publish.sh > "$work/log" 2>&1 || outcome=$?
+    if [[ "$outcome" == 0 || -s mutations ]] || ! grep -Fq 'DMG is empty' "$work/log"; then
+        printf 'Publish empty local image: expected rejection without writes (exit %s; mutations: %s).\n' \
+            "$outcome" "$(paste -sd, mutations)" >&2
+        cat "$work/log" >&2
+        failed=1
+    fi
+    mv original.dmg "dist/$dmg"
+    (cd dist && shasum -a 256 "$dmg" > SHA256SUMS.txt)
+
     seed_release published
+    # The release has matching checksums, even for the empty image.
+    : > "remote/$dmg"
+    (cd remote && shasum -a 256 "$dmg" > SHA256SUMS.txt)
+    assert_published_pair
+    (publish_case published-empty 'Remote DMG size is invalid' '') || failed=1
+    empty_digest=$(shasum -a 256 "remote/$dmg" | cut -d ' ' -f 1)
+    jq --arg empty "$empty_digest" --arg original "$original_digest" \
+        '.body |= sub($original; $empty)' owned.json > remote/release.json
+    (publish_case draft-empty 'Remote DMG size is invalid' '') || failed=1
+    jq '.draft = false | .body = "Published notes must not change"' owned.json > remote/release.json
+    printf 'x' > "remote/$dmg"
+    (cd remote && shasum -a 256 "$dmg" > SHA256SUMS.txt)
+    publish_case published-one-byte '' ''
+    printf 'Published image control: nonempty image with matching checksum accepted without mutation.\n'
     limit=$((50 * 1024 * 1024))
     for size in "$limit" "$((limit + 1))"; do
         dd if=/dev/null of="remote/$dmg" bs=1 seek="$size" 2>/dev/null
@@ -1190,5 +1425,5 @@ SH
         (publish_case "published-size-$size" "$expected" '') || failed=1
     done
     [[ "$failed" == 0 ]] || exit 1
-    printf 'Release tag publication: 31 cases passed.\n'
+    printf 'Release tag publication: 36 cases passed.\n'
 )

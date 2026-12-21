@@ -30,7 +30,7 @@ EOF
 }
 
 read_app_version() {
-    awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' "$DOMAIN_MODELS"
+    awk -F'"' '/appVersion[[:space:]]*=/{print $2; exit}' "${1:-$DOMAIN_MODELS}"
 }
 
 is_release_version() {
@@ -49,8 +49,8 @@ is_release_version() {
 }
 
 check_sync() {
-    local app_version
-    app_version="$(read_app_version)"
+    local metadata_root="${1:-.}" app_version
+    app_version="$(read_app_version "$metadata_root/$DOMAIN_MODELS")"
     if ! is_release_version "$app_version"; then
         echo "FAIL: Invalid or missing appVersion '$app_version' in $DOMAIN_MODELS" >&2
         return 1
@@ -58,19 +58,19 @@ check_sync() {
 
     local errors=0
 
-    if ! grep -Fq "img.shields.io/badge/Release-v${app_version}-blue" "$README_FILE"; then
+    if ! grep -Fq "img.shields.io/badge/Release-v${app_version}-blue" "$metadata_root/$README_FILE"; then
         echo "FAIL: $README_FILE release badge is out of sync with v${app_version}" >&2
         errors=1
     fi
-    if ! grep -Fq "(\`LSUIElement = true\`, \`v${app_version}\`)" "$AGENTS_FILE"; then
+    if ! grep -Fq "(\`LSUIElement = true\`, \`v${app_version}\`)" "$metadata_root/$AGENTS_FILE"; then
         echo "FAIL: $AGENTS_FILE overview version is out of sync with v${app_version}" >&2
         errors=1
     fi
-    if ! grep -Fq "(\`v${app_version}\`, 전 타깃 Swift 6 엄격 동시성)" "$PARITY_FILE"; then
+    if ! grep -Fq "(\`v${app_version}\`, 전 타깃 Swift 6 엄격 동시성)" "$metadata_root/$PARITY_FILE"; then
         echo "FAIL: $PARITY_FILE suite header version is out of sync with v${app_version}" >&2
         errors=1
     fi
-    if ! grep -Fq "macOS 알림 보드 v${app_version} 릴리즈 체크리스트" "$USAGE_FILE"; then
+    if ! grep -Fq "macOS 알림 보드 v${app_version} 릴리즈 체크리스트" "$metadata_root/$USAGE_FILE"; then
         echo "FAIL: $USAGE_FILE CLI example version is out of sync with v${app_version}" >&2
         errors=1
     fi
@@ -106,6 +106,30 @@ check_tag() {
     echo "Release tag '$tag' matches AppConstants.appVersion ($app_version)."
 }
 
+finish_bump() {
+    local status=$? file i restore_failed=0
+    trap '' HUP INT TERM
+    [[ -n "$transaction" ]] || return "$status"
+    if [[ "$committed" == 0 ]]; then
+        for ((i = attempted - 1; i >= 0; i--)); do
+            file="${version_files[i]}"
+            # A signal can arrive after mv consumes the staged file but before
+            # Bash returns from mv. Its absence identifies a replacement.
+            [[ ! -e "$transaction/staged/$file" ]] || continue
+            if ! mv -f "$transaction/original/$file" "$file"; then
+                echo "Error: Could not restore $file." >&2
+                restore_failed=1
+            fi
+        done
+        if [[ "$restore_failed" == 1 ]]; then
+            echo "Error: Remaining version backups are in $transaction/original." >&2
+            exit 1
+        fi
+    fi
+    rm -rf "$transaction"
+    return "$status"
+}
+
 apply_bump() {
     local raw_version="$1"
     local new_version="${raw_version#v}"
@@ -114,23 +138,55 @@ apply_bump() {
         exit 2
     fi
 
+    local file staged_file original_file
+    version_files=("$DOMAIN_MODELS" "$README_FILE" "$AGENTS_FILE" "$PARITY_FILE" "$USAGE_FILE")
+    transaction="" attempted=0 committed=0
+    trap finish_bump EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    transaction="$(mktemp -d ./.bump-version.XXXXXXXX)"
+    local staged="$transaction/staged" original="$transaction/original"
+
+    for file in "${version_files[@]}"; do
+        if [[ ! -f "$file" || -L "$file" ]]; then
+            echo "Error: Expected a regular version file at $file." >&2
+            exit 1
+        fi
+        staged_file="$staged/$file"
+        original_file="$original/$file"
+        mkdir -p "${staged_file%/*}" "${original_file%/*}"
+        cp -p "$file" "$original_file"
+        cp -p "$original_file" "$staged_file"
+    done
+
     sed -i '' -E \
         "s/(appVersion[[:space:]]*=[[:space:]]*\")[0-9]+\.[0-9]+\.[0-9]+(\")/\1${new_version}\2/" \
-        "$DOMAIN_MODELS"
+        "$staged/$DOMAIN_MODELS"
     sed -i '' -E \
         "s|(img\\.shields\\.io/badge/Release-v)[0-9]+\\.[0-9]+\\.[0-9]+(-blue)|\\1${new_version}\\2|" \
-        "$README_FILE"
+        "$staged/$README_FILE"
     sed -i '' -E \
         "s|(\\(\`LSUIElement = true\`, \`v)[0-9]+\\.[0-9]+\\.[0-9]+(\`\\))|\\1${new_version}\\2|" \
-        "$AGENTS_FILE"
+        "$staged/$AGENTS_FILE"
     sed -i '' -E \
         "s|(\\(\`v)[0-9]+\\.[0-9]+\\.[0-9]+(\`, 전 타깃 Swift 6 엄격 동시성\\))|\\1${new_version}\\2|" \
-        "$PARITY_FILE"
+        "$staged/$PARITY_FILE"
     sed -i '' -E \
         "s|(macOS 알림 보드 v)[0-9]+\\.[0-9]+\\.[0-9]+( 릴리즈 체크리스트)|\\1${new_version}\\2|" \
-        "$USAGE_FILE"
+        "$staged/$USAGE_FILE"
 
-    check_sync
+    check_sync "$staged" >/dev/null
+    if [[ "$(read_app_version "$staged/$DOMAIN_MODELS")" != "$new_version" ]]; then
+        echo "Error: Could not set appVersion to $new_version." >&2
+        exit 1
+    fi
+    for file in "${version_files[@]}"; do
+        attempted=$((attempted + 1))
+        mv -f "$staged/$file" "$file"
+    done
+
+    echo "Version metadata synced at v${new_version}."
 
     cat <<EOF
 
@@ -143,6 +199,7 @@ Next release steps for v${new_version}:
   5. ./check-docs.sh --commit HEAD && ./bump-version.sh --check-tag v${new_version}
   6. git tag "v${new_version}" && git push origin main "v${new_version}"
 EOF
+    committed=1
 }
 
 if [[ "$#" -lt 1 ]]; then

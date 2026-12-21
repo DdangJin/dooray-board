@@ -153,6 +153,10 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           cd dist
           DMG_FILE="DoorayBoard-${TAG_NAME#v}-universal.dmg"
+          if [[ ! -s "$DMG_FILE" ]]; then
+            echo "FAIL: DMG is empty or missing." >&2
+            exit 1
+          fi
           # Match GitHubReleaseUpdater.maxDMGBytes in the app.
           DMG_BYTES="$(wc -c < "$DMG_FILE")"
           if (( DMG_BYTES > 50 * 1024 * 1024 )); then
@@ -173,6 +177,7 @@ jobs:
           DMG_BASENAME="DoorayBoard-${TAG_NAME#v}-universal.dmg"
           DMG_FILE="dist/$DMG_BASENAME"
           CHECKSUM_NAME=SHA256SUMS.txt
+          [[ -s "$DMG_FILE" ]] || fail "DMG is empty or missing."
           local_checksum="$(sha256sum "$DMG_FILE")"
           local_digest="${local_checksum%% *}"
           temp="$(mktemp -d)"
@@ -250,7 +255,7 @@ jobs:
             checksum_digest="$(asset_digest "$CHECKSUM_NAME")"
             jq -e --arg dmg "$DMG_BASENAME" '
               all(.[] | select(.name == $dmg);
-                  .size | type == "number" and floor == . and . >= 0 and . <= 50 * 1024 * 1024)
+                  .size | type == "number" and floor == . and . > 0 and . <= 50 * 1024 * 1024)
             ' <<< "$assets" >/dev/null ||
               fail "Remote DMG size is invalid or exceeds the in-app updater's 50 MiB limit."
           }

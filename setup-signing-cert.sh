@@ -49,12 +49,12 @@ if [[ -n "$EXISTING_CERT_PEM" ]]; then
     fi
     echo "Found existing untrusted certificate '$CERT_NAME' in $KEYCHAIN; requesting trust..."
     security add-trusted-cert -p codeSign -k "$KEYCHAIN" "$TMP_DIR/existing.pem"
-    FINAL_IDS="$(security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null || true)"
-    printf '%s\n' "$FINAL_IDS"
-    if ! grep -Fq "\"$CERT_NAME\"" <<<"$FINAL_IDS"; then
+    if ! FINAL_IDS="$(security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null)" ||
+       ! grep -Fq "\"$CERT_NAME\"" <<<"$FINAL_IDS"; then
         echo "Error: '$CERT_NAME' was not trusted as a valid codesigning identity." >&2
         exit 1
     fi
+    printf '%s\n' "$FINAL_IDS"
     exit 0
 fi
 
@@ -108,11 +108,11 @@ security import "$TMP_DIR/cert.p12" \
 echo "Trusting '$CERT_NAME' for code signing (macOS may prompt for your password or Touch ID once)..."
 security add-trusted-cert -p codeSign -k "$KEYCHAIN" "$TMP_DIR/cert.pem"
 
-echo "Done. Available code signing identities:"
-FINAL_IDS="$(security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null || true)"
-printf '%s\n' "$FINAL_IDS"
-
-if ! grep -Fq "\"$CERT_NAME\"" <<<"$FINAL_IDS"; then
+if ! FINAL_IDS="$(security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null)" ||
+   ! grep -Fq "\"$CERT_NAME\"" <<<"$FINAL_IDS"; then
     echo "Error: '$CERT_NAME' was not registered as a valid codesigning identity." >&2
     exit 1
 fi
+
+echo "Done. Available code signing identities:"
+printf '%s\n' "$FINAL_IDS"
