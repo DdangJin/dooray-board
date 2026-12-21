@@ -58,6 +58,7 @@ case ${0##*/} in
                         elif [[ -f registered-argument-zero ]]; then
                             printf '\targuments = {\n\t\t%s\n\t\t--quiet\n\t}\n' "$(<registered-argument-zero)"
                         fi
+                        if [[ -f registered-runtime ]]; then cat registered-runtime; fi
                         if [[ -f registered-policy-evidence ]]; then cat registered-policy-evidence; fi
                         if [[ -f registered-properties ]]; then
                             printf '\tproperties = %s\n' "$(<registered-properties)"
@@ -69,7 +70,8 @@ case ${0##*/} in
                 fi ;;
             bootout) [[ $2 == "gui/$(id -u)/io.github.ddangjin.dooray-board" ]] || exit 90
                 [[ $SCENARIO != bootout ]] || exit 5
-                rm -f "$sandbox/registered" "$sandbox/registered-arguments" "$sandbox/registered-properties" "$sandbox/registered-policy-evidence"
+                rm -f "$sandbox/registered" "$sandbox/registered-arguments" "$sandbox/registered-properties" \
+                    "$sandbox/registered-policy-evidence" "$sandbox/registered-runtime"
                 if [[ $SCENARIO == signal-bootout* ]]; then
                     [[ $PPID == "${FIXTURE_TARGET_PID:-}" ]] || exit 90
                     /bin/kill -HUP "$PPID"
@@ -96,6 +98,8 @@ case ${0##*/} in
                 fi
                 if cmp -s "$3" "$sandbox/original.plist"; then
                     printf 'original\n' > "$sandbox/registered"
+                    runtime=$(plutil -extract ThrottleInterval raw -expect integer -o - "$3" 2>/dev/null) || runtime=10
+                    printf '\tminimum runtime = %s\n' "$runtime" > registered-runtime
                     case $SCENARIO in
                         bootstrap-arguments-*)
                             count=$(plutil -extract ProgramArguments raw -expect array -o - "$3")
@@ -187,10 +191,11 @@ seed_launch_case() {
     printf 'unrelated\n' > other-agent
     /bin/rm -f absolute-alias disabled lookup-error pid-reused registered-argument-zero registered-arguments registered-policy-evidence
     : > registered-properties
+    printf '\tminimum runtime = 10\n' > registered-runtime
     : > events
 }
 run_case() {
-    local command=$1 expected=$3 result=0 script="$1.sh" keepalive=false runatload=false
+    local command=$1 expected=$3 result=0 script="$1.sh" keepalive=false runatload=false saved_runtime
     export SCENARIO=$2
     seed_launch_case
     case $SCENARIO in
@@ -230,6 +235,29 @@ run_case() {
                 plutil -insert KeepAlive -bool "$keepalive" "$plist"
             fi
             plutil -insert RunAtLoad -bool "$runatload" "$plist"
+            cp "$plist" original.plist ;;
+        bootstrap-throttle-*)
+            printf 'keepalive | runatload\n' > registered-properties
+            plutil -insert KeepAlive -bool YES "$plist"
+            plutil -insert RunAtLoad -bool YES "$plist"
+            saved_runtime=5
+            case $SCENARIO in
+                bootstrap-throttle-edited|bootstrap-throttle-conflicting-evidence) saved_runtime=60 ;;
+                bootstrap-throttle-removed) saved_runtime= ;;
+                bootstrap-throttle-invalid-type)
+                    plutil -insert ThrottleInterval -string 5 "$plist"
+                    saved_runtime= ;;
+            esac
+            if [[ -n $saved_runtime ]]; then plutil -insert ThrottleInterval -integer "$saved_runtime" "$plist"; fi
+            printf '\tminimum runtime = 5\n' > registered-runtime
+            case $SCENARIO in
+                bootstrap-throttle-missing)
+                    printf '\tenvironment = {\n\t\tminimum runtime = 5\n\t}\n' > registered-runtime ;;
+                bootstrap-throttle-ambiguous) printf '\tminimum runtime = 10\n' >> registered-runtime ;;
+                bootstrap-throttle-conflicting-evidence)
+                    printf '\tminimum runtime = 60\n\tbase minimum runtime = 5\n' > registered-runtime ;;
+            esac
+            cp registered-runtime original-runtime
             cp "$plist" original.plist ;;
         alias) ln -s "$app/Contents/MacOS/DoorayBoard" absolute-alias ;;
         other-registration) printf '%s\n' "$HOME/Library/LaunchAgents/other.plist" > registered-path ;;
@@ -310,6 +338,27 @@ run_case() {
                     fi
                 elif ! grep -q '^launchctl bootout ' events || ! grep -q '^launchctl bootstrap ' events; then
                     echo "$SCENARIO: expected the matching prior job to be restored after bootstrap failure" >&2
+                    exit 1
+                fi ;;
+            bootstrap-throttle-*)
+                if ! cmp -s "$plist" original.plist || [[ $(<registered) != original ]] ||
+                   ! cmp -s registered-runtime original-runtime; then
+                    echo "$SCENARIO: previous registration's restart throttle was not preserved" >&2
+                    if [[ -f registered-runtime ]]; then cat registered-runtime >&2; fi
+                    cat output events >&2
+                    exit 1
+                fi
+                if [[ $SCENARIO == bootstrap-throttle-match ]]; then
+                    if ! grep -q '^launchctl bootout ' events || ! grep -q '^launchctl bootstrap ' events ||
+                       ! grep -Fq 'Could not register' output; then
+                        echo "$SCENARIO: expected failed replacement and rollback of the matching prior job" >&2
+                        cat output events >&2
+                        exit 1
+                    fi
+                elif grep -Eq '^(launchctl (bootout|bootstrap|enable|disable) |p?kill )' events ||
+                     ! grep -Fq 'Cannot verify the previous LaunchAgent restart throttle' output; then
+                    echo "$SCENARIO: expected refusal before mutating the prior job" >&2
+                    cat output events >&2
                     exit 1
                 fi ;;
             bootstrap-policy-match)
@@ -415,6 +464,10 @@ run_case uninstall missing 0
 run_case install-launchagent bootstrap 1
 run_case install-launchagent bootstrap-arguments-mismatch 1
 run_case install-launchagent bootstrap-arguments-match 1
+for throttle in edited removed invalid-type missing ambiguous conflicting-evidence match; do
+    run_case install-launchagent "bootstrap-throttle-$throttle" 1
+done
+run_case uninstall bootstrap-throttle-edited 0
 for policy in keepalive-off keepalive-on run-at-load-off run-at-load-on match missing conditional-live conditional-saved pathstate-live; do
     run_case install-launchagent "bootstrap-policy-$policy" 1
 done

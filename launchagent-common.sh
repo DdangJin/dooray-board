@@ -109,10 +109,20 @@ launchagent_startup_matches() {
     done
 }
 
+launchagent_throttle_matches() {
+    local plist=$1 runtime=$2 saved=10
+    # launchd.plist(5) specifies a 10-second interval when the key is absent.
+    if plutil -type ThrottleInterval "$plist" >/dev/null 2>&1; then
+        saved=$(plutil -extract ThrottleInterval raw -expect integer -o - "$plist" 2>/dev/null) || return 1
+    fi
+    [[ $runtime =~ ^[1-9][0-9]*$ && $saved == "$runtime" ]]
+}
+
 read_service_registration() {
     local rollback_plist=${1-} info line path= program= has_program=0 status=0
     local has_arguments=0 in_arguments=0 malformed_arguments=0
     local properties= property_rows=0 conditional_startup=0 in_event_triggers=0
+    local runtime= runtime_rows=0 base_runtime= base_runtime_rows=0
     local -a arguments=()
     registered=0
     info=$(launchctl print "$SERVICE" 2>/dev/null) || status=$?
@@ -139,6 +149,12 @@ read_service_registration() {
                 $'\tproperties = '*)
                     property_rows=$((property_rows + 1))
                     properties=${line#$'\tproperties = '} ;;
+                $'\tminimum runtime = '*)
+                    runtime_rows=$((runtime_rows + 1))
+                    runtime=${line#$'\tminimum runtime = '} ;;
+                $'\tbase minimum runtime = '*)
+                    base_runtime_rows=$((base_runtime_rows + 1))
+                    base_runtime=${line#$'\tbase minimum runtime = '} ;;
                 $'\tsemaphores = {') conditional_startup=1 ;;
                 $'\tevent triggers = {') in_event_triggers=1 ;;
                 $'\t}') in_event_triggers=0 ;;
@@ -175,6 +191,14 @@ read_service_registration() {
             if (( property_rows != 1 || conditional_startup )) ||
                ! launchagent_startup_matches "$rollback_plist" "$properties"; then
                 echo "Error: Cannot verify the previous LaunchAgent startup policy against $PLIST_PATH. No registration changes were made." >&2
+                return 1
+            fi
+            # Refuse ambiguous diagnostics rather than assume which runtime a
+            # later bootstrap would reproduce when launchd reports two values.
+            if (( runtime_rows != 1 || base_runtime_rows > 1 )) ||
+               { (( base_runtime_rows == 1 )) && [[ $base_runtime != "$runtime" ]]; } ||
+               ! launchagent_throttle_matches "$rollback_plist" "$runtime"; then
+                echo "Error: Cannot verify the previous LaunchAgent restart throttle against $PLIST_PATH. No registration changes were made." >&2
                 return 1
             fi
         fi
