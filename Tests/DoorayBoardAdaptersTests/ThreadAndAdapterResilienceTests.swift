@@ -325,8 +325,13 @@ struct ThreadAndAdapterResilienceTests {
 
         let requestedLogChannels = LockedArray<String>()
         let requestedChannels = LockedArray<[String]>()
-        func fetchThreadChannels(channelIds: [String], completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void) {
+        let requestedDetailHosts = LockedArray<String?>()
+        func fetchThreadChannels(
+            channelIds: [String], expectedHost: String?,
+            completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void
+        ) {
             requestedChannels.append(channelIds)
+            if !channelIds.isEmpty { requestedDetailHosts.append(expectedHost) }
             let (deferred, result) = lock.withLock {
                 threadFeedCount += 1
                 if holdFeed { feeds.append(completion) }
@@ -1635,8 +1640,11 @@ struct ThreadAndAdapterResilienceTests {
             }
         }
 
-        func fetchThreadChannels(channelIds: [String], completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void) {
-            enricher.fetchThreadChannels(channelIds: channelIds) { [completed] snapshot in
+        func fetchThreadChannels(
+            channelIds: [String], expectedHost: String?,
+            completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void
+        ) {
+            enricher.fetchThreadChannels(channelIds: channelIds, expectedHost: expectedHost) { [completed] snapshot in
                 completion(snapshot)
                 completed.yield(channelIds)
             }
@@ -1910,6 +1918,98 @@ struct ThreadAndAdapterResilienceTests {
         h.poll()
         #expect(h.emitted.elements.compactMap(\.channelSeq) == [3])
         #expect(h.reads.isEmpty && h.partialReads.isEmpty)
+    }
+
+    @Test("Queued notification hints are not reused after switching tenants", arguments: [false, true], [false, true])
+    func queuedLogHintStaysInItsTenant(fromStartupLog: Bool, beforeWatcherStart: Bool) throws {
+        final class GatedSocket: ThreadEventStreaming, @unchecked Sendable {
+            let entered = DispatchSemaphore(value: 0)
+            let resume = DispatchSemaphore(value: 0)
+            private let firstStart = LockedBox(true)
+
+            func start(_ receive: @escaping @Sendable (ThreadSocketEvent) -> Void) {
+                let shouldWait = firstStart.withLock { first in
+                    let result = first
+                    first = false
+                    return result
+                }
+                if shouldWait {
+                    entered.signal()
+                    resume.wait()
+                }
+            }
+
+            func stop() {}
+        }
+
+        try withTempDirectory { dir in
+            let alpha = "alpha.dooray.com"
+            let beta = "beta.dooray.com"
+            let host = LockedBox<String?>(alpha)
+            let log = dir.appendingPathComponent("log.log")
+            let stream = GatedSocket()
+            let h = WatcherHarness(stream: stream, apiHostProvider: { host.value })
+            h.fetcher.setThreadSnapshot(.init(threads: []))
+            var initial = SettingsSnapshot()
+            initial.cachedTitleMappingScope = TitleMappingScope(
+                discriminator: DoorayDeepLinkResolver.tenantDiscriminator(for: alpha), historyCutoff: nil
+            )
+            let settings = MemSettings(initial)
+            let logs = DoorayLogWatcher(logDirPath: dir.path, logFilePath: log.path, clock: h.clock,
+                                        settingsStore: settings, callbackQueue: nil, apiHostProvider: { host.value })
+            let replies = h.watcher
+            let hints = LockedArray<String>()
+            logs.onThreadCandidates = { ids, tenantHost in
+                ids.forEach { hints.append($0) }
+                replies.seedThreadCandidates(ids, tenantHost: tenantHost)
+            }
+            let oldID = "9101"
+            let newID = "9102"
+            func appendHint(_ id: String) throws {
+                let file = try FileHandle(forWritingTo: log)
+                defer { try? file.close() }
+                try file.seekToEnd()
+                try file.write(contentsOf: Data("[info] 노티 :: {\"channelId\":\"\(id)\",\"title\":\"Room | Topic\"}\n".utf8))
+            }
+
+            func deliverOldHint() throws {
+                if fromStartupLog {
+                    try appendHint(oldID)
+                    logs.seedForTesting()
+                } else {
+                    logs.seedForTesting()
+                    try appendHint(oldID)
+                    logs.readIncrementalForTesting()
+                }
+                try #require(hints.elements == [oldID])
+            }
+
+            try Data().write(to: log)
+            defer { h.watcher.stop() }
+            if beforeWatcherStart {
+                try deliverOldHint()
+                h.watcher.flushForTesting()
+                host.withLock { $0 = beta }
+                stream.resume.signal()
+                h.watcher.start()
+            } else {
+                h.watcher.start()
+                defer { stream.resume.signal() }
+                try #require(stream.entered.wait(timeout: .now() + 5) == .success)
+                try deliverOldHint()
+                host.withLock { $0 = beta }
+            }
+            h.watcher.flushForTesting()
+            #expect(!h.fetcher.requestedChannels.elements.flatMap { $0 }.contains(oldID))
+
+            logs.readIncrementalForTesting()
+            try appendHint(newID)
+            logs.readIncrementalForTesting()
+            h.watcher.flushForTesting()
+            #expect(hints.elements == [oldID, newID])
+            #expect(h.fetcher.requestedChannels.elements.filter { !$0.isEmpty } == [[newID]])
+            #expect(h.fetcher.requestedDetailHosts.elements == [beta])
+        }
     }
 
     @Test("Reconnection reconciles known threads; sleeping and stopped sockets cannot deliver stale events")

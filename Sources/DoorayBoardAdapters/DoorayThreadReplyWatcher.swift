@@ -97,6 +97,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private let apiHostProvider: (@Sendable () -> String?)?
     private let sessionObserver: (any AuthenticatedSessionObserving)?
     private var tenantHost: String?
+    private var startupThreadCandidates: (host: String?, ids: Set<String>)?
     private var tenantDiscriminator: String?
     private var sessionGeneration: UInt64?
     private var socketGeneration: UInt64 = 0
@@ -276,6 +277,10 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             self.tenantHost = self.apiHostProvider?()?.lowercased()
             self.tenantDiscriminator = self.tenantHost.map(DoorayDeepLinkResolver.tenantDiscriminator(for:))
             self.sessionGeneration = self.sessionObserver?.authenticatedSessionGeneration
+            if let candidates = self.startupThreadCandidates, candidates.host == self.tenantHost {
+                for id in candidates.ids { self.enqueueDetailLocked(id) }
+            }
+            self.startupThreadCandidates = nil
             self.updateSocketLocked()
             self.scheduleSafetyTimerLocked()
             self.pollThreadFeedLocked(respectCooldown: false)
@@ -290,6 +295,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
 
     private func stopLocked() {
         isRunning = false
+        startupThreadCandidates = nil
         updateSocketLocked()
         currentViewerId = nil
         feedBaselined = false
@@ -366,10 +372,21 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         }
     }
 
-    public func seedThreadCandidates(_ ids: [String]) {
+    public func seedThreadCandidates(_ ids: [String], tenantHost: String? = nil) {
         watchQueue.async { [weak self] in
             guard let self else { return }
+            // The log watcher can seed before this watcher starts. Keep that batch
+            // separate until startup knows which tenant owns the requests.
+            if !self.isRunning {
+                guard self.apiHostProvider?()?.lowercased() == tenantHost else { return }
+                if self.startupThreadCandidates == nil || self.startupThreadCandidates?.host != tenantHost {
+                    self.startupThreadCandidates = (tenantHost, [])
+                }
+                self.startupThreadCandidates?.ids.formUnion(ids)
+                return
+            }
             _ = self.updateTenantLocked()
+            guard self.tenantHost == tenantHost else { return }
             for id in ids where self.feedThreads[id] == nil || !self.socketConnected {
                 self.enqueueDetailLocked(id)
             }
@@ -812,7 +829,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         afterPoll: (@Sendable () -> Void)? = nil
     ) {
         guard isRunning, !isDisplaySleeping, requestedReadSync || !isLowPowerMode else { return }
-        guard !updateTenantLocked(), !feedInFlight else { return }
+        guard !updateTenantLocked(), !feedInFlight, apiHostProvider == nil || tenantHost != nil else { return }
         let now = clock.now()
         var readSyncOnly = requestedReadSync
         if !readSyncOnly && !targeted {
@@ -847,7 +864,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         fetchingDetails = ids
         feedInFlight = true
         let generation = self.generation
-        logsFetcher.fetchThreadChannels(channelIds: ids.sorted()) { [weak self] snapshot in
+        logsFetcher.fetchThreadChannels(channelIds: ids.sorted(), expectedHost: tenantHost) { [weak self] snapshot in
             guard let self else { return }
             self.runOnWatchQueue { [weak self] in
                 guard let self, self.generation == generation, !self.updateTenantLocked() else { return }

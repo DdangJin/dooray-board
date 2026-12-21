@@ -160,7 +160,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private var isAwaitingPostReloadChannelSync = false
     private var recentSeedTransitions: [ChannelTransitionRecord] = []
     private var recentThreadCandidates: [String] = []
-    private var _onThreadCandidates: (@Sendable ([String]) -> Void)?
+    private var _onThreadCandidates: (@Sendable ([String], String?) -> Void)?
     private var _isConfirmedThread: (@Sendable (String, String?) -> Bool)?
 
     public var isConfirmedThread: (@Sendable (_ channelId: String, _ tenantHost: String?) -> Bool)? {
@@ -168,7 +168,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         set { mapLock.withLock { _isConfirmedThread = newValue } }
     }
 
-    public var onThreadCandidates: (@Sendable ([String]) -> Void)? {
+    public var onThreadCandidates: (@Sendable (_ ids: [String], _ tenantHost: String?) -> Void)? {
         get { mapLock.withLock { _onThreadCandidates } }
         set { mapLock.withLock { _onThreadCandidates = newValue } }
     }
@@ -450,6 +450,13 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         } else {
             lastAllReadAt = now
         }
+    }
+
+    private func emitThreadCandidates(_ ids: [String]) {
+        let (handler, host) = mapLock.withLock {
+            (hasCurrentTenantLocked ? _onThreadCandidates : nil, appliedHost)
+        }
+        handler?(ids, host)
     }
 
     private func emit(_ event: ReadSyncEvent) {
@@ -775,9 +782,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         let seededTransitions = recentSeedTransitions
         let seededHandler = _onSeededTransitions
         mapLock.unlock()
-        if !recentThreadCandidates.isEmpty, mapLock.withLock({ hasCurrentTenantLocked }) {
-            onThreadCandidates?(recentThreadCandidates)
-        }
+        if !recentThreadCandidates.isEmpty { emitThreadCandidates(recentThreadCandidates) }
 
         if let cached, let snapshot,
            snapshot.unique != cached.cachedTitleToChannelId || snapshot.ambiguous != cached.cachedAmbiguousTitles
@@ -1173,7 +1178,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             // The title is only a discovery hint. A detail response must confirm the channel type.
             if title.contains(" | ") {
                 if emitEvents {
-                    if mapLock.withLock({ hasCurrentTenantLocked }) { onThreadCandidates?([channelId]) }
+                    emitThreadCandidates([channelId])
                 } else {
                     recentThreadCandidates.removeAll { $0 == channelId }
                     recentThreadCandidates.append(channelId)

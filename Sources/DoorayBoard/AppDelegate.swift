@@ -107,8 +107,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         doorayLogWatcher.isConfirmedThread = { [weak threadReplyWatcher] channelId, tenantHost in
             threadReplyWatcher?.isConfirmedThread(channelId: channelId, tenantHost: tenantHost) == true
         }
-        doorayLogWatcher.onThreadCandidates = { [weak threadReplyWatcher] ids in
-            threadReplyWatcher?.seedThreadCandidates(ids)
+        doorayLogWatcher.onThreadCandidates = { [weak threadReplyWatcher] ids, tenantHost in
+            threadReplyWatcher?.seedThreadCandidates(ids, tenantHost: tenantHost)
         }
         doorayLogWatcher.onSeededTransitions = { [weak threadReplyWatcher] transitions, activeChannelId in
             threadReplyWatcher?.seedRecentTransitions(transitions, activeChannelId: activeChannelId)

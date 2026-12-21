@@ -95,6 +95,7 @@ struct DoorayThreadReplyWatcherTests {
 
         func fetchThreadChannels(
             channelIds: [String],
+            expectedHost: String?,
             completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void
         ) {
             lock.lock()

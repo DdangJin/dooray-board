@@ -171,6 +171,7 @@ public protocol ChannelLogsFetching: AnyObject, Sendable {
 
     func fetchThreadChannels(
         channelIds: [String],
+        expectedHost: String?,
         completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void
     )
 
@@ -183,6 +184,7 @@ public protocol ChannelLogsFetching: AnyObject, Sendable {
 public extension ChannelLogsFetching {
     func fetchThreadChannels(
         channelIds: [String],
+        expectedHost: String?,
         completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void
     ) {
         completion(channelIds.isEmpty ? DoorayThreadChannelsSnapshot(threads: []) : nil)
@@ -1506,6 +1508,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
     public func fetchThreadChannels(
         channelIds: [String],
+        expectedHost: String? = nil,
         completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void
     ) {
         let cbQueue = callbackQueue
@@ -1533,6 +1536,10 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 return
             }
             let tenant = self.currentTenant()
+            guard expectedHost == nil || tenant.host == expectedHost else {
+                Self.deliverOnQueue(cbQueue) { completion(nil) }
+                return
+            }
             let batch = ThreadDetailBatch(remaining: validIds.count, failedChannelIds: invalidIds)
             let collect: (String, ThreadDetail) -> Void = { [weak self] id, result in
                 switch result {

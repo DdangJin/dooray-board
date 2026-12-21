@@ -1512,7 +1512,7 @@ struct DoorayLogWatcherTests {
             """.write(toFile: path, atomically: true, encoding: .utf8)
             let watcher = DoorayLogWatcher(logDirPath: dir.path, logFilePath: path, callbackQueue: nil)
             let candidates = LockedArray<String>()
-            watcher.onThreadCandidates = { ids in for id in ids { candidates.append(id) } }
+            watcher.onThreadCandidates = { ids, _ in for id in ids { candidates.append(id) } }
             watcher.seedForTesting()
             #expect(Set(candidates.elements) == ["201", "202"])
             try append("[info] 노티 :: {\"channelId\":\"204\",\"title\":\"개발 | 새 글\"}\n", to: path)
