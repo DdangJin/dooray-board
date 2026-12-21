@@ -1432,11 +1432,13 @@ SH
     [[ "$failed" == 0 ]]
 )
 
-# Exercise the fresh-identity path without invoking OpenSSL, codesign or Keychain.
+# Exercise signer setup using synthetic certificate identifiers only.
 (
     work="$tmp/signing-verification"
     export HOME="$work/home" TMPDIR="$work" SIGN_IDENTITY='Fixture Signer'
     export SIGNING_FIXTURE="$work"
+    export KEYED_FINGERPRINT=1010101010101010101010101010101010101010
+    export KEYLESS_FINGERPRINT=2020202020202020202020202020202020202020
     mkdir -p "$work/bin" "$HOME"
     sed 's|/usr/bin/openssl|${SIGNING_FIXTURE}/bin/openssl|g' "$ROOT/setup-signing-cert.sh" > "$work/setup.sh"
     cat > "$work/bin/mktemp" <<'SH'
@@ -1461,12 +1463,59 @@ case "$1" in
             shift
         done
         exit 99 ;;
+    x509)
+        case "$*" in
+            "x509 -checkend 0 -noout -in $SIGNING_FIXTURE/"*) check=expiry ;;
+            "x509 -noout -sha1 -fingerprint -in $SIGNING_FIXTURE/"*) check=fingerprint ;;
+            *) exit 99 ;;
+        esac
+        marker=$(sed -n '2p' "${!#}")
+        case "$marker" in
+            keyed) hash=$KEYED_FINGERPRINT ;;
+            keyless) hash=$KEYLESS_FINGERPRINT ;;
+            *) exit 99 ;;
+        esac
+        if [[ $check == fingerprint ]]; then
+            printf 'SHA1 Fingerprint=%s\n' "$(printf '%s' "$hash" | sed 's/../&:/g; s/:$//')"
+        else
+            [[ ${RECOVER_SIGNER:-} != expired || $marker != keyed ]]
+        fi ;;
     *) exit 99 ;;
 esac
 SH
     cat > "$work/bin/security" <<'SH'
 #!/bin/bash
 set -eu
+if [[ -n ${RECOVER_SIGNER:-} ]]; then
+    keychain="$HOME/Library/Keychains/login.keychain-db"
+    certificate() {
+        printf '%s\n' '-----BEGIN CERTIFICATE-----' "$1" '-----END CERTIFICATE-----'
+    }
+    case "$*" in
+        "find-identity -v -p codesigning $keychain")
+            if [[ -f "$SIGNING_FIXTURE/trusted" && $(<"$SIGNING_FIXTURE/trusted") == keyed ]]; then
+                printf '  1) %s "%s"\n     1 valid identities found\n' "$KEYED_FINGERPRINT" "$SIGN_IDENTITY"
+            else
+                printf '     0 valid identities found\n'
+            fi ;;
+        "find-identity -p codesigning $keychain")
+            printf '  Matching identities\n  1) %s "%s" (CSSMERR_TP_NOT_TRUSTED)\n' \
+                "$KEYED_FINGERPRINT" "$SIGN_IDENTITY"
+            printf '     1 identities found\n\n  Valid identities only\n     0 valid identities found\n' ;;
+        "find-certificate -c $SIGN_IDENTITY -p $keychain"|"find-certificate -a -c $SIGN_IDENTITY -p $keychain")
+            if [[ $RECOVER_SIGNER == identity-first ]]; then
+                certificate keyed
+                [[ $2 != -a ]] || certificate keyless
+            else
+                certificate keyless
+                [[ $2 != -a ]] || certificate keyed
+            fi ;;
+        "add-trusted-cert -p codeSign -k $keychain $SIGNING_FIXTURE/"*)
+            sed -n '2p' "${!#}" > "$SIGNING_FIXTURE/trusted" ;;
+        *) exit 99 ;;
+    esac
+    exit 0
+fi
 case "$1" in
     find-identity)
         if [[ -e "$SIGNING_FIXTURE/trusted" ]]; then
@@ -1504,6 +1553,34 @@ SH
     grep -q '^Done\.' "$work/control.log"
     grep -Fq "\"$SIGN_IDENTITY\"" "$work/control.log"
     printf 'Signing control: verified fake identity exits successfully.\n'
+    rm "$work/"{imported,trusted,verified}
+
+    for recovery in identity-first keyless-first expired; do
+        status=0
+        RECOVER_SIGNER="$recovery" /bin/bash "$work/setup.sh" > "$work/recovery.log" 2>&1 || status=$?
+        trusted=none
+        if [[ -f "$work/trusted" ]]; then trusted=$(<"$work/trusted"); fi
+        if [[ $recovery == expired ]]; then
+            if [[ $status != 1 || $trusted != none ]] ||
+               ! grep -Fq "Existing certificate '$SIGN_IDENTITY' in $HOME/Library/Keychains/login.keychain-db is expired." \
+                   "$work/recovery.log"; then
+                printf 'Signing recovery (%s): expected expiration without adding trust (exit %s, trusted %s).\n' \
+                    "$recovery" "$status" "$trusted" >&2
+                cat "$work/recovery.log" >&2
+                failed=1
+            else
+                printf 'Signing recovery (%s): refused to trust expired keyed identity.\n' "$recovery"
+            fi
+        elif [[ $status != 0 || $trusted != keyed ]]; then
+            printf 'Signing recovery (%s): expected success trusting only the keyed certificate (exit %s, trusted %s).\n' \
+                "$recovery" "$status" "$trusted" >&2
+            cat "$work/recovery.log" >&2
+            failed=1
+        else
+            printf 'Signing recovery (%s): trusted only the keyed identity.\n' "$recovery"
+        fi
+        rm -f "$work/trusted"
+    done
     [[ "$failed" == 0 ]]
 )
 

@@ -22,22 +22,27 @@ if [[ ! -x "$OPENSSL_BIN" ]]; then
     exit 1
 fi
 
+# Like build.sh, match the exact name and use distinct certificate fingerprints.
+matching_signing_fingerprints() {
+    CERT_NAME="$CERT_NAME" awk -v include_invalid="${1:-0}" '
+        BEGIN { name = "\"" ENVIRON["CERT_NAME"] "\"" }
+        $1 ~ /^[0-9]+\)$/ && length($2) == 40 && $2 ~ /^[[:xdigit:]]+$/ {
+            fingerprint = toupper($2)
+            sub(/^[[:space:]]*[0-9]+\)[[:space:]]+[[:xdigit:]]+[[:space:]]+/, "")
+            sub(/[[:space:]]+$/, "")
+            if (($0 == name || (include_invalid && index($0, name " (") == 1 && $0 ~ /\)$/)) &&
+                !seen[fingerprint]++) print fingerprint
+        }
+    '
+}
+
 EXISTING_IDS="$(security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null || true)"
-# Like build.sh, match the exact name and count distinct fingerprints, not rows.
-EXISTING_COUNT="$(CERT_NAME="$CERT_NAME" awk '
-    BEGIN { name = "\"" ENVIRON["CERT_NAME"] "\"" }
-    $1 ~ /^[0-9]+\)$/ && length($2) == 40 && $2 ~ /^[[:xdigit:]]+$/ {
-        fingerprint = toupper($2)
-        sub(/^[[:space:]]*[0-9]+\)[[:space:]]+[[:xdigit:]]+[[:space:]]+/, "")
-        if ($0 == name && !seen[fingerprint]++) count++
-    }
-    END { print count + 0 }
-' <<<"$EXISTING_IDS")"
-if (( EXISTING_COUNT > 1 )); then
+EXISTING_FINGERPRINTS="$(matching_signing_fingerprints <<<"$EXISTING_IDS")"
+if [[ "$EXISTING_FINGERPRINTS" == *$'\n'* ]]; then
     echo "Error: Signing identity '$CERT_NAME' is ambiguous in $KEYCHAIN. Specify the intended fingerprint in SIGN_IDENTITY when running ./build.sh." >&2
     exit 1
 fi
-if (( EXISTING_COUNT == 1 )); then
+if [[ -n "$EXISTING_FINGERPRINTS" ]]; then
     echo "Code signing identity '$CERT_NAME' already exists in $KEYCHAIN."
     exit 0
 fi
@@ -45,26 +50,57 @@ fi
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-# Reuse existing untrusted certificate in keychain instead of importing a duplicate CN,
-# after verifying it still has a matching private key and is not expired.
-EXISTING_CERT_PEM="$(security find-certificate -c "$CERT_NAME" -p "$KEYCHAIN" 2>/dev/null || true)"
+# Find the certificate belonging to the key-backed identity, not the first
+# certificate returned by the common-name search.
+EXISTING_CERT_PEM="$(security find-certificate -a -c "$CERT_NAME" -p "$KEYCHAIN" 2>/dev/null || true)"
 if [[ -n "$EXISTING_CERT_PEM" ]]; then
-    printf '%s\n' "$EXISTING_CERT_PEM" > "$TMP_DIR/existing.pem"
-    ALL_CODESIGN_IDS="$(security find-identity -p codesigning "$KEYCHAIN" 2>/dev/null || true)"
-    if ! grep -Fq "\"$CERT_NAME\"" <<<"$ALL_CODESIGN_IDS"; then
+    if ! ALL_CODESIGN_IDS="$(security find-identity -p codesigning "$KEYCHAIN" 2>/dev/null)"; then
+        echo "Error: Could not list signing identities in $KEYCHAIN." >&2
+        exit 1
+    fi
+    RECOVERY_FINGERPRINT="$(matching_signing_fingerprints 1 <<<"$ALL_CODESIGN_IDS")"
+    if [[ -z "$RECOVERY_FINGERPRINT" ]]; then
         echo "Error: Found certificate '$CERT_NAME' in $KEYCHAIN without a matching private key." >&2
         echo "Remove the stale certificate in Keychain Access (or run: security delete-certificate -c \"$CERT_NAME\" \"$KEYCHAIN\") and re-run ./setup-signing-cert.sh." >&2
         exit 1
     fi
-    if ! "$OPENSSL_BIN" x509 -checkend 0 -noout -in "$TMP_DIR/existing.pem" >/dev/null 2>&1; then
+    if [[ "$RECOVERY_FINGERPRINT" == *$'\n'* ]]; then
+        echo "Error: Signing identity '$CERT_NAME' is ambiguous in $KEYCHAIN." >&2
+        exit 1
+    fi
+
+    # Hash each PEM separately; x509 would otherwise read only the first.
+    (cd "$TMP_DIR" && awk '
+        /^-----BEGIN CERTIFICATE-----$/ { file = "candidate-" ++n ".pem" }
+        file != "" { print > file }
+        /^-----END CERTIFICATE-----$/ && file != "" { close(file); file = "" }
+    ' <<<"$EXISTING_CERT_PEM")
+    RECOVERY_CERT=
+    for candidate in "$TMP_DIR"/candidate-*.pem; do
+        [[ -f "$candidate" ]] || break
+        # security find-identity identifies certificates by their SHA-1 fingerprint.
+        if digest="$("$OPENSSL_BIN" x509 -noout -sha1 -fingerprint -in "$candidate" 2>/dev/null)"; then
+            fingerprint="${digest#*=}"
+            fingerprint="$(tr '[:lower:]' '[:upper:]' <<<"${fingerprint//:/}")"
+            if [[ "$fingerprint" == "$RECOVERY_FINGERPRINT" ]]; then
+                RECOVERY_CERT="$candidate"
+                break
+            fi
+        fi
+    done
+    if [[ -z "$RECOVERY_CERT" ]]; then
+        echo "Error: Could not find the certificate for signing identity '$CERT_NAME' in $KEYCHAIN." >&2
+        exit 1
+    fi
+    if ! "$OPENSSL_BIN" x509 -checkend 0 -noout -in "$RECOVERY_CERT" >/dev/null 2>&1; then
         echo "Error: Existing certificate '$CERT_NAME' in $KEYCHAIN is expired." >&2
         echo "Remove the expired certificate in Keychain Access (or run: security delete-certificate -c \"$CERT_NAME\" \"$KEYCHAIN\") and re-run ./setup-signing-cert.sh." >&2
         exit 1
     fi
     echo "Found existing untrusted certificate '$CERT_NAME' in $KEYCHAIN; requesting trust..."
-    security add-trusted-cert -p codeSign -k "$KEYCHAIN" "$TMP_DIR/existing.pem"
+    security add-trusted-cert -p codeSign -k "$KEYCHAIN" "$RECOVERY_CERT"
     if ! FINAL_IDS="$(security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null)" ||
-       ! grep -Fq "\"$CERT_NAME\"" <<<"$FINAL_IDS"; then
+       ! grep -Fxq "$RECOVERY_FINGERPRINT" <<<"$(matching_signing_fingerprints <<<"$FINAL_IDS")"; then
         echo "Error: '$CERT_NAME' was not trusted as a valid codesigning identity." >&2
         exit 1
     fi
