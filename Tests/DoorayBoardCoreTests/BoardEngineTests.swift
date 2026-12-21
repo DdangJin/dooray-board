@@ -1590,6 +1590,61 @@ struct BoardEngineTests {
         }
     }
 
+    enum ColdTitleMapping: CaseIterable {
+        case conflictingIDs, conflictingIDsWithExactAlias, persistedAliasConflict, persistedTitleOnly
+        case qualifiedTitle, matchingIDs
+    }
+
+    @Test(arguments: ColdTitleMapping.allCases, [false, true])
+    func coldTitleMappingDoesNotGuessRoomOrConsumeItsUnreadDelivery(scenario: ColdTitleMapping, threadRead: Bool) throws {
+        let title = scenario == .qualifiedTitle ? "[A] Shared Room" : "Shared Room"
+        var cached: [String: String] = [:]
+        var ambiguous: Set<String> = []
+        switch scenario {
+        case .conflictingIDs, .conflictingIDsWithExactAlias, .qualifiedTitle:
+            cached = ["[A] Shared Room": "101", "[B] Shared Room": "202"]
+            if scenario == .conflictingIDsWithExactAlias { cached[title] = "101" }
+        case .persistedAliasConflict:
+            cached = ["[A] Shared Room": "101"]
+            ambiguous = ["[B] Shared  Room"]
+        case .persistedTitleOnly:
+            ambiguous = [title]
+        case .matchingIDs:
+            cached = ["[A] Shared Room": "101", "Shared  Room": "101"]
+        }
+        let unique = scenario == .qualifiedTitle || scenario == .matchingIDs
+
+        let h = makeHarness(settings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, cachedTitleToChannelId: cached, cachedAmbiguousTitles: ambiguous,
+            doorayMemberId: "300", useDeepLinkOnCardClick: true
+        ), readSyncWatcher: StubReadSyncWatcher()) // No mappings have been seeded yet.
+        let unresolved = makeNotif(recId: 1, title: title, body: "Alex: Unread delivery", deliveredDate: h.clock.now())
+        let explicit = makeNotif(recId: 2, title: title, body: "Blair: Explicit delivery",
+                                 deliveredDate: h.clock.now().addingTimeInterval(1), channelId: "101")
+
+        h.engine.show(unresolved)
+        let card = try #require(h.engine.snapshot.cards.first)
+        let delivery = try #require(card.messages.first)
+        #expect(delivery.channelId == (unique ? "101" : nil))
+        #expect(delivery.hasAmbiguousConversationTitle == !unique)
+        let roomURL = try #require(StubDeepLinkResolver().buildChannelURL(channelId: "101", memberId: "300"))
+        #expect(h.engine.activateCard(cardId: card.id)
+                == [.executeActivation(unique ? .openDeepLink(roomURL) : .activateMessenger)])
+
+        h.engine.show(explicit)
+        let explicitCard = try #require(h.engine.snapshot.cards.first { $0.messages.contains { $0.id == explicit.id } })
+        #expect(explicitCard.messages.first(where: { $0.id == explicit.id })?.channelId == "101")
+        #expect(h.engine.activateCard(cardId: explicitCard.id) == [.executeActivation(.openDeepLink(roomURL))])
+
+        if threadRead {
+            h.engine.markThreadRead(channelId: "101", through: 1, knownTitles: [title],
+                                    unsequencedThrough: explicit.deliveredDate)
+        } else {
+            h.engine.markChannelRead(channelId: "101", knownTitles: [title])
+        }
+        #expect(h.engine.snapshot.cards.flatMap(\.messages).map(\.id) == (unique ? [] : [unresolved.id]))
+    }
+
     @Test(arguments: [true, false])
     func idlessBoardGroupingRespectsKnownTitleAmbiguity(knownAmbiguous: Bool) throws {
         let title = "Weekly Updates"

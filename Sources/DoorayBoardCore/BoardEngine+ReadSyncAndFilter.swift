@@ -10,13 +10,15 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
 
+        let settings = settingsStore.load()
         return markReadLocked(reason: "channelRead") { item in
             if let cutoffDate, item.receipt.date > cutoffDate { return false }
             if let itemChannel = item.channelId {
-                return itemChannel == channelId
-                    && (!item.channelIdInferredFromTitle || allowsChannelMappingLocked(item.title, channelId: channelId))
+                return itemChannel == channelId && (!item.channelIdInferredFromTitle
+                    || allowsChannelMappingLocked(item.title, channelId: channelId, settings: settings))
             }
-            return !item.isTest && matchesChannelMappingLocked(item.title, channelId: channelId, knownTitles: knownTitles)
+            return !item.isTest
+                && matchesChannelMappingLocked(item.title, channelId: channelId, knownTitles: knownTitles, settings: settings)
         }
     }
 
@@ -36,6 +38,7 @@ extension BoardEngine {
                 threadReadThrough.removeValue(forKey: threadReadThroughOrder.removeFirst())
             }
         }
+        let settings = settingsStore.load()
         return markReadLocked(reason: "threadRead") { item in
             guard !item.isTest else { return false }
             let itemChannel = item.channelId
@@ -44,10 +47,10 @@ extension BoardEngine {
             }
             guard let cutoff, item.receipt.date <= cutoff else { return false }
             if let itemChannel {
-                return itemChannel == channelId
-                    && (!item.channelIdInferredFromTitle || allowsChannelMappingLocked(item.title, channelId: channelId))
+                return itemChannel == channelId && (!item.channelIdInferredFromTitle
+                    || allowsChannelMappingLocked(item.title, channelId: channelId, settings: settings))
             }
-            return matchesChannelMappingLocked(item.title, channelId: channelId, knownTitles: knownTitles)
+            return matchesChannelMappingLocked(item.title, channelId: channelId, knownTitles: knownTitles, settings: settings)
         }
     }
 

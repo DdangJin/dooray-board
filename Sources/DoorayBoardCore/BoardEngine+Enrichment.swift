@@ -70,11 +70,13 @@ extension BoardEngine {
         }
         func update(_ message: inout DoorayNotification, enrich: Bool = false, observeEnvelope: Bool = false) -> Bool {
             guard !message.isTest else { return false }
+            let titleMapping = message.channelId == nil || message.channelIdInferredFromTitle
+                ? channelMappingForTitleLocked(message.title, settings: settings) : nil
             if message.channelIdInferredFromTitle, let channelId = message.channelId,
-               !allowsChannelMappingLocked(message.title, channelId: channelId) {
+               let titleMapping, titleMapping != .unique(channelId) {
                 discardAttachmentLocked(for: message.id)
                 message.revokeTitleInferredChannel()
-                message.hasAmbiguousConversationTitle = readSyncWatcher?.isTitleMappingAmbiguous(message.title) == true
+                message.hasAmbiguousConversationTitle = titleMapping == .ambiguous
                 message = reclassifyNotification(message, rule: settings.mentionRule)
                 changed = true
                 return true
@@ -82,15 +84,14 @@ extension BoardEngine {
             var mapped = false
             if message.channelId == nil, message.thread == nil, let mapping,
                ChannelTitleMatcher.titlesMatch(message.title, mapping.title),
-               allowsChannelMappingLocked(message.title, channelId: mapping.id) {
+               titleMapping == nil || titleMapping == .unique(mapping.id) {
                 message.channelId = mapping.id
                 message.channelIdInferredFromTitle = true
                 message.hasAmbiguousConversationTitle = false
                 mapped = true
             }
             guard let id = message.channelId else {
-                guard readSyncWatcher?.isTitleMappingAmbiguous(message.title) == true,
-                      !message.hasAmbiguousConversationTitle else { return false }
+                guard titleMapping == .ambiguous, !message.hasAmbiguousConversationTitle else { return false }
                 message.hasAmbiguousConversationTitle = true
                 changed = true
                 return true

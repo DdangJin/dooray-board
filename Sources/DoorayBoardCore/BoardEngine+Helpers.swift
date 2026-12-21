@@ -21,11 +21,11 @@ extension BoardEngine {
         var copy = notification
         if copy.channelId == nil, copy.thread == nil {
             let mapping = channelMappingForTitleLocked(copy.title, settings: settings)
-            if let id = mapping.id {
+            if let id = mapping?.id {
                 copy.channelId = id
                 copy.channelIdInferredFromTitle = true
                 copy.hasAmbiguousConversationTitle = false
-            } else if mapping.ambiguous {
+            } else if mapping == .ambiguous {
                 copy.hasAmbiguousConversationTitle = true
             }
         }
@@ -39,25 +39,29 @@ extension BoardEngine {
     }
 
     func lookupChannelIdForTitleLocked(_ title: String, settings: SettingsSnapshot) -> String? {
-        channelMappingForTitleLocked(title, settings: settings).id
+        channelMappingForTitleLocked(title, settings: settings)?.id
     }
 
-    private func channelMappingForTitleLocked(
+    func channelMappingForTitleLocked(
         _ title: String, settings: SettingsSnapshot
-    ) -> (id: String?, ambiguous: Bool) {
-        if let id = readSyncWatcher?.lookupChannelId(forTitle: title) { return (id, false) }
-        if readSyncWatcher?.isTitleMappingAmbiguous(title) == true { return (nil, true) }
-        return (ChannelTitleMatcher.lookupChannelId(forTitle: title, in: settings.cachedTitleToChannelId), false)
+    ) -> ChannelTitleMatcher.CachedTitleMapping? {
+        if let id = readSyncWatcher?.lookupChannelId(forTitle: title) { return .unique(id) }
+        if readSyncWatcher?.isTitleMappingAmbiguous(title) == true { return .ambiguous }
+        return ChannelTitleMatcher.cachedTitleMapping(
+            forTitle: title, in: settings.cachedTitleToChannelId, ambiguousTitles: settings.cachedAmbiguousTitles
+        )
     }
 
-    func matchesChannelMappingLocked(_ title: String, channelId: String, knownTitles: Set<String>) -> Bool {
+    func matchesChannelMappingLocked(
+        _ title: String, channelId: String, knownTitles: Set<String>, settings: SettingsSnapshot
+    ) -> Bool {
         guard knownTitles.contains(where: { ChannelTitleMatcher.titlesMatch(title, $0) }) else { return false }
-        return allowsChannelMappingLocked(title, channelId: channelId)
+        return allowsChannelMappingLocked(title, channelId: channelId, settings: settings)
     }
 
-    func allowsChannelMappingLocked(_ title: String, channelId: String) -> Bool {
-        if let mappedID = readSyncWatcher?.lookupChannelId(forTitle: title) { return mappedID == channelId }
-        return readSyncWatcher?.isTitleMappingAmbiguous(title) != true
+    func allowsChannelMappingLocked(_ title: String, channelId: String, settings: SettingsSnapshot) -> Bool {
+        let mapping = channelMappingForTitleLocked(title, settings: settings)
+        return mapping == nil || mapping == .unique(channelId)
     }
 
     func canQueueForMentionPromotionLocked(_ item: DoorayNotification, settings: SettingsSnapshot) -> Bool {

@@ -1115,6 +1115,61 @@ public enum ChannelTitleMatcher {
         return isTruncatedPrefixMatch(rawA: lhs, normA: normA, infoA: infoA, rawB: rhs, normB: normB, infoB: infoB)
     }
 
+    enum CachedTitleMapping: Equatable {
+        case unique(String), ambiguous
+
+        var id: String? {
+            if case .unique(let id) = self { return id }
+            return nil
+        }
+    }
+
+    static func cachedTitleMapping(
+        forTitle title: String, in ids: [String: String], ambiguousTitles: Set<String>
+    ) -> CachedTitleMapping? {
+        guard !ids.isEmpty || !ambiguousTitles.isEmpty else { return nil }
+        let norm = comparisonKey(title)
+        guard !norm.isEmpty else { return nil }
+        let info = stripTenantInfo(from: norm)
+        let boundary = isOSTruncatedTitle(title)
+        let titleLength = title.utf16.count
+        let visibleLength = info.stripped.utf16.count
+        var qualified: CachedTitleMapping?
+        var normalized: CachedTitleMapping?
+        var prefix: CachedTitleMapping?
+        var longerPrefix: CachedTitleMapping?
+
+        func combine(_ candidate: CachedTitleMapping, into current: inout CachedTitleMapping?) {
+            current = current == nil || current == candidate ? candidate : .ambiguous
+        }
+
+        func collect(_ key: String, _ candidate: CachedTitleMapping) {
+            let keyNorm = comparisonKey(key)
+            guard !keyNorm.isEmpty else { return }
+            let keyInfo = stripTenantInfo(from: keyNorm)
+            if info.hadPrefix && norm == keyNorm {
+                combine(candidate, into: &qualified)
+            } else if isExactNormalizedMatch(normA: norm, infoA: info, normB: keyNorm, infoB: keyInfo) {
+                combine(candidate, into: &normalized)
+            } else if max(titleLength, key.utf16.count) > 120,
+                      isTruncatedPrefixMatch(rawA: title, normA: norm, infoA: info, rawB: key, normB: keyNorm, infoB: keyInfo) {
+                combine(candidate, into: &prefix)
+                if boundary && keyInfo.stripped.utf16.count > visibleLength {
+                    combine(candidate, into: &longerPrefix)
+                }
+            }
+        }
+
+        for (key, id) in ids { collect(key, .unique(id)) }
+        for key in ambiguousTitles { collect(key, .ambiguous) }
+        // Match the seeded watcher's precedence: only a qualified exact title
+        // can outrank an unqualified alias, and an OS-cut title may still be incomplete.
+        if let exact = qualified ?? normalized {
+            return longerPrefix != nil && longerPrefix != exact ? .ambiguous : exact
+        }
+        return prefix
+    }
+
     public static func lookupChannelId(
         forTitle title: String,
         in titleToChannelId: [String: String],
