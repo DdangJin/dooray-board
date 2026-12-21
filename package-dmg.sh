@@ -163,6 +163,15 @@ case "${1:-}" in
         # Record provenance on private bytes; never hash a shared output name.
         SLICE_EXPORT="$(mktemp -d "$slice_output/.dooray-board-slice.XXXXXX")"
         build_slice "$arch" "$SLICE_EXPORT"
+        # mv -h still moves into a real directory. Check every destination
+        # before changing any of them, including an icon we would remove.
+        for name in "DoorayBoard.$arch" "AppIcon.$arch.icns" "DoorayBoard.$arch.manifest"; do
+            target="$slice_output/$name"
+            if [[ ! -L "$target" && -d "$target" ]]; then
+                echo "Error: Will not replace a directory with a slice artifact: $target." >&2
+                exit 1
+            fi
+        done
         mv -h "$SLICE_EXPORT/DoorayBoard.$arch" "$slice_output/DoorayBoard.$arch"
         if [[ -f "$SLICE_EXPORT/AppIcon.$arch.icns" ]]; then
             mv -h "$SLICE_EXPORT/AppIcon.$arch.icns" "$slice_output/AppIcon.$arch.icns"

@@ -701,6 +701,46 @@ exec /usr/bin/shasum "$@"
 SH
     chmod +x "$work/bin/"{awk,shasum}
 
+    # A collision at any export path must leave the whole existing directory alone.
+    collision_failures=0
+    for scenario in arm64:DoorayBoard.arm64 arm64:AppIcon.arm64.icns arm64:DoorayBoard.arm64.manifest x86_64:AppIcon.x86_64.icns; do
+        arch="${scenario%%:*}"
+        blocked="${scenario#*:}"
+        expected="$work/expected-$blocked"
+        output="$work/export-$blocked"
+        mkdir -p "$expected/$blocked"
+        printf 'unrelated file\n' > "$expected/notes.txt"
+        other_arch=arm64
+        [[ "$arch" != arm64 ]] || other_arch=x86_64
+        printf 'other architecture\n' > "$expected/DoorayBoard.$other_arch"
+        for name in "DoorayBoard.$arch" "AppIcon.$arch.icns" "DoorayBoard.$arch.manifest"; do
+            if [[ "$name" == "$blocked" ]]; then
+                printf 'unrelated child\n' > "$expected/$name/keep.txt"
+            else
+                printf 'previous %s\n' "$name" > "$expected/$name"
+            fi
+        done
+        cp -R "$expected" "$output"
+        status=0
+        /bin/bash "$work/A/package-dmg.sh" --build-slice "$arch" "$output" > "$work/export.log" 2>&1 || status=$?
+        case_failed=0
+        if [[ "$status" == 0 ]]; then
+            printf 'Slice export accepted a directory at %s (exit %s).\n' "$blocked" "$status" >&2
+            case_failed=1
+        fi
+        if ! diff -r "$expected" "$output"; then
+            printf 'Slice export changed existing files with a directory at %s (exit %s).\n' "$blocked" "$status" >&2
+            case_failed=1
+        fi
+        if [[ "$case_failed" == 0 ]]; then
+            printf 'PASS slice export preserves output with a directory at %s.\n' "$blocked"
+        else
+            cat "$work/export.log" >&2
+            collision_failures=$((collision_failures + 1))
+        fi
+    done
+    [[ "$collision_failures" == 0 ]] || exit 1
+
     ABA_SOURCE="$work/A/Sources/DoorayBoardCore/DomainModels.swift" OUTPUT_DIR="$work/aba" \
         /bin/bash "$work/A/package-dmg.sh" > "$work/aba.log" 2>&1 || { cat "$work/aba.log" >&2; exit 1; }
     image="$work/aba/DoorayBoard-1.15.0-universal.dmg"
@@ -820,7 +860,7 @@ SH
     fi
     (cd "$work/raced" && shasum -a 256 -c SHA256SUMS.txt)
     [[ "$failed" == 0 ]] || exit 1
-    printf 'DMG source provenance and script paths: 10 cases passed.\n'
+    printf 'DMG slice exports, source provenance and script paths: 14 cases passed.\n'
 )
 
 # Run the checker itself without compiling or running Swift code.
