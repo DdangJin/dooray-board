@@ -87,7 +87,7 @@ public enum MessageParser {
 
     private static let disallowedSenderChars = CharacterSet(charactersIn: "?!,;\"'\t[]")
     private static let disallowedDoorayBotSenderChars = CharacterSet(charactersIn: "?,;\"'\t[]")
-    private static let leadingDisallowedSenderChars = CharacterSet.decimalDigits.union(CharacterSet(charactersIn: "-•@#*[>/"))
+    private static let leadingDisallowedSenderChars = CharacterSet.decimalDigits.union(CharacterSet(charactersIn: "-•@#*[>/`"))
     private static let digitsAndColonsChars = CharacterSet(charactersIn: "0123456789:")
 
     public static func parse(body: String) -> (sender: String?, cleanBody: String) {

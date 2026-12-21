@@ -350,6 +350,22 @@ struct ParsingAndClassificationTests {
         )
     }
 
+    @Test
+    func firstLineInlineCodeWithColonIsNotASender() {
+        let body = "```key: value```"
+        let parsed = MessageParser.parse(body: body)
+        #expect(parsed.sender == nil)
+        #expect(parsed.cleanBody == body)
+    }
+
+    @Test
+    func firstLineInlineCodeKeepsRealSenderPrefix() {
+        let body = "```key: value```"
+        let parsed = MessageParser.parse(body: "김개발: \(body)")
+        #expect(parsed.sender == "김개발")
+        #expect(parsed.cleanBody == body)
+    }
+
     @Test("Step 1 audit: multi-tenant cross-tenant collision prevented, tenant bot titles recognized, inline backticks preserved")
     func multiTenantCollisionTenantBotsAndInlineBackticks() {
         // Cross-tenant titles with different prefixes must NOT match
