@@ -1342,16 +1342,30 @@ struct ThreadAndAdapterResilienceTests {
         #expect(h.emitted.elements.compactMap(\.channelId) == ["9101", "9102"])
     }
 
-    private final class ObservedDetailFetcher: ChannelLogsFetching {
+    private final class ObservedDetailFetcher: ChannelLogsFetching, AuthenticatedSessionObserving {
         let enricher: DoorayAttachmentEnricher
+        var authenticatedSessionGeneration: UInt64 { enricher.authenticatedSessionGeneration }
         let completed: AsyncStream<[String]>.Continuation
         private let logFixture: (@Sendable (String) -> DoorayChannelLogsPage?)?
+        private let namesCompleted: AsyncStream<Void>.Continuation?
 
         init(enricher: DoorayAttachmentEnricher, completed: AsyncStream<[String]>.Continuation,
-             logFixture: (@Sendable (String) -> DoorayChannelLogsPage?)? = nil) {
+             logFixture: (@Sendable (String) -> DoorayChannelLogsPage?)? = nil,
+             namesCompleted: AsyncStream<Void>.Continuation? = nil) {
             self.enricher = enricher
             self.completed = completed
             self.logFixture = logFixture
+            self.namesCompleted = namesCompleted
+        }
+
+        func resolveMemberNames(
+            memberIds: Set<String>, completion: @escaping @Sendable ([String: String]) -> Void
+        ) {
+            guard let namesCompleted else { completion([:]); return }
+            enricher.resolveMemberNames(memberIds: memberIds) { names in
+                completion(names)
+                namesCompleted.yield()
+            }
         }
 
         func fetchThreadChannels(channelIds: [String], completion: @escaping @Sendable (DoorayThreadChannelsSnapshot?) -> Void) {
@@ -1791,6 +1805,118 @@ struct ThreadAndAdapterResilienceTests {
         h.watcher.flushForTesting()
         #expect(h.emitted.elements.compactMap(\.channelSeq) == unread)
         #expect(h.fetcher.requestedLogChannels.isEmpty)
+    }
+
+    @Test("A held sender lookup cannot deliver a reply after a same-host account change",
+          .timeLimit(.minutes(1)), arguments: ["unchangedAccount", "duringLookup", "beforeCallback"])
+    func senderLookupAcrossSameHostAccountChange(replacementTiming: String) async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = "sender-session-\(UUID().uuidString.lowercased()).example.invalid"
+            let cookie = dir.appendingPathComponent("Cookies")
+            let replacement = dir.appendingPathComponent("replacement.sqlite")
+            Self.makeValidCookiesSQLite(at: cookie.path, host: host, cookieValue: "fixture-a")
+            Self.makeValidCookiesSQLite(at: replacement.path, host: host,
+                                        cookieValue: replacementTiming == "unchangedAccount" ? "fixture-a" : "fixture-b")
+            let original = StatSnapshot.capture(path: cookie.path)
+            let next = StatSnapshot.capture(path: replacement.path)
+            try #require(original.exists && next.exists && original.inode != next.inode)
+
+            @Sendable func rotate() throws {
+                try FileManager.default.removeItem(at: cookie)
+                try FileManager.default.moveItem(at: replacement, to: cookie)
+            }
+
+            let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 1_800_000_000))
+            let scheduler = FakeScheduler(clock: clock)
+            let resolver = StubResolver(apiHost: host)
+            let session = Self.makeMockSession()
+            let sentAt = Int64(clock.now().addingTimeInterval(1).timeIntervalSince1970 * 1000)
+            let memberRequests = LockedArray<StatSnapshot>()
+            let viewer = LockedBox("42")
+            StubURLProtocol.register(host: host) { request in
+                let url = try #require(request.url)
+                let body: String
+                switch url.path {
+                case "/messenger/v1/api/channel/9101":
+                    let member = viewer.value
+                    let sender = member == "42" ? "" : #","senderName":"Fixture Sender""#
+                    let text = member == "42" ? "Synthetic older reply" : "Synthetic current reply"
+                    body = #"""
+                    {"result":{
+                      "content":{"type":"thread","channelId":"9101","parentChannelId":"9100",
+                        "memberId":"\#(member)","members":["\#(member)","12"],"seq":1,"readSeq":0,"unreadCount":1},
+                      "references":{"channelLogMap":{"81":{
+                        "id":"81","channelId":"9101","seq":1,"type":0,"senderId":"12"\#(sender),
+                        "sentAt":\#(sentAt),"text":"\#(text)"
+                      }}}
+                    }}
+                    """#
+                case "/v2/wapi/members":
+                    memberRequests.append(StatSnapshot.capture(path: cookie.path))
+                    if replacementTiming != "beforeCallback" { try rotate() }
+                    // An empty lookup is valid in the same session; it is not a session identity.
+                    body = #"{"result":{"content":[]}}"#
+                default:
+                    throw URLError(.resourceUnavailable)
+                }
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+            }
+            defer { session.invalidateAndCancel(); StubURLProtocol.unregister(host: host) }
+
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookie.path, deepLinkResolver: resolver,
+                session: session, clock: clock, scheduler: scheduler, callbackQueue: nil
+            )
+            let (batches, completed) = AsyncStream<[String]>.makeStream()
+            let (lookups, namesCompleted) = AsyncStream<Void>.makeStream()
+            let stream = Events()
+            let callbackQueue = DispatchQueue(label: "sender-session-test")
+            let watcher = DoorayThreadReplyWatcher(
+                logsFetcher: ObservedDetailFetcher(enricher: enricher, completed: completed, namesCompleted: namesCompleted),
+                settingsStore: MemSettings(), memberIdProvider: { nil }, activeChannelIdProvider: { nil },
+                clock: clock, scheduler: scheduler, callbackQueue: callbackQueue, initialLowPowerMode: false,
+                eventStream: stream, apiHostProvider: { resolver.apiHost }
+            )
+            defer { watcher.stop(); completed.finish(); namesCompleted.finish() }
+            let emitted = LockedArray<DoorayNotification>()
+            watcher.onNotifications = { emitted.append(contentsOf: $0) }
+            var batch = batches.makeAsyncIterator()
+            var lookup = lookups.makeAsyncIterator()
+            callbackQueue.suspend()
+            var suspended = true
+            defer { if suspended { callbackQueue.resume() } }
+            watcher.start()
+            try #require(await batch.next() == [])
+            watcher.flushForTesting()
+            stream.send(.connected(memberId: "42"))
+            stream.send(.changed(channelId: "9101", seq: 1))
+            try #require(await batch.next() == ["9101"])
+            try #require(await lookup.next() != nil)
+            watcher.flushForTesting()
+            if replacementTiming == "beforeCallback" {
+                try #require(watcher.recentNotifications.compactMap(\.channelSeq) == [1])
+                try rotate()
+            }
+            callbackQueue.resume()
+            suspended = false
+            callbackQueue.sync {}
+
+            try #require(memberRequests.elements == [original])
+            try #require(StatSnapshot.capture(path: cookie.path) == next)
+            let expected: [Int64] = replacementTiming == "unchangedAccount" ? [1] : []
+            #expect(emitted.elements.compactMap(\.channelSeq) == expected)
+            #expect(watcher.recentNotifications.compactMap(\.channelSeq) == expected)
+
+            if replacementTiming == "duringLookup" {
+                try #require(stream.sinks.count == 2)
+                viewer.value = "43"
+                stream.send(.connected(memberId: "43"))
+                try #require(await batch.next() == ["9101"])
+                watcher.flushForTesting()
+                callbackQueue.sync {}
+                #expect(emitted.elements.map(\.body) == ["Synthetic current reply"])
+            }
+        }
     }
 
     @Test("An explicit REST viewer change reconciles replies against the new viewer's read cursor", arguments: [false, true])

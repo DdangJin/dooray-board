@@ -197,6 +197,11 @@ public extension ChannelLogsFetching {
     }
 }
 
+// A local ownership epoch, not a credential or member identifier.
+protocol AuthenticatedSessionObserving: Sendable {
+    var authenticatedSessionGeneration: UInt64 { get }
+}
+
 private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate {
     func urlSession(
         _ session: URLSession,
@@ -209,7 +214,8 @@ private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate 
     }
 }
 
-public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnricherPort, ChannelLogsFetching {
+public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnricherPort, ChannelLogsFetching,
+    AuthenticatedSessionObserving {
     public static let defaultMentionNormalizer: @Sendable (String) -> String = { raw in
         DoorayTextNormalizer.normalizeMentions(raw)
     }
@@ -799,6 +805,8 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         channelLogsCache.removeAll()
         cachedLogBytes = 0
     }
+
+    var authenticatedSessionGeneration: UInt64 { observeTenant().generation }
 
     // Host alone doesn't identify the authenticated session. Recheck the selected
     // credential only when the cookie files change; unrelated DB writes keep ownership.

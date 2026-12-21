@@ -77,7 +77,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private let logsFetcher: any ChannelLogsFetching
     private let eventStream: (any ThreadEventStreaming)?
     private let apiHostProvider: (@Sendable () -> String?)?
+    private let sessionObserver: (any AuthenticatedSessionObserving)?
     private var tenantHost: String?
+    private var sessionGeneration: UInt64?
     private var socketGeneration: UInt64 = 0
     private var socketStarted = false
     private var socketConnected = false
@@ -118,6 +120,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private var _onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)?
     private var generation: UInt64 = 0
     private var _recentNotifications: [DoorayNotification] = []
+    private var recentNotificationsSession: UInt64?
     private let maxRecentNotifications = 20
 
     private var isRunning = false
@@ -151,7 +154,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private var recentOSNotifications: [DoorayNotification] = []
 
     public var recentNotifications: [DoorayNotification] {
-        stateLock.withLock { _recentNotifications }
+        let (items, session) = stateLock.withLock { (_recentNotifications, recentNotificationsSession) }
+        guard !items.isEmpty, sessionObserver?.authenticatedSessionGeneration == session else { return [] }
+        return items
     }
 
     public var onNotifications: (@Sendable ([DoorayNotification]) -> Void)? {
@@ -220,6 +225,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         apiHostProvider: (@Sendable () -> String?)? = nil
     ) {
         self.logsFetcher = logsFetcher
+        self.sessionObserver = logsFetcher as? any AuthenticatedSessionObserving
         self.eventStream = eventStream
         self.apiHostProvider = apiHostProvider
         self.settingsStore = settingsStore
@@ -250,6 +256,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             self.isRunning = true
             self.watcherStartedAt = self.clock.now()
             self.tenantHost = self.apiHostProvider?()?.lowercased()
+            self.sessionGeneration = self.sessionObserver?.authenticatedSessionGeneration
             self.updateSocketLocked()
             self.scheduleSafetyTimerLocked()
             self.pollThreadFeedLocked(respectCooldown: false)
@@ -351,20 +358,28 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         }
     }
 
-    // The resolver is shared with socket authorization and REST. Do not take
-    // channel IDs, cursors or in-flight work across a change of tenant.
+    // The host can stay the same while the REST session changes before the socket reconnects.
     private func updateTenantLocked() -> Bool {
-        guard isRunning, let apiHostProvider else { return false }
-        let host = apiHostProvider()?.lowercased()
-        guard tenantHost != host else { return false }
+        guard isRunning else { return false }
+        let host = apiHostProvider?()?.lowercased()
+        let session = sessionObserver?.authenticatedSessionGeneration
+        let hostChanged = tenantHost != host
+        guard hostChanged || sessionGeneration != session else { return false }
         tenantHost = host
+        sessionGeneration = session
         stopSocketLocked()
-        changeViewerLocked(to: nil, retaining: [])
-        watcherStartedAt = clock.now()
-        feedBaselined = false
+        changeViewerLocked(to: nil, retaining: hostChanged ? [] : accountReconciliationCandidates)
+        if hostChanged {
+            watcherStartedAt = clock.now()
+            feedBaselined = false
+        }
         updateSocketLocked()
         scheduleSafetyTimerLocked()
         return true
+    }
+
+    private var accountReconciliationCandidates: Set<String> {
+        pendingDetails.union(fetchingDetails).union(retryDetails.keys).union(feedThreads.keys)
     }
 
     private func stopSocketLocked() {
@@ -406,8 +421,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             let changedMember = currentViewerId.map { $0 != memberId } ?? false
             if changedMember {
                 // Carry only IDs into the new member's reconciliation, never read or delivery state.
-                let candidates = pendingDetails.union(fetchingDetails).union(retryDetails.keys).union(feedThreads.keys)
-                changeViewerLocked(to: memberId, retaining: candidates)
+                changeViewerLocked(to: memberId, retaining: accountReconciliationCandidates)
             }
             currentViewerId = memberId
             socketConnected = true
@@ -1398,6 +1412,10 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private func recordRecentNotifications(_ newItems: [DoorayNotification]) {
         guard !newItems.isEmpty else { return }
         stateLock.withLock {
+            if recentNotificationsSession != sessionGeneration {
+                _recentNotifications.removeAll()
+                recentNotificationsSession = sessionGeneration
+            }
             for item in newItems {
                 _recentNotifications.removeAll { $0.matchesDelivery(of: item, within: osNotificationSuppressionWindow) }
                 _recentNotifications.append(item)
@@ -1415,13 +1433,15 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     }
 
     private func dispatchCallback(_ work: @escaping @Sendable () -> Void) {
+        let session = sessionGeneration
         if let callbackQueue {
             let generation = self.generation
             callbackQueue.async { [weak self] in
-                guard let self, self.stateLock.withLock({ self.generation == generation }) else { return }
+                guard let self, self.stateLock.withLock({ self.generation == generation }),
+                      self.sessionObserver?.authenticatedSessionGeneration == session else { return }
                 work()
             }
-        } else {
+        } else if sessionObserver?.authenticatedSessionGeneration == session {
             work()
         }
     }
