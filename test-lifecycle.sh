@@ -70,6 +70,8 @@ case ${0##*/} in
                 fi ;;
             bootout) [[ $2 == "gui/$(id -u)/io.github.ddangjin.dooray-board" ]] || exit 90
                 [[ $SCENARIO != bootout ]] || exit 5
+                # launchd can report success while the job is still being torn down.
+                if [[ $SCENARIO == slow-bootout ]]; then echo 3 > unregistering; exit 0; fi
                 rm -f "$sandbox/registered" "$sandbox/registered-arguments" "$sandbox/registered-properties" \
                     "$sandbox/registered-policy-evidence" "$sandbox/registered-runtime"
                 if [[ $SCENARIO == signal-bootout* ]]; then
@@ -96,6 +98,7 @@ case ${0##*/} in
                     fi
                     [[ ! -e registered ]] || exit 5
                 fi
+                if [[ $SCENARIO == slow-bootout && -e registered ]]; then exit 5; fi
                 if cmp -s "$3" "$sandbox/original.plist"; then
                     printf 'original\n' > "$sandbox/registered"
                     runtime=$(plutil -extract ThrottleInterval raw -expect integer -o - "$3" 2>/dev/null) || runtime=10
@@ -161,7 +164,13 @@ case ${0##*/} in
                 # Signaling the first app gives the second PID time to be reused.
                 if [[ $1 == "-${SCENARIO##*-}" && $2 == 99999998 ]]; then touch pid-reused; fi ;;
         esac ;;
-    pkill|sleep) exit 0 ;;
+    sleep)
+        if [[ -e unregistering ]]; then
+            remaining=$(($(<unregistering) - 1))
+            echo "$remaining" > unregistering
+            if (( remaining == 0 )); then rm -f "$sandbox/registered" "$sandbox/unregistering"; fi
+        fi ;;
+    pkill) exit 0 ;;
 esac
 STUB
 chmod +x bin/stub
@@ -189,7 +198,7 @@ seed_launch_case() {
     printf '%s\n' "$plist" > registered-path
     printf '%s\n' "$app/Contents/MacOS/DoorayBoard" > registered-program
     printf 'unrelated\n' > other-agent
-    /bin/rm -f absolute-alias disabled lookup-error pid-reused registered-argument-zero registered-arguments registered-policy-evidence
+    /bin/rm -f absolute-alias disabled lookup-error pid-reused registered-argument-zero registered-arguments registered-policy-evidence unregistering
     : > registered-properties
     printf '\tminimum runtime = 10\n' > registered-runtime
     : > events
@@ -455,7 +464,7 @@ run_case() {
 }
 for command in install-launchagent uninstall; do
     for scenario in bootout domain stuck relative query query-after foreign foreign-label foreign-plist foreign-program-with-args bad-program bad-program-arguments link alias other-registration other-registered-program other-registered-arguments; do run_case "$command" "$scenario" 1; done
-    for scenario in absent raced unrelated normal spoofed reuse-during-TERM reuse-during-KILL checkout-newline owned-arguments owned-program-precedence owned-registered-arguments owned-registered-program; do run_case "$command" "$scenario" 0; done
+    for scenario in absent raced slow-bootout unrelated normal spoofed reuse-during-TERM reuse-during-KILL checkout-newline owned-arguments owned-program-precedence owned-registered-arguments owned-registered-program; do run_case "$command" "$scenario" 0; done
 done
 run_case install-launchagent stageCleanup 0
 run_case uninstall foreign-plist-missing 1

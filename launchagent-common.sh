@@ -212,12 +212,19 @@ read_service_registration() {
 }
 
 unregister_dooray_board() {
+    # bootout can return before launchd finishes removing the job. Outlast launchd's
+    # default 20-second exit timeout, after which it kills an app that has not quit.
+    local attempts=125
     launchctl bootout "$SERVICE" || echo 'Checking registration after bootout failure.' >&2
-    read_service_registration || return 1
-    if (( registered )); then
-        echo "Error: $SERVICE is still registered." >&2
-        return 1
-    fi
+    while read_service_registration; do
+        if (( ! registered )); then return 0; fi
+        if (( --attempts == 0 )); then
+            echo "Error: $SERVICE is still registered." >&2
+            return 1
+        fi
+        sleep 0.2
+    done
+    return 1
 }
 
 app_pid_matches_executable() {
