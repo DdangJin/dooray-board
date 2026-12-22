@@ -260,16 +260,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             settingsStore.update { settings in
                 settings.targetDisplayName = defDisplay.name
                 settings.targetDisplayId = defDisplay.displayId
+                settings.targetDisplayUUID = defDisplay.uuid
             }
             logger.log("screen", "defaultSelected", fields: ["displayId": .number(defDisplay.displayId)])
         }
 
-        let updatedSettings = settingsStore.load()
-        if let resolved = ScreenMatcher.resolveTargetDisplay(
-            named: updatedSettings.cliDisplayOverride ?? updatedSettings.targetDisplayName,
-            preferredDisplayId: updatedSettings.effectiveTargetDisplayId,
-            in: displays
-        ) {
+        sessionCoordinator.syncTargetDisplayIdentity(with: displays)
+        if let resolved = ScreenMatcher.resolveTargetDisplay(for: settingsStore.load(), in: displays) {
             logger.log("screen", "resolved", fields: [
                 "displayId": .number(resolved.displayId), "width": .number(Int(resolved.frame.width)),
                 "height": .number(Int(resolved.frame.height)),
@@ -378,13 +375,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                let settings = self.settingsStore.load()
                 let displays = ScreenBridge.descriptors()
-                if let resolved = ScreenMatcher.resolveTargetDisplay(
-                    named: settings.cliDisplayOverride ?? settings.targetDisplayName,
-                    preferredDisplayId: settings.effectiveTargetDisplayId,
-                    in: displays
-                ) {
+                self.sessionCoordinator.syncTargetDisplayIdentity(with: displays)
+                if let resolved = ScreenMatcher.resolveTargetDisplay(for: self.settingsStore.load(), in: displays) {
                     self.logger.log("screen", "changed", fields: [
                         "displayId": .number(resolved.displayId), "width": .number(Int(resolved.frame.width)),
                         "height": .number(Int(resolved.frame.height)),

@@ -436,11 +436,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     }
 
     private func resolveTargetDisplay(settings: SettingsSnapshot, displays: [DisplayDescriptor]) -> DisplayDescriptor? {
-        ScreenMatcher.resolveTargetDisplay(
-            named: settings.cliDisplayOverride ?? settings.targetDisplayName,
-            preferredDisplayId: settings.effectiveTargetDisplayId,
-            in: displays
-        )
+        ScreenMatcher.resolveTargetDisplay(for: settings, in: displays)
     }
 
     private func renderBoardIfEligible(_ snapshot: BoardSnapshot) {

@@ -1415,6 +1415,7 @@ public final class AppSessionCoordinator {
             if let movedToDisplay {
                 settings.targetDisplayName = movedToDisplay.name
                 settings.targetDisplayId = movedToDisplay.displayId
+                settings.targetDisplayUUID = movedToDisplay.uuid
                 settings.cliDisplayOverride = nil
             }
         }
@@ -1424,12 +1425,32 @@ public final class AppSessionCoordinator {
         logger?.log("app", "boardWindowMoved", fields: ["displayId": .number(movedToDisplay.displayId)])
     }
 
-    public func applyDisplaySelection(_ name: String, displayId: UInt32? = nil) {
+    /// Records the connected target's current ID and UUID, so settings saved before UUID support survive the
+    /// next reconnect. Name-only selections stay name-only.
+    public func syncTargetDisplayIdentity(with displays: [DisplayDescriptor]) {
+        let settings = settingsStore.load()
+        guard settings.cliDisplayOverride == nil, settings.targetDisplayId != nil,
+              let display = ScreenMatcher.resolveTargetDisplay(for: settings, in: displays),
+              let uuid = display.uuid,
+              settings.targetDisplayId != display.displayId || settings.targetDisplayUUID != uuid else { return }
+        settingsStore.update { settings in
+            settings.targetDisplayId = display.displayId
+            settings.targetDisplayUUID = uuid
+        }
+        logger?.log("screen", "identityUpdated", fields: ["displayId": .number(display.displayId)])
+    }
+
+    public func applyDisplaySelection(
+        _ name: String,
+        displayId: UInt32? = nil,
+        displays: [DisplayDescriptor] = ScreenBridge.descriptors()
+    ) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         settingsStore.update { settings in
             settings.targetDisplayName = trimmed
             settings.targetDisplayId = displayId
+            settings.targetDisplayUUID = displays.first { $0.displayId == displayId }?.uuid
             settings.cliDisplayOverride = nil
         }
         overlayCoordinator.relayoutIfNeeded()

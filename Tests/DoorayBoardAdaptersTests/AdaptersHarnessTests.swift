@@ -34,6 +34,7 @@ struct AdaptersHarnessTests {
             doorayMemberId: "998877",
             targetDisplayName: "DELL U2723QE",
             targetDisplayId: 4242,
+            targetDisplayUUID: "37D8832A-2D66-02CA-B9F7-8F30A301B230",
             toastDuration: 8.5,
             bannerPosition: .bottomRight,
             isPaused: true,

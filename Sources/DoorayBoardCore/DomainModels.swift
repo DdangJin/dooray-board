@@ -1084,19 +1084,23 @@ public struct DisplayDescriptor: Equatable, Sendable {
     public let frame: DisplayRect
     public let visibleFrame: DisplayRect
     public let isPrimary: Bool
+    /// Identifies the physical monitor; macOS can assign a new `displayId` when it reconnects.
+    public let uuid: String?
 
     public init(
         displayId: UInt32,
         name: String,
         frame: DisplayRect,
         visibleFrame: DisplayRect,
-        isPrimary: Bool
+        isPrimary: Bool,
+        uuid: String? = nil
     ) {
         self.displayId = displayId
         self.name = name
         self.frame = frame
         self.visibleFrame = visibleFrame
         self.isPrimary = isPrimary
+        self.uuid = uuid
     }
 }
 
@@ -1112,15 +1116,21 @@ public enum ScreenMatcher {
     public static func resolveTargetDisplay(
         named targetName: String?,
         preferredDisplayId: UInt32?,
+        preferredDisplayUUID: String? = nil,
         in displays: [DisplayDescriptor]
     ) -> DisplayDescriptor? {
         if targetName == nil, preferredDisplayId == nil {
             return defaultDisplay(from: displays)
         }
         let targetName = targetName ?? defaultDisplayName(from: displays)
+        if let preferredDisplayUUID, let sameMonitor = displays.first(where: { $0.uuid == preferredDisplayUUID }) {
+            return sameMonitor
+        }
         if let preferredDisplayId {
             // A saved ID must still have the same name, allowing macOS duplicate-display numbering.
+            // It cannot stand in for a saved UUID when the display reports a different one: macOS reuses IDs.
             guard let preferred = displays.first(where: { $0.displayId == preferredDisplayId }),
+                  preferredDisplayUUID == nil || preferred.uuid == nil,
                   preferred.name == targetName
                     || hasDuplicateNumber(preferred.name, base: targetName)
                     || hasDuplicateNumber(targetName, base: preferred.name) else { return nil }
@@ -1133,6 +1143,21 @@ public enum ScreenMatcher {
             return partial
         }
         return nil
+    }
+
+    public static func resolveTargetDisplay(
+        for settings: SettingsSnapshot,
+        in displays: [DisplayDescriptor]
+    ) -> DisplayDescriptor? {
+        if let override = settings.cliDisplayOverride {
+            return resolveTargetDisplay(named: override, preferredDisplayId: nil, in: displays)
+        }
+        return resolveTargetDisplay(
+            named: settings.targetDisplayName,
+            preferredDisplayId: settings.targetDisplayId,
+            preferredDisplayUUID: settings.targetDisplayUUID,
+            in: displays
+        )
     }
 
     private static func hasDuplicateNumber(_ name: String, base: String) -> Bool {

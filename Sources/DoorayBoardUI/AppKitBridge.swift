@@ -87,7 +87,9 @@ public enum ScreenBridge {
                     width: Double(screen.visibleFrame.size.width),
                     height: Double(screen.visibleFrame.size.height)
                 ),
-                isPrimary: index == 0
+                isPrimary: index == 0,
+                uuid: CGDisplayCreateUUIDFromDisplayID(displayId)
+                    .flatMap { CFUUIDCreateString(nil, $0.takeRetainedValue()) as String? }
             )
         }
     }

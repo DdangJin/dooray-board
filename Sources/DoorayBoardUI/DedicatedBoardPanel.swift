@@ -1256,11 +1256,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         let menu = NSMenu()
         let displays = displaysProvider()
         let activeName = Self.resolvedDisplayTitle(settings: settings, displays: displays)
-        let activeDisplay = ScreenMatcher.resolveTargetDisplay(
-            named: settings.cliDisplayOverride ?? settings.targetDisplayName,
-            preferredDisplayId: settings.effectiveTargetDisplayId,
-            in: displays
-        )
+        let activeDisplay = ScreenMatcher.resolveTargetDisplay(for: settings, in: displays)
         for display in displays {
             let w = Int(display.frame.width)
             let h = Int(display.frame.height)

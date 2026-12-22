@@ -49,11 +49,7 @@ extension AppSessionCoordinator {
         let cal = calendar.calendar
         let snapshot = engine.snapshot
         let targetName = settings.cliDisplayOverride ?? settings.targetDisplayName
-        let resolvedDisplay = ScreenMatcher.resolveTargetDisplay(
-            named: targetName,
-            preferredDisplayId: settings.effectiveTargetDisplayId,
-            in: displays
-        )
+        let resolvedDisplay = ScreenMatcher.resolveTargetDisplay(for: settings, in: displays)
         let summarizerAvailability = summarizer?.availability ?? .unsupportedOS
 
         let recent = recentHistoryForControls()

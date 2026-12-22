@@ -346,6 +346,7 @@ public enum SettingsKey: String, CaseIterable, Sendable {
     case doorayMemberId
     case targetDisplayName
     case targetDisplayId
+    case targetDisplayUUID
     case toastDuration
     case toastPosition
     case isPaused
@@ -415,6 +416,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
     public var doorayMemberId: String?
     public var targetDisplayName: String?
     public var targetDisplayId: UInt32?
+    public var targetDisplayUUID: String?
     public var toastDuration: Double
     public var bannerPosition: BannerPosition
     public var isPaused: Bool
@@ -468,6 +470,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
         doorayMemberId: String? = nil,
         targetDisplayName: String? = nil,
         targetDisplayId: UInt32? = nil,
+        targetDisplayUUID: String? = nil,
         toastDuration: Double = 6.0,
         bannerPosition: BannerPosition = .topRight,
         isPaused: Bool = false,
@@ -513,6 +516,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
         self.doorayMemberId = doorayMemberId
         self.targetDisplayName = targetDisplayName
         self.targetDisplayId = targetDisplayId
+        self.targetDisplayUUID = targetDisplayUUID
         self.toastDuration = toastDuration
         self.bannerPosition = bannerPosition
         self.isPaused = isPaused
@@ -548,10 +552,6 @@ public struct SettingsSnapshot: Equatable, Sendable {
 
     public var fontScaleMultiplier: Double {
         FontScale.multiplier(forPercent: fontScalePercent)
-    }
-
-    public var effectiveTargetDisplayId: UInt32? {
-        cliDisplayOverride == nil ? targetDisplayId : nil
     }
 
     public func isQuietHoursActive(at now: Date, calendar: Calendar) -> Bool {

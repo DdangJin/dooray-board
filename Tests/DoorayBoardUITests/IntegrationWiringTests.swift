@@ -466,6 +466,43 @@ final class IntegrationWiringTests: XCTestCase {
         }
     }
 
+    func testBoardReturnsWhenTargetReconnectsWithNewDisplayID() throws {
+        let primaryFrame = DisplayRect(x: -5000, y: -5000, width: 1280, height: 800)
+        let targetFrame = DisplayRect(x: -3720, y: -5000, width: 1280, height: 800)
+        let primary = DisplayDescriptor(
+            displayId: 1, name: "External", frame: primaryFrame, visibleFrame: primaryFrame, isPrimary: true, uuid: "primary"
+        )
+        func target(id: UInt32) -> DisplayDescriptor {
+            DisplayDescriptor(
+                displayId: id, name: "External", frame: targetFrame, visibleFrame: targetFrame, isPrimary: false, uuid: "target"
+            )
+        }
+        @MainActor final class Connection {
+            var displays: [DisplayDescriptor] = []
+        }
+        let connection = Connection()
+        connection.displays = [primary, target(id: 3)]
+        let settings = SettingsSnapshot(
+            displayMode: .dedicatedBoard, targetDisplayName: "External", targetDisplayId: 3, targetDisplayUUID: "target",
+            enableOnDeviceSummary: false
+        )
+        let overlay = OverlayCoordinator(
+            displaysProvider: { connection.displays }, settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) }
+        )
+        defer { overlay.stop() }
+        overlay.apply([.renderBoard(BoardSnapshot(cards: [], displayMode: .dedicatedBoard))])
+        XCTAssertNotNil(overlay.boardPanelForTesting)
+
+        connection.displays = [primary]
+        overlay.relayoutIfNeeded()
+        XCTAssertNil(overlay.boardPanelForTesting)
+
+        connection.displays = [primary, target(id: 4)]
+        overlay.relayoutIfNeeded()
+        XCTAssertEqual(overlay.boardPanelForTesting?.frame, NSRect(displayRect: targetFrame))
+    }
+
     func testHiddenBannerStackRestoresWithFirstDisplayedDeliveryAfterReconnect() {
         @MainActor final class Connection {
             var isConnected = true

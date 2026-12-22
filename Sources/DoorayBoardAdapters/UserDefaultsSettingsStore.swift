@@ -204,6 +204,7 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             doorayMemberId: doorayMemberId,
             targetDisplayName: targetDisplayName,
             targetDisplayId: targetDisplayId,
+            targetDisplayUUID: defaults.string(forKey: SettingsKey.targetDisplayUUID.rawValue),
             toastDuration: toastDuration,
             bannerPosition: bannerPosition,
             isPaused: isPaused,
@@ -309,6 +310,9 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             } else {
                 defaults.removeObject(forKey: SettingsKey.targetDisplayId.rawValue)
             }
+        }
+        if previous == nil || previous?.targetDisplayUUID != snapshot.targetDisplayUUID {
+            writeOptionalString(snapshot.targetDisplayUUID, forKey: SettingsKey.targetDisplayUUID.rawValue)
         }
         if previous == nil || previous?.toastDuration != snapshot.toastDuration {
             defaults.set(snapshot.toastDuration, forKey: SettingsKey.toastDuration.rawValue)

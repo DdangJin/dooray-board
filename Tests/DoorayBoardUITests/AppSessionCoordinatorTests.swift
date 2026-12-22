@@ -2621,6 +2621,43 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertNil(updated.cliDisplayOverride)
     }
 
+    func testDisplaySelectionRemembersMonitorAcrossReconnect() {
+        let frame = DisplayRect(x: -5000, y: -5000, width: 960, height: 540)
+        func monitor(id: UInt32, uuid: String?) -> DisplayDescriptor {
+            DisplayDescriptor(displayId: id, name: "TYPE-C", frame: frame, visibleFrame: frame, isPrimary: false, uuid: uuid)
+        }
+        let h = makeHarness(initialSettings: SettingsSnapshot(targetDisplayName: "TYPE-C", targetDisplayId: 3))
+        defer { h.overlay.stop() }
+        func saved() -> [String?] {
+            let settings = h.settings.load()
+            return [settings.targetDisplayName, settings.targetDisplayId.map(String.init), settings.targetDisplayUUID]
+        }
+
+        h.coordinator.syncTargetDisplayIdentity(with: [monitor(id: 4, uuid: "b")])
+        XCTAssertEqual(saved(), ["TYPE-C", "3", nil], "An unverified same-name monitor is not adopted")
+
+        h.coordinator.syncTargetDisplayIdentity(with: [monitor(id: 3, uuid: "a")])
+        XCTAssertEqual(saved(), ["TYPE-C", "3", "a"], "Settings saved before UUID support gain one")
+
+        h.coordinator.syncTargetDisplayIdentity(with: [monitor(id: 3, uuid: nil)])
+        XCTAssertEqual(saved(), ["TYPE-C", "3", "a"], "A missing UUID must not erase the saved one")
+
+        h.coordinator.syncTargetDisplayIdentity(with: [monitor(id: 3, uuid: "b"), monitor(id: 4, uuid: "a")])
+        XCTAssertEqual(saved(), ["TYPE-C", "4", "a"], "The saved ID follows the physical monitor")
+
+        h.coordinator.applyDisplaySelection("TYPE-C", displayId: 3, displays: [monitor(id: 3, uuid: "b")])
+        XCTAssertEqual(saved(), ["TYPE-C", "3", "b"])
+
+        h.settings.update { $0.cliDisplayOverride = "TYPE-C" }
+        h.coordinator.syncTargetDisplayIdentity(with: [monitor(id: 9, uuid: "b")])
+        XCTAssertEqual(saved(), ["TYPE-C", "3", "b"], "A temporary override leaves the saved monitor alone")
+
+        h.coordinator.applyDisplaySelection("type", displays: [monitor(id: 3, uuid: "b")])
+        XCTAssertEqual(saved(), ["type", nil, nil], "A typed name stays a name-only selection")
+        h.coordinator.syncTargetDisplayIdentity(with: [monitor(id: 3, uuid: "b")])
+        XCTAssertEqual(saved(), ["type", nil, nil])
+    }
+
     func testTemporaryDisplayResizingPreservesNormalPosition() throws {
         let secondFrame = DisplayRect(x: -3720, y: -5000, width: 1280, height: 800)
         let second = DisplayDescriptor(

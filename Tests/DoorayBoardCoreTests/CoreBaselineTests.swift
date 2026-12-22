@@ -334,6 +334,28 @@ struct CoreBaselineTests {
                 == (matches ? candidate : nil))
     }
 
+    @Test(arguments: [
+        // (connected ID, connected UUID, expected match)
+        (4, "monitor-a", true),
+        (3, "monitor-b", false),
+        (4, "monitor-b", false),
+        (3, nil, true),
+        (4, nil, false),
+    ] as [(UInt32, String?, Bool)])
+    func screenMatcherFollowsSavedMonitorAcrossReconnect(id: UInt32, uuid: String?, matches: Bool) {
+        let rect = DisplayRect(x: 0, y: 0, width: 960, height: 540)
+        let primary = DisplayDescriptor(
+            displayId: 1, name: "TYPE-C", frame: rect, visibleFrame: rect, isPrimary: true, uuid: "monitor-primary"
+        )
+        let connected = DisplayDescriptor(
+            displayId: id, name: "TYPE-C", frame: rect, visibleFrame: rect, isPrimary: false, uuid: uuid
+        )
+
+        #expect(ScreenMatcher.resolveTargetDisplay(
+            named: "TYPE-C", preferredDisplayId: 3, preferredDisplayUUID: "monitor-a", in: [primary, connected]
+        ) == (matches ? connected : nil))
+    }
+
     @Test("SettingsSnapshot pause state and quiet overrides advance deterministically with FakeClock")
     func deterministicPauseAndQuietHours() throws {
         let cal = FakeCalendar().calendar

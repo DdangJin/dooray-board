@@ -33,6 +33,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     let resolved = ScreenMatcher.resolveTargetDisplay(
         named: settings.targetDisplayName,
         preferredDisplayId: settings.targetDisplayId,
+        preferredDisplayUUID: settings.targetDisplayUUID,
         in: displays
     )
     let screens = displays.map { d in
