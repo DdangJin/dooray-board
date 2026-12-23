@@ -143,6 +143,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private var waitingReads: [(id: String, through: Int64)] = []
     private var isLookingUp = false
     private var retry: (any SchedulerToken)?
+    // A room with a title delivers under it, so it is never the source of a title that no room has.
+    private var titledRooms: Set<String> = []
 
     // These outlive a connection: the next one may be able to tell their rooms apart.
     private var unidentified: [Unidentified] = []
@@ -201,7 +203,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 }
                 self.lookUpNextRead()
             case .message(let id):
-                guard self.isConnected, self.tenantHost == tenantHost else { return }
+                guard self.isConnected, self.tenantHost == tenantHost, !self.titledRooms.contains(id) else { return }
                 let now = self.clock.now()
                 self.recentMessages.removeAll { now.timeIntervalSince($0.at) > Self.messageRetention }
                 if self.recentMessages.count >= Self.maxRecentMessages { self.recentMessages.removeFirst() }
@@ -234,6 +236,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         isLookingUp = false
         retry?.cancel()
         retry = nil
+        titledRooms.removeAll()
         isIdentifying = false
         for index in unidentified.indices { unidentified[index].isDue = true }
         recentMessages.removeAll()
@@ -283,6 +286,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 }
                 return served
             }
+            sync.titledRooms = Set(served.lazy.filter(\.hasTitle).map(\.receipt.channelId))
             sync.logger?.log("read-sync", "directoryLoaded", fields: [
                 "roomCount": .number(rooms.count), "untitledRooms": .number(untitledRooms),
                 "unnamedDirect": .number(unnamedDirect),
@@ -336,6 +340,11 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 "hasCutoff": .bool(room.receipt.unsequencedThrough != nil), "hasTitle": .bool(room.hasTitle),
             ])
             apply([room], false, tenantHost)
+            if room.hasTitle {
+                titledRooms.insert(room.receipt.channelId)
+            } else {
+                titledRooms.remove(room.receipt.channelId)
+            }
             for index in unidentified.indices where unidentified[index].rooms.contains(room.receipt.channelId) {
                 unidentified[index].isDue = true
             }
@@ -357,8 +366,10 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             let titled = candidates(delivery.title, tenantHost)
             unidentified[index].hasTitledRooms = !titled.isEmpty
             // No room has this title, so any room that received a message at that moment may have sent it.
+            // A message recorded before the room list arrived may belong to a room that has a title.
             let rooms = titled.isEmpty ? unidentified[index].rooms.union(recentMessages.lazy.filter {
                 abs($0.at.timeIntervalSince(delivery.deliveredDate)) <= Self.matchWindow
+                    && !self.titledRooms.contains($0.room)
             }.map(\.room)) : titled
             guard !rooms.isEmpty, rooms.count <= Self.maxCandidates else { continue }
             unidentified[index].rooms = rooms

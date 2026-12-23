@@ -154,6 +154,7 @@ struct RoomReadSynchronizerTests {
     @Test("A delivery under an unknown title is identified among the rooms that received a message at that moment")
     func unknownTitleDeliveryIsIdentifiedFromRoomMessages() {
         let h = Harness()
+        h.fetcher.directory.withLock { $0 = [h.room("300", title: "배포 알림", seq: 9, read: 9)] }
         h.send(.connected)
         h.send(.message(channelId: "303"))
         h.clock.advance(by: 60)
@@ -165,8 +166,11 @@ struct RoomReadSynchronizerTests {
                 // Its message came a minute earlier, so this room is never consulted.
                 "303": page(entry(5, room: "303", at: at, text: "회의 시작합니다")),
                 "304": page(entry(2, room: "304", at: at.addingTimeInterval(2), text: "점심 드실 분")),
+                // A room with a title would have delivered under that title, so it is never consulted either.
+                "300": page(entry(9, room: "300", at: at, text: "회의 시작합니다")),
             ]
         }
+        h.send(.message(channelId: "300"))
         h.send(.message(channelId: "301"))
         h.send(.message(channelId: "302"))
         let first = h.delivery(1, "김개발, 이영희", "회의 시작합니다", at: at.addingTimeInterval(1))
