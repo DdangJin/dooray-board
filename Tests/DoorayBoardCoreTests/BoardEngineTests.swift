@@ -100,6 +100,58 @@ struct BoardEngineTests {
         #expect(!visible().contains("기록 6"))
     }
 
+    @Test("A delivery under a shared title follows its room's reads once the server identifies it")
+    func identifiedSharedTitleDeliveryFollowsRoomReads() {
+        let watcher = StubReadSyncWatcher()
+        watcher.ownsTitleMappingCache = true
+        watcher.ambiguousTitles = ["홍길동"]
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll), readSyncWatcher: watcher)
+        let start = h.clock.now()
+        func message(_ n: Int64, room: String? = nil, seq: Int64? = nil) -> DoorayNotification {
+            DoorayNotification(
+                recId: room == nil ? n : 0, title: "홍길동", subtitle: nil, body: "기록 \(n)", priority: .group,
+                deliveredDate: start.addingTimeInterval(TimeInterval(n)), isTest: false, channelId: room, channelSeq: seq
+            )
+        }
+        let deliveries = (1...4).map { message($0) }
+        deliveries.forEach { h.engine.show($0) }
+        func visible() -> Set<String> { Set(h.engine.snapshot.cards.flatMap(\.messages).map(\.body)) }
+
+        _ = h.engine.correlateReply(message(1, room: "201", seq: 5), with: deliveries[0].id)
+        _ = h.engine.correlateReply(message(2, room: "202", seq: 9), with: deliveries[1].id)
+        h.engine.markRoomsRead([
+            RoomReadReceipt(channelId: "201", through: 6, unsequencedThrough: start.addingTimeInterval(10)),
+        ], tenantHost: nil)
+        // The other room's delivery stays, and so do the ones no room has claimed yet.
+        #expect(visible() == ["기록 2", "기록 3", "기록 4"])
+
+        // The read above arrived while this delivery was still unidentified.
+        watcher.alreadyReadHandler = { room, _, date in room == "201" && date <= start.addingTimeInterval(10) }
+        _ = h.engine.correlateReply(message(3, room: "201", seq: 6), with: deliveries[2].id)
+        _ = h.engine.correlateReply(message(4, room: "202", seq: 10), with: deliveries[3].id)
+        #expect(visible() == ["기록 2", "기록 4"])
+        #expect(h.logger.messages.contains { $0.contains("event=readRemoved") && $0.contains("reason=roomRead") && $0.contains("seq=6") })
+    }
+
+    @Test("A delivery accepted without a room records whether its title is shared or unknown")
+    func acceptedDeliveryExplainsMissingRoom() {
+        let watcher = StubReadSyncWatcher()
+        watcher.ownsTitleMappingCache = true
+        watcher.titleToChannelId = ["배포 알림": "101"]
+        watcher.ambiguousTitles = ["홍길동"]
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll), readSyncWatcher: watcher)
+        for (index, title) in ["배포 알림", "홍길동", "새 대화방"].enumerated() {
+            h.engine.show(DoorayNotification(
+                recId: Int64(index + 1), title: title, subtitle: nil, body: "기록 \(index)", priority: .group,
+                deliveredDate: h.clock.now(), isTest: false
+            ))
+        }
+        let accepted = h.logger.messages.filter { $0.contains("[board]") && $0.contains("event=accepted") }
+        #expect(accepted.map { line in
+            ["room=sharedTitle", "room=unknownTitle"].first(where: line.contains) ?? "identified"
+        } == ["identified", "room=sharedTitle", "room=unknownTitle"])
+    }
+
     @Test("Read-sync status names the source that is actually working", arguments: [
         (false, true, "event=pong", nil, ReadSyncSource.notRunning),
         (true, false, "event=pong count=3", nil, .server),

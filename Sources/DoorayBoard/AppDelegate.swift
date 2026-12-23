@@ -114,7 +114,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             threadReplyWatcher?.seedRecentTransitions(transitions, activeChannelId: activeChannelId)
         }
         let roomReadSynchronizer = RoomReadSynchronizer(
-            fetcher: attachmentEnricher, clock: clock, logger: logger
+            fetcher: attachmentEnricher, clock: clock, logger: logger,
+            candidates: { [weak doorayLogWatcher] title, tenantHost in
+                doorayLogWatcher?.candidateChannelIds(forTitle: title, tenantHost: tenantHost) ?? []
+            }
         ) { [weak doorayLogWatcher] rooms, tenantHost in
             doorayLogWatcher?.recordServerRooms(rooms, tenantHost: tenantHost)
         }
@@ -160,6 +163,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             focusWatcher: focusWatcher,
             attachmentEnricher: attachmentEnricher,
             threadReplyWatcher: threadReplyWatcher,
+            roomResolver: roomReadSynchronizer,
             summarizer: summarizer,
             loginItemManager: loginItemManager,
             updater: updater,

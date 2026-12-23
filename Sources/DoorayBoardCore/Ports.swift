@@ -169,6 +169,13 @@ public extension ReadSyncWatcherPort {
     var ownsTitleMappingCache: Bool { false }
 }
 
+/// Finds the room of an OS delivery whose title several rooms share.
+public protocol RoomResolverPort: AnyObject {
+    /// Receives the message as the server recorded it, and the ID of the delivery it identifies.
+    var onResolved: (@Sendable (DoorayNotification, UUID) -> Void)? { get set }
+    func resolve(_ delivery: DoorayNotification)
+}
+
 public protocol FocusModeWatcherPort: AnyObject {
     var isFocusActive: Bool { get }
     var onFocusStateChanged: (@Sendable (Bool) -> Void)? { get set }

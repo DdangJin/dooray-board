@@ -118,3 +118,14 @@ public extension DoorayNotification {
         return context
     }
 }
+
+extension DoorayNotification {
+    /// Also says why an OS delivery has no room: several rooms share its title, or none is known by it.
+    var acceptedLogFields: [String: LogValue] {
+        var fields = logFields
+        if recId > 0, !isTest, thread == nil, channelId == nil {
+            fields["room"] = hasAmbiguousConversationTitle ? "sharedTitle" : "unknownTitle"
+        }
+        return fields
+    }
+}

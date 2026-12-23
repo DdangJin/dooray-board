@@ -19,6 +19,7 @@ struct RoomReadSynchronizerTests {
         let pages = LockedBox<[String: DoorayChannelLogsPage]>([:])
         let names = LockedBox<[String: String]>([:])
         let requests = LockedArray<String>()
+        let logRequests = LockedArray<String>()
         let heldDetail = LockedBox<(@Sendable () -> Void)?>(nil)
         let holdsDetails = LockedBox(false)
 
@@ -38,7 +39,10 @@ struct RoomReadSynchronizerTests {
         func fetchRecentChannelLogs(
             channelId: String, limit: Int, bypassLogCache: Bool,
             completion: @escaping @Sendable (DoorayChannelLogsPage?) -> Void
-        ) { completion(pages.value[channelId]) }
+        ) {
+            logRequests.append(channelId)
+            completion(pages.value[channelId])
+        }
 
         func resolveMemberNames(memberIds: Set<String>, completion: @escaping @Sendable ([String: String]) -> Void) {
             completion(names.value.filter { memberIds.contains($0.key) })
@@ -50,15 +54,39 @@ struct RoomReadSynchronizerTests {
         let scheduler: FakeScheduler
         let fetcher = StubFetcher()
         let applied = LockedArray<ServerRoom>()
+        let identified = LockedArray<DoorayNotification>()
+        let identifiedDeliveries = LockedArray<UUID>()
+        let order = LockedArray<String>()
         let sync: RoomReadSynchronizer
 
-        init() {
+        init(sharedTitles: [String: Set<String>] = [:]) {
             scheduler = FakeScheduler(clock: clock)
-            let applied = applied
-            sync = RoomReadSynchronizer(fetcher: fetcher, clock: clock, scheduler: scheduler) { rooms, host in
+            let (applied, identified, identifiedDeliveries, order) = (applied, identified, identifiedDeliveries, order)
+            sync = RoomReadSynchronizer(fetcher: fetcher, clock: clock, scheduler: scheduler, candidates: { title, host in
+                host == RoomReadSynchronizerTests.host ? sharedTitles[title] ?? [] : []
+            }) { rooms, host in
                 #expect(host == RoomReadSynchronizerTests.host)
                 applied.append(contentsOf: rooms)
+                order.append(contentsOf: rooms.map { "read \($0.receipt.channelId)" })
             }
+            sync.onResolved = { message, delivery in
+                identified.append(message)
+                identifiedDeliveries.append(delivery)
+                order.append("identified \(message.channelId ?? "-")")
+            }
+        }
+
+        func delivery(_ recId: Int64, _ title: String, _ body: String, at date: Date) -> DoorayNotification {
+            var item = NotificationClassifier.makeNotification(
+                recId: recId, title: title, subtitle: nil, body: body, deliveredDate: date, isTest: false, rule: MentionRule()
+            )
+            item.tenantHost = RoomReadSynchronizerTests.host
+            return item
+        }
+
+        func resolve(_ item: DoorayNotification) {
+            sync.resolve(item)
+            sync.flushForTesting()
         }
 
         func send(_ signal: RoomSyncSignal) {
@@ -76,11 +104,100 @@ struct RoomReadSynchronizerTests {
         }
     }
 
-    private func entry(_ seq: Int64, room: String, at date: Date) -> DoorayChannelLogEntry {
+    private func entry(_ seq: Int64, room: String, at date: Date, text: String = "기록") -> DoorayChannelLogEntry {
         DoorayChannelLogEntry(
             id: "\(seq)", channelId: room, seq: seq, type: 1, senderId: nil, senderName: "홍길동",
-            sentAt: date, text: "기록", isBotMessage: false, attachment: nil
+            sentAt: date, text: text, isBotMessage: false, attachment: nil
         )
+    }
+
+    private func page(_ entries: DoorayChannelLogEntry...) -> DoorayChannelLogsPage {
+        DoorayChannelLogsPage(entries: entries, hasPrev: true)
+    }
+
+    @Test("A delivery under a shared title is identified by the one room whose log holds it")
+    func sharedTitleDeliveryIsIdentified() {
+        let h = Harness(sharedTitles: ["홍길동": ["201", "202"]])
+        h.send(.connected)
+        let at = h.clock.now()
+        h.fetcher.pages.withLock {
+            $0 = [
+                "201": page(entry(4, room: "201", at: at.addingTimeInterval(-60), text: "네"),
+                            entry(5, room: "201", at: at, text: "확인했습니다"),
+                            entry(6, room: "201", at: at.addingTimeInterval(30), text: "수고하셨습니다")),
+                // The same words long before do not count.
+                "202": page(entry(9, room: "202", at: at.addingTimeInterval(-60), text: "확인했습니다"),
+                            entry(10, room: "202", at: at.addingTimeInterval(1), text: "네"),
+                            entry(11, room: "202", at: at.addingTimeInterval(31), text: "수고하셨습니다")),
+            ]
+        }
+        let first = h.delivery(1, "홍길동", "확인했습니다", at: at.addingTimeInterval(1))
+        let second = h.delivery(2, "홍길동", "네", at: at.addingTimeInterval(2))
+        h.resolve(first)
+        h.resolve(second)
+        #expect(h.identified.elements.map(\.channelId) == ["201", "202"])
+        #expect(h.identified.elements.map(\.channelSeq) == [5, 10])
+        #expect(h.identified.elements.allSatisfy { $0.recId == 0 && $0.tenantHost == Self.host && !$0.channelIdInferredFromTitle })
+        #expect(h.identifiedDeliveries.elements == [first.id, second.id])
+
+        // Both rooms received the same words at the same moment, so neither is chosen and no later log can tell.
+        h.resolve(h.delivery(3, "홍길동", "수고하셨습니다", at: at.addingTimeInterval(31)))
+        let requests = h.fetcher.logRequests.elements.count
+        h.send(.connected)
+        #expect(h.identified.elements.count == 2)
+        #expect(h.fetcher.logRequests.elements.count == requests)
+    }
+
+    @Test("An unidentified delivery waits for the room list and is retried when a candidate room is read")
+    func unidentifiedDeliveryIsRetried() {
+        let h = Harness(sharedTitles: ["홍길동": ["201", "202"]])
+        let at = h.clock.now()
+        h.resolve(h.delivery(1, "홍길동", "확인했습니다", at: at))
+        #expect(h.fetcher.logRequests.elements.isEmpty)
+
+        // One room's log cannot be read, so the other cannot be shown to be the only match.
+        h.fetcher.pages.withLock { $0 = ["201": page(entry(5, room: "201", at: at, text: "확인했습니다"))] }
+        h.send(.connected)
+        #expect(Set(h.fetcher.logRequests.elements) == ["201", "202"])
+        #expect(h.identified.elements.isEmpty)
+
+        h.fetcher.pages.withLock { $0["202"] = page(entry(9, room: "202", at: at, text: "회의 시작합니다")) }
+        h.fetcher.details.withLock {
+            $0 = ["300": h.room("300", title: "운영", seq: 3, read: 3), "201": h.room("201", title: "홍길동", seq: 5, read: 5)]
+        }
+        h.send(.read(channelId: "300", through: 3))
+        #expect(h.identified.elements.isEmpty)
+
+        // The read is applied first, so the delivery is retired as soon as it is identified.
+        h.order.removeAll()
+        h.send(.read(channelId: "201", through: 5))
+        #expect(h.order.elements == ["read 201", "identified 201"])
+    }
+
+    @Test("Deliveries that no log explains stop being retried, and only the newest are kept")
+    func unidentifiedDeliveriesAreBounded() {
+        let h = Harness(sharedTitles: ["홍길동": ["201", "202"]])
+        let at = h.clock.now()
+        h.fetcher.pages.withLock { $0 = ["201": page(entry(5, room: "201", at: at, text: "다른 말")), "202": page()] }
+        h.resolve(h.delivery(1, "홍길동", "확인했습니다", at: at))
+        let attempts = (0..<6).map { _ in
+            h.send(.connected)
+            return h.fetcher.logRequests.elements.count
+        }
+        #expect(attempts[0] == 2)
+        #expect(attempts[5] == attempts[4])
+
+        h.send(.disconnected)
+        for index in 0..<200 { h.resolve(h.delivery(Int64(100 + index), "홍길동", "기록 \(index)", at: at)) }
+        h.fetcher.pages.withLock {
+            $0["201"] = DoorayChannelLogsPage(entries: (0..<200).map {
+                entry(Int64(100 + $0), room: "201", at: at, text: "기록 \($0)")
+            }, hasPrev: true)
+        }
+        h.send(.connected)
+        let kept = h.identified.elements.compactMap(\.channelSeq)
+        #expect(kept.count < 100)
+        #expect(kept.contains(299))
     }
 
     @Test("Connecting loads titles, direct-message names and read positions for every room")
@@ -204,7 +321,14 @@ struct RoomReadSynchronizerTests {
             #expect(watcher.lookupChannelId(forTitle: "배포 알림") == "101")
             #expect(many.allSatisfy { watcher.lookupChannelId(forTitle: $0.title ?? "") == $0.receipt.channelId })
             #expect(watcher.isTitleMappingAmbiguous("홍길동"))
-            #expect(events.elements == [.roomsRead(rooms.map(\.receipt), tenantHost: Self.host)])
+            #expect(watcher.candidateChannelIds(forTitle: "홍길동", tenantHost: Self.host) == ["201", "202"])
+            #expect(watcher.candidateChannelIds(forTitle: "배포 알림", tenantHost: Self.host) == ["101"])
+            #expect(watcher.candidateChannelIds(forTitle: "홍길동", tenantHost: "other.invalid").isEmpty)
+            // A third room joins a title that is already shared.
+            watcher.recordServerRooms([room("203", "홍길동")], tenantHost: Self.host)
+            watcher.syncForTesting()
+            #expect(watcher.candidateChannelIds(forTitle: "홍길동", tenantHost: Self.host) == ["201", "202", "203"])
+            #expect(events.elements.first == .roomsRead(rooms.map(\.receipt), tenantHost: Self.host))
             func isRead(_ offset: TimeInterval) -> Bool {
                 watcher.isAlreadyRead(channelId: nil, title: "배포 알림",
                                       deliveredDate: readAt.addingTimeInterval(offset), tenantHost: Self.host)

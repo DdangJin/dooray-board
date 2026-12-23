@@ -313,10 +313,14 @@ extension BoardEngine {
             }
         }
         func alreadyRead(_ message: DoorayNotification) -> Bool {
-            guard let channel = message.conversationChannelId, let seq = message.channelSeq, seq > 0,
-                  let through = threadReadThrough[TenantChannelKey(tenantHost: message.tenantHost, channelId: channel)]
-            else { return false }
-            return seq <= through
+            if let channel = message.conversationChannelId, let seq = message.channelSeq, seq > 0,
+               let through = threadReadThrough[TenantChannelKey(tenantHost: message.tenantHost, channelId: channel)],
+               seq <= through { return true }
+            // A room's read can arrive while its delivery is still unidentified.
+            return matchedID != nil && item.recId == 0 && !item.isThread && readSyncWatcher?.isAlreadyRead(
+                channelId: item.channelId, title: message.title, deliveredDate: message.deliveredDate,
+                tenantHost: message.tenantHost
+            ) == true
         }
         func mergeMessage(_ original: DoorayNotification) -> DoorayNotification {
             let rule = settings.mentionRule
@@ -522,7 +526,9 @@ extension BoardEngine {
             boardChanged = true
         }
 
-        if !resolvedReadIDs.isEmpty { effects += retireResolvedThreadReadsLocked(resolvedReadIDs) }
+        if !resolvedReadIDs.isEmpty {
+            effects += retireResolvedReadsLocked(resolvedReadIDs, reason: item.isThread ? "threadRead" : "roomRead")
+        }
         if countChanged {
             enforceBannerCapacityLocked(to: &effects)
             if let splitBanner {

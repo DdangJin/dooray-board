@@ -91,18 +91,37 @@ public struct ServerRoom: Equatable, Sendable {
 ///
 /// Each socket connection loads the room list once, which also covers reads missed while disconnected.
 /// After that, a read event only prompts a lookup: it cannot show whether a newer message is still unread.
-public final class RoomReadSynchronizer: @unchecked Sendable {
+///
+/// A delivery whose title several rooms share is identified by the one room whose log holds the same message.
+public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private static let maxLogs: Int64 = 100
     private static let retryDelay: TimeInterval = 60
     // Protects a new message when the server clock runs slightly ahead of this Mac's.
     private static let clockTolerance: TimeInterval = 1
+    private static let maxUnidentified = 40
+    private static let maxIdentifyAttempts = 3
+    // Beyond this, the title is too common for a few log requests to settle.
+    private static let maxCandidates = 5
+    private static let arrivalLogs = 20
+    // A delivery and the server's record of it are stamped by different clocks.
+    private static let matchWindow: TimeInterval = 5
+
+    private struct Unidentified {
+        let delivery: DoorayNotification
+        var rooms: Set<String> = []
+        var attempts = 0
+        var isDue = true
+    }
 
     private let fetcher: any RoomDirectoryFetching
     private let clock: any ClockPort
     private let scheduler: any SchedulerPort
     private let logger: (any LoggerPort)?
+    private let candidates: @Sendable (_ title: String, _ tenantHost: String?) -> Set<String>
     private let apply: @Sendable ([ServerRoom], String?) -> Void
     private let queue = DispatchQueue(label: "io.github.ddangjin.dooray-board.room-read-sync", qos: .utility)
+    private let handlerLock = NSLock()
+    private var _onResolved: (@Sendable (DoorayNotification, UUID) -> Void)?
 
     // A connection owns everything below. Results from an earlier one are dropped.
     private var connection: UInt64 = 0
@@ -114,18 +133,42 @@ public final class RoomReadSynchronizer: @unchecked Sendable {
     private var isLookingUp = false
     private var retry: (any SchedulerToken)?
 
+    // These outlive a connection: the next one may be able to tell their rooms apart.
+    private var unidentified: [Unidentified] = []
+    private var isIdentifying = false
+
     public init(
         fetcher: any RoomDirectoryFetching,
         clock: any ClockPort = SystemClock(),
         scheduler: (any SchedulerPort)? = nil,
         logger: (any LoggerPort)? = nil,
+        candidates: @escaping @Sendable (_ title: String, _ tenantHost: String?) -> Set<String> = { _, _ in [] },
         apply: @escaping @Sendable ([ServerRoom], String?) -> Void
     ) {
         self.fetcher = fetcher
         self.clock = clock
         self.scheduler = scheduler ?? DispatchScheduler(queue: queue)
         self.logger = logger
+        self.candidates = candidates
         self.apply = apply
+    }
+
+    public var onResolved: (@Sendable (DoorayNotification, UUID) -> Void)? {
+        get { handlerLock.withLock { _onResolved } }
+        set { handlerLock.withLock { _onResolved = newValue } }
+    }
+
+    public func resolve(_ delivery: DoorayNotification) {
+        queue.async { [weak self] in
+            guard let self, delivery.recId > 0, !delivery.isTest, delivery.thread == nil,
+                  !delivery.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !self.unidentified.contains(where: { $0.delivery.hasSameLocalDelivery(as: delivery) }) else { return }
+            if self.unidentified.count >= Self.maxUnidentified { self.unidentified.removeFirst() }
+            var sample = delivery
+            sample.attachment = nil
+            self.unidentified.append(Unidentified(delivery: sample))
+            self.identifyNext()
+        }
     }
 
     public func handle(_ signal: RoomSyncSignal, tenantHost: String?) {
@@ -151,7 +194,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable {
 
     func flushForTesting() {
         // Each hop between a fetch result and its handling needs one pass.
-        for _ in 0..<8 { queue.sync {} }
+        for _ in 0..<16 { queue.sync {} }
     }
 
     private func reset(connected: Bool, tenantHost: String?) {
@@ -164,6 +207,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable {
         isLookingUp = false
         retry?.cancel()
         retry = nil
+        isIdentifying = false
+        for index in unidentified.indices { unidentified[index].isDue = true }
     }
 
     private func onQueue(for connection: UInt64, _ work: @escaping @Sendable (RoomReadSynchronizer) -> Void) {
@@ -204,6 +249,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable {
                                        cutoff: isRead ? requestedAt : nil)
             }, sync.tenantHost)
             sync.lookUpNextRead()
+            sync.identifyNext()
         }
     }
 
@@ -250,9 +296,108 @@ public final class RoomReadSynchronizer: @unchecked Sendable {
                 "hasCutoff": .bool(room.receipt.unsequencedThrough != nil),
             ])
             apply([room], tenantHost)
+            for index in unidentified.indices where unidentified[index].rooms.contains(room.receipt.channelId) {
+                unidentified[index].isDue = true
+            }
         }
         isLookingUp = false
         lookUpNextRead()
+        identifyNext()
+    }
+
+    // One round at a time, so that deliveries arriving together share one request per room.
+    private func identifyNext() {
+        guard hasDirectory, !isIdentifying else { return }
+        unidentified.removeAll { $0.delivery.tenantHost != tenantHost }
+        var due: [UUID: Set<String>] = [:]
+        var isRetry = false
+        for index in unidentified.indices where unidentified[index].isDue {
+            unidentified[index].isDue = false
+            let rooms = candidates(unidentified[index].delivery.title, tenantHost)
+            guard !rooms.isEmpty, rooms.count <= Self.maxCandidates else { continue }
+            unidentified[index].rooms = rooms
+            unidentified[index].attempts += 1
+            isRetry = isRetry || unidentified[index].attempts > 1
+            due[unidentified[index].delivery.id] = rooms
+        }
+        guard !due.isEmpty else { return }
+        let round = due
+        isIdentifying = true
+        // A retry may come long after the message, so it looks further back.
+        fetchLogs(
+            of: round.values.reduce(into: Set<String>()) { $0.formUnion($1) }.sorted(),
+            limit: isRetry ? Int(Self.maxLogs) : Self.arrivalLogs, into: [:]
+        ) { sync, pages in
+            sync.finishIdentifying(round, pages: pages)
+        }
+    }
+
+    private func fetchLogs(
+        of rooms: [String], limit: Int, into pages: [String: DoorayChannelLogsPage],
+        completion: @escaping @Sendable (RoomReadSynchronizer, [String: DoorayChannelLogsPage]) -> Void
+    ) {
+        guard let room = rooms.first else { return completion(self, pages) }
+        let connection = connection
+        fetcher.fetchRecentChannelLogs(channelId: room, limit: limit, bypassLogCache: true) { [weak self] page in
+            self?.onQueue(for: connection) { sync in
+                var pages = pages
+                pages[room] = page
+                sync.fetchLogs(of: Array(rooms.dropFirst()), limit: limit, into: pages, completion: completion)
+            }
+        }
+    }
+
+    private func finishIdentifying(_ round: [UUID: Set<String>], pages: [String: DoorayChannelLogsPage]) {
+        let handler = onResolved
+        var remaining: [Unidentified] = []
+        for item in unidentified {
+            guard let rooms = round[item.delivery.id] else {
+                remaining.append(item)
+                continue
+            }
+            let matches = rooms.sorted().compactMap { room in
+                // Of identical messages in one room, the newest keeps the delivery until all of them are read.
+                pages[room]?.entries.lazy.compactMap { Self.message($0, in: room, matching: item.delivery) }
+                    .max { ($0.channelSeq ?? 0) < ($1.channelSeq ?? 0) }
+            }
+            // An unread log could hold the same message, so one match elsewhere proves nothing.
+            let reason: LogValue? = rooms.contains(where: { pages[$0] == nil }) ? "fetchFailed"
+                : matches.count > 1 ? "sharedBody" : matches.isEmpty ? "noMatch" : nil
+            guard let reason else {
+                logger?.log("read-sync", "roomIdentified", fields: matches[0].logFields.merging(
+                    ["candidates": .number(rooms.count)], uniquingKeysWith: { _, value in value }
+                ))
+                handler?(matches[0], item.delivery.id)
+                continue
+            }
+            logger?.log("read-sync", "roomUnidentified", fields: [
+                "reason": reason, "candidates": .number(rooms.count), "attempt": .number(item.attempts),
+            ])
+            // The same words in two rooms stay the same however often the logs are read.
+            if matches.count <= 1, item.attempts < Self.maxIdentifyAttempts { remaining.append(item) }
+        }
+        unidentified = remaining
+        isIdentifying = false
+        identifyNext()
+    }
+
+    private static func message(
+        _ entry: DoorayChannelLogEntry, in room: String, matching delivery: DoorayNotification
+    ) -> DoorayNotification? {
+        guard entry.channelId == room,
+              abs(entry.sentAt.timeIntervalSince(delivery.deliveredDate)) <= matchWindow else { return nil }
+        let body = entry.displayText
+        var message = NotificationClassifier.makeNotification(
+            recId: 0, title: delivery.title, subtitle: nil, body: body, deliveredDate: entry.sentAt, isTest: false,
+            channelId: room, rule: MentionRule(), explicitSender: entry.senderName, inferSenderFromBody: false,
+            channelLogId: entry.channelLogId, channelSeq: entry.seq, originalBody: entry.rawText
+        )
+        // The delivery is already classified. Only its room is new.
+        message.priority = delivery.priority
+        message.tenantHost = delivery.tenantHost
+        message.tenantDiscriminator = delivery.tenantDiscriminator
+        message.isCaptionedPhoto = entry.isImageFile && body == entry.text
+        return delivery.matchesDelivery(of: message, within: matchWindow) ? message : nil
     }
 
     private func fetch(

@@ -519,7 +519,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 item, batch: notifications, rule: settings.mentionRule, isVIP: isVIP,
                 replaying: origin == .replay, effects: &effects
             )
-            logger?.log("board", "accepted", fields: item.logFields.merging(["coalesced": .bool(wasCoalesced)], uniquingKeysWith: { _, value in value }))
+            logger?.log("board", "accepted", fields: item.acceptedLogFields.merging(["coalesced": .bool(wasCoalesced)], uniquingKeysWith: { _, value in value }))
             acceptedCount += 1
             if origin == .replay { replayCandidates.append(item) }
             lastTargetCardId = cardId
@@ -719,7 +719,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 replayCandidates.append(item)
                 if keepReplayBatch { replayBannerIDs.insert(banner.id) }
             }
-            logger?.log("toast", "accepted", fields: item.logFields)
+            logger?.log("toast", "accepted", fields: item.acceptedLogFields)
             presentationEffects.append(.showBanner(banner))
         }
 

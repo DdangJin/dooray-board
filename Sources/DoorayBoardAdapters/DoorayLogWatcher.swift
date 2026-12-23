@@ -154,6 +154,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private var channelIdToTitles: [String: Set<String>] = [:]
     private var titleLastSeenAt: [String: Date] = [:]
     private var serverRoomTitles: Set<String> = []
+    // The rooms behind each ambiguous title. Saved titles name none until their rooms are seen again.
+    private var sharedTitleRooms: [String: Set<String>] = [:]
     private var lastReadAtByChannel: [String: Date] = [:]
     private var lastAllReadAt: Date?
     private var allReadGeneration: UInt64 = 0
@@ -343,6 +345,22 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         mapLock.withLock { hasCurrentTenantLocked && titleMappingLocked(for: title) == .ambiguous }
     }
 
+    /// Every room the title may refer to. A shared title names more than one.
+    public func candidateChannelIds(forTitle title: String, tenantHost: String?) -> Set<String> {
+        mapLock.withLock {
+            guard hasCurrentTenantLocked, tenantHost == nil || tenantHost == appliedHost else { return [] }
+            var rooms: Set<String> = []
+            for key in mappingKeysLocked(for: title) {
+                switch titleMappings[key] {
+                case .unique(let channelId): rooms.insert(channelId)
+                case .ambiguous: rooms.formUnion(sharedTitleRooms[key] ?? [])
+                case nil: break
+                }
+            }
+            return rooms
+        }
+    }
+
     private func indexTitleKeyLocked(_ title: String) {
         let norm = ChannelTitleMatcher.comparisonKey(title)
         guard !norm.isEmpty else { return }
@@ -384,45 +402,43 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     private func titleMappingLocked(for title: String) -> TitleMapping? {
+        combinedMappingLocked(for: mappingKeysLocked(for: title))
+    }
+
+    /// The stored titles a notification title may stand for.
+    private func mappingKeysLocked(for title: String) -> [String] {
         let normTitle = ChannelTitleMatcher.comparisonKey(title)
-        guard !normTitle.isEmpty else { return nil }
+        guard !normTitle.isEmpty else { return [] }
         let info = ChannelTitleMatcher.stripTenantInfo(from: normTitle)
-        let exact: TitleMapping?
+        let exact: [String]
         if info.hadPrefix, let exactKeys = normalizedTitleKeys[normTitle] {
-            exact = combinedMappingLocked(for: exactKeys)
+            exact = Array(exactKeys)
         } else {
-            exact = strippedTitleKeys[info.stripped].flatMap { candidates in
-                combinedMappingLocked(for: candidates.lazy.filter {
-                    !info.hadPrefix || !ChannelTitleMatcher.stripTenantInfo(
-                        from: ChannelTitleMatcher.comparisonKey($0)
-                    ).hadPrefix
-                })
-            }
+            exact = strippedTitleKeys[info.stripped]?.filter {
+                !info.hadPrefix || !ChannelTitleMatcher.stripTenantInfo(
+                    from: ChannelTitleMatcher.comparisonKey($0)
+                ).hadPrefix
+            } ?? []
         }
 
-        if let exact {
+        if exact.contains(where: { titleMappings[$0] != nil }) {
             // A literal title at the OS boundary may also be the prefix of a different room.
-            guard exact != .ambiguous, ChannelTitleMatcher.isOSTruncatedTitle(title) else { return exact }
+            guard ChannelTitleMatcher.isOSTruncatedTitle(title) else { return exact }
             let visibleLength = info.stripped.utf16.count
-            let longer = combinedMappingLocked(for: longTitleKeys.lazy.filter {
+            return exact + longTitleKeys.filter {
                 guard ChannelTitleMatcher.titlesMatch(title, $0) else { return false }
                 let candidate = ChannelTitleMatcher.comparisonKey($0)
                 return ChannelTitleMatcher.stripTenantInfo(from: candidate).stripped.utf16.count > visibleLength
-            })
-            return longer != nil && longer != exact ? .ambiguous : exact
+            }
         }
         let length = title.utf16.count
         if length > 120 {
-            return combinedMappingLocked(for: titleMappings.keys.lazy.filter {
-                ChannelTitleMatcher.titlesMatch(title, $0)
-            })
+            return titleMappings.keys.filter { ChannelTitleMatcher.titlesMatch(title, $0) }
         }
         if length >= 80 {
-            return combinedMappingLocked(for: longTitleKeys.lazy.filter {
-                ChannelTitleMatcher.titlesMatch(title, $0)
-            })
+            return longTitleKeys.filter { ChannelTitleMatcher.titlesMatch(title, $0) }
         }
-        return nil
+        return []
     }
 
     public func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date, tenantHost: String? = nil) -> Bool {
@@ -551,6 +567,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                     channelIdToTitles.removeValue(forKey: chId)
                 }
             }
+            sharedTitleRooms.removeValue(forKey: key)
             titleLastSeenAt.removeValue(forKey: key)
             unindexTitleKeyLocked(key)
         }
@@ -568,10 +585,13 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             indexTitleKeyLocked(title)
         } else if let oldId = previous?.channelId, oldId != channelId {
             titleMappings[title] = .ambiguous
+            sharedTitleRooms[title] = [oldId, channelId]
             channelIdToTitles[oldId]?.remove(title)
             if channelIdToTitles[oldId]?.isEmpty == true {
                 channelIdToTitles.removeValue(forKey: oldId)
             }
+        } else if previous == .ambiguous {
+            sharedTitleRooms[title, default: []].insert(channelId)
         }
         titleLastSeenAt[title] = max(titleLastSeenAt[title] ?? now, now)
         if persist && titleMappings[title] != previous {
@@ -794,6 +814,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             channelIdToTitles.removeAll()
             titleLastSeenAt.removeAll()
             serverRoomTitles.removeAll()
+            sharedTitleRooms.removeAll()
             lastReadAtByChannel.removeAll()
             lastAllReadAt = nil
             currentActiveChannelId = nil

@@ -14,6 +14,7 @@ public final class AppSessionCoordinator {
     public let focusWatcher: any FocusModeWatcherPort
     public let attachmentEnricher: any AttachmentEnricherPort
     public let threadReplyWatcher: (any ThreadReplyWatcherPort)?
+    private let roomResolver: (any RoomResolverPort)?
     public let summarizer: (any MessageSummarizerPort)?
     public let loginItemManager: (any LoginItemPort)?
     public let updater: (any AppUpdaterPort)?
@@ -56,6 +57,7 @@ public final class AppSessionCoordinator {
         focusWatcher: any FocusModeWatcherPort,
         attachmentEnricher: any AttachmentEnricherPort,
         threadReplyWatcher: (any ThreadReplyWatcherPort)? = nil,
+        roomResolver: (any RoomResolverPort)? = nil,
         summarizer: (any MessageSummarizerPort)? = nil,
         loginItemManager: (any LoginItemPort)? = nil,
         updater: (any AppUpdaterPort)? = nil,
@@ -73,6 +75,7 @@ public final class AppSessionCoordinator {
         self.focusWatcher = focusWatcher
         self.attachmentEnricher = attachmentEnricher
         self.threadReplyWatcher = threadReplyWatcher
+        self.roomResolver = roomResolver
         self.summarizer = summarizer
         self.loginItemManager = loginItemManager
         self.updater = updater
@@ -269,6 +272,12 @@ public final class AppSessionCoordinator {
                 self.applyNotificationEffects { self.engine.correlateReply(reply, with: id) }
             }
         }
+        roomResolver?.onResolved = { [weak self] message, id in
+            Self.dispatchToMain { [weak self] in
+                guard let self else { return }
+                self.applyNotificationEffects { self.engine.correlateReply(message, with: id) }
+            }
+        }
         threadReplyWatcher?.onThreadsConfirmed = { [weak self] threads, tenantHost in
             Self.dispatchToMain { [weak self] in
                 guard let self else { return }
@@ -441,6 +450,12 @@ public final class AppSessionCoordinator {
             onStatusIconNeedsUpdate?()
         case .notifications(let items):
             applyNotificationEffects { engine.showBatch(items, bypassFilter: false) }
+            if let roomResolver {
+                for item in items where !item.hasUnverifiedHistoricalOrigin && item.channelId == nil && item.thread == nil
+                    && doorayLogWatcher.isTitleMappingAmbiguous(item.title) {
+                    roomResolver.resolve(item)
+                }
+            }
             if let threadReplyWatcher {
                 let recent = engine.snapshot.recentNotifications
                 for var item in items where !item.hasUnverifiedHistoricalOrigin {

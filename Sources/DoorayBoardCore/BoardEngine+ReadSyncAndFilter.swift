@@ -83,8 +83,8 @@ extension BoardEngine {
 
     // A receipt can precede the server metadata on an OS delivery. Retire only
     // the newly resolved copy, not messages the user has already chosen to replay.
-    func retireResolvedThreadReadsLocked(_ ids: Set<UUID>) -> [BoardEffect] {
-        markReadLocked(reason: "threadRead", retryRecoveries: false) { ids.contains($0.receipt.id) }
+    func retireResolvedReadsLocked(_ ids: Set<UUID>, reason: LogValue) -> [BoardEffect] {
+        markReadLocked(reason: reason, retryRecoveries: false) { ids.contains($0.receipt.id) }
     }
 
     @discardableResult
