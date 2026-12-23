@@ -121,7 +121,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private let scheduler: any SchedulerPort
     private let logger: (any LoggerPort)?
     private let candidates: @Sendable (_ title: String, _ tenantHost: String?) -> Set<String>
-    private let apply: @Sendable ([ServerRoom], String?) -> Void
+    private let apply: @Sendable (_ rooms: [ServerRoom], _ isCompleteList: Bool, _ tenantHost: String?) -> Void
     private let queue = DispatchQueue(label: "io.github.ddangjin.dooray-board.room-read-sync", qos: .utility)
     private let handlerLock = NSLock()
     private var _onResolved: (@Sendable (DoorayNotification, UUID) -> Void)?
@@ -146,7 +146,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         scheduler: (any SchedulerPort)? = nil,
         logger: (any LoggerPort)? = nil,
         candidates: @escaping @Sendable (_ title: String, _ tenantHost: String?) -> Set<String> = { _, _ in [] },
-        apply: @escaping @Sendable ([ServerRoom], String?) -> Void
+        apply: @escaping @Sendable (_ rooms: [ServerRoom], _ isCompleteList: Bool, _ tenantHost: String?) -> Void
     ) {
         self.fetcher = fetcher
         self.clock = clock
@@ -262,7 +262,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 "roomCount": .number(rooms.count), "untitledRooms": .number(untitledRooms),
                 "unnamedDirect": .number(unnamedDirect),
             ])
-            sync.apply(served, sync.tenantHost)
+            sync.apply(served, true, sync.tenantHost)
             sync.lookUpNextRead()
             sync.identifyNext()
         }
@@ -310,7 +310,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 "channelId": .id(room.receipt.channelId), "readSeq": .number(room.receipt.through),
                 "hasCutoff": .bool(room.receipt.unsequencedThrough != nil), "hasTitle": .bool(room.hasTitle),
             ])
-            apply([room], tenantHost)
+            apply([room], false, tenantHost)
             for index in unidentified.indices where unidentified[index].rooms.contains(room.receipt.channelId) {
                 unidentified[index].isDue = true
             }

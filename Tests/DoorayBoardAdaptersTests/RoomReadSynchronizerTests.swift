@@ -54,6 +54,7 @@ struct RoomReadSynchronizerTests {
         let scheduler: FakeScheduler
         let fetcher = StubFetcher()
         let applied = LockedArray<ServerRoom>()
+        let completeLists = LockedArray<Bool>()
         let identified = LockedArray<DoorayNotification>()
         let identifiedDeliveries = LockedArray<UUID>()
         let order = LockedArray<String>()
@@ -62,12 +63,13 @@ struct RoomReadSynchronizerTests {
 
         init(sharedTitles: [String: Set<String>] = [:]) {
             scheduler = FakeScheduler(clock: clock)
-            let (applied, identified, identifiedDeliveries, order) = (applied, identified, identifiedDeliveries, order)
+            let (applied, completeLists, identified, identifiedDeliveries, order) = (applied, completeLists, identified, identifiedDeliveries, order)
             sync = RoomReadSynchronizer(fetcher: fetcher, clock: clock, scheduler: scheduler, logger: logger, candidates: { title, host in
                 host == RoomReadSynchronizerTests.host ? sharedTitles[title] ?? [] : []
-            }) { rooms, host in
+            }) { rooms, isCompleteList, host in
                 #expect(host == RoomReadSynchronizerTests.host)
                 applied.append(contentsOf: rooms)
+                completeLists.append(isCompleteList)
                 order.append(contentsOf: rooms.map { "read \($0.receipt.channelId)" })
             }
             sync.onResolved = { message, delivery in
@@ -247,6 +249,7 @@ struct RoomReadSynchronizerTests {
         let now = h.clock.now()
         h.send(.connected)
 
+        #expect(h.completeLists.elements == [true])
         #expect(h.applied.elements.map(\.title) == ["배포 알림", "홍길동", "공지"])
         #expect(h.applied.elements.map(\.receipt) == [
             RoomReadReceipt(channelId: "101", through: 9, unsequencedThrough: now),
@@ -274,6 +277,8 @@ struct RoomReadSynchronizerTests {
         #expect(h.applied.elements.map(\.receipt) == [
             RoomReadReceipt(channelId: "101", through: 5, unsequencedThrough: unreadAt.addingTimeInterval(-1)),
         ])
+        // One room's update says nothing about the rest of the list.
+        #expect(h.completeLists.elements == [true, false])
 
         // Without the last read entry, the page cannot show where the unread messages begin.
         h.applied.removeAll()
@@ -360,6 +365,18 @@ struct RoomReadSynchronizerTests {
             watcher.recordServerRooms([room("203", "홍길동")], tenantHost: Self.host)
             watcher.syncForTesting()
             #expect(watcher.candidateChannelIds(forTitle: "홍길동", tenantHost: Self.host) == ["201", "202", "203"])
+            // Only a complete list shows that a room is gone. A room that was left must stop being a candidate,
+            // or its unreadable log would keep every delivery under the title unidentified.
+            watcher.recordServerRooms([room("201", "홍길동")], tenantHost: Self.host)
+            watcher.syncForTesting()
+            #expect(watcher.candidateChannelIds(forTitle: "홍길동", tenantHost: Self.host) == ["201", "202", "203"])
+            watcher.recordServerRooms(
+                many + [room("101", "배포 알림"), room("201", "홍길동"), room("203", "홍길동")],
+                tenantHost: Self.host, isCompleteList: true
+            )
+            watcher.syncForTesting()
+            #expect(watcher.candidateChannelIds(forTitle: "홍길동", tenantHost: Self.host) == ["201", "203"])
+            #expect(watcher.isTitleMappingAmbiguous("홍길동"))
             #expect(events.elements.first == .roomsRead(rooms.map(\.receipt), tenantHost: Self.host))
             func isRead(_ offset: TimeInterval) -> Bool {
                 watcher.isAlreadyRead(channelId: nil, title: "배포 알림",

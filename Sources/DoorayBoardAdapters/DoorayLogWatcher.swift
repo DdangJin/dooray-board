@@ -474,7 +474,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     }
 
     /// Adopts titles and read positions confirmed by the server, so read sync works without the Messenger log.
-    public func recordServerRooms(_ rooms: [ServerRoom], tenantHost: String?) {
+    public func recordServerRooms(_ rooms: [ServerRoom], tenantHost: String?, isCompleteList: Bool = false) {
         watchQueue.async { [weak self] in
             guard let self else { return }
             // Adopt a changed tenant or account first. Doing so later would discard these rooms.
@@ -489,6 +489,16 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 self.mapLock.withLock { _ = self.serverRoomTitles.insert(title) }
             }
             self.mapLock.withLock {
+                if isCompleteList {
+                    // A room missing from the complete list was left or renamed, and its log can no longer be read.
+                    var listed: [String: Set<String>] = [:]
+                    for room in rooms {
+                        guard let title = room.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+                              self.titleMappings[title] == .ambiguous else { continue }
+                        listed[title, default: []].insert(room.receipt.channelId)
+                    }
+                    self.sharedTitleRooms = listed
+                }
                 self.pruneMappingsLocked()
                 for receipt in rooms.lazy.map(\.receipt) {
                     // The lookup adds a grace period meant for log timestamps. A server cutoff is exact.

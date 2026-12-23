@@ -118,8 +118,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             candidates: { [weak doorayLogWatcher] title, tenantHost in
                 doorayLogWatcher?.candidateChannelIds(forTitle: title, tenantHost: tenantHost) ?? []
             }
-        ) { [weak doorayLogWatcher] rooms, tenantHost in
-            doorayLogWatcher?.recordServerRooms(rooms, tenantHost: tenantHost)
+        ) { [weak doorayLogWatcher] rooms, isCompleteList, tenantHost in
+            doorayLogWatcher?.recordServerRooms(rooms, tenantHost: tenantHost, isCompleteList: isCompleteList)
         }
         threadReplyWatcher.onRoomSyncSignal = { signal, tenantHost in
             roomReadSynchronizer.handle(signal, tenantHost: tenantHost)
