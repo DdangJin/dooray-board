@@ -50,8 +50,9 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     }
 
     let appLogPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.appLogFileRelativePath)
-    let latest = ConsoleLogger.latestEvents(at: appLogPath, runningPIDs: running.map(\.processIdentifier),
-                                            launchedAt: running.compactMap { $0.launchDate ?? processStartDate($0.processIdentifier) }.min())
+    let run = ConsoleLogger.currentRun(at: appLogPath, runningPIDs: running.map(\.processIdentifier),
+                                       launchedAt: running.compactMap { $0.launchDate ?? processStartDate($0.processIdentifier) }.min())
+    let latest = run.latestEvents
     let lastWatcherLine = latest["watcher"] ?? "(no watcher status logged yet)"
     let lastThreadWatcherLine = latest["thread-watcher"] ?? "(no thread-watcher activity logged yet)"
     let lastThreadSocketLine = latest["thread-socket"] ?? "(no thread socket status logged yet)"
@@ -64,6 +65,13 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
         isRunning: !running.isEmpty, messengerLogExists: messengerLogExists,
         latestSocketEvent: latest["thread-socket"], latestDirectoryEvent: latest["read-sync"]
     )
+    let roomDirectory = RoomDirectoryCounts(latestDirectoryEvent: latest["read-sync"])
+    // Banner-only mode records the same deliveries under its own category.
+    let roomless = run.fieldCounts(
+        category: settings.displayMode == .dedicatedBoard ? "board" : "toast", event: "accepted", field: "room"
+    )
+    let unknownTitleCount = roomless["unknownTitle", default: 0]
+    let sharedTitleCount = roomless["sharedTitle", default: 0]
 
     let userNotedPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.userNotedDBRelativePath)
     let userNotedProbe = ReadOnlySQLiteProbe.canOpenReadOnly(at: userNotedPath)
@@ -144,6 +152,10 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
             "usernotedReadOnly": userNotedStatus,
             "readSync": readSync.rawValue,
             "messengerLog": messengerLogExists ? "present" : "missing",
+            "roomDirectory": roomDirectory.map {
+                ["rooms": $0.rooms, "untitledRooms": $0.untitledRooms, "unnamedDirect": $0.unnamedDirect] as Any
+            } ?? NSNull(),
+            "deliveriesWithoutRoom": ["unknownTitle": unknownTitleCount, "sharedTitle": sharedTitleCount],
             "lastWatcherStatus": lastWatcherLine,
             "lastThreadWatcherStatus": lastThreadWatcherLine,
             "lastThreadSocketStatus": lastThreadSocketLine,
@@ -191,6 +203,10 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     print("usernotedReadOnly: \(userNotedStatus)")
     print("readSync: \(readSync.rawValue) (messengerLog=\(messengerLogExists ? "present" : "missing"))"
         + (readSync == .stopped ? " · 읽은 대화방의 카드가 자동으로 정리되지 않습니다" : ""))
+    print("roomDirectory: " + (roomDirectory.map {
+        "rooms=\($0.rooms) untitledRooms=\($0.untitledRooms) unnamedDirect=\($0.unnamedDirect)"
+    } ?? "(no room list logged yet)"))
+    print("deliveriesWithoutRoom: unknownTitle=\(unknownTitleCount) sharedTitle=\(sharedTitleCount)")
     print("lastWatcherStatus: \(lastWatcherLine)")
     print("lastThreadWatcherStatus: \(lastThreadWatcherLine)")
     print("lastThreadSocketStatus: \(lastThreadSocketLine)")

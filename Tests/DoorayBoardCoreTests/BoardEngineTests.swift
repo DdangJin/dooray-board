@@ -152,6 +152,17 @@ struct BoardEngineTests {
         } == ["identified", "room=sharedTitle", "room=unknownTitle"])
     }
 
+    @Test("Status reads the room counts from the latest room list record")
+    func roomDirectoryCounts() {
+        let loaded = "[2026-01-01T12:00:00.000+09:00] [read-sync] level=info event=directoryLoaded roomCount=668 unnamedDirect=3 untitledRooms=25"
+        let counts = RoomDirectoryCounts(latestDirectoryEvent: loaded)
+        #expect(counts?.rooms == 668)
+        #expect(counts?.untitledRooms == 25)
+        #expect(counts?.unnamedDirect == 3)
+        #expect(RoomDirectoryCounts(latestDirectoryEvent: "[2026-01-01T12:00:00.000+09:00] [read-sync] level=warning event=directoryFailed") == nil)
+        #expect(RoomDirectoryCounts(latestDirectoryEvent: nil) == nil)
+    }
+
     @Test("Read-sync status names the source that is actually working", arguments: [
         (false, true, "event=pong", nil, ReadSyncSource.notRunning),
         (true, false, "event=pong count=3", nil, .server),

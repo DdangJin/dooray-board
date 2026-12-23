@@ -321,6 +321,8 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 | `lastThreadWatcherStatus` | 글타래 조회·읽음·중복·알림 판정. `filtered reason=notFollowing`은 팔로우하지 않고 직접 멘션도 받지 않은 경우 |
 | `readSync` | 읽은 대화방의 카드를 정리하는 데 쓰는 경로. `server`(서버), `messengerLog`(메신저 로그), `serverAndMessengerLog`(둘 다). `stopped`이면 자동으로 정리되지 않음 |
 | `messengerLog` | 메신저 로그 파일 유무. Dooray Messenger 4.1.1부터는 `missing`이 정상 |
+| `roomDirectory` | 서버 대화방 목록의 방 수(`rooms`), 제목 없는 단체 대화방 수(`untitledRooms`), 상대 이름을 얻지 못한 1:1 대화방 수(`unnamedDirect`) |
+| `deliveriesWithoutRoom` | 이번 실행에서 방을 정하지 못하고 받은 알림 수. 목록에 없는 제목(`unknownTitle`)과 여러 방이 함께 쓰는 제목(`sharedTitle`) |
 | `lastWatcherStatus` / `lastDoorayLogStatus` | macOS 알림 감시 상태 / 메신저 로그에서 관찰한 최근 동작 |
 
 **한 답글 추적:** `threadId`와 `seq`가 같은 줄을 비교합니다. `detected`는 보드에 전달, `matchedOS`는 macOS 알림과 일치, `accepted`는 보드 또는 배너에서 수락했다는 뜻입니다.

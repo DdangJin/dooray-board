@@ -635,6 +635,28 @@ struct DeepLinkAndFocusTests {
         #expect(event.publicMessage == "[thread-watcher] level=warning event=filtered reason=notFollowing seq=21")
     }
 
+    @Test("Status counts this run's deliveries without a room by the reason recorded")
+    func roomlessDeliveryCounts() throws {
+        try withTempDirectory { dir in
+            let file = dir.appendingPathComponent("history.log")
+            let logger = ConsoleLogger(filePath: file.path)
+            logger.log("board", "accepted", fields: ["room": "unknownTitle", "source": "os"])
+            logger.log("app", "started")
+            logger.log("board", "accepted", fields: ["room": "unknownTitle", "source": "os", "coalesced": .bool(false)])
+            logger.log("board", "accepted", fields: ["channelId": .id("101"), "source": "os"])
+            logger.log("board", "accepted", fields: ["room": "sharedTitle", "source": "os"])
+            logger.log("board", "accepted", fields: ["room": "unknownTitle", "source": "os"])
+            logger.log("toast", "accepted", fields: ["room": "unknownTitle", "source": "os"])
+            logger.log("board", "filtered", fields: ["room": "unknownTitle", "source": "os"])
+            logger.flush()
+            let run = ConsoleLogger.currentRun(at: file.path)
+            #expect(run.fieldCounts(category: "board", event: "accepted", field: "room") == ["unknownTitle": 2, "sharedTitle": 1])
+            #expect(run.fieldCounts(category: "toast", event: "accepted", field: "room") == ["unknownTitle": 1])
+            #expect(ConsoleLogger.currentRun(at: file.path, runningPIDs: [])
+                .fieldCounts(category: "board", event: "accepted", field: "room").isEmpty)
+        }
+    }
+
     @Test("Status separates server heartbeats from replies, ignores legacy lines, and does not cross launches")
     func latestLogEvents() throws {
         try withTempDirectory { dir in

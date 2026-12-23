@@ -170,16 +170,53 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
         try append(event, at: Date(), to: file)
     }
 
-    /// Only return structured records. A running-process lookup requires its launch time as well as its PID.
+    /// The structured records of one run, newest first.
+    public struct RunRecords: Sendable {
+        fileprivate let records: [(category: Substring, event: Substring, line: Substring)]
+
+        /// The newest record of each category that reports a status.
+        public var latestEvents: [String: String] {
+            var result: [String: String] = [:]
+            for record in records {
+                let category = String(record.category)
+                guard result[category] == nil else { continue }
+                switch category {
+                case "watcher" where record.event == "status", "thread-watcher", "thread-socket", "thread-socket-rx", "dooray-log",
+                     "read-sync" where record.event.hasPrefix("directory"):
+                    result[category] = String(record.line)
+                default: break
+                }
+            }
+            return result
+        }
+
+        /// Counts the records of one event by the value of one field.
+        public func fieldCounts(category: String, event: String, field: String) -> [String: Int] {
+            let prefix = field + "="
+            var counts: [String: Int] = [:]
+            for record in records where record.category == category && record.event == event {
+                guard let token = record.line.split(separator: " ").first(where: { $0.hasPrefix(prefix) }) else { continue }
+                counts[String(token.dropFirst(prefix.count)), default: 0] += 1
+            }
+            return counts
+        }
+    }
+
     public static func latestEvents(at path: String, runningPIDs: [Int32]? = nil, launchedAt: Date? = nil) -> [String: String] {
-        if let runningPIDs, runningPIDs.isEmpty || launchedAt == nil { return [:] }
-        guard let file = handle(path, writing: false), let end = try? file.seekToEnd() else { return [:] }
+        currentRun(at: path, runningPIDs: runningPIDs, launchedAt: launchedAt).latestEvents
+    }
+
+    /// Only returns structured records. A running-process lookup requires its launch time as well as its PID.
+    public static func currentRun(at path: String, runningPIDs: [Int32]? = nil, launchedAt: Date? = nil) -> RunRecords {
+        let none = RunRecords(records: [])
+        if let runningPIDs, runningPIDs.isEmpty || launchedAt == nil { return none }
+        guard let file = handle(path, writing: false), let end = try? file.seekToEnd() else { return none }
         // Frequent diagnostics can push a status record far from the end.
         let limit: UInt64 = 512 * 1024
         if end > limit { try? file.seek(toOffset: end - limit) }
         else { try? file.seek(toOffset: 0) }
         guard let data = try? file.read(upToCount: Int(limit)),
-              let newline = data.lastIndex(of: 0x0a) else { return [:] }
+              let newline = data.lastIndex(of: 0x0a) else { return none }
         let isAtOrAfterLaunch: ((Substring) -> Bool)? = launchedAt.map { launch in
             // Compare in whole milliseconds: the parsed Date can be a fraction below the encoded millisecond.
             let cutoffMillis = floor(launch.timeIntervalSinceReferenceDate * 1_000)
@@ -192,29 +229,21 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
             }
         }
         let record = #/^\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{12}(?:Z|[+-][0-9]{2}:[0-9]{2})\] \[([a-z-]+)\] level=(?:debug|info|warning|error) event=([a-zA-Z0-9_-]+)(?: [A-Za-z0-9_-]+=[a-zA-Z0-9_.-]+)*$/#
-        var result: [String: String] = [:]
+        var records: [(category: Substring, event: Substring, line: Substring)] = []
         for line in String(decoding: data[..<newline], as: UTF8.self).split(separator: "\n").reversed() {
             guard let match = line.wholeMatch(of: record) else { continue }
-            let category = String(match.1)
-            if category == "app", match.2 == "started" {
+            if match.1 == "app", match.2 == "started" {
                 if let runningPIDs {
                     let fields = line.split(separator: " ")
                     guard runningPIDs.contains(where: { fields.contains("pid=\($0)") }),
-                          isAtOrAfterLaunch?(line) == true else { return [:] }
+                          isAtOrAfterLaunch?(line) == true else { return none }
                 }
-                return result
+                return RunRecords(records: records)
             }
-            guard result[category] == nil else { continue }
-            switch category {
-            case "watcher" where match.2 == "status", "thread-watcher", "thread-socket", "thread-socket-rx", "dooray-log",
-                 "read-sync" where match.2.hasPrefix("directory"):
-                result[category] = String(line)
-            default: break
-            }
-            if result.count == 6, runningPIDs == nil { break }
+            records.append((match.1, match.2, line))
         }
         // Rotation can remove the launch marker. Only keep records newer than the running app.
-        guard runningPIDs != nil else { return result }
-        return result.filter { _, line in isAtOrAfterLaunch?(line[...]) == true }
+        guard runningPIDs != nil else { return RunRecords(records: records) }
+        return RunRecords(records: records.filter { isAtOrAfterLaunch?($0.line) == true })
     }
 }

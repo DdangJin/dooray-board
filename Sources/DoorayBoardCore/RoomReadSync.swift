@@ -14,6 +14,32 @@ public struct RoomReadReceipt: Equatable, Sendable {
     }
 }
 
+/// The size of the server's room list, and how many of its rooms no notification title can name.
+public struct RoomDirectoryCounts: Equatable, Sendable {
+    public let rooms: Int
+    public let untitledRooms: Int
+    public let unnamedDirect: Int
+
+    /// Reads the counts from a `directoryLoaded` log record. No other record carries them.
+    public init?(latestDirectoryEvent line: String?) {
+        guard let line else { return nil }
+        var isLoaded = false
+        var counts: [Substring: Int] = [:]
+        for token in line.split(separator: " ") {
+            if token == "event=directoryLoaded" {
+                isLoaded = true
+            } else if let equals = token.firstIndex(of: "="), let count = Int(token[token.index(after: equals)...]) {
+                counts[token[..<equals]] = count
+            }
+        }
+        guard isLoaded, let rooms = counts["roomCount"], let untitledRooms = counts["untitledRooms"],
+              let unnamedDirect = counts["unnamedDirect"] else { return nil }
+        self.rooms = rooms
+        self.untitledRooms = untitledRooms
+        self.unnamedDirect = unnamedDirect
+    }
+}
+
 /// Which source can currently retire cards for rooms read in Messenger.
 public enum ReadSyncSource: String, Sendable {
     case notRunning, server, messengerLog, serverAndMessengerLog, stopped
