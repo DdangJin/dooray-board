@@ -474,6 +474,8 @@ public final class AppSessionCoordinator {
                 channelId: channelId, knownTitles: knownTitles,
                 before: observedAt.addingTimeInterval(AppConstants.readSuppressionWindowSeconds), tenantHost: tenantHost
             ))
+        case .roomsRead(let receipts, let tenantHost):
+            applyEffects(engine.markRoomsRead(receipts, tenantHost: tenantHost))
         case .allRead:
             threadReplyWatcher?.recordAllRead(before: clock.now(), tenantHost: nil)
             applyEffects(engine.markAllRead(includeTest: false))

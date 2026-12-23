@@ -174,7 +174,8 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
     public static func latestEvents(at path: String, runningPIDs: [Int32]? = nil, launchedAt: Date? = nil) -> [String: String] {
         if let runningPIDs, runningPIDs.isEmpty || launchedAt == nil { return [:] }
         guard let file = handle(path, writing: false), let end = try? file.seekToEnd() else { return [:] }
-        let limit: UInt64 = 64 * 1024
+        // Frequent diagnostics can push a status record far from the end.
+        let limit: UInt64 = 512 * 1024
         if end > limit { try? file.seek(toOffset: end - limit) }
         else { try? file.seek(toOffset: 0) }
         guard let data = try? file.read(upToCount: Int(limit)),
@@ -205,11 +206,12 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
             }
             guard result[category] == nil else { continue }
             switch category {
-            case "watcher" where match.2 == "status", "thread-watcher", "thread-socket", "thread-socket-rx", "dooray-log":
+            case "watcher" where match.2 == "status", "thread-watcher", "thread-socket", "thread-socket-rx", "dooray-log",
+                 "read-sync" where match.2.hasPrefix("directory"):
                 result[category] = String(line)
             default: break
             }
-            if result.count == 5, runningPIDs == nil { break }
+            if result.count == 6, runningPIDs == nil { break }
         }
         // Rotation can remove the launch marker. Only keep records newer than the running app.
         guard runningPIDs != nil else { return result }

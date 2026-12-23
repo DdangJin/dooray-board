@@ -99,6 +99,7 @@ public struct ChannelTransitionRecord: Equatable, Sendable {
 public enum ReadSyncEvent: Equatable, Sendable {
     case channelMappingDiscovered(title: String, channelId: String, tenantHost: String? = nil)
     case channelRead(channelId: String, knownTitles: Set<String>, observedAt: Date, tenantHost: String? = nil)
+    case roomsRead([RoomReadReceipt], tenantHost: String?)
     case allRead
     case allReadBefore(Date, tenantHost: String? = nil)
     case channelTransition(ChannelTransitionRecord)

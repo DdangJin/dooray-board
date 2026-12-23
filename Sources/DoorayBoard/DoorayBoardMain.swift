@@ -5,6 +5,14 @@ import DoorayBoardCore
 import DoorayBoardUI
 import Foundation
 
+/// `NSRunningApplication.launchDate` is nil for a process that launchd started, such as the login agent.
+private func processStartDate(_ pid: pid_t) -> Date? {
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+    guard pid > 0, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+    return Date(timeIntervalSince1970: TimeInterval(info.pbi_start_tvsec) + TimeInterval(info.pbi_start_tvusec) / 1_000_000)
+}
+
 @MainActor
 private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: Bool) {
     let clock = SystemClock()
@@ -43,12 +51,19 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
 
     let appLogPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.appLogFileRelativePath)
     let latest = ConsoleLogger.latestEvents(at: appLogPath, runningPIDs: running.map(\.processIdentifier),
-                                            launchedAt: running.compactMap(\.launchDate).min())
+                                            launchedAt: running.compactMap { $0.launchDate ?? processStartDate($0.processIdentifier) }.min())
     let lastWatcherLine = latest["watcher"] ?? "(no watcher status logged yet)"
     let lastThreadWatcherLine = latest["thread-watcher"] ?? "(no thread-watcher activity logged yet)"
     let lastThreadSocketLine = latest["thread-socket"] ?? "(no thread socket status logged yet)"
     let lastThreadSocketReceive = latest["thread-socket-rx"] ?? "(no socket event logged yet)"
     let lastDoorayLogLine = latest["dooray-log"] ?? "(no dooray-log activity logged yet)"
+
+    let messengerLogPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.doorayLogFileRelativePath)
+    let messengerLogExists = FileManager.default.fileExists(atPath: messengerLogPath)
+    let readSync = ReadSyncSource.resolve(
+        isRunning: !running.isEmpty, messengerLogExists: messengerLogExists,
+        latestSocketEvent: latest["thread-socket"], latestDirectoryEvent: latest["read-sync"]
+    )
 
     let userNotedPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.userNotedDBRelativePath)
     let userNotedProbe = ReadOnlySQLiteProbe.canOpenReadOnly(at: userNotedPath)
@@ -127,6 +142,8 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
             "launchAtLogin": loginManager.status.rawValue,
             "legacyLaunchAgent": loginManager.legacyLaunchAgentPath != nil,
             "usernotedReadOnly": userNotedStatus,
+            "readSync": readSync.rawValue,
+            "messengerLog": messengerLogExists ? "present" : "missing",
             "lastWatcherStatus": lastWatcherLine,
             "lastThreadWatcherStatus": lastThreadWatcherLine,
             "lastThreadSocketStatus": lastThreadSocketLine,
@@ -172,6 +189,8 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     print("sessionCookie: \(hasSessionCookie ? "present" : "missing")")
     print("launchAtLogin: \(loginManager.status.rawValue) (legacyLaunchAgent=\(loginManager.legacyLaunchAgentPath != nil))")
     print("usernotedReadOnly: \(userNotedStatus)")
+    print("readSync: \(readSync.rawValue) (messengerLog=\(messengerLogExists ? "present" : "missing"))"
+        + (readSync == .stopped ? " · 읽은 대화방의 카드가 자동으로 정리되지 않습니다" : ""))
     print("lastWatcherStatus: \(lastWatcherLine)")
     print("lastThreadWatcherStatus: \(lastThreadWatcherLine)")
     print("lastThreadSocketStatus: \(lastThreadSocketLine)")

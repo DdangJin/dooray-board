@@ -57,6 +57,30 @@ extension BoardEngine {
         }
     }
 
+    @discardableResult
+    public func markRoomsRead(_ receipts: [RoomReadReceipt], tenantHost: String?) -> [BoardEffect] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let receiptsByRoom = Dictionary(receipts.map { ($0.channelId, $0) }, uniquingKeysWith: { $1 })
+        let settings = settingsStore.load()
+        var roomsByTitle: [String: String?] = [:]
+        // An inferred ID can be stale. Only the current, unambiguous title mapping identifies those rooms.
+        func room(of item: NotificationReadMetadata) -> String? {
+            if let id = item.channelId, !item.channelIdInferredFromTitle { return id }
+            if let known = roomsByTitle[item.title] { return known }
+            let id = lookupChannelIdForTitleLocked(item.title, settings: settings)
+            roomsByTitle[item.title] = .some(id)
+            return id
+        }
+        return markReadLocked(reason: "roomRead") { item in
+            guard !item.isTest, item.receipt.tenantHost == tenantHost,
+                  let id = room(of: item), let receipt = receiptsByRoom[id] else { return false }
+            if let seq = item.channelSeq { return seq <= receipt.through }
+            return receipt.unsequencedThrough.map { item.receipt.date <= $0 } ?? false
+        }
+    }
+
     // A receipt can precede the server metadata on an OS delivery. Retire only
     // the newly resolved copy, not messages the user has already chosen to replay.
     func retireResolvedThreadReadsLocked(_ ids: Set<UUID>) -> [BoardEffect] {

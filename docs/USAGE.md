@@ -311,7 +311,7 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 
 ## 6. 로그 확인 & 문제 해결
 
-`--status`와 `--status --json`은 최근 로그 64 KiB에서 이번 실행의 마지막 기록을 찾습니다. 실시간 상태가 아니므로 시각도 확인하세요.
+`--status`와 `--status --json`은 최근 로그 512 KiB에서 이번 실행의 마지막 기록을 찾습니다. 실시간 상태가 아니므로 시각도 확인하세요.
 `displayScope: savedSettingsOnly`는 저장한 화면 설정을 기준으로 조회했다는 뜻입니다. 실행 중인 앱에만 적용한 `--display`는 반영하지 않습니다.
 
 | 항목 | 확인할 내용 |
@@ -319,6 +319,8 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 | `lastThreadSocketStatus` | 연결(`connected`), 첫 응답과 이후 약 1분 간격의 `pong`, 연결 시도 실패(`connectFailed`), 연결 후 단절(`disconnected`), 중지(`stopped`) |
 | `lastThreadSocketReceive` | WebSocket 수신. `channelCreate`는 글타래 생성, `channelLogCreate`는 답글, `channelMemberReadSeqUpdate`는 본인의 채널 읽음 순번 변경 |
 | `lastThreadWatcherStatus` | 글타래 조회·읽음·중복·알림 판정. `filtered reason=notFollowing`은 팔로우하지 않고 직접 멘션도 받지 않은 경우 |
+| `readSync` | 읽은 대화방의 카드를 정리하는 데 쓰는 경로. `server`(서버), `messengerLog`(메신저 로그), `serverAndMessengerLog`(둘 다). `stopped`이면 자동으로 정리되지 않음 |
+| `messengerLog` | 메신저 로그 파일 유무. Dooray Messenger 4.1.1부터는 `missing`이 정상 |
 | `lastWatcherStatus` / `lastDoorayLogStatus` | macOS 알림 감시 상태 / 메신저 로그에서 관찰한 최근 동작 |
 
 **한 답글 추적:** `threadId`와 `seq`가 같은 줄을 비교합니다. `detected`는 보드에 전달, `matchedOS`는 macOS 알림과 일치, `accepted`는 보드 또는 배너에서 수락했다는 뜻입니다.
@@ -401,12 +403,14 @@ grep -E 'event=placementGeometry|operation=board(FullScreen|Window)Settle' ~/Lib
 - **권한 허용 후에도 `⚠️ 권한 필요`가 사라지지 않는 경우**: 전체 디스크 접근 권한 목록에서 기존 `DoorayBoard` 항목을 **`-`로 완전히 삭제**한 뒤 **`+`**로 `/Applications/DoorayBoard.app`을 다시 추가하세요.
 - **모니터를 다시 연결해도 보드가 안 보이는 경우**: 재연결로 화면 ID가 바뀌어도 같은 모니터면 자동으로 다시 표시하고, 이름만 같은 다른 모니터에는 표시하지 않습니다.
   계속 `모니터 연결 끊김`으로 보이면 `세부 설정 → 화면 · 보드 → 대상 모니터`에서 한 번 다시 선택하세요.
-- **첨부 미리보기(WAPI)가 안 붙는 경우**: Dooray Messenger 앱에 로그인되어 있는지, `~/Library/Logs/Dooray Messenger/log.log`에 해당 대화방의 `channelId`가 기록되었는지 확인한 뒤 `--probe-enrich <channelId>`로 점검하세요.
+- **첨부 미리보기(WAPI)가 안 붙는 경우**: Dooray Messenger 앱에 로그인되어 있는지, `--status`의 `readSync`가 `stopped`가 아닌지 확인한 뒤 `--probe-enrich <channelId>`로 점검하세요.
 - **사진을 연달아 받은 경우**: 어느 알림의 사진인지 구분할 수 없으면 같은 사진을 두 알림에 붙이지 않고 알림 문구를 유지합니다.
 - **스티커나 사진 대신 문구만 보이는 경우**: 프라이버시 모드와 메신저 로그인 상태를 먼저 확인하세요.
   해당 메시지를 찾지 못하거나 원본을 읽을 수 없는 경우, 파일이 16 MiB 또는 5,000만 화소를 초과하는 경우에는 알림 문구를 유지합니다.
 - **이미 읽은 알림이 늦게 다시 뜨는 경우**: 메신저 기록의 읽음 시각부터 1.5초 이내에 늦게 도착한 macOS 알림은 `event=filtered reason=alreadyRead`로 구분합니다.
   기록 확인이 늦어져도 읽은 뒤 새로 도착한 알림까지 지우지는 않습니다.
+- **읽은 대화방의 카드가 남는 경우**: `--status`의 `readSync`를 확인하세요. `stopped`이면 메신저 로그인과 네트워크 상태를 확인하세요. 다시 연결되면 그동안 읽은 대화방까지 정리합니다.
+  - 잠자기와 저전력 모드에서는 서버 연결을 멈추므로 `stopped`으로 표시됩니다.
 - **이름이 같은 대화방이나 글타래**: 제목만으로 대상을 구분할 수 없으면 임의로 연결하거나 읽음으로 처리하지 않습니다.
 
 </details>

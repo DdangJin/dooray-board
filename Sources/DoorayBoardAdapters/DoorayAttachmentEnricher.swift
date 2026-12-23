@@ -216,7 +216,7 @@ private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate 
     }
 }
 
-public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnricherPort, ChannelLogsFetching,
+public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnricherPort, RoomDirectoryFetching,
     AuthenticatedSessionObserving {
     public static let defaultMentionNormalizer: @Sendable (String) -> String = { raw in
         DoorayTextNormalizer.normalizeMentions(raw)
@@ -307,6 +307,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         case socketAuthorization
         case members
         case channelLogs(String)
+        case rooms(String?)
 
         func failureFields(reason: LogValue, statusCode: Int?, errorCode: Int?) -> [String: LogValue] {
             var fields: [String: LogValue] = ["reason": reason]
@@ -324,6 +325,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 fields["operation"] = "members"
             case .channelLogs(let id):
                 fields["operation"] = "channelLogs"
+                fields["channelId"] = .id(id)
+            case .rooms(let id):
+                fields["operation"] = "rooms"
                 fields["channelId"] = .id(id)
             }
             return fields
@@ -1577,6 +1581,39 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 self.threadDetailWaiters[id, default: []].append(collect)
             }
             self.startPendingThreadDetails()
+        }
+    }
+
+    public func fetchRooms(
+        channelId: String?, expectedHost: String?, completion: @escaping @Sendable ([DoorayRoomSummary]?) -> Void
+    ) {
+        let cbQueue = callbackQueue
+        guard channelId.map(DoorayDeepLinkResolver.isStrictAsciiDigits) ?? true else {
+            Self.deliverOnQueue(cbQueue) { completion(nil) }
+            return
+        }
+        enrichQueue.async { [weak self] in
+            guard let self else {
+                Self.deliverOnQueue(cbQueue) { completion(nil) }
+                return
+            }
+            let tenant = self.currentTenant()
+            guard expectedHost == nil || tenant.host == expectedHost else {
+                Self.deliverOnQueue(cbQueue) { completion(nil) }
+                return
+            }
+            self.fetchAuthenticatedWAPIAsync(
+                path: channelId.map { "/messenger/v1/api/channel/\($0)" } ?? "/messenger/v1/api/channels",
+                operation: .rooms(channelId), tenant: tenant
+            ) { [weak self] data, owner in
+                guard let self else {
+                    Self.deliverOnQueue(cbQueue) { completion(nil) }
+                    return
+                }
+                let rooms = owner == tenant ? data.flatMap(DoorayRoomSummary.decode) : nil
+                if owner == tenant, rooms == nil { self.logWAPIFailure(.rooms(channelId), reason: "invalidResponse") }
+                self.deliverTenantResult(rooms, fallback: nil, tenant: tenant, completion: completion)
+            }
         }
     }
 

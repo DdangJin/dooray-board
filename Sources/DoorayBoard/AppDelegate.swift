@@ -113,6 +113,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         doorayLogWatcher.onSeededTransitions = { [weak threadReplyWatcher] transitions, activeChannelId in
             threadReplyWatcher?.seedRecentTransitions(transitions, activeChannelId: activeChannelId)
         }
+        let roomReadSynchronizer = RoomReadSynchronizer(
+            fetcher: attachmentEnricher, clock: clock, logger: logger
+        ) { [weak doorayLogWatcher] rooms, tenantHost in
+            doorayLogWatcher?.recordServerRooms(rooms, tenantHost: tenantHost)
+        }
+        threadReplyWatcher.onRoomSyncSignal = { signal, tenantHost in
+            roomReadSynchronizer.handle(signal, tenantHost: tenantHost)
+        }
         let summarizer = AppleIntelligenceSummarizer(logger: logger)
         let loginItemManager = ServiceManagementLoginItemManager()
         let updater = GitHubReleaseUpdater(logger: logger)

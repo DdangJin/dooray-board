@@ -1035,7 +1035,7 @@ struct DoorayLogWatcherTests {
                     readChannels.append(chId)
                 case .allRead, .allReadBefore:
                     allReadCount.withLock { $0 += 1 }
-                case .channelTransition, .unreadCountIncreased, .threadsOverviewUnreadDecreased:
+                case .channelTransition, .unreadCountIncreased, .threadsOverviewUnreadDecreased, .roomsRead:
                     break
                 }
             }
@@ -1880,7 +1880,7 @@ struct DoorayLogWatcherTests {
             let overviewDecreasedCount = LockedBox(0)
             watcher.onEvent = { event in
                 switch event {
-                case .channelMappingDiscovered, .allRead, .allReadBefore:
+                case .channelMappingDiscovered, .allRead, .allReadBefore, .roomsRead:
                     break
                 case .threadsOverviewUnreadDecreased:
                     overviewDecreasedCount.withLock { $0 += 1 }

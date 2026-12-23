@@ -60,6 +60,62 @@ private final class StubReadSyncWatcher: ReadSyncWatcherPort {
 
 @Suite("BoardEngine State Machine")
 struct BoardEngineTests {
+    @Test("Server room reads retire only deliveries proven read")
+    func roomsReadRetiresOnlyProvenDeliveries() {
+        let watcher = StubReadSyncWatcher()
+        watcher.ownsTitleMappingCache = true
+        watcher.titleToChannelId = ["배포 알림": "101", "운영": "102"]
+        watcher.ambiguousTitles = ["홍길동"]
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll), readSyncWatcher: watcher)
+        let start = h.clock.now()
+        func item(_ n: Int64, _ title: String, channelId: String? = nil, seq: Int64? = nil) -> DoorayNotification {
+            DoorayNotification(
+                recId: n, title: title, subtitle: nil, body: "기록 \(n)", priority: .group,
+                deliveredDate: start.addingTimeInterval(TimeInterval(n)), isTest: false, channelId: channelId, channelSeq: seq
+            )
+        }
+        for next in [
+            item(1, "배포 알림"), item(2, "운영"), item(3, "홍길동"),
+            item(4, "검증", channelId: "103", seq: 5), item(5, "검증", channelId: "103", seq: 6), item(6, "배포 알림"),
+        ] { h.engine.show(next) }
+        func visible() -> Set<String> { Set(h.engine.snapshot.cards.flatMap(\.messages).map(\.body)) }
+        let before = visible()
+
+        h.engine.markRoomsRead([
+            RoomReadReceipt(channelId: "101", through: 9, unsequencedThrough: start.addingTimeInterval(5)),
+            // Sequence evidence alone cannot retire an OS delivery without one.
+            RoomReadReceipt(channelId: "102", through: 9, unsequencedThrough: nil),
+            RoomReadReceipt(channelId: "103", through: 5, unsequencedThrough: start.addingTimeInterval(9)),
+        ], tenantHost: nil)
+        #expect(visible() == before.subtracting(["기록 1", "기록 4"]))
+        #expect(visible().isSuperset(of: ["기록 6", "기록 5", "기록 2", "기록 3"]))
+
+        h.engine.markRoomsRead([
+            RoomReadReceipt(channelId: "101", through: 10, unsequencedThrough: start.addingTimeInterval(9)),
+        ], tenantHost: "other.invalid")
+        #expect(visible().contains("기록 6"))
+        h.engine.markRoomsRead([
+            RoomReadReceipt(channelId: "101", through: 10, unsequencedThrough: start.addingTimeInterval(9)),
+        ], tenantHost: nil)
+        #expect(!visible().contains("기록 6"))
+    }
+
+    @Test("Read-sync status names the source that is actually working", arguments: [
+        (false, true, "event=pong", nil, ReadSyncSource.notRunning),
+        (true, false, "event=pong count=3", nil, .server),
+        (true, false, "event=connected", "event=directoryLoaded roomCount=3", .server),
+        (true, false, "event=pong count=3", "event=directoryFailed", .stopped),
+        (true, false, "event=disconnected reason=receive", "event=directoryLoaded roomCount=3", .stopped),
+        (true, false, nil, nil, .stopped),
+        (true, true, nil, nil, .messengerLog),
+        (true, true, "event=pong count=3", nil, .serverAndMessengerLog),
+    ] as [(Bool, Bool, String?, String?, ReadSyncSource)])
+    func readSyncSource(running: Bool, log: Bool, socket: String?, directory: String?, expected: ReadSyncSource) {
+        #expect(ReadSyncSource.resolve(
+            isRunning: running, messengerLogExists: log, latestSocketEvent: socket, latestDirectoryEvent: directory
+        ) == expected)
+    }
+
     @Test(arguments: ["board", "banner", "history"], ["selected", "switched", "resolver changed", "missing title mapping"])
     func notificationActivationUsesOrigin(surface: String, scenario: String) throws {
         let resolver = SwitchingDeepLinkResolver()

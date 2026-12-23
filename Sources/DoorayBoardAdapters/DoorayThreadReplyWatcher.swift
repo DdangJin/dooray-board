@@ -137,6 +137,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private var _onThreadReadThrough: (@Sendable (String, Int64, String?) -> Void)?
     private var _onThreadsConfirmed: (@Sendable ([ThreadIdentity], String?) -> Void)?
     private var _onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)?
+    private var _onRoomSyncSignal: (@Sendable (RoomSyncSignal, String?) -> Void)?
     private var generation: UInt64 = 0
     private var _recentNotifications: [DoorayNotification] = []
     private var recentNotificationsSession: UInt64?
@@ -209,6 +210,12 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     public var onDeliveryMatched: (@Sendable (DoorayNotification, UUID) -> Void)? {
         get { stateLock.withLock { _onDeliveryMatched } }
         set { stateLock.withLock { _onDeliveryMatched = newValue } }
+    }
+
+    /// Called in socket order on this watcher's queue, with the tenant that owns the socket.
+    public var onRoomSyncSignal: (@Sendable (RoomSyncSignal, String?) -> Void)? {
+        get { stateLock.withLock { _onRoomSyncSignal } }
+        set { stateLock.withLock { _onRoomSyncSignal = newValue } }
     }
 
     public var trackedThreadCountForTesting: Int {
@@ -421,6 +428,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
 
     private func stopSocketLocked() {
         guard socketStarted else { return }
+        if socketConnected { emitRoomSyncSignal(.disconnected) }
         socketStarted = false
         socketConnected = false
         socketGeneration &+= 1
@@ -462,6 +470,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             }
             currentViewerId = memberId
             socketConnected = true
+            emitRoomSyncSignal(.connected)
             // A reconnect does not guarantee replay. Reconcile known IDs, never open the overview.
             if feedInFlight {
                 resumeFeedAfterRequest = true
@@ -470,6 +479,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             }
             if changedMember { scheduleSafetyTimerLocked() }
         case .disconnected:
+            if socketConnected { emitRoomSyncSignal(.disconnected) }
             socketConnected = false
         case .changed(let id, let seq):
             guard socketConnected else { return }
@@ -496,7 +506,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             guard socketConnected else { return }
             guard var thread = feedThreads[id] else {
                 guard id != AppConstants.doorayThreadsOverviewChannelId,
-                      DoorayDeepLinkResolver.isStrictAsciiDigits(id), seq > (pendingReads[id]?.seq ?? 0) else { return }
+                      DoorayDeepLinkResolver.isStrictAsciiDigits(id) else { return }
+                emitRoomSyncSignal(.read(channelId: id, through: seq))
+                guard seq > (pendingReads[id]?.seq ?? 0) else { return }
                 // A read can arrive before the first changed event. Remember it without discovering the thread.
                 if pendingReads[id] == nil, pendingReads.count >= maxPendingReads,
                    let oldest = pendingReads.min(by: { $0.value.observedAt < $1.value.observedAt })?.key {
@@ -1510,6 +1522,10 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             let host = tenantHost
             dispatchCallback { handler(channelId, seq, knownTitles, cutoff, host) }
         }
+    }
+
+    private func emitRoomSyncSignal(_ signal: RoomSyncSignal) {
+        stateLock.withLock { _onRoomSyncSignal }?(signal, tenantHost)
     }
 
     private func emitThreadReadThrough(channelId: String, through seq: Int64) {

@@ -140,7 +140,7 @@ grep -E ' level=(warning|error) | event=(recovered|connectFailed|disconnected|co
 | 왜 알림이 뜨거나 빠졌는가? | `[thread-watcher]`의 `detail`, `filtered`, `matchedOS`, `detected`와 `reason` | `detected`는 전달 단계다. 보드·배너의 `accepted`, `presented`, `coalesced`와 실제 화면을 함께 본다. |
 | 왜 사라졌는가? | 같은 ID의 `channelMemberReadSeqUpdate`, `readSeq`, `read`, `readRemoved` | 읽음 이벤트의 `channelId`는 답글의 `threadId`와 대조한다. 읽음 요청을 보낸 기기는 이 기록만으로 특정할 수 없다. |
 
-`--status`는 최근 64 KiB의 마지막 기록만 보여 준다.
+`--status`는 최근 512 KiB의 마지막 기록만 보여 준다.
 파일이 5 MiB를 넘으면 최근 256 KiB 범위의 완전한 줄만 남기므로 이상이 생긴 시점에 근거를 확보한다.
 
 ## 결과 기록표

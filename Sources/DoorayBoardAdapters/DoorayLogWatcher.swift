@@ -153,6 +153,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private var longTitleKeys: Set<String> = []
     private var channelIdToTitles: [String: Set<String>] = [:]
     private var titleLastSeenAt: [String: Date] = [:]
+    private var serverRoomTitles: Set<String> = []
     private var lastReadAtByChannel: [String: Date] = [:]
     private var lastAllReadAt: Date?
     private var allReadGeneration: UInt64 = 0
@@ -456,6 +457,35 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
     }
 
+    /// Adopts titles and read positions confirmed by the server, so read sync works without the Messenger log.
+    public func recordServerRooms(_ rooms: [ServerRoom], tenantHost: String?) {
+        watchQueue.async { [weak self] in
+            guard let self else { return }
+            // Adopt a changed tenant or account first. Doing so later would discard these rooms.
+            self.readNewBytes(emitEvents: true)
+            guard self.mapLock.withLock({ self.hasCurrentTenantLocked && self.appliedHost == tenantHost }) else {
+                self.logger?.log("dooray-log", "serverRoomsIgnored", level: .warning, fields: ["count": .number(rooms.count)])
+                return
+            }
+            for room in rooms {
+                guard let title = room.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { continue }
+                self.recordMapping(title: title, channelId: room.receipt.channelId, persist: true, seenAt: room.updatedAt)
+                self.mapLock.withLock { _ = self.serverRoomTitles.insert(title) }
+            }
+            self.mapLock.withLock {
+                self.pruneMappingsLocked()
+                for receipt in rooms.lazy.map(\.receipt) {
+                    // The lookup adds a grace period meant for log timestamps. A server cutoff is exact.
+                    guard let cutoff = receipt.unsequencedThrough?
+                        .addingTimeInterval(-AppConstants.readSuppressionWindowSeconds) else { continue }
+                    self.lastReadAtByChannel[receipt.channelId] = max(self.lastReadAtByChannel[receipt.channelId] ?? cutoff, cutoff)
+                }
+            }
+            self.scheduleMappingPersistLocked()
+            self.emit(.roomsRead(rooms.map(\.receipt), tenantHost: tenantHost))
+        }
+    }
+
     private func emitThreadCandidates(_ ids: [String]) {
         let (handler, host) = mapLock.withLock {
             (hasCurrentTenantLocked ? _onThreadCandidates : nil, appliedHost)
@@ -501,8 +531,11 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
 
     private func pruneMappingsLocked() {
         let limit = 500
-        guard titleMappings.count > limit else { return }
-        let sortedOldestFirst = titleMappings.keys.sorted { lhs, rhs in
+        // An evicted room can no longer be opened or marked read, so keep every room the server confirmed.
+        guard titleMappings.count > limit + serverRoomTitles.count else { return }
+        let evictable = titleMappings.keys.filter { !serverRoomTitles.contains($0) }
+        guard evictable.count > limit else { return }
+        let sortedOldestFirst = evictable.sorted { lhs, rhs in
             if lhs == "Dooray! News" { return false }
             if rhs == "Dooray! News" { return true }
             let lDate = titleLastSeenAt[lhs] ?? Date.distantPast
@@ -510,7 +543,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             if lDate != rDate { return lDate < rDate }
             return lhs < rhs
         }
-        let excess = titleMappings.count - limit
+        let excess = evictable.count - limit
         for key in sortedOldestFirst.prefix(excess) {
             if let chId = titleMappings.removeValue(forKey: key)?.channelId {
                 channelIdToTitles[chId]?.remove(key)
@@ -523,8 +556,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
     }
 
-    private func recordMapping(title: String, channelId: String, persist: Bool) {
-        let now = clock.now()
+    private func recordMapping(title: String, channelId: String, persist: Bool, seenAt: Date? = nil) {
+        let now = seenAt ?? clock.now()
         mapLock.lock()
         defer { mapLock.unlock() }
         let previous = titleMappings[title]
@@ -540,7 +573,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 channelIdToTitles.removeValue(forKey: oldId)
             }
         }
-        titleLastSeenAt[title] = now
+        titleLastSeenAt[title] = max(titleLastSeenAt[title] ?? now, now)
         if persist && titleMappings[title] != previous {
             hasPendingMappingPersist = true
         }
@@ -760,6 +793,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             longTitleKeys.removeAll()
             channelIdToTitles.removeAll()
             titleLastSeenAt.removeAll()
+            serverRoomTitles.removeAll()
             lastReadAtByChannel.removeAll()
             lastAllReadAt = nil
             currentActiveChannelId = nil
