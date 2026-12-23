@@ -85,6 +85,9 @@ public struct ServerRoom: Equatable, Sendable {
         self.updatedAt = updatedAt
         self.receipt = receipt
     }
+
+    /// Without a title, no notification can be matched to this room by name.
+    var hasTitle: Bool { title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false }
 }
 
 /// Supplies the room IDs and reads that Messenger 4.1.1 stopped writing to its log.
@@ -242,12 +245,24 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 return
             }
             sync.hasDirectory = true
-            sync.logger?.log("read-sync", "directoryLoaded", fields: ["roomCount": .number(rooms.count)])
-            sync.apply(rooms.map { room in
+            var untitledRooms = 0
+            var unnamedDirect = 0
+            let served = rooms.map { room in
                 let isRead = Self.isFullyRead(room, through: room.readSeq)
-                return Self.serverRoom(room, names: names, through: isRead ? max(room.seq, room.readSeq) : room.readSeq,
-                                       cutoff: isRead ? requestedAt : nil)
-            }, sync.tenantHost)
+                let served = Self.serverRoom(
+                    room, names: names, through: isRead ? max(room.seq, room.readSeq) : room.readSeq,
+                    cutoff: isRead ? requestedAt : nil
+                )
+                if !served.hasTitle {
+                    if room.isDirect { unnamedDirect += 1 } else { untitledRooms += 1 }
+                }
+                return served
+            }
+            sync.logger?.log("read-sync", "directoryLoaded", fields: [
+                "roomCount": .number(rooms.count), "untitledRooms": .number(untitledRooms),
+                "unnamedDirect": .number(unnamedDirect),
+            ])
+            sync.apply(served, sync.tenantHost)
             sync.lookUpNextRead()
             sync.identifyNext()
         }
@@ -293,7 +308,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         if let room {
             logger?.log("read-sync", "roomRead", level: .debug, fields: [
                 "channelId": .id(room.receipt.channelId), "readSeq": .number(room.receipt.through),
-                "hasCutoff": .bool(room.receipt.unsequencedThrough != nil),
+                "hasCutoff": .bool(room.receipt.unsequencedThrough != nil), "hasTitle": .bool(room.hasTitle),
             ])
             apply([room], tenantHost)
             for index in unidentified.indices where unidentified[index].rooms.contains(room.receipt.channelId) {

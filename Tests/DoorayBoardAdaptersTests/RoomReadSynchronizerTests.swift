@@ -57,12 +57,13 @@ struct RoomReadSynchronizerTests {
         let identified = LockedArray<DoorayNotification>()
         let identifiedDeliveries = LockedArray<UUID>()
         let order = LockedArray<String>()
+        let logger = StubLogger()
         let sync: RoomReadSynchronizer
 
         init(sharedTitles: [String: Set<String>] = [:]) {
             scheduler = FakeScheduler(clock: clock)
             let (applied, identified, identifiedDeliveries, order) = (applied, identified, identifiedDeliveries, order)
-            sync = RoomReadSynchronizer(fetcher: fetcher, clock: clock, scheduler: scheduler, candidates: { title, host in
+            sync = RoomReadSynchronizer(fetcher: fetcher, clock: clock, scheduler: scheduler, logger: logger, candidates: { title, host in
                 host == RoomReadSynchronizerTests.host ? sharedTitles[title] ?? [] : []
             }) { rooms, host in
                 #expect(host == RoomReadSynchronizerTests.host)
@@ -198,6 +199,37 @@ struct RoomReadSynchronizerTests {
         let kept = h.identified.elements.compactMap(\.channelSeq)
         #expect(kept.count < 100)
         #expect(kept.contains(299))
+    }
+
+    @Test("The room list and each read record the rooms that no notification title can name")
+    func roomsWithoutTitleAreCounted() {
+        let h = Harness()
+        h.fetcher.names.withLock { $0 = ["901": "홍길동"] }
+        h.fetcher.directory.withLock {
+            $0 = [
+                h.room("101", title: "배포 알림", seq: 9, read: 9),
+                h.room("102", opponent: "901", seq: 5, read: 5),
+                h.room("103", seq: 4, read: 4),
+                h.room("104", title: "  ", seq: 3, read: 3),
+                // The member lookup returns no name for this one.
+                h.room("105", opponent: "902", seq: 2, read: 2),
+            ]
+        }
+        h.send(.connected)
+        let loaded = h.logger.messages.filter { $0.contains("event=directoryLoaded") }
+        #expect(loaded.count == 1)
+        #expect(loaded.first.map { line in
+            ["roomCount=5", "untitledRooms=2", "unnamedDirect=1"].allSatisfy(line.contains)
+        } == true)
+
+        h.fetcher.details.withLock {
+            $0 = ["103": h.room("103", seq: 4, read: 4), "101": h.room("101", title: "배포 알림", seq: 9, read: 9)]
+        }
+        h.send(.read(channelId: "103", through: 4))
+        h.send(.read(channelId: "101", through: 9))
+        let reads = h.logger.messages.filter { $0.contains("event=roomRead") }
+        #expect(reads.map { $0.contains("hasTitle=false") } == [true, false])
+        #expect(reads.map { $0.contains("hasTitle=true") } == [false, true])
     }
 
     @Test("Connecting loads titles, direct-message names and read positions for every room")
