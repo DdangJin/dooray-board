@@ -493,8 +493,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
             enqueueDetailLocked(id)
             if feedThreads[id] == nil, pendingDetails.contains(id) { socketDiscoveries.insert(id) }
             refreshPendingLocked()
-        case .message:
-            break
+        case .message(let id):
+            guard socketConnected, feedThreads[id] == nil, id != AppConstants.doorayThreadsOverviewChannelId else { return }
+            emitRoomSyncSignal(.message(channelId: id))
         case .unfollowed(let id):
             guard socketConnected else { return }
             feedThreads[id]?.isFollowing = false

@@ -5,6 +5,8 @@ public enum RoomSyncSignal: Equatable, Sendable {
     case connected
     case disconnected
     case read(channelId: String, through: Int64)
+    /// A room received a message.
+    case message(channelId: String)
 }
 
 public struct DoorayRoomSummary: Equatable, Sendable {
@@ -95,7 +97,8 @@ public struct ServerRoom: Equatable, Sendable {
 /// Each socket connection loads the room list once, which also covers reads missed while disconnected.
 /// After that, a read event only prompts a lookup: it cannot show whether a newer message is still unread.
 ///
-/// A delivery whose title several rooms share is identified by the one room whose log holds the same message.
+/// A delivery whose title cannot name its room is identified by the one room whose log holds the same message.
+/// The candidates are the rooms sharing the title or, for a title no room has, those that just received a message.
 public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private static let maxLogs: Int64 = 100
     private static let retryDelay: TimeInterval = 60
@@ -108,10 +111,15 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private static let arrivalLogs = 20
     // A delivery and the server's record of it are stamped by different clocks.
     private static let matchWindow: TimeInterval = 5
+    // Long enough for a notification to be read from the system store after its message arrived.
+    private static let messageRetention: TimeInterval = 30
+    private static let maxRecentMessages = 256
 
     private struct Unidentified {
         let delivery: DoorayNotification
         var rooms: Set<String> = []
+        // Rooms known by the title are the only candidates. Otherwise a later message can add one.
+        var hasTitledRooms = false
         var attempts = 0
         var isDue = true
     }
@@ -139,6 +147,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     // These outlive a connection: the next one may be able to tell their rooms apart.
     private var unidentified: [Unidentified] = []
     private var isIdentifying = false
+    private var recentMessages: [(room: String, at: Date)] = []
 
     public init(
         fetcher: any RoomDirectoryFetching,
@@ -191,6 +200,21 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                     self.waitingReads.append((id, through))
                 }
                 self.lookUpNextRead()
+            case .message(let id):
+                guard self.isConnected, self.tenantHost == tenantHost else { return }
+                let now = self.clock.now()
+                self.recentMessages.removeAll { now.timeIntervalSince($0.at) > Self.messageRetention }
+                if self.recentMessages.count >= Self.maxRecentMessages { self.recentMessages.removeFirst() }
+                self.recentMessages.append((id, now))
+                var isNewCandidate = false
+                for index in self.unidentified.indices {
+                    let item = self.unidentified[index]
+                    guard !item.hasTitledRooms, !item.rooms.contains(id),
+                          abs(now.timeIntervalSince(item.delivery.deliveredDate)) <= Self.matchWindow else { continue }
+                    self.unidentified[index].isDue = true
+                    isNewCandidate = true
+                }
+                if isNewCandidate { self.identifyNext() }
             }
         }
     }
@@ -212,6 +236,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         retry = nil
         isIdentifying = false
         for index in unidentified.indices { unidentified[index].isDue = true }
+        recentMessages.removeAll()
     }
 
     private func onQueue(for connection: UInt64, _ work: @escaping @Sendable (RoomReadSynchronizer) -> Void) {
@@ -328,7 +353,13 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         var isRetry = false
         for index in unidentified.indices where unidentified[index].isDue {
             unidentified[index].isDue = false
-            let rooms = candidates(unidentified[index].delivery.title, tenantHost)
+            let delivery = unidentified[index].delivery
+            let titled = candidates(delivery.title, tenantHost)
+            unidentified[index].hasTitledRooms = !titled.isEmpty
+            // No room has this title, so any room that received a message at that moment may have sent it.
+            let rooms = titled.isEmpty ? unidentified[index].rooms.union(recentMessages.lazy.filter {
+                abs($0.at.timeIntervalSince(delivery.deliveredDate)) <= Self.matchWindow
+            }.map(\.room)) : titled
             guard !rooms.isEmpty, rooms.count <= Self.maxCandidates else { continue }
             unidentified[index].rooms = rooms
             unidentified[index].attempts += 1

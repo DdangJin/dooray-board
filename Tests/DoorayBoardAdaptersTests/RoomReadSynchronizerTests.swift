@@ -151,6 +151,46 @@ struct RoomReadSynchronizerTests {
         #expect(h.fetcher.logRequests.elements.count == requests)
     }
 
+    @Test("A delivery under an unknown title is identified among the rooms that received a message at that moment")
+    func unknownTitleDeliveryIsIdentifiedFromRoomMessages() {
+        let h = Harness()
+        h.send(.connected)
+        h.send(.message(channelId: "303"))
+        h.clock.advance(by: 60)
+        let at = h.clock.now()
+        h.fetcher.pages.withLock {
+            $0 = [
+                "301": page(entry(7, room: "301", at: at, text: "회의 시작합니다")),
+                "302": page(entry(3, room: "302", at: at, text: "다른 말")),
+                // Its message came a minute earlier, so this room is never consulted.
+                "303": page(entry(5, room: "303", at: at, text: "회의 시작합니다")),
+                "304": page(entry(2, room: "304", at: at.addingTimeInterval(2), text: "점심 드실 분")),
+            ]
+        }
+        h.send(.message(channelId: "301"))
+        h.send(.message(channelId: "302"))
+        let first = h.delivery(1, "김개발, 이영희", "회의 시작합니다", at: at.addingTimeInterval(1))
+        h.resolve(first)
+        #expect(h.identified.elements.map(\.channelId) == ["301"])
+        #expect(h.identified.elements.map(\.channelSeq) == [7])
+        #expect(h.identifiedDeliveries.elements == [first.id])
+        #expect(Set(h.fetcher.logRequests.elements) == ["301", "302"])
+
+        // The notification can be seen before the socket reports its room.
+        h.clock.advance(by: 2)
+        h.resolve(h.delivery(2, "박민수, 최지우", "점심 드실 분", at: at.addingTimeInterval(2)))
+        #expect(h.identified.elements.count == 1)
+        h.send(.message(channelId: "304"))
+        #expect(h.identified.elements.map(\.channelId) == ["301", "304"])
+
+        // Without a message near the delivery there is no room to ask.
+        h.clock.advance(by: 60)
+        let requests = h.fetcher.logRequests.elements.count
+        h.resolve(h.delivery(3, "박민수, 최지우", "점심 드실 분", at: h.clock.now()))
+        #expect(h.fetcher.logRequests.elements.count == requests)
+        #expect(h.identified.elements.count == 2)
+    }
+
     @Test("An unidentified delivery waits for the room list and is retried when a candidate room is read")
     func unidentifiedDeliveryIsRetried() {
         let h = Harness(sharedTitles: ["홍길동": ["201", "202"]])
@@ -419,11 +459,15 @@ struct RoomReadSynchronizerTests {
         }
         send(.connected(memberId: "42"))
         send(.read(channelId: "101", through: 5))
+        send(.message(channelId: "201"))
         send(.disconnected)
+        send(.message(channelId: "202"))
         send(.connected(memberId: "42"))
         watcher.setDisplaySleeping(true)
         watcher.flushForTesting()
-        #expect(signals.elements == [.connected, .read(channelId: "101", through: 5), .disconnected, .connected, .disconnected])
+        #expect(signals.elements == [
+            .connected, .read(channelId: "101", through: 5), .message(channelId: "201"), .disconnected, .connected, .disconnected,
+        ])
         watcher.stop()
     }
 

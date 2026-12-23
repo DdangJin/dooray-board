@@ -5,7 +5,7 @@ import Testing
 
 struct ThreadSocketTests {
     @Test func parsesThreadChangesRoomMessagesAndOwnReadUpdates() {
-        #expect(events(#"{"type":"channelLogCreate","content":{"channelId":"201","seq":12,"text":"private"}}"#) == [.message(channelId: "201", seq: 12)])
+        #expect(events(#"{"type":"channelLogCreate","content":{"channelId":"201","seq":12,"text":"private"}}"#) == [.message(channelId: "201")])
         #expect(events(#"{"type":"channelLogCreate","content":{"channelId":"201","parentChannelId":null}}"#) == [.message(channelId: "201")])
         #expect(events(#"{"type":"channel log","action":"create","content":{"channelId":"101","parentChannelId":"202","seq":"33"}}"#) == [.changed(channelId: "101", seq: 33)])
         #expect(events(#"{"type":"channelLogCreate","content":{"channelId":"101","parentChannelId":"202","seq":0}}"#) == [.changed(channelId: "101")])

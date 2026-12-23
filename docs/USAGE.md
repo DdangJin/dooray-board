@@ -330,7 +330,7 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 
 **방 ID가 없는 알림:** `[board] event=accepted`의 `room=sharedTitle`은 같은 제목의 대화방이 여럿이라는 뜻이고, `room=unknownTitle`은 대화방 목록에 없는 제목이라는 뜻입니다.
 `unknownTitle`이 많으면 `[read-sync] event=directoryLoaded`에서 제목 없는 단체 대화방(`untitledRooms`)과 상대 이름을 얻지 못한 1:1 대화방(`unnamedDirect`)의 수를 확인하세요. 그런 방을 읽으면 `event=roomRead`에 `hasTitle=false`가 남습니다.
-`sharedTitle` 알림의 방을 찾으면 `[read-sync] event=roomIdentified`가 남습니다. 찾지 못하면 `roomUnidentified`와 이유가 남습니다: 같은 내용이 여러 방에 있음(`sharedBody`), 일치하는 메시지 없음(`noMatch`), 조회 실패(`fetchFailed`).
+두 경우 모두 방을 찾으면 `[read-sync] event=roomIdentified`가 남습니다. 찾지 못하면 `roomUnidentified`와 이유가 남습니다: 같은 내용이 여러 방에 있음(`sharedBody`), 일치하는 메시지 없음(`noMatch`), 조회 실패(`fetchFailed`).
 
 **`event=messageAnomaly` 확인:** 이 경고에는 본문, 발신자, 대화방 이름이나 ID를 기록하지 않습니다.
 
@@ -419,6 +419,7 @@ grep -E 'event=placementGeometry|operation=board(FullScreen|Window)Settle' ~/Lib
   - 잠자기와 저전력 모드에서는 서버 연결을 멈추므로 `stopped`으로 표시됩니다.
 - **이름이 같은 대화방이나 글타래**: 제목만으로 대상을 구분할 수 없으면 임의로 연결하거나 읽음으로 처리하지 않습니다.
   - 대화방은 메시지 내용으로 방을 찾습니다. 찾은 뒤에는 읽으면 카드가 정리되고, 카드에서 방을 열거나 숨길 수 있습니다.
+  - 제목 없는 단체 대화방처럼 목록에 없는 제목도 같은 방법으로 찾습니다.
   - 두 방에 같은 내용이 거의 동시에 왔거나 macOS 알림에 본문이 없으면 찾지 못합니다. 이 카드는 직접 닫으세요.
 
 </details>

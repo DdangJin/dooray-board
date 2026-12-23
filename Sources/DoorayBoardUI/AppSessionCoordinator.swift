@@ -452,7 +452,7 @@ public final class AppSessionCoordinator {
             applyNotificationEffects { engine.showBatch(items, bypassFilter: false) }
             if let roomResolver {
                 for item in items where !item.hasUnverifiedHistoricalOrigin && item.channelId == nil && item.thread == nil
-                    && doorayLogWatcher.isTitleMappingAmbiguous(item.title) {
+                    && doorayLogWatcher.lookupChannelId(forTitle: item.title) == nil {
                     roomResolver.resolve(item)
                 }
             }

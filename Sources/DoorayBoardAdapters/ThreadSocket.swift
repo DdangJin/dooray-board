@@ -11,7 +11,7 @@ public enum ThreadSocketEvent: Equatable, Sendable {
     case connected(memberId: String)
     case changed(channelId: String, seq: Int64? = nil)
     /// A message in an ordinary room.
-    case message(channelId: String, seq: Int64? = nil)
+    case message(channelId: String)
     case unfollowed(channelId: String)
     case read(channelId: String, through: Int64)
     case disconnected
@@ -336,7 +336,7 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
             let seq = DoorayChannelLogEntry.wireSequence(row["seq"]).flatMap { $0 == 0 ? nil : $0 }
             // Only a thread's log names a parent room.
             guard let parent = row["parentChannelId"], !(parent is NSNull) else {
-                return .message(channelId: channelId, seq: seq)
+                return .message(channelId: channelId)
             }
             guard DoorayDeepLinkResolver.isStrictAsciiDigits(parent as? String) else { return nil }
             return .changed(channelId: channelId, seq: seq)
