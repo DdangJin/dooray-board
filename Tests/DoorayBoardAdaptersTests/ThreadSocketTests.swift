@@ -4,7 +4,9 @@ import Foundation
 import Testing
 
 struct ThreadSocketTests {
-    @Test func parsesOnlyThreadChangesAndOwnReadUpdates() {
+    @Test func parsesThreadChangesRoomMessagesAndOwnReadUpdates() {
+        #expect(events(#"{"type":"channelLogCreate","content":{"channelId":"201","seq":12,"text":"private"}}"#) == [.message(channelId: "201", seq: 12)])
+        #expect(events(#"{"type":"channelLogCreate","content":{"channelId":"201","parentChannelId":null}}"#) == [.message(channelId: "201")])
         #expect(events(#"{"type":"channel log","action":"create","content":{"channelId":"101","parentChannelId":"202","seq":"33"}}"#) == [.changed(channelId: "101", seq: 33)])
         #expect(events(#"{"type":"channelLogCreate","content":{"channelId":"101","parentChannelId":"202","seq":0}}"#) == [.changed(channelId: "101")])
         #expect(events(#"{"type":"channelCreate","contents":[{"channelId":"102","type":"thread"},{"channelId":"103","type":"group"}]}"#) == [.changed(channelId: "102")])
@@ -17,7 +19,7 @@ struct ThreadSocketTests {
         func receive(_ json: String) -> [ThreadSocketEvent] {
             ThreadSocket.decode(Data(json.utf8), memberId: "7", logger: logger).events
         }
-        #expect(receive(#"{"type":"channelLogCreate","content":{"channelId":"101","text":"private"}}"#).isEmpty)
+        #expect(receive(#"{"type":"channelLogCreate","content":{"channelId":"101","text":"private"}}"#) == [.message(channelId: "101")])
         #expect(receive(#"{"type":"channelLogCreate","contents":[{"channelId":"102","parentChannelId":"101","text":"private","seq":3},{"channelId":"103","parentChannelId":"101","seq":4}]}"#).count == 2)
         #expect(receive(#"{"type":"threadChannelMemberLeave","content":{"channelId":"102","memberId":"8"}}"#).isEmpty)
         #expect(receive(#"{"type":"threadChannelMemberLeave","content":{"channelId":"102","memberId":"7"}}"#) == [.unfollowed(channelId: "102")])
@@ -34,7 +36,7 @@ struct ThreadSocketTests {
         #expect(events("not JSON").isEmpty)
         #expect(events(#"{"type":"channelLogCreate","action":null,"content":null,"contents":{"channelId":"101","parentChannelId":"202","seq":4}}"#) == [.changed(channelId: "101", seq: 4)])
         #expect(events(#"[{"type":"channelCreate","content":{"channelId":"101","type":"thread"}}]"#).isEmpty)
-        #expect(events(#"{"type":"channelLogCreate","contents":[{"channelId":"101"},{"channelId":"102","parentChannelId":""},{"channelId":"103?x","parentChannelId":"200"},{"channelId":"１０４","parentChannelId":"200"},{"channelId":105,"parentChannelId":"200"},null,{"channelId":"106","parentChannelId":"200"}]}"#) == [.changed(channelId: "106")])
+        #expect(events(#"{"type":"channelLogCreate","contents":[{"channelId":"101"},{"channelId":"102","parentChannelId":""},{"channelId":"103?x","parentChannelId":"200"},{"channelId":"１０４","parentChannelId":"200"},{"channelId":105,"parentChannelId":"200"},null,{"channelId":"106","parentChannelId":"200"}]}"#) == [.message(channelId: "101"), .changed(channelId: "106")])
         #expect(events(#"{"type":"channelMemberReadSeqUpdate","contents":[{"channelId":"110","memberId":"7","readSeq":true},{"channelId":"111","memberId":"7","readSeq":1.5},{"channelId":"112","memberId":"7","readSeq":9223372036854775808},{"channelId":"113","memberId":"7","readSeq":-1},{"channelId":"114","memberId":"7","seq":10}]}"#).isEmpty)
     }
 

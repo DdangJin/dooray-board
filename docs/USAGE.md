@@ -316,7 +316,7 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 
 | 항목 | 확인할 내용 |
 |---|---|
-| `lastThreadSocketStatus` | 연결(`connected`), 첫 응답과 이후 약 1분 간격의 `pong`, 연결 시도 실패(`connectFailed`), 연결 후 단절(`disconnected`), 중지(`stopped`) |
+| `lastThreadSocketStatus` | 연결(`connected`), 첫 응답과 이후 약 1분 간격의 `pong`, 연결 시도 실패(`connectFailed`), 연결 후 단절(`disconnected`), 중지(`stopped`). `pong`의 `roomMessages`는 연결 이후 받은 일반 대화방 메시지 이벤트 수 |
 | `lastThreadSocketReceive` | WebSocket 수신. `channelCreate`는 글타래 생성, `channelLogCreate`는 답글, `channelMemberReadSeqUpdate`는 본인의 채널 읽음 순번 변경 |
 | `lastThreadWatcherStatus` | 글타래 조회·읽음·중복·알림 판정. `filtered reason=notFollowing`은 팔로우하지 않고 직접 멘션도 받지 않은 경우 |
 | `readSync` | 읽은 대화방의 카드를 정리하는 데 쓰는 경로. `server`(서버), `messengerLog`(메신저 로그), `serverAndMessengerLog`(둘 다). `stopped`이면 자동으로 정리되지 않음 |

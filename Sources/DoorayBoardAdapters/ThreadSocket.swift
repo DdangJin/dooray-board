@@ -10,6 +10,8 @@ public protocol ThreadEventStreaming: AnyObject, Sendable {
 public enum ThreadSocketEvent: Equatable, Sendable {
     case connected(memberId: String)
     case changed(channelId: String, seq: Int64? = nil)
+    /// A message in an ordinary room.
+    case message(channelId: String, seq: Int64? = nil)
     case unfollowed(channelId: String)
     case read(channelId: String, through: Int64)
     case disconnected
@@ -55,6 +57,7 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
         var opened = false
         var awaitingPong = false
         var pongCount = 0
+        var roomMessageCount = 0
 
         init(memberId: String, session: URLSession, socket: URLSessionWebSocketTask, heartbeat: DispatchSourceTimer) {
             self.memberId = memberId
@@ -224,13 +227,16 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
             connection.awaitingPong = false
             connection.pongCount += 1
             if connection.pongCount % 6 == 1 {
-                logger?.log("thread-socket", "pong", fields: ["count": .number(connection.pongCount)])
+                logger?.log("thread-socket", "pong", fields: [
+                    "count": .number(connection.pongCount), "roomMessages": .number(connection.roomMessageCount),
+                ])
             }
             // Reset only after the server has shown the connection is healthy.
             retrySeconds = 1
         }
         for event in decoded.events {
             guard token == generation else { return }
+            if case .message = event { connection.roomMessageCount += 1 }
             receiver?(event)
         }
         guard token == generation else { return }
@@ -314,7 +320,8 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
                     logger.log("thread-socket-rx", "channelMemberReadSeqUpdate", fields: [
                         "channelId": .id(id), "readSeq": .number(seq),
                     ])
-                case .connected, .disconnected: break
+                // Ordinary rooms are far busier than threads. The heartbeat record carries their count instead.
+                case .connected, .disconnected, .message: break
                 }
             }
         }
@@ -326,9 +333,13 @@ final class ThreadSocket: ThreadEventStreaming, @unchecked Sendable {
               DoorayDeepLinkResolver.isStrictAsciiDigits(channelId) else { return nil }
         switch kind {
         case .channelLogCreate:
-            guard DoorayDeepLinkResolver.isStrictAsciiDigits(row["parentChannelId"] as? String) else { return nil }
-            let seq = DoorayChannelLogEntry.wireSequence(row["seq"])
-            return .changed(channelId: channelId, seq: seq == 0 ? nil : seq)
+            let seq = DoorayChannelLogEntry.wireSequence(row["seq"]).flatMap { $0 == 0 ? nil : $0 }
+            // Only a thread's log names a parent room.
+            guard let parent = row["parentChannelId"], !(parent is NSNull) else {
+                return .message(channelId: channelId, seq: seq)
+            }
+            guard DoorayDeepLinkResolver.isStrictAsciiDigits(parent as? String) else { return nil }
+            return .changed(channelId: channelId, seq: seq)
         case .channelCreate:
             guard row["type"] as? String == "thread" else { return nil }
         case .threadChannelMemberJoin:
