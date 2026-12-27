@@ -4240,6 +4240,63 @@ final class AppSessionCoordinatorTests: XCTestCase {
         try expectSummary("Review the owner request", "완료")
     }
 
+    func testMemoryPressureDiscardsOnlyPreCriticalAttachmentResults() async throws {
+        for critical in [false, true] {
+            for alreadyPosted in [false, true] {
+                let settings = SettingsSnapshot(
+                    displayMode: .dedicatedBoard, filterMode: .priorityAll, mentionKeywords: ["@dev"],
+                    playSoundOnHighPriority: true
+                )
+                let h = makeHarness(initialSettings: settings)
+                defer { h.overlay.stop() }
+
+                func webhook(_ id: Int64) -> DoorayNotification {
+                    NotificationClassifier.makeNotification(
+                        recId: id, title: "Dooray! News", subtitle: nil, body: "build-\(id)",
+                        deliveredDate: h.clock.now(), isTest: false, channelId: "\(id)", rule: settings.mentionRule
+                    )
+                }
+                func drain() async {
+                    await withCheckedContinuation { continuation in
+                        DispatchQueue.main.async { continuation.resume() }
+                    }
+                }
+                func visible(_ id: UUID) throws -> DoorayNotification {
+                    try XCTUnwrap(h.engine.snapshot.cards.flatMap(\.messages).first { $0.id == id })
+                }
+
+                let original = webhook(301)
+                let attachment = NotificationAttachment(title: "Build", text: "@dev review", titleLink: nil, colorHex: nil)
+                h.enricher.deferEnrichment = !alreadyPosted
+                h.enricher.nextResult = attachment
+                h.coordinator.handleWatcherEvent(.notifications([original]))
+                XCTAssertEqual(h.enricher.enrichCalls.map(\.0), [original.id])
+                XCTAssertEqual(try visible(original.id).priority, .bot)
+                XCTAssertNil(try visible(original.id).attachment)
+                XCTAssertEqual(h.workspace.soundCount, 0)
+
+                h.coordinator.handleMemoryPressure(critical: critical)
+                if !alreadyPosted { try h.enricher.complete(original.id, with: attachment) }
+                await drain()
+
+                XCTAssertEqual(try visible(original.id).priority, critical ? .bot : .mention)
+                XCTAssertEqual(try visible(original.id).attachment, critical ? nil : attachment)
+                XCTAssertEqual(h.workspace.soundCount, critical ? 0 : 1)
+
+                if critical {
+                    let fresh = webhook(302)
+                    h.enricher.deferEnrichment = false
+                    h.coordinator.handleWatcherEvent(.notifications([fresh]))
+                    await drain()
+                    XCTAssertEqual(try visible(fresh.id).attachment, attachment)
+                    XCTAssertEqual(try visible(fresh.id).priority, .mention)
+                    XCTAssertEqual(h.workspace.soundCount, 1)
+                    XCTAssertNil(try visible(original.id).attachment)
+                }
+            }
+        }
+    }
+
     func testCriticalMemoryPressureStopsBoardSummaryAndIgnoresLateResult() async throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(
             displayMode: .dedicatedBoard, targetDisplayName: "Offscreen Display", targetDisplayId: 1,

@@ -47,6 +47,7 @@ public final class AppSessionCoordinator {
     private var lastFocusActiveLogState: Bool = false
     private var lastFocusDeactivationCount: UInt64 = 0
     private var boardSummaryRequests: [UUID: UUID] = [:]
+    private var attachmentRequestGeneration: UInt64 = 0
 
     public init(
         settingsStore: any SettingsStorePort,
@@ -373,10 +374,11 @@ public final class AppSessionCoordinator {
         for effect in effects {
             switch effect {
             case .requestAttachmentEnrichment(let notification, let channelId):
+                let generation = attachmentRequestGeneration
                 attachmentEnricher.enrich(notification: notification, channelId: channelId) { [weak self] notifId, att in
                     DispatchQueue.main.async { [weak self] in
                         MainActor.assumeIsolated {
-                            guard let self else { return }
+                            guard let self, self.attachmentRequestGeneration == generation else { return }
                             let resolvedAtt = att ?? NotificationAttachment(title: nil, text: nil, titleLink: nil, colorHex: nil)
                             let (_, applyAttEffects) = self.engine.applyAttachment(
                                 notificationId: notifId, channelId: channelId, attachment: resolvedAtt
@@ -736,6 +738,7 @@ public final class AppSessionCoordinator {
 
     public func handleMemoryPressure(critical: Bool) {
         if critical {
+            attachmentRequestGeneration &+= 1
             overlayCoordinator.cancelBannerSummaries()
             boardSummaryRequests.removeAll()
         }

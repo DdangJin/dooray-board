@@ -401,7 +401,12 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         var generation: UInt64 = 0
     }
 
-    // Tenant changes end result ownership; memory pressure only invalidates cache generations.
+    // Critical pressure invalidates queued attachment results before asynchronous cleanup runs.
+    private let attachmentDeliveryLock = NSLock()
+    private var criticalAttachmentGeneration: UInt64 = 0
+    private var appliedCriticalAttachmentGeneration: UInt64 = 0 // enrichQueue only
+
+    // Tenant changes end result ownership independently of memory pressure.
     private let tenantLock = NSLock()
     private var observedTenant = Tenant()
     private var observedSession: (signature: CookieFileSignature, value: String?)?
@@ -817,9 +822,17 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         flight.retry?.token.cancel()
         let isCurrent = purgeGeneration == generation && hasConfirmedAccount(flight.requiredAccount, for: tenant)
         if isCurrent && markAttempted { markAttemptedLocked(key) }
+        let deliveryGeneration = appliedCriticalAttachmentGeneration
         for callback in flight.callbacks {
-            deliverTenantResult(isCurrent ? attachment : nil, fallback: nil, tenant: tenant, requiredAccount: flight.requiredAccount) {
-                callback(key.notificationId, $0)
+            deliverTenantResult(
+                isCurrent ? attachment : nil, fallback: nil, tenant: tenant, requiredAccount: flight.requiredAccount
+            ) { [weak self] result in
+                guard let result, let self,
+                      self.attachmentDeliveryLock.withLock({ self.criticalAttachmentGeneration == deliveryGeneration }) else {
+                    callback(key.notificationId, nil)
+                    return
+                }
+                callback(key.notificationId, result)
             }
         }
     }
@@ -878,6 +891,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     }
 
     public func purgeCachesOnMemoryPressure(critical: Bool) {
+        if critical {
+            attachmentDeliveryLock.withLock { criticalAttachmentGeneration &+= 1 }
+        }
         cookieLock.withLock {
             cachedCookie = nil
             cachedCookieMiss = nil
@@ -887,6 +903,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             guard let self else { return }
             self.invalidateLogCache()
             if critical {
+                self.appliedCriticalAttachmentGeneration &+= 1
                 self.memberNameCache.removeAll()
                 self.cancelEnrichmentFlights()
                 if self.attemptedKeys.count > 100 {

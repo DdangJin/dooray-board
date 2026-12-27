@@ -3373,9 +3373,10 @@ struct DoorayAttachmentEnricherTests {
 
     private enum TenantAttachmentPath: CaseIterable {
         case coldExact, warmExact, coldTextlessFallback, queuedFormerCacheHit
+        case queuedWarningPressure, queuedCriticalPressure
     }
 
-    @Test("Retained notifications cannot receive attachments from a different tenant",
+    @Test("Attachment delivery respects tenant changes and critical memory pressure",
           .timeLimit(.minutes(1)), arguments: TenantAttachmentPath.allCases)
     private func attachmentTenantOwnership(path: TenantAttachmentPath) async throws {
         try await withTempDirectoryAsync { dir in
@@ -3452,19 +3453,35 @@ struct DoorayAttachmentEnricherTests {
             try select(formerHost)
             let retained = notification(1, host: resolver.apiHost)
             try #require(await loadPage()?.entries.first?.attachment?.title == "Former attachment")
-            if path == .queuedFormerCacheHit {
-                // Finish the A cache hit, but don't deliver its callback until B is selected.
-                let lateTitle: String? = await withCheckedContinuation { continuation in
+            if [.queuedFormerCacheHit, .queuedWarningPressure, .queuedCriticalPressure].contains(path) {
+                // Finish the cache hit while delivery is suspended.
+                let results = LockedArray<String?>()
+                do {
                     callbacks.suspend()
                     defer { callbacks.resume() }
-                    enricher.enrich(notification: retained, channelId: channel) { _, attachment in
-                        continuation.resume(returning: attachment?.title)
+                    enricher.enrich(notification: retained, channelId: channel) { id, attachment in
+                        #expect(id == retained.id)
+                        results.append(attachment?.title)
                     }
-                    #expect(enricher.attemptedCountForTesting == 1)
-                    #expect(throws: Never.self) { try select(currentHost) }
+                    try #require(enricher.attemptedCountForTesting == 1)
+                    if path == .queuedFormerCacheHit {
+                        try select(currentHost)
+                    } else {
+                        enricher.purgeCachesOnMemoryPressure(critical: path == .queuedCriticalPressure)
+                    }
                 }
-                #expect(lateTitle == nil)
+                callbacks.sync {}
+                #expect(results.elements == [path == .queuedWarningPressure ? "Former attachment" : nil])
                 #expect(requests.elements == [formerHost])
+                if path != .queuedFormerCacheHit {
+                    let fresh: String? = await withCheckedContinuation { continuation in
+                        enricher.enrich(notification: retained, channelId: channel, bypassAttemptCache: true) { _, attachment in
+                            continuation.resume(returning: attachment?.title)
+                        }
+                    }
+                    #expect(fresh == "Former attachment")
+                    #expect(requests.elements == [formerHost, formerHost])
+                }
                 return
             }
 
