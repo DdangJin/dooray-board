@@ -578,6 +578,78 @@ final class BoardWindowModeUITests: XCTestCase {
         XCTAssertEqual(committedFrames, [dragged])
     }
 
+    func testDisplayResizeWhileBoardIsHiddenFitsAndRestoresSavedFrame() throws {
+        func display(height: Double) -> DisplayDescriptor {
+            let frame = DisplayRect(x: -5000, y: -5000, width: 1280, height: height)
+            return DisplayDescriptor(
+                displayId: displayA.displayId, name: displayA.name, frame: frame, visibleFrame: frame, isPrimary: true
+            )
+        }
+
+        let original = display(height: 1440)
+        let saved = DisplayRect(x: -5100, y: -4100, width: 900, height: 500)
+        var settings = windowSettings(target: original, saved: saved)
+        let box = DisplaysBox([original])
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { box.displays },
+            settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            snoozeOptionsProvider: { [] }
+        )
+        defer { coordinator.stop() }
+
+        var committedFrames: [DisplayRect] = []
+        coordinator.onBoardWindowFrameCommitted = { frame, _ in
+            committedFrames.append(frame)
+            settings.boardWindowFrame = frame
+        }
+        var snapshot = boardSnapshot()
+        func setHidden(_ hidden: Bool) {
+            settings.isBoardHidden = hidden
+            snapshot.isBoardHidden = hidden
+            coordinator.apply([.renderBoard(snapshot)])
+        }
+
+        coordinator.apply([.renderBoard(snapshot)])
+        XCTAssertEqual(DisplayRect(nsRect: try XCTUnwrap(coordinator.boardPanelForTesting).frame), saved)
+        setHidden(true)
+        box.displays = [display(height: 1410)]
+        coordinator.relayoutIfNeeded()
+        XCTAssertNil(coordinator.boardPanelForTesting)
+        setHidden(false)
+        XCTAssertEqual(DisplayRect(nsRect: try XCTUnwrap(coordinator.boardPanelForTesting).frame), saved,
+                       "A resize that does not cut away previously visible content must keep the deliberate left overhang")
+
+        setHidden(true)
+        snapshot.isDisplaySleeping = true
+        coordinator.apply([.renderBoard(snapshot)])
+        coordinator.setDisplaySleeping(true)
+        box.displays = [display(height: 920)]
+        coordinator.relayoutIfNeeded()
+        snapshot.isDisplaySleeping = false
+        coordinator.setDisplaySleeping(false)
+        coordinator.apply([.renderBoard(snapshot)])
+        XCTAssertNil(coordinator.boardPanelForTesting, "Waking the display must not reveal a hidden board")
+        setHidden(false)
+
+        let fitted = DisplayRect(x: -5000, y: -4580, width: 900, height: 500)
+        XCTAssertEqual(DisplayRect(nsRect: try XCTUnwrap(coordinator.boardPanelForTesting).frame), fitted,
+                       "A resize while hidden must not leave the header above the screen")
+        setHidden(true)
+        setHidden(false)
+        XCTAssertEqual(DisplayRect(nsRect: try XCTUnwrap(coordinator.boardPanelForTesting).frame), fitted,
+                       "Reopening while the smaller display remains must not drop the fit")
+
+        setHidden(true)
+        box.displays = [original]
+        coordinator.relayoutIfNeeded()
+        setHidden(false)
+        XCTAssertEqual(DisplayRect(nsRect: try XCTUnwrap(coordinator.boardPanelForTesting).frame), saved,
+                       "Restore the exact saved position, including deliberate overhang")
+        XCTAssertTrue(committedFrames.isEmpty, "Fitting after a hidden resize must not persist the temporary frame")
+        XCTAssertEqual(settings.boardWindowFrame, saved)
+    }
+
     func testTemporaryDisplayShrinkRestoresOpenBoardToSavedFrame() throws {
         let saved = DisplayRect(x: -4900, y: -4900, width: 900, height: 600)
         var settings = windowSettings(target: displayA, saved: saved)

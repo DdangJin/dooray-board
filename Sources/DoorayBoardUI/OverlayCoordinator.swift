@@ -45,7 +45,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     private let pendingFocus = WorkItemBox()
     private var boardPanel: DedicatedBoardPanel?
     private var boardWindowUsedDisplayOverride = false
-    private var boardWindowPlacement: (target: DisplayDescriptor, unclippedFrame: DisplayRect?)?
+    // The intended frame and its reference display survive temporary fits and panel teardown.
+    private var boardWindowPlacement: (target: DisplayDescriptor, frame: DisplayRect)?
     private var latestSnapshot: BoardSnapshot = BoardSnapshot()
     private var isScreenLocked = false
     private var isDisplaySleeping = false
@@ -328,6 +329,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
 
     public func stop() {
         closeBoardPanel()
+        boardWindowPlacement = nil
+        boardWindowUsedDisplayOverride = false
         dismissAllBanners(animated: false)
     }
 
@@ -474,9 +477,9 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                     !returningToSavedPlacement && BoardWindowGeometry.isSameDisplay($0.target, display) ? $0 : nil
                 }
                 // Resolve from saved settings when leaving the temporary display, not from its visible frame.
-                let current = boardPanel.flatMap { panel -> DisplayRect? in
+                let current = previous?.frame ?? boardPanel.flatMap { panel -> DisplayRect? in
                     guard panel.placement == .window, !returningToSavedPlacement else { return nil }
-                    return previous?.unclippedFrame ?? DisplayRect(nsRect: panel.frame)
+                    return DisplayRect(nsRect: panel.frame)
                 }
                 boardWindowUsedDisplayOverride = usesDisplayOverride
                 if let current, let previous,
@@ -491,7 +494,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                         target: display,
                         displays: displays
                     )
-                    boardWindowPlacement = (display, resolved.unclippedFrame)
+                    boardWindowPlacement = (display, resolved.unclippedFrame ?? resolved.frame)
                     boardRect = NSRect(displayRect: resolved.frame)
                     if resolved.shouldPersist && !usesDisplayOverride {
                         placedFrameToPersist = boardRect
@@ -643,7 +646,8 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         let current = windowPanel.map { DisplayRect(nsRect: $0.frame) } ?? settings.boardWindowFrame
         let frame = makeFrame(current, display.visibleFrame)
         if current != frame { interruptPlacementSampling() }
-        boardWindowPlacement = (display, nil)
+        boardWindowPlacement = (display, frame)
+        boardWindowUsedDisplayOverride = settings.cliDisplayOverride != nil
         windowPanel?.updateBoardFrame(NSRect(displayRect: frame))
         if settings.cliDisplayOverride == nil {
             onBoardWindowFrameCommitted?(frame, nil)
@@ -655,15 +659,16 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         let settings = settingsProvider()
         let displays = displaysProvider()
         let target = resolveTargetDisplay(settings: settings, displays: displays)
-        boardWindowPlacement = target.map { ($0, nil) }
-        if settings.cliDisplayOverride != nil, !wasMove { return }
         let rect = DisplayRect(nsRect: frame)
+        boardWindowPlacement = target.map { ($0, rect) }
+        boardWindowUsedDisplayOverride = settings.cliDisplayOverride != nil
+        if boardWindowUsedDisplayOverride, !wasMove { return }
         let holder = BoardWindowGeometry.holdingDisplay(for: rect, in: displays)
         if wasMove {
             let movedToDisplay = holder.flatMap { holder in
                 target.map { BoardWindowGeometry.isSameDisplay($0, holder) } == true ? nil : holder
             }
-            if let movedToDisplay { boardWindowPlacement = (movedToDisplay, nil) }
+            if let movedToDisplay { boardWindowPlacement = (movedToDisplay, rect) }
             if settings.cliDisplayOverride == nil || movedToDisplay != nil {
                 onBoardWindowFrameCommitted?(rect, movedToDisplay)
             }
@@ -677,6 +682,7 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
                 resized = BoardWindowGeometry.clamped(rect, into: target.visibleFrame)
                 boardPanel?.updateBoardFrame(NSRect(displayRect: resized))
             }
+            boardWindowPlacement = (target, resized)
             onBoardWindowFrameCommitted?(resized, nil)
         }
     }
@@ -692,8 +698,6 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         let finish = logger?.beginMemoryMeasurement(.boardClose)
         defer { finish?() }
         boardPanel = nil
-        boardWindowUsedDisplayOverride = false
-        boardWindowPlacement = nil
         panel.orderOut(nil)
         panel.close()
     }
