@@ -109,8 +109,8 @@ public final class AppSessionCoordinator {
             }
         }
 
-        overlayCoordinator.opensRoomOnActivation = { [engine] id in
-            engine.opensRoomOnActivation(cardId: id)
+        overlayCoordinator.cardRoomOpening = { [engine] id in
+            engine.cardRoomOpening(cardId: id)
         }
         overlayCoordinator.onActivationAction = { [workspace] action in
             switch action {
@@ -481,7 +481,7 @@ public final class AppSessionCoordinator {
                 engine.backfillChannelId(title: title, channelId: channelId, tenantHost: tenantHost,
                                          accountGeneration: accountGeneration).effects
             }
-            overlayCoordinator.refreshBannerOpenActionTitle()
+            overlayCoordinator.refreshOpenActionLabels()
         case .channelRead(let channelId, let knownTitles, let observedAt, let tenantHost, let accountGeneration, let clockGeneration):
             if let clockGeneration, clockGeneration != doorayLogWatcher.captureReadClockGeneration() { return }
             threadReplyWatcher?.recordChannelRead(
@@ -507,7 +507,7 @@ public final class AppSessionCoordinator {
             ))
         case .channelTransition(let transition):
             threadReplyWatcher?.recordChannelTransition(transition, activeChannelId: doorayLogWatcher.activeChannelId)
-            overlayCoordinator.refreshBannerOpenActionTitle()
+            overlayCoordinator.refreshOpenActionLabels()
         case .unreadCountIncreased(let oldCount, let newCount):
             threadReplyWatcher?.recordUnreadCountIncreased(
                 delta: max(1, newCount - oldCount),
@@ -654,7 +654,7 @@ public final class AppSessionCoordinator {
     }
 
     public func handleExternalWindowActivationOrSpaceChange() {
-        overlayCoordinator.refreshBannerOpenActionTitle()
+        overlayCoordinator.refreshOpenActionLabels()
         overlayCoordinator.bringBannersToFrontIfNeeded()
     }
 

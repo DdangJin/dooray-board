@@ -1001,7 +1001,7 @@ struct UserNotedWatcherTests {
                 visibleID = try #require(engine.snapshot.cards.first?.id)
                 #expect(engine.snapshot.isNotificationVisible(historical))
             }
-            #expect(!engine.opensRoomOnActivation(cardId: visibleID))
+            #expect(!engine.cardRoomOpening(cardId: visibleID).click)
             let messengerActivation: BoardEffect = displayMode == .banner
                 ? .executeBannerActivation(.activateMessenger, notificationId: historical.id)
                 : .executeActivation(.activateMessenger)
@@ -1365,7 +1365,7 @@ struct UserNotedWatcherTests {
                 #expect(engine.snapshot.isNotificationVisible(unknown))
             }
             #expect(engine.roomMuteTarget(for: unknown) == nil)
-            #expect(!engine.opensRoomOnActivation(cardId: visibleID))
+            #expect(!engine.cardRoomOpening(cardId: visibleID).click)
             #expect(engine.activateNotification(notificationId: unknown.id).contains(messengerActivation))
 
             // Dismissal and replay stay local even after the matching room becomes available.

@@ -2,6 +2,8 @@ import Foundation
 
 // MARK: - Activation, Deep-Link Policy & Display Lifecycle
 
+package typealias CardRoomOpening = (click: Bool, optionClick: Bool)
+
 public enum DoorayMemberID {
     private static let newsTitles = ["Dooray! News", "Dooray! 뉴스", "두레이! 뉴스"]
 
@@ -41,12 +43,16 @@ extension BoardEngine {
         return completeActivation(context: context, optionPressed: optionPressed)
     }
 
-    package func opensRoomOnActivation(cardId: UUID) -> Bool {
-        guard let context = prepareActivationContext(cardId: cardId, backfillCard: false) else { return false }
-        return activationURL(
-            context: context, optionPressed: false,
-            isRunning: workspace?.isDoorayMessengerRunning() ?? true, activeChannelId: readSyncWatcher?.activeChannelId
-        ) != nil
+    package func cardRoomOpening(cardId: UUID) -> CardRoomOpening {
+        guard let context = prepareActivationContext(cardId: cardId, backfillCard: false) else { return (false, false) }
+        let prefersDeepLink = context.settings.useDeepLinkOnCardClick
+        let isRunning = workspace?.isDoorayMessengerRunning() ?? true
+        // Resolve only the gesture that asks for a deep link. A stopped Messenger uses the same link for either gesture.
+        guard activationURL(
+            context: context, optionPressed: !prefersDeepLink,
+            isRunning: isRunning, activeChannelId: readSyncWatcher?.activeChannelId
+        ) != nil else { return (false, false) }
+        return (click: !isRunning || prefersDeepLink, optionClick: !isRunning || !prefersDeepLink)
     }
 
     private struct ActivationContext {

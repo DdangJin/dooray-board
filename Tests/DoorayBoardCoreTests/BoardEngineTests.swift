@@ -510,7 +510,7 @@ struct BoardEngineTests {
         previous.channelIdInferredFromTitle = kind == .inferred
         h.engine.show(previous)
         let previousTarget = try target(previous.id)
-        #expect(h.engine.opensRoomOnActivation(cardId: previousTarget) == (kind == .explicit))
+        #expect(h.engine.cardRoomOpening(cardId: previousTarget).click == (kind == .explicit))
 
         watcher.accountGeneration = 1
         watcher.titleToChannelId.removeAll()
@@ -518,7 +518,7 @@ struct BoardEngineTests {
         h.engine.show(current)
         watcher.titleToChannelId[title] = currentRoom
 
-        #expect(!h.engine.opensRoomOnActivation(cardId: previousTarget))
+        #expect(!h.engine.cardRoomOpening(cardId: previousTarget).click)
         let oldAction: BoardEffect = mode == .banner
             ? .executeBannerActivation(.activateMessenger, notificationId: previous.id)
             : .executeActivation(.activateMessenger)
@@ -527,7 +527,7 @@ struct BoardEngineTests {
         #expect(h.engine.snapshot.recentNotifications.first { $0.id == current.id }?.channelId == nil)
         #expect(h.engine.backfillChannelId(title: title, channelId: currentRoom, tenantHost: host, accountGeneration: 1).effects.isEmpty)
         let currentUnverified = try target(current.id)
-        #expect(!h.engine.opensRoomOnActivation(cardId: currentUnverified))
+        #expect(!h.engine.cardRoomOpening(cardId: currentUnverified).click)
         var evidence = message(0, generation: 1, channelId: currentRoom)
         evidence.channelSeq = 5
         _ = h.engine.correlateReply(evidence, with: current.id)
@@ -649,7 +649,7 @@ struct BoardEngineTests {
         if scenario == "resolver changed" { resolver.nextURLHost = "beta.example" }
 
         if surface != "history" {
-            #expect(h.engine.opensRoomOnActivation(cardId: target) == (scenario == "selected"))
+            #expect(h.engine.cardRoomOpening(cardId: target).click == (scenario == "selected"))
         }
         let effects = h.engine.activateNotification(notificationId: target)
         let action = try #require(effects.compactMap { effect -> ActivationAction? in
@@ -695,7 +695,7 @@ struct BoardEngineTests {
         if lateMapping { watcher.titleToChannelId[title] = "901" }
         let destination = isTest ? explicitID : "901"
         if surface != "history" {
-            #expect(h.engine.opensRoomOnActivation(cardId: target) == (destination != nil))
+            #expect(h.engine.cardRoomOpening(cardId: target).click == (destination != nil))
         }
         let effects = surface == "history"
             ? h.engine.activateNotification(notificationId: target)

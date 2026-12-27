@@ -1509,6 +1509,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
             installExpansion(in: textColumn, card: cardView)
         }
         if isExpanded, let list = messageList, let footer {
+            refreshOpenActionTitle()
             cardView.messageList = list
             list.update(messages: displayMessages, width: textColumnWidth, fontScale: mult,
                         calendar: calendar, mentionBuilder: mentionBuilder,
@@ -1599,7 +1600,6 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         list.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         if let footer {
             linkButton?.cancelPress()
-            refreshOpenActionTitle()
             stack.addArrangedSubview(footer)
             return
         }
@@ -1607,9 +1607,7 @@ public final class BannerPanel: NonActivatingOverlayPanel {
         let collapse = PillActionButton(title: "접기", leadingSymbol: "chevron.up", toolTip: "메시지 접기") { [weak self] in
             self?.toggleExpansion()
         }
-        let title = openActionTitle
-        list.toolTip = "클릭하여 \(title)"
-        let open = PillActionButton(title: title, trailingSymbol: "arrow.up.right", toolTip: title) { [weak card] in
+        let open = PillActionButton(trailingSymbol: "arrow.up.right") { [weak card] in
             card?.onActivate?(false)
         }
         open.onPointerTap = { [weak card] flags in

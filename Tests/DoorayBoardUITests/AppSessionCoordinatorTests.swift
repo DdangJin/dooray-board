@@ -64,6 +64,118 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    func testExpandedBannerOpenLabelsFollowPreferenceInPlace() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .banner, toastDuration: 0, useDeepLinkOnCardClick: true
+        ))
+        defer { h.overlay.stop() }
+        h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+        h.coordinator.handleWatcherEvent(.notifications([
+            bannerNote(1, "First reply"), bannerNote(2, "Second reply")
+        ]))
+        let panel = try XCTUnwrap(h.overlay.activeBannerPanelsForTesting.first)
+        try XCTUnwrap(panel.onToggleExpansionRequested)(panel)
+        let card = try XCTUnwrap(panel.contentView as? BannerCardView)
+        let button = try XCTUnwrap(card.actionButtons.compactMap { $0 as? PillActionButton }
+            .first { $0.title.hasSuffix("열기") })
+        let list = try XCTUnwrap(card.messageList)
+
+        func assertLabels(_ title: String, line: UInt = #line) {
+            XCTAssertTrue(panel.isExpanded, line: line)
+            XCTAssertTrue(card.actionButtons.contains { $0 === button }, line: line)
+            XCTAssertEqual(button.title, title, line: line)
+            XCTAssertEqual(button.toolTip, title, line: line)
+            XCTAssertEqual(button.accessibilityLabel(), title, line: line)
+            XCTAssertEqual(list.toolTip, "클릭하여 \(title)", line: line)
+            XCTAssertEqual(panel.contextMenuForTesting().items.first?.title, title, line: line)
+            XCTAssertEqual(card.accessibilityCustomActions()?.first { $0.name.hasSuffix("열기") }?.name,
+                           title, line: line)
+        }
+
+        assertLabels("대화방 열기")
+        h.coordinator.toggleUseDeepLinkOnCardClick()
+        assertLabels("두레이 메신저 열기")
+        h.coordinator.toggleUseDeepLinkOnCardClick()
+        assertLabels("대화방 열기")
+        h.coordinator.toggleUseDeepLinkOnCardClick()
+        XCTAssertTrue(h.workspace.openedURLs.isEmpty)
+        XCTAssertEqual(h.workspace.activateCount, 0)
+        XCTAssertTrue(button.accessibilityPerformPress())
+        XCTAssertTrue(h.workspace.openedURLs.isEmpty)
+        XCTAssertEqual(h.workspace.activateCount, 1)
+    }
+
+    func testBoardFooterMatchesClickDestination() throws {
+        func footer(in view: NSView) -> NSTextField? {
+            if let label = view as? NSTextField, label.stringValue.hasPrefix("클릭하여 "),
+               !label.isHiddenOrHasHiddenAncestor {
+                return label
+            }
+            return view.subviews.lazy.compactMap { footer(in: $0) }.first
+        }
+
+        for (room, running, activeChannel, enabled, opensRoom, optionOpensRoom) in [
+            (nil as String?, true, nil as String?, true, false, false),
+            ("42", true, nil, true, true, false),
+            ("42", true, nil, false, false, true),
+            ("42", true, "42", true, false, false),
+            ("42", true, "42", false, false, false),
+            ("42", false, nil, false, true, true)
+        ] {
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: .dedicatedBoard, useDeepLinkOnCardClick: enabled
+            ))
+            defer { h.overlay.stop() }
+            h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+            h.workspace.doorayRunning = running
+            h.readSyncWatcher.activeChannelId = activeChannel
+            h.coordinator.handleWatcherEvent(.notifications([
+                DoorayNotification(recId: 1, title: "Room 42", subtitle: nil, body: "Review starts after lunch",
+                                   deliveredDate: h.clock.now(), isTest: false, channelId: room)
+            ]))
+            let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+            panel.contentView?.layoutSubtreeIfNeeded()
+            let card = try XCTUnwrap(panel.cardViewsForTesting.first)
+            let hint = try XCTUnwrap(footer(in: card))
+            let context = "room=\(room ?? "nil"), running=\(running), active=\(activeChannel ?? "nil"), preference=\(enabled)"
+            XCTAssertEqual(hint.stringValue, opensRoom ? "클릭하여 대화방 열기" : "클릭하여 메신저 열기", context)
+            XCTAssertEqual(hint.toolTip?.contains("⌥클릭"), opensRoom != optionOpensRoom, context)
+            XCTAssertEqual(card.contextMenuForTesting().items.first?.title,
+                           opensRoom ? "대화방 열기" : "Dooray 메신저 열기", context)
+            XCTAssertEqual(card.accessibilityCustomActions()?.first { $0.name.hasSuffix("열기") }?.name,
+                           opensRoom ? "대화방 열기" : "Dooray 메신저 열기", context)
+
+            if room != nil, running, activeChannel == nil, enabled {
+                h.readSyncWatcher.activeChannelId = room
+                h.coordinator.handleReadSyncEvent(.channelTransition(ChannelTransitionRecord(
+                    fromChannelId: "99", toChannelId: "42", fromTitle: "Other room", toKnownTitles: []
+                )))
+                XCTAssertEqual(hint.stringValue, "클릭하여 메신저 열기")
+                XCTAssertEqual(hint.toolTip?.contains("⌥클릭"), false)
+                h.readSyncWatcher.activeChannelId = "99"
+                h.coordinator.handleReadSyncEvent(.channelTransition(ChannelTransitionRecord(
+                    fromChannelId: "42", toChannelId: "99", fromTitle: "Room 42", toKnownTitles: []
+                )))
+                XCTAssertEqual(hint.stringValue, "클릭하여 대화방 열기")
+                XCTAssertEqual(hint.toolTip?.contains("⌥클릭"), true)
+            }
+
+            let point = hint.convert(NSPoint(x: hint.bounds.midX, y: hint.bounds.midY), to: nil)
+            func mouse(_ type: NSEvent.EventType) throws -> NSEvent {
+                try XCTUnwrap(NSEvent.mouseEvent(
+                    with: type, location: point, modifierFlags: [], timestamp: 0,
+                    windowNumber: panel.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+                ))
+            }
+            XCTAssertTrue(h.workspace.openedURLs.isEmpty, context)
+            XCTAssertEqual(h.workspace.activateCount, 0, context)
+            card.mouseDown(with: try mouse(.leftMouseDown))
+            card.mouseUp(with: try mouse(.leftMouseUp))
+            XCTAssertEqual(h.workspace.openedURLs.map(\.path), opensRoom ? ["/messenger/channel/42"] : [], context)
+            XCTAssertEqual(h.workspace.activateCount, opensRoom ? 0 : 1, context)
+        }
+    }
+
     func testTestBannerActionsUseOnlyAnExplicitChannelID() throws {
         for channelID in [nil, "902"] as [String?] {
             for surface in ["menu", "footer", "VoiceOver"] {

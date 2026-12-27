@@ -149,7 +149,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     private var canvasMasksPrivateContent = false
 
     public var onCardActivate: ((UUID, Bool) -> Void)?
-    var opensRoomOnActivation: ((UUID) -> Bool)?
+    var cardRoomOpening: ((UUID) -> CardRoomOpening)?
     public var onCardDismiss: ((UUID) -> Void)?
     var resolveRoomMuteTarget: (DoorayNotification) -> RoomMuteTarget? = { .title($0.title) }
     package var onChannelMute: ((RoomMuteTarget) -> Void)?
@@ -748,6 +748,12 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         updateClocks()
         for cardView in cardViews {
             cardView.refreshMessageTimestamps()
+        }
+    }
+
+    func refreshOpenActionHints() {
+        for cardView in cardViews {
+            cardView.refreshOpenActionHint()
         }
     }
 
@@ -2288,8 +2294,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             return self.isVisible && view.window === self && self.cardViewsById[cardId] === view
                 && !self.settings.masksNotificationContent
         }
-        if let opensRoomOnActivation {
-            view.opensRoomOnActivation = { opensRoomOnActivation(cardId) }
+        if let cardRoomOpening {
+            view.cardRoomOpening = { cardRoomOpening(cardId) }
         }
         return view
     }

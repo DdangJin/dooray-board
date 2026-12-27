@@ -41,13 +41,18 @@ public final class BoardCardView: AccessibleCardContainerView {
     private var isExpanded: Bool
     private var fontMultiplier: Double
     private var useDeepLinkOnCardClick: Bool
-    var opensRoomOnActivation: (() -> Bool)?
+    var cardRoomOpening: (() -> CardRoomOpening)? {
+        didSet { refreshOpenActionHint() }
+    }
+
+    private var roomOpening: CardRoomOpening {
+        cardRoomOpening?() ?? (useDeepLinkOnCardClick, !useDeepLinkOnCardClick)
+    }
+
+    private var roomOpenTitle: String { card.isThread ? "글타래 열기" : "대화방 열기" }
 
     private var openActionTitle: String {
-        if opensRoomOnActivation?() ?? useDeepLinkOnCardClick {
-            return card.isThread ? "글타래 열기" : "대화방 열기"
-        }
-        return "Dooray 메신저 열기"
+        roomOpening.click ? roomOpenTitle : "Dooray 메신저 열기"
     }
     private var privacyModeEnabled: Bool
     var isCopyPresentationActive: (() -> Bool)?
@@ -104,6 +109,7 @@ public final class BoardCardView: AccessibleCardContainerView {
     private var pinBadgeView: NSView?
     private var vipBadgeView: NSView?
     private var actionRowView: NSStackView?
+    private weak var openHintLabel: NSTextField?
     private var summaryBadgeLabel: NSTextField?
     private var summaryBadgePill: NSView?
     private var summaryActionTagPill: NSView?
@@ -379,6 +385,7 @@ public final class BoardCardView: AccessibleCardContainerView {
                 self.updateAppearance()
             }
             self.updateRelativeTime()
+            self.refreshOpenActionHint()
             self.syncHoverFromCursor()
             return
         }
@@ -726,8 +733,22 @@ public final class BoardCardView: AccessibleCardContainerView {
         }
     }
 
+    func refreshOpenActionHint() {
+        guard let label = openHintLabel else { return }
+        let opening = roomOpening
+        let title = "클릭하여 \(opening.click ? roomOpenTitle : "메신저 열기")"
+        let details = opening.click
+            ? (card.isThread ? "해당 글타래로 이동합니다" : "해당 대화방으로 이동합니다")
+            : "두레이 메신저를 엽니다"
+        let toolTip = opening.click == opening.optionClick ? details
+            : "\(details) (⌥클릭: \(opening.optionClick ? roomOpenTitle : "재로딩 없이 메신저 열기"))"
+        if label.stringValue != title { label.stringValue = title }
+        if label.toolTip != toolTip { label.toolTip = toolTip }
+    }
+
     private func rebuildContent() {
         contentRebuildCountForTesting += 1
+        openHintLabel = nil
         messageTimeLabels.removeAll(keepingCapacity: true)
         clickableAttachmentBoxes.removeAll()
         mediaViews.forEach { $0.animates = false }
@@ -1272,20 +1293,11 @@ public final class BoardCardView: AccessibleCardContainerView {
 
         var actionViews: [NSView] = []
         if scale == .hero || scale == .large {
-            let openTitle: String
-            if useDeepLinkOnCardClick {
-                openTitle = card.isThread ? "클릭하여 글타래 열기" : "클릭하여 대화방 열기"
-            } else {
-                openTitle = "클릭하여 메신저 열기"
-            }
-            let openHint = NSTextField(labelWithString: openTitle)
+            let openHint = NSTextField(labelWithString: "")
+            openHintLabel = openHint
+            refreshOpenActionHint()
             openHint.font = NSFont.systemFont(ofSize: round(11 * CGFloat(fontMultiplier)), weight: .regular)
             openHint.textColor = BoardColors.textWhite(alpha: highContrast ? 0.88 : 0.72)
-            openHint.toolTip = useDeepLinkOnCardClick
-                ? (card.isThread
-                    ? "해당 글타래로 이동합니다 (⌥클릭: 재로딩 없이 메신저 열기)"
-                    : "해당 대화방으로 이동합니다 (⌥클릭: 재로딩 없이 메신저 열기)")
-                : "메신저 창을 새로고침 없이 앞으로 가져옵니다 (⌥클릭: \(card.isThread ? "글타래" : "대화방") 딥링크 이동)"
             openHint.lineBreakMode = .byTruncatingTail
             openHint.maximumNumberOfLines = 1
             openHint.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)

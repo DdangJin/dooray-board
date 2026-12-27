@@ -4359,11 +4359,11 @@ struct DoorayAttachmentEnricherTests {
             notification.roomReadAccountGeneration = enricher.observedAccountGeneration
             engine.show(notification)
             let cardId = try #require(engine.snapshot.cards.first?.id)
-            let canOpenBeforeProfile = engine.opensRoomOnActivation(cardId: cardId)
+            let canOpenBeforeProfile = engine.cardRoomOpening(cardId: cardId).click
             #expect(!canOpenBeforeProfile)
             try #require(await enricher.authorizeThreadSocket()?.memberId == newMember)
             watcher.readIncrementalForTesting()
-            #expect(!engine.opensRoomOnActivation(cardId: cardId))
+            #expect(!engine.cardRoomOpening(cardId: cardId).click)
             #expect(watcher.lookupChannelId(forTitle: "Ops") == (changesMember ? nil : "101"))
             if watcher.candidateChannelIds(forTitle: "Ops", tenantHost: host).contains("101") {
                 var verified = DoorayNotification(
@@ -4376,7 +4376,7 @@ struct DoorayAttachmentEnricherTests {
                 verified.channelSeq = 5
                 _ = engine.correlateReply(verified, with: notification.id)
             }
-            #expect(engine.opensRoomOnActivation(cardId: cardId) == !changesMember)
+            #expect(engine.cardRoomOpening(cardId: cardId).click == !changesMember)
             if changesMember {
                 let handle = try FileHandle(forWritingTo: log)
                 try handle.seekToEnd()
