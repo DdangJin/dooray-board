@@ -184,6 +184,25 @@ Before publishing a verified draft, the publish job checks all release pages for
 If it finds one, it publishes the draft without making it latest.
 Otherwise, GitHub selects the latest release by creation date and version instead of forcing the newly published draft to be latest.
 
+#### Recovering an interrupted release upload
+
+An interrupted upload can leave a `starter` asset on GitHub. The publish job refuses to use unverified bytes and never deletes the asset.
+If it reports `Incomplete upload (starter)` for a workflow-owned draft:
+
+1. Before changing anything, ensure no release job for the tag is running.
+   In the repository from the failed run, inspect the reported release ID (`GET /repos/{owner}/{repo}/releases/{release_id}`).
+   Confirm it is still a draft, not a prerelease, and authored by `github-actions[bot]`.
+   Its tag and `target_commitish` must match the failed run's verified tag and commit; confirm the tag still resolves to that commit.
+   The first line of the release notes must still match `<!-- dooray-board-release-v1 <tag> <commit SHA> <DMG SHA-256> -->` with that tag and commit and a 64-character lowercase hexadecimal DMG digest.
+   Stop if any check fails. Do not use this procedure on a published release or an unrelated draft.
+2. List the assets for that release ID (`GET /repos/{owner}/{repo}/releases/{release_id}/assets`, all pages).
+   Confirm there is exactly one asset with the reported name and its state is still `starter`.
+   Remove only that incomplete asset manually from the draft. If the editor does not show it, use the asset ID from the verified list with GitHub's single-asset endpoint (`DELETE /repos/{owner}/{repo}/releases/assets/{asset_id}`).
+   Do not remove an uploaded asset, modify the release notes, move the tag, or publish manually.
+3. Rerun the failed publish job using the original build artifact if it is still available.
+   The workflow checks the tag, draft, and remaining assets again before resuming.
+   If a verified checksum remains but the original DMG is unavailable, the job refuses to substitute a rebuild; recover the original artifact rather than changing the draft or deleting the verified checksum.
+
 ## 3. Tests (`Tests/DoorayBoardCoreTests/`, `Tests/DoorayBoardAdaptersTests/`, `Tests/DoorayBoardUITests/`, `test.sh`)
 - **Red → Green → Refactor**: name one behavior and its failure mode before changing production code. Use `swift test --filter 'SuiteName/testName'` and check the test name and failing assertion in the output. A passing test before the fix does not reproduce the defect.
   - Keep the same assertion for the green run. Cover error paths and boundary inputs with isolated fixtures, not live accounts or timing sleeps. Run `./test.sh` after the final edit.

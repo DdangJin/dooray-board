@@ -249,10 +249,23 @@ jobs:
               then .[0].digest | ltrimstr("sha256:")
               else error("asset has no verified digest: " + $name) end' <<< "$assets"
           }
+          refuse_unverified_asset() {
+            local status="$1" name="$2"
+            if [[ "$3" == owned-draft ]] &&
+               jq -e --arg name "$name" '
+                 [.[] | select(.name == $name)] |
+                 length == 1 and .[0].state == "starter"
+               ' <<< "$assets" >/dev/null; then
+              verify_draft
+              fail "Incomplete upload (starter) for $name in workflow-owned draft $TAG_NAME (release ID $release_id). See docs/DEVELOPMENT.md for manual recovery before retrying."
+            fi
+            exit "$status"
+          }
           read_assets() {
+            local context="${1:-}"
             assets="$(list_pages "$releases/$release_id/assets")"
-            dmg_digest="$(asset_digest "$DMG_BASENAME")"
-            checksum_digest="$(asset_digest "$CHECKSUM_NAME")"
+            dmg_digest="$(asset_digest "$DMG_BASENAME")" || refuse_unverified_asset "$?" "$DMG_BASENAME" "$context"
+            checksum_digest="$(asset_digest "$CHECKSUM_NAME")" || refuse_unverified_asset "$?" "$CHECKSUM_NAME" "$context"
             jq -e --arg dmg "$DMG_BASENAME" '
               all(.[] | select(.name == $dmg);
                   .size | type == "number" and floor == . and . > 0 and . <= 50 * 1024 * 1024)
@@ -321,7 +334,7 @@ jobs:
           fi
 
           draft_digest="$(owned_draft_digest "$release")" || fail "Refusing to modify an unrelated draft for $TAG_NAME."
-          read_assets
+          read_assets owned-draft
           jq -e --arg dmg "$DMG_BASENAME" --arg checksum "$CHECKSUM_NAME" \
             'all(.[]; .name == $dmg or .name == $checksum)' <<< "$assets" >/dev/null ||
             fail "Draft $TAG_NAME has unexpected assets."
@@ -344,7 +357,7 @@ jobs:
           if [[ -z "$checksum_digest" ]]; then
             upload_asset "$CHECKSUM_NAME" "$temp/$CHECKSUM_NAME"
           fi
-          read_assets
+          read_assets owned-draft
           [[ "$(jq 'length' <<< "$assets")" == 2 && "$dmg_digest" == "$draft_digest" && "$checksum_digest" == "$expected_checksum" ]] ||
             fail "Draft $TAG_NAME does not contain exactly the verified package pair."
           # Publishing defaults to forcing "Latest". Explicitly keep a newer

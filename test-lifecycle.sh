@@ -2576,7 +2576,8 @@ case "$1 $2" in
                 echo "tag $ANNOTATED_SHA"
             fi
         elif [[ $CASE == moved-create || $CASE == moved-existing ]] ||
-             { [[ $CASE == moved-after-upload ]] && grep -q '^upload ' mutations; }; then
+             { [[ $CASE == moved-after-upload ]] && grep -q '^upload ' mutations; } ||
+             { [[ $CASE == starter-moved-tag && -e remote/assets-read ]]; }; then
             echo "commit $MOVED_SHA"
         else
             echo "commit $EXPECTED_SHA"
@@ -2609,10 +2610,15 @@ case "$1 $2" in
                 [[ -f remote/$name ]] || continue
                 digest=$(shasum -a 256 "remote/$name" | cut -d ' ' -f 1)
                 asset_state=uploaded
-                if [[ $CASE == starter && $name == "$dmg" ]]; then asset_state=starter; fi
+                if [[ $CASE == starter-checksum && $name == SHA256SUMS.txt ||
+                      $CASE == starter* && $CASE != starter-checksum && $name == "$dmg" ]]; then
+                    asset_state=starter
+                fi
                 size=$(wc -c < "remote/$name")
                 jq -n --arg name "$name" --arg digest "sha256:$digest" --arg state "$asset_state" \
-                    --argjson size "$size" '{name:$name, digest:$digest, state:$state, size:$size}'
+                    --argjson size "$size" --arg scenario "$CASE" \
+                    '{name:$name, state:$state, size:$size}
+                     | .digest = (if $scenario == "missing-digest" then null else $digest end)'
             done
         ) | jq -s '[.]'
         ;;
@@ -2631,7 +2637,7 @@ case "$1 $2" in
         ;;
     "api $release/42")
         if [[ $# == 2 ]]; then
-            if [[ $CASE == changed-owner ]]; then jq '.author.login = "other-bot"' "$state"
+            if [[ $CASE == changed-owner || $CASE == starter-changed-owner ]]; then jq '.author.login = "other-bot"' "$state"
             else cat "$state"; fi
         else
             [[ $3 == --method && $4 == PATCH ]] || exit 1
@@ -2753,6 +2759,9 @@ SH
     assert_published_pair
     jq -e '.body == "Published notes must not change"' remote/release.json >/dev/null
     publish_case published-rerun '' ''
+    publish_case starter-published 'asset has no verified digest' ''
+    if grep -Fq 'manual recovery' "$work/log"; then exit 1; fi
+    assert_published_pair
     rm remote/SHA256SUMS.txt
     publish_case published-incomplete 'has no matching checksum' ''
     [[ ! -e remote/SHA256SUMS.txt ]] || exit 1
@@ -2766,18 +2775,48 @@ SH
         seed_release "$kind"
         publish_case "$kind" 'Refusing to modify an unrelated draft' ''
     done
+    seed_release foreign
+    cp "dist/$dmg" remote/
+    publish_case starter-foreign 'Refusing to modify an unrelated draft' ''
+    if grep -Fq 'manual recovery' "$work/log"; then exit 1; fi
+    cmp -s "dist/$dmg" "remote/$dmg"
     seed_release owned
     publish_case duplicate 'multiple releases match the tag' ''
     publish_case changed-owner 'is no longer our draft' ''
     publish_case moved-after-upload 'does not match the verified commit' "upload $dmg"
     jq -e '.draft' remote/release.json >/dev/null
     publish_case starter 'asset has no verified digest' ''
+    grep -Fq "Incomplete upload (starter) for $dmg in workflow-owned draft $TAG_NAME (release ID 42)" "$work/log"
+    grep -Fq 'docs/DEVELOPMENT.md' "$work/log"
+    grep -Fq 'manual recovery' "$work/log"
+    cmp -s owned.json remote/release.json
+    cmp -s "dist/$dmg" "remote/$dmg"
+    publish_case missing-digest 'asset has no verified digest' ''
+    if grep -Fq 'manual recovery' "$work/log"; then exit 1; fi
+    publish_case starter-changed-owner 'is no longer our draft' ''
+    if grep -Fq 'manual recovery' "$work/log"; then exit 1; fi
+    rm -f remote/assets-read
+    publish_case starter-moved-tag 'does not match the verified commit' ''
+    if grep -Fq 'manual recovery' "$work/log"; then exit 1; fi
     touch remote/extra
     publish_case extra-asset 'has unexpected assets' ''
     rm remote/extra
     printf 'different rebuild\n' > "dist/$dmg"
     (cd dist && shasum -a 256 "$dmg" > SHA256SUMS.txt)
     publish_case draft-retry '' $'upload SHA256SUMS.txt\npublish'
+    assert_published_pair
+    [[ $(shasum -a 256 "remote/$dmg" | cut -d ' ' -f 1) == "$original_digest" ]] || exit 1
+
+    seed_release owned
+    printf 'incomplete checksum bytes\n' > remote/SHA256SUMS.txt
+    printf 'synthetic release image\n' > "remote/$dmg"
+    publish_case starter-checksum 'asset has no verified digest' ''
+    grep -Fq "Incomplete upload (starter) for SHA256SUMS.txt in workflow-owned draft $TAG_NAME (release ID 42)" "$work/log"
+    cmp -s owned.json remote/release.json
+    [[ $(<remote/SHA256SUMS.txt) == 'incomplete checksum bytes' ]]
+    # Model the remote asset list after a maintainer removes only the starter.
+    mv remote/SHA256SUMS.txt "$work/recovered-checksum"
+    publish_case after-manual-recovery '' $'upload SHA256SUMS.txt\npublish'
     assert_published_pair
     [[ $(shasum -a 256 "remote/$dmg" | cut -d ' ' -f 1) == "$original_digest" ]] || exit 1
 
@@ -2864,5 +2903,5 @@ SH
         (publish_case "published-size-$size" "$expected" '') || failed=1
     done
     [[ "$failed" == 0 ]] || exit 1
-    printf 'Release tag publication: 39 cases passed.\n'
+    printf 'Release tag publication: 46 cases passed.\n'
 )
