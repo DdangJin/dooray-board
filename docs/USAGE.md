@@ -358,7 +358,8 @@ macOS 집중 모드 연동을 켠 경우, 화면 잠금을 풀 때 집중 모드
 테스트 알림 본문이 옵션처럼 시작하면 `--body="-- 다음 항목"`처럼 등호로 값을 붙이세요.
 
 > [!NOTE]
-> `--status` 및 `--status --json` 출력은 `vipRoomsCount`, `privacyMode`, `temporaryMutedRooms`, `hotKeysEnabled`, `summarizerDetail`, `wapiHost`, `sessionCookie` 등의 상태만 보고하며 **쿠키 값·메시지 본문·내부 도메인은 절대 출력하지 않습니다.**
+> `--status` 및 `--status --json`은 `vipRoomsCount`, `privacyMode`, `temporaryMutedRooms`, `hotKeysEnabled`, `summarizerDetail`, `wapiHost`, `sessionCookie` 등의 상태를 보고합니다.
+> 화면 이름이 나올 수 있지만 주소나 도메인 형태의 이름은 가립니다. **메시지 본문·쿠키 등 인증 정보·내부 도메인은 출력하지 않습니다.**
 
 - `runningPids`: 같은 번들 식별자로 실행 중인 앱의 전체 PID 목록입니다. JSON의 `isRunning`도 이 목록을 기준으로 합니다.
 - `applicationsInstallationPids`: 전체 목록 중 번들 위치가 `/Applications/DoorayBoard.app`과 일치하는 PID입니다. 위치를 확인할 수 없거나 다른 설치본인 PID는 전체 목록에만 남습니다.
@@ -416,6 +417,7 @@ macOS 집중 모드 연동을 켠 경우, 화면 잠금을 풀 때 집중 모드
 ## 6. 로그 확인 & 문제 해결
 
 `--status`와 `--status --json`은 최근 로그 512 KiB에서 이번 실행의 마지막 기록을 찾습니다. 시스템 시각이 뒤로 바뀌어도 실행을 확인할 수 있는 기록은 표시합니다. 이전 실행이나 어느 실행에서 남겼는지 확인할 수 없는 기록은 표시하지 않습니다. 실시간 상태가 아니므로 시각도 확인하세요.
+읽음 동기화 경로는 새 기록이 많아도 확인할 수 있도록 이번 실행에서 마지막으로 확인한 상태를 로그에 다시 남깁니다.
 `displayScope: savedSettingsOnly`는 저장한 화면 설정을 기준으로 조회했다는 뜻입니다. 실행 중인 앱에만 적용한 `--display`는 반영하지 않습니다.
 주소나 도메인 형태의 문자열이 들어간 화면 이름은 두 출력에서 `(name hidden)`으로 표시합니다. 실제 화면 설정과 연결 판정은 바뀌지 않습니다.
 

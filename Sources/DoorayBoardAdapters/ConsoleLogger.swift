@@ -46,9 +46,11 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
     private let retryClock: @Sendable () -> DispatchTime
     private let write: @Sendable (FileHandle, Data) throws -> Void
     private static let retrySeconds = 30
+    private static let diagnosticsReadLimit: UInt64 = 512 * 1024
     private var retryAfter: DispatchTime?
     private var pendingLaunch: (LogEvent, Date)?
     private var readSyncReadiness: [ReadSyncReadiness: (LogEvent, Date)] = [:]
+    private var readinessRefreshOffset: UInt64 = 0
 
     public convenience init(filePath: String? = nil, maxBytes: UInt64 = 5 * 1024 * 1024, keepBytes: Int = 256 * 1024) {
         self.init(filePath: filePath, maxBytes: maxBytes, keepBytes: keepBytes, retryClock: { .now() })
@@ -99,6 +101,7 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
                 if let (launch, date) = self.pendingLaunch {
                     try self.append(launch, at: date, to: file)
                     self.pendingLaunch = nil
+                    self.readinessRefreshOffset = self.size
                 }
                 if !isLaunch { try self.append(event, at: timestamp, to: file) }
                 if self.retryAfter != nil {
@@ -110,6 +113,9 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
                     self.publish(recovered)
                 }
                 try self.rotateIfNeeded(file)
+                if !self.readSyncReadiness.isEmpty, self.size - self.readinessRefreshOffset >= Self.diagnosticsReadLimit / 2 {
+                    try self.appendReadSyncReadiness(to: file, excluding: readiness)
+                }
             } catch {
                 self.fileFailed("writeFailed", error: error)
             }
@@ -210,14 +216,15 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
         try appendReadSyncReadiness(to: file)
     }
 
-    // Quiet sources can stay ready longer than the bounded diagnostics retain their last
-    // transition. Keep the state, with its original timestamp, not old delivery records.
+    // Refresh only the latest transition for each source with its original timestamp,
+    // before new events push it beyond the diagnostic tail.
     private func appendReadSyncReadiness(to file: FileHandle, excluding: ReadSyncReadiness? = nil) throws {
         for source in ReadSyncReadiness.allCases where source != excluding {
             if let (event, timestamp) = readSyncReadiness[source] {
                 try append(event, at: timestamp, to: file)
             }
         }
+        readinessRefreshOffset = size
     }
 
     /// Local file metadata: a PID alone can be reused, and wall-clock time can move backwards.
@@ -311,8 +318,8 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
         if launchTokens?.isEmpty == true { return none }
         if let runningPIDs, runningPIDs.isEmpty || launchedAt == nil { return none }
         guard let file = handle(path, writing: false), let end = try? file.seekToEnd() else { return none }
-        // Read one byte before the 512 KiB budget only to determine whether the first record is complete.
-        let limit: UInt64 = 512 * 1024
+        // Read one byte before the budget only to determine whether the first record is complete.
+        let limit = diagnosticsReadLimit
         let offset = end > limit ? end - limit - 1 : 0
         guard (try? file.seek(toOffset: offset)) != nil,
               let data = try? file.read(upToCount: Int(end - offset)),

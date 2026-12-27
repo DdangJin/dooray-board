@@ -106,7 +106,9 @@ public enum CLIParser {
       --simulate-read-channel <id> Simulate reading a channel (auto-dismiss test)
       --simulate-read-all          Simulate marking all channels read
       --probe-enrich <channelId>   Probe latest attachment block via Dooray WAPI
-      --status [--json]            Print diagnostic summary (no PII/cookies) and exit
+      --status [--json]            Print diagnostic summary and exit
+                                   Display names may appear. Host-like display names are hidden.
+                                   Does not print message contents, credentials, or internal domains.
       --dry-run                    Validate/print remote IPC actions without sending them
       -v, --version                Print version and exit
       -h, --help                   Show this help message and exit

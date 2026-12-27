@@ -360,6 +360,55 @@ for source in [ReadSyncSource.stopped, .messengerLog] {
            "JSON reports file presence separately from an active source in low-power mode")
 }
 
+// Cross the status read budget without approaching the logger's rotation limit.
+NSRunningApplication.running = [.init(processIdentifier: 55, bundleURL: installationURL)]
+@MainActor func checkReadiness(_ source: ReadSyncSource, _ scenario: String, watcherVisible: Bool) throws {
+    for json in [false, true] {
+        Probe.lines.removeAll()
+        printStatus(settingsStore: store, jsonOutput: json)
+        if json {
+            let status = try JSONSerialization.jsonObject(with: Data(Probe.lines.joined().utf8)) as? [String: Any]
+            expect(status?["readSync"] as? String == source.rawValue, "\(scenario): JSON reports recorded readiness")
+            let watcher = status?["lastWatcherStatus"] as? String
+            expect((watcher?.hasSuffix("event=status state=watching") == true) == watcherVisible,
+                   "\(scenario): JSON does not expand the ordinary log read budget")
+        } else {
+            expect(Probe.lines.contains { $0.hasPrefix("readSync: \(source.rawValue) (messengerLog=present)") },
+                   "\(scenario): text reports recorded readiness")
+            expect(Probe.lines.contains { $0.hasPrefix("lastWatcherStatus:") && $0.hasSuffix("event=status state=watching") }
+                   == watcherVisible, "\(scenario): text does not expand the ordinary log read budget")
+        }
+    }
+}
+
+readinessLogger.log("app", "started", fields: ["pid": .number(55)])
+readinessLogger.log("watcher", "status", fields: ["state": "watching"])
+readinessLogger.log(ReadSyncReadiness.server.record(true))
+readinessLogger.log(ReadSyncReadiness.messengerLog.record(true))
+readinessLogger.flush()
+try checkReadiness(.serverAndMessengerLog, "before the log budget", watcherVisible: true)
+
+let fields = Dictionary(uniqueKeysWithValues: (0..<20).map { ("count\($0)", LogValue.number(Int64.max)) })
+let ordinaryEvent = LogEvent("board", "renderRequested", fields: fields)
+@MainActor func fillLogBeyondDiagnosticBudget() throws {
+    func logSize() throws -> Int {
+        let attributes = try FileManager.default.attributesOfItem(atPath: readinessLog.path)
+        return attributes[.size] as? Int ?? 0
+    }
+    let before = try logSize()
+    for _ in 0..<1_000 { readinessLogger.log(ordinaryEvent) }
+    readinessLogger.flush()
+    expect(try logSize() - before > 513 * 1024, "ordinary records exceed the diagnostic budget without rotating")
+}
+
+try fillLogBeyondDiagnosticBudget()
+try checkReadiness(.serverAndMessengerLog, "after ordinary records age out", watcherVisible: false)
+readinessLogger.log(ReadSyncReadiness.server.record(false))
+try fillLogBeyondDiagnosticBudget()
+try checkReadiness(.messengerLog, "after server readiness is withdrawn", watcherVisible: false)
+NSRunningApplication.running = [.init(processIdentifier: 56, bundleURL: installationURL)]
+try checkReadiness(.stopped, "previous run", watcherVisible: false)
+
 exit(Probe.failures == 0 ? 0 : 1)
 SWIFT
 } > "$work/main.swift"
