@@ -508,6 +508,122 @@ struct RoomReadSynchronizerTests {
         #expect(h.applied.elements.map(\.receipt.unsequencedThrough) == [nil])
     }
 
+    @Test("Reconnecting checks only changed partial reads and preserves deliveries without a proven cutoff")
+    func reconnectRecoversPartialReads() {
+        let h = Harness()
+        let unchanged = (200..<260).map { h.room("\($0)", seq: 9, read: 4) }
+        h.fetcher.directory.withLock { $0 = [
+            h.room("101", seq: 5, read: 4), h.room("102", seq: 5, read: 4),
+        ] + unchanged }
+        h.send(.connected)
+        #expect(h.fetcher.logRequests.elements.isEmpty)
+        h.send(.disconnected)
+
+        h.clock.advance(by: 30)
+        let unreadAt = h.clock.now()
+        h.fetcher.directory.withLock { $0 = [
+            h.room("101", seq: 6, read: 5), h.room("102", seq: 7, read: 5),
+        ] + unchanged }
+        h.fetcher.pages.withLock { $0 = [
+            "101": page(entry(5, room: "101", at: unreadAt.addingTimeInterval(-20)), entry(6, room: "101", at: unreadAt)),
+            "102": page(entry(7, room: "102", at: unreadAt)),
+        ] }
+        h.applied.removeAll()
+        h.send(.connected)
+
+        #expect(h.fetcher.requests.elements == ["all", "all"])
+        #expect(h.fetcher.logRequests.elements.sorted() == ["101", "102"])
+        #expect(h.applied.elements.last { $0.receipt.channelId == "101" }?.receipt ==
+            RoomReadReceipt(channelId: "101", through: 5, unsequencedThrough: unreadAt.addingTimeInterval(-1)))
+        #expect(h.applied.elements.filter { $0.receipt.channelId == "102" }.map(\.receipt.unsequencedThrough) == [nil])
+        #expect(h.completeLists.elements == [true, true, false])
+    }
+
+    @Test("Reconnection batches log requests without dropping rooms after the first batch", arguments: [false, true])
+    func reconnectBoundsCutoffRequests(interruptBatch: Bool) {
+        let h = Harness()
+        let ids = (101...135).map(String.init)
+        h.fetcher.directory.withLock { $0 = ids.map { h.room($0, seq: 5, read: 4) } }
+        h.send(.connected)
+        h.send(.disconnected)
+        h.fetcher.directory.withLock { $0 = ids.map { h.room($0, seq: 6, read: 5) } }
+        let unreadAt = h.clock.now()
+        h.fetcher.pages.withLock {
+            $0 = Dictionary(uniqueKeysWithValues: ids.map { id in
+                (id, page(entry(5, room: id, at: unreadAt.addingTimeInterval(-20)), entry(6, room: id, at: unreadAt)))
+            })
+        }
+        h.applied.removeAll()
+        h.send(.connected)
+        h.sync.flushForTesting()
+
+        #expect(h.fetcher.logRequests.elements.count == 16)
+        #expect(h.applied.elements.filter { $0.receipt.unsequencedThrough != nil }.count == 16)
+        #expect(Set(h.applied.elements.filter { $0.receipt.through == 5 }.map(\.receipt.channelId)) == Set(ids))
+
+        if interruptBatch {
+            h.send(.disconnected)
+            h.scheduler.advance(by: 1) { h.sync.flushForTesting() }
+            #expect(h.fetcher.logRequests.elements.count == 16)
+            h.send(.connected)
+            h.sync.flushForTesting()
+        } else {
+            h.scheduler.advance(by: 1) {
+                h.sync.flushForTesting()
+                h.sync.flushForTesting()
+            }
+        }
+        #expect(h.fetcher.logRequests.elements.count == 32)
+        h.scheduler.advance(by: 1) { h.sync.flushForTesting() }
+        let finished = h.applied.elements.filter { $0.receipt.unsequencedThrough != nil }
+        #expect(h.fetcher.logRequests.elements.count == ids.count)
+        #expect(finished.count == ids.count)
+        #expect(Set(finished.map(\.receipt.channelId)) == Set(ids))
+        #expect(h.fetcher.requests.elements == Array(repeating: "all", count: interruptBatch ? 3 : 2))
+    }
+
+    @Test("A failed live detail or log lookup recovers a partial cutoff from the next directory",
+          arguments: [false, true])
+    func failedPartialReadLookupRecovers(failLog: Bool) {
+        let h = Harness()
+        let room = h.room("101", seq: 6, read: 5)
+        h.fetcher.directory.withLock { $0 = [room] }
+        h.send(.connected)
+        #expect(h.fetcher.logRequests.elements.isEmpty)
+        #expect(h.applied.elements.last?.receipt.unsequencedThrough == nil)
+        if failLog {
+            h.fetcher.details.withLock { $0 = ["101": room] }
+        }
+        h.send(.read(channelId: "101", through: 5))
+        #expect(h.applied.elements.last?.receipt.unsequencedThrough == nil)
+
+        let unreadAt = h.clock.now()
+        h.fetcher.pages.withLock {
+            $0 = ["101": page(entry(5, room: "101", at: unreadAt.addingTimeInterval(-20)), entry(6, room: "101", at: unreadAt))]
+        }
+        h.scheduler.advance(by: 60) { h.sync.flushForTesting() }
+        #expect(h.fetcher.requests.elements == ["all", "101", "all"])
+        #expect(h.fetcher.logRequests.elements == (failLog ? ["101", "101"] : ["101"]))
+        #expect(h.applied.elements.last?.receipt ==
+            RoomReadReceipt(channelId: "101", through: 5, unsequencedThrough: unreadAt.addingTimeInterval(-1)))
+    }
+
+    @Test("A persistently failing cutoff lookup does not keep reloading the room directory")
+    func cutoffRecoveryDoesNotPoll() {
+        let h = Harness()
+        let room = h.room("101", seq: 6, read: 5)
+        h.fetcher.directory.withLock { $0 = [room] }
+        h.fetcher.details.withLock { $0 = ["101": room] }
+        h.send(.connected)
+        h.send(.read(channelId: "101", through: 5))
+        for _ in 0..<3 {
+            h.scheduler.advance(by: 60) { h.sync.flushForTesting() }
+        }
+        #expect(h.fetcher.requests.elements == ["all", "101", "all"])
+        #expect(h.fetcher.logRequests.elements == ["101", "101"])
+        #expect(h.applied.elements.allSatisfy { $0.receipt.unsequencedThrough == nil })
+    }
+
     @Test("A read arriving during its own lookup is looked up again")
     func readDuringLookupIsNotLost() {
         let h = Harness()
