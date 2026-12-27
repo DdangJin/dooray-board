@@ -22,6 +22,15 @@ struct AppLifecycleTests {
         try runFixture("UpdateRelaunch", fixtureArguments: ["--parent-timeout"])
     }
 
+    @Test func settingsRestartRejectsReplacedInstallEvenWithKeepAlive() throws {
+        try runFixture("UpdateRelaunch", fixtureArguments: ["--settings-stale-target"])
+    }
+
+    @Test(arguments: ["--helper-stale-target", "--helper-stale-metadata"])
+    func relaunchHelperRejectsTargetChangedAfterHandoff(change: String) throws {
+        try runFixture("UpdateRelaunch", fixtureArguments: [change])
+    }
+
     @Test func screenLockDismissesQuickControl() throws {
         try runFixture("ScreenLock")
     }

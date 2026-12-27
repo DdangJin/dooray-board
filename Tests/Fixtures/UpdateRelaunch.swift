@@ -20,7 +20,35 @@ struct UpdateRelaunchFixture {
         precondition(loginItemManager.legacyLaunchAgentPath == nil, "an empty stale plist is not a configured job")
 
         struct HelperStartFailed: Error {}
-        let bundle = directory.appendingPathComponent("Applications/DoorayBoard.app").path
+        let bundleURL = directory.appendingPathComponent("Applications With Spaces/DoorayBoard.app")
+        let bundle = bundleURL.path
+        let version = "1.16.0"
+        func writeMetadata(id: String) throws {
+            let plist: [String: String] = [
+                "CFBundleIdentifier": id, "CFBundleShortVersionString": version,
+                "CFBundleVersion": version, "CFBundleExecutable": "DoorayBoard",
+            ]
+            let metadata = try PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0)
+            try metadata.write(to: bundleURL.appendingPathComponent("Contents/Info.plist"))
+        }
+        func createBundle() throws {
+            let executable = bundleURL.appendingPathComponent("Contents/MacOS/DoorayBoard")
+            try FileManager.default.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: executable)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+            try writeMetadata(id: AppConstants.bundleID)
+        }
+        try createBundle()
+        var entry = stat()
+        precondition(lstat(bundle, &entry) == 0)
+        let installed = AppUpdateInstallResult(
+            installedVersion: version, bundlePath: bundle,
+            bundleFileIdentity: "\(entry.st_dev):\(entry.st_ino):\(entry.st_birthtimespec.tv_sec)"
+        )
+        func replaceBundle() throws {
+            try FileManager.default.moveItem(at: bundleURL, to: bundleURL.appendingPathExtension("moved"))
+            try createBundle()
+        }
         let prompt = AppDelegate.inAppUpdateDestinationDescription(bundlePath: bundle)
         precondition(prompt.contains(bundle), "the update prompt must identify the current app in the user's Applications folder")
         let pid = ProcessInfo.processInfo.processIdentifier
@@ -35,8 +63,8 @@ struct UpdateRelaunchFixture {
             try process.run()
         }
         func runHelper(_ process: Process) {
-            precondition(process.executableURL?.path == "/bin/sh")
-            precondition(process.arguments?.last == bundle, "helper must open the updated bundle")
+            precondition(process.executableURL?.path == "/bin/bash")
+            precondition(process.arguments?[4] == bundle, "helper must open the updated bundle")
             calls.append("helper")
         }
 
@@ -51,11 +79,25 @@ struct UpdateRelaunchFixture {
         }
         let otherPID = launchdJob(pid: pid + 1, properties: "keepalive | runatload")
         let terminate = { calls.append("terminate") }
+        let current = launchdJob(pid: pid, properties: "keepalive | runatload | inferred program")
+        if CommandLine.arguments.contains("--settings-stale-target") {
+            // A different installation at the remembered path may declare the same ID and version.
+            try replaceBundle()
+            do {
+                try await app.relaunchAfterInAppUpdate(installed, runLookup: { try runLookup($0, output: current) },
+                                                       runHelper: runHelper, terminate: terminate)
+            } catch {
+                precondition(calls.isEmpty, "must keep the running app alive when the installed target changed")
+                return
+            }
+            FileHandle.standardError.write(Data("Settings restart accepted a replaced bundle: \(calls)\n".utf8))
+            exit(EXIT_FAILURE)
+        }
         if CommandLine.arguments.contains("--stalled-stdout") {
             let completeLookingJob = launchdJob(pid: pid, properties: "keepalive | runatload")
             let releaseWriter = DispatchSemaphore(value: 0)
             let writerReleased = DispatchSemaphore(value: 0)
-            try await app.relaunchAfterInAppUpdate(bundlePath: bundle, runLookup: { process in
+            try await app.relaunchAfterInAppUpdate(installed, runLookup: { process in
                 // Withhold EOF independently of the short-lived producer. A bounded
                 // watchdog releases the descriptor even if the test regresses.
                 let output = process.standardOutput as! Pipe
@@ -87,7 +129,7 @@ struct UpdateRelaunchFixture {
         }
         if CommandLine.arguments.contains("--restart-policy") {
             let runAtLoadOnly = launchdJob(pid: pid, properties: "runatload | inferred program")
-            try await app.relaunchAfterInAppUpdate(bundlePath: bundle, runLookup: { try runLookup($0, output: runAtLoadOnly) },
+            try await app.relaunchAfterInAppUpdate(installed, runLookup: { try runLookup($0, output: runAtLoadOnly) },
                                                    runHelper: runHelper, terminate: terminate)
             guard calls == ["helper", "terminate"] else {
                 FileHandle.standardError.write(Data("RunAtLoad without KeepAlive: expected helper then terminate, got \(calls)\n".utf8))
@@ -95,24 +137,23 @@ struct UpdateRelaunchFixture {
             }
             return
         }
-        try await app.relaunchAfterInAppUpdate(bundlePath: bundle, runLookup: { try runLookup($0, output: unrelated) },
+        try await app.relaunchAfterInAppUpdate(installed, runLookup: { try runLookup($0, output: unrelated) },
                                                runHelper: runHelper, terminate: terminate)
         precondition(calls == ["helper", "terminate"], "a stale plist must not suppress restart")
 
         calls.removeAll()
-        try await app.relaunchAfterInAppUpdate(bundlePath: bundle, runLookup: { try runLookup($0, output: otherPID) },
+        try await app.relaunchAfterInAppUpdate(installed, runLookup: { try runLookup($0, output: otherPID) },
                                                runHelper: runHelper, terminate: terminate)
         precondition(calls == ["helper", "terminate"], "a loaded job with a different PID does not own this process")
 
         calls.removeAll()
-        let current = launchdJob(pid: pid, properties: "keepalive | runatload | inferred program")
-        try await app.relaunchAfterInAppUpdate(bundlePath: bundle, runLookup: { try runLookup($0, output: current) },
+        try await app.relaunchAfterInAppUpdate(installed, runLookup: { try runLookup($0, output: current) },
                                                runHelper: runHelper, terminate: terminate)
         precondition(calls == ["terminate"], "a managed instance should let launchd restart it")
 
         calls.removeAll()
         do {
-            try await app.relaunchAfterInAppUpdate(bundlePath: bundle, runLookup: { try runLookup($0, output: unrelated) },
+            try await app.relaunchAfterInAppUpdate(installed, runLookup: { try runLookup($0, output: unrelated) },
                                                    runHelper: { process in
                 runHelper(process)
                 throw HelperStartFailed()
@@ -123,6 +164,8 @@ struct UpdateRelaunchFixture {
         }
 
         let parentTimesOut = CommandLine.arguments.contains("--parent-timeout")
+        let helperTargetReplaced = CommandLine.arguments.contains("--helper-stale-target")
+        let helperMetadataChanged = CommandLine.arguments.contains("--helper-stale-metadata")
         let parentMarker = directory.appendingPathComponent("parent-running")
         try Data().write(to: parentMarker)
         let fakeOpen = directory.appendingPathComponent("fake-open")
@@ -132,14 +175,14 @@ struct UpdateRelaunchFixture {
         let attemptedBundle = Pipe()
         let guidance = Pipe()
         var shell: Process?
-        try await app.relaunchAfterInAppUpdate(bundlePath: bundle, runLookup: { try runLookup($0, output: unrelated) },
+        try await app.relaunchAfterInAppUpdate(installed, runLookup: { try runLookup($0, output: unrelated) },
                                                runHelper: { process in
-            precondition(process.executableURL?.path == "/bin/sh")
+            precondition(process.executableURL?.path == "/bin/bash")
             var arguments = process.arguments!
             // Run the helper with a synthetic parent and no live process or UI operations.
             arguments[1] = """
                 IFS= read -r released || exit 98
-                parent_marker=$3
+                parent_marker=$6
                 kill() { [ -f "$parent_marker" ]; }
                 wait_for_parent() { :; }
                 show_alert() {
@@ -147,11 +190,10 @@ struct UpdateRelaunchFixture {
                     printf 'alert:%s\\n' "$last" >&2
                 }
                 """ + "\n" + arguments[1]
-                    .replacingOccurrences(of: "/usr/bin/open", with: "\"$4\"")
+                    .replacingOccurrences(of: "/usr/bin/open", with: "\"$7\"")
                     .replacingOccurrences(of: "/usr/bin/osascript", with: "show_alert")
                     .replacingOccurrences(of: "/bin/sleep", with: "wait_for_parent")
             arguments += [parentMarker.path, fakeOpen.path]
-            process.executableURL = URL(fileURLWithPath: "/bin/bash")
             process.arguments = arguments
             process.standardInput = gate
             process.standardOutput = attemptedBundle
@@ -159,6 +201,8 @@ struct UpdateRelaunchFixture {
             try process.run()
             shell = process
         }, terminate: {
+            if helperTargetReplaced { try! replaceBundle() }
+            if helperMetadataChanged { try! writeMetadata(id: "com.example.other-app") }
             if !parentTimesOut { try! FileManager.default.removeItem(at: parentMarker) }
             gate.fileHandleForWriting.write(Data("start helper\n".utf8))
             gate.fileHandleForWriting.closeFile()
@@ -166,9 +210,18 @@ struct UpdateRelaunchFixture {
         let child = shell!
         child.waitUntilExit()
         let openedBundle = String(decoding: attemptedBundle.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        let diagnostic = String(decoding: guidance.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        if helperTargetReplaced || helperMetadataChanged {
+            guard openedBundle.isEmpty, child.terminationStatus != 0,
+                  diagnostic.contains("설치 위치"), diagnostic.contains("alert:\(bundle)\n"),
+                  !diagnostic.contains("직접 열어 주세요") else {
+                FileHandle.standardError.write(Data("Helper must not open or recommend opening the replaced bundle; opened: \(String(reflecting: openedBundle)), stderr: \(String(reflecting: diagnostic))\n".utf8))
+                exit(EXIT_FAILURE)
+            }
+            return
+        }
         precondition(openedBundle == (parentTimesOut ? "" : "\(bundle)\n"),
                      "the helper must attempt to open the updated bundle only after its parent exits")
-        let diagnostic = String(decoding: guidance.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         if child.terminationStatus == 0 || !diagnostic.contains("직접 열어 주세요") || !diagnostic.contains("alert:\(bundle)\n") {
             let reason = parentTimesOut ? "parent timeout" : "open failure"
             let failure = "Expected manual restart guidance after \(reason); helper exit \(child.terminationStatus), stderr: \(String(reflecting: diagnostic))\n"

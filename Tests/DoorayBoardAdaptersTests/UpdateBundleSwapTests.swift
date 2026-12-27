@@ -55,7 +55,7 @@ struct UpdateBundleSwapTests {
                 #expect(!FileManager.default.fileExists(atPath: target.path))
             }
 
-            let retained = try UpdateBundleSwap(at: target).install(validateExisting: { _ in }) { staged in
+            let (_, retained) = try UpdateBundleSwap(at: target).install(validateExisting: { _ in }) { staged in
                 try writeBundle("new", at: staged)
             }
             #expect(retained == nil)
@@ -167,7 +167,7 @@ struct UpdateBundleSwapTests {
                 try #require(access(directory.path, W_OK) == -1 && errno == EACCES)
             }
 
-            let reported = try UpdateBundleSwap(at: target).install(validateExisting: { _ in }) { staged in
+            let (_, reported) = try UpdateBundleSwap(at: target).install(validateExisting: { _ in }) { staged in
                 workspace = staged.deletingLastPathComponent()
                 try writeBundle("new", at: staged)
             }

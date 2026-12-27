@@ -266,6 +266,10 @@ do {
     expect(version == payloadVersion, "cleanup failure should not change the installed version")
     if case .success(let result) = installed {
         expect(result.requiresRelaunch && result.bundlePath == target.path, "cleanup warning should retain the restart target")
+        var entry = stat()
+        expect(lstat(target.path, &entry) == 0, "the restart target should exist")
+        expect(result.bundleFileIdentity == "\(entry.st_dev):\(entry.st_ino):\(entry.st_birthtimespec.tv_sec)",
+               "restart must remember the published bundle, not the retained old bundle")
         let retainedPath = result.retainedWorkspacePath.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
         expect(workspaces.count == 1 && retainedPath == workspaces.first?.resolvingSymlinksInPath().path,
                "installation should report the actual retained directory (reported \(retainedPath ?? "none"), found \(workspaces.map(\.path)))")

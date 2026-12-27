@@ -276,11 +276,13 @@ extension AppDelegate {
         Task {
             defer { isPresentingUpdateRestart = false }
             do {
-                try await relaunchAfterInAppUpdate(bundlePath: installed.bundlePath)
+                try await relaunchAfterInAppUpdate(installed)
             } catch {
                 let failed = NSAlert()
                 failed.messageText = "자동 재시작 실패"
-                failed.informativeText = "새 버전은 설치되었습니다. DoorayBoard를 종료한 뒤 다음 위치의 앱을 다시 열어 주세요.\n\n\(installed.bundlePath)"
+                failed.informativeText = error is ChangedUpdateRestartTarget
+                    ? "설치 위치에서 업데이트한 DoorayBoard를 확인할 수 없습니다. 설치 상태를 확인한 뒤 다시 시도해 주세요.\n\n\(installed.bundlePath)"
+                    : "새 버전은 설치되었습니다. DoorayBoard를 종료한 뒤 다음 위치의 앱을 다시 열어 주세요.\n\n\(installed.bundlePath)"
                 failed.alertStyle = .warning
                 failed.addButton(withTitle: "확인")
                 failed.window.level = level
@@ -289,8 +291,32 @@ extension AppDelegate {
         }
     }
 
+    private struct ChangedUpdateRestartTarget: Error {}
+
+    private static func matchesInstalledUpdate(_ installed: AppUpdateInstallResult) -> Bool {
+        let bundle = URL(fileURLWithPath: installed.bundlePath)
+        let contents = bundle.appendingPathComponent("Contents")
+        let metadata = contents.appendingPathComponent("Info.plist")
+        let macOS = contents.appendingPathComponent("MacOS")
+        let executable = macOS.appendingPathComponent("DoorayBoard")
+        var entry = stat()
+        func hasType(_ url: URL, _ type: mode_t) -> Bool {
+            lstat(url.path, &entry) == 0 && entry.st_mode & S_IFMT == type
+        }
+        guard hasType(bundle, S_IFDIR), hasType(contents, S_IFDIR), hasType(metadata, S_IFREG),
+              hasType(macOS, S_IFDIR), hasType(executable, S_IFREG), access(executable.path, X_OK) == 0,
+              let data = try? Data(contentsOf: metadata),
+              let plist = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
+              plist["CFBundleIdentifier"] as? String == AppConstants.bundleID,
+              plist["CFBundleShortVersionString"] as? String == installed.installedVersion,
+              plist["CFBundleVersion"] as? String == installed.installedVersion,
+              plist["CFBundleExecutable"] as? String == "DoorayBoard",
+              hasType(bundle, S_IFDIR) else { return false }
+        return "\(entry.st_dev):\(entry.st_ino):\(entry.st_birthtimespec.tv_sec)" == installed.bundleFileIdentity
+    }
+
     func relaunchAfterInAppUpdate(
-        bundlePath: String,
+        _ installed: AppUpdateInstallResult,
         runLookup: @escaping @Sendable (Process) throws -> Void = { try $0.run() },
         runHelper: (Process) throws -> Void = { try $0.run() },
         terminate: () -> Void = { NSApp.terminate(nil) }
@@ -301,9 +327,11 @@ extension AppDelegate {
                 continuation.resume(returning: Self.legacyLaunchAgentWillRestart(pid: pid, run: runLookup))
             }
         }
+        // Validate after the asynchronous lookup, including when launchd will restart us.
+        guard Self.matchesInstalledUpdate(installed) else { throw ChangedUpdateRestartTarget() }
         if !managedRestart {
             let helper = Process()
-            helper.executableURL = URL(fileURLWithPath: "/bin/sh")
+            helper.executableURL = URL(fileURLWithPath: "/bin/bash")
             helper.arguments = [
                 "-c",
                 """
@@ -315,16 +343,42 @@ extension AppDelegate {
                         i=$((i + 1))
                     done
                 }
-                wait_for_exit "$1" && /usr/bin/open "$2" && exit 0
-                printf '자동 재시작 실패. 기존 앱을 종료한 뒤 다음 위치의 DoorayBoard를 직접 열어 주세요: %s\\n' "$2" >&2
+                matches_install() {
+                    local app=$1 identity=$2 version=$3 bundle_id=$4
+                    local contents=$app/Contents plist=$app/Contents/Info.plist
+                    local macos=$app/Contents/MacOS executable=$app/Contents/MacOS/DoorayBoard
+                    [ -d "$app" ] && [ ! -L "$app" ] &&
+                        [ -d "$contents" ] && [ ! -L "$contents" ] &&
+                        [ -d "$macos" ] && [ ! -L "$macos" ] &&
+                        [ -f "$plist" ] && [ ! -L "$plist" ] &&
+                        [ -f "$executable" ] && [ ! -L "$executable" ] && [ -x "$executable" ] &&
+                        [ "$(/usr/bin/plutil -extract CFBundleIdentifier raw -expect string -o - "$plist" 2>/dev/null)" = "$bundle_id" ] &&
+                        [ "$(/usr/bin/plutil -extract CFBundleShortVersionString raw -expect string -o - "$plist" 2>/dev/null)" = "$version" ] &&
+                        [ "$(/usr/bin/plutil -extract CFBundleVersion raw -expect string -o - "$plist" 2>/dev/null)" = "$version" ] &&
+                        [ "$(/usr/bin/plutil -extract CFBundleExecutable raw -expect string -o - "$plist" 2>/dev/null)" = DoorayBoard ] &&
+                        [ "$(/usr/bin/stat -f '%d:%i:%B' "$app" 2>/dev/null)" = "$identity" ]
+                }
+
+                parent_exited=false
+                wait_for_exit "$1" && parent_exited=true
+                guidance="기존 앱을 종료한 뒤 다음 위치의 DoorayBoard를 직접 열어 주세요."
+                if ! matches_install "$2" "$3" "$4" "$5"; then
+                    guidance="설치 위치에서 업데이트한 DoorayBoard를 확인할 수 없습니다. 설치 상태를 확인한 뒤 다시 시도해 주세요."
+                elif [ "$parent_exited" = true ]; then
+                    /usr/bin/open "$2" && exit 0
+                fi
+                printf '자동 재시작 실패. %s: %s\\n' "$guidance" "$2" >&2
                 /usr/bin/osascript -e 'on run argv' \
-                    -e 'display alert "DoorayBoard 자동 재시작 실패" message ("새 버전은 설치되었습니다. 기존 앱을 종료한 뒤 다음 위치의 앱을 직접 열어 주세요:" & return & item 1 of argv) as warning giving up after 60' \
-                    -e 'end run' "$2" >/dev/null
+                    -e 'display alert "DoorayBoard 자동 재시작 실패" message (item 1 of argv & return & item 2 of argv) as warning giving up after 60' \
+                    -e 'end run' "$guidance" "$2" >/dev/null
                 exit 1
                 """,
                 "_",
                 "\(pid)",
-                bundlePath,
+                installed.bundlePath,
+                installed.bundleFileIdentity,
+                installed.installedVersion,
+                AppConstants.bundleID,
             ]
             try runHelper(helper)
         }

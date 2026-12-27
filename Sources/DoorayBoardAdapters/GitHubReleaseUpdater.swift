@@ -428,7 +428,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
             let mayNeedTCCRegrant = AppUpdatePolicy.isAdHocSignature(codesignOutput: infoRes.stderr)
 
             // Prepare a private sibling copy and detach before replacing the installed app.
-            let retainedWorkspace = try swap.install(validateExisting: { installedApp in
+            let (identity, retainedWorkspace) = try swap.install(validateExisting: { installedApp in
                 guard let plist = Self.bundleInfo(at: installedApp),
                       (plist["CFBundleIdentifier"] as? String) == AppConstants.bundleID,
                       let installedVersion = plist["CFBundleShortVersionString"] as? String,
@@ -461,6 +461,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
             return .success(AppUpdateInstallResult(
                 installedVersion: release.version,
                 bundlePath: bundlePath,
+                bundleFileIdentity: identity,
                 requiresRelaunch: true,
                 mayNeedTCCRegrant: mayNeedTCCRegrant,
                 retainedWorkspacePath: retainedWorkspace?.path

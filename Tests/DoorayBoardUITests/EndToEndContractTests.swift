@@ -334,7 +334,9 @@ final class EndToEndContractTests: XCTestCase {
         }
         func installUpdate(release: AppReleaseInfo, completion: @escaping @Sendable (Result<AppUpdateInstallResult, AppUpdateError>) -> Void) {
             _ = release
-            completion(.success(AppUpdateInstallResult(installedVersion: "1.11.0", bundlePath: "/Applications/DoorayBoard.app")))
+            completion(.success(AppUpdateInstallResult(
+                installedVersion: "1.11.0", bundlePath: "/Applications/DoorayBoard.app", bundleFileIdentity: "1:2:3"
+            )))
         }
     }
 

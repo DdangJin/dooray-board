@@ -40,11 +40,16 @@ final class UpdateBundleSwap {
     private struct Identity: Equatable {
         let device: dev_t
         let inode: ino_t
+        let birthSecond: Int
 
         init(_ entry: stat) {
             device = entry.st_dev
             inode = entry.st_ino
+            birthSecond = entry.st_birthtimespec.tv_sec
         }
+
+        // Match /usr/bin/stat -f '%d:%i:%B' in the detached restart helper.
+        var restartToken: String { "\(device):\(inode):\(birthSecond)" }
 
         init?(at path: URL) {
             var entry = stat()
@@ -53,12 +58,12 @@ final class UpdateBundleSwap {
         }
     }
 
-    /// Returns the private workspace if publication succeeded but cleanup left it behind.
+    /// Returns the published identity and the workspace if cleanup left it behind.
     func install(
         rename: Rename = renameItem,
         validateExisting: (URL) throws -> Void,
         prepare: (URL) throws -> Void
-    ) throws -> URL? {
+    ) throws -> (identity: String, retainedWorkspace: URL?) {
         let workspace = target.deletingLastPathComponent()
             .appendingPathComponent(".DoorayBoard.update.\(UUID().uuidString)", isDirectory: true)
         guard mkdir(workspace.path, 0o700) == 0 else {
@@ -66,9 +71,10 @@ final class UpdateBundleSwap {
         }
         let staged = workspace.appendingPathComponent(target.lastPathComponent, isDirectory: true)
         let fm = FileManager.default
+        let identity: String
         do {
             try prepare(staged)
-            try publish(staged, rename: rename, validateExisting: validateExisting)
+            identity = try publish(staged, rename: rename, validateExisting: validateExisting)
         } catch let conflict as Conflict where conflict.recoveryDirectory != nil {
             throw conflict
         } catch {
@@ -80,18 +86,19 @@ final class UpdateBundleSwap {
         // report the enclosing workspace without turning success into a failure.
         do {
             try fm.removeItem(at: workspace)
-            return nil
+            return (identity, nil)
         } catch {
             var entry = stat()
-            return lstat(workspace.path, &entry) == -1 && errno == ENOENT ? nil : workspace
+            return (identity, lstat(workspace.path, &entry) == -1 && errno == ENOENT ? nil : workspace)
         }
     }
 
+    @discardableResult
     func publish(
         _ staged: URL,
         rename: Rename = renameItem,
         validateExisting: (URL) throws -> Void
-    ) throws {
+    ) throws -> String {
         // build.sh holds this same directory lock through verification and rollback.
         let directory = open(target.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard directory >= 0 else {
@@ -118,7 +125,7 @@ final class UpdateBundleSwap {
                 throw Conflict(recoveryDirectory: nil)
             }
             guard Identity(at: target) == update else { throw Conflict(recoveryDirectory: nil) }
-            return
+            return update.restartToken
         }
         let existing = try Self.identity(of: originalFD)
         guard Identity(at: target) == existing else { throw Conflict(recoveryDirectory: nil) }
@@ -134,6 +141,7 @@ final class UpdateBundleSwap {
             let restored = Self.restoreDisplaced(staged, at: target, update: update, rename: rename)
             throw Conflict(recoveryDirectory: restored ? nil : workspace)
         }
+        return update.restartToken
     }
 
     private static func restoreDisplaced(_ staged: URL, at target: URL, update: Identity, rename: Rename) -> Bool {
