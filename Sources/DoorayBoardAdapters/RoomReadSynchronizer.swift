@@ -106,8 +106,7 @@ public enum RoomDirectoryUpdate: Sendable {
 /// Activity from an unlisted room prompts a refresh before titles can identify deliveries again.
 /// After that, a read event only prompts a lookup: it cannot show whether a newer message is still unread.
 ///
-/// A delivery whose title cannot name its room is identified by the one room whose log holds the same message.
-/// The candidates are the rooms sharing the title or, for a title no room has, those that just received a message.
+/// For a title-only delivery, verify the message in one room's log rather than trusting the directory title.
 public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private static let maxLogs: Int64 = 100
     private static let directoryCutoffBatchSize = 16
@@ -144,6 +143,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         var rooms: Set<String> = []
         var messageRooms: Set<String> = []
         var hasIncompleteMessageHistory = false
+        var hasCompleteMessageWindow = false
         var attempts = 0
         var isDue = true
         var queuedResolution: UUID?
@@ -193,6 +193,9 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private var retry: (any SchedulerToken)?
     // A room with a title delivers under it, so it is never the source of a title that no room has.
     private var titledRooms: Set<String> = []
+    private var smallDirectory: Set<String>?
+    private var observingMessagesSince: Date?
+    private var verifiesAccountOwnedTitles: Bool { directoryWatcher?.ownsTitleMappingCache == true }
 
     // Previous positions and failures select work only. Every receipt comes from the current connection.
     private var directoryHost: String?
@@ -245,19 +248,28 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
               accountGenerationProvider(delivery.tenantHost) == generation else { return }
         queue.async { [weak self] in
             guard let self, self.accountGenerationProvider(delivery.tenantHost) == generation,
-                  delivery.recId > 0, !delivery.isTest, delivery.thread == nil,
+                  delivery.recId > 0, !delivery.isTest, !delivery.hasUnverifiedTenantOrigin, delivery.thread == nil,
+                  delivery.channelId == nil || delivery.channelIdInferredFromTitle,
                   !delivery.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            if self.verifiesAccountOwnedTitles {
+                guard let sender = delivery.sender, !ChannelTitleMatcher.normalize(sender).isEmpty else { return }
+            }
             self.retainDeliveries(tenantHost: delivery.tenantHost, accountGeneration: generation)
             guard !self.unidentified.contains(where: { $0.delivery.hasSameLocalDelivery(as: delivery) }) else { return }
             if self.unidentified.count >= Self.maxUnidentified { self.unidentified.removeFirst() }
             var sample = delivery
+            if sample.channelIdInferredFromTitle {
+                sample.channelId = nil
+                sample.channelIdInferredFromTitle = false
+            }
             sample.attachment = nil
             var item = Unidentified(delivery: sample, accountGeneration: generation)
             if sample.tenantHost == self.tenantHost {
                 if let incompleteThrough = self.incompleteMessageHistoryThrough, sample.deliveredDate <= incompleteThrough {
                     item.hasIncompleteMessageHistory = true
                 } else {
-                    for message in self.recentMessageWindows where !self.titledRooms.contains(message.room) {
+                    for message in self.recentMessageWindows
+                    where self.verifiesAccountOwnedTitles || !self.titledRooms.contains(message.room) {
                         _ = item.recordMessage(in: message.room, during: message.window)
                     }
                 }
@@ -310,7 +322,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
 
     private func recordMessage(in id: String, at receivedAt: Date, tenantHost: String?) {
         guard isCurrentConnection, self.tenantHost == tenantHost,
-              pendingPublications > 0 || !titledRooms.contains(id) else { return }
+              verifiesAccountOwnedTitles || pendingPublications > 0 || !titledRooms.contains(id) else { return }
         let window = receivedAt.addingTimeInterval(-Self.matchWindow)...receivedAt.addingTimeInterval(Self.matchWindow)
         retainMessageWindow(window, for: id, receivedAt: receivedAt)
         var isNewCandidate = false
@@ -361,6 +373,19 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     }
 
     private func reset(tenantHost: String?, accountGeneration: UInt64?) {
+        if verifiesAccountOwnedTitles, let observingMessagesSince {
+            let now = clock.now()
+            for index in unidentified.indices {
+                let date = unidentified[index].delivery.deliveredDate
+                if now > date.addingTimeInterval(Self.matchWindow),
+                   observingMessagesSince <= date.addingTimeInterval(-Self.matchWindow),
+                   !unidentified[index].hasIncompleteMessageHistory {
+                    unidentified[index].hasCompleteMessageWindow = true
+                }
+            }
+        }
+        observingMessagesSince = accountGeneration == nil ? nil : clock.now()
+        smallDirectory = nil
         connection &+= 1
         self.accountGeneration = accountGeneration
         self.tenantHost = tenantHost
@@ -525,8 +550,11 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 }
                 if sync.hasCompleteTitles {
                     sync.titledRooms = Set(served.lazy.filter(\.hasTitle).map(\.receipt.channelId))
+                    sync.smallDirectory = served.count <= Self.maxCandidates
+                        ? Set(served.lazy.map(\.receipt.channelId)) : nil
                 } else {
                     sync.titledRooms.removeAll()
+                    sync.smallDirectory = nil
                     sync.scheduleDirectoryReload()
                 }
                 sync.logger?.log("read-sync", "directoryLoaded", fields: titleCounts)
@@ -721,6 +749,21 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
 
     private func candidateRooms(for item: Unidentified) -> (Set<String>, Date?) {
         let titled = candidates(item.delivery.title, tenantHost)
+        if verifiesAccountOwnedTitles {
+            guard !item.hasIncompleteMessageHistory else { return ([], nil) }
+            let date = item.delivery.deliveredDate
+            let closesAt = date.addingTimeInterval(Self.matchWindow)
+            // For a small directory we can inspect every room, including at startup when
+            // there is not yet a full socket window. Otherwise activity narrows the search.
+            if let smallDirectory {
+                return (smallDirectory.union(titled).union(item.messageRooms), closesAt)
+            }
+            guard !item.messageRooms.isEmpty, item.hasCompleteMessageWindow
+                    || observingMessagesSince.map({ $0 <= date.addingTimeInterval(-Self.matchWindow) }) == true else {
+                return ([], nil)
+            }
+            return (titled.union(item.messageRooms), closesAt)
+        }
         if !titled.isEmpty { return (titled, nil) }
         guard !item.hasIncompleteMessageHistory else { return ([], nil) }
         // Once full, the retained set cannot prove completeness even if a room now has a title.
@@ -792,7 +835,11 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 : matches.count > 1 ? "sharedBody"
                 : rooms.contains(where: { pages[$0]?.hasUndecodableRows == true }) ? "incompleteLogs"
                 : rooms.contains(where: { pages[$0].map { !Self.coversMatchWindow($0, startingAt: earliestMatch) } == true }) ? "truncatedLogs"
-                : matches.isEmpty ? "noMatch" : nil
+                : matches.isEmpty ? "noMatch"
+                : verifiesAccountOwnedTitles && matches[0].sender.map({ ChannelTitleMatcher.normalize($0).isEmpty }) != false
+                    ? "unverifiedSender"
+                : verifiesAccountOwnedTitles && smallDirectory == nil && !item.messageRooms.contains(matches[0].channelId ?? "")
+                    ? "unobservedRoom" : nil
             guard let reason else {
                 let message = matches[0]
                 let id = item.delivery.id

@@ -17,9 +17,19 @@ extension BoardEngine {
         failedSummaryFingerprintOrder.append(fingerprint)
     }
 
+    // An account-owned directory describes candidates, not the source of an OS delivery.
+    var requiresVerifiedRoomIdentity: Bool { readSyncWatcher?.ownsTitleMappingCache == true }
+
     func resolveChannelIdIfMissingLocked(_ notification: DoorayNotification, settings: SettingsSnapshot) -> DoorayNotification {
         var copy = notification
-        if !copy.isTest, copy.channelId == nil, copy.thread == nil, canUseCurrentTitleMapping(for: copy),
+        if requiresVerifiedRoomIdentity && !copy.isTest {
+            if copy.channelIdInferredFromTitle { copy.revokeTitleInferredChannel() }
+            if copy.conversationChannelId == nil {
+                copy.requiresRoomVerification = true
+                copy.hasAmbiguousConversationTitle = canUseCurrentTitleMapping(for: copy)
+                    && readSyncWatcher?.isTitleMappingAmbiguous(copy.title) == true
+            }
+        } else if !copy.isTest, copy.channelId == nil, copy.thread == nil, canUseCurrentTitleMapping(for: copy),
            let mapping = channelMappingForTitleLocked(copy.title, settings: settings), canUseCurrentTitleMapping(for: copy) {
             if let id = mapping.id {
                 copy.channelId = id
@@ -301,7 +311,15 @@ extension BoardEngine {
         guard !item.isTest else { return false }
         let isRoomCorrelation = matchedID != nil && item.recId == 0 && !item.isThread
         func matchesReceipt(_ message: DoorayNotification, id: UUID) -> Bool {
-            (!isRoomCorrelation || item.roomReadAccountGeneration != nil) && message.containsOwnedReceipt(id: id, matching: item)
+            if isRoomCorrelation {
+                guard item.roomReadAccountGeneration != nil else { return false }
+                if requiresVerifiedRoomIdentity, !message.channelIdInferredFromTitle,
+                   let verified = message.conversationChannelId,
+                   verified != item.conversationChannelId || message.isThread {
+                    return false
+                }
+            }
+            return message.containsOwnedReceipt(id: id, matching: item)
         }
         let recentIndex: Int?
         if let matchedID {
@@ -1433,7 +1451,7 @@ extension BoardEngine {
         card.channelId = primaryID
         card.isVIP = settings.isVIPChannel(title: latest.title, thread: latest.thread)
         guard card.retainedMessages.dropFirst().contains(where: {
-            latest.hasAmbiguousConversationTitle || $0.hasAmbiguousConversationTitle
+            latest.blocksTitleGrouping || $0.blocksTitleGrouping
                 || !$0.hasSameConversationScope(as: latest)
                 || $0.conversationChannelId != latest.conversationChannelId || $0.thread != latest.thread
         }) else { return [] }
@@ -1575,7 +1593,7 @@ extension BoardEngine {
     private func canUseNonDMRoomLearning(for item: DoorayNotification) -> Bool {
         // Shared titles cannot supply room identity, but a channel ID still can.
         !item.isTest && !item.hasUnverifiedTenantOrigin
-            && (!item.hasAmbiguousConversationTitle || item.channelId?.isEmpty == false)
+            && (!item.blocksTitleGrouping || item.channelId?.isEmpty == false)
     }
 
     func recordChannelTypeObservationLocked(_ item: DoorayNotification) {
@@ -1618,7 +1636,7 @@ extension BoardEngine {
         boardDirty: inout Bool,
         effects: inout [BoardEffect]
     ) {
-        guard !item.isTest, !item.hasUnverifiedTenantOrigin,
+        guard !item.isTest, !item.hasUnverifiedTenantOrigin, !item.requiresRoomVerification,
               item.sender == nil,
               NotificationClassifier.isStandaloneWebhookBroadcastCandidate(item.cleanBody) else {
             return

@@ -680,6 +680,12 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    private final class FakeRoomResolver: RoomResolverPort {
+        var onResolved: (@Sendable (DoorayNotification, UUID) -> Void)?
+        private(set) var asked: [UUID] = []
+        func resolve(_ delivery: DoorayNotification) { asked.append(delivery.id) }
+    }
+
     private struct Harness {
         let clock: FixedClock
         let calendar: FixedCalendar
@@ -708,7 +714,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
         logger: (any LoggerPort)? = nil,
         bannerCalendar: Calendar? = nil,
         canResolveDeepLink: Bool = true,
-        makeFocusWatcher: ((FixedClock) -> any FocusModeWatcherPort)? = nil
+        makeFocusWatcher: ((FixedClock) -> any FocusModeWatcherPort)? = nil,
+        roomResolver: (any RoomResolverPort)? = nil
     ) -> Harness {
         let clock = FixedClock(now)
         let cal = FixedCalendar()
@@ -771,6 +778,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             focusWatcher: makeFocusWatcher?(clock) ?? focus,
             attachmentEnricher: enricher,
             threadReplyWatcher: threadReplyWatcher,
+            roomResolver: roomResolver,
             summarizer: summarizer,
             loginItemManager: loginItem,
             updater: updater,
@@ -4305,11 +4313,12 @@ final class AppSessionCoordinatorTests: XCTestCase {
     }
 
     func testThreadReplyWatcherWiringForwardsEventsAndIngestsReplies() async {
+        let resolver = FakeRoomResolver()
         let h = makeHarness(initialSettings: SettingsSnapshot(
             displayMode: .dedicatedBoard,
             targetDisplayName: "Offscreen Display",
             targetDisplayId: 1
-        ))
+        ), roomResolver: resolver)
         defer { h.overlay.stop() }
         h.coordinator.wire()
 
@@ -4348,10 +4357,13 @@ final class AppSessionCoordinatorTests: XCTestCase {
         )
         h.readSyncWatcher.titleToChannelId[osNotif.title] = "ch-dm"
         h.coordinator.handleWatcherEvent(.notifications([osNotif]))
-        var resolvedOSNotification = osNotif
-        resolvedOSNotification.channelId = "ch-dm"
-        resolvedOSNotification.channelIdInferredFromTitle = true
-        XCTAssertEqual(h.threadReplyWatcher.deliveredOSNotifications, [resolvedOSNotification])
+        let verified = NotificationClassifier.makeNotification(
+            recId: 501, title: osNotif.title, subtitle: nil, body: "방을 확인한 메시지",
+            deliveredDate: h.clock.now(), isTest: false, channelId: "401", rule: h.settings.load().mentionRule
+        )
+        h.coordinator.handleWatcherEvent(.notifications([verified]))
+        XCTAssertEqual(h.threadReplyWatcher.deliveredOSNotifications, [osNotif, verified])
+        XCTAssertEqual(resolver.asked, [osNotif.id])
 
         let thread = ThreadIdentity(channelId: "44830001", parentChannelId: "32520001", parentRoom: "Monitor Alerts", topic: "메모리 오류")
         let title = "Monitor Alerts | 메모리 오류"

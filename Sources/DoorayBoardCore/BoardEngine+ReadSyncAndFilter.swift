@@ -20,7 +20,8 @@ extension BoardEngine {
             return cursor.sequence.revision
         }
         return readSyncWatcher?.isAlreadyRead(
-            channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate,
+            channelId: requiresVerifiedRoomIdentity && item.channelIdInferredFromTitle ? nil : item.channelId,
+            title: item.title, deliveredDate: item.deliveredDate,
             tenantHost: item.tenantHost, accountGeneration: item.roomReadAccountGeneration
         ) == true ? 0 : nil
     }
@@ -39,6 +40,7 @@ extension BoardEngine {
             if let cutoffDate, item.receipt.roomReadAccountGeneration != accountGeneration || item.receipt.date > cutoffDate {
                 return false
             }
+            if requiresVerifiedRoomIdentity { return !item.channelIdInferredFromTitle && item.channelId == channelId }
             if let itemChannel = item.channelId {
                 return itemChannel == channelId && (!item.channelIdInferredFromTitle
                     || allowsChannelMappingLocked(item.title, channelId: channelId, settings: settings))
@@ -76,6 +78,7 @@ extension BoardEngine {
                 guard let cursor, cursor.through == seq, cursor.revision > revision else { return false }
             }
             let itemChannel = item.channelId
+            if requiresVerifiedRoomIdentity && (itemChannel == nil || item.channelIdInferredFromTitle) { return false }
             if let itemSeq = item.channelSeq {
                 return advancesRead && itemChannel == channelId && itemSeq <= seq
             }
@@ -114,6 +117,7 @@ extension BoardEngine {
         // An inferred ID can be stale. Only the current, unambiguous title mapping identifies those rooms.
         func room(of item: NotificationReadMetadata) -> String? {
             if let id = item.channelId, !item.channelIdInferredFromTitle { return id }
+            guard !requiresVerifiedRoomIdentity else { return nil }
             if let known = roomsByTitle[item.title] { return known }
             let id = lookupChannelIdForTitleLocked(item.title, settings: settings)
             roomsByTitle[item.title] = .some(id)

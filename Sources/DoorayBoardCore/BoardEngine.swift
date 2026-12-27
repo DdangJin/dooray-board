@@ -258,7 +258,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 room = .channel(channelId)
             } else {
                 // An ambiguous title cannot identify a room across separate banner groups or cards.
-                guard !anchor.hasAmbiguousConversationTitle else { return nil }
+                guard !anchor.blocksTitleGrouping else { return nil }
                 room = .title(ChannelTitleMatcher.normalize(title))
             }
         }
@@ -546,7 +546,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 item, batch: notifications, rule: settings.mentionRule, isVIP: isVIP,
                 replaying: origin == .replay, effects: &effects
             )
-            logger?.log("board", "accepted", fields: item.acceptedLogFields.merging(["coalesced": .bool(wasCoalesced)], uniquingKeysWith: { _, value in value }))
+            logger?.log("board", "accepted", fields: item.acceptedLogFields(
+                hasTitleCandidate: item.requiresRoomVerification && readSyncWatcher?.lookupChannelId(forTitle: item.title) != nil
+            ).merging(["coalesced": .bool(wasCoalesced)], uniquingKeysWith: { _, value in value }))
             acceptedCount += 1
             if origin == .replay { replayCandidates.append(item) }
             lastTargetCardId = cardId
@@ -744,7 +746,9 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 replayCandidates.append(item)
                 if keepReplayBatch { replayBannerIDs.insert(banner.id) }
             }
-            logger?.log("toast", "accepted", fields: item.acceptedLogFields)
+            logger?.log("toast", "accepted", fields: item.acceptedLogFields(
+                hasTitleCandidate: item.requiresRoomVerification && readSyncWatcher?.lookupChannelId(forTitle: item.title) != nil
+            ))
             presentationEffects.append(.showBanner(banner))
         }
 

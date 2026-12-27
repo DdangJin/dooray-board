@@ -537,7 +537,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         let localReadMatches = accountGenerationProvider == nil
             || (tenantHost == appliedHost && accountGeneration == appliedAccountGeneration)
         let allRead = localReadMatches ? lastAllReadAt : nil
-        let resolvedChId = (channelId?.isEmpty == false) ? channelId : titleMappingLocked(for: title)?.channelId
+        let resolvedChId = (channelId?.isEmpty == false) ? channelId
+            : ownsTitleMappingCache ? nil : titleMappingLocked(for: title)?.channelId
         let channelRead = localReadMatches ? resolvedChId.flatMap { lastReadAtByChannel[$0] } : nil
         let serverCutoff = tenantHost == appliedHost && accountGeneration == appliedAccountGeneration
             ? resolvedChId.flatMap { serverReadCutoffsByChannel[$0] } : nil

@@ -3773,7 +3773,8 @@ struct DoorayAttachmentEnricherTests {
             let (enricher, watcher, engine) = try makeInstance()
             watcher.seedForTesting()
             var notification = DoorayNotification(
-                recId: 10, title: "Ops", subtitle: nil, body: "New alert", deliveredDate: clock.now(), isTest: false
+                recId: 10, title: "Ops", subtitle: "Sender", body: "New alert", sender: "Sender",
+                deliveredDate: clock.now(), isTest: false
             )
             notification.tenantHost = host
             notification.roomReadAccountGeneration = enricher.observedAccountGeneration
@@ -3783,8 +3784,20 @@ struct DoorayAttachmentEnricherTests {
             #expect(!canOpenBeforeProfile)
             try #require(await enricher.authorizeThreadSocket()?.memberId == newMember)
             watcher.readIncrementalForTesting()
-            #expect(engine.opensRoomOnActivation(cardId: cardId) == !changesMember)
+            #expect(!engine.opensRoomOnActivation(cardId: cardId))
             #expect(watcher.lookupChannelId(forTitle: "Ops") == (changesMember ? nil : "101"))
+            if watcher.candidateChannelIds(forTitle: "Ops", tenantHost: host).contains("101") {
+                var verified = DoorayNotification(
+                    recId: 0, title: notification.title, subtitle: notification.subtitle, body: notification.body,
+                    sender: notification.sender, deliveredDate: notification.deliveredDate,
+                    isTest: false, channelId: "101"
+                )
+                verified.tenantHost = host
+                verified.roomReadAccountGeneration = enricher.observedAccountGeneration
+                verified.channelSeq = 5
+                _ = engine.correlateReply(verified, with: notification.id)
+            }
+            #expect(engine.opensRoomOnActivation(cardId: cardId) == !changesMember)
             if changesMember {
                 let handle = try FileHandle(forWritingTo: log)
                 try handle.seekToEnd()

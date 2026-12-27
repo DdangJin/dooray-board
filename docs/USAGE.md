@@ -353,16 +353,16 @@ DoorayBoard는 macOS 알림 센터 SQLite DB(`~/Library/Group Containers/group.c
 | `readSync` | 읽은 대화방의 카드를 정리하는 데 쓰는 경로. `server`(서버), `messengerLog`(메신저 로그), `serverAndMessengerLog`(둘 다). `stopped`이면 자동으로 정리되지 않음 |
 | `messengerLog` | 메신저 로그 파일 유무. Dooray Messenger 4.1.1부터는 `missing`이 정상 |
 | `roomDirectory` | 서버 대화방 목록의 방 수(`rooms`), 제목 없는 단체 대화방 수(`untitledRooms`), 상대 이름을 얻지 못한 1:1 대화방 수(`unnamedDirect`) |
-| `deliveriesWithoutRoom` | 이번 실행에서 방을 정하지 못하고 받은 알림 수. 목록에 없는 제목(`unknownTitle`)과 여러 방이 함께 쓰거나 목록 재확인으로 사용을 보류한 제목(`sharedTitle`) |
+| `deliveriesWithoutRoom` | 이번 실행에서 방을 정하지 못하고 받은 알림 수. 목록에 없는 제목(`unknownTitle`), 여러 방에서 쓰거나 목록 재확인 중인 제목(`sharedTitle`), 후보 방은 하나지만 아직 확인하지 않은 제목(`unverifiedTitle`) |
 | `lastWatcherStatus` / `lastDoorayLogStatus` | macOS 알림 감시 상태 / 메신저 로그에서 관찰한 최근 동작 |
 
 **한 답글 추적:** `threadId`와 `seq`가 같은 줄을 비교합니다. `detected`는 보드에 전달, `matchedOS`는 macOS 알림과 일치, `accepted`는 보드 또는 배너에서 수락했다는 뜻입니다.
 일반 대화도 포함하는 읽음 이벤트에는 `channelId`와 `readSeq`를 씁니다.
 
-**방 ID가 없는 알림:** `[board] event=accepted`의 `room=sharedTitle`은 같은 제목의 대화방이 여럿이거나 목록을 다시 확인하는 중이라 제목을 믿을 수 없다는 뜻이고, `room=unknownTitle`은 대화방 목록에 없는 제목이라는 뜻입니다.
+**방 ID가 없는 알림:** `[board] event=accepted`의 `room=sharedTitle`은 같은 제목의 방이 여럿이거나 목록을 다시 확인하는 중이라는 뜻입니다. `room=unknownTitle`은 목록에 없는 제목, `room=unverifiedTitle`은 목록에 후보가 하나 있지만 메시지를 확인하기 전인 제목입니다.
 `unknownTitle`이 많으면 `[read-sync] event=directoryLoaded`에서 제목 없는 단체 대화방(`untitledRooms`)과 상대 이름을 얻지 못한 1:1 대화방(`unnamedDirect`)의 수를 확인하세요. 그런 방을 읽으면 `event=roomRead`에 `hasTitle=false`가 남습니다.
  상대 ID가 있지만 이름을 얻지 못한 방이 있으면 이름을 다시 확인할 때까지 제목만으로는 대화방을 열거나 읽음 처리하지 않습니다. 방 ID를 확인한 읽음은 계속 반영됩니다.
-두 경우 모두 방을 찾으면 `[read-sync] event=roomIdentified`가 남습니다. 찾지 못하면 `roomUnidentified`와 이유가 남습니다: 같은 내용이 여러 방에 있음(`sharedBody`), 일치하는 메시지 없음(`noMatch`), 조회 실패(`fetchFailed`).
+방을 찾으면 `[read-sync] event=roomIdentified`가 남습니다. 대조했지만 찾지 못하면 `roomUnidentified`와 그 이유가 남습니다. 예를 들어 같은 내용이 여러 방에 있거나(`sharedBody`), 보낸 사람을 확인하지 못했거나(`unverifiedSender`), 서버 조회가 실패한 경우(`fetchFailed`)입니다.
 
 **`event=messageAnomaly` 확인:** 이 경고에는 본문, 발신자, 대화방 이름이나 ID를 기록하지 않습니다.
 
@@ -457,14 +457,14 @@ grep -E 'event=placementGeometry|operation=board(FullScreen|Window)Settle' ~/Lib
   - 메신저에서 로그인 세션이 바뀌면 현재 계정을 다시 확인할 때까지 서버에서 받은 일반 대화방 목록과 읽음 상태를 반영하지 않습니다.
   - 계정 전환 무렵에 도착해 어느 계정의 것인지 확인할 수 없는 알림은 계정별 읽음 상태로 자동 정리하지 않습니다.
   - 서버에서 대화방을 모두 읽었다고 확인할 수 없으면 첫 미읽음 메시지의 시각을 확인할 수 있을 때만 그보다 앞서 도착한 순번 없는 알림을 정리합니다. 서버의 메시지 기록이 불완전해 첫 미읽음 메시지를 확인할 수 없으면 순번 없는 알림은 남깁니다. 순번이 확인된 알림은 일시정지 중 모은 알림을 열 때도 도착 시각이 아닌 읽음 순번으로 판단합니다.
-- **이름이 같은 대화방이나 글타래**: 제목만으로 대상을 구분할 수 없으면 임의로 연결하거나 읽음으로 처리하지 않습니다.
+- **방 ID 없이 받은 알림**: 제목이 같은 방이 목록에 하나뿐이어도 방을 확인하기 전에는 다른 카드와 묶거나 방의 읽음 상태를 적용하지 않습니다. 카드를 열면 메신저만 열립니다.
   - 계정을 바꾼 직후에도 새로 받은 메시지의 방이 새 계정의 목록에서 확인되지 않으면 제목만 있는 카드는 메신저만 엽니다.
     방 ID를 이미 확인한 카드는 해당 방을 엽니다.
   - 전체 대화방 목록을 다시 받은 뒤에는 서버에서만 확인한 이전 이름으로 이름이 바뀌었거나 나간 대화방을 연결하지 않습니다.
   - 대화방은 메시지 내용으로 방을 찾습니다. 이미 읽은 메시지는 방을 늦게 찾아도 카드에서 사라지며, 읽지 않은 새 메시지는 남습니다.
   - 방을 찾은 카드에서는 대화방을 열거나 숨길 수 있습니다.
-  - 제목 없는 단체 대화방처럼 목록에 없는 제목은 알림이 온 뒤 5초까지 후보를 모은 다음 확인합니다. 해당 시각의 수신 기록이 일부 사라졌으면 남은 후보만으로 방을 정하지 않습니다.
-  - 두 방에 같은 내용이 거의 동시에 왔거나, 후보 방의 기록이 부족하거나, macOS 알림에 본문이 없으면 방을 정하지 않습니다. 이 카드는 직접 닫을 수 있습니다.
+  - 알림이 온 뒤 5초까지 후보를 모읍니다. 후보가 5곳을 넘거나 기록이 부족하면 방을 정하지 않습니다.
+  - 여러 방에 같은 내용이 거의 동시에 왔거나 보낸 사람·본문을 확인할 수 없으면 방을 정하지 않습니다. 이 카드는 직접 닫을 수 있습니다.
 
 </details>
 

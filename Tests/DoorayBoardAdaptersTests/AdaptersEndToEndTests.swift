@@ -315,7 +315,10 @@ struct AdaptersEndToEndTests {
             try #require(groupBot.priority == .bot)
             #expect(displayedPriority(groupBot) == nil)
             if learnBeforeAmbiguity {
-                let sameRoom = notification(2, "I will check the deployment")
+                let maybeSameRoom = notification(2, "I will check the deployment")
+                try #require(maybeSameRoom.priority == .dm)
+                #expect(displayedPriority(maybeSameRoom) == .dm)
+                let sameRoom = notification(6, "I will check the deployment", channelId: "201")
                 try #require(sameRoom.priority == .dm)
                 #expect(displayedPriority(sameRoom) == nil)
                 try logRoom("202")

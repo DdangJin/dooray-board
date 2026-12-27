@@ -454,30 +454,22 @@ public final class AppSessionCoordinator {
             onStatusIconNeedsUpdate?()
         case .notifications(let items):
             applyNotificationEffects { engine.showBatch(items, bypassFilter: false) }
-            if let roomResolver {
-                for item in items where !item.hasUnverifiedTenantOrigin && item.channelId == nil && item.thread == nil
-                    && doorayLogWatcher.lookupChannelId(forTitle: item.title) == nil {
-                    roomResolver.resolve(item)
+            guard roomResolver != nil || threadReplyWatcher != nil else { return }
+            let recent = engine.snapshot.recentNotifications
+            for var item in items where !item.hasUnverifiedTenantOrigin {
+                if item.channelIdInferredFromTitle {
+                    item.channelId = nil
+                    item.channelIdInferredFromTitle = false
                 }
-            }
-            if let threadReplyWatcher {
-                let recent = engine.snapshot.recentNotifications
-                for var item in items where !item.hasUnverifiedTenantOrigin {
-                    if item.channelId == nil, let id = doorayLogWatcher.lookupChannelId(forTitle: item.title) {
-                        item.channelId = id
-                        item.channelIdInferredFromTitle = true
-                    }
-                    // A server-first delivery has already consumed this OS sample.
-                    if item.recId > 0, let merged = recent.first(where: { $0.hasSameOSRecord(as: item) }) {
-                        item.channelSeq = merged.channelSeq
-                        item.channelLogId = merged.channelLogId
-                        if item.channelSeq != nil || item.channelLogId != nil {
-                            item.channelId = merged.channelId
-                            item.channelIdInferredFromTitle = merged.channelIdInferredFromTitle
-                        }
-                    }
-                    threadReplyWatcher.recordOSNotificationDelivered(item)
+                // A server-first delivery may have already supplied verified identity.
+                if item.recId > 0, let merged = recent.first(where: { $0.hasSameOSRecord(as: item) }),
+                   !merged.channelIdInferredFromTitle, merged.channelSeq != nil || merged.channelLogId != nil {
+                    item.channelSeq = merged.channelSeq
+                    item.channelLogId = merged.channelLogId
+                    item.channelId = merged.channelId
                 }
+                if item.channelId == nil, item.thread == nil { roomResolver?.resolve(item) }
+                threadReplyWatcher?.recordOSNotificationDelivered(item)
             }
         }
     }

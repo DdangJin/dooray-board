@@ -94,7 +94,7 @@ extension BoardEngine {
             if mayNavigate, let id = _snapshot.cards[cardIdx].channelId, let anchor {
                 channelId = validatedActivationChannelId(id, for: anchor)
             }
-            if mayNavigate, _snapshot.cards[cardIdx].channelId == nil,
+            if mayNavigate, !requiresVerifiedRoomIdentity, _snapshot.cards[cardIdx].channelId == nil,
                !_snapshot.cards[cardIdx].containsOnlyTest,
                let resolved = lookupChannelIdForTitleLocked(cardTitle, settings: settings),
                !resolved.isEmpty {
@@ -122,7 +122,7 @@ extension BoardEngine {
             if mayNavigate {
                 if let id = banner.channelId {
                     channelId = validatedActivationChannelId(id, for: banner)
-                } else if !banner.isTest {
+                } else if !requiresVerifiedRoomIdentity, !banner.isTest {
                     channelId = lookupChannelIdForTitleLocked(cardTitle, settings: settings)
                 }
             }
@@ -132,7 +132,9 @@ extension BoardEngine {
         }
 
         var navChannelId = channelId
-        if mayNavigate, navChannelId == nil, let parentTitle = thread?.parentRoom {
+        if mayNavigate, navChannelId == nil, requiresVerifiedRoomIdentity {
+            navChannelId = thread?.parentChannelId
+        } else if mayNavigate, navChannelId == nil, let parentTitle = thread?.parentRoom {
             navChannelId = lookupChannelIdForTitleLocked(parentTitle, settings: settings)
             if navChannelId == nil {
                 let strippedParent = ChannelTitleMatcher.strippingMultiTenantPrefix(parentTitle)
@@ -161,11 +163,7 @@ extension BoardEngine {
     }
 
     private func validatedActivationChannelId(_ id: String, for item: DoorayNotification) -> String? {
-        if item.channelIdInferredFromTitle, readSyncWatcher?.ownsTitleMappingCache == true,
-           readSyncWatcher?.lookupChannelId(forTitle: item.title) != id {
-            return nil
-        }
-        return id
+        requiresVerifiedRoomIdentity && item.channelIdInferredFromTitle ? nil : id
     }
 
     private func activationMemberIDLocked(settings: SettingsSnapshot) -> String? {
@@ -260,14 +258,16 @@ extension BoardEngine {
             let mappingHost = deepLinkResolver?.apiHost?.lowercased()
             let mayNavigate = canUseCurrentTitleMapping(for: recent)
             var directChannelId = mayNavigate ? recent.channelId.flatMap { validatedActivationChannelId($0, for: recent) } : nil
-            if mayNavigate, recent.channelId == nil,
+            if mayNavigate, !requiresVerifiedRoomIdentity, recent.channelId == nil,
                !recent.isTest,
                let mapped = lookupChannelIdForTitleLocked(recent.title, settings: settings),
                !mapped.isEmpty {
                 directChannelId = mapped
             }
             var navChannelId = directChannelId
-            if mayNavigate, navChannelId == nil, let parentTitle = recent.thread?.parentRoom {
+            if mayNavigate, navChannelId == nil, requiresVerifiedRoomIdentity {
+                navChannelId = recent.thread?.parentChannelId
+            } else if mayNavigate, navChannelId == nil, let parentTitle = recent.thread?.parentRoom {
                 navChannelId = lookupChannelIdForTitleLocked(parentTitle, settings: settings)
                 if navChannelId == nil {
                     let strippedParent = ChannelTitleMatcher.strippingMultiTenantPrefix(parentTitle)

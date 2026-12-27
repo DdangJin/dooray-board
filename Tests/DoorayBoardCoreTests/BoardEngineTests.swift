@@ -81,8 +81,9 @@ struct BoardEngineTests {
             return item
         }
         for next in [
-            item(1, "배포 알림"), item(2, "운영"), item(3, "홍길동"),
-            item(4, "검증", channelId: "103", seq: 5), item(5, "검증", channelId: "103", seq: 6), item(6, "배포 알림"),
+            item(1, "배포 알림", channelId: "101"), item(2, "운영", channelId: "102"), item(3, "홍길동"),
+            item(4, "검증", channelId: "103", seq: 5), item(5, "검증", channelId: "103", seq: 6),
+            item(6, "배포 알림", channelId: "101"), item(7, "배포 알림"),
         ] { h.engine.show(next) }
         func visible() -> Set<String> { Set(h.engine.snapshot.cards.flatMap(\.messages).map(\.body)) }
         let before = visible()
@@ -104,6 +105,7 @@ struct BoardEngineTests {
             RoomReadReceipt(channelId: "101", through: 10, unsequencedThrough: start.addingTimeInterval(9)),
         ], tenantHost: nil, accountGeneration: 0)
         #expect(!visible().contains("기록 6"))
+        #expect(visible().contains("기록 7"))
     }
 
     @Test("Paused catch-up uses the correlated room sequence before the OS delivery time",
@@ -126,24 +128,26 @@ struct BoardEngineTests {
         }
         let read = message(1)
         let newer = message(2)
-        let unsequenced = message(3)
+        var unsequenced = message(3)
+        unsequenced.channelId = "101"
+        let unresolved = message(4)
         let afterCutoff = message(6)
-        h.engine.showBatch([read, newer, unsequenced, afterCutoff])
+        h.engine.showBatch([read, newer, unsequenced, unresolved, afterCutoff])
         _ = h.engine.correlateReply(message(1, seq: 10), with: read.id)
         _ = h.engine.correlateReply(message(2, seq: 11), with: newer.id)
-        try #require(h.engine.snapshot.pausedArrivalCount == 4)
+        try #require(h.engine.snapshot.pausedArrivalCount == 5)
 
         let cutoff = start.addingTimeInterval(4)
         watcher.alreadyReadHandler = { room, _, date in room == "101" && date <= cutoff }
         h.engine.markRoomsRead([
             RoomReadReceipt(channelId: "101", through: fullRead ? 11 : 10, unsequencedThrough: cutoff),
         ], tenantHost: nil, accountGeneration: 0)
-        try #require(h.engine.snapshot.pausedArrivalCount == (fullRead ? 1 : 2))
+        try #require(h.engine.snapshot.pausedArrivalCount == (fullRead ? 2 : 3))
 
         h.store.update { $0.isPaused = false }
         h.engine.openPausedArrivals()
         let visible = mode == .banner ? h.engine.bannerNotifications : h.engine.snapshot.cards.flatMap(\.messages)
-        #expect(Set(visible.map(\.id)) == (fullRead ? [afterCutoff.id] : [afterCutoff.id, newer.id]))
+        #expect(Set(visible.map(\.id)) == (fullRead ? [afterCutoff.id, unresolved.id] : [afterCutoff.id, unresolved.id, newer.id]))
         #expect(h.engine.snapshot.pausedArrivalCount == 0)
     }
 
@@ -353,22 +357,24 @@ struct BoardEngineTests {
         }
 
         let previousUnresolved = message(1, generation: 0)
-        let previousKnown = message(2, generation: 0, title: "Known")
+        let previousKnown = message(2, generation: 0, title: "Known", room: "201")
         h.engine.showBatch([previousUnresolved, previousKnown])
         h.engine.markRoomsRead([RoomReadReceipt(channelId: "201", through: 100, unsequencedThrough: nil)],
                                tenantHost: host, accountGeneration: 0)
 
         let currentUnread = message(3, generation: 1)
         let currentRead = message(4, generation: 1)
-        let currentKnown = message(5, generation: 1, title: "Known")
+        let currentKnown = message(5, generation: 1, title: "Known", room: "201")
         let otherRoom = message(6, generation: 1)
-        h.engine.showBatch([currentUnread, currentRead, currentKnown, otherRoom])
+        h.engine.showBatch([currentKnown, currentRead])
         h.engine.markRoomsRead([RoomReadReceipt(channelId: "201", through: 50, unsequencedThrough: now)],
                                tenantHost: host, accountGeneration: 1)
+        #expect(visible() == [previousUnresolved.id, previousKnown.id, currentRead.id])
+        _ = h.engine.correlateReply(message(4, generation: 1, room: "201", seq: 50), with: currentRead.id)
+        h.engine.showBatch([currentUnread, otherRoom])
 
         _ = h.engine.correlateReply(message(1, generation: 1, room: "201", seq: 50), with: previousUnresolved.id)
         _ = h.engine.correlateReply(message(3, generation: 1, room: "201", seq: 80), with: currentUnread.id)
-        _ = h.engine.correlateReply(message(4, generation: 1, room: "201", seq: 50), with: currentRead.id)
         _ = h.engine.correlateReply(message(6, generation: 1, room: "202", seq: 50), with: otherRoom.id)
         #expect(visible() == [previousUnresolved.id, previousKnown.id, currentUnread.id, otherRoom.id])
         #expect(h.engine.snapshot.recentNotifications.first { $0.id == previousUnresolved.id }?.channelSeq == nil)
@@ -499,10 +505,11 @@ struct BoardEngineTests {
             return try #require(h.engine.snapshot.cards.first { $0.messages.contains { $0.id == id } }).id
         }
 
-        let previous = message(1, generation: 0, channelId: kind == .explicit ? previousRoom : nil)
+        var previous = message(1, generation: 0, channelId: kind == .unresolved ? nil : previousRoom)
+        previous.channelIdInferredFromTitle = kind == .inferred
         h.engine.show(previous)
         let previousTarget = try target(previous.id)
-        #expect(h.engine.opensRoomOnActivation(cardId: previousTarget) == (kind != .unresolved))
+        #expect(h.engine.opensRoomOnActivation(cardId: previousTarget) == (kind == .explicit))
 
         watcher.accountGeneration = 1
         watcher.titleToChannelId.removeAll()
@@ -517,10 +524,15 @@ struct BoardEngineTests {
         #expect(h.engine.activateNotification(notificationId: previous.id) == [oldAction])
         #expect(h.engine.backfillChannelId(title: title, channelId: currentRoom, tenantHost: host, accountGeneration: 0).effects.isEmpty)
         #expect(h.engine.snapshot.recentNotifications.first { $0.id == current.id }?.channelId == nil)
-        _ = h.engine.backfillChannelId(title: title, channelId: currentRoom, tenantHost: host, accountGeneration: 1)
+        #expect(h.engine.backfillChannelId(title: title, channelId: currentRoom, tenantHost: host, accountGeneration: 1).effects.isEmpty)
+        let currentUnverified = try target(current.id)
+        #expect(!h.engine.opensRoomOnActivation(cardId: currentUnverified))
+        var evidence = message(0, generation: 1, channelId: currentRoom)
+        evidence.channelSeq = 5
+        _ = h.engine.correlateReply(evidence, with: current.id)
 
         let recent = h.engine.snapshot.recentNotifications
-        #expect(recent.first { $0.id == previous.id }?.channelId == (kind == .unresolved ? nil : previousRoom))
+        #expect(recent.first { $0.id == previous.id }?.channelId == (kind == .explicit ? previousRoom : nil))
         #expect(recent.first { $0.id == current.id }?.channelId == currentRoom)
         let currentTarget = try target(current.id)
         #expect(currentTarget != previousTarget)
@@ -549,13 +561,18 @@ struct BoardEngineTests {
         current.tenantHost = host
         current.roomReadAccountGeneration = 1
         let local = makeNotif(recId: 3, title: old.title, body: "Local delivery", deliveredDate: h.clock.now())
-        let options = [old, current, local]
+        var verified = makeNotif(recId: 4, title: old.title, body: "Verified delivery", deliveredDate: h.clock.now(), channelId: "202")
+        verified.tenantHost = host
+        verified.roomReadAccountGeneration = 1
+        let options = [old, current, local, verified]
         let url = try #require(StubDeepLinkResolver().buildChannelURL(channelId: "202", memberId: "300"))
         #expect(h.engine.activateNotification(notificationId: old.id, fallbackCandidates: options)
                 == [.executeActivation(.activateMessenger)])
         #expect(h.engine.activateNotification(notificationId: current.id, fallbackCandidates: options)
-                == [.executeActivation(.openDeepLink(url))])
+                == [.executeActivation(.activateMessenger)])
         #expect(h.engine.activateNotification(notificationId: local.id, fallbackCandidates: options)
+                == [.executeActivation(.activateMessenger)])
+        #expect(h.engine.activateNotification(notificationId: verified.id, fallbackCandidates: options)
                 == [.executeActivation(.openDeepLink(url))])
         h.engine.replayNotification(id: old.id, fallbackCandidates: options)
         #expect(h.engine.snapshot.isNotificationVisible(old))
@@ -576,8 +593,8 @@ struct BoardEngineTests {
         }
         let accepted = h.logger.messages.filter { $0.contains("[board]") && $0.contains("event=accepted") }
         #expect(accepted.map { line in
-            ["room=sharedTitle", "room=unknownTitle"].first(where: line.contains) ?? "identified"
-        } == ["identified", "room=sharedTitle", "room=unknownTitle"])
+            ["room=sharedTitle", "room=unknownTitle", "room=unverifiedTitle"].first(where: line.contains) ?? "identified"
+        } == ["room=unverifiedTitle", "room=sharedTitle", "room=unknownTitle"])
     }
 
     @Test("Status reads the room counts from the latest room list record")
@@ -794,7 +811,7 @@ struct BoardEngineTests {
         let current = try #require(messages.first { $0.id == second.id })
         #expect(old.channelId == explicitID)
         #expect(old.thread == nil)
-        #expect(current.channelId == "901")
+        #expect(current.channelId == explicitID)
         #expect(current.isThread == (event == "thread confirmation"))
     }
 
@@ -1542,8 +1559,8 @@ struct BoardEngineTests {
         }
     }
 
-    @Test(arguments: DisplayMode.allCases, ["same room", "distinct ID", "ambiguous title"])
-    func broadcastLearningUsesBackfilledRoomIdentity(mode: DisplayMode, scenario: String) throws {
+    @Test(arguments: DisplayMode.allCases, ["same room", "distinct ID", "unverified title"])
+    func broadcastLearningRequiresRoomIdentity(mode: DisplayMode, scenario: String) throws {
         let watcher = StubReadSyncWatcher()
         watcher.ownsTitleMappingCache = true
         let resolver = StubDeepLinkResolver(apiHost: "alpha.example")
@@ -1554,29 +1571,23 @@ struct BoardEngineTests {
         )
         let title = "일반채널A"
         let body = "커스텀알람"
-        var first = makeNotif(recId: 530, title: title, body: body, deliveredDate: h.clock.now())
+        let knownRoom = scenario != "unverified title"
+        var first = makeNotif(recId: 530, title: title, body: body, deliveredDate: h.clock.now(),
+                              channelId: knownRoom ? "9101" : nil)
         first.tenantHost = resolver.apiHost
         h.engine.show(first, bypassFilter: false)
         try #require(h.engine.visibleCount == 1)
         try #require(h.engine.snapshot.recentNotifications.first?.priority == .dm)
-        try #require(h.engine.snapshot.recentNotifications.first?.channelId == nil)
 
         watcher.titleToChannelId[title] = "9101"
         h.engine.backfillChannelId(title: title, channelId: "9101", tenantHost: resolver.apiHost)
-        try #require(h.engine.snapshot.recentNotifications.first?.channelId == "9101")
-
-        if scenario == "ambiguous title" {
-            watcher.titleToChannelId.removeValue(forKey: title)
-            watcher.ambiguousTitles.insert(title)
-            h.engine.backfillChannelId(title: title, channelId: "9102", tenantHost: resolver.apiHost)
-            try #require(h.engine.snapshot.recentNotifications.first?.channelId == nil)
-        }
+        try #require(h.engine.snapshot.recentNotifications.first?.channelId == (knownRoom ? "9101" : nil))
 
         h.clock.advance(by: 2)
-        // A title alone does not distinguish rooms, but a verified different ID does.
+        // Distinct rooms teach broadcast classification only when both room IDs are verified.
         let distinctRoom = scenario == "distinct ID"
         var second = makeNotif(recId: 531, title: title, body: body, deliveredDate: h.clock.now(),
-                               channelId: distinctRoom ? "9102" : nil)
+                               channelId: scenario == "same room" ? "9101" : "9102")
         second.tenantHost = resolver.apiHost
         let effects = h.engine.show(second, bypassFilter: false)
         let expectedPriority: PriorityTier = distinctRoom ? .bot : .dm

@@ -120,11 +120,12 @@ public extension DoorayNotification {
 }
 
 extension DoorayNotification {
-    /// Also says why an OS delivery has no room: several rooms share its title, or none is known by it.
-    var acceptedLogFields: [String: LogValue] {
+    /// A title may be unknown, shared, or useful as a candidate but not verified.
+    func acceptedLogFields(hasTitleCandidate: Bool) -> [String: LogValue] {
         var fields = logFields
         if recId > 0, !isTest, thread == nil, channelId == nil {
-            fields["room"] = hasAmbiguousConversationTitle ? "sharedTitle" : "unknownTitle"
+            fields["room"] = hasAmbiguousConversationTitle ? "sharedTitle"
+                : hasTitleCandidate ? "unverifiedTitle" : "unknownTitle"
         }
         return fields
     }

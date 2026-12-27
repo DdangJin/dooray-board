@@ -277,6 +277,8 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public var channelId: String?
     package var channelIdInferredFromTitle = false
     var hasAmbiguousConversationTitle = false
+    var requiresRoomVerification = false
+    var blocksTitleGrouping: Bool { requiresRoomVerification || hasAmbiguousConversationTitle }
     public var attachment: NotificationAttachment?
     // A completed text fetch supersedes attachment text in older delivery copies.
     var hasRevisedAttachment = false
@@ -546,8 +548,10 @@ extension DoorayNotification {
         }
         if result.conversationChannelId == nil {
             result.hasAmbiguousConversationTitle = hasAmbiguousConversationTitle || other.hasAmbiguousConversationTitle
+            result.requiresRoomVerification = requiresRoomVerification || other.requiresRoomVerification
         } else {
             result.hasAmbiguousConversationTitle = false
+            result.requiresRoomVerification = false
         }
         if let incoming = other.attachment {
             if let current = attachment {
@@ -625,7 +629,7 @@ extension DoorayNotification {
         }
         if hasSameLocalDelivery(as: other) { return true }
         guard thread == nil, other.thread == nil,
-              !hasAmbiguousConversationTitle, !other.hasAmbiguousConversationTitle else { return false }
+              !blocksTitleGrouping, !other.blocksTitleGrouping else { return false }
         return ChannelTitleMatcher.titlesMatch(title, otherTitle ?? other.title)
     }
 

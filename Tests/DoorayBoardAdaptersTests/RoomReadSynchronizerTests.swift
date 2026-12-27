@@ -84,15 +84,16 @@ struct RoomReadSynchronizerTests {
 
         init(
             sharedTitles: [String: Set<String>] = [:], callbackQueue: DispatchQueue? = nil, clock: FakeClock = FakeClock(),
-            directoryWatcher: DoorayLogWatcher? = nil, readClockGeneration: @escaping @Sendable () -> UInt64 = { 0 },
+            scheduler: FakeScheduler? = nil, directoryWatcher: DoorayLogWatcher? = nil,
+            readClockGeneration: @escaping @Sendable () -> UInt64 = { 0 },
             candidates: (@Sendable (String) -> Set<String>)? = nil,
             publish: @escaping @Sendable ([ServerRoom], RoomDirectoryUpdate, UInt64, @escaping @Sendable (Bool) -> Void) -> Void = { _, _, _, done in done(true) }
         ) {
             self.clock = clock
-            scheduler = FakeScheduler(clock: clock)
+            self.scheduler = scheduler ?? FakeScheduler(clock: clock)
             let (applied, completeLists, identified, identifiedDeliveries, order) = (applied, completeLists, identified, identifiedDeliveries, order)
             sync = RoomReadSynchronizer(
-                fetcher: fetcher, clock: clock, scheduler: scheduler, logger: logger, callbackQueue: callbackQueue,
+                fetcher: fetcher, clock: clock, scheduler: self.scheduler, logger: logger, callbackQueue: callbackQueue,
                 directoryWatcher: directoryWatcher, accountGenerationProvider: { [accountGeneration] _ in accountGeneration.value },
                 readClockGeneration: readClockGeneration,
                 candidates: { title, host in
@@ -728,7 +729,7 @@ struct RoomReadSynchronizerTests {
             #expect(board.snapshot.cards.count == 2)
             #expect(board.snapshot.cards.first { $0.messages.contains { $0.id == fresh.id } }?.messages.map(\.id) == [fresh.id])
 
-            let delivery = h.delivery(1, "Alex", "Same message", at: at)
+            let delivery = h.delivery(1, "Alex", "홍길동: Same message", at: at)
             h.fetcher.pages.value = [
                 "201": page(entry(8, room: "201", at: at, text: "Same message")),
                 "202": page(entry(4, room: "202", at: at, text: "Same message")),
@@ -1269,12 +1270,13 @@ struct RoomReadSynchronizerTests {
             #expect(watcher.candidateChannelIds(forTitle: "홍길동", tenantHost: Self.host) == ["201", "203"])
             #expect(watcher.isTitleMappingAmbiguous("홍길동"))
             #expect(events.elements.first == .roomsRead(rooms.map(\.receipt), tenantHost: Self.host, accountGeneration: 0))
-            func isRead(_ offset: TimeInterval, accountGeneration: UInt64? = 0) -> Bool {
-                watcher.isAlreadyRead(channelId: nil, title: "배포 알림",
+            func isRead(_ offset: TimeInterval, channelId: String? = "101", accountGeneration: UInt64? = 0) -> Bool {
+                watcher.isAlreadyRead(channelId: channelId, title: "배포 알림",
                                       deliveredDate: readAt.addingTimeInterval(offset), tenantHost: Self.host,
                                       accountGeneration: accountGeneration)
             }
             #expect(isRead(0))
+            #expect(!isRead(0, channelId: nil))
             #expect(!isRead(0.1))
             #expect(!isRead(0, accountGeneration: nil))
 
@@ -1335,8 +1337,10 @@ struct RoomReadSynchronizerTests {
             #expect(watcher.lookupChannelId(forTitle: "Departed") == "102")
             #expect(watcher.lookupChannelId(forTitle: "Unchanged") == "103")
             if !restart {
-                #expect(watcher.isAlreadyRead(channelId: nil, title: "Departed", deliveredDate: readAt,
+                #expect(watcher.isAlreadyRead(channelId: "102", title: "Departed", deliveredDate: readAt,
                                               tenantHost: Self.host, accountGeneration: 0))
+                #expect(!watcher.isAlreadyRead(channelId: nil, title: "Departed", deliveredDate: readAt,
+                                               tenantHost: Self.host, accountGeneration: 0))
             }
 
             publish([room("101", "New"), unchanged, room("206", "Reused")], complete: true)
@@ -1500,6 +1504,178 @@ struct RoomReadSynchronizerTests {
         }
     }
 
+    enum RenameEvidence: CaseIterable, Sendable {
+        case activityOnly, cachedInference, desktopNotification, readDetail, sameAccountReconnect
+        case sameBodyInTwoRooms, unknownSenderInOtherRoom, matchingTextInIdleRoom
+    }
+
+    @Test("A title-only delivery opens only a uniquely verified room", arguments: RenameEvidence.allCases)
+    func knownRoomRenameWithoutReconnect(evidence: RenameEvidence) throws {
+        final class LinkResolver: DeepLinkResolverPort, @unchecked Sendable {
+            var apiHost: String? { RoomReadSynchronizerTests.host }
+            func buildChannelURL(channelId: String?, memberId: String?) -> URL? {
+                channelId.flatMap { URL(string: "dooray-messenger-pubo://\(RoomReadSynchronizerTests.host)/messenger/channel/\($0)") }
+            }
+        }
+        try withTempDirectory { dir in
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let log = dir.appendingPathComponent("log.log")
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler, callbackQueue: nil,
+                apiHostProvider: { Self.host }, accountGenerationProvider: { 0 }
+            )
+            watcher.start()
+            watcher.syncForTesting()
+            let board = BoardEngine(
+                clock: clock, calendar: SystemCalendar(), settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(
+                    displayMode: .dedicatedBoard, useDeepLinkOnCardClick: true
+                )), scheduler: scheduler, deepLinkResolver: LinkResolver(), readSyncWatcher: watcher
+            )
+            let h = Harness(
+                clock: clock, scheduler: scheduler, directoryWatcher: watcher, readClockGeneration: watcher.captureReadClockGeneration,
+                candidates: { watcher.candidateChannelIds(forTitle: $0, tenantHost: Self.host) },
+                publish: { rooms, update, generation, published in
+                    watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0, update: update,
+                                              originatingClockGeneration: generation, published: published)
+                }
+            )
+            func flush() {
+                h.sync.flushForTesting()
+                watcher.syncForTesting()
+                h.sync.flushForTesting()
+            }
+            func receive(_ id: String) throws {
+                let frame = #"{"type":"channelLogCreate","content":{"channelId":"\#(id)","seq":5}}"#
+                let events = ThreadSocket.decode(Data(frame.utf8), memberId: "7").events
+                guard case .message(let channelId) = try #require(events.first) else {
+                    Issue.record("Expected ordinary room activity")
+                    return
+                }
+                h.send(.message(channelId: channelId))
+            }
+
+            let renamed = h.room("101", title: "Ops", seq: 5, read: 0)
+            let ops = h.room("202", title: "Ops", seq: 5, read: 0)
+            let otherRooms = (301...306).map { h.room("\($0)", title: "Room \($0)", seq: 1, read: 0) }
+            h.fetcher.directory.value = [h.room("101", title: "Build", seq: 4, read: 0), ops] + otherRooms
+            h.send(.connected)
+            flush()
+            let opsLink = try #require(URL(string: "dooray-messenger-pubo://\(Self.host)/messenger/channel/202"))
+            scheduler.advance(by: 6, drain: flush)
+            // Keep the control that a proven room can open directly without reading any logs.
+            var original = h.delivery(1, "Ops", "Verified notification before rename", at: clock.now())
+            original.channelId = "202"
+            _ = board.showBatch([original], bypassFilter: false)
+            let originalCard = try #require(board.snapshot.cards.first)
+            #expect(board.activateCard(cardId: originalCard.id).contains(.executeActivation(.openDeepLink(opsLink))))
+
+            // The server now knows a different title, but there is no evidence of the change in the
+            // already-supported message events. Both listed IDs may be active in either case.
+            h.fetcher.directory.value = [renamed, ops] + otherRooms
+            try receive("101")
+            #expect(h.fetcher.requests.elements == ["all"])
+            #expect(h.fetcher.logRequests.elements.isEmpty)
+            switch evidence {
+            case .activityOnly, .cachedInference, .sameAccountReconnect,
+                 .sameBodyInTwoRooms, .unknownSenderInOtherRoom, .matchingTextInIdleRoom:
+                #expect(watcher.lookupChannelId(forTitle: "Ops") == "202")
+            case .desktopNotification:
+                let localRecord = #"노티 :: {"channelId":"101","title":"Ops"}"# + "\n"
+                try Data(localRecord.utf8).write(to: log)
+                watcher.readIncrementalForTesting()
+                #expect(h.fetcher.requests.elements == ["all"])
+            case .readDetail:
+                h.fetcher.details.value = ["101": h.room("101", title: "Ops", seq: 5, read: 5)]
+                let frame = #"{"type":"channelMemberReadSeqUpdate","content":{"memberId":"7","channelId":"101","readSeq":5}}"#
+                let events = ThreadSocket.decode(Data(frame.utf8), memberId: "7").events
+                guard case .read(let channelId, let through) = try #require(events.first) else {
+                    Issue.record("Expected a read sequence for the connected member")
+                    return
+                }
+                h.send(.read(channelId: channelId, through: through))
+                flush()
+                #expect(h.fetcher.requests.elements == ["all", "101"])
+            }
+            if evidence == .desktopNotification || evidence == .readDetail {
+                #expect(watcher.isTitleMappingAmbiguous("Ops"))
+                #expect(watcher.candidateChannelIds(forTitle: "Ops", tenantHost: Self.host) == ["101", "202"])
+            }
+
+            let text = "A new message from the renamed room"
+            let at = clock.now()
+            let competing = DoorayChannelLogEntry(
+                id: "8", channelId: "202", seq: 8, type: 1, senderId: nil,
+                senderName: evidence == .unknownSenderInOtherRoom ? nil : "홍길동",
+                sentAt: at, text: text, isBotMessage: false, attachment: nil
+            )
+            let duplicate = evidence == .sameBodyInTwoRooms || evidence == .unknownSenderInOtherRoom
+            let idleMatch = evidence == .matchingTextInIdleRoom
+            let actual = entry(6, room: "101", at: at, text: idleMatch ? "A different message" : text)
+            h.fetcher.pages.value = ["101": page(actual), "202": duplicate || idleMatch ? page(competing) : page()]
+            let enrichmentRooms = LockedArray<String>()
+            func captureEnrichment(_ effects: [BoardEffect]) {
+                for effect in effects {
+                    if case .requestAttachmentEnrichment(_, let id) = effect { enrichmentRooms.append(id) }
+                }
+            }
+            h.sync.onResolved = { reply, id in
+                for effect in board.correlateReply(reply, with: id) {
+                    if case .requestAttachmentEnrichment(_, let channelId) = effect { enrichmentRooms.append(channelId) }
+                }
+            }
+            var delivery = h.delivery(3, "Ops", "홍길동: \(text)", at: at)
+            delivery.priority = .bot
+            if evidence == .cachedInference {
+                delivery.channelId = "202"
+                delivery.channelIdInferredFromTitle = true
+                try #require(NotificationClassifier.shouldEnrich(delivery))
+            }
+            watcher.recordSimulatedRead(channelId: "202")
+            captureEnrichment(board.showBatch([delivery], bypassFilter: false))
+            #expect(enrichmentRooms.elements.isEmpty)
+            h.resolve(delivery)
+            flush()
+            #expect(h.fetcher.logRequests.elements.isEmpty)
+            let unresolved = try #require(board.snapshot.cards.first { $0.messages.contains { $0.id == delivery.id } })
+            #expect(unresolved.id != originalCard.id)
+            #expect(unresolved.channelId == nil)
+            #expect(board.activateCard(cardId: unresolved.id).contains(.executeActivation(.activateMessenger)))
+            _ = board.markRoomsRead(
+                [RoomReadReceipt(channelId: "202", through: 10, unsequencedThrough: at)],
+                tenantHost: Self.host, accountGeneration: 0
+            )
+            #expect(board.snapshot.cards.contains { $0.id == unresolved.id })
+
+            if evidence == .sameAccountReconnect { h.fetcher.heldLogRoom.value = "101" }
+            scheduler.advance(by: 5.01, drain: flush)
+            if evidence == .sameAccountReconnect {
+                #expect(h.fetcher.logRequests.elements == ["101"])
+                let oldResult = try #require(h.fetcher.heldLog.value)
+                h.fetcher.heldLogRoom.value = nil
+                h.send(.disconnected)
+                h.send(.connected)
+                flush()
+                oldResult()
+                flush()
+                #expect(h.fetcher.logRequests.elements == ["101", "101", "202"])
+            } else {
+                #expect(h.fetcher.logRequests.elements == ["101", "202"])
+            }
+            let resolved = try #require(board.snapshot.cards.first { $0.messages.contains { $0.id == delivery.id } })
+            if duplicate || idleMatch {
+                #expect(enrichmentRooms.elements.isEmpty)
+                #expect(resolved.channelId == nil)
+                #expect(board.activateCard(cardId: resolved.id).contains(.executeActivation(.activateMessenger)))
+            } else {
+                #expect(enrichmentRooms.elements == ["101"])
+                #expect(resolved.channelId == "101")
+                let renamedLink = try #require(URL(string: "dooray-messenger-pubo://\(Self.host)/messenger/channel/101"))
+                #expect(board.activateCard(cardId: resolved.id).contains(.executeActivation(.openDeepLink(renamedLink))))
+            }
+        }
+    }
+
     @Test("A queued room result cannot adopt a different confirmed account on the same host")
     func queuedRoomResultKeepsItsAccount() throws {
         try withTempDirectory { dir in
@@ -1659,9 +1835,11 @@ struct RoomReadSynchronizerTests {
             h.fetcher.pages.value = ["201": page(entry(5, room: "201", at: at, text: "Same message")), "202": page()]
             h.send(.connected)
 
-            let delivery = h.delivery(1, "Shared", "Same message", at: at)
+            let delivery = h.delivery(1, "Shared", "홍길동: Same message", at: at)
             callbacks.suspend()
             h.resolve(delivery)
+            #expect(h.fetcher.logRequests.elements.isEmpty)
+            h.scheduler.advance(by: 5.01, drain: h.sync.flushForTesting)
             #expect(h.fetcher.logRequests.elements == ["201", "202"])
 
             if state != "unchanged" {

@@ -77,6 +77,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     )
     let unknownTitleCount = roomless["unknownTitle", default: 0]
     let sharedTitleCount = roomless["sharedTitle", default: 0]
+    let unverifiedTitleCount = roomless["unverifiedTitle", default: 0]
 
     let userNotedPath = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.userNotedDBRelativePath)
     let userNotedProbe = ReadOnlySQLiteProbe.canOpenReadOnly(at: userNotedPath)
@@ -160,7 +161,9 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
             "roomDirectory": roomDirectory.map {
                 ["rooms": $0.rooms, "untitledRooms": $0.untitledRooms, "unnamedDirect": $0.unnamedDirect] as Any
             } ?? NSNull(),
-            "deliveriesWithoutRoom": ["unknownTitle": unknownTitleCount, "sharedTitle": sharedTitleCount],
+            "deliveriesWithoutRoom": [
+                "unknownTitle": unknownTitleCount, "sharedTitle": sharedTitleCount, "unverifiedTitle": unverifiedTitleCount,
+            ],
             "lastWatcherStatus": lastWatcherLine,
             "lastThreadWatcherStatus": lastThreadWatcherLine,
             "lastThreadSocketStatus": lastThreadSocketLine,
@@ -215,7 +218,7 @@ private func printStatus(settingsStore: UserDefaultsSettingsStore, jsonOutput: B
     print("roomDirectory: " + (roomDirectory.map {
         "rooms=\($0.rooms) untitledRooms=\($0.untitledRooms) unnamedDirect=\($0.unnamedDirect)"
     } ?? "(no room list logged yet)"))
-    print("deliveriesWithoutRoom: unknownTitle=\(unknownTitleCount) sharedTitle=\(sharedTitleCount)")
+    print("deliveriesWithoutRoom: unknownTitle=\(unknownTitleCount) sharedTitle=\(sharedTitleCount) unverifiedTitle=\(unverifiedTitleCount)")
     print("lastWatcherStatus: \(lastWatcherLine)")
     print("lastThreadWatcherStatus: \(lastThreadWatcherLine)")
     print("lastThreadSocketStatus: \(lastThreadSocketLine)")

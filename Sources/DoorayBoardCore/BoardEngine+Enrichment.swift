@@ -40,7 +40,8 @@ extension BoardEngine {
         lock.lock()
         defer { lock.unlock() }
 
-        guard !channelId.isEmpty, isCurrentRoutingAccount(tenantHost: tenantHost, accountGeneration: accountGeneration) else {
+        guard !requiresVerifiedRoomIdentity, !channelId.isEmpty,
+              isCurrentRoutingAccount(tenantHost: tenantHost, accountGeneration: accountGeneration) else {
             return ([], [])
         }
 
