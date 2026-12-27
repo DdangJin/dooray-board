@@ -2367,7 +2367,10 @@ struct DoorayAttachmentEnricherTests {
                 "contents": [
                   {"id": "9001", "name": "김개발"},
                   {"id": "9002", "name": "박리드"},
-                  {"id": "9003", "name": "이디자인"}
+                  {"id": "9003", "name": "이디자인"},
+                  {"id": "9004", "name": "테스트 상대"},
+                  {"id": "9004", "name": "다른 이름"},
+                  {"id": "9004", "name": "테스트 상대"}
                 ]
               }
             }
@@ -2494,7 +2497,7 @@ struct DoorayAttachmentEnricherTests {
 
             // Batch resolveMemberNames (invalid non-digit IDs filtered out, valid IDs cached on reuse)
             let names1 = LockedBox<[String: String]?>(nil)
-            enricher.resolveMemberNames(memberIds: ["9003", "bad-id", "9001", "9002"]) { map in
+            enricher.resolveMemberNames(memberIds: ["9003", "bad-id", "9001", "9004", "9002"]) { map in
                 names1.withLock { $0 = map }
             }
             for _ in 0..<80 where names1.value == nil {
@@ -2503,7 +2506,7 @@ struct DoorayAttachmentEnricherTests {
             #expect(names1.value == ["9001": "김개발", "9002": "박리드", "9003": "이디자인"])
             let memberRequestsBeforeCache = requestsSeen.elements.filter { $0.hasPrefix("/v2/wapi/members") }.count
             #expect(memberRequestsBeforeCache == 1)
-            #expect(requestsSeen.elements.contains("/v2/wapi/members?ids=9001,9002,9003"))
+            #expect(requestsSeen.elements.contains("/v2/wapi/members?ids=9001,9002,9003,9004"))
 
             let names2 = LockedBox<[String: String]?>(nil)
             enricher.resolveMemberNames(memberIds: ["9002", "9003"]) { map in

@@ -388,7 +388,7 @@ macOS 집중 모드 연동을 켠 경우, 화면 잠금을 풀 때 집중 모드
 `unknownTitle`이 많으면 `[read-sync] event=directoryLoaded`에서 제목 없는 단체 대화방(`untitledRooms`)과 상대 이름을 얻지 못한 1:1 대화방(`unnamedDirect`)의 수를 확인하세요. 그런 방을 읽으면 `event=roomRead`에 `hasTitle=false`가 남습니다.
  상대 ID가 있지만 이름을 얻지 못한 방이 있으면 이름을 다시 확인할 때까지 제목만으로는 대화방을 열거나 읽음 처리하지 않습니다. 방 ID를 확인한 읽음은 계속 반영됩니다.
 서버 목록에 없는 방에서 새 활동이 오면 목록을 다시 확인합니다. 같은 방에서 활동이 반복돼도 계속 조회하지는 않지만, 목록에 없는 다른 방의 활동이 오면 다시 확인합니다. 그동안 이미 확인한 방은 열 수 있습니다.
-방을 찾으면 `[read-sync] event=roomIdentified`가 남습니다. 대조했지만 찾지 못하면 `roomUnidentified`와 그 이유가 남습니다. 예를 들어 같은 내용이 여러 방에 있거나(`sharedBody`), 보낸 사람을 확인하지 못했거나(`unverifiedSender`), 서버 조회가 실패한 경우(`fetchFailed`)입니다.
+방을 찾으면 `[read-sync] event=roomIdentified`가 남습니다. 대조했지만 찾지 못하면 `roomUnidentified`와 그 이유가 남습니다. 예를 들어 같은 내용이 여러 방에 있거나(`sharedBody`), 보낸 사람이 없는 알림에 일치하는 기록이 한 방에 여러 건 있거나(`ambiguousDirectMessage`), 보낸 사람을 확인하지 못했거나(`unverifiedSender`), 서버 조회가 실패한 경우(`fetchFailed`)입니다.
 `laggingLogs`는 후보 방의 메시지 기록이 알림 전후 5초 안에 수신한 순번까지 아직 도달하지 않아 대화방을 정하지 않았다는 뜻입니다.
 
 **`event=messageAnomaly` 확인:** 이 경고에는 본문, 발신자, 대화방 이름이나 ID를 기록하지 않습니다.
@@ -494,6 +494,7 @@ grep -E 'event=placementGeometry|operation=board(FullScreen|Window)Settle' ~/Lib
   - 알림이 온 뒤 5초까지 후보를 모읍니다. 후보가 5곳을 넘거나 기록이 부족하면 방을 정하지 않습니다.
     전체 목록이 5곳을 넘으면 결과를 반영할 때도 일치한 방의 새 메시지 수신 기록이 있어야 합니다.
   - 여러 방에 같은 내용이 거의 동시에 왔거나 보낸 사람·본문을 확인할 수 없으면 방을 정하지 않습니다. 한 방에서 거의 동시에 온 사진·파일 중 어느 것인지 구분할 수 없을 때도 마찬가지입니다. 이 카드는 직접 닫을 수 있습니다.
+  - macOS 알림에 보낸 사람이 빠진 경우에는 제목과 상대 이름이 일치하는 1:1 방이 하나이고, 서버 기록 한 건에서 상대의 멤버 ID와 이름, 본문, 시각이 모두 일치할 때만 방을 정합니다. 같은 본문과 시각에 맞는 기록이 더 있거나 상대를 확인하지 못하면 메신저만 엽니다.
 
 </details>
 

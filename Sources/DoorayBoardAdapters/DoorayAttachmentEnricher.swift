@@ -16,6 +16,7 @@ public struct DoorayChannelLogEntry: Equatable, Sendable {
     public let isBotMessage: Bool
     public let mentionedMemberIds: Set<String>
     var rawText: String?
+    var hasUnverifiedMemberSender = false
     public let attachment: NotificationAttachment?
     public let fileName: String?
     public let isImageFile: Bool
@@ -1916,10 +1917,17 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         guard let result = Self.decodeWAPIResult(from: data) else { return nil }
         var mapped: [String: String] = [:]
         if let contents = result["contents"] as? [[String: Any]] {
+            var conflicts: Set<String> = []
             for item in contents {
-                if let id = (item["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !id.isEmpty,
-                   let name = cleanAttachmentText(item["name"] as? String) {
+                guard let id = (item["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !id.isEmpty, !conflicts.contains(id),
+                      let name = cleanAttachmentText(item["name"] as? String) else { continue }
+                if let previous = mapped[id] {
+                    if ChannelTitleMatcher.normalize(previous) != ChannelTitleMatcher.normalize(name) {
+                        conflicts.insert(id)
+                        mapped[id] = nil
+                    }
+                } else {
                     mapped[id] = name
                 }
             }
@@ -2109,6 +2117,14 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             mentionedMemberIds: isEvent ? [] : Self.mentionedMembers(in: messageText)
         )
         if !isEvent { entry.rawText = rawText }
+        if senderId != nil {
+            let embeddedId = (senderMember?["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let explicitName = cleanAttachmentText(log["senderName"] as? String).map(ChannelTitleMatcher.normalize)
+            let embeddedName = cleanAttachmentText(senderMember?["name"] as? String).map(ChannelTitleMatcher.normalize)
+            entry.hasUnverifiedMemberSender = (embeddedId != nil && embeddedId != senderId)
+                || (explicitName != nil && embeddedName != nil && explicitName != embeddedName)
+                || senderName.map(ChannelTitleMatcher.normalize) != (explicitName ?? embeddedName)
+        }
         return entry
     }
 

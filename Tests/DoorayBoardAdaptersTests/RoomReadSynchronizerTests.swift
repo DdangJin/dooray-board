@@ -1717,6 +1717,137 @@ struct RoomReadSynchronizerTests {
         }
     }
 
+    enum DirectSenderEvidence: CaseIterable, Sendable {
+        case verified, embeddedMember, group, wrongId, wrongName, missingId, missingName, bot, late
+        case conflictingIds, conflictingNames, customName, changedOpponent
+        case duplicateTitle, competingRoom, competingUnknownSender, repeated, failedCompetition, truncatedCompetition, laggingCompetition
+
+        var isVerified: Bool { self == .verified || self == .embeddedMember }
+    }
+
+    @Test("A senderless DM opens its room and follows its read cursor only with verified opponent proof",
+          arguments: DirectSenderEvidence.allCases)
+    func senderlessDirectRoom(evidence: DirectSenderEvidence) async throws {
+        final class LinkResolver: DeepLinkResolverPort, @unchecked Sendable {
+            var apiHost: String? { RoomReadSynchronizerTests.host }
+            func buildChannelURL(channelId: String?, memberId: String?) -> URL? {
+                channelId.flatMap { URL(string: "dooray-messenger-pubo://\(RoomReadSynchronizerTests.host)/messenger/channel/\($0)") }
+            }
+        }
+
+        try await withTempDirectoryAsync { dir in
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
+                clock: clock, scheduler: scheduler, callbackQueue: nil,
+                apiHostProvider: { Self.host }, accountScopeProvider: { _ in .init(generation: 0) }
+            )
+            watcher.seedForTesting()
+            let board = BoardEngine(
+                clock: clock, calendar: SystemCalendar(), settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(
+                    displayMode: .dedicatedBoard, useDeepLinkOnCardClick: true
+                )), scheduler: scheduler, deepLinkResolver: LinkResolver(), readSyncWatcher: watcher
+            )
+            let callbackQueue = DispatchQueue(label: "test.direct-opponent-resolution")
+            let h = Harness(
+                callbackQueue: callbackQueue, clock: clock, scheduler: scheduler, directoryWatcher: watcher,
+                readClockGeneration: watcher.captureReadClockGeneration,
+                candidates: { watcher.candidateChannelIds(forTitle: $0, tenantHost: Self.host) },
+                publish: { rooms, update, generation, published in
+                    watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0, update: update,
+                                              originatingClockGeneration: generation, published: published)
+                }
+            )
+            func flush() {
+                h.sync.flushForTesting()
+                watcher.syncForTesting()
+                h.sync.flushForTesting()
+            }
+
+            let title = "테스트 상대"
+            let text = "확인 부탁드립니다"
+            h.fetcher.names.value = ["901": title, "902": title]
+            h.fetcher.directory.value = [
+                h.room("101", title: title, opponent: evidence == .group ? nil : "901", seq: 6, read: 5),
+                h.room("202", title: "경쟁 대화방", opponent: evidence == .duplicateTitle ? "902" : nil, seq: 6, read: 5),
+            ]
+            h.send(.connected)
+            flush()
+            let at = clock.now()
+            let ms = Int64(at.timeIntervalSince1970 * 1000) - (evidence == .late ? 6000 : 0)
+            let sender: String = switch evidence {
+            case .embeddedMember: #","sender":{"member":{"id":"901","name":"\#(title)"}}"#
+            case .missingName: #","senderId":"901""#
+            case .missingId: #","senderName":"\#(title)""#
+            case .wrongId: #","senderId":"902","senderName":"\#(title)""#
+            case .wrongName: #","senderId":"901","senderName":"다른 이름""#
+            case .bot: #","senderId":"901","senderName":"\#(title)","bot":{"name":"\#(title)"}"#
+            case .conflictingIds: #","senderId":"901","senderName":"\#(title)","sender":{"member":{"id":"902","name":"\#(title)"}}"#
+            case .conflictingNames: #","senderId":"901","senderName":"\#(title)","sender":{"member":{"id":"901","name":"다른 이름"}}"#
+            case .customName: #","senderId":"901","customName":"\#(title)""#
+            default: #","senderId":"901","senderName":"\#(title)""#
+            }
+            func row(_ seq: Int, sender: String) -> String {
+                #"{"seq":\#(seq),"sentAt":\#(ms),"text":"\#(text)"\#(sender)}"#
+            }
+            var rooms = ["101": evidence == .repeated ? [row(5, sender: sender), row(6, sender: sender)] : [row(6, sender: sender)]]
+            if evidence != .failedCompetition { rooms["202"] = [] }
+            if evidence == .competingRoom { rooms["202"] = [row(6, sender: #","senderId":"902","senderName":"다른 사람""#)] }
+            if evidence == .competingUnknownSender { rooms["202"] = [row(6, sender: "")] }
+            h.fetcher.pages.value = try await decodedLogPages(
+                rooms, pagination: evidence == .truncatedCompetition ? ["202": #","hasPrev":true"#] : [:]
+            )
+            if evidence == .laggingCompetition { h.send(.message(channelId: "202", seq: 6)) }
+
+            let resolved = LockedArray<DoorayNotification>()
+            h.sync.onResolved = { message, id in
+                resolved.append(message)
+                _ = board.correlateReply(message, with: id)
+            }
+            let delivery = h.delivery(1, title, text, at: at)
+            try #require(delivery.sender == nil)
+            _ = board.showBatch([delivery], bypassFilter: false)
+            let original = try #require(board.snapshot.cards.first)
+            #expect(board.activateCard(cardId: original.id).contains(.executeActivation(.activateMessenger)))
+            h.resolve(delivery)
+            flush()
+            #expect(h.fetcher.logRequests.elements.isEmpty)
+
+            callbackQueue.suspend()
+            scheduler.advance(by: 6, drain: flush)
+            if evidence == .changedOpponent {
+                // Same room ID and name, but the detail names a different account member.
+                h.fetcher.details.value["101"] = h.room("101", opponent: "902", seq: 6, read: 6)
+                h.send(.read(channelId: "101", through: 6))
+                flush()
+            }
+            callbackQueue.resume()
+            callbackQueue.sync {}
+            let current = try #require(board.snapshot.cards.first)
+            if evidence.isVerified {
+                #expect(h.fetcher.logRequests.elements == ["101", "202"])
+                #expect(resolved.elements.map(\.channelSeq) == [6])
+                #expect(current.channelId == "101")
+                #expect(current.messages.first?.sender == title)
+                let url = try #require(URL(string: "dooray-messenger-pubo://\(Self.host)/messenger/channel/101"))
+                #expect(board.activateCard(cardId: current.id).contains(.executeActivation(.openDeepLink(url))))
+            } else {
+                #expect(resolved.elements.isEmpty)
+                #expect(current.channelId == nil)
+                #expect(board.activateCard(cardId: current.id).contains(.executeActivation(.activateMessenger)))
+            }
+
+            h.fetcher.details.value["101"] = h.room("101", title: title, opponent: "901", seq: 6, read: 6)
+            h.send(.read(channelId: "101", through: 6))
+            flush()
+            let receipt = try #require(h.applied.elements.last?.receipt)
+            #expect(receipt.channelId == "101" && receipt.through == 6)
+            board.markRoomsRead([receipt], tenantHost: Self.host, accountGeneration: 0)
+            #expect(board.snapshot.cards.isEmpty == evidence.isVerified)
+        }
+    }
+
     enum RenameEvidence: CaseIterable, Sendable {
         case activityOnly, cachedInference, desktopNotification, readDetail, sameAccountReconnect
         case sameBodyInTwoRooms, unknownSenderInOtherRoom, matchingTextInIdleRoom
@@ -2341,6 +2472,10 @@ struct RoomReadSynchronizerTests {
         let thread = Data(#"{"result":{"content":{"channelId":"103","type":"thread","seq":1,"readSeq":0}}}"#.utf8)
         #expect(DoorayRoomSummary.decode(thread) == [])
         #expect(DoorayRoomSummary.decode(Data(#"{"result":{}}"#.utf8)) == nil)
+        let partial = Data(#"{"result":{"contents":[{"channelId":"102","type":"direct","opponentId":"901"}],"totalCount":2}}"#.utf8)
+        #expect(DoorayRoomSummary.decode(partial) == nil)
+        let malformedRoom = Data(#"{"result":{"contents":[{"channelId":"102","type":"direct","opponentId":"901"},{"channelId":"unknown","type":"private"}]}}"#.utf8)
+        #expect(DoorayRoomSummary.decode(malformedRoom) == nil)
     }
 
     private func decodedLogPages(
