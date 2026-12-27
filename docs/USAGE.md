@@ -373,6 +373,7 @@ grep -F '[memory]' ~/Library/Logs/dooray-board.log | tail -20
 | `imageDownload`, `imageDecode` | 사진·스티커 요청부터 응답까지, 전용 큐에서 검증·축소 처리 |
 | `boardOpen`, `boardRender`, `boardClose` | 보드 생성, 갱신, 닫기 |
 | `boardOpenFollowUp`, `boardCloseFollowUp` | 보드를 열거나 닫은 직후 약 10초와 30초 시점의 비교값 |
+| `boardRelayoutFollowUp` | 보드 위치·크기·화면 배율 변경 후 10초간의 그래픽 메모리와 30초 시점의 비교값 |
 | `boardFullScreenSettle`, `boardWindowSettle` | 전용 보드의 전체 화면 진입 또는 창 모드 복귀 직후 약 10초 |
 | `bannerShow`, `bannerUpdate`, `bannerClose` | 배너 표시·묶기, 내용 갱신, 닫기 |
 
@@ -405,12 +406,13 @@ grep -E 'event=(inferenceStarted|releaseCheck)|operation=(ai|board(Open|Close))'
 `boardRender`는 동기 갱신, `placementGeometry`는 전환 후 크기(`widthPx`, `heightPx`), `*Settle`은 갱신 직후의 별도 구간입니다.
 
 ```bash
-grep -E 'event=placementGeometry|operation=board(FullScreen|Window)Settle' ~/Library/Logs/dooray-board.log | tail -20
+grep -E 'event=placementGeometry|operation=board((FullScreen|Window)Settle|RelayoutFollowUp)' ~/Library/Logs/dooray-board.log | tail -20
 ```
 
 - `graphicsBeforeKiB`, `graphicsAfterKiB`, `graphicsMaxKiB`: macOS가 앱의 그래픽으로 분류한 메모리의 시작·종료·표본 최대값입니다. 조회에 실패한 값은 생략합니다.
 - `sampleMaxAtUs`: 구간 시작부터 Physical Footprint 최대 표본까지 걸린 시간입니다. 그 표본의 그래픽 값은 `graphicsAtMaxKiB`입니다.
 - `event=interrupted`: 10초 안에 다시 전환하거나 보드를 닫는 등 측정 조건이 바뀐 구간입니다. 완료된 구간과 구분하세요.
+- 화면 재연결로 보드가 다시 배치되면 새 구간을 시작합니다. 위치·크기·배율이 그대로면 같은 구간에서 계속 측정합니다.
 - `event=recovery`: 전환 후 약 30초의 `footprintKiB`, `rssKiB`, `graphicsKiB`입니다. 같은 `interval`과 대조하세요. 그 전에 다시 전환하거나 닫으면 취소됩니다. 기록 자체가 메모리 회복을 뜻하지는 않습니다.
 - 그래픽 수치는 화면 버퍼 개수나 시스템 전체 GPU 사용량이 아닙니다. 0이더라도 다른 프로세스의 그래픽 사용량까지 0이라는 뜻은 아닙니다.
 

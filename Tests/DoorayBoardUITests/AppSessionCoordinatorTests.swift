@@ -275,11 +275,16 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
     private final class RecordingLogger: @unchecked Sendable, LoggerPort {
         private var started: [String] = []
+        private var ended: [String] = []
         var measurements: [String] { lock.withLock { started } }
+        var finished: [String] { lock.withLock { ended } }
 
         func beginMemoryMeasurement(_ operation: MemoryOperation) -> (@Sendable () -> Void)? {
             lock.withLock { started.append(operation.rawValue) }
-            return nil
+            return { [weak self] in
+                guard let self else { return }
+                self.lock.withLock { self.ended.append(operation.rawValue) }
+            }
         }
 
         private let lock = NSLock()
@@ -2333,6 +2338,57 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
         XCTAssertEqual(logger.measurements.filter { $0 == "boardOpenFollowUp" }.count, 4)
         XCTAssertEqual(logger.measurements.filter { $0 == "boardCloseFollowUp" }.count, 3)
+    }
+
+    func testBoardRelayoutRestartsGraphicsAfterMoveAndResizeOnly() throws {
+        let logger = RecordingLogger()
+        var rect = DisplayRect(x: -5000, y: -5000, width: 960, height: 540)
+        let h = makeHarness(displaysProvider: {
+            [DisplayDescriptor(displayId: 1, name: "Offscreen Display", frame: rect, visibleFrame: rect, isPrimary: true)]
+        }, logger: logger)
+        defer { h.overlay.stop() }
+        h.coordinator.applyEffects(h.engine.show(DoorayNotification(
+            recId: 1, title: "Sample", subtitle: nil, body: "Sample", deliveredDate: h.clock.now(), isTest: true
+        ), bypassFilter: true))
+        let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        let followUp = "boardRelayoutFollowUp"
+        rect = DisplayRect(x: -4100, y: -5000, width: 960, height: 540)
+        h.overlay.relayoutIfNeeded()
+        XCTAssertTrue(logger.finished.contains("boardOpenFollowUp"))
+        XCTAssertEqual(Array(logger.measurements.suffix(2)), ["boardRender", followUp])
+        for _ in 0..<5 { h.overlay.relayoutIfNeeded() }
+        XCTAssertFalse(logger.finished.contains(followUp))
+        rect = DisplayRect(x: -4100, y: -5000, width: 1280, height: 800)
+        h.overlay.relayoutIfNeeded()
+        XCTAssertEqual(panel.frame.width, 1280)
+        XCTAssertEqual(logger.measurements.filter { $0 == followUp }.count, 2)
+        XCTAssertEqual(logger.finished.filter { $0 == followUp }.count, 1)
+        h.overlay.setDisplaySleeping(true)
+        XCTAssertEqual(logger.finished.filter { $0 == followUp }.count, 2)
+        rect = DisplayRect(x: -5000, y: -5000, width: 960, height: 540)
+        h.overlay.relayoutIfNeeded()
+        XCTAssertEqual(logger.measurements.filter { $0 == followUp }.count, 2)
+    }
+
+    func testBoardWindowRelayoutSamplesCommittedGeometryOnce() throws {
+        let logger = RecordingLogger()
+        let h = makeHarness(logger: logger)
+        defer { h.overlay.stop() }
+        h.coordinator.applyEffects(h.engine.show(DoorayNotification(
+            recId: 1, title: "Sample", subtitle: nil, body: "Sample", deliveredDate: h.clock.now(), isTest: true
+        ), bypassFilter: true))
+        h.coordinator.selectBoardPlacement(.window)
+        let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        let followUp = "boardRelayoutFollowUp"
+        h.overlay.stepResizeBoardWindow(grow: false)
+        h.overlay.relayoutIfNeeded()
+        XCTAssertEqual(logger.measurements.filter { $0 == followUp }.count, 1)
+        panel.simulateWindowInteractionForTesting(mouseFrom: .zero, to: NSPoint(x: 20, y: 0))
+        h.overlay.relayoutIfNeeded()
+        XCTAssertEqual(logger.measurements.filter { $0 == followUp }.count, 2)
+        h.overlay.setScreenLocked(true)
+        XCTAssertEqual(logger.finished.filter { $0 == followUp }.count, 2)
+        XCTAssertEqual(logger.measurements.last, "boardCloseFollowUp")
     }
 
     func testPlacementSamplesOnlyRealTransitionsAfterSynchronousRender() throws {

@@ -6,6 +6,7 @@ import Foundation
 public final class OverlayCoordinator: OverlayCoordinatorProtocol {
     var logger: (any LoggerPort)?
     private var interruptBoardMeasurement: (@Sendable () -> Void)?
+    private var sampledGeometry: (frame: NSRect, scale: CGFloat)?
     private var releaseCheck: Task<Void, Never>?
     private let margin: CGFloat = 16
     private let gap: CGFloat = 10
@@ -502,21 +503,18 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         }
 
         let changingPlacement = boardPanel.map { $0.placement != placement } ?? false
-        if changingPlacement || boardPanel?.frame != boardRect { interruptBoardSampling() }
+        let changingFrame = boardPanel?.frame != boardRect
+        if changingPlacement || changingFrame { interruptBoardSampling() }
         let opening = boardPanel == nil
         let finish = logger?.beginMemoryMeasurement(opening ? .boardOpen : .boardRender)
         defer {
             finish?()
-            if opening, !isDisplaySleeping, boardPanel != nil {
-                interruptBoardMeasurement = logger?.beginMemoryMeasurement(.boardOpenFollowUp)
-            } else if changingPlacement, !isDisplaySleeping, let panel = boardPanel, panel.placement == placement {
-                let operation: MemoryOperation = placement == .fullScreen ? .boardFullScreenSettle : .boardWindowSettle
-                interruptBoardMeasurement = logger?.beginMemoryMeasurement(operation)
-                let pixels = panel.convertToBacking(NSRect(origin: .zero, size: panel.frame.size))
-                logger?.log("board", "placementGeometry", level: .debug, fields: [
-                    "placement": .code(placement.rawValue), "widthPx": .number(Int(pixels.width.rounded())),
-                    "heightPx": .number(Int(pixels.height.rounded())),
-                ])
+            if opening {
+                sampleBoardGeometry(.boardOpenFollowUp)
+            } else if changingPlacement, boardPanel?.placement == placement {
+                sampleBoardGeometry(placement == .fullScreen ? .boardFullScreenSettle : .boardWindowSettle)
+            } else {
+                sampleBoardGeometry(.boardRelayoutFollowUp)
             }
         }
         let wasVisible = boardPanel?.isVisible == true
@@ -639,16 +637,19 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         let windowPanel = boardPanel.flatMap { $0.placement == .window ? $0 : nil }
         let current = windowPanel.map { DisplayRect(nsRect: $0.frame) } ?? settings.boardWindowFrame
         let frame = makeFrame(current, display.visibleFrame)
-        if current != frame { interruptBoardSampling() }
         unclippedBoardWindowPlacement = nil
-        windowPanel?.updateBoardFrame(NSRect(displayRect: frame))
+        if let windowPanel, current != frame {
+            interruptBoardSampling()
+            windowPanel.updateBoardFrame(NSRect(displayRect: frame))
+            sampleBoardGeometry(.boardRelayoutFollowUp)
+        }
         if settings.cliDisplayOverride == nil {
             onBoardWindowFrameCommitted?(frame, nil)
         }
     }
 
     private func handleBoardWindowFrameCommitted(_ frame: NSRect, wasMove: Bool) {
-        interruptBoardSampling()
+        defer { sampleBoardGeometry(.boardRelayoutFollowUp) }
         unclippedBoardWindowPlacement = nil
         let settings = settingsProvider()
         if settings.cliDisplayOverride != nil, !wasMove { return }
@@ -666,9 +667,28 @@ public final class OverlayCoordinator: OverlayCoordinatorProtocol {
         }
     }
 
+    private func sampleBoardGeometry(_ operation: MemoryOperation) {
+        guard let logger, let panel = boardPanel, !isDisplaySleeping, !latestSnapshot.isDisplaySleeping,
+              !panel.isWindowInteractionActive else { return }
+        // AppKit may already have moved the panel before the display notification arrives.
+        let frame = panel.frame
+        let scale = panel.backingScaleFactor
+        if operation == .boardRelayoutFollowUp, let previous = sampledGeometry,
+           previous.frame == frame, previous.scale == scale { return }
+        interruptBoardSampling()
+        sampledGeometry = (frame, scale)
+        interruptBoardMeasurement = logger.beginMemoryMeasurement(operation)
+        let pixels = panel.convertToBacking(NSRect(origin: .zero, size: frame.size))
+        logger.log("board", "placementGeometry", level: .debug, fields: [
+            "placement": .code(panel.placement.rawValue), "widthPx": .number(Int(pixels.width.rounded())),
+            "heightPx": .number(Int(pixels.height.rounded())),
+        ])
+    }
+
     private func interruptBoardSampling() {
         interruptBoardMeasurement?()
         interruptBoardMeasurement = nil
+        sampledGeometry = nil
     }
 
     private func closeBoardPanel() {

@@ -147,7 +147,7 @@ struct OperationMemoryTests {
     }
 
     @Test("Post-render measurements capture delayed graphics growth and stop without another UI event",
-          arguments: [MemoryOperation.boardFullScreenSettle, .boardOpenFollowUp, .boardCloseFollowUp])
+          arguments: [MemoryOperation.boardFullScreenSettle, .boardOpenFollowUp, .boardCloseFollowUp, .boardRelayoutFollowUp])
     func delayedGraphics(operation: MemoryOperation) throws {
         let clock = FakeClock(initialDate: Date(timeIntervalSince1970: 0))
         let scheduler = FakeScheduler(clock: clock)

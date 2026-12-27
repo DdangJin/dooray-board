@@ -55,7 +55,8 @@ final class OperationMemoryMeter: @unchecked Sendable {
         var maxAt: UInt64 = 0
         var isBoardFollowUp: Bool {
             switch operation {
-            case .boardFullScreenSettle, .boardWindowSettle, .boardOpenFollowUp, .boardCloseFollowUp: true
+            case .boardFullScreenSettle, .boardWindowSettle, .boardOpenFollowUp, .boardCloseFollowUp,
+                 .boardRelayoutFollowUp: true
             default: false
             }
         }

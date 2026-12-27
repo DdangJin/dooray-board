@@ -30,6 +30,7 @@ Data-flow and security overview: [ARCHITECTURE.md](ARCHITECTURE.md). User setup 
   - Select messages by body and attachment text, never preview availability. The fingerprint and both prompt lengths must select the same rows before and after removing preview bytes.
   - Opening and closing start the same 10 s/30 s follow-up as placement changes. Track closed panels and their card views weakly, independently of whether a new board opens. Cancel pending checks on shutdown.
   - After a placement change, finish `boardRender` before starting a separate 10 s settling interval. Sample the app's `TASK_VM_INFO` graphics ledger including compressed bytes, then take a single follow-up at 30 s from transition. Cancel both on reversal, geometry change, sleep or close.
+  - On a frame or backing-scale change, restart that sampling window as `boardRelayoutFollowUp` after layout. Ignore duplicate geometry and intermediate drag frames; measure the committed frame.
   - `OperationMemoryMeter` reads `proc_pid_rusage` at both boundaries and shares a 100 ms timer while active. Never attribute process lifetime peaks to a single operation. See [field semantics](USAGE.md#작업별-메모리-로그).
   - Cap diagnostics at 32 simultaneous intervals. Expire a stalled worker's measurement after 60 seconds without cancelling the worker; ignore late completions.
 - **Memory investigation**: compare `unscoped` and operation intervals for the same PID. The display-awake 5 s check skips active work. It cannot detect every short peak below the lifetime high-water mark.
