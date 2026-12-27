@@ -552,7 +552,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
                     count: state.pausedArrivalCount,
                     summary: state.pausedCatchUpSummary,
                     displayMode: state.settings.displayMode,
-                    privacyModeEnabled: state.settings.masksNotificationContent
+                    masksNotificationContent: state.settings.masksNotificationContent
                 )
             )
         }
@@ -1112,7 +1112,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         count: Int,
         summary: String?,
         displayMode: DisplayMode,
-        privacyModeEnabled: Bool = false
+        masksNotificationContent: Bool
     ) -> NSView {
         let box = NSView()
         box.translatesAutoresizingMaskIntoConstraints = false
@@ -1130,8 +1130,8 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
         lbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let textCol: NSView
-        if privacyModeEnabled {
-            let subLbl = NSTextField(labelWithString: "프라이버시 모드 켜짐 — 내용 가림")
+        if masksNotificationContent {
+            let subLbl = NSTextField(labelWithString: "내용 가림")
             subLbl.font = NSFont.systemFont(ofSize: 10, weight: .regular)
             subLbl.textColor = BoardColors.textWhite(alpha: 0.78)
             subLbl.lineBreakMode = .byTruncatingTail

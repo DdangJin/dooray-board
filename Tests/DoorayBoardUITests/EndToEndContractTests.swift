@@ -1134,6 +1134,60 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertEqual(h.engine.activeHighPriorityItems.count, 8)
     }
 
+    func testPausedCatchUpNoticeDescribesEitherMaskWithoutRevealingTheSummary() {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        h.settings.update {
+            $0.privacyModeEnabled = false
+            $0.hideFromScreenSharing = false
+        }
+        h.coordinator.togglePause()
+        let room = "Example catch-up room"
+        let item = DoorayNotification(
+            recId: 11, title: room, subtitle: nil, body: "Example message",
+            deliveredDate: h.clock.now(), isTest: false, channelId: "51"
+        )
+        h.coordinator.handleWatcherEvent(.notifications([item]))
+        let panel = QuickControlPanel(callbacks: h.coordinator.buildQuickControlCallbacks())
+        defer { panel.dismiss() }
+        func labels(in view: NSView?) -> [String] {
+            guard let view else { return [] }
+            return ((view as? NSTextField).map { [$0.stringValue] } ?? []) + view.subviews.flatMap { labels(in: $0) }
+        }
+        func checkNotice(masked: Bool, file: StaticString = #filePath, line: UInt = #line) {
+            let text = labels(in: panel.contentView)
+            XCTAssertTrue(text.contains("일시정지 중 도착한 알림 1건"), file: file, line: line)
+            XCTAssertEqual(text.contains("내용 가림"), masked, file: file, line: line)
+            XCTAssertFalse(text.contains("프라이버시 모드 켜짐 — 내용 가림"), file: file, line: line)
+            XCTAssertEqual(text.contains { $0.contains("주요: \(room)") }, !masked, file: file, line: line)
+            if masked {
+                XCTAssertFalse(text.contains { $0.contains(room) }, file: file, line: line)
+            }
+        }
+
+        panel.show(
+            anchoredTo: NSRect(x: -4900, y: -4300, width: 32, height: 24),
+            state: h.coordinator.buildQuickControlState(displays: [h.display]),
+            visibleFrameOverride: NSRect(displayRect: h.display.visibleFrame)
+        )
+        checkNotice(masked: false)
+
+        h.coordinator.toggleHideFromScreenSharing()
+        XCTAssertFalse(h.settings.load().privacyModeEnabled)
+        panel.update(state: h.coordinator.buildQuickControlState(displays: [h.display]))
+        checkNotice(masked: true)
+
+        h.coordinator.togglePrivacyMode()
+        h.coordinator.toggleHideFromScreenSharing()
+        XCTAssertFalse(h.settings.load().hideFromScreenSharing)
+        panel.update(state: h.coordinator.buildQuickControlState(displays: [h.display]))
+        checkNotice(masked: true)
+
+        h.coordinator.togglePrivacyMode()
+        panel.update(state: h.coordinator.buildQuickControlState(displays: [h.display]))
+        checkNotice(masked: false)
+    }
+
     func testSharingProtectionMasksAlreadyVisibleContentWithoutChangingPrivacyPreference() throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
         defer { h.overlay.stop() }

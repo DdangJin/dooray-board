@@ -1967,9 +1967,16 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             let item = NSMenuItem(title: itemTitle, action: #selector(botTickerOpenCard(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = card.id.uuidString
-            item.toolTip = settings.useDeepLinkOnCardClick
-                ? "클릭하여 해당 대화방 열기 (⌥클릭: 재로딩 없이 메신저 열기)"
-                : "클릭하여 Dooray 메신저 열기 (⌥클릭: 대화방 딥링크 이동)"
+            let opening = cardRoomOpening?(card.id)
+            let opensRoom = opening?.click == true
+            let optionOpensRoom = opening?.optionClick == true
+            let hint = opensRoom ? "클릭하여 해당 대화방 열기" : "클릭하여 Dooray 메신저 열기"
+            if opensRoom == optionOpensRoom {
+                item.toolTip = hint
+            } else {
+                let optionHint = optionOpensRoom ? "대화방 딥링크 이동" : "재로딩 없이 메신저 열기"
+                item.toolTip = "\(hint) (⌥클릭: \(optionHint))"
+            }
             menu.addItem(item)
         }
         menu.addItem(.separator())

@@ -64,6 +64,48 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
     }
 
+    func testBotTickerTooltipMatchesResolvedOpeningWithoutChangingRouting() throws {
+        for (activeRoom, generation, preferDeepLink, tooltip, opensRoom) in [
+            ("42", 1 as UInt64, true, "클릭하여 Dooray 메신저 열기", false),
+            ("99", 1, true, "클릭하여 해당 대화방 열기 (⌥클릭: 재로딩 없이 메신저 열기)", true),
+            ("99", 1, false, "클릭하여 Dooray 메신저 열기 (⌥클릭: 대화방 딥링크 이동)", false),
+            ("99", 2, true, "클릭하여 Dooray 메신저 열기", false)
+        ] {
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: .dedicatedBoard, hideFromScreenSharing: true, useDeepLinkOnCardClick: preferDeepLink
+            ))
+            defer { h.overlay.stop() }
+            h.workspace.doorayRunning = true
+            h.readSyncWatcher.activeChannelId = activeRoom
+            h.readSyncWatcher.ownsTitleMappingCache = true
+            h.readSyncWatcher.routingAccountGeneration = 1
+
+            let snippet = "Example private bot text"
+            var human = bannerNote(1, "Example message", room: "51")
+            human.tenantHost = "example.dooray.com"
+            human.roomReadAccountGeneration = 1
+            var bot = DoorayNotification(
+                recId: 2, title: "Example Alerts", subtitle: nil, body: snippet,
+                sender: "Example Bot", priority: .bot, deliveredDate: h.clock.now(), isTest: false, channelId: "42"
+            )
+            bot.tenantHost = human.tenantHost
+            bot.roomReadAccountGeneration = generation
+            h.coordinator.handleWatcherEvent(.notifications([human, bot]))
+
+            let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+            XCTAssertNotNil(panel.botTickerViewForTesting)
+            let card = try XCTUnwrap(h.engine.snapshot.cards.first { $0.highestPriority == .bot })
+            let menu = panel.botTickerMenuForTesting(for: [card])
+            let row = try XCTUnwrap(menu.items.first)
+            XCTAssertEqual(row.toolTip, tooltip, "Room \(activeRoom), generation \(generation)")
+            XCTAssertFalse(row.title.contains(snippet))
+            XCTAssertFalse(row.toolTip?.contains(snippet) == true)
+            menu.performActionForItem(at: 0)
+            XCTAssertEqual(h.workspace.openedURLs.map(\.path), opensRoom ? ["/messenger/channel/42"] : [])
+            XCTAssertEqual(h.workspace.activateCount, opensRoom ? 0 : 1)
+        }
+    }
+
     func testRetainedVoiceOverOpenActionDoesNotSwitchFromMessengerToRoom() throws {
         for mode: DisplayMode in [.banner, .dedicatedBoard] {
             let h = makeHarness(initialSettings: SettingsSnapshot(
