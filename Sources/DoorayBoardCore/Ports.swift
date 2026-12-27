@@ -99,7 +99,7 @@ public struct ChannelTransitionRecord: Equatable, Sendable {
 public enum ReadSyncEvent: Equatable, Sendable {
     case channelMappingDiscovered(title: String, channelId: String, tenantHost: String? = nil)
     case channelRead(channelId: String, knownTitles: Set<String>, observedAt: Date, tenantHost: String? = nil)
-    case roomsRead([RoomReadReceipt], tenantHost: String?)
+    case roomsRead([RoomReadReceipt], tenantHost: String?, accountGeneration: UInt64)
     case allRead
     case allReadBefore(Date, tenantHost: String? = nil)
     case channelTransition(ChannelTransitionRecord)
@@ -160,7 +160,7 @@ public protocol ReadSyncWatcherPort: AnyObject {
     func setLowPowerMode(_ enabled: Bool)
     func lookupChannelId(forTitle title: String) -> String?
     func isTitleMappingAmbiguous(_ title: String) -> Bool
-    func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date, tenantHost: String?) -> Bool
+    func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?) -> Bool
     func recordSimulatedRead(channelId: String?)
 }
 

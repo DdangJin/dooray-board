@@ -136,8 +136,8 @@ struct DoorayLogWatcherTests {
                 scheduler: scheduler, readSyncWatcher: watcher
             )
             watcher.onEvent = { event in
-                if case .roomsRead(let receipts, let tenantHost) = event {
-                    engine.markRoomsRead(receipts, tenantHost: tenantHost)
+                if case .roomsRead(let receipts, let tenantHost, let accountGeneration) = event {
+                    engine.markRoomsRead(receipts, tenantHost: tenantHost, accountGeneration: accountGeneration)
                 }
             }
             watcher.seedForTesting()
@@ -154,9 +154,11 @@ struct DoorayLogWatcherTests {
                 var fresh = DoorayNotification(recId: 1, title: "Room", subtitle: nil, body: "Fresh unread",
                                                deliveredDate: clock.now(), isTest: false)
                 fresh.tenantHost = host
+                fresh.roomReadAccountGeneration = 0
                 var sequenced = DoorayNotification(recId: 2, title: "Room", subtitle: nil, body: "Known read",
                                                    deliveredDate: clock.now(), isTest: false)
                 sequenced.tenantHost = host
+                sequenced.roomReadAccountGeneration = 0
                 sequenced.channelId = "201"
                 sequenced.channelSeq = 5
                 engine.showBatch([fresh, sequenced], bypassFilter: true)

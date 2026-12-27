@@ -52,7 +52,7 @@ private final class StubReadSyncWatcher: ReadSyncWatcherPort {
     func isTitleMappingAmbiguous(_ title: String) -> Bool {
         ambiguousTitles.contains(title)
     }
-    func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date, tenantHost: String?) -> Bool {
+    func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?) -> Bool {
         alreadyReadHandler?(channelId, title, deliveredDate) ?? false
     }
     func recordSimulatedRead(channelId: String?) {}
@@ -69,10 +69,12 @@ struct BoardEngineTests {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll), readSyncWatcher: watcher)
         let start = h.clock.now()
         func item(_ n: Int64, _ title: String, channelId: String? = nil, seq: Int64? = nil) -> DoorayNotification {
-            DoorayNotification(
+            var item = DoorayNotification(
                 recId: n, title: title, subtitle: nil, body: "기록 \(n)", priority: .group,
                 deliveredDate: start.addingTimeInterval(TimeInterval(n)), isTest: false, channelId: channelId, channelSeq: seq
             )
+            item.roomReadAccountGeneration = 0
+            return item
         }
         for next in [
             item(1, "배포 알림"), item(2, "운영"), item(3, "홍길동"),
@@ -86,17 +88,17 @@ struct BoardEngineTests {
             // Sequence evidence alone cannot retire an OS delivery without one.
             RoomReadReceipt(channelId: "102", through: 9, unsequencedThrough: nil),
             RoomReadReceipt(channelId: "103", through: 5, unsequencedThrough: start.addingTimeInterval(9)),
-        ], tenantHost: nil)
+        ], tenantHost: nil, accountGeneration: 0)
         #expect(visible() == before.subtracting(["기록 1", "기록 4"]))
         #expect(visible().isSuperset(of: ["기록 6", "기록 5", "기록 2", "기록 3"]))
 
         h.engine.markRoomsRead([
             RoomReadReceipt(channelId: "101", through: 10, unsequencedThrough: start.addingTimeInterval(9)),
-        ], tenantHost: "other.invalid")
+        ], tenantHost: "other.invalid", accountGeneration: 0)
         #expect(visible().contains("기록 6"))
         h.engine.markRoomsRead([
             RoomReadReceipt(channelId: "101", through: 10, unsequencedThrough: start.addingTimeInterval(9)),
-        ], tenantHost: nil)
+        ], tenantHost: nil, accountGeneration: 0)
         #expect(!visible().contains("기록 6"))
     }
 
@@ -108,10 +110,12 @@ struct BoardEngineTests {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll), readSyncWatcher: watcher)
         let start = h.clock.now()
         func message(_ n: Int64, room: String? = nil, seq: Int64? = nil) -> DoorayNotification {
-            DoorayNotification(
+            var item = DoorayNotification(
                 recId: room == nil ? n : 0, title: "홍길동", subtitle: nil, body: "기록 \(n)", priority: .group,
                 deliveredDate: start.addingTimeInterval(TimeInterval(n)), isTest: false, channelId: room, channelSeq: seq
             )
+            item.roomReadAccountGeneration = 0
+            return item
         }
         let deliveries = (1...4).map { message($0) }
         deliveries.forEach { h.engine.show($0) }
@@ -121,7 +125,7 @@ struct BoardEngineTests {
         _ = h.engine.correlateReply(message(2, room: "202", seq: 9), with: deliveries[1].id)
         h.engine.markRoomsRead([
             RoomReadReceipt(channelId: "201", through: 6, unsequencedThrough: start.addingTimeInterval(10)),
-        ], tenantHost: nil)
+        ], tenantHost: nil, accountGeneration: 0)
         // The other room's delivery stays, and so do the ones no room has claimed yet.
         #expect(visible() == ["기록 2", "기록 3", "기록 4"])
 
@@ -147,6 +151,7 @@ struct BoardEngineTests {
                 deliveredDate: now.addingTimeInterval(TimeInterval(n)), isTest: false, channelId: room, channelSeq: seq
             )
             item.tenantHost = host
+            item.roomReadAccountGeneration = 0
             return item
         }
         let read = message(1)
@@ -159,8 +164,10 @@ struct BoardEngineTests {
             Set((mode == .banner ? h.engine.bannerNotifications : h.engine.snapshot.cards.flatMap(\.messages)).map(\.id))
         }
         let cutoff = hasCutoff ? unread.deliveredDate : nil
-        h.engine.markRoomsRead([RoomReadReceipt(channelId: "201", through: 5, unsequencedThrough: cutoff)], tenantHost: tenant)
-        h.engine.markRoomsRead([RoomReadReceipt(channelId: "201", through: 4, unsequencedThrough: nil)], tenantHost: tenant)
+        h.engine.markRoomsRead([RoomReadReceipt(channelId: "201", through: 5, unsequencedThrough: cutoff)],
+                               tenantHost: tenant, accountGeneration: 0)
+        h.engine.markRoomsRead([RoomReadReceipt(channelId: "201", through: 4, unsequencedThrough: nil)],
+                               tenantHost: tenant, accountGeneration: 0)
         #expect(visible() == Set(deliveries.map(\.id)))
 
         watcher.alreadyReadHandler = { channel, _, date in
@@ -178,6 +185,86 @@ struct BoardEngineTests {
         h.engine.replayNotification(id: read.id)
         _ = h.engine.correlateReply(resolvedRead, with: read.id)
         #expect(visible() == Set(deliveries.map(\.id)))
+    }
+
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
+    func roomReadReceiptsAndCorrelationsKeepTheirProfile(mode: DisplayMode) {
+        let watcher = StubReadSyncWatcher()
+        watcher.ownsTitleMappingCache = true
+        watcher.ambiguousTitles = ["Shared"]
+        watcher.titleToChannelId = ["Known": "201"]
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, filterMode: .priorityAll), readSyncWatcher: watcher)
+        let host = "tenant.example"
+        let now = h.clock.now()
+        func message(_ n: Int64, generation: UInt64, title: String = "Shared", room: String? = nil, seq: Int64? = nil) -> DoorayNotification {
+            var item = DoorayNotification(
+                recId: seq == nil ? n : 0, title: title, subtitle: nil, body: "Message \(n)", priority: .group,
+                deliveredDate: now, isTest: false, channelId: room, channelSeq: seq
+            )
+            item.tenantHost = host
+            item.roomReadAccountGeneration = generation
+            return item
+        }
+        func visible() -> Set<UUID> {
+            Set((mode == .banner ? h.engine.bannerNotifications : h.engine.snapshot.cards.flatMap(\.messages)).map(\.id))
+        }
+
+        let previousUnresolved = message(1, generation: 0)
+        let previousKnown = message(2, generation: 0, title: "Known")
+        h.engine.showBatch([previousUnresolved, previousKnown])
+        h.engine.markRoomsRead([RoomReadReceipt(channelId: "201", through: 100, unsequencedThrough: nil)],
+                               tenantHost: host, accountGeneration: 0)
+
+        let currentUnread = message(3, generation: 1)
+        let currentRead = message(4, generation: 1)
+        let currentKnown = message(5, generation: 1, title: "Known")
+        let otherRoom = message(6, generation: 1)
+        h.engine.showBatch([currentUnread, currentRead, currentKnown, otherRoom])
+        h.engine.markRoomsRead([RoomReadReceipt(channelId: "201", through: 50, unsequencedThrough: now)],
+                               tenantHost: host, accountGeneration: 1)
+
+        _ = h.engine.correlateReply(message(1, generation: 1, room: "201", seq: 50), with: previousUnresolved.id)
+        _ = h.engine.correlateReply(message(3, generation: 1, room: "201", seq: 80), with: currentUnread.id)
+        _ = h.engine.correlateReply(message(4, generation: 1, room: "201", seq: 50), with: currentRead.id)
+        _ = h.engine.correlateReply(message(6, generation: 1, room: "202", seq: 50), with: otherRoom.id)
+        #expect(visible() == [previousUnresolved.id, previousKnown.id, currentUnread.id, otherRoom.id])
+        #expect(h.engine.snapshot.recentNotifications.first { $0.id == previousUnresolved.id }?.channelSeq == nil)
+        #expect(h.engine.snapshot.recentNotifications.first { $0.id == currentUnread.id }?.channelSeq == 80)
+    }
+
+    @Test(arguments: [false, true])
+    func roomReadScopesIndividualFoldedReceipts(lateSequence: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll))
+        let room = "400"
+        let host = "tenant.example"
+        var previous = makeNotif(recId: 400, title: "Builds", body: "GitHub Bot: Build completed.",
+                                 deliveredDate: h.clock.now(), channelId: room)
+        var current = makeNotif(recId: 401, title: previous.title, body: previous.body,
+                                deliveredDate: previous.deliveredDate.addingTimeInterval(1), channelId: room)
+        previous.tenantHost = host
+        previous.roomReadAccountGeneration = 0
+        current.tenantHost = host
+        current.roomReadAccountGeneration = 1
+        h.engine.showBatch([previous, current])
+        try #require(h.engine.snapshot.cards.flatMap(\.messages).map(\.repeatCount) == [2])
+
+        h.engine.markRoomsRead([
+            RoomReadReceipt(channelId: room, through: 5, unsequencedThrough: lateSequence ? nil : current.deliveredDate),
+        ], tenantHost: host, accountGeneration: 1)
+        if lateSequence {
+            var matched = DoorayNotification(
+                recId: 0, title: current.title, subtitle: nil, body: current.cleanBody, priority: .bot,
+                deliveredDate: current.deliveredDate, isTest: false, channelId: room, channelSeq: 5
+            )
+            matched.tenantHost = host
+            matched.roomReadAccountGeneration = 1
+            _ = h.engine.correlateReply(matched, with: current.id)
+        }
+
+        let remaining = h.engine.snapshot.cards.flatMap(\.messages)
+        #expect(remaining.map(\.id) == [previous.id])
+        #expect(remaining.map(\.repeatCount) == [1])
+        #expect(remaining.map(\.deliveredDate) == [previous.deliveredDate])
     }
 
     @Test("A delivery accepted without a room records whether its title is shared or unknown")

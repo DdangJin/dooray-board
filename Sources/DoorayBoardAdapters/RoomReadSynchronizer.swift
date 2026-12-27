@@ -219,7 +219,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     }
 
     public func resolve(_ delivery: DoorayNotification) {
-        guard let generation = accountGenerationProvider(delivery.tenantHost) else { return }
+        guard let generation = delivery.roomReadAccountGeneration,
+              accountGenerationProvider(delivery.tenantHost) == generation else { return }
         queue.async { [weak self] in
             guard let self, self.accountGenerationProvider(delivery.tenantHost) == generation,
                   delivery.recId > 0, !delivery.isTest, delivery.thread == nil,
@@ -728,6 +729,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         // The delivery is already classified. Only its room is new.
         message.priority = delivery.priority
         message.tenantHost = delivery.tenantHost
+        message.roomReadAccountGeneration = delivery.roomReadAccountGeneration
         message.tenantDiscriminator = delivery.tenantDiscriminator
         message.isCaptionedPhoto = entry.isImageFile && body == entry.text
         return delivery.matchesDelivery(of: message, within: matchWindow) ? message : nil

@@ -7,7 +7,8 @@ extension BoardEngine {
         // A missing host on an unverified OS row is not permission to use the active tenant's read state.
         guard !item.hasUnverifiedTenantOrigin, !(item.isThread && item.channelSeq != nil) else { return false }
         return readSyncWatcher?.isAlreadyRead(
-            channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate, tenantHost: item.tenantHost
+            channelId: item.channelId, title: item.title, deliveredDate: item.deliveredDate,
+            tenantHost: item.tenantHost, accountGeneration: item.roomReadAccountGeneration
         ) == true
     }
 
@@ -66,7 +67,9 @@ extension BoardEngine {
     }
 
     @discardableResult
-    public func markRoomsRead(_ receipts: [RoomReadReceipt], tenantHost: String?) -> [BoardEffect] {
+    public func markRoomsRead(
+        _ receipts: [RoomReadReceipt], tenantHost: String?, accountGeneration: UInt64
+    ) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
 
@@ -75,8 +78,10 @@ extension BoardEngine {
             receiptsByRoom[receipt.channelId] = receipt
             // A room ID and sequence may not be known until after this receipt.
             let key = TenantChannelKey(tenantHost: tenantHost, channelId: receipt.channelId)
-            if let previous = roomReadThrough[key], previous >= receipt.through { continue }
-            roomReadThrough[key] = receipt.through
+            if let previous = roomReadThrough[key],
+               previous.accountGeneration > accountGeneration
+                || (previous.accountGeneration == accountGeneration && previous.through >= receipt.through) { continue }
+            roomReadThrough[key] = RoomReadCursor(accountGeneration: accountGeneration, through: receipt.through)
         }
         let settings = settingsStore.load()
         var roomsByTitle: [String: String?] = [:]
@@ -90,6 +95,7 @@ extension BoardEngine {
         }
         return markReadLocked(reason: "roomRead") { item in
             guard !item.isTest, item.receipt.tenantHost == tenantHost,
+                  item.receipt.roomReadAccountGeneration == accountGeneration,
                   let id = room(of: item), let receipt = receiptsByRoom[id] else { return false }
             if let seq = item.channelSeq { return seq <= receipt.through }
             return receipt.unsequencedThrough.map { item.receipt.date <= $0 } ?? false

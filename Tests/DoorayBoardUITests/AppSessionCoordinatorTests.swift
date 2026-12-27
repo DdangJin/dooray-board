@@ -416,7 +416,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         func setDisplaySleeping(_ sleeping: Bool) { _ = sleeping }
         func setLowPowerMode(_ enabled: Bool) { _ = enabled }
         func lookupChannelId(forTitle title: String) -> String? { titleToChannelId[title] }
-        func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date, tenantHost: String?) -> Bool {
+        func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?) -> Bool {
             _ = (channelId, title, deliveredDate)
             return false
         }
@@ -1182,12 +1182,14 @@ final class AppSessionCoordinatorTests: XCTestCase {
         h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
 
         func note(_ record: Int64, title: String, room: String?, bot: Bool = false) -> DoorayNotification {
-            DoorayNotification(
+            var item = DoorayNotification(
                 recId: record, title: title, subtitle: nil, body: "Message \(record)",
                 priority: bot ? .bot : .group,
                 deliveredDate: h.clock.now().addingTimeInterval(Double(record) - 20),
                 isTest: false, channelId: room
             )
+            item.roomReadAccountGeneration = 0
+            return item
         }
 
         let title = "Shared Room"

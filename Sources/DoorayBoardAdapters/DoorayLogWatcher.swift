@@ -159,6 +159,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     // The rooms behind each ambiguous title. Saved titles name none until their rooms are seen again.
     private var sharedTitleRooms: [String: Set<String>] = [:]
     private var lastReadAtByChannel: [String: Date] = [:]
+    private var serverReadCutoffsByChannel: [String: Date] = [:]
     private var lastAllReadAt: Date?
     private var lastReadClockSample: Date?
     private var readClockGeneration: UInt64 = 0
@@ -452,24 +453,31 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         if let previous = lastReadClockSample, now < previous {
             readClockGeneration &+= 1
             lastReadAtByChannel.removeAll()
+            serverReadCutoffsByChannel.removeAll()
             lastAllReadAt = nil
         }
         lastReadClockSample = now
         return readClockGeneration
     }
 
-    public func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date, tenantHost: String? = nil) -> Bool {
+    public func isAlreadyRead(
+        channelId: String?, title: String, deliveredDate: Date, tenantHost: String? = nil, accountGeneration: UInt64? = nil
+    ) -> Bool {
         mapLock.lock()
         observeReadClockLocked(at: clock.now())
-        guard hasCurrentTenantLocked, tenantHost == nil || tenantHost == appliedHost else {
+        guard hasCurrentTenantLocked, tenantHost == nil || tenantHost == appliedHost,
+              accountGeneration == nil || accountGeneration == appliedAccountGeneration else {
             mapLock.unlock()
             return false
         }
         let allRead = lastAllReadAt
         let resolvedChId = (channelId?.isEmpty == false) ? channelId : titleMappingLocked(for: title)?.channelId
         let channelRead = resolvedChId.flatMap { lastReadAtByChannel[$0] }
+        let serverCutoff = tenantHost == appliedHost && accountGeneration == appliedAccountGeneration
+            ? resolvedChId.flatMap { serverReadCutoffsByChannel[$0] } : nil
         mapLock.unlock()
 
+        if let serverCutoff, deliveredDate <= serverCutoff { return true }
         if let allRead, deliveredDate <= allRead.addingTimeInterval(AppConstants.readSuppressionWindowSeconds) {
             return true
         }
@@ -549,14 +557,15 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 self.pruneMappingsLocked()
                 guard self.observeReadClockLocked(at: self.clock.now()) == clockGeneration else { return }
                 for receipt in rooms.lazy.map(\.receipt) {
-                    // The lookup adds a grace period meant for log timestamps. A server cutoff is exact.
-                    guard let cutoff = receipt.unsequencedThrough?
-                        .addingTimeInterval(-AppConstants.readSuppressionWindowSeconds) else { continue }
-                    self.lastReadAtByChannel[receipt.channelId] = max(self.lastReadAtByChannel[receipt.channelId] ?? cutoff, cutoff)
+                    guard let cutoff = receipt.unsequencedThrough else { continue }
+                    self.serverReadCutoffsByChannel[receipt.channelId] = max(
+                        self.serverReadCutoffsByChannel[receipt.channelId] ?? cutoff, cutoff
+                    )
                 }
             }
             self.scheduleMappingPersistLocked()
-            self.emit(.roomsRead(rooms.map(\.receipt), tenantHost: tenantHost), clockGeneration: clockGeneration)
+            self.emit(.roomsRead(rooms.map(\.receipt), tenantHost: tenantHost, accountGeneration: accountGeneration),
+                      clockGeneration: clockGeneration)
             accepted = true
         }
     }
@@ -574,11 +583,11 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             guard let self else { return }
             if let clockGeneration,
                self.mapLock.withLock({ self.observeReadClockLocked(at: self.clock.now()) != clockGeneration }) {
-                if case .roomsRead(let receipts, let tenantHost) = event {
+                if case .roomsRead(let receipts, let tenantHost, let accountGeneration) = event {
                     // A clock rollback invalidates dates, not the server's read sequence.
                     handler(.roomsRead(receipts.map {
                         RoomReadReceipt(channelId: $0.channelId, through: $0.through, unsequencedThrough: nil)
-                    }, tenantHost: tenantHost))
+                    }, tenantHost: tenantHost, accountGeneration: accountGeneration))
                 }
                 return
             }
@@ -910,6 +919,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             serverOnlyTitles.removeAll()
             sharedTitleRooms.removeAll()
             lastReadAtByChannel.removeAll()
+            serverReadCutoffsByChannel.removeAll()
             lastAllReadAt = nil
             currentActiveChannelId = nil
             currentUnreadCount = nil

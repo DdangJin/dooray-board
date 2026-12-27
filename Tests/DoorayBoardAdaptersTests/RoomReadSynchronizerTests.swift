@@ -99,6 +99,7 @@ struct RoomReadSynchronizerTests {
                 recId: recId, title: title, subtitle: nil, body: body, deliveredDate: date, isTest: false, rule: MentionRule()
             )
             item.tenantHost = RoomReadSynchronizerTests.host
+            item.roomReadAccountGeneration = accountGeneration.value
             return item
         }
 
@@ -772,13 +773,15 @@ struct RoomReadSynchronizerTests {
             watcher.syncForTesting()
             #expect(watcher.candidateChannelIds(forTitle: "홍길동", tenantHost: Self.host) == ["201", "203"])
             #expect(watcher.isTitleMappingAmbiguous("홍길동"))
-            #expect(events.elements.first == .roomsRead(rooms.map(\.receipt), tenantHost: Self.host))
-            func isRead(_ offset: TimeInterval) -> Bool {
+            #expect(events.elements.first == .roomsRead(rooms.map(\.receipt), tenantHost: Self.host, accountGeneration: 0))
+            func isRead(_ offset: TimeInterval, accountGeneration: UInt64? = 0) -> Bool {
                 watcher.isAlreadyRead(channelId: nil, title: "배포 알림",
-                                      deliveredDate: readAt.addingTimeInterval(offset), tenantHost: Self.host)
+                                      deliveredDate: readAt.addingTimeInterval(offset), tenantHost: Self.host,
+                                      accountGeneration: accountGeneration)
             }
             #expect(isRead(0))
             #expect(!isRead(0.1))
+            #expect(!isRead(0, accountGeneration: nil))
 
             watcher.recordServerRooms([room("999", "다른 조직")], tenantHost: "other.invalid", accountGeneration: 0)
             watcher.syncForTesting()
@@ -837,7 +840,8 @@ struct RoomReadSynchronizerTests {
             #expect(watcher.lookupChannelId(forTitle: "Departed") == "102")
             #expect(watcher.lookupChannelId(forTitle: "Unchanged") == "103")
             if !restart {
-                #expect(watcher.isAlreadyRead(channelId: nil, title: "Departed", deliveredDate: readAt, tenantHost: Self.host))
+                #expect(watcher.isAlreadyRead(channelId: nil, title: "Departed", deliveredDate: readAt,
+                                              tenantHost: Self.host, accountGeneration: 0))
             }
 
             publish([room("101", "New"), unchanged, room("206", "Reused")], complete: true)
@@ -875,7 +879,7 @@ struct RoomReadSynchronizerTests {
             let resume = DispatchSemaphore(value: 0)
             watcher.onEvent = { event in
                 events.append(event)
-                if case .roomsRead(let receipts, _) = event, receipts.first?.channelId == "101" {
+                if case .roomsRead(let receipts, _, _) = event, receipts.first?.channelId == "101" {
                     entered.signal()
                     _ = resume.wait(timeout: .now() + 5)
                 }
@@ -914,11 +918,16 @@ struct RoomReadSynchronizerTests {
             enqueueDirectory("103", "Current B")
             watcher.syncForTesting()
             #expect(watcher.lookupChannelId(forTitle: "Queued A") == nil)
-            #expect(!watcher.isAlreadyRead(channelId: "102", title: "Queued A", deliveredDate: clock.now(), tenantHost: Self.host))
+            #expect(!watcher.isAlreadyRead(channelId: "102", title: "Queued A", deliveredDate: clock.now(),
+                                           tenantHost: Self.host, accountGeneration: 1))
             #expect(watcher.lookupChannelId(forTitle: "Current B") == "103")
+            #expect(watcher.isAlreadyRead(channelId: "103", title: "Current B", deliveredDate: clock.now(),
+                                          tenantHost: Self.host, accountGeneration: 1))
+            #expect(!watcher.isAlreadyRead(channelId: "103", title: "Current B", deliveredDate: clock.now(),
+                                          tenantHost: Self.host, accountGeneration: 0))
             #expect(events.elements == [
-                .roomsRead([first.receipt], tenantHost: Self.host),
-                .roomsRead([current.receipt], tenantHost: Self.host),
+                .roomsRead([first.receipt], tenantHost: Self.host, accountGeneration: 0),
+                .roomsRead([current.receipt], tenantHost: Self.host, accountGeneration: 1),
             ])
         }
     }
@@ -945,6 +954,25 @@ struct RoomReadSynchronizerTests {
         h.resolve(b)
         h.send(.connected)
         #expect(h.identifiedDeliveries.elements == [b.id])
+    }
+
+    @Test("An OS delivery queued before a profile switch cannot be identified by the next profile")
+    func delayedOSDeliveryKeepsItsCaptureProfile() {
+        let h = Harness(sharedTitles: ["Shared": ["201", "202"]])
+        let at = h.clock.now()
+        let previous = h.delivery(1, "Shared", "Same message", at: at)
+        h.accountGeneration.value += 1
+        h.fetcher.pages.value = ["201": page(entry(5, room: "201", at: at, text: "Same message")), "202": page()]
+        h.send(.connected)
+
+        h.resolve(previous)
+        #expect(h.fetcher.logRequests.elements.isEmpty)
+        #expect(h.identifiedDeliveries.elements.isEmpty)
+
+        let current = h.delivery(2, "Shared", "Same message", at: at)
+        h.resolve(current)
+        #expect(h.identifiedDeliveries.elements == [current.id])
+        #expect(h.identified.elements.first?.roomReadAccountGeneration == current.roomReadAccountGeneration)
     }
 
     @Test("A queued resolution cannot identify a delivery after an account change")

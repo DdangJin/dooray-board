@@ -234,7 +234,7 @@ final class EndToEndContractTests: XCTestCase {
         func setDisplaySleeping(_ sleeping: Bool) { _ = sleeping }
         func setLowPowerMode(_ enabled: Bool) { _ = enabled }
         func lookupChannelId(forTitle title: String) -> String? { titleToChannelId[title] }
-        func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date, tenantHost: String?) -> Bool {
+        func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?) -> Bool {
             _ = (channelId, title, deliveredDate)
             return false
         }

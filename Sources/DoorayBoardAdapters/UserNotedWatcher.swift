@@ -113,11 +113,12 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
     private var rewind: Rewind?
     private let settingsStore: (any SettingsStorePort)?
     private let apiHostProvider: (@Sendable () -> String?)?
+    private let accountGenerationProvider: (@Sendable () -> UInt64)?
     private var lastScannedOrigin: CaptureOrigin?
     private var currentBatchMentionRule: MentionRule?
 
     private enum CaptureOrigin: Equatable {
-        case live(host: String?)
+        case live(host: String?, accountGeneration: UInt64?)
         case unverified
     }
 
@@ -171,6 +172,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         settingsStore: (any SettingsStorePort)? = nil,
         busyTimeoutMs: Int32 = 500,
         apiHostProvider: (@Sendable () -> String?)? = nil,
+        accountGenerationProvider: (@Sendable () -> UInt64)? = nil,
         notificationFactory: NotificationFactory? = nil
     ) {
         self.dbDirPath = dbDirPath
@@ -182,6 +184,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         self.callbackQueue = callbackQueue
         self.settingsStore = settingsStore
         self.apiHostProvider = apiHostProvider
+        self.accountGenerationProvider = accountGenerationProvider
         self.busyTimeoutMs = max(1, busyTimeoutMs)
         self.watchQueue.setSpecific(key: watchQueueKey, value: true)
         if let notificationFactory {
@@ -436,15 +439,16 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
 
         let currentOrigin: CaptureOrigin
         if let apiHostProvider {
-            currentOrigin = apiHostProvider().map { .live(host: $0.lowercased()) } ?? .unverified
+            currentOrigin = apiHostProvider().map { .live(host: $0.lowercased(), accountGeneration: accountGenerationProvider?()) }
+                ?? .unverified
         } else {
-            currentOrigin = .live(host: nil)
+            currentOrigin = .live(host: nil, accountGeneration: nil)
         }
         let originChanged = lastScannedOrigin.map { $0 != currentOrigin } ?? false
         if !force, !originChanged, let lastSignature, sig == lastSignature {
             return
         }
-        // The OS rows carry no tenant. On a switch, all rows through this scan's
+        // The OS rows carry no host or profile. On a switch, all rows through this scan's
         // high-water mark may predate the switch, even if their timestamps look new.
         let captureOrigin = originChanged ? .unverified : currentOrigin
 
@@ -840,9 +844,10 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         }
 
         let tenantHost: String?
+        let accountGeneration: UInt64?
         switch origin {
-        case .live(let host): tenantHost = host
-        case .unverified: tenantHost = nil
+        case .live(let host, let generation): (tenantHost, accountGeneration) = (host, generation)
+        case .unverified: (tenantHost, accountGeneration) = (nil, nil)
         }
         var tenantDiscriminator: String?
         currentBatchMentionRule = usesCustomFactory ? nil : (settingsStore?.load().mentionRule ?? MentionRule())
@@ -874,6 +879,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
                     item.osDatabaseEpoch = osDatabaseEpoch
                     item.hasUnverifiedTenantOrigin = origin == .unverified
                     item.tenantHost = tenantHost
+                    item.roomReadAccountGeneration = accountGeneration
                     item.tenantDiscriminator = tenantDiscriminator
                     results.append(item)
                 }

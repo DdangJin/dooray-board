@@ -1045,6 +1045,50 @@ struct UserNotedWatcherTests {
         }
     }
 
+    @Test("A same-host profile switch leaves notifications through the scan boundary unscoped")
+    func pendingDeliveryAcrossObservedProfileChange() throws {
+        try withTempDirectory { dir in
+            let dbPath = dir.appendingPathComponent("db").path
+            let clock = FakeClock()
+            let generation = LockedBox(UInt64(0))
+            let host = "shared.example"
+            let watcher = UserNotedWatcher(
+                dbDirPath: dir.path, clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil,
+                apiHostProvider: { host }, accountGenerationProvider: { generation.value }
+            )
+            let deliveries = LockedArray<DoorayNotification>()
+            watcher.onEvent = { event in
+                if case .notifications(let batch) = event { deliveries.append(contentsOf: batch) }
+            }
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, schemaSQL)
+                execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (1, 'com.dooray.messenger');")
+            }
+            watcher.pollOnceForTesting()
+            func insert(_ recId: Int64) {
+                clock.advance(by: 1)
+                withTempSQLiteDB(at: dbPath) { db in
+                    insertTestRecord(db, recId: recId, appId: 1, deliveredDate: clock.now(),
+                                     data: makeNotifPlist(title: "Shared room", subtitle: "", body: "Message \(recId)"))
+                }
+            }
+
+            insert(1)
+            watcher.pollOnceForTesting()
+            insert(2)
+            generation.value += 1
+            watcher.pollOnceForTesting()
+            insert(3)
+            watcher.pollOnceForTesting()
+
+            let items = deliveries.elements
+            try #require(items.map(\.recId) == [1, 2, 3])
+            #expect(items.map(\.tenantHost) == [host, nil, host])
+            #expect(items.map(\.roomReadAccountGeneration) == [0, nil, 1])
+            #expect(items.map(\.hasUnverifiedTenantOrigin) == [false, true, false])
+        }
+    }
+
     @Test("Pending OS notifications keep local history without borrowing a newly observed tenant",
           arguments: [true, false])
     func pendingDeliveryAcrossObservedTenantChange(changesHost: Bool) throws {

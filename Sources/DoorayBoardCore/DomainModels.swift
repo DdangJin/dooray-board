@@ -283,6 +283,8 @@ public struct DoorayNotification: Equatable, Sendable, Identifiable {
     public var channelSeq: Int64?
     // The host at ingestion, never looked up again when a read or replay is applied.
     package var tenantHost: String?
+    // In-process owner of a delivery for server room-read reconciliation.
+    package var roomReadAccountGeneration: UInt64?
     // An OS row without a verified origin cannot borrow room identity from the current Messenger tenant.
     package var hasUnverifiedTenantOrigin = false
     // Stable adapter-provided scope for durable preferences; never displayed.
@@ -406,6 +408,17 @@ extension DoorayNotification {
         recId = receipt.recId
         osDatabaseEpoch = receipt.epoch
         deliveredDate = receipt.date
+        roomReadAccountGeneration = receipt.roomReadAccountGeneration
+    }
+
+    func containsRoomReadReceipt(id: UUID, matching message: Self) -> Bool {
+        guard let generation = message.roomReadAccountGeneration else { return false }
+        if foldedReceipts.isEmpty {
+            return self.id == id && tenantHost == message.tenantHost && roomReadAccountGeneration == generation
+        }
+        return foldedReceipts.contains {
+            $0.id == id && $0.tenantHost == message.tenantHost && $0.roomReadAccountGeneration == generation
+        }
     }
 
     func forEachReceipt(_ visit: (NotificationReceipt) -> Void) {
@@ -492,6 +505,7 @@ extension DoorayNotification {
         if recId == 0 && other.recId > 0 {
             result.recId = other.recId
             result.osDatabaseEpoch = other.osDatabaseEpoch
+            result.roomReadAccountGeneration = other.roomReadAccountGeneration
             result.sourceBody = other.sourceBody
         }
         // Server text includes filenames and canonical sticker labels. A repeated OS delivery
@@ -817,6 +831,7 @@ struct NotificationReceipt: Equatable, Sendable {
     let date: Date
     let count: Int
     let tenantHost: String?
+    let roomReadAccountGeneration: UInt64?
     fileprivate let recId: Int64
     fileprivate let epoch: UUID?
 
@@ -825,6 +840,7 @@ struct NotificationReceipt: Equatable, Sendable {
         date = message.deliveredDate
         count = message.repeatCount
         tenantHost = message.tenantHost
+        roomReadAccountGeneration = message.roomReadAccountGeneration
         recId = message.recId
         epoch = message.osDatabaseEpoch
     }

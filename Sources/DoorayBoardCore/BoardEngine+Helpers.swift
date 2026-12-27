@@ -288,9 +288,13 @@ extension BoardEngine {
         suppressHiddenHistoryDuplicate: Bool = true, effects: inout [BoardEffect]
     ) -> Bool {
         guard !item.isTest else { return false }
+        let isRoomCorrelation = matchedID != nil && item.recId == 0 && !item.isThread
+        func matchesReceipt(_ message: DoorayNotification, id: UUID) -> Bool {
+            isRoomCorrelation ? message.containsRoomReadReceipt(id: id, matching: item) : message.containsReceipt(id: id)
+        }
         let recentIndex: Int?
         if let matchedID {
-            recentIndex = _snapshot.recentNotifications.firstIndex { $0.id == matchedID }
+            recentIndex = _snapshot.recentNotifications.firstIndex { $0.id == matchedID && matchesReceipt($0, id: matchedID) }
         } else {
             recentIndex = item.matchingDeliveryIndex(in: _snapshot.recentNotifications, batch: batch)
         }
@@ -312,20 +316,21 @@ extension BoardEngine {
                 correctedAttachmentRequest = message
             }
         }
-        let isRoomCorrelation = matchedID != nil && item.recId == 0 && !item.isThread
         func alreadyRead(_ message: DoorayNotification) -> Bool {
             if let channel = message.conversationChannelId, let seq = message.channelSeq, seq > 0 {
                 let key = TenantChannelKey(tenantHost: message.tenantHost, channelId: channel)
                 if isRoomCorrelation && !message.isThread && !message.channelIdInferredFromTitle {
                     // A verified sequence takes precedence over the OS delivery time.
-                    if let through = roomReadThrough[key] { return seq <= through }
+                    if let cursor = roomReadThrough[key], cursor.accountGeneration == message.roomReadAccountGeneration {
+                        return seq <= cursor.through
+                    }
                 } else if let through = threadReadThrough[key], seq <= through {
                     return true
                 }
             }
             return isRoomCorrelation && readSyncWatcher?.isAlreadyRead(
                 channelId: item.channelId, title: message.title, deliveredDate: message.deliveredDate,
-                tenantHost: message.tenantHost
+                tenantHost: message.tenantHost, accountGeneration: message.roomReadAccountGeneration
             ) == true
         }
         func mergeMessage(_ original: DoorayNotification) -> DoorayNotification {
@@ -353,7 +358,7 @@ extension BoardEngine {
         }
         let resolvesReceipt = matchedID != nil || (item.recId == 0 && item.isThread)
         func match(in messages: [DoorayNotification]) -> Int? {
-            if let identity { return messages.firstIndex { $0.containsReceipt(id: identity) } }
+            if let identity { return messages.firstIndex { matchesReceipt($0, id: identity) } }
             return item.matchingDeliveryIndex(in: messages, batch: batch)
         }
         func merge(_ messages: inout [DoorayNotification]) -> (
@@ -563,7 +568,7 @@ extension BoardEngine {
 
         let verifiedMention = item.recId == 0 && item.isThread && item.hasDirectMemberMention
         let pendingDelivery: PendingFilteredDelivery?
-        if let identity, let pending = pendingFilteredForEnrichment[identity] {
+        if let identity, let pending = pendingFilteredForEnrichment[identity], matchesReceipt(pending.item, id: identity) {
             if pending.requiresDirectMention && !verifiedMention {
                 // An explicit match consumes the OS receipt without proving an exception.
                 if matchedID != nil { removePendingEnrichmentLocked(identity) }
@@ -586,7 +591,7 @@ extension BoardEngine {
             let merged = mergeMessage(pending)
             let osReceiptRead = pendingDelivery.requiresDirectMention && pending.channelSeq == nil && readSyncWatcher?.isAlreadyRead(
                 channelId: room(of: merged), title: merged.title, deliveredDate: merged.deliveredDate,
-                tenantHost: merged.tenantHost
+                tenantHost: merged.tenantHost, accountGeneration: merged.roomReadAccountGeneration
             ) == true
             if alreadyRead(merged) || osReceiptRead || mutedChannel(merged) {
                 removePendingEnrichmentLocked(pending.id)
