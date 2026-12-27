@@ -20,7 +20,7 @@ for source in "$sandbox/source-a" "$sandbox/source-b" "$source_with_newline"; do
     cp "$ROOT/build.sh" "$source/"
     cp "$ROOT/Sources/DoorayBoardCore/DomainModels.swift" "$source/Sources/DoorayBoardCore/"
 done
-cp "$ROOT/setup-signing-cert.sh" source-a/
+sed 's|/usr/bin/openssl|${sandbox}/read-only-bin/openssl|g' "$ROOT/setup-signing-cert.sh" > source-a/setup-signing-cert.sh
 
 cat > bin/swift <<'STUB'
 #!/bin/bash
@@ -57,6 +57,8 @@ if [[ $# == 5 ]]; then
         signer-repeated-login)
             printf '  1) %s "DoorayBoard Local Signer"\n  2) %s "DoorayBoard Local Signer"\n     2 valid identities found\n' "$login_hash" "$(printf '%s' "$login_hash" | tr '[:upper:]' '[:lower:]')" ;;
         signer-no-login|signer-unique-external) printf '     0 valid identities found\n' ;;
+        setup-custom-name|setup-hex-name)
+            printf '  1) %s "%s"\n     1 valid identities found\n' "$other_hash" "$SIGN_IDENTITY" ;;
         *) exit 90 ;;
     esac
     exit
@@ -68,8 +70,14 @@ case $scenario in
     signer-unique-external) name='DoorayBoard Local Signer'; second_hash= ;;
     signer-duplicate)
         name='Fixture Signer'; second_hash=$other_hash ;;
-    signer-ambiguous|signer-fingerprint|signer-unavailable)
+    signer-ambiguous|signer-unavailable)
         name='Fixture Signer'; second_hash=$login_hash ;;
+    signer-fingerprint)
+        # A different certificate with a literal name equal to the requested
+        # fingerprint must not win.
+        printf '  1) %s "%s"\n  2) %s "Fixture Signer"\n     2 valid identities found\n' \
+            "$other_hash" "$SIGN_IDENTITY" "$login_hash"
+        exit 0 ;;
     *) exit 90 ;;
 esac
 printf '  1) %s "%s"\n' "$other_hash" "$name"
@@ -144,10 +152,11 @@ STUB
 mkdir read-only-bin
 cat > read-only-bin/mktemp <<'STUB'
 #!/bin/bash
-printf 'mktemp\n' >> "$sandbox/setup-calls"
+printf '%s\n' "${0##*/}" >> "$sandbox/setup-calls"
 exit 99
 STUB
-chmod +x bin/* read-only-bin/mktemp
+cp read-only-bin/mktemp read-only-bin/openssl
+chmod +x bin/* read-only-bin/*
 for writer in first second; do
     writer="$writer" scenario=setup swift build --package-path "$sandbox/source-a"
 done
@@ -170,7 +179,7 @@ prepare_previous() {
 cases=(foreign-bundle foreign-bundle-newline linked-bundle linked-contents linked-metadata linked-macos linked-executable
        staged-identifier-newline staged-version-newline staged-build-version-type drift verification cleanup race mixed-writers lost-ownership competing-uninstall absolute cdpath newline source-and-release-newline
        signer-login signer-explicit-login signer-ambiguous-login signer-repeated-login signer-no-login signer-unique-external signer-ambiguous signer-unavailable signer-duplicate signer-fingerprint
-       setup-ambiguous-login setup-unique-login setup-repeated-fingerprint)
+       setup-ambiguous-login setup-unique-login setup-repeated-fingerprint setup-custom-name setup-hex-name)
 failed=0
 passed=0
 for case_name in "${cases[@]}"; do
@@ -181,23 +190,33 @@ for case_name in "${cases[@]}"; do
         case $case_name in
             setup-*)
                 export login_hash=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA other_hash=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
+                identity=
                 case $case_name in
                     setup-ambiguous-login) scenario=signer-ambiguous-login ;;
                     setup-unique-login) scenario=signer-login ;;
                     setup-repeated-fingerprint) scenario=signer-repeated-login ;;
+                    setup-custom-name) identity="${login_hash%?}G" ;;
+                    setup-hex-name) identity="${login_hash%?}f" ;;
                 esac
                 mkdir -p "$HOME/Library/Keychains"
                 : > setup-calls
-                PATH="$sandbox/read-only-bin:$PATH" setup_read_only=yes SIGN_IDENTITY= \
+                PATH="$sandbox/read-only-bin:$PATH" setup_read_only=yes SIGN_IDENTITY="$identity" \
                     /bin/bash source-a/setup-signing-cert.sh > setup.log 2>&1 || status=$?
-                [[ $(<setup-calls) == 'security find-identity' ]] ||
-                    fail "$case_name must only query signing identities"
+                if [[ $case_name != setup-hex-name ]]; then
+                    [[ $(<setup-calls) == 'security find-identity' ]] ||
+                        fail "$case_name must only query signing identities"
+                fi
                 case $case_name in
                     setup-ambiguous-login)
                         [[ $status == 1 ]] ||
                             fail "$case_name must reject two distinct fingerprints for the same name (exit=$status)"
                         grep -Fiq 'ambiguous' setup.log || fail "$case_name did not report the ambiguity"
                         ! grep -Fq 'already exists' setup.log || fail "$case_name reported success"
+                        ;;
+                    setup-hex-name)
+                        [[ $status == 1 && ! -s setup-calls ]] &&
+                            grep -Fiq '40 hexadecimal characters' setup.log ||
+                            fail "$case_name must reject a fingerprint-shaped name before calling signing tools (exit=$status, calls=$(<setup-calls))"
                         ;;
                     *)
                         [[ $status == 0 ]] && grep -Fq 'already exists' setup.log ||
@@ -211,7 +230,7 @@ for case_name in "${cases[@]}"; do
                 case $case_name in
                     signer-login|signer-ambiguous-login|signer-repeated-login|signer-no-login|signer-unique-external) identity= ;;
                     signer-explicit-login) identity='DoorayBoard Local Signer' ;;
-                    signer-fingerprint) identity=$login_hash ;;
+                    signer-fingerprint) identity=$(printf '%s' "$login_hash" | tr '[:upper:]' '[:lower:]') ;;
                 esac
                 /bin/rm -f "$sandbox/signer-used"
                 SIGN_IDENTITY="$identity" /bin/bash source-a/build.sh > build.log 2>&1 || status=$?

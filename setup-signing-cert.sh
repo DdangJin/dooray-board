@@ -18,6 +18,11 @@ if ! valid_signer_name "$CERT_NAME"; then
     echo "Error: Invalid SIGN_IDENTITY for local signer setup. Start with an ASCII letter or digit; use only ASCII letters, digits, spaces, periods, underscores or hyphens, with no trailing space." >&2
     exit 1
 fi
+# build.sh treats a 40-character hexadecimal SIGN_IDENTITY as a fingerprint.
+if [[ ${#CERT_NAME} == 40 && "$CERT_NAME" =~ ^[[:xdigit:]]+$ ]]; then
+    echo "Error: Invalid SIGN_IDENTITY for local signer setup. A name of 40 hexadecimal characters is reserved for fingerprint selection in ./build.sh. Choose a different name." >&2
+    exit 1
+fi
 
 KEYCHAIN_DIR="$HOME/Library/Keychains"
 KEYCHAIN="$KEYCHAIN_DIR/login.keychain-db"
