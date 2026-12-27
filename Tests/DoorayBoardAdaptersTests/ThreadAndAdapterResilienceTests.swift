@@ -2354,7 +2354,7 @@ struct ThreadAndAdapterResilienceTests {
             osWatcher.pollOnceForTesting()
             let betaOS = try publishOS(2, title: betaNext.title)
             #expect(betaOS.tenantHost == "beta.dooray.com")
-            #expect(!betaOS.hasUnverifiedHistoricalOrigin)
+            #expect(!betaOS.hasUnverifiedTenantOrigin)
             #expect(visibleIDs() == [alphaRead.id, alphaUnread.id, alphaOS.id, betaFirst.id, betaNext.id, betaOS.id],
                     "Reused server message identities must remain distinct")
 

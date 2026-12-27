@@ -451,14 +451,14 @@ public final class AppSessionCoordinator {
         case .notifications(let items):
             applyNotificationEffects { engine.showBatch(items, bypassFilter: false) }
             if let roomResolver {
-                for item in items where !item.hasUnverifiedHistoricalOrigin && item.channelId == nil && item.thread == nil
+                for item in items where !item.hasUnverifiedTenantOrigin && item.channelId == nil && item.thread == nil
                     && doorayLogWatcher.lookupChannelId(forTitle: item.title) == nil {
                     roomResolver.resolve(item)
                 }
             }
             if let threadReplyWatcher {
                 let recent = engine.snapshot.recentNotifications
-                for var item in items where !item.hasUnverifiedHistoricalOrigin {
+                for var item in items where !item.hasUnverifiedTenantOrigin {
                     if item.channelId == nil, let id = doorayLogWatcher.lookupChannelId(forTitle: item.title) {
                         item.channelId = id
                         item.channelIdInferredFromTitle = true

@@ -117,7 +117,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
 
     private enum CaptureOrigin: Equatable {
         case live(host: String?)
-        case unverifiedHistory
+        case unverified
     }
 
     private let maxRecentNotifications = 20
@@ -429,14 +429,19 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             return
         }
 
-        let currentOrigin = CaptureOrigin.live(host: apiHostProvider?()?.lowercased())
+        let currentOrigin: CaptureOrigin
+        if let apiHostProvider {
+            currentOrigin = apiHostProvider().map { .live(host: $0.lowercased()) } ?? .unverified
+        } else {
+            currentOrigin = .live(host: nil)
+        }
         let originChanged = lastScannedOrigin.map { $0 != currentOrigin } ?? false
         if !force, !originChanged, let lastSignature, sig == lastSignature {
             return
         }
         // The OS rows carry no tenant. On a switch, all rows through this scan's
         // high-water mark may predate the switch, even if their timestamps look new.
-        let captureOrigin = originChanged ? .unverifiedHistory : currentOrigin
+        let captureOrigin = originChanged ? .unverified : currentOrigin
 
         var db: OpaquePointer?
         let openRC = sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY, nil)
@@ -765,7 +770,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
             """
         return queryNotifications(
             db: db, sql: sql, bindings: (appId, throughRecId, Int64(limit) + (expectedCursor == nil ? 0 : 1)),
-            scanStartedAt: scanStartedAt, origin: .unverifiedHistory, seedLimit: limit, expectedCursor: expectedCursor
+            scanStartedAt: scanStartedAt, origin: .unverified, seedLimit: limit, expectedCursor: expectedCursor
         )
     }
 
@@ -832,7 +837,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
         let tenantHost: String?
         switch origin {
         case .live(let host): tenantHost = host
-        case .unverifiedHistory: tenantHost = nil
+        case .unverified: tenantHost = nil
         }
         var tenantDiscriminator: String?
         currentBatchMentionRule = usesCustomFactory ? nil : (settingsStore?.load().mentionRule ?? MentionRule())
@@ -862,7 +867,7 @@ public final class UserNotedWatcher: @unchecked Sendable, NotificationWatcherPor
                         tenantDiscriminator = tenantHost.map(DoorayDeepLinkResolver.tenantDiscriminator(for:))
                     }
                     item.osDatabaseEpoch = osDatabaseEpoch
-                    item.hasUnverifiedHistoricalOrigin = origin == .unverifiedHistory
+                    item.hasUnverifiedTenantOrigin = origin == .unverified
                     item.tenantHost = tenantHost
                     item.tenantDiscriminator = tenantDiscriminator
                     results.append(item)

@@ -100,7 +100,7 @@ extension BoardEngine {
 
     func deferKeywordFilteredDeliveryLocked(_ item: DoorayNotification, origin: BatchOrigin, category: StaticString) {
         logDecisionLocked(category, "filtered", item: item, reason: "mutedKeyword")
-        guard origin == .delivery, item.recId > 0, !item.hasUnverifiedHistoricalOrigin else { return }
+        guard origin == .delivery, item.recId > 0, !item.hasUnverifiedTenantOrigin else { return }
         // Keep the OS receipt out of history unless its server match proves a direct mention.
         enqueuePendingEnrichmentLocked(item, awaitingAttachment: false, requiresDirectMention: true)
     }
@@ -1545,7 +1545,7 @@ extension BoardEngine {
 
     private func canUseNonDMRoomLearning(for item: DoorayNotification) -> Bool {
         // Shared titles cannot supply room identity, but a channel ID still can.
-        !item.isTest && !item.hasUnverifiedHistoricalOrigin
+        !item.isTest && !item.hasUnverifiedTenantOrigin
             && (!item.hasAmbiguousConversationTitle || item.channelId?.isEmpty == false)
     }
 
@@ -1588,7 +1588,7 @@ extension BoardEngine {
         boardDirty: inout Bool,
         effects: inout [BoardEffect]
     ) {
-        guard !item.isTest, !item.hasUnverifiedHistoricalOrigin,
+        guard !item.isTest, !item.hasUnverifiedTenantOrigin,
               item.sender == nil,
               NotificationClassifier.isStandaloneWebhookBroadcastCandidate(item.cleanBody) else {
             return

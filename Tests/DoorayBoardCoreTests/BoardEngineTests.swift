@@ -5103,7 +5103,7 @@ struct BoardEngineTests {
         )
         let body = "커스텀알람"
         var historical = makeNotif(recId: 1, title: "Archived room", body: body, deliveredDate: h.clock.now())
-        historical.hasUnverifiedHistoricalOrigin = true
+        historical.hasUnverifiedTenantOrigin = true
         h.engine.replayNotification(id: historical.id, fallbackCandidates: [historical])
 
         var fresh = makeNotif(recId: 2, title: "Current room", body: body,

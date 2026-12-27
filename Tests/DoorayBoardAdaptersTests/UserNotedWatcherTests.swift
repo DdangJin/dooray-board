@@ -1112,6 +1112,111 @@ struct UserNotedWatcherTests {
         }
     }
 
+    @Test("A live OS alert captured without a tenant cannot open a matching room after a tenant is resolved",
+          arguments: [DisplayMode.dedicatedBoard, .banner])
+    func liveDeliveryCapturedWithoutTenant(displayMode: DisplayMode) throws {
+        try withTempDirectory { dir in
+            let dbPath = dir.appendingPathComponent("db").path
+            let config = dir.appendingPathComponent("config.json")
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let title = "Shared room"
+            let body = "[사진] example.png"
+            let data = makeNotifPlist(title: title, subtitle: "", body: body)
+            withTempSQLiteDB(at: dbPath) { db in
+                execSQLite(db, schemaSQL)
+                execSQLite(db, "INSERT INTO app (app_id, identifier) VALUES (1, 'com.dooray.messenger');")
+            }
+            try """
+            {"currentTenantId":"a","tenantDomains":[{"id":"b","domain":"beta.dooray.com"}]}
+            """.write(to: config, atomically: true, encoding: .utf8)
+            let resolver = DoorayDeepLinkResolver(configPath: config.path)
+            try #require(resolver.apiHost == nil)
+            let settings = InMemorySettingsStore(initial: SettingsSnapshot(
+                displayMode: displayMode, cachedTitleToChannelId: [title: "42"], doorayMemberId: "700"
+            ))
+            let engine = BoardEngine(
+                clock: clock, calendar: SystemCalendar(), settingsStore: settings, scheduler: scheduler,
+                deepLinkResolver: resolver
+            )
+            let watcher = UserNotedWatcher(
+                dbDirPath: dir.path, clock: clock, scheduler: scheduler, callbackQueue: nil,
+                apiHostProvider: { resolver.apiHost }
+            )
+            let deliveries = LockedArray<DoorayNotification>()
+            watcher.onEvent = { event in
+                if case .notifications(let batch) = event { deliveries.append(contentsOf: batch) }
+            }
+            watcher.pollOnceForTesting()
+            func append(_ recId: Int64) {
+                clock.advance(by: 1)
+                withTempSQLiteDB(at: dbPath) { db in
+                    insertTestRecord(db, recId: recId, appId: 1, deliveredDate: clock.now(), data: data)
+                }
+                watcher.pollOnceForTesting()
+            }
+            append(1)
+            try #require(deliveries.count == 1)
+            let unknown = try #require(watcher.latestNotification)
+
+            try """
+            {"currentTenantId":"b","tenantDomains":[{"id":"b","domain":"beta.dooray.com"}]}
+            """.write(to: config, atomically: true, encoding: .utf8)
+            let url = try #require(resolver.buildChannelURL(channelId: "42", memberId: "700"))
+
+            let messengerActivation: BoardEffect = displayMode == .banner
+                ? .executeBannerActivation(.activateMessenger, notificationId: unknown.id)
+                : .executeActivation(.activateMessenger)
+            #expect(engine.activateNotification(
+                notificationId: unknown.id, fallbackCandidates: watcher.recentNotifications
+            ) == [.executeActivation(.activateMessenger)])
+            let effects = engine.showBatch(deliveries.elements, bypassFilter: false)
+            #expect(!effects.contains {
+                if case .requestAttachmentEnrichment = $0 { return true }
+                return false
+            })
+            let visibleID: UUID
+            if displayMode == .banner {
+                #expect(effects.contains {
+                    if case .showBanner(let item) = $0 { return item.id == unknown.id && item.channelId == nil }
+                    return false
+                })
+                visibleID = unknown.id
+            } else {
+                visibleID = try #require(engine.snapshot.cards.first?.id)
+                #expect(engine.snapshot.isNotificationVisible(unknown))
+                _ = engine.snoozeCard(cardId: visibleID, duration: 60)
+                #expect(!engine.snapshot.isNotificationVisible(unknown))
+                _ = engine.wakeAllSnoozedCards()
+                #expect(engine.snapshot.isNotificationVisible(unknown))
+            }
+            #expect(engine.roomMuteTarget(for: unknown) == .title(title))
+            #expect(!engine.opensRoomOnActivation(cardId: visibleID))
+            #expect(engine.activateNotification(notificationId: unknown.id).contains(messengerActivation))
+
+            // Dismissal and replay stay local even after the matching room becomes available.
+            _ = engine.dismissCard(cardId: visibleID)
+            #expect(!engine.snapshot.isNotificationVisible(unknown))
+            _ = engine.replayNotification(id: unknown.id, fallbackCandidates: watcher.recentNotifications)
+            #expect(engine.activateNotification(notificationId: unknown.id).contains(messengerActivation))
+
+            watcher.pollOnceForTesting()
+            append(2)
+            let fresh = try #require(deliveries.elements.last)
+            #expect(fresh.recId == 2)
+            #expect(fresh.tenantHost == "beta.dooray.com")
+            let freshEffects = engine.showBatch([fresh], bypassFilter: false)
+            #expect(freshEffects.contains {
+                if case .requestAttachmentEnrichment(let item, "42") = $0 { return item.id == fresh.id }
+                return false
+            })
+            let freshActivation: BoardEffect = displayMode == .banner
+                ? .executeBannerActivation(.openDeepLink(url), notificationId: fresh.id)
+                : .executeActivation(.openDeepLink(url))
+            #expect(engine.activateNotification(notificationId: fresh.id).contains(freshActivation))
+        }
+    }
+
     @Test("Cold start seeds recentNotifications up to 20 newest-first without emitting and prepends new arrivals")
     func recentNotificationsSeedAndPrepend() throws {
         try withTempDirectory { dir in

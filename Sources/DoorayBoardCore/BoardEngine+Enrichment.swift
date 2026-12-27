@@ -105,7 +105,7 @@ extension BoardEngine {
             !message.isTest && settings.isChannelMuted(message, at: now)
         }
         func update(_ message: inout DoorayNotification, enrich: Bool = false, observeEnvelope: Bool = false) -> Bool {
-            guard !message.isTest, !message.hasUnverifiedHistoricalOrigin,
+            guard !message.isTest, !message.hasUnverifiedTenantOrigin,
                   message.tenantHost == tenantHost else { return false }
             let titleMapping = canUseCurrentMapping && (message.channelId == nil || message.channelIdInferredFromTitle)
                 ? channelMappingForTitleLocked(message.title, settings: settings) : nil
