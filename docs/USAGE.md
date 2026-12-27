@@ -428,6 +428,15 @@ grep -E 'event=placementGeometry|operation=board(FullScreen|Window)Settle' ~/Lib
 
 ## 7. 완전 제거
 
+**앱 설정에서 `로그인 시 자동 시작`을 켰다면 앱을 지우기 전에 해제하세요.**
+제거할 설치본을 열고 **세부 설정 → 동작 · 시스템 → 로그인 시 자동 시작**을 끕니다.
+승인 대기 중이면 승인하지 말고 **시스템 설정 → 일반 → 로그인 항목**에서 제거할 설치본의 항목을 확인하세요.
+설치본을 구분할 수 없거나 항목을 제거할 수 없다면 다른 로그인 항목은 바꾸지 마세요.
+
+`uninstall.sh`는 `/Applications/DoorayBoard.app`과 현재 사용자의 해당 LaunchAgent만 제거합니다.
+앱 설정에서 등록한 로그인 항목이나 다른 사용자의 로그인 설정은 변경하지 않습니다.
+`~/Applications` 등 다른 경로에 설치했다면 로그인 항목을 먼저 정리한 뒤 제거할 앱만 Finder에서 휴지통으로 옮기세요.
+
 설치와 제거 스크립트는 `launchagent-common.sh`와 같은 디렉터리에서 사용합니다.
 앱이 종료되지 않거나 같은 경로의 plist가 다른 작업에 속하면 등록·삭제를 중단합니다. 다른 설치본과 단일 실행 잠금 파일은 지우지 않습니다.
 빌드·업데이트·설치·제거는 한 번에 하나씩 실행하세요. 같은 Label이라도 실행 파일 경로가 다른 작업은 바꾸지 않습니다.
@@ -436,7 +445,7 @@ grep -E 'event=placementGeometry|operation=board(FullScreen|Window)Settle' ~/Lib
 
 ```bash
 ./uninstall.sh
-# 선택: 저장된 설정과 로그 파일까지 모두 삭제
+# 선택: 다른 설치본에서 설정과 로그를 계속 사용하지 않을 때만 삭제
 defaults delete io.github.ddangjin.dooray-board 2>/dev/null || true
 rm -f ~/Library/Logs/dooray-board.log
 ```

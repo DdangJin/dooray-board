@@ -412,6 +412,8 @@ run_case() {
     elif [[ $command == uninstall ]]; then
         [[ ! -e $app && ! -e $plist ]] ||
             { echo "$command $2: installed files remain" >&2; exit 1; }
+        grep -Fq 'ServiceManagement login items were not changed.' output ||
+            { echo "$command $2: missing login-item removal guidance" >&2; exit 1; }
     else
         plutil -lint "$plist" >/dev/null
         grep -q 'launchctl bootstrap' events
