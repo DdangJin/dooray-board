@@ -2978,6 +2978,66 @@ struct BoardEngineTests {
         #expect(engine.snapshot.snoozedCards.isEmpty)
     }
 
+    @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
+    func remoteClearRetriesCapacityBlockedSnooze(mode: DisplayMode) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode))
+        let engine = h.engine
+        let now = h.clock.now()
+        let due = makeNotif(recId: 1, title: "Grafana Alerts", body: "Grafana: [FIRING:1] Alert",
+                            deliveredDate: now, channelId: "1001")
+        let future = makeNotif(recId: 2, title: "Later", body: "Later reminder",
+                               deliveredDate: now, channelId: "1002")
+        try #require(due.priority == .bot)
+        for (item, duration) in [(due, 60.0), (future, 120.0)] {
+            engine.show(item)
+            let cardID = mode == .banner
+                ? item.id
+                : try #require(engine.snapshot.cards.first { $0.messages.contains(item) }?.id)
+            engine.snoozeCard(cardId: cardID, duration: duration)
+        }
+        let deferred = engine.snapshot.snoozedCards
+        try #require(deferred.flatMap(\.card.messages).map(\.id) == [due.id, future.id])
+        let futureEntry = try #require(deferred.last)
+
+        let capacity = mode == .banner ? 4 : 30
+        if mode == .banner {
+            engine.showBatch((1...capacity).map { index in
+                makeNotif(recId: Int64(10 + index), title: "Person \(index)", body: "Direct message \(index)",
+                          deliveredDate: now, channelId: String(index))
+            })
+        } else {
+            _ = try fillPinnedBoard(engine, now: now)
+        }
+        try #require(engine.visibleCount == capacity)
+        h.scheduler.advance(by: 60)
+        try #require(engine.snapshot.snoozedCards == deferred)
+        try #require(engine.visibleCount == capacity)
+        try #require(h.scheduler.pendingCount == 1)
+
+        let effects = engine.dismissActiveNotifications()
+
+        func activeIDs() -> [UUID] {
+            mode == .banner ? engine.bannerNotifications.map(\.id) : engine.snapshot.cards.flatMap(\.messages).map(\.id)
+        }
+
+        #expect(activeIDs() == [due.id])
+        #expect(engine.snapshot.snoozedCards == [futureEntry])
+        #expect(effects.last { if case .notifyActiveCountChanged = $0 { return true }; return false }
+                == .notifyActiveCountChanged(1))
+        if mode == .banner {
+            let clearIndex = try #require(effects.firstIndex(of: .dismissAllBanners))
+            #expect(presented(effects) == [due.id])
+            #expect(presented(Array(effects.suffix(from: clearIndex))) == [due.id])
+        } else {
+            #expect(effects.last { if case .renderBoard = $0 { return true }; return false } == .renderBoard(engine.snapshot))
+        }
+
+        h.scheduler.advance(by: 60)
+        #expect(Set(activeIDs()) == Set([due.id, future.id]))
+        #expect(engine.snapshot.snoozedCards.isEmpty)
+        #expect(h.scheduler.pendingCount == 0)
+    }
+
     @Test(arguments: ["attachment", "confirmed thread", "correlated reply", "partial attachment"])
     func overdueBoardSnoozeRetriesWhenLateFilteringOpensSlot(change: String) throws {
         let title = "Room | Topic"

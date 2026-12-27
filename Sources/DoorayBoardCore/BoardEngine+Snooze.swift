@@ -255,7 +255,7 @@ extension BoardEngine {
         retryDueSnoozesLocked(to: &effects)
     }
 
-    private func retryDueSnoozesLocked(preserving recovered: Set<UUID> = [], to effects: inout [BoardEffect]) {
+    func retryDueSnoozesLocked(preserving recovered: Set<UUID> = [], to effects: inout [BoardEffect]) {
         guard let first = _snapshot.snoozedCards.first, first.wakeAt <= clock.now() else { return }
         effects.append(contentsOf: wakeDueSnoozedCardsLocked(preserving: recovered))
     }

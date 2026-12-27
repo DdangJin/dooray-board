@@ -1056,6 +1056,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         }
         effects.append(.notifyActiveCountChanged(0))
         effects.append(.renderBoard(_snapshot))
+        if !includeDeferred { retryDueSnoozesLocked(to: &effects) }
         return effects
     }
 
