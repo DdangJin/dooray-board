@@ -449,6 +449,7 @@ grep -E 'event=placementGeometry|operation=board(FullScreen|Window)Settle' ~/Lib
 빌드·업데이트·설치·제거는 한 번에 하나씩 실행하세요. 같은 Label이라도 실행 파일 경로가 다른 작업은 바꾸지 않습니다.
 `Installed and registered`는 등록 성공을 뜻합니다. `--status`의 `runningPids`로 실제 실행 여부를 확인하세요.
 등록 해제 후 프로세스 조회나 종료에 실패하면 자동으로 다시 등록하지 않습니다. 실행 상태를 확인하고 문제가 해결된 뒤 설치를 다시 실행하세요.
+이미 등록된 작업을 교체할 때 이전 설정을 복원할 수 없으면 등록을 해제하지 않습니다. 작업 디렉터리처럼 직접 추가한 설정이나 디스크의 plist와 현재 등록 내용 사이의 차이가 있다면 먼저 이전 설정을 확인하세요.
 
 ```bash
 ./uninstall.sh

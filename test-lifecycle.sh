@@ -59,6 +59,8 @@ case ${0##*/} in
                             printf '\targuments = {\n\t\t%s\n\t\t--quiet\n\t}\n' "$(<registered-argument-zero)"
                         fi
                         if [[ -f registered-runtime ]]; then cat registered-runtime; fi
+                        if [[ -f registered-directory ]]; then printf '\tworking directory = %s\n' "$(<registered-directory)"; fi
+                        if [[ -f registered-spawn-type ]]; then printf '\tspawn type = %s\n' "$(<registered-spawn-type)"; fi
                         if [[ -f registered-policy-evidence ]]; then cat registered-policy-evidence; fi
                         if [[ -f registered-properties ]]; then
                             printf '\tproperties = %s\n' "$(<registered-properties)"
@@ -73,7 +75,8 @@ case ${0##*/} in
                 # launchd can report success while the job is still being torn down.
                 if [[ $SCENARIO == slow-bootout ]]; then echo 3 > unregistering; exit 0; fi
                 rm -f "$sandbox/registered" "$sandbox/registered-arguments" "$sandbox/registered-properties" \
-                    "$sandbox/registered-policy-evidence" "$sandbox/registered-runtime"
+                    "$sandbox/registered-policy-evidence" "$sandbox/registered-runtime" \
+                    "$sandbox/registered-directory" "$sandbox/registered-spawn-type"
                 if [[ $SCENARIO == signal-bootout* ]]; then
                     [[ $PPID == "${FIXTURE_TARGET_PID:-}" ]] || exit 90
                     /bin/kill -HUP "$PPID"
@@ -103,19 +106,28 @@ case ${0##*/} in
                     printf 'original\n' > "$sandbox/registered"
                     runtime=$(plutil -extract ThrottleInterval raw -expect integer -o - "$3" 2>/dev/null) || runtime=10
                     printf '\tminimum runtime = %s\n' "$runtime" > registered-runtime
+                    if directory=$(plutil -extract WorkingDirectory raw -expect string -o - "$3" 2>/dev/null); then
+                        printf '%s\n' "$directory" > registered-directory
+                    fi
                     case $SCENARIO in
                         bootstrap-arguments-*)
                             count=$(plutil -extract ProgramArguments raw -expect array -o - "$3")
                             for ((index=0; index<count; index++)); do
                                 plutil -extract "ProgramArguments.$index" raw -expect string -o - "$3"
                             done > "$sandbox/registered-arguments" ;;
-                        bootstrap-policy-*)
+                        bootstrap-policy-*|bootstrap-schema-managed)
                             properties=
                             if [[ $(plutil -extract KeepAlive raw -expect bool -o - "$3" 2>/dev/null) == true ]]; then
                                 properties=keepalive
                             fi
                             if [[ $(plutil -extract RunAtLoad raw -expect bool -o - "$3" 2>/dev/null) == true ]]; then
                                 properties="${properties:+$properties | }runatload"
+                            fi
+                            if [[ $SCENARIO == bootstrap-schema-managed ]]; then
+                                properties="${properties:+$properties | }inferred program"
+                                if [[ $(plutil -extract ProcessType raw -expect string -o - "$3" 2>/dev/null) == Interactive ]]; then
+                                    printf '%s\n' 'interactive (4)' > registered-spawn-type
+                                fi
                             fi
                             printf '%s\n' "$properties" > registered-properties ;;
                     esac
@@ -198,7 +210,8 @@ seed_launch_case() {
     printf '%s\n' "$plist" > registered-path
     printf '%s\n' "$app/Contents/MacOS/DoorayBoard" > registered-program
     printf 'unrelated\n' > other-agent
-    /bin/rm -f absolute-alias disabled lookup-error pid-reused registered-argument-zero registered-arguments registered-policy-evidence unregistering
+    /bin/rm -f absolute-alias disabled lookup-error pid-reused registered-argument-zero registered-arguments \
+        registered-policy-evidence registered-directory registered-spawn-type unregistering
     : > registered-properties
     printf '\tminimum runtime = 10\n' > registered-runtime
     : > events
@@ -244,6 +257,32 @@ run_case() {
                 plutil -insert KeepAlive -bool "$keepalive" "$plist"
             fi
             plutil -insert RunAtLoad -bool "$runatload" "$plist"
+            cp "$plist" original.plist ;;
+        bootstrap-schema-*)
+            case $SCENARIO in
+                bootstrap-schema-directory-edited|bootstrap-schema-directory-removed)
+                    printf '%s\n' "$sandbox/old working directory" > registered-directory
+                    if [[ $SCENARIO == bootstrap-schema-directory-edited ]]; then
+                        plutil -insert WorkingDirectory -string "$sandbox/new working directory" "$plist"
+                    fi ;;
+                bootstrap-schema-custom-key) plutil -insert Umask -integer 63 "$plist" ;;
+                bootstrap-schema-process-edited|bootstrap-schema-managed)
+                    plutil -remove Program "$plist"
+                    plutil -insert ProgramArguments -array "$plist"
+                    plutil -insert ProgramArguments.0 -string "$app/Contents/MacOS/DoorayBoard" "$plist"
+                    plutil -insert RunAtLoad -bool YES "$plist"
+                    plutil -insert KeepAlive -bool YES "$plist"
+                    plutil -insert ThrottleInterval -integer 5 "$plist"
+                    plutil -insert ProcessType -string Interactive "$plist"
+                    plutil -insert LimitLoadToSessionType -string Aqua "$plist"
+                    if [[ $SCENARIO == bootstrap-schema-process-edited ]]; then
+                        printf '%s\n' 'background (1)' > registered-spawn-type
+                    else
+                        printf '%s\n' 'interactive (4)' > registered-spawn-type
+                    fi
+                    printf 'keepalive | runatload | inferred program\n' > registered-properties
+                    printf '\tminimum runtime = 5\n' > registered-runtime ;;
+            esac
             cp "$plist" original.plist ;;
         bootstrap-throttle-*)
             printf 'keepalive | runatload\n' > registered-properties
@@ -347,6 +386,31 @@ run_case() {
                     fi
                 elif ! grep -q '^launchctl bootout ' events || ! grep -q '^launchctl bootstrap ' events; then
                     echo "$SCENARIO: expected the matching prior job to be restored after bootstrap failure" >&2
+                    exit 1
+                fi ;;
+            bootstrap-schema-*)
+                if ! cmp -s "$plist" original.plist || [[ $(<registered) != original ]] ||
+                   { [[ $SCENARIO == bootstrap-schema-directory-* ]] &&
+                     [[ ! -f registered-directory || $(<registered-directory) != "$sandbox/old working directory" ]]; }; then
+                    echo "$SCENARIO: previous plist or live registration changed" >&2
+                    cat output events >&2
+                    exit 1
+                fi
+                if [[ $SCENARIO == bootstrap-schema-managed ]]; then
+                    if ! grep -q '^launchctl bootout ' events || ! grep -q '^launchctl bootstrap ' events ||
+                       ! grep -Fq 'Could not register' output ||
+                       [[ ! -f registered-spawn-type || $(<registered-spawn-type) != 'interactive (4)' ||
+                          $(<registered-properties) != 'keepalive | runatload | inferred program' ||
+                          $(<registered-runtime) != $'\tminimum runtime = 5' ]]; then
+                        echo "$SCENARIO: expected failed replacement and rollback of the managed job" >&2
+                        cat output events >&2
+                        exit 1
+                    fi
+                elif grep -Eq '^(launchctl (bootout|bootstrap|enable|disable) |p?kill )' events ||
+                     ! grep -Fq 'Cannot verify the previous LaunchAgent configuration' output ||
+                     grep -Fq -e "$sandbox/old working directory" -e "$sandbox/new working directory" output; then
+                    echo "$SCENARIO: expected refusal before mutation without printing custom settings" >&2
+                    cat output events >&2
                     exit 1
                 fi ;;
             bootstrap-throttle-*)
@@ -475,6 +539,9 @@ run_case uninstall missing 0
 run_case install-launchagent bootstrap 1
 run_case install-launchagent bootstrap-arguments-mismatch 1
 run_case install-launchagent bootstrap-arguments-match 1
+for configuration in directory-edited directory-removed custom-key process-edited managed; do
+    run_case install-launchagent "bootstrap-schema-$configuration" 1
+done
 for throttle in edited removed invalid-type missing ambiguous conflicting-evidence match; do
     run_case install-launchagent "bootstrap-throttle-$throttle" 1
 done

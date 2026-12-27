@@ -38,18 +38,18 @@ launchagent_program_is_ours() {
 }
 
 launchagent_is_ours() {
-    local program_key=Program count index
-    [[ $(plutil -extract Label raw -expect string -n -o - "$PLIST_PATH" 2>/dev/null && printf .) == "$LABEL." ]] || return 1
+    local plist=$1 program_key=Program count index
+    [[ $(plutil -extract Label raw -expect string -n -o - "$plist" 2>/dev/null && printf .) == "$LABEL." ]] || return 1
     # Match launchd's precedence and the legacy login-item policy's argument checks.
-    if plutil -type ProgramArguments "$PLIST_PATH" >/dev/null 2>&1; then
-        count=$(plutil -extract ProgramArguments raw -expect array -o - "$PLIST_PATH" 2>/dev/null) || return 1
+    if plutil -type ProgramArguments "$plist" >/dev/null 2>&1; then
+        count=$(plutil -extract ProgramArguments raw -expect array -o - "$plist" 2>/dev/null) || return 1
         (( count > 0 )) || return 1
         for ((index=0; index<count; index++)); do
-            plutil -extract "ProgramArguments.$index" raw -expect string -o /dev/null "$PLIST_PATH" 2>/dev/null || return 1
+            plutil -extract "ProgramArguments.$index" raw -expect string -o /dev/null "$plist" 2>/dev/null || return 1
         done
     fi
-    if ! plutil -type Program "$PLIST_PATH" >/dev/null 2>&1; then program_key=ProgramArguments.0; fi
-    plutil -extract "$program_key" raw -expect string -n -o - "$PLIST_PATH" 2>/dev/null |
+    if ! plutil -type Program "$plist" >/dev/null 2>&1; then program_key=ProgramArguments.0; fi
+    plutil -extract "$program_key" raw -expect string -n -o - "$plist" 2>/dev/null |
         launchagent_program_is_ours
 }
 
@@ -57,7 +57,7 @@ if [[ -L $PLIST_PATH || ( -e $PLIST_PATH && ! -f $PLIST_PATH ) ]]; then
     echo "Error: Invalid LaunchAgent path: $PLIST_PATH" >&2
     exit 1
 fi
-if [[ -f $PLIST_PATH ]] && ! launchagent_is_ours; then
+if [[ -f $PLIST_PATH ]] && ! launchagent_is_ours "$PLIST_PATH"; then
     echo "Error: Refusing to modify $PLIST_PATH: expected Label $LABEL and a program pointing to $APP_BIN." >&2
     exit 1
 fi
@@ -118,11 +118,38 @@ launchagent_throttle_matches() {
     [[ $runtime =~ ^[1-9][0-9]*$ && $saved == "$runtime" ]]
 }
 
+launchagent_configuration_matches() {
+    local plist=$1 spawn_type=$2
+    # Rollback accepts only the emitted schema and its legacy omissions/Program
+    # spelling. Do not treat arbitrary plist keys as restorable just because
+    # launchctl print doesn't report them. Aqua is the GUI domain queried here.
+    plutil -convert json -o - "$plist" 2>/dev/null | /usr/bin/perl -MJSON::PP -e '
+        local $/;
+        my $job = eval { decode_json(<STDIN>) };
+        exit 1 unless ref($job) eq "HASH";
+        my %supported = map { $_ => 1 } qw(
+            Label Program ProgramArguments RunAtLoad KeepAlive ThrottleInterval ProcessType LimitLoadToSessionType
+        );
+        exit 1 if grep { !$supported{$_} } keys %$job;
+        if (exists $job->{LimitLoadToSessionType}) {
+            my $session = $job->{LimitLoadToSessionType};
+            exit 1 unless defined($session) && !ref($session) && $session eq "Aqua";
+        }
+        if (exists $job->{ProcessType}) {
+            my $type = $job->{ProcessType};
+            exit(!(defined($type) && !ref($type) && $type eq "Interactive" && $ARGV[0] =~ /^interactive \([0-9]+\)$/));
+        }
+        exit !($ARGV[0] eq "" || $ARGV[0] =~ /^(?:default|daemon) \([0-9]+\)$/);
+    ' "$spawn_type" || return 1
+    launchagent_is_ours "$plist"
+}
+
 read_service_registration() {
     local rollback_plist=${1-} info line path= program= has_program=0 status=0
     local has_arguments=0 in_arguments=0 malformed_arguments=0
     local properties= property_rows=0 conditional_startup=0 in_event_triggers=0
     local runtime= runtime_rows=0 base_runtime= base_runtime_rows=0
+    local spawn_type= spawn_type_rows=0 custom_configuration=0
     local -a arguments=()
     registered=0
     info=$(launchctl print "$SERVICE" 2>/dev/null) || status=$?
@@ -155,6 +182,12 @@ read_service_registration() {
                 $'\tbase minimum runtime = '*)
                     base_runtime_rows=$((base_runtime_rows + 1))
                     base_runtime=${line#$'\tbase minimum runtime = '} ;;
+                $'\tspawn type = '*)
+                    spawn_type_rows=$((spawn_type_rows + 1))
+                    spawn_type=${line#$'\tspawn type = '} ;;
+                $'\tworking directory = '*|$'\troot directory = '*|$'\tstdin path = '*|$'\tstdout path = '*|$'\tstderr path = '*)
+                    # An override can remain loaded after its key disappears from disk.
+                    custom_configuration=1 ;;
                 $'\tsemaphores = {') conditional_startup=1 ;;
                 $'\tevent triggers = {') in_event_triggers=1 ;;
                 $'\t}') in_event_triggers=0 ;;
@@ -199,6 +232,11 @@ read_service_registration() {
                { (( base_runtime_rows == 1 )) && [[ $base_runtime != "$runtime" ]]; } ||
                ! launchagent_throttle_matches "$rollback_plist" "$runtime"; then
                 echo "Error: Cannot verify the previous LaunchAgent restart throttle against $PLIST_PATH. No registration changes were made." >&2
+                return 1
+            fi
+            if (( custom_configuration || spawn_type_rows > 1 )) ||
+               ! launchagent_configuration_matches "$rollback_plist" "$spawn_type"; then
+                echo "Error: Cannot verify the previous LaunchAgent configuration against $PLIST_PATH. No registration changes were made." >&2
                 return 1
             fi
         fi
