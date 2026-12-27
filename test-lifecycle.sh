@@ -23,8 +23,13 @@ SH
 chmod +x "$tmp/bin/sha256sum"
 export PATH="$tmp/bin:$PATH"
 
-/bin/bash "$ROOT/Tests/test-cli-diagnostics.sh"
-/bin/bash "$ROOT/test-lifecycle-build.sh"
+if [[ $# == 0 ]]; then
+    /bin/bash "$ROOT/Tests/test-cli-diagnostics.sh"
+    /bin/bash "$ROOT/test-lifecycle-build.sh"
+elif [[ $# != 2 || ( $1 != install-launchagent && $1 != uninstall ) ]]; then
+    echo "Usage: $0 [install-launchagent|uninstall scenario]" >&2
+    exit 2
+fi
 (
 export sandbox="$tmp/launch" HOME="$tmp/home"
 export PATH="$sandbox/bin:$PATH"
@@ -223,8 +228,13 @@ seed_launch_case() {
     printf '\tminimum runtime = 10\n' > registered-runtime
     : > events
 }
+selected_command=${1:-}
+selected_scenario=${2:-}
+matched=no
 run_case() {
     local command=$1 expected=$3 result=0 script="$1.sh" keepalive=false runatload=false saved_runtime
+    if [[ -n $selected_command && ( $command != "$selected_command" || $2 != "$selected_scenario" ) ]]; then return 0; fi
+    matched=yes
     export SCENARIO=$2
     seed_launch_case
     case $SCENARIO in
@@ -345,7 +355,14 @@ run_case() {
             cp "$plist" original.plist
             printf '%s\n' "$argument_zero" '--display' 'Synthetic display' > registered-arguments ;;
         missing) /bin/rm -rf "$app" ;;
-        foreign) plutil -replace CFBundleIdentifier -string other "$app/Contents/Info.plist" ;;
+        foreign|foreign-bundle-newline|linked-metadata)
+            local info="$app/Contents/Info.plist"
+            case $SCENARIO in
+                foreign) plutil -replace CFBundleIdentifier -string other "$info" ;;
+                foreign-bundle-newline) plutil -replace CFBundleIdentifier -string "$label"$'\n' "$info" ;;
+                linked-metadata) mv "$info" linked-info.plist; ln -s "$sandbox/linked-info.plist" "$info" ;;
+            esac
+            cp -L "$info" original-info.plist ;;
         foreign-label|foreign-plist|foreign-program-with-args|foreign-plist-missing|bad-program|bad-program-arguments|owned-arguments|owned-program-precedence)
             /bin/rm -f registered
             case $SCENARIO in
@@ -480,6 +497,16 @@ run_case() {
                 fi ;;
             bootstrap-fresh) [[ ! -e $plist && ! -e registered ]] || exit 1 ;;
             foreign-plist-missing) cmp "$plist" original.plist && [[ ! -e $app && ! -e registered ]] || exit 1 ;;
+            foreign|foreign-bundle-newline|linked-metadata)
+                if [[ -s events || $(<registered) != original ||
+                      $(<"$app/Contents/MacOS/DoorayBoard") != 'synthetic executable' ||
+                      ( $SCENARIO == linked-metadata && ! -L $info ) ]] ||
+                   ! cmp -s "$plist" original.plist || ! cmp -s "$info" original-info.plist ||
+                   ! grep -Fq 'Refusing to modify a link or unrelated bundle' output; then
+                    echo "$command $SCENARIO: expected refusal without changing the bundle, plist, or registration" >&2
+                    cat output events >&2
+                    exit 1
+                fi ;;
             other-registered-program|other-registered-arguments)
                 if ! cmp -s "$plist" original.plist || [[ $(<registered) != original ]] ||
                    [[ $(<"$app/Contents/MacOS/DoorayBoard") != 'synthetic executable' ]] ||
@@ -547,7 +574,7 @@ run_case() {
     echo "PASS $command $2"
 }
 for command in install-launchagent uninstall; do
-    for scenario in bootout domain stuck relative query query-after foreign foreign-label foreign-plist foreign-program-with-args bad-program bad-program-arguments link alias other-registration other-registered-program other-registered-arguments; do run_case "$command" "$scenario" 1; done
+    for scenario in bootout domain stuck relative query query-after foreign foreign-bundle-newline linked-metadata foreign-label foreign-plist foreign-program-with-args bad-program bad-program-arguments link alias other-registration other-registered-program other-registered-arguments; do run_case "$command" "$scenario" 1; done
     for scenario in absent raced slow-bootout unrelated normal spoofed reuse-during-TERM reuse-during-KILL checkout-newline owned-arguments owned-program-precedence owned-registered-arguments owned-registered-program; do run_case "$command" "$scenario" 0; done
 done
 run_case install-launchagent stageCleanup 0
@@ -575,6 +602,12 @@ run_case install-launchagent signal 143
 run_case install-launchagent signal-bootout 129
 run_case install-launchagent signal-bootout-stuck 1
 run_case install-launchagent bootstrap-query 1
+
+if [[ -n $selected_command ]]; then
+    if [[ $matched == yes ]]; then exit 0; fi
+    echo "Unknown fixture case: $selected_command $selected_scenario" >&2
+    exit 2
+fi
 
 export SCENARIO=concurrent
 mkfifo first-ready first-release
@@ -607,6 +640,7 @@ for command in install-launchagent uninstall; do
     echo "PASS competing $command"
 done
 )
+if [[ $# != 0 ]]; then exit 0; fi
 
 # DMG publication tests (synthetic slices, no signing or image creation on the host).
 (

@@ -50,6 +50,8 @@ cd dooray-board
 > [!NOTE]
 > `LaunchAgent`와 앱 설정의 **`로그인 시 자동 시작`(`SMAppService.mainApp`)**을 동시에 켜 두면 중복 관리되므로 둘 중 하나만 사용하세요.
 >
+> 기존 앱의 번들 식별자가 `io.github.ddangjin.dooray-board`와 정확히 일치하지 않거나 `Info.plist`가 심볼릭 링크이면 앱을 교체하거나 LaunchAgent를 등록하지 않습니다.
+>
 > 기존 LaunchAgent에 별도로 지정한 환경 변수가 남아 있으면 `install-launchagent.sh`는 기존 등록을 해제하지 않습니다.
 > 설정 파일에서 환경 변수를 삭제해도 이미 등록된 설정은 바뀌지 않습니다.
 >
@@ -467,7 +469,7 @@ grep -E 'event=placementGeometry|operation=board(FullScreen|Window)Settle' ~/Lib
 `~/Applications` 등 다른 경로에 설치했다면 로그인 항목을 먼저 정리한 뒤 제거할 앱만 Finder에서 휴지통으로 옮기세요.
 
 설치와 제거 스크립트는 `launchagent-common.sh`와 같은 디렉터리에서 사용합니다.
-앱이 종료되지 않거나 같은 경로의 plist가 다른 작업에 속하면 등록·삭제를 중단합니다. 다른 설치본과 단일 실행 잠금 파일은 지우지 않습니다.
+앱이 종료되지 않거나 같은 경로의 plist가 다른 작업에 속하면 등록·삭제를 중단합니다. 앱의 번들 식별자가 정확히 일치하지 않거나 `Info.plist`가 심볼릭 링크여도 제거하지 않습니다. 다른 설치본과 단일 실행 잠금 파일은 지우지 않습니다.
 빌드·업데이트·설치·제거는 한 번에 하나씩 실행하세요. 같은 Label이라도 실행 파일 경로가 다른 작업은 바꾸지 않습니다.
 `Installed and registered`는 등록 성공을 뜻합니다. `--status`의 `runningPids`로 실제 실행 여부를 확인하세요.
 등록 해제 후 프로세스 조회나 종료에 실패하면 자동으로 다시 등록하지 않습니다. 실행 상태를 확인하고 문제가 해결된 뒤 설치를 다시 실행하세요.

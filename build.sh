@@ -185,6 +185,20 @@ else
     echo "Signed with certificate: $SIGN_IDENTITY ($SIGN_HASH)"
 fi
 codesign --verify --deep --strict "$STAGED_APP"
+
+plist_string_matches() {
+    # Compare bytes directly; command substitution strips trailing newlines.
+    plutil -extract "$2" raw -expect string -n -o - "$1" 2>/dev/null |
+        cmp -s - <(printf '%s' "$3")
+}
+
+staged_plist="$STAGED_APP/Contents/Info.plist"
+if ! plist_string_matches "$staged_plist" CFBundleIdentifier "$BUNDLE_ID" ||
+   ! plist_string_matches "$staged_plist" CFBundleShortVersionString "$VERSION" ||
+   ! plist_string_matches "$staged_plist" CFBundleVersion "$VERSION"; then
+    echo "Error: The staged bundle identifier or version does not match the build. The installed app was not replaced." >&2
+    exit 1
+fi
 # Validate the executable we will install, not the replaceable SwiftPM output.
 if ! built_version="$("$MACOS_DIR/DoorayBoard" --version)" || [[ "$built_version" != "DoorayBoard $VERSION" ]]; then
     echo "Error: The built executable does not match the source version $VERSION. Rebuild before installing." >&2
@@ -205,7 +219,7 @@ if [[ -e "$APP_DIR" || -L "$APP_DIR" ]]; then
     if [[ -L "$APP_DIR" || ! -d "$APP_DIR" || -L "$APP_DIR/Contents" ||
           -L "$APP_DIR/Contents/Info.plist" || -L "$APP_DIR/Contents/MacOS" ||
           -L "$APP_DIR/Contents/MacOS/DoorayBoard" ]] ||
-        [[ "$(plutil -extract CFBundleIdentifier raw -o - "$APP_DIR/Contents/Info.plist" 2>/dev/null)" != "$BUNDLE_ID" ]]; then
+        ! plist_string_matches "$APP_DIR/Contents/Info.plist" CFBundleIdentifier "$BUNDLE_ID"; then
         echo "Error: Refusing to replace a symbolic link or an unrelated item at $APP_DIR." >&2
         exit 1
     fi

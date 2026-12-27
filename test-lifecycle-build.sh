@@ -99,6 +99,18 @@ if [[ $1 == --verify && $app != */.dooray-board-install.*/DoorayBoard.app ]]; th
     esac
 elif [[ $1 == --verify && $scenario:$writer == race:second ]]; then
     printf 'staged\n' >&6
+elif [[ $1 == --force && $scenario == staged-* ]]; then
+    plist="$app/Contents/Info.plist"
+    case $scenario in
+        staged-identifier-newline)
+            id=$(plutil -extract CFBundleIdentifier raw -o - "$plist")
+            plutil -replace CFBundleIdentifier -string "$id"$'\n' "$plist" ;;
+        staged-version-newline)
+            version=$(plutil -extract CFBundleShortVersionString raw -o - "$plist")
+            plutil -replace CFBundleShortVersionString -string "$version"$'\n' "$plist" ;;
+        staged-build-version-type)
+            plutil -replace CFBundleVersion -integer 1 "$plist" ;;
+    esac
 elif [[ $1 == --force && $scenario == signer-* ]]; then
     [[ $2 == --deep ]]
     if [[ $3 == --keychain ]]; then
@@ -155,7 +167,8 @@ prepare_previous() {
     /usr/bin/plutil -insert CFBundleIdentifier -string io.github.ddangjin.dooray-board "$app/Contents/Info.plist"
 }
 
-cases=(linked-bundle linked-contents linked-metadata linked-macos linked-executable drift verification cleanup race mixed-writers lost-ownership competing-uninstall absolute cdpath newline source-and-release-newline
+cases=(foreign-bundle foreign-bundle-newline linked-bundle linked-contents linked-metadata linked-macos linked-executable
+       staged-identifier-newline staged-version-newline staged-build-version-type drift verification cleanup race mixed-writers lost-ownership competing-uninstall absolute cdpath newline source-and-release-newline
        signer-login signer-explicit-login signer-ambiguous-login signer-repeated-login signer-no-login signer-unique-external signer-ambiguous signer-unavailable signer-duplicate signer-fingerprint
        setup-ambiguous-login setup-unique-login setup-repeated-fingerprint)
 failed=0
@@ -223,6 +236,30 @@ for case_name in "${cases[@]}"; do
                             fail "$case_name must install with $expected (exit=$status, signer=$observed)"
                         ;;
                 esac ;;
+            foreign-bundle*|staged-*)
+                prepare_previous "$case_name"
+                plist="$app/Contents/Info.plist"
+                diagnostic='Refusing to replace'
+                source_script=source-a/build.sh
+                case $case_name in
+                    foreign-bundle) plutil -replace CFBundleIdentifier -string other "$plist" ;;
+                    foreign-bundle-newline)
+                        plutil -replace CFBundleIdentifier -string $'io.github.ddangjin.dooray-board\n' "$plist" ;;
+                    staged-build-version-type)
+                        # The raw bytes of the integer and string must be identical.
+                        cp -R source-a source-numeric-version
+                        sed -i '' '/appVersion[[:space:]]*=/s/"[0-9.]*"/"1"/' \
+                            source-numeric-version/Sources/DoorayBoardCore/DomainModels.swift
+                        source_script=source-numeric-version/build.sh
+                        diagnostic='staged bundle' ;;
+                    staged-*) diagnostic='staged bundle' ;;
+                esac
+                cp "$plist" original-info.plist
+                /bin/bash "$source_script" > build.log 2>&1 || status=$?
+                [[ $status == 1 && $(<"$binary") == previous ]] &&
+                    cmp -s "$plist" original-info.plist && grep -Fq "$diagnostic" build.log ||
+                    fail "$case_name must refuse publication and preserve the previous app (exit=$status)"
+                ;;
             linked-*)
                 prepare_previous "$case_name"
                 printf 'unrelated data\n' > "$app/keep"

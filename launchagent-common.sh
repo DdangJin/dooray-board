@@ -62,9 +62,11 @@ if [[ -f $PLIST_PATH ]] && ! launchagent_is_ours "$PLIST_PATH"; then
     exit 1
 fi
 if [[ -e $APP_DIR || -L $APP_DIR ]]; then
+    # Compare bytes directly; command substitution strips trailing newlines.
     if [[ -L $APP_DIR || -L $APP_DIR/Contents || -L $APP_DIR/Contents/Info.plist ||
           -L $APP_DIR/Contents/MacOS || -L $APP_BIN || ! -d $APP_DIR ]] ||
-        [[ $(plutil -extract CFBundleIdentifier raw -o - "$APP_DIR/Contents/Info.plist" 2>/dev/null) != "$LABEL" ]]; then
+        ! plutil -extract CFBundleIdentifier raw -expect string -n -o - "$APP_DIR/Contents/Info.plist" 2>/dev/null |
+            cmp -s - <(printf '%s' "$LABEL"); then
         echo "Error: Refusing to modify a link or unrelated bundle at $APP_DIR." >&2
         exit 1
     fi
