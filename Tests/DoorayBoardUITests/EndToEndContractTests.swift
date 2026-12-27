@@ -1534,6 +1534,100 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertTrue(settings.load().privacyModeEnabled)
     }
 
+    func testStatusMenuResumeDoesNotPauseAfterTimerExpires() throws {
+        let now = Date(timeIntervalSince1970: 1_796_173_200)
+        let deadline = now.addingTimeInterval(60)
+        let clock = FixedClock(now)
+        try withIsolatedStatusMenu(settings: SettingsSnapshot(pausedUntil: deadline), clock: clock) { delegate, menu in
+            let resume = try statusMenuItem("일시정지 해제", in: menu)
+            clock.current = deadline
+            XCTAssertFalse(delegate.settingsStore.load().isEffectivelyPaused(at: clock.now(), calendar: delegate.calendar.calendar))
+            try sendStatusMenuAction(resume)
+            XCTAssertFalse(delegate.settingsStore.load().isPaused, "An expired Resume item must not start a manual pause")
+            XCTAssertNil(delegate.settingsStore.load().pausedUntil)
+
+            delegate.sessionCoordinator.pause(minutes: 1)
+            delegate.menuWillOpen(menu)
+            try sendStatusMenuAction(statusMenuItem("일시정지 해제", in: menu))
+            XCTAssertNil(delegate.settingsStore.load().pausedUntil, "Resume must still clear a live timer")
+            XCTAssertFalse(delegate.settingsStore.load().isPaused)
+
+            delegate.menuWillOpen(menu)
+            let pause = try statusMenuItem("알림 일시정지", in: menu)
+            delegate.sessionCoordinator.handleRemoteCommand("pause")
+            try sendStatusMenuAction(pause)
+            XCTAssertTrue(delegate.settingsStore.load().isPaused, "A retained Pause item must not resume notifications")
+
+            delegate.sessionCoordinator.handleRemoteCommand("pause")
+            delegate.sessionCoordinator.handleHotKeyAction(.togglePause)
+            XCTAssertFalse(delegate.settingsStore.load().isPaused)
+            delegate.sessionCoordinator.handleHotKeyAction(.togglePause)
+            XCTAssertTrue(delegate.settingsStore.load().isPaused)
+        }
+    }
+
+    func testStatusMenuHideAndShowKeepTheirDirectionAfterRemoteChange() throws {
+        try withIsolatedStatusMenu(settings: SettingsSnapshot(displayMode: .dedicatedBoard)) { delegate, menu in
+            let hide = try statusMenuItem("보드 숨기기", in: menu)
+            delegate.sessionCoordinator.handleRemoteCommand("hide")
+            XCTAssertTrue(delegate.engine.snapshot.isBoardHidden)
+            try sendStatusMenuAction(hide)
+            XCTAssertTrue(delegate.engine.snapshot.isBoardHidden, "A retained Hide item must not reveal the board")
+
+            delegate.sessionCoordinator.handleRemoteCommand("hide")
+            delegate.menuWillOpen(menu)
+            let show = try statusMenuItem("보드 다시 보기", in: menu)
+            delegate.sessionCoordinator.handleRemoteCommand("show")
+            XCTAssertFalse(delegate.engine.snapshot.isBoardHidden)
+            try sendStatusMenuAction(show)
+            XCTAssertFalse(delegate.engine.snapshot.isBoardHidden, "A retained Show item must not hide the board")
+
+            delegate.sessionCoordinator.handleRemoteCommand("show")
+            delegate.menuWillOpen(menu)
+            try sendStatusMenuAction(statusMenuItem("보드 숨기기", in: menu))
+            XCTAssertTrue(delegate.settingsStore.load().isBoardHidden)
+            XCTAssertTrue(delegate.engine.snapshot.isBoardHidden)
+            delegate.menuWillOpen(menu)
+            try sendStatusMenuAction(statusMenuItem("보드 다시 보기", in: menu))
+            XCTAssertFalse(delegate.settingsStore.load().isBoardHidden)
+            XCTAssertFalse(delegate.engine.snapshot.isBoardHidden)
+
+            delegate.sessionCoordinator.handleHotKeyAction(.toggleHideBoard)
+            XCTAssertTrue(delegate.engine.snapshot.isBoardHidden)
+            delegate.sessionCoordinator.handleHotKeyAction(.toggleHideBoard)
+            XCTAssertFalse(delegate.engine.snapshot.isBoardHidden)
+        }
+    }
+
+    private func withIsolatedStatusMenu(
+        settings initialSettings: SettingsSnapshot,
+        clock: any ClockPort = SystemClock(),
+        check: (AppDelegate, NSMenu) throws -> Void
+    ) throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let domain = "DoorayBoard.StatusMenuTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let settings = UserDefaultsSettingsStore(defaults: defaults)
+        settings.save(initialSettings)
+        // Build the real menu without launching watchers or opening any board windows.
+        let delegate = AppDelegate(
+            settingsStore: settings, logger: ConsoleLogger(), updater: FakeAppUpdater(),
+            clock: clock, displaysProvider: { [] }
+        )
+        let menu = NSMenu()
+        delegate.menuWillOpen(menu)
+        try check(delegate, menu)
+    }
+
+    private func statusMenuItem(_ title: String, in menu: NSMenu) throws -> NSMenuItem {
+        try XCTUnwrap(menu.items.first { $0.title == title })
+    }
+
+    private func sendStatusMenuAction(_ item: NSMenuItem) throws {
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(item.action), to: item.target, from: item))
+    }
+
     // 2. Full-surface Privacy Mode & QuickControlPanel screen-sharing hiding contract
     func testFullSurfacePrivacyModeAndScreenSharingContract() {
         let now = Date(timeIntervalSince1970: 1_796_173_200)

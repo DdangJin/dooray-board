@@ -927,12 +927,20 @@ public final class AppSessionCoordinator {
     }
 
     public func toggleHideBoard() {
+        updateBoardHidden(nil, logCategory: "app")
+    }
+
+    public func setBoardHidden(_ hidden: Bool) {
+        updateBoardHidden(hidden, logCategory: "app")
+    }
+
+    private func updateBoardHidden(_ hidden: Bool?, logCategory: StaticString) {
         let current = settingsStore.load()
         guard current.displayMode == .dedicatedBoard else { return }
-        let nextHidden = !current.isBoardHidden
+        let nextHidden = hidden ?? !current.isBoardHidden
         applyEffects(engine.setBoardHidden(nextHidden))
         onStatusIconNeedsUpdate?()
-        logger?.log("app", "boardHiddenChanged", fields: ["hidden": .bool(nextHidden)])
+        logger?.log(logCategory, "boardHiddenChanged", fields: ["hidden": .bool(nextHidden)])
     }
 
     public func togglePrivacyMode() {
@@ -1725,18 +1733,8 @@ public final class AppSessionCoordinator {
             pause(minutes: -1)
         case "resume":
             resumePause()
-        case "hide":
-            if settingsStore.load().displayMode == .dedicatedBoard {
-                applyEffects(engine.setBoardHidden(true))
-                onStatusIconNeedsUpdate?()
-                logger?.log("remote", "boardHiddenChanged", fields: ["hidden": .bool(true)])
-            }
-        case "show":
-            if settingsStore.load().displayMode == .dedicatedBoard {
-                applyEffects(engine.setBoardHidden(false))
-                onStatusIconNeedsUpdate?()
-                logger?.log("remote", "boardHiddenChanged", fields: ["hidden": .bool(false)])
-            }
+        case "hide", "show":
+            updateBoardHidden(command == "hide", logCategory: "remote")
         case "privacy:on", "privacy:off":
             updatePrivacyMode(command == "privacy:on", logCategory: "remote")
         case "privacy:toggle":

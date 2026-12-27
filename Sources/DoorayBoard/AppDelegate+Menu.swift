@@ -181,7 +181,7 @@ extension AppDelegate {
         let pauseItem = makeSymbolMenuItem(
             title: isPaused ? "일시정지 해제" : "알림 일시정지",
             symbolName: isPaused ? "play.circle" : "pause.circle",
-            action: #selector(togglePause),
+            action: isPaused ? #selector(resumeNotifications) : #selector(pauseNotifications),
             badge: isPaused ? NSMenuItemBadge(string: "중지됨") : nil
         )
         menu.addItem(pauseItem)
@@ -190,7 +190,7 @@ extension AppDelegate {
             menu.addItem(makeSymbolMenuItem(
                 title: settings.isBoardHidden ? "보드 다시 보기" : "보드 숨기기",
                 symbolName: settings.isBoardHidden ? "eye" : "eye.slash",
-                action: #selector(toggleHideBoard)
+                action: settings.isBoardHidden ? #selector(showBoard) : #selector(hideBoard)
             ))
         } else {
             let hidden = engine.snapshot.isBannerStackHidden

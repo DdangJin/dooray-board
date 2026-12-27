@@ -8,7 +8,7 @@ import Foundation
 @MainActor
 public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let settingsStore: UserDefaultsSettingsStore
-    let clock: SystemClock
+    let clock: any ClockPort
     let calendar: SystemCalendar
     let scheduler: DispatchScheduler
     let logger: ConsoleLogger
@@ -66,8 +66,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         self.init(settingsStore: settingsStore, logger: logger, updater: GitHubReleaseUpdater(logger: logger))
     }
 
-    init(settingsStore: UserDefaultsSettingsStore, logger: ConsoleLogger, updater: any AppUpdaterPort) {
-        let clock = SystemClock()
+    init(
+        settingsStore: UserDefaultsSettingsStore,
+        logger: ConsoleLogger,
+        updater: any AppUpdaterPort,
+        clock: any ClockPort = SystemClock(),
+        displaysProvider: (@MainActor () -> [DisplayDescriptor])? = nil
+    ) {
         let readClock = ReadClock(clock: clock)
         let calendar = SystemCalendar()
         let scheduler = DispatchScheduler(queue: .main)
@@ -165,6 +170,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             isScreenLocked: { engine.snapshot.isScreenLocked }
         )
         let overlayCoordinator = OverlayCoordinator(
+            displaysProvider: displaysProvider,
             settingsProvider: { settingsStore.load() },
             mentionMatcher: MentionHighlighter(),
             snoozeOptionsProvider: { ContextualSnoozeHelper.options(now: clock.now(), calendar: calendar.calendar) },

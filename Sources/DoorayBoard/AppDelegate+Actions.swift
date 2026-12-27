@@ -51,8 +51,12 @@ extension AppDelegate {
         sessionCoordinator.setBannerStackHidden(false)
     }
 
-    @objc func toggleHideBoard() {
-        sessionCoordinator.toggleHideBoard()
+    @objc func hideBoard() {
+        sessionCoordinator.setBoardHidden(true)
+    }
+
+    @objc func showBoard() {
+        sessionCoordinator.setBoardHidden(false)
     }
 
     @objc func switchDisplayMode() {
@@ -64,8 +68,12 @@ extension AppDelegate {
         sessionCoordinator.setPrivacyMode(enabled)
     }
 
-    @objc func togglePause() {
-        sessionCoordinator.togglePause()
+    @objc func pauseNotifications() {
+        sessionCoordinator.pause(minutes: -1)
+    }
+
+    @objc func resumeNotifications() {
+        sessionCoordinator.resumePause()
     }
 
     func toggleLaunchAtLogin() {
