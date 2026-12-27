@@ -447,7 +447,16 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
             }) { stagedAppURL -> String in
                 let copyRes = runProcess("/usr/bin/ditto", arguments: [mountedApp.path, stagedAppURL.path])
                 guard copyRes.exitCode == 0 else {
-                    throw AppUpdateError.installFailed("앱 복사 실패 (\(copyRes.stderr))")
+                    let failure = "앱 복사 실패 (\(copyRes.stderr))"
+                    if copyRes.mayStillBeRunning {
+                        // The copy can still be reading the image and writing to the workspace.
+                        imageState = .unconfirmed
+                        let workspace = stagedAppURL.deletingLastPathComponent()
+                        throw UpdateBundleSwap.UnfinishedPreparation(cause: AppUpdateError.installFailed(
+                            "\(failure) 기존 앱은 교체하지 않았습니다. 복사 작업이 끝난 뒤 디스크 유틸리티에서 \(localDMG.path)의 이미지가 연결되어 있으면 추출해 주세요. 연결 해제를 확인한 뒤 \(tempDir.path) 및 \(workspace.path) 폴더만 삭제하고 다시 시도해 주세요."
+                        ))
+                    }
+                    throw AppUpdateError.installFailed(failure)
                 }
                 guard let plist = Self.bundleInfo(at: stagedAppURL),
                       (plist["CFBundleIdentifier"] as? String) == AppConstants.bundleID,

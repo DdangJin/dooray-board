@@ -95,6 +95,11 @@ final class UpdateBundleSwap {
         }
     }
 
+    /// Preparation failed, but a subprocess may still be using the workspace.
+    struct UnfinishedPreparation: Error {
+        let cause: any Error
+    }
+
     /// Returns the published identity, the workspace if retained, and the preparation result.
     func install<Prepared>(
         rename: Rename = renameItem,
@@ -115,6 +120,8 @@ final class UpdateBundleSwap {
             prepared = try prepare(staged)
             identity = try publish(staged, rename: rename, validateStaged: { try validateStaged?(staged, prepared) },
                                    validateExisting: validateExisting)
+        } catch let failure as UnfinishedPreparation {
+            throw failure.cause
         } catch let conflict as Conflict where conflict.recoveryDirectory != nil {
             throw conflict
         } catch {

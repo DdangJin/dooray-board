@@ -46,6 +46,9 @@ private final class InstallFixture {
         case beforeAttachment, partial, timeout, stillAttaching, unknown, busy, stillAttached
     }
     var attachFailure: AttachFailure?
+    enum CopyFailure: CaseIterable { case exited, stillCopying }
+    var copyFailure: CopyFailure?
+    var attemptedStaging: URL?
     var attemptedMount: URL?
     var attemptedImage: URL?
     var attached = false
@@ -162,6 +165,14 @@ private final class InstallFixture {
             case ("/usr/bin/uname", "-m"):
                 return ProcessResult(exitCode: 0, stdout: hostArchitecture, stderr: "")
             case ("/usr/bin/ditto", _):
+                let staging = URL(fileURLWithPath: arguments[1])
+                attemptedStaging = staging
+                if let copyFailure {
+                    try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+                    try Data("partially copied".utf8).write(to: staging.appendingPathComponent("partial"))
+                    return ProcessResult(exitCode: -1, stdout: "", stderr: "fixture copy timed out",
+                                         mayStillBeRunning: copyFailure == .stillCopying)
+                }
                 try FileManager.default.copyItem(atPath: arguments[0], toPath: arguments[1])
                 try afterCopy?()
             default:
@@ -482,6 +493,41 @@ for mode in InstallFixture.AttachFailure.allCases {
     }
 }
 fixture.attachFailure = nil
+
+for mode in InstallFixture.CopyFailure.allCases {
+    try writeBundle(target, version: fixture.currentVersion)
+    let originalPlist = try Data(contentsOf: plistURL(target))
+    let originalExecutable = UpdateExecutableEvidence.token(at: executableURL(target))
+    fixture.copyFailure = mode
+    let outcome = fixture.install(release: release(payloadVersion))
+    let mount = fixture.attemptedMount!
+    let image = fixture.attemptedImage!
+    let scratch = mount.deletingLastPathComponent()
+    let staging = fixture.attemptedStaging!
+    let workspace = staging.deletingLastPathComponent()
+    let needsRecovery = mode == .stillCopying
+    expect(try Data(contentsOf: plistURL(target)) == originalPlist &&
+           UpdateExecutableEvidence.token(at: executableURL(target)) == originalExecutable,
+           "\(mode): copy failure modified the installed app")
+    expect(fixture.attached == needsRecovery, "\(mode): copy failure handled the attachment unsafely")
+    expect(files.fileExists(atPath: scratch.path) == needsRecovery &&
+           files.fileExists(atPath: image.path) == needsRecovery &&
+           files.fileExists(atPath: mount.appendingPathComponent("DoorayBoard.app").path) == needsRecovery,
+           "\(mode): copy failure did not clean or preserve the source safely")
+    expect(files.fileExists(atPath: workspace.path) == needsRecovery &&
+           files.fileExists(atPath: staging.appendingPathComponent("partial").path) == needsRecovery,
+           "\(mode): copy failure did not clean or preserve partial staging safely")
+    if case .failure(.installFailed(let detail)) = outcome {
+        expect(detail.contains("fixture copy timed out"), "\(mode): copy failure lost its cause")
+        expect(detail.contains(image.path) == needsRecovery &&
+               detail.contains(scratch.path) == needsRecovery &&
+               detail.contains(workspace.path) == needsRecovery,
+               "\(mode): copy failure gave incorrect recovery paths")
+    } else {
+        expect(false, "\(mode): copy failure did not fail the update: \(outcome)")
+    }
+}
+fixture.copyFailure = nil
 
 for (name, version, buildVersion, identifier) in [
     ("release label", payloadVersion, payloadVersion, AppConstants.bundleID),
