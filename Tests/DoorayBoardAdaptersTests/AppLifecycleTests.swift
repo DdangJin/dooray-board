@@ -53,7 +53,8 @@ struct AppLifecycleTests {
             } else {
                 arguments += [delegate.path, fixture.path]
             }
-            for file in ["AppDelegate+Actions.swift", "AppDelegate+Menu.swift", "BannerVoiceOverNavigation.swift"] {
+            for file in ["AppDelegate+Actions.swift", "AppDelegate+Menu.swift", "BannerVoiceOverNavigation.swift",
+                         "MaintenanceTimer.swift"] {
                 arguments.append(sources.appendingPathComponent(file).path)
             }
             for target in ["DoorayBoardAdapters", "DoorayBoardUI", "DoorayBoardCore"] {

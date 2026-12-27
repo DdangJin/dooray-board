@@ -1,4 +1,5 @@
 import AppKit
+@testable import DoorayBoard
 import DoorayBoardAdapters
 import DoorayBoardCore
 @testable import DoorayBoardUI
@@ -4134,6 +4135,84 @@ final class AppSessionCoordinatorTests: XCTestCase {
         maintenanceArmed = false
         h.coordinator.handleDisplayOrSystemWake()
         XCTAssertTrue(maintenanceArmed, "System wake also reschedules when display sleep was not reported")
+    }
+
+    func testMaintenanceExpiresCardsDuringContinuousDelivery() throws {
+        for continuousDelivery in [false, true] {
+            let h = makeHarness(initialSettings: SettingsSnapshot(
+                displayMode: .dedicatedBoard, filterMode: .priorityAll, autoExpireOption: .minutes30
+            ))
+            var pending: Timer?
+            let timer = MaintenanceTimer { pending = $0 }
+            defer {
+                h.coordinator.onMaintenanceScheduleNeedsUpdate = nil
+                timer.cancel()
+                h.overlay.stop()
+            }
+
+            func deliver(_ id: Int64, room: String) {
+                let note = DoorayNotification(recId: id, title: room, subtitle: nil, body: "Message \(id)",
+                                              deliveredDate: h.clock.now(), isTest: false, channelId: "\(id)")
+                h.coordinator.handleWatcherEvent(.notifications([note]))
+            }
+            func reschedule() {
+                let now = h.clock.now()
+                timer.schedule(now: now, wakeDelay: h.coordinator.nextMaintenanceWakeDelay(now: now)) {
+                    h.coordinator.handleAutoExpireTick()
+                    reschedule()
+                }
+            }
+
+            let received = h.clock.now()
+            deliver(1, room: "Pinned room")
+            let pinned = try XCTUnwrap(h.engine.snapshot.cards.first?.id)
+            h.coordinator.applyEffects(h.engine.togglePin(cardId: pinned))
+            deliver(2, room: "Expiring room")
+            XCTAssertTrue(h.engine.snapshot.cards.contains { $0.title == "Expiring room" })
+
+            let start = received.addingTimeInterval(AutoExpireOption.minutes30.seconds - 4)
+            h.clock.current = start
+            h.coordinator.onMaintenanceScheduleNeedsUpdate = reschedule
+            reschedule()
+            let originalFireDate = try XCTUnwrap(pending).fireDate
+
+            for offset in [2.0, 4.0, 6.0, 8.0] {
+                h.clock.current = start.addingTimeInterval(offset)
+                if continuousDelivery { deliver(Int64(offset) + 10, room: "New room \(offset)") }
+                if let next = pending, next.isValid, next.fireDate <= h.clock.now() { next.fire() }
+            }
+
+            XCTAssertLessThanOrEqual(originalFireDate, h.clock.now())
+            XCTAssertFalse(h.engine.snapshot.cards.contains { $0.title == "Expiring room" },
+                           "Expiry must run with continuous delivery = \(continuousDelivery)")
+            XCTAssertTrue(h.engine.snapshot.cards.contains { $0.id == pinned && $0.isPinned })
+            if continuousDelivery {
+                XCTAssertTrue(h.engine.snapshot.cards.contains { $0.title == "New room 8.0" })
+            }
+        }
+    }
+
+    func testMaintenanceAdvancesForEarlierWakeAndCancelsPendingTick() throws {
+        var pending: Timer?
+        let timer = MaintenanceTimer { pending = $0 }
+        defer { timer.cancel() }
+        let now = Date(timeIntervalSince1970: 1_796_173_200)
+        var ticks = 0
+        timer.schedule(now: now, wakeDelay: 3_600) { ticks += 1 }
+        let original = try XCTUnwrap(pending)
+        timer.schedule(now: now, wakeDelay: 60) { ticks += 1 }
+        let earlier = try XCTUnwrap(pending)
+        XCTAssertEqual(earlier.fireDate, now.addingTimeInterval(60))
+        original.fire()
+        XCTAssertEqual(ticks, 0, "A replaced timer must not run maintenance")
+        earlier.fire()
+        XCTAssertEqual(ticks, 1)
+
+        timer.schedule(now: now, wakeDelay: 60) { ticks += 1 }
+        let cancelled = try XCTUnwrap(pending)
+        timer.cancel()
+        cancelled.fire()
+        XCTAssertEqual(ticks, 1, "A cancelled timer must not run maintenance")
     }
 
     func testMidnightMaintenanceRefreshesActiveTemporaryMuteInOpenRoomsTab() throws {

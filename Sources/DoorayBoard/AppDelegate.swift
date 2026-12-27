@@ -54,7 +54,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var simulateReadObserver: NSObjectProtocol?
     private var remoteControlObserver: NSObjectProtocol?
     private var snoozeTimer: Timer?
-    private var autoExpireTimer: Timer?
+    private let maintenanceTimer = MaintenanceTimer()
     private var updateCheckTimer: Timer?
     private var initialUpdateCheckWorkItem: DispatchWorkItem?
 
@@ -313,7 +313,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             self?.rescheduleSnoozeTimerIfNeeded()
         }
         sessionCoordinator.onMaintenanceScheduleNeedsUpdate = { [weak self] in
-            self?.startAutoExpireTimer()
+            self?.scheduleMaintenanceTimer()
         }
         sessionCoordinator.onOpenSettingsMenu = { [weak self] anchor in
             self?.openBoardSettingsMenu(from: anchor)
@@ -335,7 +335,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         )
         sessionCoordinator.prewarmSummarizerIfEligible()
         rescheduleSnoozeTimerIfNeeded()
-        startAutoExpireTimer()
+        scheduleMaintenanceTimer()
 
         let initialLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         watcher.setLowPowerMode(initialLowPower)
@@ -355,8 +355,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     public func applicationWillTerminate(_ notification: Notification) {
         snoozeTimer?.invalidate()
         snoozeTimer = nil
-        autoExpireTimer?.invalidate()
-        autoExpireTimer = nil
+        maintenanceTimer.cancel()
         updateCheckTimer?.invalidate()
         updateCheckTimer = nil
         initialUpdateCheckWorkItem?.cancel()
@@ -440,8 +439,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                self.autoExpireTimer?.invalidate()
-                self.autoExpireTimer = nil
+                self.maintenanceTimer.cancel()
                 self.sessionCoordinator.handleDisplaySleeping()
             }
         }
@@ -462,7 +460,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.sessionCoordinator.handleClockChanged()
+                guard let self else { return }
+                self.maintenanceTimer.cancel()
+                self.sessionCoordinator.handleClockChanged()
             }
         }
 
@@ -655,22 +655,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     // MARK: - Timers
 
-    private func startAutoExpireTimer() {
-        autoExpireTimer?.invalidate()
-        autoExpireTimer = nil
-        guard !engine.snapshot.isDisplaySleeping else { return }
-        let now = clock.now()
-        let nextDelay = max(5.0, sessionCoordinator.nextMaintenanceWakeDelay(now: now))
-        let timer = Timer(timeInterval: nextDelay, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.sessionCoordinator.handleAutoExpireTick()
-                self.startAutoExpireTimer()
-            }
+    private func scheduleMaintenanceTimer() {
+        guard !engine.snapshot.isDisplaySleeping else {
+            maintenanceTimer.cancel()
+            return
         }
-        timer.tolerance = min(30.0, max(2.0, nextDelay * 0.1))
-        RunLoop.main.add(timer, forMode: .common)
-        autoExpireTimer = timer
+        let now = clock.now()
+        let wakeDelay = sessionCoordinator.nextMaintenanceWakeDelay(now: now)
+        maintenanceTimer.schedule(now: now, wakeDelay: wakeDelay) { [weak self] in
+            guard let self else { return }
+            self.sessionCoordinator.handleAutoExpireTick()
+            self.scheduleMaintenanceTimer()
+        }
     }
 
     private func startPassiveUpdateChecks() {
