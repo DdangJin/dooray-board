@@ -240,18 +240,21 @@ public enum AppUpdatePolicy {
         let canonicalDmg = "DoorayBoard-\(version)-universal.dmg"
         let assets = (payload.assets ?? []).lazy.filter { isSafeAssetFilename($0.name) }
         let architecture = hostArchitecture ?? runningArchitecture
-        let compatibleDMGs = assets.filter { asset in
+        var firstCompatibleDMG: GitHubReleasePayload.Asset?
+        var universalDMG: GitHubReleasePayload.Asset?
+        var matchingNativeDMG: GitHubReleasePayload.Asset?
+        for asset in assets {
             let name = asset.name.lowercased()
-            guard name.hasSuffix(".dmg") else { return false }
+            guard name.hasSuffix(".dmg") else { continue }
 
             let suffix: String
             if name.hasSuffix("-universal.dmg") {
                 suffix = "-universal.dmg"
             } else if name.hasSuffix("-arm64.dmg") {
-                guard architecture == "arm64" else { return false }
+                guard architecture == "arm64" else { continue }
                 suffix = "-arm64.dmg"
             } else if name.hasSuffix("-x86_64.dmg") {
-                guard architecture == "x86_64" else { return false }
+                guard architecture == "x86_64" else { continue }
                 suffix = "-x86_64.dmg"
             } else {
                 suffix = ".dmg"
@@ -260,10 +263,21 @@ public enum AppUpdatePolicy {
             let prefix = "doorayboard-"
             // Legacy filenames need not declare a version; the staged bundle
             // still has to match the release before the installed app is replaced.
-            guard name.hasPrefix(prefix) else { return true }
-            let versionText = asset.name.dropFirst(prefix.count).dropLast(suffix.count)
-            guard let declaredVersion = SemanticVersion(parsing: String(versionText)) else { return true }
-            return declaredVersion == remoteSemver
+            let declaredVersion = name.hasPrefix(prefix)
+                ? SemanticVersion(parsing: String(asset.name.dropFirst(prefix.count).dropLast(suffix.count)))
+                : nil
+            if let declaredVersion, declaredVersion != remoteSemver { continue }
+
+            if firstCompatibleDMG == nil { firstCompatibleDMG = asset }
+            if suffix == "-universal.dmg" {
+                if asset.name == canonicalDmg {
+                    universalDMG = asset
+                    break
+                }
+                if universalDMG == nil { universalDMG = asset }
+            } else if suffix != ".dmg", declaredVersion != nil, matchingNativeDMG == nil {
+                matchingNativeDMG = asset
+            }
         }
         func trustedURL(_ asset: GitHubReleasePayload.Asset?) -> URL? {
             guard let asset, let url = URL(string: asset.browserDownloadUrl),
@@ -274,22 +288,19 @@ public enum AppUpdatePolicy {
         }
 
         let sharedSumsURL = trustedURL(assets.first { $0.name == "SHA256SUMS.txt" })
-        let universalDMG = compatibleDMGs.first { $0.name == canonicalDmg }
-            ?? compatibleDMGs.first { $0.name.lowercased().hasSuffix("-universal.dmg") }
         let chosenDMG: GitHubReleasePayload.Asset?
         let sumsURL: URL?
         if let universalDMG {
             chosenDMG = universalDMG
             sumsURL = sharedSumsURL
-        } else if sharedSumsURL != nil, let architecture,
-                  let nativeDMG = compatibleDMGs.first(where: { $0.name == "DoorayBoard-\(version)-\(architecture).dmg" }),
+        } else if sharedSumsURL != nil, let architecture, let matchingNativeDMG,
                   let nativeSums = assets.first(where: { $0.name == "SHA256SUMS-\(architecture).txt" }) {
             // Mixed packages have separate manifests. Standalone native
             // releases without the shared manifest remain manual-only.
-            chosenDMG = nativeDMG
+            chosenDMG = matchingNativeDMG
             sumsURL = trustedURL(nativeSums)
         } else {
-            chosenDMG = compatibleDMGs.first
+            chosenDMG = firstCompatibleDMG
             sumsURL = sharedSumsURL
         }
         let dmgURL = trustedURL(chosenDMG)

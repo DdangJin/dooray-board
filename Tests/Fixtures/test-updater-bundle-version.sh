@@ -423,8 +423,12 @@ for (name, version, buildVersion, identifier) in [
 }
 print("Publication ownership and failed-detach recovery verified")
 
-fixture.filename = "DoorayBoard-\(advertisedVersion)-arm64.dmg"
-let fallbackAsset = releasePage.appendingPathComponent(fixture.filename)
+let armDMG = "DoorayBoard-\(advertisedVersion)-arm64.dmg"
+fixture.filename = armDMG
+let fallbackAsset = releasePage.appendingPathComponent(armDMG)
+let prefixedArmDMG = "DoorayBoard-v\(advertisedVersion)-arm64.dmg"
+let prefixedIntelDMG = "DoorayBoard-V\(advertisedVersion)-x86_64.dmg"
+let prefixedOldArmDMG = "DoorayBoard-v\(payloadVersion)-arm64.dmg"
 let intelDMG = "DoorayBoard-\(advertisedVersion)-x86_64.dmg"
 let universalDMG = "DoorayBoard-\(advertisedVersion)-universal.dmg"
 let oldUniversalDMG = "DoorayBoard-\(payloadVersion)-universal.dmg"
@@ -475,6 +479,12 @@ let metadataCases: [(String?, [String], String?, String?)] = [
     ("x86_64", [intelChecksum, intelDMG, checksum, oldUniversalDMG, armChecksum], intelDMG, intelChecksum),
     ("arm64", [oldUniversalDMG, legacyDMG, fixture.filename, checksum, armChecksum], fixture.filename, armChecksum),
     ("arm64", [fixture.filename, armChecksum, universalDMG, checksum], universalDMG, checksum),
+    ("arm64", [oldUniversalDMG, legacyDMG, prefixedArmDMG, checksum, armChecksum], prefixedArmDMG, armChecksum),
+    ("x86_64", [prefixedArmDMG, prefixedIntelDMG, checksum, armChecksum, intelChecksum], prefixedIntelDMG, intelChecksum),
+    ("x86_64", [prefixedArmDMG, checksum, armChecksum, intelChecksum], nil, checksum),
+    ("arm64", [prefixedOldArmDMG, checksum, armChecksum], nil, checksum),
+    ("arm64", [prefixedArmDMG, armChecksum], prefixedArmDMG, nil),
+    ("arm64", [prefixedArmDMG, checksum, intelChecksum], prefixedArmDMG, checksum),
 ]
 for (architecture, filenames, expectedDMG, expectedChecksum) in metadataCases {
     let host = architecture ?? "running architecture"
@@ -545,23 +555,27 @@ if case .success = native, nativeVersion == advertisedVersion {
     expect(false, "matching arm64 fallback should install; got \(native), installed \(nativeVersion)")
 }
 
-guard case .updateAvailable(let mixed) = AppUpdatePolicy.parseLatestReleaseResult(
-    try metadataFor([oldUniversalDMG, fixture.filename, checksum, armChecksum]),
-    currentVersion: fixture.currentVersion, allowedHosts: fixture.allowedHosts, hostArchitecture: "arm64"
-) else {
-    print("Could not prepare the mixed Universal/native release")
-    exit(2)
-}
 fixture.sharedChecksumFilename = oldUniversalDMG
 fixture.nativeChecksum = armChecksum
-try writeBundle(target, version: fixture.currentVersion)
-let mixedInstall = fixture.install(release: mixed)
-let mixedVersion = try bundleField(target)
-if case .success = mixedInstall, mixedVersion == advertisedVersion {
-    print("Mixed Universal/native release installed using the native checksum")
-} else {
-    expect(false, "mixed release should install using the native checksum; got \(mixedInstall), installed \(mixedVersion)")
+for filename in [armDMG, prefixedArmDMG] {
+    fixture.filename = filename
+    guard case .updateAvailable(let mixed) = AppUpdatePolicy.parseLatestReleaseResult(
+        try metadataFor([oldUniversalDMG, filename, checksum, armChecksum]),
+        currentVersion: fixture.currentVersion, allowedHosts: fixture.allowedHosts, hostArchitecture: "arm64"
+    ) else {
+        print("Could not prepare the mixed Universal/native release")
+        exit(2)
+    }
+    try writeBundle(target, version: fixture.currentVersion)
+    let mixedInstall = fixture.install(release: mixed)
+    let mixedVersion = try bundleField(target)
+    if case .success = mixedInstall, mixedVersion == advertisedVersion {
+        print("Mixed release \(filename) installed using the native checksum")
+    } else {
+        expect(false, "\(filename) should install using the native checksum; got \(mixedInstall), installed \(mixedVersion)")
+    }
 }
+fixture.filename = armDMG
 fixture.sharedChecksumFilename = nil
 fixture.nativeChecksum = nil
 
