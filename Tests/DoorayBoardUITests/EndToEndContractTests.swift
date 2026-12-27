@@ -328,7 +328,7 @@ final class EndToEndContractTests: XCTestCase {
 
     private final class FakeAppUpdater: @unchecked Sendable, AppUpdaterPort {
         var currentVersion: String = "1.11.0"
-        var canInstallInPlace: Bool = true
+        let inPlaceInstallRefusal: AppUpdateError? = nil
         func checkLatestRelease(completion: @escaping @Sendable (Result<AppReleaseInfo?, AppUpdateError>) -> Void) {
             completion(.success(nil))
         }

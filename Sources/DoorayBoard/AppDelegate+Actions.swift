@@ -202,13 +202,10 @@ extension AppDelegate {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "새 버전 DoorayBoard v\(release.version) 사용 가능"
-        let current = updater.currentVersion
-        let inAppSupported = updater.canInstallInPlace && release.dmgDownloadURL != nil && release.sha256SumsURL != nil
-        if inAppSupported {
-            alert.informativeText = "현재 버전: v\(current) → 새 버전: v\(release.version)\n\n• 기본(권장): GitHub 릴리즈 페이지를 열어 직접 .dmg로 업데이트합니다.\n• \(Self.inAppUpdateDestinationDescription())"
-        } else {
-            alert.informativeText = "현재 버전: v\(current) → 새 버전: v\(release.version)\n\nGitHub 릴리즈 페이지에서 이 Mac과 호환되는 .dmg를 찾아 설치하세요. 호환되는 파일이 없으면 현재 버전을 계속 사용하세요."
-        }
+        let (inAppSupported, text) = Self.updateChoiceContent(
+            for: release, currentVersion: updater.currentVersion, refusal: updater.inPlaceInstallRefusal
+        )
+        alert.informativeText = text
         alert.alertStyle = .informational
         alert.addButton(withTitle: "릴리즈 페이지 열기 (권장)")
         if inAppSupported {
@@ -245,8 +242,18 @@ extension AppDelegate {
         }
     }
 
-    static func inAppUpdateDestinationDescription(bundlePath: String = Bundle.main.bundlePath) -> String {
-        "앱 내 업데이트: SHA-256 검증 후 현재 실행 중인 앱(\(bundlePath))을 교체·재실행합니다. (무료 배포본은 교체 후 전체 디스크 접근 권한 재허용이 필요할 수 있음)"
+    static func updateChoiceContent(
+        for release: AppReleaseInfo,
+        currentVersion: String,
+        refusal: AppUpdateError?,
+        bundlePath: String = Bundle.main.bundlePath
+    ) -> (allowsInPlaceInstall: Bool, informativeText: String) {
+        let heading = "현재 버전: v\(currentVersion) → 새 버전: v\(release.version)\n\n"
+        if refusal == nil, release.dmgDownloadURL != nil, release.sha256SumsURL != nil {
+            return (true, heading + "• 기본(권장): GitHub 릴리즈 페이지를 열어 직접 .dmg로 업데이트합니다.\n• 앱 내 업데이트: SHA-256 검증 후 현재 실행 중인 앱(\(bundlePath))을 교체·재실행합니다. (무료 배포본은 교체 후 전체 디스크 접근 권한 재허용이 필요할 수 있음)")
+        }
+        let reason = refusal.map { "\($0.userMessage)\n\n" } ?? ""
+        return (false, heading + reason + "GitHub 릴리즈 페이지에서 이 Mac과 호환되는 .dmg를 찾아 설치하세요. 호환되는 파일이 없으면 현재 버전을 계속 사용하세요.")
     }
 
     func presentUpdateRestartAlert(for installed: AppUpdateInstallResult) {

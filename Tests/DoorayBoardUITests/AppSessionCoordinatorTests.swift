@@ -622,7 +622,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
     private final class FakeAppUpdater: @unchecked Sendable, AppUpdaterPort {
         var currentVersion: String = "1.11.0"
-        var canInstallInPlace: Bool = true
+        let inPlaceInstallRefusal: AppUpdateError? = nil
         var checkResult: Result<AppReleaseInfo?, AppUpdateError> = .success(nil)
         var installResult: Result<AppUpdateInstallResult, AppUpdateError> = .success(
             AppUpdateInstallResult(installedVersion: "1.12.0", bundlePath: "/Applications/DoorayBoard.app", bundleFileIdentity: "1:2:3", executableEvidence: "fixture-executable")

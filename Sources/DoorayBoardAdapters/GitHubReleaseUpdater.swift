@@ -159,7 +159,7 @@ struct BoundedReleaseTransfer {
 }
 
 /// Checks GitHub Releases (Mode A) and optionally performs SHA-256 verified
-/// in-place DMG installation into `/Applications` on explicit user request (Mode B).
+/// in-place DMG installation into `/Applications` or `~/Applications` on explicit user request (Mode B).
 public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
     public static let maxMetadataBytes = 256 * 1024
     public static let maxChecksumsBytes = 64 * 1024
@@ -217,10 +217,10 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         self.logger = logger
     }
 
-    public var canInstallInPlace: Bool {
-        guard AppUpdatePolicy.canInstallInPlace(bundlePath: bundlePath, homeDirectory: homeDirectory) else { return false }
-        let parent = URL(fileURLWithPath: bundlePath).deletingLastPathComponent().path
-        return access(parent, W_OK | X_OK) == 0
+    public var inPlaceInstallRefusal: AppUpdateError? {
+        AppUpdatePolicy.inPlaceInstallRefusal(bundlePath: bundlePath, homeDirectory: homeDirectory) { directory in
+            access(directory, W_OK | X_OK) == 0
+        }
     }
 
     public func checkLatestRelease(
@@ -324,8 +324,8 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
     }
 
     private func performInstallSync(release: AppReleaseInfo) -> Result<AppUpdateInstallResult, AppUpdateError> {
-        guard canInstallInPlace else {
-            return .failure(.notEligibleBundlePath)
+        if let refusal = inPlaceInstallRefusal {
+            return .failure(refusal)
         }
         guard let dmgURL = release.dmgDownloadURL,
               let sumsURL = release.sha256SumsURL,

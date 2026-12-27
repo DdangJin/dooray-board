@@ -1243,7 +1243,7 @@ struct DeepLinkAndFocusTests {
             homeDirectory: "/Users/tester",
             session: session
         )
-        #expect(!ineligibleUpdater.canInstallInPlace)
+        #expect(ineligibleUpdater.inPlaceInstallRefusal == .notEligibleBundlePath)
 
         let checked: Result<AppReleaseInfo?, AppUpdateError> = await withCheckedContinuation { cont in
             ineligibleUpdater.checkLatestRelease { result in
@@ -1275,7 +1275,7 @@ struct DeepLinkAndFocusTests {
             homeDirectory: home.path,
             session: session
         )
-        #expect(eligibleUpdater.canInstallInPlace)
+        #expect(eligibleUpdater.inPlaceInstallRefusal == nil)
 
         let mismatchInstall: Result<AppUpdateInstallResult, AppUpdateError> = await withCheckedContinuation { cont in
             eligibleUpdater.installUpdate(release: release) { result in

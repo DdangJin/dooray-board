@@ -7,7 +7,7 @@ struct UpdateRelaunchFixture {
     private struct FixtureUpdater: AppUpdaterPort {
         let installed: AppUpdateInstallResult
         let currentVersion = "1.15.0"
-        let canInstallInPlace = true
+        let inPlaceInstallRefusal: AppUpdateError? = nil
 
         func checkLatestRelease(
             completion: @escaping @Sendable (Result<AppReleaseInfo?, AppUpdateError>) -> Void
@@ -94,8 +94,27 @@ struct UpdateRelaunchFixture {
             precondition(lstat(executable.path, &changed) == 0)
             precondition((changed.st_ino == previous.st_ino) == overwrite && changed.st_size == previous.st_size)
         }
-        let prompt = AppDelegate.inAppUpdateDestinationDescription(bundlePath: bundle)
-        precondition(prompt.contains(bundle), "the update prompt must identify the current app in the user's Applications folder")
+        let releasePage = URL(string: "https://github.com/example/repo/releases")!
+        let release = AppReleaseInfo(
+            tagName: "v\(version)", version: version, releasePageURL: releasePage,
+            dmgDownloadURL: releasePage.appendingPathComponent("DoorayBoard.dmg"),
+            dmgFilename: "DoorayBoard.dmg",
+            sha256SumsURL: releasePage.appendingPathComponent("SHA256SUMS.txt")
+        )
+        func prompt(refusal: AppUpdateError?) -> (allowsInPlaceInstall: Bool, informativeText: String) {
+            AppDelegate.updateChoiceContent(for: release, currentVersion: "1.15.0", refusal: refusal, bundlePath: bundle)
+        }
+        let eligiblePrompt = prompt(refusal: nil)
+        precondition(eligiblePrompt.allowsInPlaceInstall)
+        precondition(eligiblePrompt.informativeText.contains(bundle),
+                     "the update prompt must identify the current app in the user's Applications folder")
+        let permissionPrompt = prompt(refusal: .unwritableInstallDirectory)
+        precondition(!permissionPrompt.allowsInPlaceInstall && permissionPrompt.informativeText.contains("쓰기 권한"))
+        let locationPrompt = prompt(refusal: .notEligibleBundlePath)
+        precondition(!locationPrompt.allowsInPlaceInstall && locationPrompt.informativeText.contains("~/Applications"))
+        precondition(!locationPrompt.informativeText.contains("쓰기 권한"))
+        precondition(permissionPrompt.informativeText.contains("GitHub 릴리즈 페이지"))
+        precondition(locationPrompt.informativeText.contains("GitHub 릴리즈 페이지"))
         let pid = ProcessInfo.processInfo.processIdentifier
         var calls: [String] = []
         @Sendable func runLookup(_ process: Process, output: String) throws {

@@ -1508,6 +1508,7 @@ public final class AppSessionCoordinator {
         case .checksumMismatch: "checksumMismatch"
         case .invalidSignature: "invalidSignature"
         case .notEligibleBundlePath: "notEligibleBundlePath"
+        case .unwritableInstallDirectory: "unwritableInstallDirectory"
         case .installFailed: "installFailed"
         }
     }

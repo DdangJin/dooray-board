@@ -53,8 +53,10 @@ private final class InstallFixture {
     var failDetach = false
     var failSignature = false
     var bundlePath: String { home.appendingPathComponent("Applications/DoorayBoard.app").path }
-    var canInstallInPlace: Bool {
-        AppUpdatePolicy.canInstallInPlace(bundlePath: bundlePath, homeDirectory: home.path)
+    var inPlaceInstallRefusal: AppUpdateError? {
+        AppUpdatePolicy.inPlaceInstallRefusal(bundlePath: bundlePath, homeDirectory: home.path) {
+            access($0, W_OK | X_OK) == 0
+        }
     }
 
     // No production logger or subprocesses are configured for the extracted methods.

@@ -527,7 +527,7 @@ struct CoreBaselineTests {
         #expect(AppUpdatePolicy.parseExpectedSHA256(from: sums, filename: selected) == hash)
     }
 
-    @Test("AppUpdatePolicy parses SemVer, validates GitHub Releases JSON/SHA-256, and enforces /Applications eligibility")
+    @Test("AppUpdatePolicy parses SemVer, validates GitHub Releases JSON/SHA-256, and checks installation eligibility")
     func appUpdatePolicyParsingAndValidation() {
         #expect(SemanticVersion(parsing: "v1.12.0") == SemanticVersion(major: 1, minor: 12, patch: 0))
         #expect(SemanticVersion(parsing: "1.12") == SemanticVersion(major: 1, minor: 12, patch: 0))
@@ -579,8 +579,15 @@ struct CoreBaselineTests {
         )
         #expect(AppUpdatePolicy.parseExpectedSHA256(from: "not-a-hash  DoorayBoard-1.12.0-universal.dmg", filename: "DoorayBoard-1.12.0-universal.dmg") == nil)
 
-        #expect(AppUpdatePolicy.canInstallInPlace(bundlePath: "/Applications/DoorayBoard.app", homeDirectory: "/Users/tester"))
-        #expect(!AppUpdatePolicy.canInstallInPlace(bundlePath: "/Volumes/DoorayBoard/DoorayBoard.app", homeDirectory: "/Users/tester"))
+        let home = "/Users/tester"
+        for directory in ["/Applications", "\(home)/Applications"] {
+            let bundle = "\(directory)/DoorayBoard.app"
+            #expect(AppUpdatePolicy.inPlaceInstallRefusal(bundlePath: bundle, homeDirectory: home) { $0 == directory } == nil)
+            #expect(AppUpdatePolicy.inPlaceInstallRefusal(bundlePath: bundle, homeDirectory: home) { _ in false } == .unwritableInstallDirectory)
+        }
+        let mounted = "/Volumes/DoorayBoard/DoorayBoard.app"
+        #expect(AppUpdatePolicy.inPlaceInstallRefusal(bundlePath: mounted, homeDirectory: home) { _ in true } == .notEligibleBundlePath)
+        #expect(AppUpdatePolicy.inPlaceInstallRefusal(bundlePath: mounted, homeDirectory: home) { _ in false } == .notEligibleBundlePath)
         #expect(AppUpdatePolicy.isAdHocSignature(codesignOutput: "Signature=adhoc\nCDHash=..."))
         #expect(!AppUpdatePolicy.isAdHocSignature(codesignOutput: "Authority=Developer ID Application"))
 

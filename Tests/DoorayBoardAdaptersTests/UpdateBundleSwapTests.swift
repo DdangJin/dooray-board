@@ -2,18 +2,19 @@ import Darwin
 import Foundation
 import Testing
 @testable import DoorayBoardAdapters
+import DoorayBoardCore
 
 struct UpdateBundleSwapTests {
     private enum CopyFailure: Error { case interrupted }
 
-    @Test func nonwritableApplicationsDirectoryDoesNotOfferInPlaceUpdate() throws {
-        try withTempDirectory { home in
+    @Test func nonwritableApplicationsDirectoryDoesNotOfferInPlaceUpdate() async throws {
+        try await withTempDirectoryAsync { home in
             let fm = FileManager.default
             let parent = home.appendingPathComponent("Applications", isDirectory: true)
             let target = parent.appendingPathComponent("DoorayBoard.app", isDirectory: true)
             try fm.createDirectory(at: parent, withIntermediateDirectories: false)
             let updater = GitHubReleaseUpdater(bundlePath: target.path, homeDirectory: home.path)
-            try #require(updater.canInstallInPlace)
+            try #require(updater.inPlaceInstallRefusal == nil)
 
             try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: parent.path)
             defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path) }
@@ -29,7 +30,19 @@ struct UpdateBundleSwapTests {
                 let error = error as NSError
                 #expect(error.domain == NSPOSIXErrorDomain && error.code == Int(EACCES))
             }
-            #expect(!updater.canInstallInPlace)
+            #expect(updater.inPlaceInstallRefusal == .unwritableInstallDirectory)
+
+            let release = AppReleaseInfo(tagName: "v1.99.0", version: "1.99.0",
+                                         releasePageURL: URL(string: "https://github.com/example/repo/releases")!)
+            let result = await withCheckedContinuation { continuation in
+                updater.installUpdate(release: release) { continuation.resume(returning: $0) }
+            }
+            guard case .failure(let error) = result else {
+                Issue.record("Expected install to be refused")
+                return
+            }
+            #expect(error == .unwritableInstallDirectory)
+            #expect(error.userMessage.contains("쓰기 권한"))
         }
     }
 

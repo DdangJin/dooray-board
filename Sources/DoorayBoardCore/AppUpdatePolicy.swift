@@ -124,6 +124,7 @@ public enum AppUpdateError: Error, Equatable, Sendable {
     case checksumMismatch
     case invalidSignature
     case notEligibleBundlePath
+    case unwritableInstallDirectory
     case installFailed(String)
 
     public var userMessage: String {
@@ -139,7 +140,9 @@ public enum AppUpdateError: Error, Equatable, Sendable {
         case .invalidSignature:
             return "업데이트 앱 번들의 코드 서명 검증에 실패했습니다."
         case .notEligibleBundlePath:
-            return "/Applications 폴더로 설치된 앱만 인앱 교체를 지원합니다."
+            return "앱 내 업데이트를 하려면 디스크 이미지나 다른 위치가 아닌 /Applications 또는 ~/Applications에 설치한 앱을 실행하세요."
+        case .unwritableInstallDirectory:
+            return "앱이 설치된 폴더에 쓰기 권한이 없어 앱 내 업데이트를 할 수 없습니다."
         case .installFailed(let detail):
             return "앱 교체에 실패했습니다: \(detail)"
         }
@@ -389,8 +392,16 @@ public enum AppUpdatePolicy {
         return nil
     }
 
-    public static func canInstallInPlace(bundlePath: String, homeDirectory: String) -> Bool {
-        LoginItemPolicy.validateBundlePath(bundlePath, homeDirectory: homeDirectory).isEligible
+    public static func inPlaceInstallRefusal(
+        bundlePath: String,
+        homeDirectory: String,
+        canWriteToDirectory: (String) -> Bool
+    ) -> AppUpdateError? {
+        guard LoginItemPolicy.validateBundlePath(bundlePath, homeDirectory: homeDirectory).isEligible else {
+            return .notEligibleBundlePath
+        }
+        let parent = URL(fileURLWithPath: bundlePath).deletingLastPathComponent().path
+        return canWriteToDirectory(parent) ? nil : .unwritableInstallDirectory
     }
 
     public static func isAdHocSignature(codesignOutput: String) -> Bool {

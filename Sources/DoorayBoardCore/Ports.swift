@@ -304,7 +304,8 @@ public protocol LoginItemPort: Sendable {
 
 public protocol AppUpdaterPort: Sendable {
     var currentVersion: String { get }
-    var canInstallInPlace: Bool { get }
+    /// Current refusal based on where the app is installed and whether its parent directory can be written.
+    var inPlaceInstallRefusal: AppUpdateError? { get }
     func checkLatestRelease(
         completion: @escaping @Sendable (Result<AppReleaseInfo?, AppUpdateError>) -> Void
     )
