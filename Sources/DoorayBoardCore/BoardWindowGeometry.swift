@@ -102,7 +102,10 @@ public enum BoardWindowGeometry {
     }
 
     public static func isSameDisplay(_ lhs: DisplayDescriptor, _ rhs: DisplayDescriptor) -> Bool {
-        lhs.displayId == rhs.displayId && lhs.name == rhs.name
+        if let lhsUUID = lhs.uuid, let rhsUUID = rhs.uuid {
+            return lhsUUID == rhsUUID
+        }
+        return lhs.displayId == rhs.displayId && lhs.name == rhs.name
     }
 
     /// Resolves where the window-mode board belongs.

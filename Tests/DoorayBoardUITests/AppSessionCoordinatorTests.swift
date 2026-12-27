@@ -2943,10 +2943,10 @@ final class AppSessionCoordinatorTests: XCTestCase {
     }
 
     func testColdLaunchAfterDisplayShrinkKeepsBoardUsableAndRestoresCommit() throws {
-        func display(height: Double) -> DisplayDescriptor {
+        func display(height: Double, id: UInt32 = 1) -> DisplayDescriptor {
             let frame = DisplayRect(x: -5000, y: -5000, width: 1280, height: height)
             return DisplayDescriptor(
-                displayId: 1, name: "Offscreen Display", frame: frame, visibleFrame: frame, isPrimary: true
+                displayId: id, name: "Offscreen Display", frame: frame, visibleFrame: frame, isPrimary: true, uuid: "board"
             )
         }
 
@@ -2954,7 +2954,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         let initial = DisplayRect(x: -5000, y: -4100, width: 900, height: 500)
         let before = makeHarness(initialSettings: SettingsSnapshot(
             displayMode: .dedicatedBoard, targetDisplayName: original.name, targetDisplayId: original.displayId,
-            boardPlacement: .window, boardWindowFrame: initial
+            targetDisplayUUID: original.uuid, boardPlacement: .window, boardWindowFrame: initial
         ), displaysProvider: { [original] })
         defer { before.overlay.stop() }
         before.overlay.apply([.renderBoard(before.engine.snapshot)])
@@ -2966,15 +2966,20 @@ final class AppSessionCoordinatorTests: XCTestCase {
         before.overlay.stop()
 
         // A different display size alone does not justify clipping deliberate overhang.
-        let unchanged = makeHarness(initialSettings: persisted, displaysProvider: { [display(height: 1410)] })
+        let unchanged = makeHarness(initialSettings: persisted, displaysProvider: { [display(height: 1410, id: 2)] })
         defer { unchanged.overlay.stop() }
         unchanged.overlay.apply([.renderBoard(unchanged.engine.snapshot)])
         XCTAssertEqual(try XCTUnwrap(unchanged.overlay.boardPanelForTesting).frame, NSRect(displayRect: saved))
         unchanged.overlay.stop()
 
         // A cold launch has no previous panel. Only four points (the bottom resize strip) are left onscreen.
-        var current = display(height: 904)
-        let restarted = makeHarness(initialSettings: persisted, displaysProvider: { [current] })
+        var current = display(height: 904, id: 2)
+        let otherArea = DisplayRect(x: -9000, y: -5000, width: 1280, height: 1440)
+        let reusedID = DisplayDescriptor(
+            displayId: original.displayId, name: original.name,
+            frame: otherArea, visibleFrame: otherArea, isPrimary: false, uuid: "other"
+        )
+        let restarted = makeHarness(initialSettings: persisted, displaysProvider: { [current, reusedID] })
         defer { restarted.overlay.stop() }
         restarted.overlay.apply([.renderBoard(restarted.engine.snapshot)])
         let panel = try XCTUnwrap(restarted.overlay.boardPanelForTesting)

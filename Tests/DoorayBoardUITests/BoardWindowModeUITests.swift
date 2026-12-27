@@ -59,6 +59,7 @@ final class BoardWindowModeUITests: XCTestCase {
             displayMode: .dedicatedBoard,
             targetDisplayName: target.name,
             targetDisplayId: target.displayId,
+            targetDisplayUUID: target.uuid,
             boardPlacement: .window,
             boardWindowFrame: saved
         )
@@ -519,10 +520,10 @@ final class BoardWindowModeUITests: XCTestCase {
     }
 
     func testDisplayShrinkFitsBoardWithItsHeaderAboveTheScreen() throws {
-        func display(height: Double) -> DisplayDescriptor {
+        func display(height: Double, id: UInt32 = 1) -> DisplayDescriptor {
             let frame = DisplayRect(x: -5000, y: -5000, width: 1280, height: height)
             return DisplayDescriptor(
-                displayId: displayA.displayId, name: displayA.name, frame: frame, visibleFrame: frame, isPrimary: true
+                displayId: id, name: displayA.name, frame: frame, visibleFrame: frame, isPrimary: true, uuid: "board"
             )
         }
 
@@ -545,18 +546,18 @@ final class BoardWindowModeUITests: XCTestCase {
         XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved, "The deliberate left overhang is allowed")
         XCTAssertFalse(panel.occlusionState.contains(.visible), "The test board is never ordered onscreen")
 
-        box.displays = [display(height: 1410)]
+        box.displays = [display(height: 1410, id: 2)]
         coordinator.relayoutIfNeeded()
         XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved, "Keep the overhang when the visible portion still fits")
 
-        box.displays = [display(height: 920)]
+        box.displays = [display(height: 920, id: 3)]
         coordinator.relayoutIfNeeded()
         let fitted = DisplayRect(x: -5000, y: -4580, width: 900, height: 500)
         XCTAssertEqual(DisplayRect(nsRect: panel.frame), fitted, "A 20-point overlap must not leave the header offscreen")
         coordinator.refreshBoardIfEligible()
         XCTAssertEqual(DisplayRect(nsRect: panel.frame), fitted, "An ordinary refresh must not discard the temporary fit")
 
-        box.displays = [display(height: 1050)]
+        box.displays = [display(height: 1050, id: 3)]
         coordinator.relayoutIfNeeded()
         XCTAssertEqual(DisplayRect(nsRect: panel.frame), DisplayRect(x: -5000, y: -4450, width: 900, height: 500))
 
@@ -576,6 +577,43 @@ final class BoardWindowModeUITests: XCTestCase {
         coordinator.relayoutIfNeeded()
         XCTAssertEqual(DisplayRect(nsRect: panel.frame), dragged, "An explicit move replaces the pre-shrink placement")
         XCTAssertEqual(committedFrames, [dragged])
+    }
+
+    func testSelectingDifferentMonitorWithReusedIDDoesNotRestoreOldFrame() throws {
+        let large = DisplayRect(x: -5000, y: -5000, width: 1280, height: 1440)
+        let small = DisplayRect(x: -5000, y: -5000, width: 1280, height: 920)
+        func display(_ area: DisplayRect, uuid: String) -> DisplayDescriptor {
+            DisplayDescriptor(
+                displayId: 1, name: displayA.name, frame: area, visibleFrame: area, isPrimary: true, uuid: uuid
+            )
+        }
+        let original = display(large, uuid: "original")
+        let resized = display(small, uuid: "original")
+        let replacement = display(large, uuid: "replacement")
+        let saved = DisplayRect(x: -5100, y: -4100, width: 900, height: 500)
+        var settings = windowSettings(target: original, saved: saved)
+        let box = DisplaysBox([original])
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { box.displays },
+            settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            snoozeOptionsProvider: { [] }
+        )
+        defer { coordinator.stop() }
+
+        coordinator.apply([.renderBoard(boardSnapshot())])
+        let panel = try XCTUnwrap(coordinator.boardPanelForTesting)
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved)
+
+        box.displays = [resized]
+        coordinator.relayoutIfNeeded()
+        let fitted = DisplayRect(x: -5000, y: -4580, width: 900, height: 500)
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), fitted)
+
+        box.displays = [replacement]
+        settings.targetDisplayUUID = replacement.uuid
+        coordinator.relayoutIfNeeded()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), fitted, "A different monitor must not restore the old monitor's placement")
     }
 
     func testDisplayResizeWhileBoardIsHiddenFitsAndRestoresSavedFrame() throws {
