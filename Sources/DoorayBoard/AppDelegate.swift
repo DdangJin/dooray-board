@@ -158,6 +158,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             deepLinkResolver: deepLinkResolver,
             workspace: workspace,
             readSyncWatcher: doorayLogWatcher,
+            activationAccountGeneration: { attachmentEnricher.confirmedRoomAccountGeneration(forHost: $0) },
             logger: logger
         )
         let hotKeyManager = GlobalHotKeyManager(

@@ -3443,10 +3443,14 @@ struct DoorayAttachmentEnricherTests {
         return (response, try JSONSerialization.data(withJSONObject: ["result": ["content": wire]]))
     }
 
-    @Test("Room requests wait for the replacement session's profile", arguments: [false, true])
+    @Test("Room requests and activation wait for the replacement session's profile", arguments: [false, true])
     func roomFetchAcrossUnconfirmedSession(changesMember: Bool) async throws {
         try await withTempDirectoryAsync { dir in
             let host = "room-session-\(UUID().uuidString.lowercased()).example.invalid"
+            let configFile = dir.appendingPathComponent("config.json")
+            try #"{"tenantDomains":[{"id":"1","default":true,"domain":"\#(host)"}]}"#
+                .write(to: configFile, atomically: true, encoding: .utf8)
+            let resolver = DoorayDeepLinkResolver(configPath: configFile.path)
             let db = dir.appendingPathComponent("Cookies")
             let replacement = dir.appendingPathComponent("Replacement")
             writeProfileSessionFixture(db, host: host, fixture: "first")
@@ -3473,8 +3477,7 @@ struct DoorayAttachmentEnricherTests {
                 StubURLProtocol.unregister(host: host)
             }
             let enricher = DoorayAttachmentEnricher(
-                cookieDBPath: db.path, deepLinkResolver: StubDeepLinkResolver(apiHost: host), session: session,
-                callbackQueue: nil
+                cookieDBPath: db.path, deepLinkResolver: resolver, session: session, callbackQueue: nil
             )
             func room(expectedGeneration: UInt64? = nil) async -> [DoorayRoomSummary]? {
                 await withCheckedContinuation { done in
@@ -3488,20 +3491,44 @@ struct DoorayAttachmentEnricherTests {
             let oldGeneration = try #require(enricher.confirmedRoomAccountGeneration(forHost: host, memberId: "910"))
             #expect(await room(expectedGeneration: oldGeneration)?.map(\.channelId) == ["101"])
 
-            // Hold delivery of an accepted receipt until the session changes but the
-            // passive account generation still identifies the old socket's member.
             let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let settings = InMemorySettingsStore(initial: SettingsSnapshot(
+                displayMode: .dedicatedBoard, filterMode: .priorityAll, doorayMemberId: "910", useDeepLinkOnCardClick: true
+            ))
             let callbacks = DispatchQueue(label: "test.room-read-callback")
             let resume = DispatchSemaphore(value: 0)
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
-                clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: callbacks,
-                apiHostProvider: { host }, accountGenerationProvider: { enricher.observedAccountGeneration }
+                clock: clock, scheduler: scheduler, settingsStore: settings, callbackQueue: callbacks,
+                apiHostProvider: { resolver.apiHost }, accountGenerationProvider: { enricher.observedAccountGeneration },
+                accountDiscriminatorProvider: { enricher.observedAccountDiscriminator(forHost: $0) }
+            )
+            let engine = BoardEngine(
+                clock: clock, calendar: SystemCalendar(), settingsStore: settings, scheduler: scheduler,
+                deepLinkResolver: resolver, readSyncWatcher: watcher,
+                activationAccountGeneration: { enricher.confirmedRoomAccountGeneration(forHost: $0) }
             )
             let receipts = LockedArray<ReadSyncEvent>()
             watcher.onEvent = { receipts.append($0) }
             watcher.start()
             watcher.syncForTesting()
+            var notification = DoorayNotification(
+                recId: 10, title: "Room", subtitle: "Sender", body: "New alert", sender: "Sender",
+                deliveredDate: clock.now(), isTest: false, channelId: "101"
+            )
+            notification.tenantHost = host
+            notification.roomReadAccountGeneration = oldGeneration
+            notification.channelSeq = 3
+            engine.show(notification)
+            let cardId = try #require(engine.snapshot.cards.first?.id)
+            let url = try #require(resolver.buildChannelURL(channelId: "101", memberId: "910"))
+            let openRoom: [BoardEffect] = [.executeActivation(.openDeepLink(url))]
+            let openMessenger: [BoardEffect] = [.executeActivation(.activateMessenger)]
+            try #require(engine.activateCard(cardId: cardId) == openRoom)
+
+            // Hold delivery of an accepted receipt until the session changes but the
+            // passive account generation still identifies the old socket's member.
             callbacks.async { _ = resume.wait(timeout: .now() + 5) }
             let serverRoom = ServerRoom(
                 title: "Room", updatedAt: clock.now(),
@@ -3517,6 +3544,8 @@ struct DoorayAttachmentEnricherTests {
             #expect(checked.elements == [true])
             try FileManager.default.removeItem(at: db)
             try FileManager.default.moveItem(at: replacement, to: db)
+            #expect(engine.activateCard(cardId: cardId) == openMessenger)
+            #expect(engine.snapshot.cards.first?.id == cardId)
             resume.signal()
             callbacks.sync {}
             #expect(receipts.elements.isEmpty)
@@ -3539,10 +3568,15 @@ struct DoorayAttachmentEnricherTests {
             try #require(await enricher.authorizeThreadSocket()?.memberId == member)
             let newGeneration = try #require(enricher.confirmedRoomAccountGeneration(forHost: host, memberId: member))
             #expect((newGeneration != oldGeneration) == changesMember)
+            watcher.readIncrementalForTesting()
+            #expect(engine.activateCard(cardId: cardId) == (changesMember ? openMessenger : openRoom))
             if changesMember { #expect(await room(expectedGeneration: oldGeneration) == nil) }
             #expect(await room(expectedGeneration: newGeneration)?.map(\.channelId) == ["101"])
             #expect(roomPaths.elements == Array(repeating: "/messenger/v1/api/channel/101", count: 2))
             #expect(profileRequests.value == 2)
+
+            _ = engine.snoozeCard(cardId: cardId, duration: 60)
+            #expect(engine.snapshot.cards.isEmpty)
         }
     }
 

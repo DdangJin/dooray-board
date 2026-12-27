@@ -195,15 +195,22 @@ extension BoardEngine {
         return url
     }
 
+    private func matchesCurrentActivationSession(_ context: ActivationContext) -> Bool {
+        guard let host = context.originHost, let activationAccountGeneration else { return true }
+        guard let generation = context.accountGeneration else { return false }
+        return activationAccountGeneration(host) == generation
+    }
+
     private func completeActivation(context: ActivationContext, optionPressed: Bool) -> [BoardEffect] {
-        // External workspace / deepLinkResolver I/O executes cleanly outside BoardEngine.lock
+        // Recheck the session only for actual activation, outside BoardEngine.lock.
+        // Render-time labels use the passive routing state.
         let isRunning = workspace?.isDoorayMessengerRunning() ?? true
         let activeCh = readSyncWatcher?.activeChannelId
 
         let action: ActivationAction
         if let url = activationURL(
             context: context, optionPressed: optionPressed, isRunning: isRunning, activeChannelId: activeCh
-        ) {
+        ), matchesCurrentActivationSession(context) {
             action = .openDeepLink(url)
             logger?.log("activate", "deepLink", fields: [
                 "hasChannelId": .bool(context.navChannelId != nil),

@@ -77,6 +77,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     let deepLinkResolver: (any DeepLinkResolverPort)?
     let workspace: (any WorkspacePort)?
     let readSyncWatcher: (any ReadSyncWatcherPort)?
+    let activationAccountGeneration: (@Sendable (String) -> UInt64?)?
     let logger: (any LoggerPort)?
     var envelopeAnomalies = AnomalyCounter()
 
@@ -325,6 +326,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         deepLinkResolver: (any DeepLinkResolverPort)? = nil,
         workspace: (any WorkspacePort)? = nil,
         readSyncWatcher: (any ReadSyncWatcherPort)? = nil,
+        activationAccountGeneration: (@Sendable (String) -> UInt64?)? = nil,
         logger: (any LoggerPort)? = nil
     ) {
         self.clock = clock
@@ -334,6 +336,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         self.deepLinkResolver = deepLinkResolver
         self.workspace = workspace
         self.readSyncWatcher = readSyncWatcher
+        self.activationAccountGeneration = activationAccountGeneration
         self.logger = logger
         let settings = settingsStore.load()
         self._snapshot = BoardSnapshot(
