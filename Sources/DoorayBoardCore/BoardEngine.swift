@@ -400,15 +400,15 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     deferKeywordFilteredDeliveryLocked(item, origin: origin, category: "app")
                     continue
                 }
-                if !isVIP && !settings.filterMode.allows(item.priority) {
-                    deferFilteredDeliveryLocked(item, settings: settings, category: "app", requests: &pausedEnrichmentRequests)
-                    continue
-                }
                 if shouldSuppressReadDeliveryLocked(item) {
                     if recordInRecentHistory {
                         recordRecentNotificationLocked(item, batch: notifications)
                     }
                     logDecisionLocked("app", "filtered", item: item, reason: "alreadyRead")
+                    continue
+                }
+                if !isVIP && !settings.filterMode.allows(item.priority) {
+                    deferFilteredDeliveryLocked(item, settings: settings, category: "app", requests: &pausedEnrichmentRequests)
                     continue
                 }
                 if recordInRecentHistory {
@@ -504,15 +504,15 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     deferKeywordFilteredDeliveryLocked(item, origin: origin, category: "board")
                     continue
                 }
-                if !isVIP && !settings.filterMode.allows(item.priority) {
-                    deferFilteredDeliveryLocked(item, settings: settings, category: "board", requests: &enrichmentRequests)
-                    continue
-                }
                 if shouldSuppressReadDeliveryLocked(item) {
                     if recordInRecentHistory {
                         recordRecentNotificationLocked(item, batch: notifications)
                     }
                     logDecisionLocked("board", "filtered", item: item, reason: "alreadyRead")
+                    continue
+                }
+                if !isVIP && !settings.filterMode.allows(item.priority) {
+                    deferFilteredDeliveryLocked(item, settings: settings, category: "board", requests: &enrichmentRequests)
                     continue
                 }
             }
@@ -683,17 +683,17 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                     deferKeywordFilteredDeliveryLocked(item, origin: origin, category: "toast")
                     continue
                 }
-                if !isVIP && !settings.filterMode.allows(item.priority) {
-                    if !_snapshot.isScreenLocked {
-                        deferFilteredDeliveryLocked(item, settings: settings, category: "toast", requests: &enrichmentRequests)
-                    }
-                    continue
-                }
                 if shouldSuppressReadDeliveryLocked(item) {
                     if recordInRecentHistory {
                         recordRecentNotificationLocked(item, batch: notifications)
                     }
                     logDecisionLocked("toast", "filtered", item: item, reason: "alreadyRead")
+                    continue
+                }
+                if !isVIP && !settings.filterMode.allows(item.priority) {
+                    if !_snapshot.isScreenLocked {
+                        deferFilteredDeliveryLocked(item, settings: settings, category: "toast", requests: &enrichmentRequests)
+                    }
                     continue
                 }
             }

@@ -2032,6 +2032,70 @@ struct BoardEngineTests {
         #expect(restored.attachment == (stale ? nil : preview))
     }
 
+    enum FilteredPhotoDisposition: CaseIterable {
+        case board, banner, pausedBoard, pausedBanner, lockedBanner
+    }
+
+    @Test(arguments: FilteredPhotoDisposition.allCases, [false, true])
+    func filteredPhotoHonorsReadCutoffBeforeRequestingAttachment(
+        disposition: FilteredPhotoDisposition, alreadyRead: Bool
+    ) throws {
+        let mode: DisplayMode = disposition == .board || disposition == .pausedBoard ? .dedicatedBoard : .banner
+        let paused = disposition == .pausedBoard || disposition == .pausedBanner
+        let locked = disposition == .lockedBanner
+        let rule = MentionRule(keywords: ["@담당"])
+        let watcher = StubReadSyncWatcher()
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: mode, filterMode: .dmAndMentionOnly,
+                                                       mentionKeywords: rule.keywords, isPaused: paused),
+                            readSyncWatcher: watcher)
+        let engine = h.engine
+        let item = makeNotif(recId: 47, title: "Example", body: "Sender: 사진을 보냈습니다.",
+                             deliveredDate: h.clock.now(), channelId: "123", rule: rule)
+        let cutoff = item.deliveredDate.addingTimeInterval(alreadyRead ? 0 : -1)
+        watcher.alreadyReadHandler = { channel, _, date in channel == item.channelId && date <= cutoff }
+        try #require(item.priority == .group && item.mediaKind != nil)
+        func attachmentRequests(_ effects: [BoardEffect]) -> [BoardEffect] {
+            effects.filter { if case .requestAttachmentEnrichment = $0 { return true }; return false }
+        }
+        func visible() -> [DoorayNotification] {
+            mode == .banner ? engine.bannerNotifications : engine.snapshot.cards.flatMap(\.messages)
+        }
+        let request = BoardEffect.requestAttachmentEnrichment(notification: item, channelId: "123")
+        if locked { engine.setScreenLocked(true) }
+        let requests = attachmentRequests(engine.show(item))
+        #expect(requests == (alreadyRead || locked ? [] : [request]))
+        #expect(visible().isEmpty)
+        #expect(engine.snapshot.pausedArrivalCount == 0)
+        #expect(engine.snapshot.recentNotifications.map(\.id) == (alreadyRead ? [item.id] : []))
+        guard !locked else { return }
+
+        if alreadyRead {
+            #expect(attachmentRequests(engine.show(item)).isEmpty)
+            #expect(visible().isEmpty)
+            let replay = engine.replayNotification(id: item.id)
+            #expect(attachmentRequests(replay) == [request])
+            #expect(visible().map(\.id) == [item.id])
+        } else {
+            let attachment = NotificationAttachment(title: nil, text: "@담당 확인", titleLink: nil, colorHex: nil)
+            let result = engine.applyAttachment(notificationId: item.id, channelId: item.channelId,
+                                                attachment: attachment)
+            #expect(attachmentRequests(result.effects).isEmpty)
+            if paused {
+                #expect(presented(result.effects).isEmpty)
+                #expect(visible().isEmpty)
+                #expect(engine.snapshot.pausedArrivalCount == 1)
+                #expect(engine.snapshot.pausedCatchUpSummary?.contains("중요 1건") == true)
+                engine.openPausedArrivals()
+            } else {
+                #expect(result.applied)
+                #expect(result.effects.contains(.notifyPromotedToMention))
+            }
+            #expect(visible().map(\.id) == [item.id])
+            #expect(visible().first?.priority == .mention)
+            #expect(visible().first?.attachment == attachment)
+        }
+    }
+
     @Test(arguments: [DisplayMode.dedicatedBoard, .banner])
     func correlatedUnreadMentionPromotesPendingPhoto(mode: DisplayMode) throws {
         let rule = MentionRule(keywords: ["@담당"])
