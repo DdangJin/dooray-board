@@ -25,7 +25,7 @@
 
 ### 방법 B: 소스에서 직접 빌드 및 LaunchAgent 등록 (개발자 권장)
 
-- **요구 사항**: macOS 14.0+, Xcode Command Line Tools(`swift`), Dooray Messenger
+- **요구 사항**: macOS 14.0+, Swift 6.0 이상을 제공하는 Xcode 또는 Xcode Command Line Tools (`swift --version`으로 확인), Dooray Messenger
 
 ```bash
 git clone https://github.com/DdangJin/dooray-board.git
@@ -291,6 +291,8 @@ macOS 집중 모드 연동을 켠 경우, 화면 잠금을 풀 때 집중 모드
 | **`⌃⌥⌘Z`** | 보드: 방금 닫은 카드 되돌리기 · 배너: 사라진 최근 알림 배너로 다시 보기 |
 | **`⌃⌥⌘O`** | 최우선 P1(`@멘션`·`1:1 DM`) 또는 상단 미확인 대화방 바로 열기 |
 
+`⌃⌥⌘C`는 보류한 알림과 일시정지 중 대기 목록을 지우지 않습니다.
+
 <details>
 <summary><b>⚙️ 세부 설정 4개 탭 (`⌘,` 열기 · `⌘W` 닫기) & 손쉬운 사용 · 절전 요약</b></summary>
 
@@ -314,8 +316,9 @@ macOS 집중 모드 연동을 켠 경우, 화면 잠금을 풀 때 집중 모드
 
 `--status [--json]`, `--probe-enrich`, `--display`, 원격 제어 중 한 가지 방식만 선택하세요.
 원격 제어 옵션끼리는 함께 쓸 수 있지만 `--simulate-read-all`과 `--simulate-read-channel`은 함께 쓸 수 없습니다.
+같은 명령에서 `--pause`와 `--resume`을 함께 쓰거나 `--hide`와 `--show`를 함께 쓸 수 없습니다.
 `--simulate-read-channel`은 지정한 방의 테스트 알림과 현재 계정에서 받은 알림만 읽음으로 처리합니다. 현재 계정 정보가 없으면 테스트 알림만 처리합니다. 계정과 관계없이 모든 알림을 읽음으로 처리하려면 `--simulate-read-all`을 사용합니다.
-`--dry-run`은 원격 제어 전용입니다. 방식이 충돌하면 아무 작업도 하지 않고 종료 코드 2를 반환합니다.
+`--dry-run`은 원격 제어 전용입니다. 방식이나 옵션이 충돌하면 `--dry-run` 여부와 관계없이 아무 작업도 하지 않고 종료 코드 2를 반환합니다.
 원격 제어의 성공 문구는 요청을 보냈다는 뜻입니다. 실행 중인 앱이 받아 처리했는지는 확인하지 않습니다.
 `--dry-run`에서 대화방 ID가 `all`이나 `none`이면 `channel:"all"` 또는 `channel:"none"`으로 구분합니다.
 `--clear`는 고정 카드를 포함해 현재 보드 카드와 배너를 지웁니다. 보류한 알림과 일시정지 중 대기 목록은 유지합니다. 보류 시간이 지났지만 자리가 없어 표시하지 못한 알림은 표시 가능한 상태라면 비워진 자리에 다시 표시합니다.
