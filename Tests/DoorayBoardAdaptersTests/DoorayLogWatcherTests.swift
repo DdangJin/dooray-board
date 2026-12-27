@@ -72,6 +72,117 @@ struct DoorayLogWatcherTests {
         }
     }
 
+    enum LateRoomReadEvidence {
+        case localLog, rolledBackLog, newerSequence, confirmedSequenceAfterRollback, serverCutoffOnly
+    }
+
+    @Test(arguments: [LateRoomReadEvidence.localLog, .rolledBackLog, .newerSequence,
+                      .confirmedSequenceAfterRollback, .serverCutoffOnly])
+    func lateOrdinaryCorrelationUsesTheOwningRoomsReadEvidence(evidence: LateRoomReadEvidence) throws {
+        try withTempDirectory { dir in
+            let log = dir.appendingPathComponent("log.log")
+            try Data().write(to: log)
+            let host = "fixture.dooray.com"
+            let channel = "201"
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path, clock: clock,
+                scheduler: scheduler, callbackQueue: nil, apiHostProvider: { host },
+                accountScopeProvider: { _ in .init(generation: 1) }
+            )
+            let engine = BoardEngine(
+                clock: clock, calendar: SystemCalendar(),
+                settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(displayMode: .dedicatedBoard, filterMode: .priorityAll)),
+                scheduler: scheduler, readSyncWatcher: watcher
+            )
+            let logReads = LockedArray<String>()
+            watcher.onEvent = { event in
+                guard case .channelRead(let id, let titles, let observedAt, let tenantHost, let generation, _) = event else { return }
+                engine.markChannelRead(channelId: id, knownTitles: titles,
+                                       before: observedAt.addingTimeInterval(AppConstants.readSuppressionWindowSeconds),
+                                       tenantHost: tenantHost, accountGeneration: generation)
+                logReads.append(id)
+            }
+            watcher.seedForTesting()
+
+            func delivery(_ recId: Int64, generation: UInt64 = 1, tenant: String = host) -> DoorayNotification {
+                var item = DoorayNotification(recId: recId, title: "Shared", subtitle: nil, body: "Message \(recId)",
+                                              deliveredDate: clock.now(), isTest: false)
+                item.tenantHost = tenant
+                item.roomReadAccountGeneration = generation
+                return item
+            }
+            func correlate(_ delivery: DoorayNotification, in room: String = channel, generation: UInt64 = 1, seq: Int64 = 5) {
+                var match = DoorayNotification(recId: 0, title: delivery.title, subtitle: nil, body: delivery.body,
+                                               deliveredDate: delivery.deliveredDate.addingTimeInterval(-10), isTest: false,
+                                               channelId: room, channelSeq: seq)
+                match.tenantHost = delivery.tenantHost
+                match.roomReadAccountGeneration = generation
+                _ = engine.correlateReply(match, with: delivery.id)
+            }
+            func visible() -> Set<UUID> { Set(engine.snapshot.cards.flatMap(\.messages).map(\.id)) }
+
+            let target = delivery(1)
+            let otherRoom = delivery(2)
+            let previousAccount = delivery(3, generation: 0)
+            let otherTenant = delivery(4, tenant: "other.example.invalid")
+            let replayed = delivery(5)
+            let original = Set([target.id, otherRoom.id, previousAccount.id, otherTenant.id, replayed.id])
+            engine.showBatch([target, otherRoom, previousAccount, otherTenant, replayed])
+            try #require(visible() == original)
+
+            if evidence == .serverCutoffOnly {
+                // The watcher has cached the cutoff but Core has not received the sequence receipt.
+                watcher.recordServerRooms([
+                    ServerRoom(title: "Shared", updatedAt: clock.now(),
+                               receipt: RoomReadReceipt(channelId: channel, through: 4, unsequencedThrough: clock.now())),
+                ], tenantHost: host, accountGeneration: 1)
+                watcher.syncForTesting()
+                try #require(watcher.isAlreadyRead(channelId: channel, title: target.title, deliveredDate: target.deliveredDate,
+                                                   tenantHost: host, accountGeneration: 1))
+            } else {
+                try append("[info] ViewUrlStore.data :: Set\n[info] TenantDataStore.data :: Set\n\"\" -> \"201\"\n", to: log.path)
+                watcher.readIncrementalForTesting()
+                try #require(watcher.activeChannelId == channel)
+                try append("[info] CountStore.data :: Set\n2 -> 1\n", to: log.path)
+                watcher.readIncrementalForTesting()
+                try #require(logReads.elements == [channel])
+            }
+            if evidence == .newerSequence || evidence == .confirmedSequenceAfterRollback {
+                engine.markRoomsRead([
+                    RoomReadReceipt(channelId: channel, through: evidence == .newerSequence ? 4 : 5, unsequencedThrough: nil),
+                ], tenantHost: host, accountGeneration: 1)
+            }
+            try #require(visible() == original, "Reads cannot guess the room of an unresolved delivery")
+
+            let replayedCard = try #require(engine.snapshot.cards.first { $0.messages.map(\.id) == [replayed.id] })
+            engine.dismissCard(cardId: replayedCard.id)
+            engine.replayNotification(id: replayed.id)
+            try #require(visible() == original)
+            clock.advance(by: 5)
+            let afterCutoff = delivery(6)
+            engine.show(afterCutoff)
+
+            if evidence == .rolledBackLog || evidence == .confirmedSequenceAfterRollback {
+                clock.advance(by: -3_600)
+            }
+            correlate(target)
+            correlate(otherRoom, in: "202")
+            correlate(previousAccount)
+            #expect(engine.snapshot.recentNotifications.first { $0.id == previousAccount.id }?.channelSeq == nil)
+            correlate(previousAccount, generation: 0)
+            correlate(otherTenant)
+            correlate(replayed, seq: 4)
+            correlate(afterCutoff, seq: 7)
+
+            let retireTarget = evidence == .localLog || evidence == .confirmedSequenceAfterRollback
+            let expected = retireTarget ? original.subtracting([target.id]) : original
+            #expect(visible() == expected.union([afterCutoff.id]))
+            #expect(engine.snapshot.recentNotifications.first { $0.id == target.id }?.channelSeq == 5)
+        }
+    }
+
     @Test(arguments: [false, true])
     func preRollbackAllReadDoesNotRetireFreshArrival(confirmed: Bool) throws {
         try withTempDirectory { dir in

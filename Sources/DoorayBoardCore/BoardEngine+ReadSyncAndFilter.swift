@@ -7,17 +7,24 @@ extension BoardEngine {
         readDeliveryRevisionLocked(item) != nil
     }
 
-    func readDeliveryRevisionLocked(_ item: DoorayNotification) -> UInt64? {
+    func readDeliveryRevisionLocked(_ item: DoorayNotification, afterRoomCorrelation: Bool = false) -> UInt64? {
         // A missing host on an unverified OS row is not permission to use the active tenant's read state.
         guard !item.hasUnverifiedTenantOrigin else { return nil }
         if let seq = item.channelSeq {
-            // A cached time cutoff is only evidence for deliveries without a sequence.
             // Sequenced thread reads are handled by the thread watcher and correlation.
             guard !item.isThread, !item.isTest, !item.channelIdInferredFromTitle,
-                  let channelId = item.channelId, seq > 0,
-                  let cursor = roomReadThrough[TenantChannelKey(tenantHost: item.tenantHost, channelId: channelId)],
-                  cursor.accountGeneration == item.roomReadAccountGeneration, seq <= cursor.sequence.through else { return nil }
-            return cursor.sequence.revision
+                  let channelId = item.channelId, seq > 0 else { return nil }
+            if let cursor = roomReadThrough[TenantChannelKey(tenantHost: item.tenantHost, channelId: channelId)],
+               cursor.accountGeneration == item.roomReadAccountGeneration {
+                return seq <= cursor.sequence.through ? cursor.sequence.revision : nil
+            }
+            // Late identity lets us apply a local read that could not match the unresolved receipt.
+            // A server time cutoff is only evidence for deliveries without a sequence.
+            guard afterRoomCorrelation else { return nil }
+            return readSyncWatcher?.isAlreadyReadLocally(
+                channelId: channelId, deliveredDate: item.deliveredDate,
+                tenantHost: item.tenantHost, accountGeneration: item.roomReadAccountGeneration
+            ) == true ? 0 : nil
         }
         return readSyncWatcher?.isAlreadyRead(
             channelId: requiresVerifiedRoomIdentity && item.channelIdInferredFromTitle ? nil : item.channelId,

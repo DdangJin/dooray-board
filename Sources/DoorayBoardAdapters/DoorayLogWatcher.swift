@@ -577,6 +577,21 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     public func isAlreadyRead(
         channelId: String?, title: String, deliveredDate: Date, tenantHost: String? = nil, accountGeneration: UInt64? = nil
     ) -> Bool {
+        isAlreadyRead(channelId: channelId, title: title, deliveredDate: deliveredDate, tenantHost: tenantHost,
+                      accountGeneration: accountGeneration, includeServerCutoff: true)
+    }
+
+    public func isAlreadyReadLocally(
+        channelId: String, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?
+    ) -> Bool {
+        isAlreadyRead(channelId: channelId, title: nil, deliveredDate: deliveredDate, tenantHost: tenantHost,
+                      accountGeneration: accountGeneration, includeServerCutoff: false)
+    }
+
+    private func isAlreadyRead(
+        channelId: String?, title: String?, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?,
+        includeServerCutoff: Bool
+    ) -> Bool {
         let host = currentHost
         mapLock.lock()
         observeReadClockLocked()
@@ -589,9 +604,9 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             || (tenantHost == appliedHost && accountGeneration == appliedAccount.generation)
         let allRead = localReadMatches ? lastAllReadAt : nil
         let resolvedChId = (channelId?.isEmpty == false) ? channelId
-            : ownsTitleMappingCache ? nil : titleMappingLocked(for: title)?.channelId
+            : ownsTitleMappingCache ? nil : title.flatMap { titleMappingLocked(for: $0)?.channelId }
         let channelRead = localReadMatches ? resolvedChId.flatMap { lastReadAtByChannel[$0] } : nil
-        let serverCutoff = tenantHost == appliedHost && accountGeneration == appliedAccount.generation
+        let serverCutoff = includeServerCutoff && tenantHost == appliedHost && accountGeneration == appliedAccount.generation
             ? resolvedChId.flatMap { serverReadCutoffsByChannel[$0] } : nil
         mapLock.unlock()
 

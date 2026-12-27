@@ -350,7 +350,7 @@ extension BoardEngine {
             }
         }
         func readRevision(_ message: DoorayNotification) -> UInt64? {
-            if isRoomCorrelation { return readDeliveryRevisionLocked(message) }
+            if isRoomCorrelation { return readDeliveryRevisionLocked(message, afterRoomCorrelation: true) }
             guard let channel = message.conversationChannelId, let seq = message.channelSeq, seq > 0,
                   let cursor = threadReadThrough[ThreadAccountChannelKey(
                       tenantHost: message.tenantHost, channelId: channel, accountGeneration: message.roomReadAccountGeneration
