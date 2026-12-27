@@ -13,9 +13,9 @@ strip_swift_comments() {
         use warnings;
         my $expectation = shift @ARGV;
 
-        sub block_comments {
+        sub swift_comments {
             my ($source) = @_;
-            return unless index($$source, "/*") >= 0;
+            return if index($$source, "/*") < 0 && index($$source, "//") < 0;
             my @context = ("");
             my @comments;
             while ((pos($$source) // 0) < length($$source)) {
@@ -37,7 +37,7 @@ strip_swift_comments() {
                     last if $depth;
                     push @comments, [$start, pos($$source) - $start];
                 } elsif ($$source =~ m{\G//[^\n]*}gc) {
-                    next;
+                    push @comments, [$-[0], $+[0] - $-[0]];
                 } elsif ($$source =~ /\G(#+)?("""|")/gc) {
                     my $pounds = $1 // "";
                     push @context, [$2 . $pounds, "\\" . $pounds];
@@ -72,40 +72,30 @@ strip_swift_comments() {
             return @comments;
         }
 
-        sub line_cutoff {
-            my ($line) = @_;
-            if ($expectation eq "present") {
-                my $comment = index($line, "//");
-                return $comment if $comment >= 0;
-            } elsif ($line !~ /\\#*\(/ &&
-                     $line =~ m{^((?:[^"/]|/[^"/]|"(?:[^"\\]|\\.)*")*)//}) {
-                return length($1);
-            }
-            return length($line);
-        }
-
         for my $path (@ARGV) {
             open my $file, "<", $path or die "Cannot read Swift source: $!\n";
             my $source = do { local $/; local $! = 0; my $text = <$file>;
                               die "Cannot read Swift source: $!\n" if $!;
                               $text // "" };
             close $file or die "Cannot close Swift source: $!\n";
-            my @comments = block_comments(\$source);
+            my @comments = swift_comments(\$source);
             my $masked = $source;
             for my $comment (@comments) {
                 my ($start, $length) = @$comment;
                 substr($masked, $start, $length) =~ s/[^\r\n]/ /g;
             }
-            while ($masked =~ /([^\n]*)(\n|\z)/g) {
-                my ($line, $newline, $start) = ($1, $2, $-[1]);
-                my $cutoff = line_cutoff($line);
-                if (@comments) {
-                    my $previous = line_cutoff(substr($source, $start, length($line)));
-                    # Masking a block must not let line-comment heuristics
-                    # hide forbidden code or newly credit a required token.
-                    $cutoff = $previous if $expectation eq "absent" ? $previous > $cutoff : $previous < $cutoff;
+            if ($expectation eq "present") {
+                # Comment masking must not newly credit any required token
+                # beyond the first apparent line comment in the original.
+                pos($source) = 0;
+                while ($source =~ /([^\n]*)(\n|\z)/g) {
+                    my ($start, $length, $newline) = ($-[1], $+[1] - $-[1], $2);
+                    my $comment = index($1, "//");
+                    $length = $comment if $comment >= 0;
+                    print substr($masked, $start, $length), $newline;
                 }
-                print substr($line, 0, $cutoff), $newline;
+            } else {
+                print $masked;
             }
         }'
     if [[ -d $target ]]; then

@@ -1324,7 +1324,43 @@ SH
     expect_static_rejection 'Forbidden SQLITE_OPEN_READWRITE'
 
     failed=0
+    cat > "$fixture" <<'SWIFT'
+// Ordinary interpolation example: \(Date())
+let value = 1 // Raw interpolation example: \#(Date())
+let url = "https://example.com" // Multiline interpolation example: \##(Date())
+let interpolated = "\(value)" // Ordinary interpolation example: \(Date())
+let multiline = """
+    \(value // Interpolation example: \(Date())
+    )
+    """ // Interpolation example: \(Date())
+SWIFT
+    if ! /bin/bash "$work/test.sh" > "$work/line-comment.log" 2>&1; then
+        echo 'Line comments that show interpolation must not violate Core purity.' >&2
+        cat "$work/line-comment.log" >&2
+        failed=1
+    fi
+
     printf '%s\n' 'let url = "https://example.com \(Date())"' > "$fixture"
+    expect_static_rejection 'DoorayBoardCore purity invariant violated' || failed=1
+
+    printf '%s\n' 'let url = #"\#("https://example.com") \#(Date())"# // interpolation: \(1)' > "$fixture"
+    expect_static_rejection 'DoorayBoardCore purity invariant violated' || failed=1
+
+    cat > "$fixture" <<'SWIFT'
+let multiline = """
+    // This is string content, not a line comment: \(Date())
+    """
+SWIFT
+    expect_static_rejection 'DoorayBoardCore purity invariant violated' || failed=1
+
+    cat > "$fixture" <<'SWIFT'
+let multiline = #"""
+    \#("https://example.com")
+    \#(
+        /* A real block comment within the interpolation. */ Date()
+    )
+    """#
+SWIFT
     expect_static_rejection 'DoorayBoardCore purity invariant violated' || failed=1
 
     rm "$fixture"
@@ -1388,7 +1424,7 @@ SWIFT
     done
 
     [[ $failed == 0 ]] || exit 1
-    printf 'Static scanner: 26 cases passed.\n'
+    printf 'Static scanner: 30 cases passed.\n'
 )
 
 # Exercise the actual publish verification shell and both onboarding surfaces.
