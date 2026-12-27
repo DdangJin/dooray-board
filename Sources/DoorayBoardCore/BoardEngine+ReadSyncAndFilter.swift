@@ -203,7 +203,10 @@ extension BoardEngine {
 
         var effects: [BoardEffect] = []
         var boardChanged = false
+        var weakenedBoardAdmission = false
         let boardCountBeforeRead = _snapshot.cards.count
+        let checkBoardAdmission = retryRecoveries && _snapshot.displayMode == .dedicatedBoard
+            && _snapshot.snoozedCards.first.map { $0.wakeAt <= clock.now() } == true
         // Read sync must not mutate replay history. Bound suppression to IDs in the recent list.
         if !readRecentIDs.isEmpty {
             readRecentIDs.formIntersection(_snapshot.recentNotifications.lazy.map(\.id))
@@ -236,7 +239,11 @@ extension BoardEngine {
             boardChanged = true
             cancelInFlightSummaryIfNeededLocked(for: beforeCard, to: &effects)
             _snapshot.cards[idx] = updated
-            if updated.retainedMessages.isEmpty { autoExpireGraceByCardId.removeValue(forKey: beforeCard.id) }
+            if updated.retainedMessages.isEmpty {
+                autoExpireGraceByCardId.removeValue(forKey: beforeCard.id)
+            } else if checkBoardAdmission && !weakenedBoardAdmission && !beforeCard.isPinned {
+                weakenedBoardAdmission = BoardCardOrder(beforeCard) < BoardCardOrder(updated)
+            }
         }
         if boardChanged {
             _snapshot.cards.removeAll { $0.retainedMessages.isEmpty }
@@ -324,7 +331,7 @@ extension BoardEngine {
                 let freedBoardSlot = _snapshot.cards.count < boardCountBeforeRead
                 // A pinned wake in banner mode needs space on both surfaces.
                 if removedBannerRows || freedBoardSlot { retryDueBannerSnoozesLocked(to: &effects) }
-                if freedBoardSlot { retryBoardRecoveriesLocked(to: &effects) }
+                if freedBoardSlot || weakenedBoardAdmission { retryBoardRecoveriesLocked(to: &effects) }
             }
         }
         effects.append(.notifyActiveCountChanged(visibleCountLocked))

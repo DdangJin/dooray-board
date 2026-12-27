@@ -227,6 +227,7 @@ If it reports `Incomplete upload (starter)` for a workflow-owned draft:
   - Write the regression case first. Compare the same input before/after, separating CPU cost from main-thread latency and RSS from physical footprint.
   - Exercise repeated use, idle expiry, cancellation and owner release as applicable. Check for retained callbacks, timers and views; a lower peak alone does not establish leak freedom.
 - `BoardEngineTests/deliveryTransitions` crosses delivery order, thread confirmation timing, message kind and display mode with reclassification, snooze, mode changes and read sync. Check the visible item and history after repeated delivery.
+- At capacity, test partial thread reads with due snoozes: changing a survivor's admission rank can restore a waiting card without freeing a slot. Keep pinned cards and entries restored by the same attempt; a surviving mention still blocks lower-priority snoozes in either mode.
 - `./test.sh` stages (4/4):
   1. `1/4` Shell script lint (`/bin/bash -n` across scripts, including the signing race fixture)
   2. `2/4` SwiftPM build with `-warnings-as-errors`

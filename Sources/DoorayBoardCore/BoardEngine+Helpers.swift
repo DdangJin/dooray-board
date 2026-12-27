@@ -1541,7 +1541,7 @@ extension BoardEngine {
         _snapshot.cards = merged
     }
 
-    private struct BoardCardOrder: Comparable {
+    struct BoardCardOrder: Comparable {
         let isPinned: Bool
         let priority: Int
         let isVIP: Bool

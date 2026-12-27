@@ -3101,6 +3101,108 @@ struct BoardEngineTests {
         #expect(h.scheduler.pendingCount == 0)
     }
 
+    enum PartialReadAdmission: CaseIterable {
+        case dropsPriority, dropsLatestDate, retainsMention, pinnedSurvivor
+    }
+
+    @Test(arguments: PartialReadAdmission.allCases)
+    func partialReadRetriesOverdueBoardSnooze(change: PartialReadAdmission) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, mentionKeywords: ["@김개발"]))
+        let engine = h.engine
+        let now = h.clock.now()
+        let deferred = makeNotif(recId: 1, title: "Deferred | Topic", body: "Sender: Earlier note",
+                                 deliveredDate: now.addingTimeInterval(-10), channelId: "1")
+        try #require(deferred.priority == .group)
+        engine.show(deferred)
+        let deferredID = try #require(engine.snapshot.cards.first?.id)
+        engine.snoozeCard(cardId: deferredID, duration: 60)
+        let strongerDeferred = makeNotif(recId: 4, title: "Another deferred | Topic", body: "Sender: Later note",
+                                         deliveredDate: now.addingTimeInterval(-5), channelId: "3")
+        try #require(strongerDeferred.priority == .group)
+        engine.show(strongerDeferred)
+        engine.snoozeCard(cardId: try #require(engine.snapshot.cards.first?.id), duration: 61)
+        let waiting = engine.snapshot.snoozedCards
+        try #require(waiting.flatMap(\.card.messages).map(\.id) == [deferred.id, strongerDeferred.id])
+
+        let pins = try fillPinnedBoard(engine, now: now, count: 29)
+        let thread = ThreadIdentity(channelId: "2", parentRoom: "Room", topic: "Topic")
+        func reply(_ seq: Int64, body: String, date: Date) -> DoorayNotification {
+            var item = makeNotif(recId: seq + 1, title: "Room | Topic", body: body, deliveredDate: date, channelId: thread.channelId)
+            item.thread = thread
+            item.channelSeq = seq
+            return item
+        }
+        let read = reply(1, body: change == .dropsLatestDate ? "Sender: Read this" : "Sender: @김개발 Read this",
+                         date: now)
+        let survivor = reply(2, body: change == .retainsMention ? "Sender: @김개발 Keep this" : "Sender: Keep this",
+                             date: now.addingTimeInterval(-20))
+        try #require(read.priority == (change == .dropsLatestDate ? .group : .mention))
+        try #require(survivor.priority == (change == .retainsMention ? .mention : .group))
+        engine.showBatch([read, survivor])
+        let resident = try #require(engine.snapshot.cards.first { !$0.isPinned })
+        try #require(Set(resident.messages.map(\.id)) == Set([read.id, survivor.id]))
+        if change == .pinnedSurvivor { engine.togglePin(cardId: resident.id) }
+
+        h.scheduler.advance(by: 61)
+        try #require(engine.snapshot.snoozedCards == waiting)
+        try #require(h.scheduler.pendingCount == 0)
+        try #require(engine.snapshot.cards.count == 30)
+
+        let effects = engine.markThreadRead(channelId: thread.channelId, through: 1)
+        let admitted = change == .dropsPriority || change == .dropsLatestDate
+        let expectedActive = admitted ? deferredID : resident.id
+        #expect(Set(engine.snapshot.cards.map(\.id)) == pins.union([expectedActive]))
+        #expect(engine.snapshot.cards.first { $0.id == expectedActive }?.messages.map(\.id)
+                == [admitted ? deferred.id : survivor.id])
+        #expect(engine.snapshot.snoozedCards == (admitted ? Array(waiting.dropFirst()) : waiting))
+        #expect(effects.filter { $0 == .scheduleNextSnoozeWake(at: nil) }.count == (admitted ? 1 : 0))
+        #expect(effects.last == .renderBoard(engine.snapshot))
+        #expect(engine.markThreadRead(channelId: thread.channelId, through: 1).isEmpty)
+        #expect(h.scheduler.pendingCount == 0)
+    }
+
+    @Test(arguments: [true, false])
+    func partialReadRetriesOverdueBannerSnoozeOnlyWhenGroupLosesItsPriority(retainsMention: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, mentionKeywords: ["@김개발"]))
+        let engine = h.engine
+        let now = h.clock.now()
+        let deferred = makeNotif(recId: 1, title: "Deferred | Topic", body: "Sender: Earlier note",
+                                 deliveredDate: now, channelId: "101")
+        try #require(deferred.priority == .group)
+        engine.show(deferred)
+        engine.snoozeCard(cardId: deferred.id, duration: 60)
+        let waiting = try #require(engine.snapshot.snoozedCards.first)
+
+        let thread = ThreadIdentity(channelId: "102", parentRoom: "Room", topic: "Topic")
+        func reply(_ seq: Int64, body: String) -> DoorayNotification {
+            var item = makeNotif(recId: seq + 1, title: "Room | Topic", body: body, deliveredDate: now, channelId: thread.channelId)
+            item.thread = thread
+            item.channelSeq = seq
+            return item
+        }
+        let read = reply(1, body: "Sender: @김개발 Read this")
+        let survivor = reply(2, body: retainsMention ? "Sender: @김개발 Keep this" : "Sender: Keep this")
+        let otherGroups = (3...5).map { index in
+            makeNotif(recId: Int64(index + 1), title: "Person \(index)", body: "Direct message \(index)",
+                      deliveredDate: now, channelId: String(index))
+        }
+        try #require(read.priority == .mention && otherGroups.allSatisfy { $0.priority < deferred.priority })
+        engine.showBatch([read, survivor] + otherGroups)
+        try #require(engine.visibleCount == 4)
+        try #require(engine.bannerNotifications.map(\.id) == ([read, survivor] + otherGroups).map(\.id))
+
+        h.scheduler.advance(by: 60)
+        try #require(engine.snapshot.snoozedCards == [waiting])
+        try #require(h.scheduler.pendingCount == 0)
+
+        let effects = engine.markThreadRead(channelId: thread.channelId, through: 1)
+        #expect(presented(effects) == (retainsMention ? [] : [deferred.id]))
+        #expect(Set(engine.bannerNotifications.map(\.id)) == Set(otherGroups.map(\.id) + [retainsMention ? survivor.id : deferred.id]))
+        #expect(engine.snapshot.snoozedCards == (retainsMention ? [waiting] : []))
+        #expect(engine.markThreadRead(channelId: thread.channelId, through: 1).isEmpty)
+        #expect(h.scheduler.pendingCount == 0)
+    }
+
     @Test(arguments: ["attachment", "confirmed thread", "correlated reply", "partial attachment"])
     func overdueBoardSnoozeRetriesWhenLateFilteringOpensSlot(change: String) throws {
         let title = "Room | Topic"
