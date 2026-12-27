@@ -257,6 +257,35 @@ struct RoomReadSynchronizerTests {
         #expect(late.identified.elements.isEmpty)
     }
 
+    @Test("Deliveries waiting for their windows share one timer, and each is compared when its own window closes")
+    func waitingDeliveriesShareOneTimer() {
+        let h = Harness()
+        h.send(.connected)
+        h.advance(by: 60)
+        let at = h.clock.now()
+        h.fetcher.pages.withLock {
+            $0 = [
+                "301": page(entry(7, room: "301", at: at, text: "첫 번째")),
+                "302": page(entry(3, room: "302", at: at.addingTimeInterval(3), text: "두 번째")),
+            ]
+        }
+        h.send(.message(channelId: "301"))
+        h.resolve(h.delivery(1, "김개발, 이영희", "첫 번째", at: at))
+        h.advance(by: 3)
+        h.send(.message(channelId: "302"))
+        h.resolve(h.delivery(2, "박민수, 최지우", "두 번째", at: at.addingTimeInterval(3)))
+        #expect(h.scheduler.pendingCount == 1)
+        h.advance(by: 2)
+        #expect(h.identified.elements.map(\.channelId) == ["301"])
+        h.advance(by: 3)
+        #expect(h.identified.elements.map(\.channelId) == ["301", "302"])
+        #expect(h.scheduler.pendingCount == 0)
+
+        let burst = h.clock.now()
+        for index in 0..<200 { h.resolve(h.delivery(Int64(100 + index), "김개발, 이영희", "기록 \(index)", at: burst)) }
+        #expect(h.scheduler.pendingCount == 1)
+    }
+
     @Test("Rooms seen near an unknown title are kept until the room list arrives")
     func nearbyRoomsSurviveDelayedDirectory() {
         let h = Harness()

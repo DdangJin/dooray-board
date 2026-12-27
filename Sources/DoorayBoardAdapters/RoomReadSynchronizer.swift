@@ -118,8 +118,9 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private struct Unidentified {
         let delivery: DoorayNotification
         var rooms: Set<String> = []
-        // Rooms that received a message near the delivery. Set only when none can have been missed.
-        var nearbyRooms: Set<String>?
+        // Rooms that received a message near the delivery. Stays empty when one may have been missed.
+        var nearbyRooms: Set<String> = []
+        var isWindowOpen = true
         var attempts = 0
         var isDue = true
     }
@@ -152,6 +153,8 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private var recentMessages: [(room: String, at: Date)] = []
     // Every message received after this is in `recentMessages`.
     private var messagesSince: Date?
+    // One timer for the earliest window to close, so that waiting deliveries stay within `maxUnidentified`.
+    private var windowTimer: (any SchedulerToken)?
 
     public init(
         fetcher: any RoomDirectoryFetching,
@@ -183,27 +186,34 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             var sample = delivery
             sample.attachment = nil
             self.unidentified.append(Unidentified(delivery: sample))
-            self.identifyNext()
-            self.collectNearbyRooms(for: sample)
+            self.collectNearbyRooms()
         }
     }
 
     // Until the window closes, another room can still report the same words, so one match proves nothing.
-    private func collectNearbyRooms(for delivery: DoorayNotification) {
-        guard let index = unidentified.firstIndex(where: { $0.delivery.id == delivery.id }) else { return }
-        let remaining = Self.matchWindow - clock.now().timeIntervalSince(delivery.deliveredDate)
-        guard remaining <= 0 else {
-            scheduler.scheduleOnce(after: remaining) { [weak self] in
-                self?.queue.async { [weak self] in self?.collectNearbyRooms(for: delivery) }
+    private func collectNearbyRooms() {
+        let now = clock.now()
+        var nextClose: TimeInterval?
+        for index in unidentified.indices where unidentified[index].isWindowOpen {
+            let deliveredDate = unidentified[index].delivery.deliveredDate
+            let remaining = Self.matchWindow - now.timeIntervalSince(deliveredDate)
+            guard remaining <= 0 else {
+                nextClose = min(nextClose ?? remaining, remaining)
+                continue
             }
-            return
+            unidentified[index].isWindowOpen = false
+            guard let messagesSince, deliveredDate.timeIntervalSince(messagesSince) > Self.matchWindow else { continue }
+            unidentified[index].nearbyRooms = Set(recentMessages.lazy.filter {
+                abs($0.at.timeIntervalSince(deliveredDate)) <= Self.matchWindow
+            }.map(\.room))
+            if unidentified[index].rooms.isEmpty { unidentified[index].isDue = true }
         }
-        guard let messagesSince, delivery.deliveredDate.timeIntervalSince(messagesSince) > Self.matchWindow else { return }
-        unidentified[index].nearbyRooms = Set(recentMessages.lazy.filter {
-            abs($0.at.timeIntervalSince(delivery.deliveredDate)) <= Self.matchWindow
-        }.map(\.room))
-        guard unidentified[index].rooms.isEmpty else { return }
-        unidentified[index].isDue = true
+        windowTimer?.cancel()
+        windowTimer = nextClose.map {
+            scheduler.scheduleOnce(after: $0) { [weak self] in
+                self?.queue.async { [weak self] in self?.collectNearbyRooms() }
+            }
+        }
         identifyNext()
     }
 
@@ -384,8 +394,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
             let titled = candidates(delivery.title, tenantHost)
             // No room has this title, so any room that received a message at that moment may have sent it.
             // A message recorded before the room list arrived may belong to a room that has a title.
-            let rooms = titled.isEmpty
-                ? (unidentified[index].nearbyRooms ?? []).subtracting(titledRooms) : titled
+            let rooms = titled.isEmpty ? unidentified[index].nearbyRooms.subtracting(titledRooms) : titled
             guard !rooms.isEmpty, rooms.count <= Self.maxCandidates else { continue }
             unidentified[index].rooms = rooms
             unidentified[index].attempts += 1
