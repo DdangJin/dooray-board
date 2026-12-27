@@ -13,6 +13,25 @@ extension RoomMuteTarget {
     }
 }
 
+/// A contextual mute keeps its advertised scope, but a title must still be unambiguous when selected.
+struct RoomMuteAction {
+    let target: RoomMuteTarget
+    private let titleSource: DoorayNotification?
+
+    init?(for item: DoorayNotification, using resolve: (DoorayNotification) -> RoomMuteTarget?) {
+        guard let target = resolve(item) else { return nil }
+        self.target = target
+        if case .title = target { titleSource = item }
+        else { titleSource = nil }
+    }
+
+    func validatedTarget(using resolve: (DoorayNotification) -> RoomMuteTarget?) -> RoomMuteTarget? {
+        // A verified room selection stays scoped even if the competing room is pruned.
+        if let titleSource, resolve(titleSource) != target { return nil }
+        return target
+    }
+}
+
 @MainActor
 public final class BoardCardView: AccessibleCardContainerView {
     private var card: ChannelCard
@@ -42,6 +61,9 @@ public final class BoardCardView: AccessibleCardContainerView {
     private let onDismiss: () -> Void
     var resolveRoomMuteTarget: (DoorayNotification) -> RoomMuteTarget? = { .title($0.title) }
     private var roomMuteTarget: RoomMuteTarget? { card.messages.first.flatMap(resolveRoomMuteTarget) }
+    private var roomMuteAction: RoomMuteAction? {
+        card.messages.first.flatMap { RoomMuteAction(for: $0, using: resolveRoomMuteTarget) }
+    }
 
     private let onMute: (RoomMuteTarget) -> Void
     private let onMuteTemporarily: ((RoomMuteTarget, TimeInterval) -> Void)?
@@ -1910,10 +1932,10 @@ public final class BoardCardView: AccessibleCardContainerView {
                 return true
             }
         )
-        if let target = roomMuteTarget {
+        if let mute = roomMuteAction {
             actions.append(
-                NSAccessibilityCustomAction(name: target.actionTitle(isThread: card.isThread)) { [weak self] in
-                    guard let self else { return false }
+                NSAccessibilityCustomAction(name: mute.target.actionTitle(isThread: card.isThread)) { [weak self] in
+                    guard let self, let target = mute.validatedTarget(using: self.resolveRoomMuteTarget) else { return false }
                     self.onMute(target)
                     return true
                 }
@@ -2204,33 +2226,33 @@ public final class BoardCardView: AccessibleCardContainerView {
             menu.addItem(snoozeRoot)
         }
 
-        let muteTarget = roomMuteTarget
-        if let muteTarget {
+        let mute = roomMuteAction
+        if let mute {
             let muteItem = NSMenuItem(
-                title: muteTarget.actionTitle(isThread: card.isThread),
+                title: mute.target.actionTitle(isThread: card.isThread),
                 action: #selector(contextMuteChannel(_:)),
                 keyEquivalent: ""
             )
             muteItem.target = self
-            muteItem.representedObject = muteTarget
+            muteItem.representedObject = mute
             menu.addItem(muteItem)
         }
 
-        if let muteTarget, onMuteTemporarily != nil {
+        if let mute, onMuteTemporarily != nil {
             let muteRoot = NSMenuItem(
-                title: muteTarget.actionTitle(isThread: card.isThread, temporarily: true),
+                title: mute.target.actionTitle(isThread: card.isThread, temporarily: true),
                 action: nil,
                 keyEquivalent: ""
             )
             let muteSub = NSMenu()
             let mute1h = NSMenuItem(title: "1시간 동안 알림 끄기", action: #selector(contextMute1Hour(_:)), keyEquivalent: "")
             mute1h.target = self
-            mute1h.representedObject = muteTarget
+            mute1h.representedObject = mute
             muteSub.addItem(mute1h)
 
             let mute8h = NSMenuItem(title: "오늘 하루 알림 끄기 (8시간)", action: #selector(contextMuteToday(_:)), keyEquivalent: "")
             mute8h.target = self
-            mute8h.representedObject = muteTarget
+            mute8h.representedObject = mute
             muteSub.addItem(mute8h)
 
             muteRoot.submenu = muteSub
@@ -2287,18 +2309,22 @@ public final class BoardCardView: AccessibleCardContainerView {
         onTogglePin()
     }
 
+    private func validatedRoomMuteTarget(_ sender: NSMenuItem) -> RoomMuteTarget? {
+        (sender.representedObject as? RoomMuteAction)?.validatedTarget(using: resolveRoomMuteTarget)
+    }
+
     @objc private func contextMuteChannel(_ sender: NSMenuItem) {
-        guard let target = sender.representedObject as? RoomMuteTarget else { return }
+        guard let target = validatedRoomMuteTarget(sender) else { return }
         onMute(target)
     }
 
     @objc private func contextMute1Hour(_ sender: NSMenuItem) {
-        guard let target = sender.representedObject as? RoomMuteTarget else { return }
+        guard let target = validatedRoomMuteTarget(sender) else { return }
         onMuteTemporarily?(target, 3600)
     }
 
     @objc private func contextMuteToday(_ sender: NSMenuItem) {
-        guard let target = sender.representedObject as? RoomMuteTarget else { return }
+        guard let target = validatedRoomMuteTarget(sender) else { return }
         onMuteTemporarily?(target, 8 * 3600)
     }
 

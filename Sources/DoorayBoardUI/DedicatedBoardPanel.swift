@@ -1905,11 +1905,11 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 sub.addItem(linkSub)
             }
 
-            if let item = card.messages.first, let target = resolveRoomMuteTarget(item) {
-                let muteSub = NSMenuItem(title: target.actionTitle(isThread: card.isThread),
+            if let item = card.messages.first, let mute = RoomMuteAction(for: item, using: resolveRoomMuteTarget) {
+                let muteSub = NSMenuItem(title: mute.target.actionTitle(isThread: card.isThread),
                                          action: #selector(botTickerMuteChannel(_:)), keyEquivalent: "")
                 muteSub.target = self
-                muteSub.representedObject = target
+                muteSub.representedObject = mute
                 if let img = NSImage(systemSymbolName: "bell.slash.fill", accessibilityDescription: nil) {
                     muteSub.image = img
                 }
@@ -1969,7 +1969,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
 
     @objc private func botTickerMuteChannel(_ sender: NSMenuItem) {
-        guard let target = sender.representedObject as? RoomMuteTarget else { return }
+        guard let mute = sender.representedObject as? RoomMuteAction,
+              let target = mute.validatedTarget(using: resolveRoomMuteTarget) else { return }
         onChannelMute?(target)
     }
 

@@ -294,7 +294,8 @@ extension BoardEngine {
             return isDistinct(parentId, tenantHost: tenantHost)
         }
         func competingDelivery(_ other: DoorayNotification) -> Bool {
-            guard other.id != item.id, let otherId = other.verifiedMuteChannelId else { return false }
+            // A saved action may predate verification of the same delivery.
+            guard let otherId = other.verifiedMuteChannelId else { return false }
             return competingRoom(other.title, otherId, other.tenantHost, other.thread)
         }
         let settings = settingsStore.load()

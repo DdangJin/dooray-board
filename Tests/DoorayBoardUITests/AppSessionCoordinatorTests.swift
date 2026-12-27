@@ -1121,30 +1121,57 @@ final class AppSessionCoordinatorTests: XCTestCase {
 
     func testBannerMuteMenuKeepsSelectedRoomAfterHistoryPruning() throws {
         for duration in [nil, 3600.0, 8 * 3600.0] {
-            try exerciseOpenRoomMuteActionAfterHistoryPruning(.banner, duration: duration)
+            try exerciseOpenRoomMuteAction(.banner, duration: duration)
         }
     }
 
     func testBoardMuteMenuKeepsSelectedRoomAfterHistoryPruning() throws {
         for duration in [nil, 3600.0, 8 * 3600.0] {
-            try exerciseOpenRoomMuteActionAfterHistoryPruning(.board, duration: duration)
+            try exerciseOpenRoomMuteAction(.board, duration: duration)
         }
     }
 
     func testBotTickerMuteMenuKeepsSelectedRoomAfterHistoryPruning() throws {
-        try exerciseOpenRoomMuteActionAfterHistoryPruning(.botTicker)
+        try exerciseOpenRoomMuteAction(.botTicker)
     }
 
     func testBoardVoiceOverMuteActionKeepsSelectedRoomAfterHistoryPruning() throws {
-        try exerciseOpenRoomMuteActionAfterHistoryPruning(.boardVoiceOver)
+        try exerciseOpenRoomMuteAction(.boardVoiceOver)
+    }
+
+    func testBannerMuteMenuRejectsStaleTitleAction() throws {
+        for duration in [nil, 3600.0, 8 * 3600.0] {
+            try exerciseOpenRoomMuteAction(.banner, duration: duration, discoversSibling: true)
+        }
+    }
+
+    func testBoardMuteMenuRejectsStaleTitleAction() throws {
+        for duration in [nil, 3600.0, 8 * 3600.0] {
+            try exerciseOpenRoomMuteAction(.board, duration: duration, discoversSibling: true)
+        }
+    }
+
+    func testBotTickerMuteMenuRejectsStaleTitleAction() throws {
+        try exerciseOpenRoomMuteAction(.botTicker, discoversSibling: true)
+    }
+
+    func testBoardVoiceOverMuteActionRejectsStaleTitleAction() throws {
+        try exerciseOpenRoomMuteAction(.boardVoiceOver, discoversSibling: true)
+    }
+
+    func testMuteMenuRejectsStaleTitleWhenOriginalRoomIsVerifiedAfterOpening() throws {
+        for surface in [RoomMuteSurface.banner, .board] {
+            try exerciseOpenRoomMuteAction(surface, discoversSibling: true, verifiesOriginalAfterOpening: true)
+        }
     }
 
     private enum RoomMuteSurface {
         case banner, board, botTicker, boardVoiceOver
     }
 
-    private func exerciseOpenRoomMuteActionAfterHistoryPruning(
-        _ surface: RoomMuteSurface, duration: TimeInterval? = nil
+    private func exerciseOpenRoomMuteAction(
+        _ surface: RoomMuteSurface, duration: TimeInterval? = nil, discoversSibling: Bool = false,
+        verifiesOriginalAfterOpening: Bool = false
     ) throws {
         let mode: DisplayMode = surface == .banner ? .banner : .dedicatedBoard
         let botTicker = surface == .botTicker
@@ -1154,7 +1181,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         defer { h.overlay.stop() }
         h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
 
-        func note(_ record: Int64, title: String, room: String, bot: Bool = false) -> DoorayNotification {
+        func note(_ record: Int64, title: String, room: String?, bot: Bool = false) -> DoorayNotification {
             DoorayNotification(
                 recId: record, title: title, subtitle: nil, body: "Message \(record)",
                 priority: bot ? .bot : .group,
@@ -1164,29 +1191,32 @@ final class AppSessionCoordinatorTests: XCTestCase {
         }
 
         let title = "Shared Room"
-        let sibling = note(1, title: title, room: "2202", bot: botTicker)
-        for item in [sibling] + (2...6).map({ note($0, title: "Filler \($0)", room: "23\($0)") }) {
-            h.coordinator.handleWatcherEvent(.notifications([item]))
-            let card = try XCTUnwrap(h.engine.snapshot.cards.first { $0.channelId == item.channelId })
-            h.coordinator.applyEffects(h.engine.dismissCard(cardId: card.id))
+        let sibling = note(discoversSibling ? 9 : 1, title: title, room: "2202", bot: botTicker)
+        if !discoversSibling {
+            for item in [sibling] + (2...6).map({ note($0, title: "Filler \($0)", room: "23\($0)") }) {
+                h.coordinator.handleWatcherEvent(.notifications([item]))
+                let card = try XCTUnwrap(h.engine.snapshot.cards.first { $0.channelId == item.channelId })
+                h.coordinator.applyEffects(h.engine.dismissCard(cardId: card.id))
+            }
+            XCTAssertEqual(h.engine.snapshot.dismissedHistory.count, 6)
+            XCTAssertEqual(h.engine.snapshot.dismissedHistory.last?.channelId, sibling.channelId)
         }
-        XCTAssertEqual(h.engine.snapshot.dismissedHistory.count, 6)
-        XCTAssertEqual(h.engine.snapshot.dismissedHistory.last?.channelId, sibling.channelId)
         h.coordinator.selectDisplayMode(mode)
-        let target = note(7, title: title, room: "2201", bot: botTicker)
+        let target = note(7, title: title, room: verifiesOriginalAfterOpening ? nil : "2201", bot: botTicker)
         let witness = note(8, title: "Other", room: "2203")
         h.coordinator.handleWatcherEvent(.notifications([target, witness]))
-        XCTAssertEqual(h.engine.roomMuteTarget(for: target), .conversation("2201"))
+        XCTAssertEqual(h.engine.roomMuteTarget(for: target), discoversSibling ? .title(title) : .conversation("2201"))
+        let subject = discoversSibling ? "이 대화방" : "이 대화방만"
 
         func menuAction(_ menu: NSMenu) throws -> () -> Void {
             let actionMenu: NSMenu
             let actionTitle: String
             if let duration {
-                actionMenu = try XCTUnwrap(menu.items.first { $0.title == "이 대화방만 일시 알림 끄기" }?.submenu)
+                actionMenu = try XCTUnwrap(menu.items.first { $0.title == "\(subject) 일시 알림 끄기" }?.submenu)
                 actionTitle = duration == 3600 ? "1시간 동안 알림 끄기" : "오늘 하루 알림 끄기 (8시간)"
             } else {
                 actionMenu = menu
-                actionTitle = "이 대화방만 숨기기"
+                actionTitle = "\(subject) 숨기기"
             }
             let index = try XCTUnwrap(actionMenu.items.firstIndex { $0.title == actionTitle })
             return { actionMenu.performActionForItem(at: index) }
@@ -1209,12 +1239,49 @@ final class AppSessionCoordinatorTests: XCTestCase {
             } else {
                 let card = try XCTUnwrap(panel.cardViewsForTesting[index])
                 if surface == .boardVoiceOver {
-                    let action = try XCTUnwrap(card.accessibilityCustomActions()?.first { $0.name == "이 대화방만 숨기기" })
-                    activate = { XCTAssertTrue(action.handler?() == true) }
+                    let action = try XCTUnwrap(card.accessibilityCustomActions()?.first { $0.name == "\(subject) 숨기기" })
+                    activate = { XCTAssertEqual(action.handler?(), !discoversSibling) }
                 } else {
                     activate = try menuAction(card.contextMenuForTesting())
                 }
             }
+        }
+
+        let context = "\(surface), duration=\(String(describing: duration))"
+        func visible() -> [Int64] {
+            let items = mode == .banner
+                ? h.overlay.activeBannerPanelsForTesting.flatMap(\.groupedNotifications)
+                : h.engine.snapshot.cards.flatMap(\.messages)
+            return items.map(\.recId).sorted()
+        }
+
+        if discoversSibling {
+            if verifiesOriginalAfterOpening {
+                var verified = note(0, title: title, room: "2201")
+                verified.channelSeq = 101
+                h.coordinator.applyEffects(h.engine.correlateReply(verified, with: target.id))
+            }
+            h.coordinator.handleWatcherEvent(.notifications([sibling]))
+            let current = try XCTUnwrap(h.engine.snapshot.recentNotifications.first { $0.id == target.id })
+            XCTAssertEqual(current.channelId, "2201")
+            XCTAssertEqual(h.engine.roomMuteTarget(for: current), .conversation("2201"))
+            XCTAssertEqual(visible(), [7, 8, 9], context)
+            activate()
+
+            let settings = h.settings.load()
+            XCTAssertEqual(visible(), [7, 8, 9], context)
+            XCTAssertTrue(settings.hiddenChannelTitles.isEmpty, context)
+            XCTAssertTrue(settings.hiddenChannelIds.isEmpty, context)
+            XCTAssertTrue(settings.mutedUntilByTitle.isEmpty, context)
+            XCTAssertTrue(settings.mutedUntilByChannelId.isEmpty, context)
+            XCTAssertFalse(h.overlay.boardPanelForTesting?.isUndoToastVisibleForTesting == true, context)
+
+            if surface == .board && duration == nil {
+                h.coordinator.buildSettingsWindowCallbacks().onMuteRoom(title)
+                XCTAssertEqual(h.settings.load().hiddenChannelTitles, [title])
+                XCTAssertEqual(visible(), [8], "Settings explicitly applies a rule to the name")
+            }
+            return
         }
 
         h.coordinator.handleMemoryPressure(critical: true)
@@ -1222,8 +1289,6 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertFalse(h.engine.snapshot.recentNotifications.contains { $0.id == sibling.id })
         XCTAssertEqual(h.engine.roomMuteTarget(for: target), .title(title), "A fresh menu would use the current evidence")
         activate()
-
-        let context = "\(surface), duration=\(String(describing: duration))"
         let settings = h.settings.load()
         if let duration {
             XCTAssertEqual(settings.mutedUntilByChannelId, ["2201": h.clock.now().addingTimeInterval(duration)], context)
@@ -1236,10 +1301,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
             note(9, title: title, room: "2201", bot: botTicker),
             note(10, title: title, room: "2202", bot: botTicker)
         ]))
-        let visible = mode == .banner
-            ? h.overlay.activeBannerPanelsForTesting.flatMap(\.groupedNotifications)
-            : h.engine.snapshot.cards.flatMap(\.messages)
-        XCTAssertEqual(visible.map(\.recId).sorted(), [8, 10], context)
+        XCTAssertEqual(visible(), [8, 10], context)
     }
 
     func testScopedRoomMutesShowRoomLabelsAndUnmuteOnlyTheSelectedScope() throws {
