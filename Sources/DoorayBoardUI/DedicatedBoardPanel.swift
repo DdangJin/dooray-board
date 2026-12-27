@@ -1506,8 +1506,8 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         standbyView = nil
         updateBackdropForCurrentState()
 
-        let mainCards = snapshot.cards.filter { $0.isPinned || $0.highestPriority != .bot }
-        let botCards = snapshot.cards.filter { !$0.isPinned && $0.highestPriority == .bot }
+        let mainCards = snapshot.cards.filter { !Self.belongsInBotTicker($0) }
+        let botCards = snapshot.cards.filter(Self.belongsInBotTicker)
 
         let displayCards: [ChannelCard]
         let upperCanvasY: CGFloat
@@ -1854,6 +1854,46 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
 
     // MARK: - Bot Ticker Menu
 
+    private struct BotTickerLink: Equatable {
+        let cardId: UUID
+        let messageId: UUID
+        let url: URL
+
+        init?(card: ChannelCard) {
+            for message in card.messages {
+                if let url = message.attachment?.validLinkURL {
+                    self.cardId = card.id
+                    self.messageId = message.id
+                    self.url = url
+                    return
+                }
+            }
+            return nil
+        }
+    }
+
+    private struct BotTickerMuteSelection {
+        let cardId: UUID
+        let action: RoomMuteAction
+    }
+
+    private nonisolated static func belongsInBotTicker(_ card: ChannelCard) -> Bool {
+        !card.isPinned && card.highestPriority == .bot
+    }
+
+    private func activeBotTickerCard(id: UUID) -> ChannelCard? {
+        // The menu can outlive a render, including when the whole ticker disappears.
+        guard let card = snapshot.cards.first(where: { $0.id == id }), Self.belongsInBotTicker(card),
+              snapshot.cards.contains(where: { !Self.belongsInBotTicker($0) }) else { return nil }
+        return card
+    }
+
+    private func activeBotTickerRowID(_ sender: NSMenuItem) -> UUID? {
+        guard let value = sender.representedObject as? String, let id = UUID(uuidString: value),
+              activeBotTickerCard(id: id) != nil else { return nil }
+        return id
+    }
+
     public func buildBotTickerMenu(for botCards: [ChannelCard]) -> NSMenu {
         let menu = NSMenu()
         for card in botCards {
@@ -1895,10 +1935,10 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
             }
             sub.addItem(pinSub)
 
-            if let url = card.messages.compactMap({ $0.attachment?.validLinkURL }).first {
+            if let link = BotTickerLink(card: card) {
                 let linkSub = NSMenuItem(title: "첨부 링크 열기", action: #selector(botTickerOpenAttachmentLink(_:)), keyEquivalent: "")
                 linkSub.target = self
-                linkSub.representedObject = ["id": card.id.uuidString, "url": url] as [String: Any]
+                linkSub.representedObject = link
                 if let img = NSImage(systemSymbolName: "link", accessibilityDescription: nil) {
                     linkSub.image = img
                 }
@@ -1909,7 +1949,7 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
                 let muteSub = NSMenuItem(title: mute.target.actionTitle(isThread: card.isThread),
                                          action: #selector(botTickerMuteChannel(_:)), keyEquivalent: "")
                 muteSub.target = self
-                muteSub.representedObject = mute
+                muteSub.representedObject = BotTickerMuteSelection(cardId: card.id, action: mute)
                 if let img = NSImage(systemSymbolName: "bell.slash.fill", accessibilityDescription: nil) {
                     muteSub.image = img
                 }
@@ -1950,32 +1990,32 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
     }
 
     @objc private func botTickerOpenCard(_ sender: NSMenuItem) {
-        guard let str = sender.representedObject as? String, let id = UUID(uuidString: str) else { return }
+        guard let id = activeBotTickerRowID(sender) else { return }
         let optionPressed = NSApp.currentEvent?.modifierFlags.contains(.option) == true
         onCardActivate?(id, optionPressed)
     }
 
     @objc private func botTickerPinCard(_ sender: NSMenuItem) {
-        guard let str = sender.representedObject as? String, let id = UUID(uuidString: str) else { return }
+        guard let id = activeBotTickerRowID(sender) else { return }
         onCardTogglePin?(id)
     }
 
     @objc private func botTickerOpenAttachmentLink(_ sender: NSMenuItem) {
-        guard let info = sender.representedObject as? [String: Any],
-              let str = info["id"] as? String,
-              let id = UUID(uuidString: str),
-              let url = info["url"] as? URL else { return }
-        onCardOpenLink?(id, url)
+        guard let link = sender.representedObject as? BotTickerLink,
+              let card = activeBotTickerCard(id: link.cardId),
+              BotTickerLink(card: card) == link else { return }
+        onCardOpenLink?(link.cardId, link.url)
     }
 
     @objc private func botTickerMuteChannel(_ sender: NSMenuItem) {
-        guard let mute = sender.representedObject as? RoomMuteAction,
-              let target = mute.validatedTarget(using: resolveRoomMuteTarget) else { return }
+        guard let selection = sender.representedObject as? BotTickerMuteSelection,
+              activeBotTickerCard(id: selection.cardId) != nil,
+              let target = selection.action.validatedTarget(using: resolveRoomMuteTarget) else { return }
         onChannelMute?(target)
     }
 
     @objc private func botTickerDismissCard(_ sender: NSMenuItem) {
-        guard let str = sender.representedObject as? String, let id = UUID(uuidString: str) else { return }
+        guard let id = activeBotTickerRowID(sender) else { return }
         showUndoToast(message: "봇 알림을 확인 처리했습니다", customAction: { [weak self] in
             self?.onRestoreDismissedCard?(id)
         })

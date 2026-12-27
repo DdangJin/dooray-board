@@ -1073,6 +1073,118 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertFalse(h.coordinator.recentNotificationMenuItems().contains { $0.id == message.id })
     }
 
+    func testTrackedBotTickerActionsRejectReplacedLinksAndRemovedRows() throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        h.settings.update { $0.useDeepLinkOnCardClick = true }
+        h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+        let oldURL = try XCTUnwrap(URL(string: "https://example.invalid/old"))
+        let newURL = try XCTUnwrap(URL(string: "https://example.invalid/new"))
+        let human = DoorayNotification(
+            recId: 1, title: "Example Room", subtitle: nil, body: "Example message",
+            priority: .group, deliveredDate: h.clock.now(), isTest: false, channelId: "101"
+        )
+        let bot = DoorayNotification(
+            recId: 2, title: "Example Alerts", subtitle: nil, body: "Status changed",
+            sender: "Example Bot", priority: .bot, deliveredDate: h.clock.now(), isTest: false, channelId: "102",
+            attachment: NotificationAttachment(title: "Report", text: nil, titleLink: oldURL.absoluteString, colorHex: nil)
+        )
+        h.coordinator.handleWatcherEvent(.notifications([human, bot]))
+        let panel = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        let ticker = try XCTUnwrap(panel.botTickerViewForTesting)
+
+        @MainActor func rowActions(in menu: NSMenu) throws -> NSMenu {
+            let manage = try XCTUnwrap(menu.items.first { $0.title.hasPrefix("개별 관리") }?.submenu)
+            return try XCTUnwrap(manage.items.first?.submenu)
+        }
+
+        @MainActor func send(_ item: NSMenuItem) throws {
+            XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(item.action), to: item.target, from: item))
+        }
+
+        @MainActor func exercise(_ menu: NSMenu) throws {
+            let openRoom = try XCTUnwrap(menu.items.first)
+            let row = try rowActions(in: menu)
+            let link = try XCTUnwrap(row.item(withTitle: "첨부 링크 열기"))
+            let copiedLink = try XCTUnwrap(link.copy() as? NSMenuItem)
+            let dismiss = try XCTUnwrap(row.item(withTitle: "이 알림 닫기"))
+
+            try send(openRoom)
+            XCTAssertEqual(h.workspace.openedURLs.map(\.path), ["/messenger/channel/102"])
+            try send(link)
+            try send(copiedLink)
+            XCTAssertEqual(h.workspace.openedURLs.suffix(2), [oldURL, oldURL])
+            XCTAssertEqual(h.workspace.openedURLs.count, 3)
+
+            let replacement = h.engine.applyAttachment(
+                notificationId: bot.id, channelId: bot.channelId,
+                attachment: NotificationAttachment(title: "Report", text: nil, titleLink: newURL.absoluteString, colorHex: nil)
+            )
+            XCTAssertTrue(replacement.applied)
+            h.coordinator.applyEffects(replacement.effects)
+            let liveCard = try XCTUnwrap(h.engine.snapshot.cards.first { $0.channelId == bot.channelId })
+            let freshRow = try rowActions(in: panel.botTickerMenuForTesting(for: [liveCard]))
+            let freshLink = try XCTUnwrap(freshRow.item(withTitle: "첨부 링크 열기"))
+
+            try send(link)
+            try send(copiedLink)
+            XCTAssertEqual(h.workspace.openedURLs.count, 3, "A retained or copied item must not open the replaced URL")
+            let beforeFresh = h.workspace.openedURLs.count
+            try send(freshLink)
+            XCTAssertEqual(h.workspace.openedURLs.count, beforeFresh + 1)
+            XCTAssertEqual(h.workspace.openedURLs.last, newURL)
+
+            h.readSyncWatcher.onEvent?(.channelRead(channelId: "102", knownTitles: [], observedAt: h.clock.now()))
+            XCTAssertEqual(h.engine.snapshot.cards.map(\.channelId), ["101"])
+            let beforeRemoved = h.workspace.openedURLs.count
+            try send(freshLink)
+            try send(openRoom)
+            try send(dismiss)
+            XCTAssertEqual(h.workspace.openedURLs.count, beforeRemoved, "No link or room opens for a removed row")
+            XCTAssertEqual(h.workspace.activateCount, 0)
+            XCTAssertFalse(panel.isUndoToastVisibleForTesting, "The removed row was not dismissed again")
+        }
+
+        @MainActor final class Tracking {
+            var ran = false
+            var menu: NSMenu?
+            var timer: Timer?
+            let exercise: @MainActor (NSMenu) throws -> Void
+
+            init(exercise: @escaping @MainActor (NSMenu) throws -> Void) {
+                self.exercise = exercise
+            }
+        }
+        let tracking = Tracking(exercise: exercise)
+        let observer = NotificationCenter.default.addObserver(
+            forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main
+        ) { note in
+            nonisolated(unsafe) let tracked = note.object as? NSMenu
+            MainActor.assumeIsolated {
+                guard let menu = tracked, tracking.timer == nil else { return }
+                tracking.menu = menu
+                let timer = Timer(timeInterval: 0, repeats: false) { _ in
+                    MainActor.assumeIsolated {
+                        guard let menu = tracking.menu else { return }
+                        defer { menu.cancelTrackingWithoutAnimation() }
+                        XCTAssertEqual(RunLoop.current.currentMode, .eventTracking)
+                        tracking.ran = true
+                        do { try tracking.exercise(menu) } catch { XCTFail("Ticker action fixture failed: \(error)") }
+                    }
+                }
+                tracking.timer = timer
+                RunLoop.main.add(timer, forMode: .common)
+            }
+        }
+        defer {
+            tracking.timer?.invalidate()
+            NotificationCenter.default.removeObserver(observer)
+        }
+        XCTAssertTrue(ticker.accessibilityPerformPress())
+        XCTAssertTrue(tracking.ran)
+    }
+
     func testPrivacyCommandClosesTrackedBoardContentMenus() throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
         for surface in ["board snoozed", "bot ticker", "quick control snoozed"] {
