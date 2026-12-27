@@ -786,6 +786,80 @@ struct RoomReadSynchronizerTests {
         }
     }
 
+    @Test("Only a complete directory retires server-only titles, including after a restart", arguments: [false, true])
+    func completeDirectoryRetiresServerOnlyTitles(restart: Bool) throws {
+        try withTempDirectory { dir in
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let (suiteName, defaults) = makeIsolatedUserDefaults()
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            var settings = UserDefaultsSettingsStore(defaults: defaults)
+            let log = dir.appendingPathComponent("log.log")
+            func makeWatcher() -> DoorayLogWatcher {
+                DoorayLogWatcher(
+                    logDirPath: dir.path, logFilePath: log.path,
+                    clock: clock, scheduler: scheduler, settingsStore: settings, callbackQueue: nil,
+                    apiHostProvider: { Self.host }
+                )
+            }
+            var watcher = makeWatcher()
+            watcher.seedForTesting()
+            let readAt = clock.now()
+            func room(_ id: String, _ title: String) -> ServerRoom {
+                ServerRoom(title: title, updatedAt: clock.now(),
+                           receipt: RoomReadReceipt(channelId: id, through: 5, unsequencedThrough: readAt))
+            }
+            func publish(_ rooms: [ServerRoom], complete: Bool = false) {
+                watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0, isCompleteList: complete)
+                watcher.syncForTesting()
+            }
+            let unchanged = room("103", "Unchanged")
+            publish([
+                room("101", "Old"), room("102", "Departed"), unchanged,
+                room("104", "Both sources"), room("106", "Reused"),
+            ], complete: true)
+            try Data("""
+            [info] 노티 :: {"channelId":"104","title":"Both sources"}
+            [info] 노티 :: {"channelId":"105","title":"Log only"}
+
+            """.utf8).write(to: log)
+            watcher.readIncrementalForTesting()
+            scheduler.advance(by: 1, drain: watcher.syncForTesting)
+
+            if restart {
+                settings = UserDefaultsSettingsStore(defaults: defaults)
+                watcher = makeWatcher()
+                watcher.seedForTesting()
+            }
+
+            publish([room("101", "New")])
+            #expect(watcher.lookupChannelId(forTitle: "Old") == "101")
+            #expect(watcher.lookupChannelId(forTitle: "Departed") == "102")
+            #expect(watcher.lookupChannelId(forTitle: "Unchanged") == "103")
+            if !restart {
+                #expect(watcher.isAlreadyRead(channelId: nil, title: "Departed", deliveredDate: readAt, tenantHost: Self.host))
+            }
+
+            publish([room("101", "New"), unchanged, room("206", "Reused")], complete: true)
+            #expect(watcher.lookupChannelId(forTitle: "Old") == nil)
+            #expect(watcher.candidateChannelIds(forTitle: "Old", tenantHost: Self.host).isEmpty)
+            #expect(watcher.lookupChannelId(forTitle: "Departed") == nil)
+            #expect(!watcher.isAlreadyRead(channelId: nil, title: "Departed", deliveredDate: readAt, tenantHost: Self.host))
+            #expect(watcher.lookupChannelId(forTitle: "New") == "101")
+            #expect(watcher.lookupChannelId(forTitle: "Unchanged") == "103")
+            #expect(watcher.lookupChannelId(forTitle: "Reused") == "206")
+            #expect(watcher.lookupChannelId(forTitle: "Both sources") == "104")
+            #expect(watcher.lookupChannelId(forTitle: "Log only") == "105")
+
+            scheduler.advance(by: 1, drain: watcher.syncForTesting)
+            #expect(settings.load().cachedTitleToChannelId["Old"] == nil)
+            #expect(settings.load().cachedTitleToChannelId["Departed"] == nil)
+
+            publish([room("202", "Old")], complete: true)
+            #expect(watcher.lookupChannelId(forTitle: "Old") == "202")
+        }
+    }
+
     @Test("A queued room result cannot adopt a different confirmed account on the same host")
     func queuedRoomResultKeepsItsAccount() throws {
         try withTempDirectory { dir in

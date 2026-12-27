@@ -4,6 +4,7 @@ import Foundation
 /// Preserves 100% round-trip compatibility with the legacy 28 UserDefaults keys (ADR-0005).
 public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStorePort {
     private static let titleMappingScopeKey = "cachedTitleMappingScope"
+    private static let serverOnlyTitlesKey = "cachedServerOnlyTitles"
     private let defaults: UserDefaults
     private let lock = NSRecursiveLock()
     private var cachedSnapshot: SettingsSnapshot?
@@ -237,6 +238,7 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
             cliDisplayOverride: cliDisplayOverride,
             isMacOSFocusActive: isMacOSFocusActive
         )
+        snapshot.cachedServerOnlyTitles = Set(defaults.stringArray(forKey: Self.serverOnlyTitlesKey) ?? [])
         if let encoded = defaults.dictionary(forKey: Self.titleMappingScopeKey),
            let discriminator = encoded["discriminator"] as? String {
             snapshot.cachedTitleMappingScope = TitleMappingScope(
@@ -287,6 +289,9 @@ public final class UserDefaultsSettingsStore: @unchecked Sendable, SettingsStore
         }
         if previous == nil || previous?.cachedAmbiguousTitles != snapshot.cachedAmbiguousTitles {
             defaults.set(snapshot.cachedAmbiguousTitles.sorted(), forKey: SettingsKey.cachedAmbiguousTitles.rawValue)
+        }
+        if previous == nil || previous?.cachedServerOnlyTitles != snapshot.cachedServerOnlyTitles {
+            defaults.set(snapshot.cachedServerOnlyTitles.sorted(), forKey: Self.serverOnlyTitlesKey)
         }
         if previous == nil || previous?.cachedTitleMappingScope != snapshot.cachedTitleMappingScope {
             if let scope = snapshot.cachedTitleMappingScope {

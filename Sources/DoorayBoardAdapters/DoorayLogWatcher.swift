@@ -154,6 +154,8 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private var channelIdToTitles: [String: Set<String>] = [:]
     private var titleLastSeenAt: [String: Date] = [:]
     private var serverRoomTitles: Set<String> = []
+    // Unique mappings with no independent log or legacy cache evidence.
+    private var serverOnlyTitles: Set<String> = []
     // The rooms behind each ambiguous title. Saved titles name none until their rooms are seen again.
     private var sharedTitleRooms: [String: Set<String>] = [:]
     private var lastReadAtByChannel: [String: Date] = [:]
@@ -510,18 +512,36 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                 self.logger?.log("dooray-log", "serverRoomsIgnored", level: .warning, fields: ["count": .number(rooms.count)])
                 return
             }
-            for room in rooms {
-                guard let title = room.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { continue }
-                self.recordMapping(title: title, channelId: room.receipt.channelId, persist: true, seenAt: room.updatedAt)
-                self.mapLock.withLock { _ = self.serverRoomTitles.insert(title) }
+            let titled = rooms.compactMap { room -> (title: String, room: ServerRoom)? in
+                guard let title = room.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { return nil }
+                return (title, room)
             }
             self.mapLock.withLock {
                 if isCompleteList {
-                    // A room missing from the complete list was left or renamed, and its log can no longer be read.
+                    // Remove obsolete server-only pairs before a different room can reuse their title.
+                    let retained = Set(titled.lazy.filter { title, room in
+                        self.serverOnlyTitles.contains(title)
+                            && self.titleMappings[title]?.channelId == room.receipt.channelId
+                    }.map(\.title))
+                    let obsolete = self.serverOnlyTitles.subtracting(retained)
+                    if !obsolete.isEmpty {
+                        self.serverOnlyTitles = retained
+                        for title in obsolete { self.removeTitleMappingLocked(title) }
+                        self.hasPendingMappingPersist = true
+                    }
+                    self.serverRoomTitles.removeAll(keepingCapacity: true)
+                }
+                for (title, room) in titled {
+                    self.recordMappingLocked(
+                        title: title, channelId: room.receipt.channelId, persist: true,
+                        seenAt: room.updatedAt, serverConfirmed: true
+                    )
+                    self.serverRoomTitles.insert(title)
+                }
+                if isCompleteList {
+                    // A departed or renamed room must stop being a candidate for a shared title.
                     var listed: [String: Set<String>] = [:]
-                    for room in rooms {
-                        guard let title = room.title?.trimmingCharacters(in: .whitespacesAndNewlines),
-                              self.titleMappings[title] == .ambiguous else { continue }
+                    for (title, room) in titled where self.titleMappings[title] == .ambiguous {
                         listed[title, default: []].insert(room.receipt.channelId)
                     }
                     self.sharedTitleRooms = listed
@@ -612,41 +632,47 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             return lhs < rhs
         }
         let excess = evictable.count - limit
-        for key in sortedOldestFirst.prefix(excess) {
-            if let chId = titleMappings.removeValue(forKey: key)?.channelId {
-                channelIdToTitles[chId]?.remove(key)
-                if channelIdToTitles[chId]?.isEmpty == true {
-                    channelIdToTitles.removeValue(forKey: chId)
-                }
-            }
-            sharedTitleRooms.removeValue(forKey: key)
-            titleLastSeenAt.removeValue(forKey: key)
-            unindexTitleKeyLocked(key)
+        for title in sortedOldestFirst.prefix(excess) { removeTitleMappingLocked(title) }
+    }
+
+    private func removeTitleMappingLocked(_ title: String) {
+        if let id = titleMappings.removeValue(forKey: title)?.channelId {
+            removeReverseTitleMappingLocked(title, channelId: id)
+        }
+        sharedTitleRooms.removeValue(forKey: title)
+        titleLastSeenAt.removeValue(forKey: title)
+        unindexTitleKeyLocked(title)
+    }
+
+    private func removeReverseTitleMappingLocked(_ title: String, channelId: String) {
+        channelIdToTitles[channelId]?.remove(title)
+        if channelIdToTitles[channelId]?.isEmpty == true {
+            channelIdToTitles.removeValue(forKey: channelId)
         }
     }
 
-    private func recordMapping(title: String, channelId: String, persist: Bool, seenAt: Date? = nil) {
-        let now = seenAt ?? clock.now()
-        mapLock.lock()
-        defer { mapLock.unlock() }
+    private func recordMappingLocked(
+        title: String, channelId: String, persist: Bool, seenAt: Date, serverConfirmed: Bool
+    ) {
         let previous = titleMappings[title]
-        let incoming = TitleMapping.unique(channelId)
+        let wasServerOnly = serverOnlyTitles.contains(title)
         if previous == nil {
-            titleMappings[title] = incoming
+            titleMappings[title] = .unique(channelId)
             channelIdToTitles[channelId, default: []].insert(title)
             indexTitleKeyLocked(title)
+            if serverConfirmed { serverOnlyTitles.insert(title) }
         } else if let oldId = previous?.channelId, oldId != channelId {
             titleMappings[title] = .ambiguous
             sharedTitleRooms[title] = [oldId, channelId]
-            channelIdToTitles[oldId]?.remove(title)
-            if channelIdToTitles[oldId]?.isEmpty == true {
-                channelIdToTitles.removeValue(forKey: oldId)
-            }
+            removeReverseTitleMappingLocked(title, channelId: oldId)
+            serverOnlyTitles.remove(title)
         } else if previous == .ambiguous {
             sharedTitleRooms[title, default: []].insert(channelId)
+        } else if !serverConfirmed {
+            serverOnlyTitles.remove(title)
         }
-        titleLastSeenAt[title] = max(titleLastSeenAt[title] ?? now, now)
-        if persist && titleMappings[title] != previous {
+        titleLastSeenAt[title] = max(titleLastSeenAt[title] ?? seenAt, seenAt)
+        if persist && (titleMappings[title] != previous || wasServerOnly != serverOnlyTitles.contains(title)) {
             hasPendingMappingPersist = true
         }
     }
@@ -669,7 +695,9 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
     }
 
-    private func mappingSnapshotLocked() -> (unique: [String: String], ambiguous: Set<String>) {
+    private typealias MappingSnapshot = (unique: [String: String], ambiguous: Set<String>, serverOnly: Set<String>)
+
+    private func mappingSnapshotLocked() -> MappingSnapshot {
         var unique: [String: String] = [:]
         var ambiguous: Set<String> = []
         for (title, mapping) in titleMappings {
@@ -678,14 +706,15 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             case .ambiguous: ambiguous.insert(title)
             }
         }
-        return (unique, ambiguous)
+        return (unique, ambiguous, serverOnlyTitles)
     }
 
-    private func persistMappings(_ snapshot: (unique: [String: String], ambiguous: Set<String>)) {
+    private func persistMappings(_ snapshot: MappingSnapshot) {
         guard mapLock.withLock({ hasCurrentTenantLocked }) else { return }
         settingsStore?.update {
             $0.cachedTitleToChannelId = snapshot.unique
             $0.cachedAmbiguousTitles = snapshot.ambiguous
+            $0.cachedServerOnlyTitles = snapshot.serverOnly
             if ownsTitleMappingCache { $0.cachedTitleMappingScope = mappingScope }
         }
     }
@@ -878,6 +907,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             channelIdToTitles.removeAll()
             titleLastSeenAt.removeAll()
             serverRoomTitles.removeAll()
+            serverOnlyTitles.removeAll()
             sharedTitleRooms.removeAll()
             lastReadAtByChannel.removeAll()
             lastAllReadAt = nil
@@ -904,6 +934,10 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             for (title, channelId) in cached.cachedTitleToChannelId where titleMappings[title] == nil {
                 titleMappings[title] = .unique(channelId)
                 channelIdToTitles[channelId, default: []].insert(title)
+                if cached.cachedServerOnlyTitles.contains(title) {
+                    serverOnlyTitles.insert(title)
+                    serverRoomTitles.insert(title)
+                }
                 titleLastSeenAt[title] = Date.distantPast
                 indexTitleKeyLocked(title)
             }
@@ -939,6 +973,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
 
         if let cached, let snapshot,
            snapshot.unique != cached.cachedTitleToChannelId || snapshot.ambiguous != cached.cachedAmbiguousTitles
+               || snapshot.serverOnly != cached.cachedServerOnlyTitles
                || (ownsTitleMappingCache && mappingScope != cached.cachedTitleMappingScope) {
             persistMappings(snapshot)
         }
@@ -1359,7 +1394,11 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
             let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !title.isEmpty else { return }
 
-            recordMapping(title: title, channelId: channelId, persist: emitEvents)
+            mapLock.withLock {
+                recordMappingLocked(
+                    title: title, channelId: channelId, persist: emitEvents, seenAt: clock.now(), serverConfirmed: false
+                )
+            }
             // The title is only a discovery hint. A detail response must confirm the channel type.
             if title.contains(" | ") {
                 if emitEvents {

@@ -412,6 +412,7 @@ public struct SettingsSnapshot: Equatable, Sendable {
     public var mutedUntilByChannelId: [String: Date]
     public var cachedTitleToChannelId: [String: String]
     public var cachedAmbiguousTitles: Set<String>
+    package var cachedServerOnlyTitles: Set<String> = []
     package var cachedTitleMappingScope: TitleMappingScope?
     public var doorayMemberId: String?
     public var targetDisplayName: String?
