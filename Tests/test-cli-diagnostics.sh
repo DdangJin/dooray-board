@@ -11,7 +11,7 @@ trap 'rm -rf -- "$work"' EXIT
 # Exercise the command-line entry point with no AppKit, live notification center,
 # process lookup, default preferences, or host probes. Exit returns to the harness.
 {
-    printf '%s\n' 'import DoorayBoardCore' 'import Foundation' 'import Darwin'
+    printf '%s\n' 'import DoorayBoardCore' 'import Foundation' 'import Darwin' 'import SQLite3'
     awk '/^@MainActor$/ { actor = $0; next }
         /^private func printStatus\(/ { print actor; emit = 1 }
         emit && /^@main$/ { exit }
@@ -73,10 +73,6 @@ struct ProcessInfo {
 }
 struct OperationMemoryMeter {
     func begin(_ operation: MemoryOperation, emit: @escaping @Sendable (LogEvent) -> Void) -> (@Sendable () -> Void)? { nil }
-}
-enum ReadOnlySQLiteProbe {
-    case ok, permissionDenied(Int32), error(Int32)
-    static func canOpenReadOnly(at path: String) -> Self { .ok }
 }
 struct AppleIntelligenceSummarizer { let availability = SummarizerAvailability.unsupportedOS }
 struct DoorayDeepLinkResolver { let apiHost: String? = nil }
@@ -164,6 +160,60 @@ let saved = DisplayDescriptor(displayId: 1, name: "Saved A", frame: bounds, visi
 let temporary = DisplayDescriptor(displayId: 2, name: "Override B", frame: bounds, visibleFrame: bounds, isPrimary: false)
 let settings = SettingsSnapshot(targetDisplayName: saved.name, targetDisplayId: saved.displayId, cliDisplayOverride: display)
 let store = UserDefaultsSettingsStore(saved: settings)
+
+do {
+    let profile = URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("sqlite-status")
+    let db = profile.appendingPathComponent(AppConstants.userNotedDBRelativePath)
+    let directory = db.deletingLastPathComponent()
+    let files = FileManager.default
+    try files.createDirectory(at: directory, withIntermediateDirectories: true)
+
+    let previousProfile = Probe.profile
+    Probe.profile = profile.path
+    defer { Probe.profile = previousProfile }
+
+    @MainActor func checkSQLiteStatus(_ scenario: String, expected: String) throws {
+        for flags in [["--status"], ["--status", "--json"]] {
+            let status = try parse(flags).get()
+            Probe.lines.removeAll()
+            printStatus(settingsStore: store, jsonOutput: status.jsonOutput)
+            let reported: String?
+            if status.jsonOutput {
+                let payload = try JSONSerialization.jsonObject(with: Data(Probe.lines.joined().utf8)) as? [String: Any]
+                reported = payload?["usernotedReadOnly"] as? String
+            } else {
+                let prefix = "usernotedReadOnly: "
+                reported = Probe.lines.first(where: { $0.hasPrefix(prefix) }).map { String($0.dropFirst(prefix.count)) }
+            }
+            expect(reported == expected, "\(scenario): \(flags.joined(separator: " ")) reported \(reported ?? "missing"), expected \(expected)")
+        }
+    }
+
+    try checkSQLiteStatus("missing DB", expected: "error(rc=\(ENOENT))")
+    expect(try files.contentsOfDirectory(atPath: directory.path).isEmpty, "status must not create a missing DB")
+
+    let malformed = Data(repeating: 0x61, count: 4096)
+    try malformed.write(to: db)
+    try checkSQLiteStatus("malformed DB", expected: "error(rc=\(SQLITE_NOTADB))")
+    expect(try Data(contentsOf: db) == malformed, "status must not rewrite malformed bytes")
+    try files.removeItem(at: db)
+
+    do {
+        var handle: OpaquePointer?
+        let openRC = sqlite3_open(db.path, &handle)
+        defer { sqlite3_close(handle) }
+        guard openRC == SQLITE_OK,
+              sqlite3_exec(handle, "CREATE TABLE fixture (id INTEGER PRIMARY KEY)", nil, nil, nil) == SQLITE_OK else {
+            fatalError("could not create synthetic SQLite database")
+        }
+    }
+    let valid = try Data(contentsOf: db)
+    try checkSQLiteStatus("valid DB", expected: "ok")
+    expect(try Data(contentsOf: db) == valid, "status must not rewrite a valid DB")
+    expect(try files.contentsOfDirectory(atPath: directory.path) == [db.lastPathComponent],
+           "status must leave only the original DB")
+}
+
 for (connected, resolution) in [([saved, temporary], saved.name), ([temporary], nil)] {
     ScreenBridge.connected = connected
     Probe.lines.removeAll()
@@ -419,5 +469,5 @@ swiftc -j 2 -swift-version 6 -warnings-as-errors -whole-module-optimization -pac
     Sources/DoorayBoardCore/*.swift -o "$work/libDoorayBoardCore.a"
 swiftc -j 2 -swift-version 6 -warnings-as-errors -package-name DoorayBoard -I "$work" \
     "$work/main.swift" Sources/DoorayBoard/CLIOptions.swift Sources/DoorayBoardAdapters/ConsoleLogger.swift \
-    "$work/libDoorayBoardCore.a" -o "$work/cli-probe"
+    Sources/DoorayBoardAdapters/ReadOnlySQLiteProbe.swift "$work/libDoorayBoardCore.a" -lsqlite3 -o "$work/cli-probe"
 "$work/cli-probe" "$work/profiles"

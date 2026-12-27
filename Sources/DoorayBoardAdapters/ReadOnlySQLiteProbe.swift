@@ -19,10 +19,14 @@ public enum ReadOnlySQLiteProbe {
             return .error(rc: err)
         }
         var db: OpaquePointer?
-        let rc = sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil)
+        let openRC = sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil)
         defer {
             if let db { sqlite3_close(db) }
         }
+        // Opening a handle does not verify that SQLite can read the file.
+        let rc = openRC == SQLITE_OK
+            ? sqlite3_exec(db, "SELECT 1 FROM main.sqlite_master LIMIT 1", nil, nil, nil)
+            : openRC
         if rc == SQLITE_OK {
             return .ok
         }

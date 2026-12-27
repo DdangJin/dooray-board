@@ -48,6 +48,7 @@ flowchart LR
 
 ### ① `UserNotedWatcher` (신규 알림 감지)
 - **엄격 읽기 전용 감시**: `~/Library/Group Containers/group.com.apple.usernoted/db2/db`를 `SQLITE_OPEN_READONLY`로만 열고 쿼리 직후 닫습니다.
+- **읽기 진단**: `--status`는 별도의 읽기 전용 연결에서 SQLite 스키마를 조회합니다. 알림 레코드는 조회하지 않으며 DB 파일이 없으면 만들지 않습니다.
 - **권한 복구**: 시스템 시각을 되돌려도 권한 재확인 간격은 3초로 유지합니다.
 - **이벤트 기반 + 적응형 백업 폴링**: `db2/`·`db-wal` `kqueue` 감시(60ms 버스트 디바운스, `.delete`/`.revoke`/`.rename` 재오픈 시 타이머 완화 재조정)와 `stat` 백업 폴링(`15.0s`/`30.0s` 저전력/잠자기 중단)을 병행하며, 조회 시작 시점까지의 새 알림을 순번대로 20건씩 모두 수집합니다. 최근 이력은 20건만 유지합니다.
 - **커서 & 안전성**: 시작 시 `COALESCE(MAX(rec_id), 0)`로 커서를 잡고 제로 카피 바이너리 plist 파서로 `req.titl`/`subt`/`body`를 추출하며, `SQLITE_BUSY`/`LOCKED` 시 시그니처를 커밋하지 않고 재시도합니다. TCC 거부 시 우회하지 않고 3초 주기로 확인합니다.
