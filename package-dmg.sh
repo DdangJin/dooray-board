@@ -392,7 +392,8 @@ codesign --verify --deep --strict "$APP_DIR"
 
 ln -s /Applications "$STAGE_DIR/Applications"
 
-cat > "$STAGE_DIR/처음 실행 안내.txt" <<'EOF'
+{
+    cat <<'EOF'
 DoorayBoard 설치 및 처음 실행 안내
 ==================================
 
@@ -400,6 +401,15 @@ DoorayBoard 설치 및 처음 실행 안내
    - DoorayBoard.app 아이콘을 같은 창에 있는 Applications(응용 프로그램) 폴더로 드래그하세요.
    - DMG 창 안에서 직접 실행하면 '로그인 시 자동 시작' 등록이 제한됩니다.
 
+EOF
+    if [[ -n "$NOTARY_PROFILE" ]]; then
+        cat <<'EOF'
+2. 처음 실행 (Apple 공증 배포용)
+   - 응용 프로그램 폴더의 DoorayBoard를 더블 클릭합니다.
+   - macOS가 보안 경고로 앱을 차단하면 실행을 중단하고 공식 배포처에서 받은 파일인지 확인하세요.
+EOF
+    else
+        cat <<'EOF'
 2. 처음 1회 macOS 보안 경고 해제 (Apple 미공증 무료 배포용)
    [방법 A — 클릭으로 해제 (추천)]
    1) 응용 프로그램 폴더의 DoorayBoard를 더블 클릭합니다.
@@ -408,6 +418,9 @@ DoorayBoard 설치 및 처음 실행 안내
 
    [방법 B — 터미널 1줄로 즉시 해제]
    xattr -d com.apple.quarantine /Applications/DoorayBoard.app
+EOF
+    fi
+    cat <<'EOF'
 
 3. 초기 필수 설정 2가지 + 자동 시작
    - 실행 후 보드 중앙의 [전체 디스크 접근 권한 설정 열기] 버튼을 눌러 DoorayBoard를 허용하세요.
@@ -415,6 +428,7 @@ DoorayBoard 설치 및 처음 실행 안내
    - 보드 우측 상단의 ⚙ 설정에서 [세부 설정… → 알림 · 필터 → 멘션 키워드]를 열어 본인 멘션 키워드를 등록하세요.
    - 메뉴 막대(🔔)를 우클릭하고 [세부 설정… → 동작 · 시스템 → 로그인 시 자동 시작]을 켜세요.
 EOF
+} > "$STAGE_DIR/처음 실행 안내.txt"
 
 mkdir -p -- "$OUTPUT_DIR"
 OUTPUT_DIR="$(physical_dir "$OUTPUT_DIR")"

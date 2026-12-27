@@ -1219,17 +1219,45 @@ SH
         [[ $(<"$output/$dmg") == "$1 synthetic image" ]] || fail "expected $1 image"
         (cd "$output" && shasum -a 256 -c SHA256SUMS.txt >/dev/null) || fail 'image and checksum do not match'
     }
+    check_guide() {
+        local guide="$work/guide-new"
+        [[ -s "$guide" ]] || fail 'missing first-launch guide in the image source'
+        grep -Fq 'Applications(응용 프로그램) 폴더로 드래그' "$guide" &&
+            grep -Fq '[전체 디스크 접근 권한 설정 열기]' "$guide" &&
+            grep -Fq '[세부 설정… → 알림 · 필터 → 멘션 키워드]' "$guide" &&
+            grep -Fq '[세부 설정… → 동작 · 시스템 → 로그인 시 자동 시작]' "$guide" ||
+            fail 'missing common installation or setup instructions'
+        if [[ -n "$package_profile" ]]; then
+            if grep -Eq 'Apple 미공증|그래도 열기|com\.apple\.quarantine' "$guide"; then
+                fail 'notarized guide still instructs users to bypass macOS security'
+            fi
+            grep -Fq '응용 프로그램 폴더의 DoorayBoard를 더블 클릭' "$guide" &&
+                grep -Fq '실행을 중단' "$guide" ||
+                fail 'notarized guide must describe normal launch and what to do if blocked'
+        else
+            grep -Fq 'Apple 미공증 무료 배포용' "$guide" &&
+                grep -Fq '[그래도 열기]' "$guide" &&
+                grep -Fq 'xattr -d com.apple.quarantine /Applications/DoorayBoard.app' "$guide" ||
+                fail 'non-notarized guide lost its existing first-launch instructions'
+        fi
+    }
     signing_case() {
         local expected="$5"
         case_name="$1"
         package_identity="$2"
         package_profile="$3"
         seed_pair
+        rm -f "$work/guide-new"
         : > "$SIGN_EVENTS"
         package "${6:-none}" "$4"
         [[ $(<"$SIGN_EVENTS") == "$expected" ]] ||
             fail "expected signing steps: [$expected]; got [$(<"$SIGN_EVENTS")]"
-        if [[ "$4" == 0 ]]; then check_pair new; else check_pair previous; fi
+        if [[ "$4" == 0 ]]; then
+            check_pair new
+            check_guide
+        else
+            check_pair previous
+        fi
         printf 'PASS DMG signing: %s\n' "$case_name"
     }
     export SIGN_EVENTS="$work/signing-steps"
