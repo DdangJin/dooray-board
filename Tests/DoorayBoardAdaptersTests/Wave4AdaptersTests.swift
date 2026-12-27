@@ -372,6 +372,57 @@ struct Wave4AdaptersTests {
         #expect(calls.value == 2)
     }
 
+    @Test("Ready summaries run after active work even if the wall clock is set back", arguments: [false, true])
+    func queuedSummaryReadiness(rollsBack: Bool) async throws {
+        let wall = FakeClock()
+        let elapsed = FakeClock()
+        let (starts, started) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+        let result = CardSummaryResult(text: "Ready summary")
+        let summarizer = AppleIntelligenceSummarizer(
+            availabilityOverride: .available,
+            structuredInferencer: { request, _ in
+                if request.fingerprint == "active" {
+                    await withCheckedContinuation { started.yield($0); started.finish() }
+                }
+                return result
+            },
+            queueUptime: { elapsed.now().timeIntervalSinceReferenceDate }
+        )
+
+        func card(_ title: String) -> ChannelCard {
+            let message = DoorayNotification(
+                recId: 1, title: title, subtitle: nil, body: "Action required", deliveredDate: wall.now(), isTest: false
+            )
+            return ChannelCard(channelId: title, title: title, messages: [message])
+        }
+
+        let done = DispatchGroup()
+        let outcomes = LockedBox<[CardSummaryOutcome]>([])
+        summarizer.summarizeWithOutcome(card: card("Active"), fingerprint: "active") { _, _, _ in }
+        var iterator = starts.makeAsyncIterator()
+        let release = try #require(await iterator.next())
+        done.enter()
+        summarizer.summarizeWithOutcome(card: card("Queued"), fingerprint: "queued") { _, _, outcome in
+            outcomes.withLock { $0.append(outcome) }
+            done.leave()
+        }
+
+        if rollsBack { wall.advance(by: -3_600) }
+        elapsed.advance(by: 1)
+        release.resume()
+
+        let waitResult = await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                continuation.resume(returning: done.wait(timeout: .now() + 1))
+            }
+        }
+        #expect(waitResult == .success)
+        if waitResult == .success {
+            #expect(outcomes.value == [.success(result)])
+        }
+        withExtendedLifetime(summarizer) {}
+    }
+
     @Test("Queued summaries skip inference if power or thermal throttling begins")
     func summarizerSkipsQueuedWorkWhenThrottlingBegins() async throws {
         let (starts, started) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()

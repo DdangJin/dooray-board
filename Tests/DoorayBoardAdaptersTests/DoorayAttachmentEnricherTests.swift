@@ -2925,6 +2925,62 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
+    @Test("Cached member hits and misses expire by elapsed time despite wall-clock rollback",
+          arguments: [false, true])
+    func memberNameCacheFreshness(initialHit: Bool) async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = "member-freshness-\(UUID().uuidString.lowercased()).example.invalid"
+            let cookieDB = dir.appendingPathComponent("Cookies").path
+            withTempSQLiteDB(at: cookieDB) { db in
+                execSQLite(db, "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, last_access_utc INTEGER, creation_utc INTEGER);")
+                execSQLite(db, "INSERT INTO cookies VALUES ('\(host)', 'SESSION', 'fixture', 100, 100);")
+            }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: configuration)
+            let wall = FakeClock()
+            let elapsed = FakeClock()
+            let requests = LockedArray<String>()
+            StubURLProtocol.register(host: host) { request in
+                let url = try #require(request.url)
+                requests.append(url.path)
+                let hasFetchedOnce = requests.elements.count > 1
+                let payload = if hasFetchedOnce {
+                    #"{"result":{"contents":[{"id":"901","name":"Updated"}]}}"#
+                } else if initialHit {
+                    #"{"result":{"contents":[{"id":"901","name":"Original"}]}}"#
+                } else {
+                    #"{"result":{"contents":[]}}"#
+                }
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            }
+            defer { session.invalidateAndCancel(); StubURLProtocol.unregister(host: host) }
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: cookieDB, deepLinkResolver: StubDeepLinkResolver(apiHost: host), session: session,
+                clock: wall, logCacheUptime: { elapsed.now().timeIntervalSinceReferenceDate },
+                scheduler: FakeScheduler(clock: elapsed), callbackQueue: nil
+            )
+            func member() async -> String? {
+                await withCheckedContinuation { continuation in
+                    enricher.resolveMemberNames(memberIds: ["901"]) { continuation.resume(returning: $0["901"]) }
+                }
+            }
+
+            let ttl: TimeInterval = initialHit ? 86_400 : 300
+            let initialName: String? = initialHit ? "Original" : nil
+            #expect(await member() == initialName)
+            try #require(requests.elements == ["/v2/wapi/members"])
+            wall.advance(by: -3_600)
+            elapsed.advance(by: ttl - 1)
+            #expect(await member() == initialName)
+            #expect(requests.elements == ["/v2/wapi/members"])
+
+            elapsed.advance(by: 1)
+            #expect(await member() == "Updated")
+            #expect(requests.elements == ["/v2/wapi/members", "/v2/wapi/members"])
+        }
+    }
+
     @Test("Changing the session on a shared host discards cached names and logs", .timeLimit(.minutes(1)))
     func sameHostAccountCacheOwnership() async throws {
         try await withTempDirectoryAsync { dir in

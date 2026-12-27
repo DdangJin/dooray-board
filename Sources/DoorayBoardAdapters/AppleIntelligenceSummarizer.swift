@@ -37,8 +37,8 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
     private struct PendingEntry {
         let card: ChannelCard
         let fingerprint: String
-        let enqueuedAt: Date
-        let readyAt: Date
+        let enqueuedAt: TimeInterval
+        let readyAt: TimeInterval
         var completions: [@Sendable (_ cardId: UUID, _ fingerprint: String, _ outcome: CardSummaryOutcome) -> Void]
     }
 
@@ -125,8 +125,13 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
 
     private let logger: (any LoggerPort)?
     private let lock = NSLock()
+    private static let systemUptime: @Sendable () -> TimeInterval = {
+        Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+    }
+
     private let timeoutSeconds: TimeInterval
     private let debounceSeconds: TimeInterval
+    private let queueUptime: @Sendable () -> TimeInterval
     private let overrideAvailability: SummarizerAvailability?
     private let customInferencer: (@Sendable (InferenceRequest, Bool) async throws -> String?)?
     private let structuredInferencer: (@Sendable (InferenceRequest, Bool) async throws -> CardSummaryResult?)?
@@ -135,7 +140,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
     private var pendingQueue: [PendingEntry] = []
     private var activeWork: ActiveWork?
     private var debounceWorkItem: DispatchWorkItem?
-    private var recentCardSummaryAt: [UUID: Date] = [:]
+    private var recentCardSummaryAt: [UUID: TimeInterval] = [:]
     private var standbySessionObj: AnyObject?
     private var isPrewarming = false
     private var purgeGeneration: UInt64 = 0
@@ -144,6 +149,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         self.logger = logger
         self.timeoutSeconds = 15.0
         self.debounceSeconds = 4.0
+        self.queueUptime = Self.systemUptime
         self.overrideAvailability = nil
         self.customInferencer = nil
         self.structuredInferencer = nil
@@ -178,11 +184,13 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         inferencer: (@Sendable (InferenceRequest, Bool) async throws -> String?)? = nil,
         structuredInferencer: (@Sendable (InferenceRequest, Bool) async throws -> CardSummaryResult?)? = nil,
         observeStandbyReservation: (@Sendable () -> Void)? = nil,
-        throttleOverride: (@Sendable () -> Bool)? = nil
+        throttleOverride: (@Sendable () -> Bool)? = nil,
+        queueUptime: @escaping @Sendable () -> TimeInterval = AppleIntelligenceSummarizer.systemUptime
     ) {
         self.logger = logger
         self.timeoutSeconds = max(0.05, timeoutSeconds)
         self.debounceSeconds = max(0.0, debounceSeconds)
+        self.queueUptime = queueUptime
         self.overrideAvailability = availabilityOverride
         self.customInferencer = inferencer
         self.structuredInferencer = structuredInferencer
@@ -367,7 +375,6 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             return
         }
 
-        let now = Date()
         var superseded: [PendingEntry] = []
         var taskToCancel: Task<Void, Never>?
 
@@ -394,12 +401,14 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
             return false
         }
 
+        // Readiness and burst windows use the same elapsed time as the dispatch wake.
+        let now = queueUptime()
         let isBurstUpdate = debounceSeconds > 0
-            && (recentCardSummaryAt[cardId].map { now.timeIntervalSince($0) < debounceSeconds * 2.0 } ?? false)
-        let readyAt = isBurstUpdate ? now.addingTimeInterval(debounceSeconds) : now
+            && (recentCardSummaryAt[cardId].map { now - $0 < debounceSeconds * 2.0 } ?? false)
+        let readyAt = isBurstUpdate ? now + debounceSeconds : now
         recentCardSummaryAt[cardId] = now
         if recentCardSummaryAt.count > 100 {
-            recentCardSummaryAt = recentCardSummaryAt.filter { now.timeIntervalSince($0.value) < 600 }
+            recentCardSummaryAt = recentCardSummaryAt.filter { now - $0.value < 600 }
         }
 
         pendingQueue.append(
@@ -491,14 +500,14 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
     }
 
     // Detach throttled entries under the lock; their callers must be completed outside it.
-    private func startNextIfIdleLocked(now: Date) -> [PendingEntry] {
+    private func startNextIfIdleLocked(now: TimeInterval) -> [PendingEntry] {
         guard activeWork == nil else { return [] }
         if !pendingQueue.isEmpty, !isInferenceThrottled() {
             if let readyIdx = pendingQueue.firstIndex(where: { $0.readyAt <= now }) {
                 debounceWorkItem?.cancel()
                 debounceWorkItem = nil
                 startInferenceLocked(pendingQueue.remove(at: readyIdx))
-            } else if let earliestReady = pendingQueue.map(\.readyAt).min() {
+            } else if let earliestReady = pendingQueue.lazy.map(\.readyAt).min() {
                 scheduleDebounceWakeLocked(at: earliestReady, now: now)
             }
             return []
@@ -570,7 +579,7 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
                 // Only this worker clears its installed active slot while the owner is alive.
                 let active = self.activeWork!
                 self.activeWork = nil
-                let throttled = self.startNextIfIdleLocked(now: Date())
+                let throttled = self.startNextIfIdleLocked(now: self.queueUptime())
                 let replenish = self.canReplenishStandbyLocked(generation: generation, cancelled: active.cancelled)
                 return (active, throttled, replenish)
             }
@@ -588,14 +597,14 @@ public final class AppleIntelligenceSummarizer: MessageSummarizerPort, @unchecke
         )
     }
 
-    private func scheduleDebounceWakeLocked(at targetDate: Date, now: Date) {
+    private func scheduleDebounceWakeLocked(at targetUptime: TimeInterval, now: TimeInterval) {
         debounceWorkItem?.cancel()
-        let delay = max(0.05, targetDate.timeIntervalSince(now))
+        let delay = max(0.05, targetUptime - now)
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
             let throttled = self.lock.withLock {
                 self.debounceWorkItem = nil
-                return self.startNextIfIdleLocked(now: Date())
+                return self.startNextIfIdleLocked(now: self.queueUptime())
             }
             Self.completeSkipped(throttled)
         }

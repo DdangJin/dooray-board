@@ -244,7 +244,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private let cookieDBPath: String
     private let deepLinkResolver: any DeepLinkResolverPort
     private let clock: any ClockPort
-    private let logCacheUptime: @Sendable () -> TimeInterval
+    private let cacheUptime: @Sendable () -> TimeInterval
     private let scheduler: any SchedulerPort
     private let logger: (any LoggerPort)?
     private var envelopeAnomalies = AnomalyCounter()
@@ -385,7 +385,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private var channelLogsCache: [CachedLogs] = []
     private var cachedLogBytes = 0
     private var logExpiryToken: (any SchedulerToken)?
-    private var memberNameCache: [String: (name: String?, fetchedAt: Date)] = [:]
+    private var memberNameCache: [String: (name: String?, fetchedAtUptime: TimeInterval)] = [:]
     private var purgeGeneration: UInt64 = 0
     private struct Tenant: Equatable, Sendable {
         var host: String?
@@ -485,7 +485,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         self.cookieDBPath = cookieDBPath
         self.deepLinkResolver = deepLinkResolver
         self.clock = clock
-        self.logCacheUptime = logCacheUptime
+        self.cacheUptime = logCacheUptime
         self.logger = logger
         self.callbackQueue = callbackQueue
         self.mentionNormalizer = mentionNormalizer
@@ -1791,12 +1791,12 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                 return
             }
             let tenant = self.currentTenant()
-            let now = self.clock.now()
+            let now = self.cacheUptime()
             var cachedNames: [String: String] = [:]
             var missingIds: [String] = []
             for id in validIds {
                 if let cached = self.memberNameCache[id],
-                   now.timeIntervalSince(cached.fetchedAt) < (cached.name == nil ? self.memberNameMissTTL : self.memberNameHitTTL) {
+                   now - cached.fetchedAtUptime < (cached.name == nil ? self.memberNameMissTTL : self.memberNameHitTTL) {
                     cachedNames[id] = cached.name
                 } else {
                     missingIds.append(id)
@@ -1851,9 +1851,9 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                             decodedNames = nil
                         }
                         if let decodedNames {
-                            let storeNow = self.clock.now()
+                            let storeNow = self.cacheUptime()
                             for id in chunk {
-                                self.memberNameCache[id] = (name: decodedNames[id], fetchedAt: storeNow)
+                                self.memberNameCache[id] = (name: decodedNames[id], fetchedAtUptime: storeNow)
                             }
                             self.trimMemberNameCacheIfNeededLocked()
                         }
@@ -1873,7 +1873,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
     private func trimMemberNameCacheIfNeededLocked() {
         guard memberNameCache.count > maxMemberNameCacheEntries else { return }
         let sortedOldestFirst = memberNameCache.sorted { lhs, rhs in
-            lhs.value.fetchedAt < rhs.value.fetchedAt
+            lhs.value.fetchedAtUptime < rhs.value.fetchedAtUptime
         }
         let excess = memberNameCache.count - maxMemberNameCacheEntries
         for entry in sortedOldestFirst.prefix(excess) {
@@ -2110,7 +2110,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
     private func cachedLogs(channelId: String, limit: Int) -> (logs: [[String: Any]], hasPrev: Bool)? {
         guard let entry = channelLogsCache.last(where: { $0.channelId == channelId }),
-              entry.limit >= limit, entry.expiryUptime > logCacheUptime() else { return nil }
+              entry.limit >= limit, entry.expiryUptime > cacheUptime() else { return nil }
         guard let page = Self.decodeLogsPayload(from: entry.data) else { return nil }
         guard limit > 0, page.logs.count > limit else { return page }
         return (Array(page.logs.suffix(limit)), true)
@@ -2123,7 +2123,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         }
         guard data.count <= budget else { return }
         // Use uptime like the short scheduler deadline, not the adjustable wall clock.
-        let now = logCacheUptime()
+        let now = cacheUptime()
         while let oldest = channelLogsCache.first,
               oldest.expiryUptime <= now || channelLogsCache.count >= 40 || cachedLogBytes + data.count > budget {
             cachedLogBytes -= channelLogsCache.removeFirst().data.count
@@ -2141,7 +2141,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             self?.enrichQueue.async { [weak self] in
                 guard let self, self.purgeGeneration == generation else { return }
                 self.logExpiryToken = nil
-                let now = self.logCacheUptime()
+                let now = self.cacheUptime()
                 while let first = self.channelLogsCache.first, first.expiryUptime <= now {
                     self.cachedLogBytes -= self.channelLogsCache.removeFirst().data.count
                 }
