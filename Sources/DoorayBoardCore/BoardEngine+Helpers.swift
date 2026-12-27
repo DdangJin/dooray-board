@@ -1049,16 +1049,19 @@ extension BoardEngine {
         rule: MentionRule,
         isVIP: Bool = false,
         replaying: Bool = false,
+        replayRowsByCard: [UUID: Set<UUID>] = [:],
         effects: inout [BoardEffect]
-    ) -> (cardId: UUID, messageCount: Int, wasCoalesced: Bool) {
+    ) -> (cardId: UUID, wasCoalesced: Bool, replayRowID: UUID?) {
         if let existingIdx = findCardIndexLocked(notification) {
             let beforeCard = _snapshot.cards[existingIdx]
             var incoming = notification
             var didCoalesce = false
+            let rowIndex: Int
             if incoming.foldedReceipts.isEmpty,
-               let folded = beforeCard.retainedMessages.first(where: { $0.representsFoldedDelivery(incoming) }) {
-                guard replaying else { return (beforeCard.id, beforeCard.renderedCount, true) }
-                incoming = folded
+               let foldedIdx = beforeCard.retainedMessages.firstIndex(where: { $0.representsFoldedDelivery(incoming) }) {
+                guard replaying else { return (beforeCard.id, true, nil) }
+                incoming = beforeCard.retainedMessages[foldedIdx]
+                rowIndex = foldedIdx
                 didCoalesce = true
             } else if let dupIdx = (!incoming.foldedReceipts.isEmpty
                                    ? beforeCard.retainedMessages.firstIndex { $0.sharesFoldedDelivery(with: incoming) }
@@ -1069,17 +1072,29 @@ extension BoardEngine {
                 }
                 incoming = existing.mergingDelivery(incoming, rule: rule)
                 _snapshot.cards[existingIdx].retainedMessages[dupIdx] = incoming
+                rowIndex = dupIdx
             } else if incoming.priority == .bot,
                       let burstIdx = beforeCard.retainedMessages.firstIndex(where: { existing in
                           isCoalescableBotRepeat(existing: existing, incoming: incoming)
                       }) {
                 didCoalesce = true
                 _snapshot.cards[existingIdx].retainedMessages[burstIdx].foldBotRepeat(incoming, receiptLimit: maxReceiptsPerCardRow)
+                rowIndex = burstIdx
             } else {
+                rowIndex = _snapshot.cards[existingIdx].retainedMessages.endIndex
                 _snapshot.cards[existingIdx].retainedMessages.append(incoming)
             }
+
+            let replayRowID: UUID?
+            if replaying {
+                let row = _snapshot.cards[existingIdx].retainedMessages[rowIndex]
+                replayRowID = row.containsLocalReceipt(matching: notification) ? row.id : nil
+            } else {
+                replayRowID = nil
+            }
             sortAndCapMessagesLocked(
-                in: &_snapshot.cards[existingIdx], replayBatch: replaying ? batch : [], requestedID: replaying ? incoming.id : nil
+                in: &_snapshot.cards[existingIdx], replayRows: replayRowsByCard[beforeCard.id] ?? [],
+                requestedRowID: replayRowID
             )
             if _snapshot.cards[existingIdx].retainedMessages.first?.id == incoming.id {
                 _snapshot.cards[existingIdx].title = incoming.title
@@ -1093,7 +1108,7 @@ extension BoardEngine {
             }
             _snapshot.cards[existingIdx].isVIP = isVIP
             invalidateChangedSummaryLocked(for: beforeCard, at: existingIdx, to: &effects)
-            return (_snapshot.cards[existingIdx].id, _snapshot.cards[existingIdx].renderedCount, didCoalesce)
+            return (beforeCard.id, didCoalesce, replayRowID)
         } else {
             let newCard = ChannelCard(
                 channelId: notification.channelId,
@@ -1103,23 +1118,30 @@ extension BoardEngine {
                 isVIP: isVIP
             )
             _snapshot.cards.insert(newCard, at: 0)
-            return (newCard.id, 1, false)
+            return (newCard.id, false, replaying ? notification.id : nil)
         }
     }
 
-    func sortAndCapMessagesLocked(in card: inout ChannelCard, replayBatch: [DoorayNotification] = [], requestedID: UUID? = nil) {
+    func sortAndCapMessagesLocked(in card: inout ChannelCard, replayRows: Set<UUID> = [], requestedRowID: UUID? = nil) {
         card.retainedMessages.sort { $0.precedesOnCard($1) }
-        if let requestedID, let index = card.retainedMessages.firstIndex(where: { $0.id == requestedID }),
-           index >= maxMessagesPerCard {
-            // Replay reserves a rendered slot, without changing the receipt date.
-            let rendered = card.retainedMessages.prefix(maxMessagesPerCard)
-            let displaced = rendered.lastIndex { message in !replayBatch.contains { $0.id == message.id } }
-                ?? maxMessagesPerCard - 1
-            let replayed = card.retainedMessages.remove(at: index)
-            let previous = card.retainedMessages.remove(at: displaced)
-            card.retainedMessages.insert(previous, at: maxMessagesPerCard - 1)
-            card.retainedMessages.insert(replayed, at: maxMessagesPerCard - 1)
-            card.retainedMessages[..<maxMessagesPerCard].sort { $0.precedesOnCard($1) }
+        if (requestedRowID != nil || !replayRows.isEmpty), card.retainedMessages.count > maxMessagesPerCard {
+            // Reserve slots for the newest requested rows before filling the rest
+            // with ordinary rows. Keep both portions ordered by their real dates.
+            func isRequested(_ row: DoorayNotification) -> Bool {
+                row.id == requestedRowID || replayRows.contains(row.id)
+            }
+            var moved = false
+            var displacementEnd = maxMessagesPerCard
+            for index in maxMessagesPerCard..<card.retainedMessages.count where isRequested(card.retainedMessages[index]) {
+                guard let displaced = card.retainedMessages[..<displacementEnd].lastIndex(where: { !isRequested($0) }) else { break }
+                card.retainedMessages.swapAt(displaced, index)
+                displacementEnd = displaced
+                moved = true
+            }
+            if moved {
+                card.retainedMessages[..<maxMessagesPerCard].sort { $0.precedesOnCard($1) }
+                card.retainedMessages[maxMessagesPerCard...].sort { $0.precedesOnCard($1) }
+            }
         }
         card.messageDisplayLimit = maxMessagesPerCard
         boundCardRetentionLocked(&card)
@@ -1564,7 +1586,9 @@ extension BoardEngine {
 
     /// Merge matching conversations and fill vacancies; overflow stays in the bounded banner queue.
     @discardableResult
-    func transferBannersToBoardLocked(settings: SettingsSnapshot, to effects: inout [BoardEffect]) -> Set<UUID> {
+    func transferBannersToBoardLocked(
+        settings: SettingsSnapshot, replayRowsByCard: [UUID: Set<UUID>] = [:], to effects: inout [BoardEffect]
+    ) -> Set<UUID> {
         guard !bannerNotifications.isEmpty else { return [] }
         let matchedOnly = _snapshot.cards.count >= maxBoardCards
         let protectedIDs = matchedOnly ? [] : Set(_snapshot.cards.lazy.map(\.id))
@@ -1573,7 +1597,7 @@ extension BoardEngine {
             if matchedOnly && findCardIndexLocked(banner) == nil { continue }
             let isVIP = settings.isVIPChannel(title: banner.title, thread: banner.thread)
             destinations[banner.id] = upsertBoardNotificationLocked(
-                banner, rule: settings.mentionRule, isVIP: isVIP, effects: &effects
+                banner, rule: settings.mentionRule, isVIP: isVIP, replayRowsByCard: replayRowsByCard, effects: &effects
             ).cardId
         }
         guard !destinations.isEmpty else { return [] }

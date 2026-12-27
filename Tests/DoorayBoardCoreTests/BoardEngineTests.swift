@@ -4062,6 +4062,56 @@ struct BoardEngineTests {
         }
     }
 
+    @Test(arguments: [1, 2, 10], [false, true])
+    func pausedBoardReplayReservesRowsPerEligibleRoom(pausedCount: Int, separateRoom: Bool) throws {
+        let h = makeHarness(settings: SettingsSnapshot(displayMode: .dedicatedBoard, isPaused: true))
+        func note(_ index: Int, room: String = "101") -> DoorayNotification {
+            makeNotif(recId: Int64(index), title: "Room \(room)", body: "Alex: Message \(index)",
+                      deliveredDate: h.clock.now().addingTimeInterval(Double(index)), channelId: room)
+        }
+
+        let paused = (1...pausedCount).map { note($0) }
+        let other = separateRoom ? [note(21, room: "202"), note(22, room: "202")] : []
+        let muted = note(23, room: "303")
+        h.engine.showBatch(paused + other + [muted])
+        try #require(h.engine.snapshot.pausedArrivalCount == pausedCount + other.count + 1)
+        h.store.update {
+            $0.isPaused = false
+            $0.hiddenChannelIds = ["303"]
+        }
+        let newer = (31...38).map { note($0) }
+        let otherNewer = separateRoom ? (41...48).map { note($0, room: "202") } : []
+        h.engine.showBatch(newer + otherNewer)
+
+        let effects = h.engine.openPausedArrivals()
+        let card = try #require(h.engine.snapshot.cards.first { $0.channelId == "101" })
+        let selected = paused.suffix(8)
+        #expect(card.messages.map(\.id) == newer.suffix(8 - selected.count).reversed().map(\.id) + selected.reversed().map(\.id))
+        #expect(card.messages.count == 8)
+        #expect(card.overflowMessageCount == pausedCount)
+        #expect(card.messages.last?.deliveredDate == selected.first?.deliveredDate)
+        #expect(!h.engine.snapshot.isNotificationVisible(muted))
+        if separateRoom {
+            let otherCard = try #require(h.engine.snapshot.cards.first { $0.channelId == "202" })
+            #expect(otherCard.messages.map(\.id) == otherNewer.suffix(6).reversed().map(\.id) + other.reversed().map(\.id))
+            #expect(otherCard.overflowMessageCount == 2)
+        }
+        let remaining = max(0, pausedCount - 8)
+        #expect(h.engine.snapshot.pausedArrivalCount == remaining)
+        #expect(effects.compactMap {
+            if case let .renderBoard(snapshot) = $0 { return snapshot.pausedArrivalCount }
+            return nil
+        }.last == remaining)
+
+        if remaining > 0 {
+            h.engine.openPausedArrivals()
+            let next = try #require(h.engine.snapshot.cards.first { $0.channelId == "101" })
+            #expect(next.messages.count == 8)
+            #expect(Array(next.messages.suffix(remaining)).map(\.id) == paused.prefix(remaining).reversed().map(\.id))
+            #expect(h.engine.snapshot.pausedArrivalCount == 0)
+        }
+    }
+
     @Test func replayAllUsesRecentWindowWithoutConsumingOlderPausedArrivals() {
         let h = makeHarness(settings: SettingsSnapshot(displayMode: .banner, isPaused: true))
         let now = h.clock.now()

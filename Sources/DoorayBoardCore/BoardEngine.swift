@@ -482,6 +482,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         var effects: [BoardEffect] = []
         var acceptedCount = 0
         var replayCandidates: [DoorayNotification] = []
+        var replayRowsByCard: [UUID: Set<UUID>] = [:]
         var lastTargetCardId: UUID?
         var anyHighPriority = false
         var hasNonTestHighPriority = false
@@ -555,10 +556,11 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
                 snoozeWakeTargets[entry.id] = mergeRestoredOrWokenCardLocked(entry.card, to: &effects)
             }
 
-            let (cardId, _, wasCoalesced) = upsertBoardNotificationLocked(
+            let (cardId, wasCoalesced, replayRowID) = upsertBoardNotificationLocked(
                 item, batch: notifications, rule: settings.mentionRule, isVIP: isVIP,
-                replaying: origin == .replay, effects: &effects
+                replaying: origin == .replay, replayRowsByCard: replayRowsByCard, effects: &effects
             )
+            if let replayRowID { replayRowsByCard[cardId, default: []].insert(replayRowID) }
             logger?.log("board", "accepted", fields: item.acceptedLogFields(
                 isDelivery: origin == .delivery,
                 hasTitleCandidate: item.requiresRoomVerification && readSyncWatcher?.lookupChannelId(forTitle: item.title) != nil
@@ -602,7 +604,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             effects.append(contentsOf: pruneStateForFilterLocked())
         }
         sortAndCapCardsLocked(effects: &effects)
-        transferBannersToBoardLocked(settings: settings, to: &effects)
+        transferBannersToBoardLocked(settings: settings, replayRowsByCard: replayRowsByCard, to: &effects)
         if !snoozeWakeTargets.isEmpty {
             let live = Set(_snapshot.cards.lazy.map(\.id))
             var woke: Set<UUID> = []
