@@ -50,8 +50,13 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         var hasMoved = false
     }
 
+    private enum HeaderRecoveryTarget: Equatable {
+        case dismissed(UUID)
+        case recent(UUID)
+    }
+
     private var snapshot: BoardSnapshot = BoardSnapshot()
-    private var headerRecallID: UUID?
+    private var headerRecoveryTarget: HeaderRecoveryTarget?
     private var settings: SettingsSnapshot {
         didSet {
             if let menu = openUnmaskedBotTickerMenu, settings.masksNotificationContent {
@@ -743,9 +748,10 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         let title = Self.resolvedDisplayTitle(settings: settings, displays: displaysProvider())
         let undo = snapshot.dismissedHistory.first
         let recall = undo == nil ? snapshot.nextReplayableNotification : nil
-        if headerRecallID != recall?.id {
+        let recoveryTarget: HeaderRecoveryTarget? = undo.map { .dismissed($0.id) } ?? recall.map { .recent($0.id) }
+        if headerRecoveryTarget != recoveryTarget {
             headerView.cancelUndoPress()
-            headerRecallID = recall?.id
+            headerRecoveryTarget = recoveryTarget
         }
         headerView.update(
             cards: snapshot.cards,
@@ -1274,11 +1280,12 @@ public final class DedicatedBoardPanel: NonActivatingOverlayPanel, NSWindowDeleg
         headerView.onResetFilterToAll = { [weak self] in self?.onResetFilterToAll?() }
         headerView.onCycleFilterMode = { [weak self] in self?.onCycleFilterMode?() }
         headerView.onUndoDismissed = { [weak self] in
-            guard let self else { return }
-            if let id = self.headerRecallID {
-                self.onRecallNotification?(id)
-            } else {
+            guard let self, let target = self.headerRecoveryTarget else { return }
+            switch target {
+            case .dismissed:
                 self.onUndoDismissed?()
+            case .recent(let id):
+                self.onRecallNotification?(id)
             }
         }
         headerView.onClearAll = { [weak self] includePinned in

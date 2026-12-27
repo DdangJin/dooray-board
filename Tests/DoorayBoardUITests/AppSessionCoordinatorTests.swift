@@ -3231,6 +3231,54 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.engine.snapshot.cards.map(\.title), [expectedRoom])
     }
 
+    func testHeldHeaderUndoDoesNotRestoreTheCardClearedDuringThePress() throws {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+        let a = bannerNote(1, "First room", room: "41")
+        let b = bannerNote(2, "Second room", room: "42")
+        h.coordinator.handleWatcherEvent(.notifications([a, b]))
+        let board = try XCTUnwrap(h.overlay.boardPanelForTesting)
+        let first = try XCTUnwrap(board.cardViewsForTesting.first { $0.displayedTitleTextForTesting == a.title })
+        let close = try XCTUnwrap(first.actionButtonsForTesting.first {
+            $0.toolTip == "두레이를 열지 않고 카드만 닫기"
+        })
+        XCTAssertTrue(close.accessibilityPerformPress())
+
+        func undoButton(in view: NSView) -> PillActionButton? {
+            if let button = view as? PillActionButton, button.toolTip?.hasSuffix("되돌리기") == true {
+                return button
+            }
+            return view.subviews.lazy.compactMap(undoButton(in:)).first
+        }
+        let undo = try XCTUnwrap(undoButton(in: board.headerViewForTesting))
+        XCTAssertEqual(undo.toolTip, "'\(a.title)' 되돌리기")
+        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+            board.contentView?.layoutSubtreeIfNeeded()
+            XCTAssertTrue(undo.window === board)
+            XCTAssertFalse(undo.bounds.isEmpty)
+            let center = undo.convert(NSPoint(x: undo.bounds.midX, y: undo.bounds.midY), to: nil)
+            return try XCTUnwrap(NSEvent.mouseEvent(
+                with: type, location: center, modifierFlags: [], timestamp: 0, windowNumber: board.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+            ))
+        }
+        undo.mouseDown(with: try event(.leftMouseDown))
+        try XCTUnwrap(h.hotKeys.onAction)(.clearBoard)
+        XCTAssertTrue(h.engine.snapshot.cards.isEmpty)
+        XCTAssertEqual(h.engine.snapshot.dismissedHistory.map(\.title), [b.title, a.title])
+        XCTAssertEqual(undo.toolTip, "'\(b.title)' 되돌리기")
+        undo.mouseUp(with: try event(.leftMouseUp))
+
+        XCTAssertTrue(h.engine.snapshot.cards.isEmpty, "The release must not restore a replacement target")
+        XCTAssertEqual(h.engine.snapshot.dismissedHistory.map(\.title), [b.title, a.title])
+
+        undo.mouseDown(with: try event(.leftMouseDown))
+        undo.mouseUp(with: try event(.leftMouseUp))
+        XCTAssertEqual(h.engine.snapshot.cards.flatMap(\.messages).map(\.id), [b.id])
+        XCTAssertEqual(h.engine.snapshot.dismissedHistory.map(\.title), [a.title])
+    }
+
     func testHotKeyGatingAcrossScreenLockAndDisplayModes() throws {
         let h = makeHarness()
         defer { h.overlay.stop() }

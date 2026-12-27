@@ -915,6 +915,101 @@ final class BannerAndBoardUITests: XCTestCase {
         XCTAssertEqual(board.undoToastMessageForTesting, "'개발팀' 숨김 처리했습니다")
     }
 
+    func testHeldHeaderRecoveryUsesTargetIdentityAcrossTransitionsAndRepaints() throws {
+        let first = DoorayNotification(recId: 1, title: "Same room", subtitle: nil, body: "First",
+                                       deliveredDate: Date(timeIntervalSince1970: 1_800_000_000), isTest: true)
+        let second = DoorayNotification(recId: 2, title: first.title, subtitle: nil, body: "Second",
+                                        deliveredDate: first.deliveredDate.addingTimeInterval(1), isTest: true)
+        let firstCard = ChannelCard(id: first.id, channelId: nil, title: first.title, messages: [first])
+        let secondCard = ChannelCard(id: second.id, channelId: nil, title: second.title, messages: [second])
+        let undoFirst = BoardSnapshot(dismissedHistory: [firstCard], recentNotifications: [second])
+        let undoSecond = BoardSnapshot(dismissedHistory: [secondCard], recentNotifications: [first])
+        let recallFirst = BoardSnapshot(recentNotifications: [first])
+        let recallSecond = BoardSnapshot(recentNotifications: [second])
+        let settings = SettingsSnapshot(displayMode: .dedicatedBoard)
+        @MainActor final class Appearance {
+            var reduceTransparency = false
+        }
+        let appearance = Appearance()
+        let board = DedicatedBoardPanel(
+            frame: NSRect(x: -5000, y: -5000, width: 1000, height: 600), settings: settings,
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true, reduceTransparency: appearance.reduceTransparency) }
+        )
+        defer { board.close() }
+        board.showWithoutActivating()
+        var actions: [String] = []
+        board.onUndoDismissed = { actions.append("undo") }
+        board.onRecallNotification = { id in actions.append(id == first.id ? "recall first" : "recall second") }
+
+        func button() throws -> PillActionButton {
+            board.contentView?.layoutSubtreeIfNeeded()
+            let result = try XCTUnwrap(collectSubviews(ofType: PillActionButton.self, in: board.headerViewForTesting).first {
+                !$0.isHiddenOrHasHiddenAncestor && ($0.toolTip?.hasSuffix("되돌리기") == true
+                    || $0.toolTip?.hasPrefix("사라진 최근 알림 다시 보기:") == true)
+            })
+            XCTAssertTrue(result.window === board)
+            XCTAssertFalse(result.bounds.isEmpty)
+            return result
+        }
+
+        func center(_ view: NSView) -> NSPoint {
+            NSPoint(x: view.bounds.midX, y: view.bounds.midY)
+        }
+
+        for (start, end, expected, label) in [
+            (undoFirst, undoSecond, "undo", "dismissed → different dismissed, same title"),
+            (undoFirst, recallFirst, "recall first", "dismissed → recent, same UUID"),
+            (recallFirst, undoFirst, "undo", "recent → dismissed, same UUID"),
+            (recallFirst, recallSecond, "recall second", "recent → different recent, same title"),
+            (undoFirst, undoFirst, "undo", "dismissed → detached → same dismissed"),
+            (recallFirst, recallFirst, "recall first", "recent → detached → same recent"),
+        ] {
+            board.update(snapshot: start, settings: settings)
+            let held = try button()
+            held.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, in: board, at: center(held), from: held))
+            if start == end {
+                board.update(snapshot: BoardSnapshot(), settings: settings)
+                board.contentView?.layoutSubtreeIfNeeded()
+                XCTAssertTrue(held.isHiddenOrHasHiddenAncestor || held.window == nil)
+            }
+            board.update(snapshot: end, settings: settings)
+            let current = try button()
+            held.mouseUp(with: try makeMouseUpEvent(in: board, at: center(current), from: current))
+            XCTAssertEqual(actions, [], label)
+            actions.removeAll()
+            try performClick(on: current, in: board, at: center(current))
+            XCTAssertEqual(actions, [expected], label)
+            actions.removeAll()
+        }
+
+        for (snapshot, expected) in [(undoFirst, "undo"), (recallFirst, "recall first")] {
+            board.update(snapshot: snapshot, settings: settings)
+            let held = try button()
+            let down = try makeMouseEvent(type: .leftMouseDown, in: board, at: center(held), from: held)
+            let up = try makeMouseUpEvent(in: board, at: center(held), from: held)
+            held.mouseDown(with: down)
+            board.update(snapshot: BoardSnapshot(), settings: settings)
+            board.contentView?.layoutSubtreeIfNeeded()
+            XCTAssertTrue(held.isHiddenOrHasHiddenAncestor || held.window == nil)
+            held.mouseUp(with: up)
+            XCTAssertEqual(actions, [], "A release sent to the detached control must do nothing")
+            actions.removeAll()
+
+            board.update(snapshot: snapshot, settings: settings)
+            let repaintedTarget = try button()
+            repaintedTarget.mouseDown(with: try makeMouseEvent(
+                type: .leftMouseDown, in: board, at: center(repaintedTarget), from: repaintedTarget
+            ))
+            appearance.reduceTransparency.toggle()
+            board.refreshAppearance(settings: SettingsSnapshot(displayMode: .dedicatedBoard, privacyModeEnabled: true))
+            let repainted = try button()
+            XCTAssertTrue(repaintedTarget === repainted)
+            repaintedTarget.mouseUp(with: try makeMouseUpEvent(in: board, at: center(repainted), from: repainted))
+            XCTAssertEqual(actions, [expected], "Repainting the same target must not cancel its press")
+            actions.removeAll()
+        }
+    }
+
     func testHeldUndoToastPressDoesNotActivateCatchUpReplacement() throws {
         let title = "Review room"
         let note = DoorayNotification(recId: 1, title: title, subtitle: nil, body: "Review requested",
