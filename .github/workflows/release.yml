@@ -362,7 +362,8 @@ jobs:
             fail "Draft $TAG_NAME does not contain exactly the verified package pair."
           # Publishing defaults to forcing "Latest". Explicitly keep a newer
           # stable release; otherwise let GitHub select by date and version.
-          make_latest="$(list_pages "$releases" | jq -er --arg tag "$TAG_NAME" '
+          latest_policy() {
+            list_pages "$releases" | jq -er --arg tag "$TAG_NAME" '
               def version_key:
                 ltrimstr("v") | split(".") |
                 map(sub("^0+"; "") | [length, .]);
@@ -371,8 +372,14 @@ jobs:
                   .draft == false and .prerelease == false and
                   (.tag_name | test("^v[0-9]+[.][0-9]+[.][0-9]+$") and version_key > $target))
               then "false" else "legacy" end
-          ')"
+          '
+          }
+          make_latest="$(latest_policy)"
           verify_draft
           gh api "$releases/$release_id" --method PATCH -F draft=false -f "make_latest=$make_latest" |
             jq -e --arg tag "$TAG_NAME" --argjson id "$release_id" '.id == $id and .tag_name == $tag and .draft == false' >/dev/null
-          verify_remote_tag
+          verify_remote_tag || fail "Review the published release $release_id: the tag could not be verified after publication."
+          if [[ "$make_latest" == legacy ]]; then
+            after="$(latest_policy)" || fail "Review the published release $release_id: the final release list is unavailable."
+            [[ "$after" == legacy ]] || fail "Review the published release $release_id: a higher version appeared during publication. Check Latest before distributing."
+          fi

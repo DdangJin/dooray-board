@@ -190,6 +190,15 @@ Before publishing a verified draft, the publish job checks all release pages for
 If it finds one, it publishes the draft without making it latest.
 Otherwise, GitHub selects the latest release by creation date and version instead of forcing the newly published draft to be latest.
 
+#### Publication races
+
+Before a Release, protect the version tag from movement and coordinate a single publisher across **all** versions.
+The per-tag lock does not serialize different tags. GitHub does not atomically verify the tag and publish the draft.
+If the tag check fails after publication or a newer version appeared between checks, stop distribution.
+Inspect the release ID from the failure, the tag's peeled commit, the expected commit and package digest in the release marker,
+and the version returned by `/releases/latest`. The release may already be public even though the job failed.
+Do not move a tag, delete assets or change Latest automatically. Have a maintainer reconcile the discrepancy before retrying.
+
 #### Recovering an interrupted release upload
 
 An interrupted upload can leave a `starter` asset on GitHub. The publish job refuses to use unverified bytes and never deletes the asset.

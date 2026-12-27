@@ -2635,6 +2635,7 @@ case "$1 $2" in
             fi
         elif [[ $CASE == moved-create || $CASE == moved-existing ]] ||
              { [[ $CASE == moved-after-upload ]] && grep -q '^upload ' mutations; } ||
+             { [[ $CASE == moved-during-publish ]] && grep -q '^publish' mutations; } ||
              { [[ $CASE == starter-moved-tag && -e remote/assets-read ]]; }; then
             echo "commit $MOVED_SHA"
         else
@@ -2652,6 +2653,10 @@ case "$1 $2" in
         if [[ $CASE == latest-lookup-error && -e remote/assets-read ]]; then
             echo 'fixture: final release list lookup failed' >&2
             exit 1
+        fi
+        if [[ $CASE == concurrent-publish && -e remote/concurrent ]]; then
+            jq -s '[.[0:1], .[1:]]' "$state" remote/concurrent
+            exit 0
         fi
         if [[ $CASE == malformed-list ]]; then printf '[{}]\n'; exit 0; fi
         if [[ $CASE == duplicate ]]; then jq -s 'map([.])' "$state" "$state"
@@ -2712,6 +2717,9 @@ case "$1 $2" in
                     latest=${8#make_latest=}
                 elif [[ $# != 6 ]]; then
                     exit 1
+                fi
+                if [[ $CASE == concurrent-publish ]]; then
+                    jq -n '{id:43, tag_name:"v1.10.0", draft:false, prerelease:false}' > remote/concurrent
                 fi
                 printf 'publish\n' >> mutations
                 if [[ $CASE == still-draft ]]; then cat "$state"; exit 0; fi
@@ -2787,6 +2795,13 @@ SH
     seed_release absent
     publish_case lightweight '' "$all_writes"
     assert_published_pair
+
+    for race in moved-during-publish concurrent-publish; do
+        seed_release owned
+        cp "dist/$dmg" dist/SHA256SUMS.txt remote/
+        publish_case "$race" 'Review the published release' 'publish'
+        assert_published_pair
+    done
 
     for existing_version in v1.10.0 v1.2.2; do
         seed_release owned
@@ -2961,5 +2976,5 @@ SH
         (publish_case "published-size-$size" "$expected" '') || failed=1
     done
     [[ "$failed" == 0 ]] || exit 1
-    printf 'Release tag publication: 46 cases passed.\n'
+    printf 'Release tag publication: 48 cases passed.\n'
 )
