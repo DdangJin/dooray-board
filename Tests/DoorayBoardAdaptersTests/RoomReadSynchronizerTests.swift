@@ -74,20 +74,26 @@ struct RoomReadSynchronizerTests {
 
         init(
             sharedTitles: [String: Set<String>] = [:], callbackQueue: DispatchQueue? = nil, clock: FakeClock = FakeClock(),
+            readClockGeneration: @escaping @Sendable () -> UInt64 = { 0 },
             candidates: (@Sendable (String) -> Set<String>)? = nil,
-            publish: @escaping @Sendable ([ServerRoom], RoomDirectoryUpdate, @escaping @Sendable (Bool) -> Void) -> Void = { _, _, done in done(true) }
+            publish: @escaping @Sendable ([ServerRoom], RoomDirectoryUpdate, UInt64, @escaping @Sendable (Bool) -> Void) -> Void = { _, _, _, done in done(true) }
         ) {
             self.clock = clock
             scheduler = FakeScheduler(clock: clock)
             let (applied, completeLists, identified, identifiedDeliveries, order) = (applied, completeLists, identified, identifiedDeliveries, order)
-            sync = RoomReadSynchronizer(fetcher: fetcher, clock: clock, scheduler: scheduler, logger: logger, callbackQueue: callbackQueue, accountGenerationProvider: { [accountGeneration] _ in accountGeneration.value }, candidates: { title, host in
-                host == RoomReadSynchronizerTests.host ? candidates?(title) ?? sharedTitles[title] ?? [] : []
-            }) { rooms, update, host, _, published in
+            sync = RoomReadSynchronizer(
+                fetcher: fetcher, clock: clock, scheduler: scheduler, logger: logger, callbackQueue: callbackQueue,
+                accountGenerationProvider: { [accountGeneration] _ in accountGeneration.value },
+                readClockGeneration: readClockGeneration,
+                candidates: { title, host in
+                    host == RoomReadSynchronizerTests.host ? candidates?(title) ?? sharedTitles[title] ?? [] : []
+                }
+            ) { rooms, update, host, _, clockGeneration, published in
                 #expect(host == RoomReadSynchronizerTests.host)
                 applied.append(contentsOf: rooms)
                 completeLists.append(update == .complete)
                 order.append(contentsOf: rooms.map { "read \($0.receipt.channelId)" })
-                publish(rooms, update, published)
+                publish(rooms, update, clockGeneration, published)
             }
             sync.onResolved = { message, delivery in
                 identified.append(message)
@@ -374,7 +380,7 @@ struct RoomReadSynchronizerTests {
     func directoryTitlePublicationWakesIdentification() {
         let titles = LockedBox<Set<String>>([])
         let publishDirectory = LockedBox<(@Sendable () -> Void)?>(nil)
-        let h = Harness(candidates: { title in title == "홍길동" ? titles.value : [] }) { rooms, update, done in
+        let h = Harness(candidates: { title in title == "홍길동" ? titles.value : [] }) { rooms, update, _, done in
             guard update == .complete else { done(true); return }
             publishDirectory.withLock { $0 = {
                 titles.withLock { $0 = Set(rooms.filter { $0.title == "홍길동" }.map(\.receipt.channelId)) }
@@ -406,7 +412,7 @@ struct RoomReadSynchronizerTests {
     func changedTitleCandidatesInvalidateActiveLookup() {
         let titles = LockedBox<Set<String>>(["301"])
         let publishRoom = LockedBox<(@Sendable () -> Void)?>(nil)
-        let h = Harness(candidates: { title in title == "홍길동" ? titles.value : [] }) { _, update, done in
+        let h = Harness(candidates: { title in title == "홍길동" ? titles.value : [] }) { _, update, _, done in
             guard update == .read else { done(true); return }
             publishRoom.withLock { $0 = {
                 titles.withLock { _ = $0.insert("302") }
@@ -574,9 +580,12 @@ struct RoomReadSynchronizerTests {
                 apiHostProvider: { Self.host }
             )
             watcher.seedForTesting()
-            let h = Harness(clock: clock, candidates: { watcher.candidateChannelIds(forTitle: $0, tenantHost: Self.host) }) { rooms, update, done in
+            let h = Harness(
+                clock: clock, readClockGeneration: { watcher.captureReadClockGeneration() },
+                candidates: { watcher.candidateChannelIds(forTitle: $0, tenantHost: Self.host) }
+            ) { rooms, update, generation, done in
                 watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0,
-                                          update: update, published: done)
+                                          update: update, originatingClockGeneration: generation, published: done)
                 watcher.syncForTesting()
             }
             let rooms = [
@@ -859,6 +868,78 @@ struct RoomReadSynchronizerTests {
         #expect(h.fetcher.logRequests.elements == ["101", "101", "101"])
     }
 
+    @Test("A fully read detail keeps only sequence evidence across a clock rollback", arguments: [false, true])
+    func heldRoomDetailAcrossClockRollback(rollsBack: Bool) throws {
+        try withTempDirectory { dir in
+            let clock = FakeClock()
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
+                clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil,
+                apiHostProvider: { Self.host }
+            )
+            let events = LockedArray<ReadSyncEvent>()
+            watcher.onEvent = { events.append($0) }
+            watcher.seedForTesting()
+            let h = Harness(clock: clock, readClockGeneration: { watcher.captureReadClockGeneration() }, publish: { rooms, update, generation, done in
+                watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0,
+                                          update: update, originatingClockGeneration: generation, published: done)
+                watcher.syncForTesting()
+            })
+            h.send(.connected)
+            events.removeAll()
+
+            let requestedAt = clock.now()
+            h.fetcher.details.value = ["101": h.room("101", title: "Room", seq: 12, read: 8, unread: 0)]
+            h.fetcher.holdsDetails.value = true
+            h.send(.read(channelId: "101", through: 8))
+            let release = try #require(h.fetcher.heldDetail.withLock { held in defer { held = nil }; return held })
+            if rollsBack { clock.advance(by: -3_600) }
+            let fresh = clock.now()
+            #expect(!watcher.isAlreadyRead(channelId: "101", title: "Room", deliveredDate: fresh,
+                                           tenantHost: Self.host, accountGeneration: 0))
+
+            release()
+            h.sync.flushForTesting()
+            #expect(events.elements == [.roomsRead(
+                [RoomReadReceipt(channelId: "101", through: 12, unsequencedThrough: rollsBack ? nil : requestedAt)],
+                tenantHost: Self.host, accountGeneration: 0
+            )])
+            #expect(watcher.isAlreadyRead(channelId: "101", title: "Room", deliveredDate: fresh,
+                                          tenantHost: Self.host, accountGeneration: 0) == !rollsBack)
+            #expect(h.fetcher.logRequests.elements.isEmpty)
+        }
+    }
+
+    enum RoomDetailReadEvidence: CaseIterable {
+        case omittedCount, omittedCountWithUnreadLog, explicitZero, receiptReachesLatest
+    }
+
+    @Test("Only verified server evidence establishes a fully read room",
+          arguments: RoomDetailReadEvidence.allCases)
+    func roomDetailUnreadCountEvidence(evidence: RoomDetailReadEvidence) throws {
+        let h = Harness()
+        h.send(.connected)
+        let unreadField = evidence == .explicitZero ? #","unreadCount":0"# : ""
+        let detail = Data(#"{"result":{"content":{"channelId":"101","type":"private","seq":12,"readSeq":8\#(unreadField)}}}"#.utf8)
+        let room = try #require(DoorayRoomSummary.decode(detail)?.first)
+        h.fetcher.details.value = ["101": room]
+
+        let now = h.clock.now()
+        let firstUnread = now.addingTimeInterval(-20)
+        let fullyRead = evidence == .explicitZero || evidence == .receiptReachesLatest
+        h.fetcher.pages.value["101"] = evidence == .omittedCountWithUnreadLog
+            ? page(hasPrev: true, entry(8, room: "101", at: firstUnread.addingTimeInterval(-10)),
+                   entry(9, room: "101", at: firstUnread), entry(12, room: "101", at: now))
+            : page(hasPrev: true, entry(12, room: "101", at: now))
+        h.send(.read(channelId: "101", through: evidence == .receiptReachesLatest ? 12 : 8))
+
+        let cutoff = fullyRead ? now : evidence == .omittedCountWithUnreadLog ? firstUnread.addingTimeInterval(-1) : nil
+        #expect(h.applied.elements.map(\.receipt) == [
+            RoomReadReceipt(channelId: "101", through: fullyRead ? 12 : 8, unsequencedThrough: cutoff),
+        ])
+        #expect(h.fetcher.logRequests.elements == (fullyRead ? [] : ["101"]))
+    }
+
     @Test("A read arriving during its own lookup is looked up again")
     func readDuringLookupIsNotLost() {
         let h = Harness()
@@ -1067,10 +1148,11 @@ struct RoomReadSynchronizerTests {
 
             let fetcher = StubFetcher()
             let synchronizer = RoomReadSynchronizer(
-                fetcher: fetcher, clock: clock, callbackQueue: nil, accountGenerationProvider: { _ in generation.value }
-            ) { rooms, update, host, owner, published in
+                fetcher: fetcher, clock: clock, callbackQueue: nil, accountGenerationProvider: { _ in generation.value },
+                readClockGeneration: { watcher.captureReadClockGeneration() }
+            ) { rooms, update, host, owner, clockGeneration, published in
                 watcher.recordServerRooms(rooms, tenantHost: host, accountGeneration: owner,
-                                          update: update, published: published)
+                                          update: update, originatingClockGeneration: clockGeneration, published: published)
             }
             func enqueueDirectory(_ id: String, _ title: String) {
                 fetcher.directory.value = [

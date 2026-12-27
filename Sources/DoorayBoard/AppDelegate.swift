@@ -119,15 +119,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let roomReadSynchronizer = RoomReadSynchronizer(
             fetcher: attachmentEnricher, clock: clock, logger: logger,
             accountGenerationProvider: { attachmentEnricher.confirmedRoomAccountGeneration(forHost: $0) },
+            readClockGeneration: { doorayLogWatcher.captureReadClockGeneration() },
             candidates: { [weak doorayLogWatcher] title, tenantHost in
                 doorayLogWatcher?.candidateChannelIds(forTitle: title, tenantHost: tenantHost) ?? []
             }
-        ) { [weak doorayLogWatcher] rooms, update, tenantHost, accountGeneration, published in
+        ) { [weak doorayLogWatcher] rooms, update, tenantHost, accountGeneration, clockGeneration, published in
             guard let doorayLogWatcher else { published(false); return }
             doorayLogWatcher.recordServerRooms(
                 rooms, tenantHost: tenantHost, accountGeneration: accountGeneration, update: update,
                 isAccountCurrent: { attachmentEnricher.confirmedRoomAccountGeneration(forHost: tenantHost) == accountGeneration },
-                published: published
+                originatingClockGeneration: clockGeneration, published: published
             )
         }
         threadReplyWatcher.onRoomSyncSignal = { signal, tenantHost, socketMemberId in

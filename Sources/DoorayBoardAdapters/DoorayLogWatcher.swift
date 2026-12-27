@@ -510,13 +510,18 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
     }
 
+    /// Captures the local read clock before a lookup produces date-based evidence.
+    public func captureReadClockGeneration() -> UInt64 {
+        mapLock.withLock { observeReadClockLocked(at: clock.now()) }
+    }
+
     /// Adopts titles and read positions confirmed by the server, so read sync works without the Messenger log.
     public func recordServerRooms(
         _ rooms: [ServerRoom], tenantHost: String?, accountGeneration: UInt64, update: RoomDirectoryUpdate = .read,
         isAccountCurrent: @escaping @Sendable () -> Bool = { true },
-        published: @escaping @Sendable (Bool) -> Void = { _ in }
+        originatingClockGeneration: UInt64? = nil, published: @escaping @Sendable (Bool) -> Void = { _ in }
     ) {
-        let clockGeneration = mapLock.withLock { observeReadClockLocked(at: clock.now()) }
+        let clockGeneration = originatingClockGeneration ?? captureReadClockGeneration()
         watchQueue.async { [weak self] in
             var accepted = false
             defer { published(accepted) }
