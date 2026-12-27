@@ -1030,6 +1030,122 @@ struct RoomReadSynchronizerTests {
         #expect(h.completeLists.elements == [true, true, false])
     }
 
+    enum InterruptedSocketRead: CaseIterable {
+        case detail, log, publication, queued, omittedCursor, profileSwitch, failedRecovery
+    }
+
+    @Test("Only fresh same-account evidence can finish a socket read interrupted by reconnect",
+          arguments: InterruptedSocketRead.allCases)
+    func reconnectRecoversInterruptedSocketRead(stage: InterruptedSocketRead) throws {
+        let clock = FakeClock()
+        let scheduler = FakeScheduler(clock: clock)
+        let board = BoardEngine(
+            clock: clock, calendar: SystemCalendar(),
+            settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(displayMode: .dedicatedBoard)),
+            scheduler: scheduler
+        )
+        let fetcher = StubFetcher()
+        let generation = LockedBox(UInt64(0))
+        let holdPublication = LockedBox(stage == .publication)
+        let heldPublication = LockedBox<(@Sendable () -> Void)?>(nil)
+        let publishedReads = LockedArray<RoomReadReceipt>()
+        let sync = RoomReadSynchronizer(
+            fetcher: fetcher, clock: clock, scheduler: scheduler, callbackQueue: nil,
+            accountGenerationProvider: { _ in generation.value }, readClockGeneration: { 0 }
+        ) { rooms, update, host, owner, _, isCurrent, done in
+            let receipts = rooms.map(\.receipt)
+            let apply: @Sendable () -> Void = {
+                guard isCurrent() else { done(.rejected); return }
+                board.markRoomsRead(receipts, tenantHost: host, accountGeneration: owner,
+                                    replacesDirectory: update != .read)
+                if update == .read { publishedReads.append(contentsOf: receipts) }
+                done(.accepted)
+            }
+            if update == .read, holdPublication.value {
+                heldPublication.value = apply
+            } else {
+                apply()
+            }
+        }
+        func send(_ signal: RoomSyncSignal) {
+            sync.handle(signal, tenantHost: Self.host, connectedAccountGeneration: generation.value)
+            sync.flushForTesting()
+        }
+        func room(_ id: String = "101", read: Int64?, latest: Int64 = 9) -> DoorayRoomSummary {
+            DoorayRoomSummary(channelId: id, title: "Room \(id)", seq: latest,
+                              readSeq: read, unreadCount: latest - (read ?? 4), updatedAt: clock.now())
+        }
+        func visible() -> [Int64] { board.snapshot.cards.flatMap(\.messages).compactMap(\.channelSeq).sorted() }
+
+        fetcher.directory.value = [room(read: 4), room("102", read: 4)]
+        send(.connected)
+        let messages = (5...7).map { seq in
+            var item = NotificationClassifier.makeNotification(
+                recId: Int64(seq), title: "Room 101", subtitle: nil, body: "Message \(seq)",
+                deliveredDate: clock.now(), isTest: false, rule: MentionRule()
+            )
+            item.tenantHost = Self.host
+            item.roomReadAccountGeneration = 0
+            item.channelId = "101"
+            item.channelSeq = Int64(seq)
+            return item
+        }
+        board.showBatch(messages, bypassFilter: true)
+        try #require(visible() == [5, 6, 7])
+
+        fetcher.details.value = ["101": room(read: 8), "102": room("102", read: 5)]
+        fetcher.holdsDetails.value = stage != .log && stage != .publication
+        if stage == .log { fetcher.heldLogRoom.value = "101" }
+        let firstRoom = stage == .queued ? "102" : "101"
+        send(.read(channelId: firstRoom, through: 5))
+        let multipleHints = stage == .queued || stage == .omittedCursor
+        if multipleHints {
+            // A weaker hint must not overwrite the strongest one.
+            send(.read(channelId: "101", through: 6))
+            send(.read(channelId: "101", through: 5))
+        }
+        #expect(fetcher.requests.elements == ["all", firstRoom])
+        #expect(visible() == [5, 6, 7])
+        let stale: @Sendable () -> Void
+        switch stage {
+        case .log: stale = try #require(fetcher.heldLog.value)
+        case .publication: stale = try #require(heldPublication.value)
+        default: stale = try #require(fetcher.heldDetail.value)
+        }
+
+        send(.disconnected)
+        if stage == .profileSwitch { generation.value = 1 }
+        holdPublication.value = false
+        fetcher.holdsDetails.value = false
+        fetcher.heldLogRoom.value = nil
+        fetcher.directory.value = [room(read: stage == .omittedCursor ? nil : 4), room("102", read: 5)]
+        fetcher.details.value = stage == .failedRecovery ? [:] : ["101": room(read: 4)]
+        let through: Int64 = multipleHints ? 6 : 5
+        let unreadAt = clock.now().addingTimeInterval(30)
+        fetcher.pages.value = [
+            "101": page(entry(through, room: "101", at: clock.now()), entry(through + 1, room: "101", at: unreadAt)),
+            "102": page(entry(5, room: "102", at: clock.now()), entry(6, room: "102", at: unreadAt)),
+        ]
+        send(.connected)
+
+        let recovered = stage != .profileSwitch && stage != .failedRecovery
+        let expectedRequests = ["all", firstRoom, "all"] + (stage == .profileSwitch ? [] : ["101"])
+        let expectedReceipts = recovered ? [
+            RoomReadReceipt(channelId: "101", through: through, unsequencedThrough: unreadAt.addingTimeInterval(-1)),
+        ] : []
+        let expectedVisible = recovered ? Array((through + 1)...7) : [5, 6, 7]
+        #expect(fetcher.requests.elements == expectedRequests)
+        #expect(publishedReads.elements.filter { $0.channelId == "101" } == expectedReceipts)
+        #expect(visible() == expectedVisible)
+
+        stale()
+        sync.flushForTesting()
+        scheduler.advance(by: 180, drain: sync.flushForTesting)
+        #expect(fetcher.requests.elements == expectedRequests)
+        #expect(publishedReads.elements.filter { $0.channelId == "101" } == expectedReceipts)
+        #expect(visible() == expectedVisible)
+    }
+
     enum MissingDirectoryCursor: CaseIterable {
         case advanced, advancedAfterSequenceOnlyDetail, advancedWithIncompleteLog
         case unchanged, unchangedWithUnappliedCutoff, rejectedSequenceOnlyDetail, noDetail

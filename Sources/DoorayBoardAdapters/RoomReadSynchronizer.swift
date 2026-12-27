@@ -288,7 +288,9 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private var canIdentifyByTitle: Bool { hasCompleteTitles && directoryWatcher?.hasUsableTitleDirectory != false }
     private var membershipRetriedThrough: UInt64 = 0
     private var pendingPublications = 0
-    private var waitingReads: [(id: String, through: Int64)] = []
+    private typealias SocketRead = (id: String, through: Int64)
+    private var waitingReads: [SocketRead] = []
+    private var activeSocketRead: SocketRead?
     private var waitingDirectoryReads: ArraySlice<DirectoryRead> = []
     private var remainingCutoffBudget = directoryCutoffBatchSize
     private var cutoffBatchPause: (any SchedulerToken)?
@@ -424,15 +426,19 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 self.loadDirectory()
             }
         case .read(let id, let through):
+            let connection = connectionLock.withLock { latestConnection }
             queue.async { [weak self] in
-                guard let self else { return }
-                guard self.tenantHost == tenantHost, self.isCurrentConnection else { return }
+                guard let self, self.connection == connection, self.tenantHost == tenantHost,
+                      let accountGeneration = self.accountGeneration,
+                      self.accountGenerationProvider(tenantHost) == accountGeneration else { return }
                 if let index = self.waitingReads.firstIndex(where: { $0.id == id }) {
                     self.waitingReads[index].through = max(self.waitingReads[index].through, through)
                 } else {
                     self.waitingReads.append((id, through))
                 }
-                self.lookUpNextRead()
+                // A hint received before disconnect still belongs to this account.
+                // Let reset move it to recovery rather than starting work on a closing connection.
+                if self.isLatestConnection(connection) { self.lookUpNextRead() }
             }
         }
     }
@@ -521,6 +527,10 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         hasCompleteTitles = false
         membershipRetriedThrough = 0
         pendingPublications = 0
+        // Retain only the hint needed to choose fresh work, never the old lookup or publication.
+        if let activeSocketRead { preserveReadHint(activeSocketRead) }
+        for hint in waitingReads { preserveReadHint(hint) }
+        activeSocketRead = nil
         waitingReads.removeAll()
         waitingDirectoryReads = []
         remainingCutoffBudget = Self.directoryCutoffBatchSize
@@ -581,6 +591,11 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private func recordFailedRead(_ id: String, requested: Int64? = nil, retryOnFailure: Bool = true) {
         failedReads[id] = ReadFailure(requested: requested, exhaustedOn: retryOnFailure ? nil : connection)
         if retryOnFailure { scheduleDirectoryReload(for: .recovery) }
+    }
+
+    private func preserveReadHint(_ hint: SocketRead) {
+        let requested = max(hint.through, failedReads[hint.id]?.requested ?? hint.through)
+        failedReads[hint.id] = ReadFailure(requested: requested, exhaustedOn: nil)
     }
 
     private func advanceReadPosition(_ id: String, through: Int64) {
@@ -762,8 +777,9 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         if !waitingReads.isEmpty {
             let (id, through) = waitingReads.removeFirst()
             waitingDirectoryReads.removeAll { $0.id == id }
-            lookUpDetail(id, requested: max(through, failedReads[id]?.requested ?? through, directoryReadPositions[id] ?? through),
-                         retryOnFailure: true)
+            let requested = max(through, failedReads[id]?.requested ?? through, directoryReadPositions[id] ?? through)
+            activeSocketRead = (id, requested)
+            lookUpDetail(id, requested: requested, retryOnFailure: true)
             return
         }
         guard !waitingDirectoryReads.isEmpty, cutoffBatchPause == nil else { return }
@@ -859,6 +875,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     }
 
     private func finishLookup() {
+        activeSocketRead = nil
         isLookingUp = false
         lookUpNextRead()
         identifyNext()
@@ -879,6 +896,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         logger?.log("read-sync", "roomRead", level: .debug, fields: fields)
         publish([room], update: .read, clockGeneration: clockGeneration) { sync, publication in
             defer {
+                sync.activeSocketRead = nil
                 sync.isLookingUp = false
                 sync.lookUpNextRead()
             }
