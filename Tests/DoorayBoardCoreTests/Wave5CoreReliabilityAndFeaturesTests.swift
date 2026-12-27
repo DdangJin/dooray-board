@@ -416,7 +416,11 @@ struct Wave5CoreReliabilityAndFeaturesTests {
             recId: 26, title: "CI방", subtitle: nil, body: "빌드 완료", cleanBody: "빌드 완료",
             priority: .bot, deliveredDate: h.clock.now(), isTest: false, channelId: "802"
         )
-        _ = h.engine.showBatch([notification], bypassFilter: false)
+        let arrival = h.engine.showBatch([notification], bypassFilter: false)
+        #expect(arrival.filter {
+            if case .requestAttachmentEnrichment = $0 { return true }
+            return false
+        } == [.requestAttachmentEnrichment(notification: notification, channelId: "802")])
         let initial = try #require(h.engine.snapshot.pausedCatchUpSummary)
         try #require(h.engine.snapshot.pausedArrivalCount == 1)
         try #require(!initial.contains("중요"))

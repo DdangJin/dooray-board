@@ -168,6 +168,95 @@ struct RoomReadSynchronizerTests {
         #expect(h.fetcher.logRequests.elements.count == requests)
     }
 
+    enum PausedWebhookIdentification: CaseIterable { case unread, alreadyRead, ambiguous }
+
+    @Test("Paused webhook attachment mentions wait for unique unread room identification",
+          arguments: PausedWebhookIdentification.allCases)
+    func pausedWebhookAttachmentAfterRoomIdentification(identification: PausedWebhookIdentification) throws {
+        let title = "Grafana Alerts"
+        let body = "Grafana: [FIRING:1] High CPU Usage"
+        let h = Harness(sharedTitles: [title: ["201", "202"]])
+        let settings = InMemorySettingsStore(initial: SettingsSnapshot(
+            displayMode: .dedicatedBoard, filterMode: .priorityAll, mentionKeywords: ["@dev"], isPaused: true
+        ))
+        let board = BoardEngine(clock: h.clock, calendar: SystemCalendar(), settingsStore: settings, scheduler: h.scheduler)
+        let resolutions = LockedArray<DoorayNotification>()
+        let correlationEffects = LockedArray<BoardEffect>()
+        h.sync.onResolved = { message, id in
+            resolutions.append(message)
+            correlationEffects.append(contentsOf: board.correlateReply(message, with: id))
+        }
+        func requests(_ effects: [BoardEffect]) -> [BoardEffect] {
+            effects.filter { if case .requestAttachmentEnrichment = $0 { return true }; return false }
+        }
+
+        let at = h.clock.now()
+        let delivery = h.delivery(1, title, body, at: at)
+        try #require(delivery.priority == .bot && delivery.channelId == nil)
+        #expect(requests(board.showBatch([delivery])).isEmpty)
+        let initialDigest = try #require(board.snapshot.pausedCatchUpSummary)
+        try #require(!initialDigest.contains("중요"))
+
+        let attachment = NotificationAttachment(title: nil, text: "@dev 확인", titleLink: nil, colorHex: nil)
+        func webhookLog(in room: String) -> DoorayChannelLogsPage {
+            page(DoorayChannelLogEntry(
+                id: "5", channelId: room, seq: 5, type: 1, senderId: nil, senderName: delivery.sender,
+                sentAt: at, text: delivery.cleanBody, isBotMessage: true, attachment: attachment
+            ))
+        }
+        h.fetcher.pages.value = [
+            "201": webhookLog(in: "201"), "202": identification == .ambiguous ? webhookLog(in: "202") : page(),
+        ]
+        h.send(.connected)
+        if identification == .alreadyRead {
+            let receipt = RoomReadReceipt(channelId: "201", through: 5, unsequencedThrough: nil)
+            _ = board.markRoomsRead([receipt], tenantHost: Self.host, accountGeneration: 0)
+            #expect(board.snapshot.pausedCatchUpSummary == initialDigest)
+        }
+        h.resolve(delivery)
+        #expect(h.fetcher.logRequests.elements == ["201", "202"])
+        #expect(board.snapshot.cards.isEmpty)
+
+        if identification == .alreadyRead {
+            #expect(resolutions.elements.map(\.channelId) == ["201"])
+            #expect(requests(correlationEffects.elements).isEmpty)
+            #expect(board.snapshot.pausedArrivalCount == 0)
+            #expect(board.snapshot.pausedCatchUpSummary == nil)
+            return
+        }
+        #expect(board.snapshot.pausedCatchUpSummary == initialDigest)
+        if identification == .ambiguous {
+            #expect(resolutions.elements.isEmpty)
+            #expect(requests(correlationEffects.elements).isEmpty)
+            return
+        }
+        let resolved = try #require(resolutions.elements.first)
+        let request = try #require(requests(correlationEffects.elements).first)
+        #expect(requests(correlationEffects.elements).count == 1)
+        guard case .requestAttachmentEnrichment(let item, "201") = request else {
+            Issue.record("Expected enrichment for the identified room")
+            return
+        }
+        #expect(item.id == delivery.id && item.channelId == "201" && item.channelSeq == 5)
+        #expect(requests(board.correlateReply(resolved, with: delivery.id)).isEmpty)
+
+        let stale = board.applyAttachment(notificationId: item.id, channelId: "202", attachment: attachment)
+        #expect(!stale.applied && stale.effects.isEmpty)
+        #expect(board.snapshot.pausedCatchUpSummary == initialDigest)
+
+        let completion = board.applyAttachment(notificationId: item.id, channelId: "201", attachment: attachment)
+        #expect(completion.applied)
+        #expect(completion.effects.contains(.notifyActiveCountChanged(0)))
+        #expect(board.snapshot.pausedCatchUpSummary == "일시정지 중 알림 1건 · 중요 1건 · 주요: \(title)")
+        #expect(board.snapshot.cards.isEmpty)
+
+        settings.update { $0.isPaused = false }
+        #expect(requests(board.openPausedArrivals()).isEmpty)
+        let replayed = try #require(board.snapshot.cards.first?.messages.first)
+        #expect(replayed.id == delivery.id && replayed.priority == .mention && replayed.attachment == attachment)
+        #expect(board.snapshot.pausedArrivalCount == 0)
+    }
+
     @Test("A truncated room log cannot establish uniqueness until it covers the matching window",
           arguments: [false, true])
     func truncatedCandidateLogDoesNotProveUniqueness(hiddenMatch: Bool) {

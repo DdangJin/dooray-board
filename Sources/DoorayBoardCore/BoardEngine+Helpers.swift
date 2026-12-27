@@ -310,9 +310,13 @@ extension BoardEngine {
         func room(of message: DoorayNotification) -> String? {
             message.thread?.channelId ?? message.channelId
         }
-        func queueCorrectedAttachment(_ message: DoorayNotification, previousRoom: String?) {
-            if previousRoom != room(of: message), NotificationClassifier.shouldEnrich(message),
-               message.recId > 0 || message.mediaKind != nil || !message.isThread {
+        func queueCorrectedAttachment(
+            _ message: DoorayNotification, previousRoom: String?, forPausedArrival: Bool = false
+        ) {
+            guard previousRoom != room(of: message),
+                  message.recId > 0 || message.mediaKind != nil || !message.isThread else { return }
+            if forPausedArrival ? canQueueForMentionPromotionLocked(message, settings: settings)
+                : NotificationClassifier.shouldEnrich(message) {
                 correctedAttachmentRequest = message
             }
         }
@@ -440,9 +444,15 @@ extension BoardEngine {
             if matchedID == nil, queued.id == item.id,
                !settings.isEffectivelyPaused(at: now, calendar: calendar.calendar) {
                 pausedArrivals.remove(at: index)
-            } else if let (_, changed, _, _) = merge(&pausedArrivals), changed,
-                      !resolvedReadIDs.contains(queued.id), excluded(pausedArrivals[index], category: "app") {
-                pausedArrivals.remove(at: index)
+            } else if let (mergedIndex, changed, previousRoom, _) = merge(&pausedArrivals), changed {
+                let message = pausedArrivals[mergedIndex]
+                if !resolvedReadIDs.contains(message.id) {
+                    if excluded(message, category: "app") {
+                        pausedArrivals.remove(at: mergedIndex)
+                    } else {
+                        queueCorrectedAttachment(message, previousRoom: previousRoom, forPausedArrival: true)
+                    }
+                }
             }
             updatePausedCatchUpSnapshotLocked()
         }
