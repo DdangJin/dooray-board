@@ -1167,11 +1167,9 @@ public enum ScreenMatcher {
             return sameMonitor
         }
         if let preferredDisplayId {
-            // A saved ID must still have the same name, allowing macOS duplicate-display numbering.
-            // It cannot stand in for a saved UUID when the display reports a different one: macOS reuses IDs.
             guard let preferred = displays.first(where: { $0.displayId == preferredDisplayId }),
-                  preferredDisplayUUID == nil || preferred.uuid == nil,
-                  areCompatibleDisplayNames(preferred.name, targetName) else { return nil }
+                  matchesDisplayIdentity(preferred, name: targetName, id: preferredDisplayId, uuid: preferredDisplayUUID)
+            else { return nil }
             return preferred
         }
         if let exact = displays.first(where: { $0.name == targetName }) {
@@ -1196,6 +1194,14 @@ public enum ScreenMatcher {
             preferredDisplayUUID: settings.targetDisplayUUID,
             in: displays
         )
+    }
+
+    static func matchesDisplayIdentity(_ display: DisplayDescriptor, name: String, id: UInt32, uuid: String?) -> Bool {
+        if let currentUUID = display.uuid, let uuid {
+            return currentUUID == uuid
+        }
+        // macOS can reuse IDs; require the name too, allowing only duplicate-display numbering.
+        return display.displayId == id && areCompatibleDisplayNames(display.name, name)
     }
 
     private static func areCompatibleDisplayNames(_ lhs: String, _ rhs: String) -> Bool {

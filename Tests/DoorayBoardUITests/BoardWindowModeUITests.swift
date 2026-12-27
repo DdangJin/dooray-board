@@ -806,6 +806,46 @@ final class BoardWindowModeUITests: XCTestCase {
         XCTAssertEqual(coordinator.boardPanelForTesting?.frame, NSRect(displayRect: dragged))
     }
 
+    func testRenumberedDisplayWithoutUUIDFitsAndRestoresOpenBoard() throws {
+        func display(number: Int, width: Double) -> DisplayDescriptor {
+            let frame = DisplayRect(x: -5000, y: -5000, width: width, height: 1080)
+            return DisplayDescriptor(
+                displayId: 20, name: "External (\(number))", frame: frame, visibleFrame: frame, isPrimary: false
+            )
+        }
+
+        let original = display(number: 2, width: 1920)
+        let saved = DisplayRect(x: -3950, y: -4900, width: 800, height: 600)
+        let settings = windowSettings(target: original, saved: saved)
+        let box = DisplaysBox([original])
+        let coordinator = OverlayCoordinator(
+            displaysProvider: { box.displays },
+            settingsProvider: { settings },
+            motionInputProvider: { AccessibilityMotionInput(reduceMotion: true) },
+            snoozeOptionsProvider: { [] }
+        )
+        defer { coordinator.stop() }
+
+        var committedFrames: [DisplayRect] = []
+        coordinator.onBoardWindowFrameCommitted = { frame, _, _ in committedFrames.append(frame) }
+        coordinator.apply([.renderBoard(boardSnapshot())])
+        let panel = try XCTUnwrap(coordinator.boardPanelForTesting)
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved)
+
+        box.displays = [display(number: 3, width: 1600)]
+        coordinator.relayoutIfNeeded()
+        XCTAssertTrue(coordinator.boardPanelForTesting === panel)
+        XCTAssertEqual(
+            DisplayRect(nsRect: panel.frame), DisplayRect(x: -4200, y: -4900, width: 800, height: 600),
+            "Renumbering must not discard the prior visible bounds needed to fit the board"
+        )
+
+        box.displays = [display(number: 3, width: 1920)]
+        coordinator.relayoutIfNeeded()
+        XCTAssertEqual(DisplayRect(nsRect: panel.frame), saved)
+        XCTAssertTrue(committedFrames.isEmpty, "The temporary fit must not replace the saved frame")
+    }
+
     private func controlState(settings: SettingsSnapshot) -> QuickControlState {
         QuickControlState(
             settings: settings,

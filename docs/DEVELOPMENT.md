@@ -89,6 +89,7 @@ Data-flow and security overview: [ARCHITECTURE.md](ARCHITECTURE.md). User setup 
 - **Accessibility & power**: honor `MotionPolicy.shouldReduceMotion` on all animation/pixel-shift paths, plus Increase Contrast, Reduce Transparency (opaque fallback `NSVisualEffectView(state: .inactive)` in `GlassSurfaceFactory`), VoiceOver; refresh on accessibility/power-state notifications.
 - **Monitors**: `ScreenMatcher.resolveTargetDisplay(for:in:)` finds the saved display UUID first, because macOS can assign a new `NSScreenNumber` on reconnect. When either side has no UUID, it requires the saved `NSScreenNumber` and a compatible name. Only a trailing macOS duplicate-display number can differ, such as `DELL (2)` → `DELL (3)`. A display reporting a different UUID never matches.
   - Only name-only selections fall back from exact name to case-insensitive substring. `cliDisplayOverride` is always name-only.
+  - Window placement uses the same saved display identity rules to decide whether to reuse previous visible bounds. It never uses the name-only substring fallback for this comparison.
   - `AppSessionCoordinator.syncTargetDisplayIdentity(with:)` records the current ID and UUID at launch and on screen changes.
   - Display controls submit the UUID of the listed choice, not a fresh lookup by numeric ID when the click is handled.
 - **Korean copy**: always use natural counters (`"대화방 N개"`, `"BOT N건"`, `"중요 N건"`, `"숨긴 대화방 관리"`); never abbreviate room counts with a bare `"방"` suffix.

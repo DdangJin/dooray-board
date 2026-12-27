@@ -333,10 +333,12 @@ struct CoreBaselineTests {
     ])
     func screenMatcherRequiresExactNameOrNumberedSuffix(saved: String, current: String, matches: Bool) {
         let rect = DisplayRect(x: 0, y: 0, width: 1920, height: 1080)
+        let previous = DisplayDescriptor(displayId: 20, name: saved, frame: rect, visibleFrame: rect, isPrimary: false)
         let candidate = DisplayDescriptor(displayId: 20, name: current, frame: rect, visibleFrame: rect, isPrimary: false)
 
         #expect(ScreenMatcher.resolveTargetDisplay(named: saved, preferredDisplayId: 20, in: [candidate])
                 == (matches ? candidate : nil))
+        #expect(BoardWindowGeometry.isSameDisplay(previous, candidate) == matches)
     }
 
     @Test(arguments: [
@@ -356,9 +358,15 @@ struct CoreBaselineTests {
             displayId: id, name: "DELL (3)", frame: rect, visibleFrame: rect, isPrimary: false, uuid: uuid
         )
 
+        let previous = DisplayDescriptor(
+            displayId: 3, name: "DELL (2)", frame: rect, visibleFrame: rect, isPrimary: false, uuid: "monitor-a"
+        )
         #expect(ScreenMatcher.resolveTargetDisplay(
-            named: "DELL (2)", preferredDisplayId: 3, preferredDisplayUUID: "monitor-a", in: [primary, connected]
+            named: previous.name, preferredDisplayId: previous.displayId, preferredDisplayUUID: previous.uuid,
+            in: [primary, connected]
         ) == (matches ? connected : nil))
+        #expect(BoardWindowGeometry.isSameDisplay(previous, connected) == matches)
+        #expect(BoardWindowGeometry.isSameDisplay(connected, previous) == matches)
     }
 
     @Test("SettingsSnapshot pause state and quiet overrides advance deterministically with FakeClock")
