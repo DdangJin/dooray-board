@@ -1096,6 +1096,7 @@ copy_package_fixture() {
 #!/bin/bash
 set -eu
 [[ "$1" == build ]] || exit 1
+if [[ -n ${BUILD_EVENTS:-} ]]; then printf 'build\n' >> "$BUILD_EVENTS"; fi
 if [[ "${!#}" == --show-bin-path ]]; then
     printf '%s\n' "$DMG_FIXTURE/payload"$'\n'
 fi
@@ -1119,11 +1120,19 @@ SH
 #!/bin/bash
 set -eu
 target=${!#}
+case "$SIGN_IDENTITY" in
+    -) signer=- ;;
+    'Developer ID Application: Fixture'|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)
+        signer=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA ;;
+    'Developer ID Application Fixture'|BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB)
+        signer=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB ;;
+    *) exit 2 ;;
+esac
 case "$*" in
     "--verify --deep --strict "*) [[ -d "$target" ]]; event=verify-app ;;
-    "--force --deep --options runtime --timestamp --sign $SIGN_IDENTITY "*) [[ -d "$target" ]]; event=sign-hardened-app ;;
-    "--force --deep --sign $SIGN_IDENTITY "*) [[ -d "$target" ]]; event=sign-app ;;
-    "--force --timestamp --sign $SIGN_IDENTITY "*) [[ -f "$target" ]]; event=sign-dmg ;;
+    "--force --deep --options runtime --timestamp --sign $signer "*) [[ -d "$target" ]]; event=sign-hardened-app ;;
+    "--force --deep --sign $signer "*) [[ -d "$target" ]]; event=sign-app ;;
+    "--force --timestamp --sign $signer "*) [[ -f "$target" ]]; event=sign-dmg ;;
     *) exit 2 ;;
 esac
 if [[ -n ${SIGN_EVENTS:-} ]]; then printf '%s\n' "$event" >> "$SIGN_EVENTS"; fi
@@ -1134,7 +1143,7 @@ set -eu
 [[ "$*" == 'find-identity -v -p codesigning' ]]
 if [[ "$FAIL_PHASE" == identity-lookup ]]; then exit 1; fi
 cat <<'IDS'
-  1) BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB "Fixture Local Signer"
+  1) BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB "Developer ID Application Fixture"
   2) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "Developer ID Application: Fixture"
      2 valid identities found
 IDS
@@ -1257,14 +1266,18 @@ SH
         fi
         exit 1
     }
-    package() {
-        local status=0 writer="${3:-new}" log="$work/log${3:+-$3}"
-        PATH="$work/bin:$PATH" OUTPUT_DIR="$output" DMG_NAME="$dmg" FAIL_PHASE="$1" \
+    run_package() {
+        local status=0 phase="$1" expected_status="$2" writer="${3:-new}" log="$work/log${3:+-$3}"
+        shift 3
+        PATH="$work/bin:$PATH" OUTPUT_DIR="$output" DMG_NAME="$dmg" FAIL_PHASE="$phase" \
             SIGN_IDENTITY="${package_identity--}" NOTARY_PROFILE="${package_profile-}" \
             DMG_FIXTURE="$work" PACKAGE_WRITER="$writer" DMG_BYTES="${bytes:-}" \
             /bin/bash -c 'export FIXTURE_TARGET_PID=$$; exec /bin/bash "$@"' fixture \
-                "$work/checkout/package-dmg.sh" --from-slices "$work/slices" > "$log" 2>&1 || status=$?
-        [[ "$status" == "$2" ]] || fail "expected exit $2, got $status ($writer)"
+                "$work/checkout/package-dmg.sh" "$@" > "$log" 2>&1 || status=$?
+        [[ "$status" == "$expected_status" ]] || fail "expected exit $expected_status, got $status ($writer)"
+    }
+    package() {
+        run_package "$1" "$2" "${3:-}" --from-slices "$work/slices"
     }
     seed_pair() {
         output="$work/$case_name"
@@ -1322,6 +1335,7 @@ SH
     fingerprint=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     named_developer='Developer ID Application: Fixture'
     local_fingerprint=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
+    local_lookalike='Developer ID Application Fixture'
     signed=$'sign-hardened-app\nverify-app\nsign-dmg'
     notarized="$signed"$'\nsubmit\nstaple'
     signing_case developer-fingerprint "$fingerprint" fixture-notary 0 "$notarized"
@@ -1329,13 +1343,21 @@ SH
     signing_case developer-without-profile "$fingerprint" '' 0 "$signed"
     signing_case ad-hoc-without-profile - '' 0 $'sign-app\nverify-app'
     signing_case local-without-profile "$local_fingerprint" '' 0 $'sign-app\nverify-app'
+    signing_case lookalike-without-profile "$local_lookalike" '' 0 $'sign-app\nverify-app'
     signing_case profile-with-ad-hoc - fixture-notary 1 ''
     signing_case profile-with-local "$local_fingerprint" fixture-notary 1 ''
+    signing_case profile-with-lookalike "$local_lookalike" fixture-notary 1 ''
     signing_case unknown-fingerprint CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC fixture-notary 1 ''
     signing_case failed-identity-lookup "$fingerprint" fixture-notary 1 '' identity-lookup
     signing_case failed-notarization "$fingerprint" fixture-notary 1 "$signed"$'\nsubmit' notarization
     signing_case failed-stapling "$fingerprint" fixture-notary 1 "$notarized" stapling
     unset package_identity package_profile SIGN_EVENTS
+
+    case_name=empty-argument-with-extra
+    seed_pair
+    BUILD_EVENTS="$work/build-events" run_package none 2 '' '' unexpected
+    [[ ! -e "$work/build-events" ]] || fail 'started building despite invalid arguments'
+    check_pair previous
 
     case_name=coexisting-images
     output="$work/$case_name"
@@ -1503,7 +1525,7 @@ SH
     package none 0
     [[ $(wc -c < "$output/$dmg") -eq "$bytes" ]] || fail 'wrong size at updater limit'
     (cd "$output" && shasum -a 256 -c SHA256SUMS.txt >/dev/null) || fail 'image and checksum do not match'
-    printf 'DMG publication: 27 cases passed (including separate native and Universal checksums).\n'
+    printf 'DMG publication cases passed (including separate native and Universal checksums).\n'
 )
 
 # Build through both slice entry points; old output must not become a new release.

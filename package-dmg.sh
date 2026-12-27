@@ -6,6 +6,28 @@ if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
     exit 1
 fi
 
+case "${1-}" in
+    --build-slice)
+        if [[ $# != 3 || ( "$2" != arm64 && "$2" != x86_64 ) || -z "$3" ]]; then
+            echo "Usage: $0 --build-slice <arm64|x86_64> <output-directory>" >&2
+            exit 2
+        fi
+        ;;
+    --from-slices)
+        if [[ $# != 2 || ! -d "$2" ]]; then
+            echo "Usage: $0 --from-slices <input-directory>" >&2
+            exit 2
+        fi
+        ;;
+    "")
+        if [[ $# != 0 ]]; then
+            echo "Usage: $0 [--build-slice <arm64|x86_64> <output-directory> | --from-slices <input-directory>]" >&2
+            exit 2
+        fi
+        ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+esac
+
 physical_dir() {
     local dir="$1"
     [[ "$dir" == /* ]] || dir="./$dir"
@@ -211,10 +233,6 @@ SLICES="$STAGE_PARENT/slices"
 slice_input=
 case "${1:-}" in
     --build-slice)
-        if [[ $# != 3 || ( "$2" != arm64 && "$2" != x86_64 ) || -z "$3" ]]; then
-            echo "Usage: $0 --build-slice <arm64|x86_64> <output-directory>" >&2
-            exit 2
-        fi
         arch="$2"
         mkdir -p -- "$3"
         PUBLISH_OUTPUT="$(physical_dir "$3")"
@@ -239,10 +257,6 @@ case "${1:-}" in
         exit 0
         ;;
     --from-slices)
-        if [[ $# != 2 || ! -d "$2" ]]; then
-            echo "Usage: $0 --from-slices <input-directory>" >&2
-            exit 2
-        fi
         slice_input="$(physical_dir "$2")"
         slice_input="${slice_input%.}"
         mkdir "$SLICES"
@@ -259,30 +273,42 @@ case "${1:-}" in
             esac
         fi
         ;;
-    *) echo "Unknown option: $1" >&2; exit 2 ;;
 esac
 
 developer_id=false
-if [[ "$SIGN_IDENTITY" == Developer\ ID\ Application* ]]; then
-    developer_id=true
-elif [[ "$SIGN_IDENTITY" =~ ^[[:xdigit:]]{40}$ ]]; then
-    # A fingerprint selects the same identity as its certificate name. Look up
-    # that exact fingerprint, not any Developer ID identity in the keychain.
+sign_hash=-
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
     if ! identities="$(security find-identity -v -p codesigning 2>/dev/null)"; then
-        echo "Error: Could not look up the signing fingerprint." >&2
+        echo "Error: Could not list valid code signing identities." >&2
         exit 1
     fi
-    identity_kind="$(printf '%s\n' "$identities" | awk -v id="$SIGN_IDENTITY" '
-        $1 ~ /^[0-9]+\)$/ && toupper($2) == toupper(id) {
-            print ($3 == "\"Developer" && $4 == "ID" && $5 == "Application:" ? "developer" : "other")
-            exit
+    # Classify the resolved certificate and sign with its fingerprint, so a
+    # name cannot classify one certificate and select a different one.
+    signing_match="$(SIGN_IDENTITY="$SIGN_IDENTITY" awk '
+        BEGIN {
+            identity = ENVIRON["SIGN_IDENTITY"]
+            by_hash = length(identity) == 40 && identity ~ /^[[:xdigit:]]+$/
+            name = "\"" identity "\""
         }
-    ')"
-    case "$identity_kind" in
-        developer) developer_id=true ;;
-        other) ;;
-        *) echo "Error: Signing fingerprint not found among valid code signing identities." >&2; exit 1 ;;
-    esac
+        $1 ~ /^[0-9]+\)$/ && length($2) == 40 && $2 ~ /^[[:xdigit:]]+$/ {
+            fingerprint = toupper($2)
+            sub(/^[[:space:]]*[0-9]+\)[[:space:]]+[[:xdigit:]]+[[:space:]]+/, "")
+            if ((by_hash ? fingerprint == toupper(identity) : $0 == name) && !seen[fingerprint]++)
+                print fingerprint, ($0 ~ /^"Developer ID Application:/ ? "developer-id" : "other")
+        }
+    ' <<<"$identities")"
+    if [[ -z "$signing_match" ]]; then
+        echo "Error: Signing identity not found among valid code signing identities." >&2
+        exit 1
+    fi
+    if [[ "$signing_match" == *$'\n'* ]]; then
+        echo "Error: Signing identity is ambiguous. Specify the intended fingerprint in SIGN_IDENTITY." >&2
+        exit 1
+    fi
+    read -r sign_hash sign_kind <<<"$signing_match"
+    if [[ "$sign_kind" == developer-id ]]; then
+        developer_id=true
+    fi
 fi
 if [[ -n "$NOTARY_PROFILE" && "$developer_id" != true ]]; then
     echo "Error: NOTARY_PROFILE requires a Developer ID Application signing identity." >&2
@@ -384,9 +410,9 @@ EOF
 
 echo "Signing $APP_NAME with identity: $SIGN_IDENTITY"
 if $developer_id; then
-    codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_DIR"
+    codesign --force --deep --options runtime --timestamp --sign "$sign_hash" "$APP_DIR"
 else
-    codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"
+    codesign --force --deep --sign "$sign_hash" "$APP_DIR"
 fi
 codesign --verify --deep --strict "$APP_DIR"
 
@@ -451,7 +477,7 @@ hdiutil create \
     "$STAGED_DMG" >/dev/null
 
 if $developer_id; then
-    codesign --force --timestamp --sign "$SIGN_IDENTITY" "$STAGED_DMG"
+    codesign --force --timestamp --sign "$sign_hash" "$STAGED_DMG"
 fi
 if [[ -n "$NOTARY_PROFILE" ]]; then
     echo "Notarizing DMG with keychain profile: $NOTARY_PROFILE"
