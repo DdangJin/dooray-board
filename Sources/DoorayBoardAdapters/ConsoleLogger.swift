@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import DoorayBoardCore
 import Foundation
@@ -23,6 +24,22 @@ enum ReadSyncReadiness: CaseIterable {
 
     func record(_ ready: Bool) -> LogEvent {
         LogEvent(category, ready ? "ready" : "unavailable")
+    }
+
+    static func messengerLogReady(in file: FileHandle) -> LogEvent? {
+        guard let fingerprint = fileFingerprint(file) else { return nil }
+        return LogEvent(Self.messengerLog.category, "ready", fields: ["fileFingerprint": .code(fingerprint)])
+    }
+
+    fileprivate static func fileFingerprint(_ file: FileHandle) -> String? {
+        var info = stat()
+        guard fstat(file.fileDescriptor, &info) == 0 else { return nil }
+        // Compare the descriptor that supplied the record with the file currently at the log path.
+        // Birth time distinguishes inode reuse; appends and permission changes do not change it.
+        let identity = "\(info.st_dev):\(info.st_ino):\(info.st_birthtimespec.tv_sec):\(info.st_birthtimespec.tv_nsec)"
+        var digest = SHA256()
+        digest.update(data: Data(identity.utf8))
+        return digest.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }
 
@@ -274,15 +291,20 @@ public final class ConsoleLogger: @unchecked Sendable, LoggerPort {
             return result
         }
 
-        /// Uses readiness recorded in this run; a regular, readable log is also required.
+        /// Uses this run's readiness for the current server connection and the currently readable messenger log.
         public func readSyncSource(isRunning: Bool, messengerLogPath: String) -> ReadSyncSource {
             guard isRunning else { return .notRunning }
-            func isReady(_ source: ReadSyncReadiness) -> Bool {
-                let category = source.category.description
-                return records.first { $0.category == category }?.event == "ready"
+            let serverReady = records.first { $0.category == ReadSyncReadiness.server.category.description }?.event == "ready"
+            let messengerLog = records.first { $0.category == ReadSyncReadiness.messengerLog.category.description }
+            let messengerLogReady: Bool
+            if let messengerLog, messengerLog.event == "ready",
+               let file = DoorayLogWatcher.openRegularLog(atPath: messengerLogPath),
+               let fingerprint = ReadSyncReadiness.fileFingerprint(file) {
+                messengerLogReady = messengerLog.line.split(separator: " ").contains("fileFingerprint=\(fingerprint)")
+            } else {
+                messengerLogReady = false
             }
-            let messengerLogReady = isReady(.messengerLog) && DoorayLogWatcher.openRegularLog(atPath: messengerLogPath) != nil
-            return .resolve(isRunning: true, serverReady: isReady(.server), messengerLogReady: messengerLogReady)
+            return .resolve(isRunning: true, serverReady: serverReady, messengerLogReady: messengerLogReady)
         }
 
         /// Counts the records of one event across the given categories by the value of one field.

@@ -395,9 +395,12 @@ let readinessLog = home.appendingPathComponent(AppConstants.appLogFileRelativePa
 try FileManager.default.createDirectory(at: readinessLog.deletingLastPathComponent(), withIntermediateDirectories: true)
 let readinessLogger = ConsoleLogger(filePath: readinessLog.path, launchContext: fixtureLaunch(pid: 55))
 readinessLogger.log("thread-socket", "pong", fields: [:])
+let watchedFile = try FileHandle(forReadingFrom: messengerLog)
+let messengerLogReady = ReadSyncReadiness.messengerLogReady(in: watchedFile)!
+try watchedFile.close()
 
 for source in [ReadSyncSource.stopped, .messengerLog] {
-    readinessLogger.log(ReadSyncReadiness.messengerLog.record(source == .messengerLog))
+    readinessLogger.log(source == .messengerLog ? messengerLogReady : ReadSyncReadiness.messengerLog.record(false))
     readinessLogger.flush()
     Probe.lines.removeAll()
     printStatus(settingsStore: store, jsonOutput: false)
@@ -434,7 +437,7 @@ NSRunningApplication.running = [.init(processIdentifier: 55, bundleURL: installa
 readinessLogger.log("app", "started", fields: ["pid": .number(55)])
 readinessLogger.log("watcher", "status", fields: ["state": "watching"])
 readinessLogger.log(ReadSyncReadiness.server.record(true))
-readinessLogger.log(ReadSyncReadiness.messengerLog.record(true))
+readinessLogger.log(messengerLogReady)
 readinessLogger.flush()
 try checkReadiness(.serverAndMessengerLog, "before the log budget", watcherVisible: true)
 
@@ -456,6 +459,15 @@ try checkReadiness(.serverAndMessengerLog, "after ordinary records age out", wat
 readinessLogger.log(ReadSyncReadiness.server.record(false))
 try fillLogBeyondDiagnosticBudget()
 try checkReadiness(.messengerLog, "after server readiness is withdrawn", watcherVisible: false)
+
+let rotatedLog = messengerLog.appendingPathExtension("old")
+try FileManager.default.moveItem(at: messengerLog, to: rotatedLog)
+try Data("synthetic old record".utf8).write(to: messengerLog)
+try checkReadiness(.stopped, "replacement before the watcher polls", watcherVisible: false)
+try FileManager.default.removeItem(at: messengerLog)
+try FileManager.default.moveItem(at: rotatedLog, to: messengerLog)
+try checkReadiness(.messengerLog, "original readable file", watcherVisible: false)
+
 NSRunningApplication.running = [.init(processIdentifier: 56, bundleURL: installationURL)]
 try checkReadiness(.stopped, "previous run", watcherVisible: false)
 

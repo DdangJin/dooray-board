@@ -432,7 +432,7 @@ macOS 집중 모드 연동을 켠 경우, 화면 잠금을 풀 때 집중 모드
 | `lastThreadSocketStatus` | 연결(`connected`), 첫 응답과 이후 약 1분 간격의 `pong`, 연결 시도 실패(`connectFailed`), 연결 후 단절(`disconnected`), 중지(`stopped`). `pong`의 `roomMessages`는 연결 이후 받은 일반 대화방 메시지 이벤트 수 |
 | `lastThreadSocketReceive` | WebSocket 수신. `channelCreate`는 글타래 생성, `channelLogCreate`는 답글, `channelMemberReadSeqUpdate`는 본인의 채널 읽음 순번 변경 |
 | `lastThreadWatcherStatus` | 글타래 조회·읽음·중복·알림 판정. `filtered reason=notFollowing`은 팔로우하지 않고 직접 멘션도 받지 않은 경우 |
-| `readSync` | 이번 실행에서 작동이 확인된 읽음 동기화 경로. `server`는 현재 연결에서 대화방 목록이 한 번 이상 반영된 상태, `messengerLog`는 감시 중 읽음 동기화에 쓰는 새 기록을 처리했고 현재 파일도 읽을 수 있는 상태, `serverAndMessengerLog`는 둘 다. `stopped`는 확인된 경로가 없는 상태 |
+| `readSync` | 이번 실행에서 작동이 확인된 읽음 동기화 경로. `server`는 현재 연결에서 대화방 목록이 한 번 이상 반영된 상태, `messengerLog`는 감시 중 읽음 동기화에 쓰는 새 기록을 처리했고 지금도 같은 파일을 읽을 수 있는 상태, `serverAndMessengerLog`는 둘 다. `stopped`는 확인된 경로가 없는 상태 |
 | `messengerLog` | 메신저 로그 경로 유무만 표시. 읽을 수 없는 파일이나 업그레이드 전 남은 파일도 `present`일 수 있음. Dooray Messenger 4.1.1부터는 `missing`이 정상 |
 | `roomDirectory` | 서버 대화방 목록의 방 수(`rooms`), 제목 없는 단체 대화방 수(`untitledRooms`), 상대 이름을 얻지 못한 1:1 대화방 수(`unnamedDirect`) |
 | `deliveriesWithoutRoom` | 이번 실행의 최근 로그에서 방을 정하지 못한 채 보드나 배너에 처음 들어온 알림 수. 직접 다시 보기, 필터로 제외된 알림, 읽음 동기화, 보드·배너 간 이동은 새 알림으로 세지 않습니다. 목록에 없는 제목(`unknownTitle`), 여러 방에서 쓰거나 목록 재확인 중인 제목(`sharedTitle`), 후보 방은 하나지만 아직 확인하지 않은 제목(`unverifiedTitle`)으로 나눕니다. |

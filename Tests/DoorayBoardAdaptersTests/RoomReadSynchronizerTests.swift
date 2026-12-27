@@ -3547,8 +3547,11 @@ struct RoomReadSynchronizerTests {
             #expect(run().latestEvents["thread-socket"]?.hasSuffix("event=pong") == true)
             #expect(source() == .stopped)
 
+            let logHandle = try FileHandle(forReadingFrom: messengerLog)
+            defer { try? logHandle.close() }
+            let logReady = try #require(ReadSyncReadiness.messengerLogReady(in: logHandle))
             logger.log(ReadSyncReadiness.server.record(true))
-            logger.log(ReadSyncReadiness.messengerLog.record(true))
+            logger.log(logReady)
             rotate()
             #expect(run().latestEvents["thread-socket"] == nil)
             #expect(source() == .serverAndMessengerLog)

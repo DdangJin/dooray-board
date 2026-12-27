@@ -51,6 +51,7 @@ struct DoorayLogWatcherTests {
             // A replacement can use the same pathname but carry no live evidence yet.
             try FileManager.default.moveItem(at: log, to: dir.appendingPathComponent("rotated.log"))
             try Data().write(to: log)
+            #expect(try status() == .stopped)
             watcher.readIncrementalForTesting()
             #expect(try status() == .stopped)
             try append(fixture, to: log.path)

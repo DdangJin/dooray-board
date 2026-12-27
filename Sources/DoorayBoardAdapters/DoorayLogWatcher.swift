@@ -1056,8 +1056,15 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
 
     private func setLegacyReadSyncReady(_ ready: Bool) {
         guard legacyReadSyncReady != ready else { return }
+        let event: LogEvent
+        if ready {
+            guard let currentLog, let evidence = ReadSyncReadiness.messengerLogReady(in: currentLog) else { return }
+            event = evidence
+        } else {
+            event = ReadSyncReadiness.messengerLog.record(false)
+        }
         legacyReadSyncReady = ready
-        logger?.log(ReadSyncReadiness.messengerLog.record(ready))
+        logger?.log(event)
     }
 
     private func closeCurrentLog() {
