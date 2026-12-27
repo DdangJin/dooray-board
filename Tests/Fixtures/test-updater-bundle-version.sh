@@ -38,6 +38,13 @@ private final class InstallFixture {
     let allowedHosts: Set<String> = ["fixture.example.invalid"]
     let currentVersion = "1.15.0"
     var afterCopy: (() throws -> Void)?
+    enum AttachFailure: CaseIterable {
+        case beforeAttachment, partial, timeout, stillAttaching, unknown, busy, stillAttached
+    }
+    var attachFailure: AttachFailure?
+    var attemptedMount: URL?
+    var attemptedImage: URL?
+    var attached = false
     var detachFailureMount: URL?
     var failDetach = false
     var failSignature = false
@@ -88,34 +95,72 @@ private final class InstallFixture {
         return URL(fileURLWithPath: path).resolvingSymlinksInPath().path.hasPrefix(root + "/")
     }
 
-    private func runProcess(_ executable: String, arguments: [String]) -> (exitCode: Int32, stdout: String, stderr: String) {
-        for path in arguments where path.hasPrefix("/") { precondition(isFixturePath(path)) }
+    private func runProcess(_ executable: String, arguments: [String]) -> ProcessResult {
+        for path in arguments where path.hasPrefix("/") && path != "/dev/disk9000" {
+            precondition(isFixturePath(path))
+        }
         do {
             switch (executable, arguments.first) {
             case ("/usr/bin/hdiutil", "attach"):
                 let mount = URL(fileURLWithPath: arguments[4])
-                try FileManager.default.copyItem(at: artifact, to: mount.appendingPathComponent("DoorayBoard.app"))
-            case ("/usr/bin/hdiutil", "detach"):
-                if failDetach {
-                    detachFailureMount = URL(fileURLWithPath: arguments[1])
-                    return (1, "", "fixture busy")
+                attemptedMount = mount
+                attemptedImage = URL(fileURLWithPath: arguments[5])
+                if attachFailure == .beforeAttachment {
+                    return ProcessResult(exitCode: 1, stdout: "", stderr: "fixture attach rejected")
                 }
+                attached = true
+                if let attachFailure {
+                    // A device may be attached before its volume is mounted.
+                    let timedOut = attachFailure == .timeout || attachFailure == .stillAttaching
+                    return ProcessResult(
+                        exitCode: timedOut ? -1 : 1, stdout: "",
+                        stderr: timedOut ? "fixture timed out" : "fixture attach failed",
+                        mayStillBeRunning: attachFailure == .stillAttaching
+                    )
+                }
+                try FileManager.default.copyItem(at: artifact, to: mount.appendingPathComponent("DoorayBoard.app"))
+            case ("/usr/bin/hdiutil", "info"):
+                precondition(arguments == ["info", "-plist"])
+                precondition(attachFailure != .stillAttaching, "Inventory is not authoritative while attach still runs")
+                if attachFailure == .unknown {
+                    return ProcessResult(exitCode: 1, stdout: "", stderr: "fixture inventory unavailable")
+                }
+                var images: [[String: Any]] = [
+                    ["image-path": home.appendingPathComponent("unrelated.dmg").path,
+                     "system-entities": [["dev-entry": "/dev/disk9001"]]],
+                ]
+                if attached {
+                    images.append(["image-path": attemptedImage!.path,
+                                   "system-entities": [["dev-entry": "/dev/disk9000"]]])
+                }
+                let plist = try PropertyListSerialization.data(fromPropertyList: ["images": images], format: .xml, options: 0)
+                return ProcessResult(exitCode: 0, stdout: String(decoding: plist, as: UTF8.self), stderr: "")
+            case ("/usr/bin/hdiutil", "detach"):
+                precondition(attached)
+                precondition(arguments[1] == (attachFailure == nil ? attemptedMount!.path : "/dev/disk9000"))
+                if failDetach || attachFailure == .busy {
+                    detachFailureMount = attemptedMount
+                    return ProcessResult(exitCode: 1, stdout: "", stderr: "fixture busy")
+                }
+                if attachFailure != .stillAttached { attached = false }
             case ("/usr/bin/codesign", "--verify"):
-                if failSignature { return (1, "", "fixture invalid signature") }
+                if failSignature {
+                    return ProcessResult(exitCode: 1, stdout: "", stderr: "fixture invalid signature")
+                }
             case ("/usr/bin/xattr", "-dr"):
                 break
             case ("/usr/bin/codesign", "-dv"):
-                return (0, "", "Signature=adhoc")
+                return ProcessResult(exitCode: 0, stdout: "", stderr: "Signature=adhoc")
             case ("/usr/bin/uname", "-m"):
-                return (0, hostArchitecture, "")
+                return ProcessResult(exitCode: 0, stdout: hostArchitecture, stderr: "")
             case ("/usr/bin/ditto", _):
                 try FileManager.default.copyItem(atPath: arguments[0], toPath: arguments[1])
                 try afterCopy?()
             default:
                 preconditionFailure("Unexpected subprocess request: \(executable)")
             }
-        } catch { return (1, "", error.localizedDescription) }
-        return (0, "", "")
+        } catch { return ProcessResult(exitCode: 1, stdout: "", stderr: error.localizedDescription) }
+        return ProcessResult(exitCode: 0, stdout: "", stderr: "")
     }
 SWIFT
     # Extract the install and digest methods. Rebind only the scratch-directory
@@ -305,6 +350,29 @@ for failSignature in [false, true] {
 }
 fixture.failSignature = false
 fixture.failDetach = false
+
+for mode in InstallFixture.AttachFailure.allCases {
+    try writeBundle(target, version: fixture.currentVersion)
+    fixture.attached = false
+    fixture.attachFailure = mode
+    let outcome = fixture.install(release: release(payloadVersion))
+    let installed = try bundleField(target)
+    let mount = fixture.attemptedMount!
+    let scratch = mount.deletingLastPathComponent()
+    expect(installed == fixture.currentVersion, "destination changed after \(mode) attach failure")
+    let needsRecovery = mode == .stillAttaching || mode == .unknown || mode == .busy || mode == .stillAttached
+    expect(fixture.attached == needsRecovery, "\(mode) did not resolve the simulated attachment")
+    expect(files.fileExists(atPath: scratch.path) == needsRecovery, "\(mode) did not clean or preserve scratch safely")
+    if needsRecovery {
+        expect(files.fileExists(atPath: fixture.attemptedImage!.path), "\(mode) removed the backing image")
+    }
+    if case .failure(.installFailed(let detail)) = outcome {
+        expect(detail.contains(scratch.path) == needsRecovery, "\(mode) gave incorrect recovery guidance: \(detail)")
+    } else {
+        expect(false, "\(mode) did not fail the update: \(outcome)")
+    }
+}
+fixture.attachFailure = nil
 
 for (name, version, buildVersion, identifier) in [
     ("release label", payloadVersion, payloadVersion, AppConstants.bundleID),

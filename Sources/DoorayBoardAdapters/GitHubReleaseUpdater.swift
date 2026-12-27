@@ -353,7 +353,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         let tempDir = fm.temporaryDirectory.appendingPathComponent("dooray-board-update-\(UUID().uuidString)")
         let mountDir = tempDir.appendingPathComponent("mnt")
         let localDMG = tempDir.appendingPathComponent(dmgFilename)
-        enum ImageState { case detached, attached, detachFailed }
+        enum ImageState { case detached, attached, unconfirmed }
         var imageState = ImageState.detached
 
         defer {
@@ -365,7 +365,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         func detachImage() throws(AppUpdateError) {
             let result = runProcess("/usr/bin/hdiutil", arguments: ["detach", mountDir.path, "-force"])
             guard result.exitCode == 0 else {
-                imageState = .detachFailed
+                imageState = .unconfirmed
                 throw .installFailed(
                     "업데이트 디스크 이미지를 분리하지 못했습니다. 디스크 유틸리티에서 \(mountDir.path)의 이미지를 추출한 뒤 \(tempDir.path) 폴더를 삭제하고 다시 시도해 주세요."
                 )
@@ -394,7 +394,17 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
             "attach", "-nobrowse", "-readonly", "-mountpoint", mountDir.path, localDMG.path,
         ])
         guard attachRes.exitCode == 0 else {
-            return .failure(.installFailed("DMG 마운트 실패 (\(attachRes.stderr))"))
+            let failure = "DMG 마운트 실패 (\(attachRes.stderr))"
+            imageState = .unconfirmed
+            // A timed-out attach may still change the disk-image inventory. A
+            // snapshot taken before it exits cannot authorize scratch deletion.
+            if !attachRes.mayStillBeRunning, cleanUpFailedAttachment(of: localDMG) {
+                imageState = .detached
+                return .failure(.installFailed(failure))
+            }
+            return .failure(.installFailed(
+                "\(failure) 이미지 연결 작업이 끝난 뒤 디스크 유틸리티에서 \(localDMG.path)의 이미지가 연결되어 있으면 추출해 주세요. 연결이 해제된 것을 확인한 뒤 \(tempDir.path) 폴더를 삭제하고 다시 시도해 주세요."
+            ))
         }
         imageState = .attached
         let mountedApp = mountDir.appendingPathComponent("DoorayBoard.app")
@@ -452,6 +462,50 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
             }
             return .failure(error as? AppUpdateError ?? .installFailed(error.localizedDescription))
         }
+    }
+
+    private struct ProcessResult {
+        let exitCode: Int32
+        let stdout: String
+        let stderr: String
+        var mayStillBeRunning = false
+    }
+
+    private func cleanUpFailedAttachment(of dmg: URL) -> Bool {
+        let imagePath = dmg.resolvingSymlinksInPath().path
+
+        func matchingImage() -> (confirmed: Bool, image: [String: Any]?) {
+            let result = runProcess("/usr/bin/hdiutil", arguments: ["info", "-plist"])
+            guard result.exitCode == 0,
+                  let plist = try? PropertyListSerialization.propertyList(
+                      from: Data(result.stdout.utf8), format: nil
+                  ) as? [String: Any],
+                  let images = plist["images"] as? [[String: Any]] else { return (false, nil) }
+            var match: [String: Any]?
+            for image in images {
+                guard let path = image["image-path"] as? String, path.hasPrefix("/") else { return (false, nil) }
+                if URL(fileURLWithPath: path).resolvingSymlinksInPath().path == imagePath {
+                    guard match == nil else { return (false, nil) }
+                    match = image
+                }
+            }
+            return (true, match)
+        }
+
+        let (confirmed, match) = matchingImage()
+        guard confirmed else { return false }
+        guard let match else { return true }
+        // The image may have a device but no mounted volume. Never detach a
+        // device unless the inventory ties it to this private backing file.
+        guard let entities = match["system-entities"] as? [[String: Any]],
+              let device = entities.lazy.compactMap({ $0["dev-entry"] as? String }).first(where: {
+                  let suffix = $0.dropFirst("/dev/disk".count).utf8
+                  return $0.hasPrefix("/dev/disk") && !suffix.isEmpty && suffix.allSatisfy { (48...57).contains($0) }
+              }),
+              runProcess("/usr/bin/hdiutil", arguments: ["detach", device, "-force"]).exitCode == 0
+        else { return false }
+        let (verified, remaining) = matchingImage()
+        return verified && remaining == nil
     }
 
     private static func bundleInfo(at app: URL) -> [String: Any]? {
@@ -667,7 +721,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         _ executablePath: String,
         arguments: [String],
         timeout: TimeInterval = 60.0
-    ) -> (exitCode: Int32, stdout: String, stderr: String) {
+    ) -> ProcessResult {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executablePath)
         proc.arguments = arguments
@@ -709,7 +763,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
         do {
             try proc.run()
         } catch {
-            return (-1, "", error.localizedDescription)
+            return ProcessResult(exitCode: -1, stdout: "", stderr: error.localizedDescription)
         }
 
         ioGroup.enter()
@@ -725,16 +779,19 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
 
         if exitSem.wait(timeout: .now() + timeout) == .timedOut {
             proc.terminate()
-            _ = exitSem.wait(timeout: .now() + 2.0)
+            let exited = exitSem.wait(timeout: .now() + 2.0) == .success
             _ = ioGroup.wait(timeout: .now() + 2.0)
-            return (-1, "", "프로세스 실행 시간 초과 (\(Int(timeout))초)")
+            return ProcessResult(
+                exitCode: -1, stdout: "", stderr: "프로세스 실행 시간 초과 (\(Int(timeout))초)",
+                mayStillBeRunning: !exited
+            )
         }
         _ = ioGroup.wait(timeout: .now() + 5.0)
         let collected = box.readAll()
-        return (
-            proc.terminationStatus,
-            String(decoding: collected.out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines),
-            String(decoding: collected.err, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return ProcessResult(
+            exitCode: proc.terminationStatus,
+            stdout: String(decoding: collected.out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines),
+            stderr: String(decoding: collected.err, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         )
     }
 }
