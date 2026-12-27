@@ -59,7 +59,7 @@ private final class StubReadSyncWatcher: ReadSyncWatcherPort {
     func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?) -> Bool {
         alreadyReadHandler?(channelId, title, deliveredDate) ?? false
     }
-    func recordSimulatedRead(channelId: String?) {}
+    func recordSimulatedRead(channelId: String?) -> SimulatedChannelRead? { nil }
     func captureReadClockGeneration() -> UInt64 { 0 }
 }
 

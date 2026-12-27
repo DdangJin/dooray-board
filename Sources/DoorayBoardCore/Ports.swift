@@ -150,6 +150,20 @@ public extension ThreadReplyWatcherPort {
     func recordAllRead(before cutoff: Date, tenantHost: String?, accountGeneration: UInt64?, originatingClockGeneration: UInt64?) {}
 }
 
+public struct SimulatedChannelRead: Sendable {
+    public let tenantHost: String
+    public let accountGeneration: UInt64
+    public let observedAt: Date
+    public let clockGeneration: UInt64
+
+    public init(tenantHost: String, accountGeneration: UInt64, observedAt: Date, clockGeneration: UInt64) {
+        self.tenantHost = tenantHost
+        self.accountGeneration = accountGeneration
+        self.observedAt = observedAt
+        self.clockGeneration = clockGeneration
+    }
+}
+
 public protocol ReadSyncWatcherPort: AnyObject {
     var activeChannelId: String? { get }
     /// The watcher validates title mappings against the current account, including cache hits.
@@ -165,7 +179,9 @@ public protocol ReadSyncWatcherPort: AnyObject {
     func lookupChannelId(forTitle title: String) -> String?
     func isTitleMappingAmbiguous(_ title: String) -> Bool
     func isAlreadyRead(channelId: String?, title: String, deliveredDate: Date, tenantHost: String?, accountGeneration: UInt64?) -> Bool
-    func recordSimulatedRead(channelId: String?)
+    /// Returns the account and clock that owned a simulated channel read, if known.
+    @discardableResult
+    func recordSimulatedRead(channelId: String?) -> SimulatedChannelRead?
     func captureReadClockGeneration() -> UInt64
 }
 

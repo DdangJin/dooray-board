@@ -793,6 +793,40 @@ struct DoorayLogWatcherTests {
         }
     }
 
+    @Test("A simulated room read carries only the account applied when the watcher records it")
+    func simulatedReadObservationFollowsAppliedAccount() throws {
+        try withTempDirectory { dir in
+            let log = dir.appendingPathComponent("log.log")
+            try Data().write(to: log)
+            let host = "fixture.dooray.com"
+            let channel = "201"
+            let clock = FakeClock()
+            let account = LockedBox(DoorayLogWatcher.AccountScope(generation: 6))
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: log.path, clock: clock,
+                scheduler: FakeScheduler(clock: clock), callbackQueue: nil,
+                apiHostProvider: { host }, accountScopeProvider: { _ in account.value }
+            )
+            watcher.seedForTesting()
+
+            account.withLock { $0 = .init(generation: 7) }
+            #expect(watcher.recordSimulatedRead(channelId: channel) == nil)
+            watcher.readIncrementalForTesting()
+            let observedAt = clock.now()
+            let read = try #require(watcher.recordSimulatedRead(channelId: channel))
+            #expect(read.tenantHost == host)
+            #expect(read.accountGeneration == 7)
+            #expect(read.observedAt == observedAt)
+            #expect(read.clockGeneration == watcher.captureReadClockGeneration())
+            #expect(watcher.isAlreadyRead(channelId: channel, title: "", deliveredDate: observedAt,
+                                          tenantHost: host, accountGeneration: 7))
+            #expect(!watcher.isAlreadyRead(channelId: channel, title: "", deliveredDate: observedAt,
+                                           tenantHost: host, accountGeneration: 6))
+            #expect(!watcher.isAlreadyRead(channelId: "202", title: "", deliveredDate: observedAt,
+                                           tenantHost: host, accountGeneration: 7))
+        }
+    }
+
     @Test
     func queuedReadCannotCrossTenantSwitch() throws {
         try withTempDirectory { dir in

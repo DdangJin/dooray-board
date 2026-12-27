@@ -605,16 +605,21 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         return false
     }
 
-    public func recordSimulatedRead(channelId: String?) {
+    @discardableResult
+    public func recordSimulatedRead(channelId: String?) -> SimulatedChannelRead? {
         let host = currentHost
-        mapLock.lock()
-        defer { mapLock.unlock() }
-        guard hasCurrentTenantLocked(host: host) else { return }
-        let now = observeReadClockLocked().date
-        if let chId = channelId, !chId.isEmpty {
-            lastReadAtByChannel[chId] = now
-        } else {
-            lastAllReadAt = now
+        return mapLock.withLock {
+            guard hasCurrentTenantLocked(host: host) else { return nil }
+            let (observedAt, clockGeneration) = observeReadClockLocked()
+            guard let channelId, !channelId.isEmpty else {
+                lastAllReadAt = observedAt
+                return nil
+            }
+            lastReadAtByChannel[channelId] = observedAt
+            let origin = localReadOriginLocked()
+            guard let tenantHost = origin.host, let accountGeneration = origin.generation else { return nil }
+            return SimulatedChannelRead(tenantHost: tenantHost, accountGeneration: accountGeneration,
+                                        observedAt: observedAt, clockGeneration: clockGeneration)
         }
     }
 

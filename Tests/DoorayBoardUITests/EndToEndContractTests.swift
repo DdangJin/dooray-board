@@ -238,7 +238,7 @@ final class EndToEndContractTests: XCTestCase {
             _ = (channelId, title, deliveredDate)
             return false
         }
-        func recordSimulatedRead(channelId: String?) { _ = channelId }
+        func recordSimulatedRead(channelId: String?) -> SimulatedChannelRead? { nil }
         func captureReadClockGeneration() -> UInt64 { 0 }
     }
 

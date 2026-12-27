@@ -412,6 +412,8 @@ final class AppSessionCoordinatorTests: XCTestCase {
         var onEvent: (@Sendable (ReadSyncEvent) -> Void)?
         var titleToChannelId: [String: String] = [:]
         var recordedSimulatedReads: [String?] = []
+        var ownsTitleMappingCache = false
+        var simulatedReadObservation: SimulatedChannelRead?
         func start() {}
         func stop() {}
         func setDisplaySleeping(_ sleeping: Bool) { _ = sleeping }
@@ -421,7 +423,10 @@ final class AppSessionCoordinatorTests: XCTestCase {
             _ = (channelId, title, deliveredDate)
             return false
         }
-        func recordSimulatedRead(channelId: String?) { recordedSimulatedReads.append(channelId) }
+        func recordSimulatedRead(channelId: String?) -> SimulatedChannelRead? {
+            recordedSimulatedReads.append(channelId)
+            return channelId == nil ? nil : simulatedReadObservation
+        }
         var readClockGeneration: UInt64 = 0
         func captureReadClockGeneration() -> UInt64 { readClockGeneration }
     }
@@ -491,6 +496,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
         var deliveredOSNotifications: [DoorayNotification] = []
         var readChannelIds: [String] = []
         var channelReadTimes: [Date] = []
+        var channelReadAccounts: [(host: String?, generation: UInt64?, clockGeneration: UInt64?)] = []
         var allReadCutoffs: [Date] = []
         var sleepingStates: [Bool] = []
         var lowPowerStates: [Bool] = []
@@ -521,6 +527,7 @@ final class AppSessionCoordinatorTests: XCTestCase {
                                originatingClockGeneration: UInt64?) {
             readChannelIds.append(channelId)
             channelReadTimes.append(observedAt)
+            channelReadAccounts.append((tenantHost, accountGeneration, originatingClockGeneration))
         }
         func recordAllRead(before cutoff: Date, tenantHost: String?, accountGeneration: UInt64?, originatingClockGeneration: UInt64?) {
             allReadCutoffs.append(cutoff)
@@ -4558,6 +4565,88 @@ final class AppSessionCoordinatorTests: XCTestCase {
         watcher.onThreadRead?(thread.channelId, 6, [title], reply6.deliveredDate, tenantHost, nil)
         XCTAssertFalse(h.engine.snapshot.cards.contains(where: { $0.channelId == thread.channelId }))
         XCTAssertTrue(h.readSyncWatcher.recordedSimulatedReads.isEmpty)
+    }
+
+    func testSimulatedChannelReadUsesObservedAccountAndPreservesLocalControls() {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        let host = "current.example"
+        let room = "201"
+        let observedAt = h.clock.now()
+        h.readSyncWatcher.ownsTitleMappingCache = true
+        h.readSyncWatcher.simulatedReadObservation = SimulatedChannelRead(
+            tenantHost: host, accountGeneration: 7, observedAt: observedAt, clockGeneration: 3
+        )
+        h.readSyncWatcher.readClockGeneration = 3
+
+        func delivery(_ id: Int64, room: String = "201", host: String?, generation: UInt64?,
+                      offset: TimeInterval = 0) -> DoorayNotification {
+            var item = DoorayNotification(
+                recId: id, title: "Shared room", subtitle: nil, body: "Message \(id)",
+                deliveredDate: observedAt.addingTimeInterval(offset), isTest: false, channelId: room
+            )
+            item.tenantHost = host
+            item.roomReadAccountGeneration = generation
+            return item
+        }
+        let current = delivery(601, host: host, generation: 7)
+        let previous = delivery(602, host: host, generation: 6)
+        let otherHost = delivery(603, host: "previous.example", generation: 7)
+        let otherRoom = delivery(604, room: "202", host: host, generation: 7)
+        let afterCutoff = delivery(605, host: host, generation: 7, offset: 2)
+        let alerts = [current, previous, otherHost, otherRoom, afterCutoff]
+        h.clock.current = observedAt.addingTimeInterval(4)
+        h.coordinator.handleWatcherEvent(.notifications(alerts))
+        h.coordinator.handleTestNotification(title: "Demo", body: "Demo message", subtitle: nil, channelId: room, attachment: nil)
+
+        func visibleIDs() -> Set<UUID> { Set(h.engine.snapshot.cards.flatMap(\.messages).map(\.id)) }
+        XCTAssertTrue(Set(alerts.map(\.id)).isSubset(of: visibleIDs()))
+        XCTAssertTrue(h.engine.snapshot.cards.flatMap(\.messages).contains(where: \.isTest))
+        h.coordinator.handleSimulateRead(all: false, channelId: room)
+        XCTAssertEqual(visibleIDs(), [previous.id, otherHost.id, otherRoom.id, afterCutoff.id])
+        XCTAssertEqual(h.threadReplyWatcher.readChannelIds, [room])
+        XCTAssertEqual(h.threadReplyWatcher.channelReadTimes, [observedAt])
+        XCTAssertEqual(h.threadReplyWatcher.channelReadAccounts.first?.host, host)
+        XCTAssertEqual(h.threadReplyWatcher.channelReadAccounts.first?.generation, 7)
+        XCTAssertEqual(h.threadReplyWatcher.channelReadAccounts.first?.clockGeneration, 3)
+
+        h.coordinator.applyEffects(h.engine.markChannelRead(channelId: room, knownTitles: []))
+        XCTAssertEqual(visibleIDs(), [otherRoom.id], "Unscoped local control still works across account generations")
+    }
+
+    func testSimulatedChannelReadWithoutObservedAccountOnlyClearsTestAlerts() {
+        let h = makeHarness()
+        defer { h.overlay.stop() }
+        let room = "201"
+        var verified = DoorayNotification(
+            recId: 601, title: "Shared room", subtitle: nil, body: "Account message",
+            deliveredDate: h.clock.now(), isTest: false, channelId: room
+        )
+        verified.tenantHost = "previous.example"
+        verified.roomReadAccountGeneration = 6
+        let local = DoorayNotification(
+            recId: 602, title: "Local room", subtitle: nil, body: "Unscoped message",
+            deliveredDate: h.clock.now(), isTest: false, channelId: room
+        )
+        h.coordinator.handleWatcherEvent(.notifications([verified, local]))
+        h.coordinator.handleTestNotification(title: "Demo", body: "Demo message", subtitle: nil, channelId: room, attachment: nil)
+
+        h.coordinator.handleSimulateRead(all: false, channelId: room)
+        XCTAssertEqual(Set(h.engine.snapshot.cards.flatMap(\.messages).map(\.id)), [verified.id, local.id])
+        XCTAssertTrue(h.threadReplyWatcher.readChannelIds.isEmpty)
+
+        h.readSyncWatcher.simulatedReadObservation = SimulatedChannelRead(
+            tenantHost: "previous.example", accountGeneration: 6, observedAt: h.clock.now(), clockGeneration: 0
+        )
+        h.readSyncWatcher.readClockGeneration = 1
+        h.coordinator.handleSimulateRead(all: false, channelId: room)
+        XCTAssertEqual(Set(h.engine.snapshot.cards.flatMap(\.messages).map(\.id)), [verified.id, local.id])
+        XCTAssertTrue(h.threadReplyWatcher.readChannelIds.isEmpty)
+
+        h.coordinator.handleTestNotification(title: "Demo", body: "Demo message", subtitle: nil, channelId: room, attachment: nil)
+        h.coordinator.handleSimulateRead(all: true, channelId: nil)
+        XCTAssertTrue(h.engine.snapshot.cards.isEmpty)
+        XCTAssertEqual(h.threadReplyWatcher.allReadCutoffs, [h.clock.now()])
     }
 
     func testDelayedChannelReadRetainsNewerReplyAndForwardsObservationTime() {

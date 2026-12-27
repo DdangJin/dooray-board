@@ -1675,10 +1675,16 @@ public final class AppSessionCoordinator {
             applyEffects(engine.markAllRead(includeTest: true))
         } else if let channelId, !channelId.isEmpty {
             logger?.log("cli", "simulateReadReceived", fields: ["scope": "channel"])
-            doorayLogWatcher.recordSimulatedRead(channelId: channelId)
-            threadReplyWatcher?.recordChannelRead(channelId: channelId, at: clock.now(), tenantHost: nil, accountGeneration: nil,
-                                                  originatingClockGeneration: nil)
-            applyEffects(engine.markChannelRead(channelId: channelId, knownTitles: [], before: nil))
+            let observation: SimulatedChannelRead? = doorayLogWatcher.recordSimulatedRead(channelId: channelId).flatMap { observation in
+                observation.clockGeneration == doorayLogWatcher.captureReadClockGeneration() ? observation : nil
+            }
+            if let observation {
+                threadReplyWatcher?.recordChannelRead(
+                    channelId: channelId, at: observation.observedAt, tenantHost: observation.tenantHost,
+                    accountGeneration: observation.accountGeneration, originatingClockGeneration: observation.clockGeneration
+                )
+            }
+            applyEffects(engine.markSimulatedChannelRead(channelId: channelId, observation: observation))
         }
     }
 

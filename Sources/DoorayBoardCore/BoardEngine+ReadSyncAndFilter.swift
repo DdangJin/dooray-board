@@ -50,6 +50,21 @@ extension BoardEngine {
         }
     }
 
+    package func markSimulatedChannelRead(channelId: String, observation: SimulatedChannelRead?) -> [BoardEffect] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let cutoff = observation?.observedAt.addingTimeInterval(AppConstants.readSuppressionWindowSeconds)
+        return markReadLocked(reason: "channelRead") { item in
+            guard item.channelId == channelId, !item.channelIdInferredFromTitle else { return false }
+            if item.isTest { return true }
+            guard let observation, let cutoff else { return false }
+            return item.receipt.tenantHost == observation.tenantHost
+                && item.receipt.roomReadAccountGeneration == observation.accountGeneration
+                && item.receipt.date <= cutoff
+        }
+    }
+
     @discardableResult
     public func markThreadRead(
         channelId: String, through seq: Int64, knownTitles: Set<String> = [], unsequencedThrough cutoff: Date? = nil,

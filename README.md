@@ -144,7 +144,7 @@ cd dooray-board
 <details>
 <summary><b>📂 프로젝트 구조 및 문서 맵</b></summary>
 
-- **상세 사용 가이드**: [docs/USAGE.md](docs/USAGE.md) — 초기 설정, 기본 모니터 배너 끄기, 헤더/카드/배너 조작, CLI 옵션, 문제 해결
+- **상세 사용 가이드**: [docs/USAGE.md](docs/USAGE.md) — 초기 설정, 기본 모니터 배너 끄기, 헤더/카드/배너 조작, 명령줄 옵션(현재 계정의 대화방 읽음과 전체 읽음), 문제 해결
 - **아키텍처 & 보안**: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — SwiftPM 5-타깃, 데이터 흐름, 포커스 비탈취·`:memory:` 쿠키 보안 원칙
 - **개발 노트 & 도메인 용어**: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) · [GLOSSARY.md](GLOSSARY.md) · [docs/adr/](docs/adr) · [docs/PARITY_MATRIX.md](docs/PARITY_MATRIX.md)
 
