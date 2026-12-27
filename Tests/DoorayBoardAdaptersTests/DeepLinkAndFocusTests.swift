@@ -152,6 +152,37 @@ struct DeepLinkAndFocusTests {
         }
     }
 
+    @Test("Removing the selected tenant clears the routing host even without a selector change")
+    func removedSelectedTenantInvalidatesCachedHost() throws {
+        try withTempDirectory { dir in
+            let config = dir.appendingPathComponent("config.json")
+            let resolver = DoorayDeepLinkResolver(configPath: config.path)
+            func replaceConfig(_ json: String) throws {
+                try json.write(to: config, atomically: true, encoding: .utf8)
+            }
+
+            try replaceConfig(#"{"currentTenantId":"t1","tenantDomains":[{"id":"t1","domain":"alpha.dooray.com"}]}"#)
+            #expect(resolver.apiHost == "alpha.dooray.com")
+
+            try replaceConfig("{bad")
+            #expect(resolver.apiHost == "alpha.dooray.com")
+            try replaceConfig(#"{"currentTenantId":"t1","tenantDomains":[{"id":"t1","domain":"invalid"}]}"#)
+            #expect(resolver.apiHost == "alpha.dooray.com")
+
+            let removed = #"{"currentTenantId":"t1","tenantDomains":[{"id":"t2","default":true,"domain":"beta.dooray.com"}]}"#
+            try replaceConfig(removed)
+            #expect(DoorayDeepLinkResolver.parseDomain(fromConfigData: Data(removed.utf8)) == nil)
+            #expect(resolver.apiHost == nil)
+            #expect(resolver.buildChannelURL(channelId: "55501", memberId: "998877") == nil)
+
+            try replaceConfig("{bad")
+            #expect(resolver.apiHost == nil)
+
+            try replaceConfig(#"{"currentTenantId":"t1","tenantDomains":[{"id":"t1","domain":"restored.dooray.com"}]}"#)
+            #expect(resolver.buildChannelURL(channelId: "55501", memberId: "998877")?.host == "restored.dooray.com")
+        }
+    }
+
     @Test("A selected tenant missing from the config cannot borrow the default tenant's host", arguments: [false, true])
     func missingSelectedTenantDoesNotUseDefault(warmDefault: Bool) throws {
         try withTempDirectory { dir in

@@ -54,10 +54,11 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
               let data = try? Data(contentsOf: URL(fileURLWithPath: configPath)),
               let config = Self.tenantConfig(data) else { return cachedDomain }
 
-        let resolved = Self.domain(in: config)
-        // A selected tenant may reuse only a host previously resolved for that selection.
+        let entry = Self.preferredEntry(in: config)
+        let resolved = entry.flatMap(Self.domain(in:))
+        // An invalid domain can be transient, but a missing entry invalidates the selection.
         let canReuseCachedDomain = config.currentId == nil || config.currentId == cachedTenantId
-        if resolved == nil, canReuseCachedDomain, !config.domains.isEmpty {
+        if resolved == nil, entry != nil, canReuseCachedDomain {
             return cachedDomain
         }
         cachedDomain = resolved
@@ -71,7 +72,7 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
     }
 
     public static func parseDomain(fromConfigData data: Data) -> String? {
-        tenantConfig(data).flatMap { domain(in: $0) }
+        tenantConfig(data).flatMap(preferredEntry(in:)).flatMap(domain(in:))
     }
 
     private typealias TenantConfig = (currentId: String?, domains: [[String: Any]])
@@ -83,17 +84,16 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
         return (currentId?.isEmpty == false ? currentId : nil, domains)
     }
 
-    private static func domain(in config: TenantConfig) -> String? {
+    private static func preferredEntry(in config: TenantConfig) -> [String: Any]? {
         let (currentId, domains) = config
-        let preferredEntry: [String: Any]?
         if let currentId {
-            preferredEntry = domains.first(where: { ($0["id"] as? String) == currentId })
-        } else {
-            preferredEntry = domains.first(where: { ($0["default"] as? Bool) == true }) ?? domains.first
+            return domains.first(where: { ($0["id"] as? String) == currentId })
         }
+        return domains.first(where: { ($0["default"] as? Bool) == true }) ?? domains.first
+    }
 
-        guard let entry = preferredEntry else { return nil }
-        return sanitizeDomain(entry["accessDomainName"] as? String)
+    private static func domain(in entry: [String: Any]) -> String? {
+        sanitizeDomain(entry["accessDomainName"] as? String)
             ?? sanitizeDomain(entry["domain"] as? String)
     }
 
