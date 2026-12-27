@@ -152,6 +152,55 @@ struct DeepLinkAndFocusTests {
         }
     }
 
+    @Test("Host retention follows the selected tenant, not the way it was selected",
+          arguments: ["explicit", "default", "first"], ["explicit", "default", "first"])
+    func effectiveTenantSelectionPreservesOnlyItsOwnHost(from: String, to: String) throws {
+        try withTempDirectory { dir in
+            let config = dir.appendingPathComponent("config.json")
+            let resolver = DoorayDeepLinkResolver(configPath: config.path)
+            func select(_ id: String, using mode: String, domain: String) throws {
+                let selected = #"{"id":"\#(id)","default":\#(mode == "default"),"domain":"\#(domain)"}"#
+                let other = id == "t2"
+                    ? #"{"id":"t1","default":false,"domain":"alpha.dooray.com"}"#
+                    : #"{"id":"t2","default":false,"domain":"beta.dooray.com"}"#
+                let entries = mode == "first" ? [selected, other] : [other, selected]
+                let selector = mode == "explicit" ? #""currentTenantId":"\#(id)","# : ""
+                try #"{\#(selector)"tenantDomains":[\#(entries.joined(separator: ","))]}"#
+                    .write(to: config, atomically: true, encoding: .utf8)
+            }
+
+            try select("t1", using: from, domain: "alpha.dooray.com")
+            #expect(resolver.apiHost == "alpha.dooray.com")
+            try select("t1", using: to, domain: "")
+            #expect(resolver.buildChannelURL(channelId: "55501", memberId: "998877")?.host == "alpha.dooray.com")
+
+            try select("t2", using: to, domain: "")
+            #expect(resolver.apiHost == nil)
+            #expect(resolver.buildChannelURL(channelId: "55501", memberId: "998877") == nil)
+            try "{bad".write(to: config, atomically: true, encoding: .utf8)
+            #expect(resolver.apiHost == nil)
+
+            try select("t2", using: to, domain: "beta.dooray.com")
+            #expect(resolver.buildChannelURL(channelId: "55501", memberId: "998877")?.host == "beta.dooray.com")
+        }
+    }
+
+    @Test("An anonymous selection among several tenants cannot reuse another host")
+    func ambiguousAnonymousSelectionInvalidatesCachedHost() throws {
+        try withTempDirectory { dir in
+            let config = dir.appendingPathComponent("config.json")
+            let resolver = DoorayDeepLinkResolver(configPath: config.path)
+
+            try #"{"tenantDomains":[{"default":true,"domain":"alpha.dooray.com"},{"id":"t2","domain":"beta.dooray.com"}]}"#
+                .write(to: config, atomically: true, encoding: .utf8)
+            #expect(resolver.apiHost == "alpha.dooray.com")
+
+            try #"{"tenantDomains":[{"domain":"alpha.dooray.com"},{"default":true,"domain":""}]}"#
+                .write(to: config, atomically: true, encoding: .utf8)
+            #expect(resolver.buildChannelURL(channelId: "55501", memberId: "998877") == nil)
+        }
+    }
+
     @Test("Removing the selected tenant clears the routing host even without a selector change")
     func removedSelectedTenantInvalidatesCachedHost() throws {
         try withTempDirectory { dir in

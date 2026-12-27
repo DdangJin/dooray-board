@@ -7,7 +7,7 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
     private let lock = NSLock()
     private var cachedDomain: String?
     private var cachedConfigStat: StatSnapshot?
-    private var cachedTenantId: String?
+    private var cachedTenantIdentity: TenantIdentity?
 
     public init(
         configPath: String = (NSHomeDirectory() as NSString).appendingPathComponent(AppConstants.doorayConfigRelativePath)
@@ -56,13 +56,13 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
 
         let entry = Self.preferredEntry(in: config)
         let resolved = entry.flatMap(Self.domain(in:))
-        // An invalid domain can be transient, but a missing entry invalidates the selection.
-        let canReuseCachedDomain = config.currentId == nil || config.currentId == cachedTenantId
-        if resolved == nil, entry != nil, canReuseCachedDomain {
+        let identity = entry.flatMap { Self.identity(of: $0, tenantCount: config.domains.count) }
+        // A transient domain failure can only reuse a host from the same selection.
+        if resolved == nil, let identity, identity == cachedTenantIdentity {
             return cachedDomain
         }
         cachedDomain = resolved
-        cachedTenantId = resolved == nil ? nil : config.currentId
+        cachedTenantIdentity = resolved == nil ? nil : identity
         cachedConfigStat = stat
         return resolved
     }
@@ -76,6 +76,19 @@ public final class DoorayDeepLinkResolver: @unchecked Sendable, DeepLinkResolver
     }
 
     private typealias TenantConfig = (currentId: String?, domains: [[String: Any]])
+
+    private enum TenantIdentity: Equatable {
+        case id(String)
+        case soleAnonymousTenant
+    }
+
+    private static func identity(of entry: [String: Any], tenantCount: Int) -> TenantIdentity? {
+        if let id = entry["id"] as? String, !id.isEmpty {
+            return .id(id)
+        }
+        // Legacy single-tenant configs can omit the ID. With multiple entries there is no stable match.
+        return tenantCount == 1 ? .soleAnonymousTenant : nil
+    }
 
     private static func tenantConfig(_ data: Data) -> TenantConfig? {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
