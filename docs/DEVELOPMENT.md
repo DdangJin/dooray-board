@@ -138,12 +138,14 @@ even when the path rules do not flag them.
 Generate synthetic examples with `out=$(mktemp -d)` and
 `swift run DoorayBoardScreenshots --output "$out"`. Compare the affected PNGs
 visually and copy only the ones that need updating.
-Use a real directory with regular PNG files. The generator rejects linked or special
-destinations and does not overwrite files that appear at a destination during
-publication. If a later replacement fails, it restores earlier files without
-overwriting newer files. If recovery is blocked, the error names the staging
-directory that holds the files to recover. Do not run two generators against the
-same output directory.
+Use a real directory with regular PNG files. The generator rejects symbolic
+links and other non-regular files at PNG destinations. A hard-linked PNG is
+replaced only at its destination path; other hard links keep their original
+contents. The generator does not overwrite files that appear at a destination
+during publication. If a later replacement fails, it restores earlier files
+without overwriting newer files. If recovery is blocked, the error names the
+staging directory that holds the files to recover. Do not run two generators
+against the same output directory.
 
 Commit the relevant docs and images with the code. If the existing explanation
 is still accurate or a control has no screenshot, explain why for each missing

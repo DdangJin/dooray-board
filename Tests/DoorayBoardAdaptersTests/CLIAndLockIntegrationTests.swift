@@ -414,6 +414,56 @@ struct CLIAndLockIntegrationTests {
     }
 
     @MainActor
+    @Test("PNG publication replaces only the destination name of a hard link and restores it on failure",
+          arguments: [false, true])
+    func pngPublicationPreservesHardLinkPeers(lateFailure: Bool) throws {
+        try withTempDirectory { directory in
+            let files = FileManager.default
+            let peer = directory.appendingPathComponent("peer.png")
+            let linked = directory.appendingPathComponent("linked.png")
+            let regular = directory.appendingPathComponent("regular.png")
+            let final = directory.appendingPathComponent("final.png")
+            let original = Data("linked original".utf8)
+            let regularOriginal = Data("regular original".utf8)
+            let rendered = Data("new render".utf8)
+            try original.write(to: peer)
+            try files.linkItem(at: peer, to: linked)
+            try regularOriginal.write(to: regular)
+
+            let names = [linked, regular, final].map(\.lastPathComponent)
+            let publish = {
+                try DoorayBoardScreenshotsMain.publishPNGs(named: names, to: directory.path) { staging in
+                    for name in lateFailure ? names.dropLast() : names[...] {
+                        try rendered.write(to: staging.appendingPathComponent(name))
+                    }
+                }
+            }
+            if lateFailure {
+                do {
+                    try publish()
+                    Issue.record("Publication succeeded without the final staged PNG")
+                } catch {
+                    #expect(String(describing: error).contains("final.png: could not publish PNG"))
+                }
+                #expect(try Data(contentsOf: linked) == original)
+                #expect(try Data(contentsOf: regular) == regularOriginal)
+            } else {
+                try publish()
+                for url in [linked, regular, final] { #expect(try Data(contentsOf: url) == rendered) }
+            }
+            #expect(try Data(contentsOf: peer) == original)
+
+            // If rollback recreated the bytes instead of restoring the entry,
+            // an in-place edit through the peer would no longer reach it.
+            let marker = Data("new peer bytes".utf8)
+            try marker.write(to: peer)
+            #expect(try Data(contentsOf: linked) == (lateFailure ? marker : rendered))
+            let expectedNames = Set((lateFailure ? names.dropLast() : names[...]) + [peer.lastPathComponent])
+            #expect(Set(try files.contentsOfDirectory(atPath: directory.path)) == expectedNames)
+        }
+    }
+
+    @MainActor
     @Test("PNG publication does not replace a concurrent occupant",
           arguments: [false, true])
     func pngPublicationPreservesConcurrentArrival(previouslyOccupied: Bool) throws {
