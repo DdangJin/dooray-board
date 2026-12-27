@@ -434,12 +434,15 @@ struct ThreadAndAdapterResilienceTests {
             apiHostProvider: (@Sendable () -> String?)? = nil,
             accountGenerationProvider: (@Sendable () -> UInt64)? = nil,
             callbackQueue: DispatchQueue? = nil,
-            activeChannelIdProvider: @escaping @Sendable () -> String? = { nil }
+            activeChannelIdProvider: @escaping @Sendable () -> String? = { nil },
+            clockNotifications: NotificationCenter = NotificationCenter()
         ) {
             scheduler = FakeScheduler(clock: clock)
+            let readClock = ReadClock(clock: clock, notificationCenter: clockNotifications, elapsed: clock.elapsed)
             watcher = DoorayThreadReplyWatcher(
                 logsFetcher: fetcher, settingsStore: settings, memberIdProvider: { nil },
-                activeChannelIdProvider: activeChannelIdProvider, clock: clock, calendar: StubCal(), scheduler: scheduler,
+                activeChannelIdProvider: activeChannelIdProvider, clock: clock, readClock: readClock,
+                calendar: StubCal(), scheduler: scheduler,
                 logger: logger, callbackQueue: callbackQueue, minPollCooldown: 0, initialLowPowerMode: lowPower,
                 eventStream: stream, apiHostProvider: apiHostProvider, accountGenerationProvider: accountGenerationProvider
             )
@@ -1303,6 +1306,65 @@ struct ThreadAndAdapterResilienceTests {
             replies.flushForTesting()
             #expect(visibleSequences().isEmpty)
         }
+    }
+
+    enum ThreadReadClockChange: CaseIterable {
+        case unchanged, elapsedRollback, clockChangeEvent, queuedClockChangeEvent
+    }
+
+    @Test("A held or queued full thread read drops its timestamp, not its sequence, after clock rollback",
+          arguments: ThreadReadClockChange.allCases)
+    func heldThreadDetailAcrossClockRollback(change: ThreadReadClockChange) throws {
+        let stream = Events()
+        let notifications = NotificationCenter()
+        let callbackQueue = change == .queuedClockChangeEvent ? DispatchQueue(label: "thread-clock-test-callback") : nil
+        let h = WatcherHarness(stream: stream, callbackQueue: callbackQueue, clockNotifications: notifications)
+        defer { h.watcher.stop() }
+        let board = BoardEngine(clock: h.clock, calendar: StubCal(), settingsStore: MemSettings(), scheduler: h.scheduler)
+        h.watcher.onThreadReadThrough = { board.markThreadRead(channelId: $0, through: $1, tenantHost: $2, accountGeneration: $3) }
+        h.watcher.onThreadRead = { id, seq, titles, cutoff, host, account in
+            board.markThreadRead(channelId: id, through: seq, knownTitles: titles,
+                                 unsequencedThrough: cutoff, tenantHost: host, accountGeneration: account)
+        }
+
+        h.setFeed(3, read: 3)
+        h.start()
+        stream.send(.connected(memberId: "42"))
+        h.watcher.flushForTesting()
+
+        let requestedAt = h.clock.now()
+        h.fetcher.deferFeed(true)
+        h.setFeed(5, read: 5)
+        stream.send(.changed(channelId: "9101"))
+        h.watcher.flushForTesting()
+        let inFlight = h.fetcher.feedPollCount()
+        switch change {
+        case .unchanged, .queuedClockChangeEvent: break
+        case .elapsedRollback:
+            h.clock.advance(by: 300)
+            h.clock.set(requestedAt)
+        case .clockChangeEvent:
+            notifications.post(name: .NSSystemClockDidChange, object: nil)
+        }
+
+        let os = threadWatcherOSNotification("9101", title: "개발팀 | 운영", body: "새 답글", at: h.clock.now(), recId: 1)
+        var verified = threadWatcherOSNotification("9101", title: "개발팀 | 운영", body: "확인된 답글", at: h.clock.now(), recId: 2)
+        verified.channelSeq = 5
+        board.showBatch([os, verified], bypassFilter: false)
+        h.watcher.recordOSNotificationDelivered(os)
+        h.watcher.flushForTesting()
+        try #require(Set(board.snapshot.cards.flatMap(\.messages).map(\.id)) == [os.id, verified.id])
+
+        callbackQueue?.suspend()
+        h.fetcher.resolveFeed()
+        h.watcher.flushForTesting()
+        if let callbackQueue {
+            notifications.post(name: .NSSystemClockDidChange, object: nil)
+            callbackQueue.resume()
+            callbackQueue.sync {}
+        }
+        #expect(h.fetcher.feedPollCount() == inFlight)
+        #expect(board.snapshot.cards.flatMap(\.messages).map(\.id) == (change == .unchanged ? [] : [os.id]))
     }
 
     @Test("A remote full read clears an unsequenced OS card only after channel detail catches up")

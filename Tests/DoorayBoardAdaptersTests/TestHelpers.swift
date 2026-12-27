@@ -85,6 +85,7 @@ func insertTestRecord(
 final class FakeClock: @unchecked Sendable, ClockPort {
     private let lock = NSLock()
     private var currentDate: Date
+    private var elapsedTime: Duration = .zero
 
     init(initialDate: Date = Date(timeIntervalSince1970: 1_796_173_200)) {
         self.currentDate = initialDate
@@ -96,10 +97,15 @@ final class FakeClock: @unchecked Sendable, ClockPort {
         return currentDate
     }
 
+    func elapsed() -> Duration {
+        lock.withLock { elapsedTime }
+    }
+
     func advance(by seconds: TimeInterval) {
-        lock.lock()
-        currentDate = currentDate.addingTimeInterval(seconds)
-        lock.unlock()
+        lock.withLock {
+            currentDate = currentDate.addingTimeInterval(seconds)
+            elapsedTime += .seconds(max(0, seconds))
+        }
     }
 
     func set(_ date: Date) {

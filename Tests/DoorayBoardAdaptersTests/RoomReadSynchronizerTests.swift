@@ -982,17 +982,35 @@ struct RoomReadSynchronizerTests {
         #expect(h.fetcher.logRequests.elements == ["101", "101", "101"])
     }
 
-    @Test("A fully read detail keeps only sequence evidence across a clock rollback", arguments: [false, true])
-    func heldRoomDetailAcrossClockRollback(rollsBack: Bool) throws {
+    enum ReadClockChange: CaseIterable {
+        case unchanged, sampledRollback, elapsedRollback, clockChangeEvent
+    }
+
+    @Test("A held room read keeps only sequence evidence across a clock rollback",
+          arguments: ReadClockChange.allCases, [false, true])
+    func heldRoomDetailAcrossClockRollback(change: ReadClockChange, fullRead: Bool) throws {
         try withTempDirectory { dir in
             let clock = FakeClock()
+            let notifications = NotificationCenter()
+            let readClock = ReadClock(clock: clock, notificationCenter: notifications, elapsed: clock.elapsed)
+            let scheduler = FakeScheduler(clock: clock)
             let watcher = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
-                clock: clock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil,
+                clock: clock, readClock: readClock, scheduler: scheduler, callbackQueue: nil,
                 apiHostProvider: { Self.host }
             )
+            let board = BoardEngine(
+                clock: clock, calendar: SystemCalendar(),
+                settingsStore: InMemorySettingsStore(initial: SettingsSnapshot(displayMode: .dedicatedBoard)),
+                scheduler: scheduler, readSyncWatcher: watcher
+            )
             let events = LockedArray<ReadSyncEvent>()
-            watcher.onEvent = { events.append($0) }
+            watcher.onEvent = { [weak board] event in
+                events.append(event)
+                if case .roomsRead(let receipts, let host, let account) = event {
+                    board?.markRoomsRead(receipts, tenantHost: host, accountGeneration: account)
+                }
+            }
             watcher.seedForTesting()
             let h = Harness(clock: clock, readClockGeneration: { watcher.captureReadClockGeneration() }, publish: { rooms, update, generation, done in
                 watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0,
@@ -1003,24 +1021,49 @@ struct RoomReadSynchronizerTests {
             events.removeAll()
 
             let requestedAt = clock.now()
-            h.fetcher.details.value = ["101": h.room("101", title: "Room", seq: 12, read: 8, unread: 0)]
+            let firstUnread = requestedAt.addingTimeInterval(240)
+            h.fetcher.details.value = ["101": h.room("101", title: "Room", seq: 12, read: 8, unread: fullRead ? 0 : 4)]
+            if !fullRead {
+                h.fetcher.pages.value["101"] = page(hasPrev: true, entry(8, room: "101", at: requestedAt),
+                                                  entry(9, room: "101", at: firstUnread))
+            }
             h.fetcher.holdsDetails.value = true
             h.send(.read(channelId: "101", through: 8))
             let release = try #require(h.fetcher.heldDetail.withLock { held in defer { held = nil }; return held })
-            if rollsBack { clock.advance(by: -3_600) }
+            switch change {
+            case .unchanged: break
+            case .sampledRollback: clock.advance(by: -3_600)
+            case .elapsedRollback:
+                clock.advance(by: 300)
+                clock.set(requestedAt.addingTimeInterval(fullRead ? 0 : 60))
+            case .clockChangeEvent:
+                // Neither a lower date nor a change in sampled wall/elapsed offset is visible.
+                if !fullRead { clock.advance(by: 60) }
+                notifications.post(name: .NSSystemClockDidChange, object: nil)
+            }
             let fresh = clock.now()
             #expect(!watcher.isAlreadyRead(channelId: "101", title: "Room", deliveredDate: fresh,
                                            tenantHost: Self.host, accountGeneration: 0))
+            var os = h.delivery(1, "Room", "Fresh unread", at: fresh)
+            os.channelId = "101"
+            var verified = h.delivery(2, "Room", "Known read", at: fresh)
+            verified.channelId = "101"
+            verified.channelSeq = 8
+            board.showBatch([os, verified], bypassFilter: true)
+            try #require(Set(board.snapshot.cards.flatMap(\.messages).map(\.id)) == [os.id, verified.id])
 
             release()
             h.sync.flushForTesting()
+            let cutoff = fullRead ? requestedAt : firstUnread.addingTimeInterval(-1)
             #expect(events.elements == [.roomsRead(
-                [RoomReadReceipt(channelId: "101", through: 12, unsequencedThrough: rollsBack ? nil : requestedAt)],
+                [RoomReadReceipt(channelId: "101", through: fullRead ? 12 : 8,
+                                 unsequencedThrough: change == .unchanged ? cutoff : nil)],
                 tenantHost: Self.host, accountGeneration: 0
             )])
             #expect(watcher.isAlreadyRead(channelId: "101", title: "Room", deliveredDate: fresh,
-                                          tenantHost: Self.host, accountGeneration: 0) == !rollsBack)
-            #expect(h.fetcher.logRequests.elements.isEmpty)
+                                          tenantHost: Self.host, accountGeneration: 0) == (change == .unchanged))
+            #expect(board.snapshot.cards.flatMap(\.messages).map(\.id) == (change == .unchanged ? [] : [os.id]))
+            #expect(h.fetcher.logRequests.elements == (fullRead ? [] : ["101"]))
         }
     }
 

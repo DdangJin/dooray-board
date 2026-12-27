@@ -63,6 +63,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         logger: ConsoleLogger = ConsoleLogger()
     ) {
         let clock = SystemClock()
+        let readClock = ReadClock(clock: clock)
         let calendar = SystemCalendar()
         let scheduler = DispatchScheduler(queue: .main)
         let workspace = MacWorkspaceAdapter()
@@ -84,6 +85,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let focusWatcher = FocusModeWatcher(clock: clock, logger: logger)
         let doorayLogWatcher = DoorayLogWatcher(
             clock: clock,
+            readClock: readClock,
             settingsStore: settingsStore,
             logger: logger,
             apiHostProvider: { deepLinkResolver.apiHost },
@@ -100,6 +102,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             },
             activeChannelIdProvider: { doorayLogWatcher.activeChannelId },
             clock: clock,
+            readClock: readClock,
             calendar: calendar,
             logger: logger,
             eventStream: attachmentEnricher.makeThreadEventStream(),

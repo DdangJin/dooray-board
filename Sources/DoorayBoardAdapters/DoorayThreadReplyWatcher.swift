@@ -120,6 +120,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     private let memberIdProvider: @Sendable () -> String?
     private let activeChannelIdProvider: @Sendable () -> String?
     private let clock: any ClockPort
+    private let readClock: ReadClock
     private let calendar: any CalendarPort
     private let scheduler: any SchedulerPort
     private let logger: (any LoggerPort)?
@@ -241,6 +242,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         memberIdProvider: @escaping @Sendable () -> String?,
         activeChannelIdProvider: @escaping @Sendable () -> String?,
         clock: any ClockPort = SystemClock(),
+        readClock: ReadClock? = nil,
         calendar: any CalendarPort = SystemCalendar(),
         scheduler: (any SchedulerPort)? = nil,
         logger: (any LoggerPort)? = nil,
@@ -267,6 +269,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         self.memberIdProvider = memberIdProvider
         self.activeChannelIdProvider = activeChannelIdProvider
         self.clock = clock
+        self.readClock = readClock ?? ReadClock(clock: clock)
         self.calendar = calendar
         self.logger = logger
         self.callbackQueue = callbackQueue
@@ -908,6 +911,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         fetchingDetails = ids
         feedInFlight = true
         let generation = self.generation
+        let (requestedAt, readClockGeneration) = readClock.sample()
         logsFetcher.fetchThreadChannels(channelIds: ids.sorted(), expectedHost: tenantHost) { [weak self] snapshot in
             guard let self else { return }
             self.runOnWatchQueue { [weak self] in
@@ -930,7 +934,9 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                     }
                 }
                 let readOnly = readOnlyRequest || self.isLowPowerMode || self.isDisplaySleeping
-                self.handleThreadChannelsSnapshotLocked(snapshot, requestedAt: now, readSyncOnly: readOnly, targeted: targeted)
+                self.handleThreadChannelsSnapshotLocked(
+                    snapshot, requestedAt: requestedAt, readClockGeneration: readClockGeneration, readSyncOnly: readOnly, targeted: targeted
+                )
                 for id in attempted where self.feedThreads[id] == nil && !self.pendingDetails.contains(id) && self.retryDetails[id] == nil {
                     self.expectedSequences[id] = nil
                     self.socketDiscoveries.remove(id)
@@ -1000,7 +1006,7 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
     }
 
     private func handleThreadChannelsSnapshotLocked(
-        _ snapshot: DoorayThreadChannelsSnapshot?, requestedAt: Date, readSyncOnly: Bool, targeted: Bool
+        _ snapshot: DoorayThreadChannelsSnapshot?, requestedAt: Date, readClockGeneration: UInt64, readSyncOnly: Bool, targeted: Bool
     ) {
         let now = clock.now()
         if let snapshot { discardNonThreadsLocked(snapshot.nonThreadChannelIds) }
@@ -1118,7 +1124,8 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
                 }
                 // A reply delivered after the detail request began may not be in its snapshot.
                 emitThreadRead(channelId: event.id, through: event.seq,
-                               knownTitles: ambiguousTitle ? [] : [title], unsequencedThrough: requestedAt)
+                               knownTitles: ambiguousTitle ? [] : [title], unsequencedThrough: requestedAt,
+                               readClockGeneration: readClockGeneration)
             } else {
                 emitThreadReadThrough(channelId: event.id, through: event.seq)
             }
@@ -1563,11 +1570,19 @@ public final class DoorayThreadReplyWatcher: @unchecked Sendable, ThreadReplyWat
         }
     }
 
-    private func emitThreadRead(channelId: String, through seq: Int64, knownTitles: Set<String>, unsequencedThrough cutoff: Date) {
-        if let handler = stateLock.withLock({ _onThreadRead }) {
-            let host = tenantHost
-            let account = accountGeneration
-            dispatchCallback { handler(channelId, seq, knownTitles, cutoff, host, account) }
+    private func emitThreadRead(
+        channelId: String, through seq: Int64, knownTitles: Set<String>, unsequencedThrough cutoff: Date, readClockGeneration: UInt64
+    ) {
+        let (fullRead, sequenceRead) = stateLock.withLock { (_onThreadRead, _onThreadReadThrough) }
+        guard fullRead != nil || sequenceRead != nil else { return }
+        let host = tenantHost
+        let account = accountGeneration
+        dispatchCallback { [readClock] in
+            if readClock.sample().generation == readClockGeneration {
+                fullRead?(channelId, seq, knownTitles, cutoff, host, account)
+            } else {
+                sequenceRead?(channelId, seq, host, account)
+            }
         }
     }
 

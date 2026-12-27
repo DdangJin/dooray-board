@@ -1,0 +1,54 @@
+import DoorayBoardCore
+import Foundation
+
+/// Process-local validity of wall-clock evidence used for read sync.
+public final class ReadClock: @unchecked Sendable {
+    private let clock: any ClockPort
+    private let elapsed: @Sendable () -> Duration
+    private let notificationCenter: NotificationCenter
+    private let lock = NSLock()
+    private var observer: NSObjectProtocol?
+    private var generation: UInt64 = 0
+    private var previous: (date: Date, elapsedAfter: Duration)?
+
+    public init(clock: any ClockPort, notificationCenter: NotificationCenter = .default, elapsed: (@Sendable () -> Duration)? = nil) {
+        self.clock = clock
+        let origin = ContinuousClock.now
+        self.elapsed = elapsed ?? { origin.duration(to: .now) }
+        self.notificationCenter = notificationCenter
+        observer = notificationCenter.addObserver(forName: .NSSystemClockDidChange, object: nil, queue: nil) { [weak self] _ in
+            // The notification provides no direction. Invalidate without relying on the next sample
+            // still being behind the previous one (or on the main queue processing UI updates).
+            self?.invalidate()
+        }
+    }
+
+    deinit {
+        if let observer { notificationCenter.removeObserver(observer) }
+    }
+
+    private func invalidate() {
+        lock.withLock {
+            generation &+= 1
+            previous = nil
+        }
+    }
+
+    func sample() -> (date: Date, generation: UInt64) {
+        lock.withLock {
+            let elapsedBefore = elapsed()
+            let date = clock.now()
+            let elapsedAfter = elapsed()
+            if let previous {
+                let wallAdvance = date.timeIntervalSince(previous.date)
+                // Bracket each wall reading: scheduling between reads cannot inflate this lower bound.
+                let elapsedAdvance = elapsedBefore - previous.elapsedAfter
+                if wallAdvance < 0 || .seconds(wallAdvance) + .milliseconds(250) < elapsedAdvance {
+                    generation &+= 1
+                }
+            }
+            previous = (date, elapsedAfter)
+            return (date, generation)
+        }
+    }
+}

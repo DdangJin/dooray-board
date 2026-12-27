@@ -84,6 +84,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private let reloadAllReadConfirmDelay: TimeInterval
     private let reloadGuardWindow: TimeInterval = 5.0
     private let clock: any ClockPort
+    private let readClock: ReadClock
     private let calendar: any CalendarPort
     private let scheduler: any SchedulerPort
     private let settingsStore: (any SettingsStorePort)?
@@ -170,8 +171,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private var lastReadAtByChannel: [String: Date] = [:]
     private var serverReadCutoffsByChannel: [String: Date] = [:]
     private var lastAllReadAt: Date?
-    private var lastReadClockSample: Date?
-    private var readClockGeneration: UInt64 = 0
+    private var cachedReadClockGeneration: UInt64 = 0
     private var allReadGeneration: UInt64 = 0
     private var dueAllRead: (observedAt: Date, clockGeneration: UInt64)?
     private var currentActiveChannelId: String?
@@ -265,6 +265,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         allReadConfirmDelay: TimeInterval = 1.2,
         reloadAllReadConfirmDelay: TimeInterval = 3.0,
         clock: any ClockPort = SystemClock(),
+        readClock: ReadClock? = nil,
         calendar: any CalendarPort = SystemCalendar(),
         scheduler: (any SchedulerPort)? = nil,
         settingsStore: (any SettingsStorePort)? = nil,
@@ -279,6 +280,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         self.allReadConfirmDelay = allReadConfirmDelay
         self.reloadAllReadConfirmDelay = reloadAllReadConfirmDelay
         self.clock = clock
+        self.readClock = readClock ?? ReadClock(clock: clock)
         self.calendar = calendar
         self.settingsStore = settingsStore
         self.logger = logger
@@ -509,25 +511,24 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         return []
     }
 
-    // Called under mapLock. Use observation time, not a log or delivery timestamp:
-    // delayed records in the same clock generation may legitimately arrive out of order.
+    // Called under mapLock. Sample observation time, not the timestamps in delayed records.
     @discardableResult
-    private func observeReadClockLocked(at now: Date) -> UInt64 {
-        if let previous = lastReadClockSample, now < previous {
-            readClockGeneration &+= 1
+    private func observeReadClockLocked() -> (date: Date, generation: UInt64) {
+        let sample = readClock.sample()
+        if sample.generation != cachedReadClockGeneration {
+            cachedReadClockGeneration = sample.generation
             lastReadAtByChannel.removeAll()
             serverReadCutoffsByChannel.removeAll()
             lastAllReadAt = nil
         }
-        lastReadClockSample = now
-        return readClockGeneration
+        return sample
     }
 
     public func isAlreadyRead(
         channelId: String?, title: String, deliveredDate: Date, tenantHost: String? = nil, accountGeneration: UInt64? = nil
     ) -> Bool {
         mapLock.lock()
-        observeReadClockLocked(at: clock.now())
+        observeReadClockLocked()
         guard hasCurrentTenantLocked, tenantHost == nil || tenantHost == appliedHost,
               accountGeneration == nil || accountGeneration == appliedAccountGeneration else {
             mapLock.unlock()
@@ -556,8 +557,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         mapLock.lock()
         defer { mapLock.unlock() }
         guard hasCurrentTenantLocked else { return }
-        let now = clock.now()
-        observeReadClockLocked(at: now)
+        let now = observeReadClockLocked().date
         if let chId = channelId, !chId.isEmpty {
             lastReadAtByChannel[chId] = now
         } else {
@@ -567,7 +567,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
 
     /// Captures the local read clock before a lookup produces date-based evidence.
     public func captureReadClockGeneration() -> UInt64 {
-        mapLock.withLock { observeReadClockLocked(at: clock.now()) }
+        mapLock.withLock { observeReadClockLocked().generation }
     }
 
     /// Adopts titles and read positions confirmed by the server, so read sync works without the Messenger log.
@@ -632,7 +632,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
                     self.sharedTitleRooms = listed
                 }
                 self.pruneMappingsLocked()
-                guard self.observeReadClockLocked(at: self.clock.now()) == clockGeneration else { return }
+                guard self.observeReadClockLocked().generation == clockGeneration else { return }
                 for receipt in rooms.lazy.map(\.receipt) {
                     guard let cutoff = receipt.unsequencedThrough else { continue }
                     self.serverReadCutoffsByChannel[receipt.channelId] = max(
@@ -661,7 +661,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         deliver { [weak self] in
             guard let self, isAccountCurrent?() != false else { return }
             if let clockGeneration,
-               self.mapLock.withLock({ self.observeReadClockLocked(at: self.clock.now()) != clockGeneration }) {
+               self.mapLock.withLock({ self.observeReadClockLocked().generation != clockGeneration }) {
                 if case .roomsRead(let receipts, let tenantHost, let accountGeneration) = event {
                     // A clock rollback invalidates dates, not the server's read sequence.
                     handler(.roomsRead(receipts.map {
@@ -834,8 +834,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         cancelPendingAllRead()
         let generation = allReadGeneration
         let evidence = mapLock.withLock { () -> (UInt64, Bool)? in
-            let now = clock.now()
-            let generation = observeReadClockLocked(at: now)
+            let (now, generation) = observeReadClockLocked()
             guard observedAt <= now else { return nil }
             return (generation, isInReloadWindow(at: observedAt))
         }
@@ -895,7 +894,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
 
     private func confirmAllRead(observedAt: Date, clockGeneration: UInt64) {
         let isZero = mapLock.withLock {
-            guard observeReadClockLocked(at: clock.now()) == clockGeneration,
+            guard observeReadClockLocked().generation == clockGeneration,
                   hasCurrentTenantLocked, currentUnreadCount == 0 else { return false }
             lastAllReadAt = observedAt
             return true
@@ -909,8 +908,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
     private func recordChannelReadTime(_ channelId: String, at observedAt: Date) -> UInt64? {
         mapLock.lock()
         defer { mapLock.unlock() }
-        let now = clock.now()
-        let clockGeneration = observeReadClockLocked(at: now)
+        let (now, clockGeneration) = observeReadClockLocked()
         // A record first read after a rollback can still carry a previously higher local time.
         guard observedAt <= now else { return nil }
         lastReadAtByChannel[channelId] = max(lastReadAtByChannel[channelId] ?? observedAt, observedAt)
@@ -1242,7 +1240,7 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         let accountGeneration = currentAccountGeneration
         let account = accountDiscriminator(for: host)
         let (scopeChanged, waitsForAccount) = mapLock.withLock {
-            observeReadClockLocked(at: clock.now())
+            observeReadClockLocked()
             return (appliedHost != host || appliedAccountGeneration != accountGeneration || appliedAccountDiscriminator != account,
                     awaitingAccountConfirmation)
         }
