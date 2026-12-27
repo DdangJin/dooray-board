@@ -33,6 +33,8 @@ private final class InstallFixture {
     let home: URL
     let artifact: URL
     var filename = "DoorayBoard-universal.dmg"
+    var sharedChecksumFilename: String?
+    var nativeChecksum: String?
     var hostArchitecture = "x86_64"
     let dmg = Data("synthetic DMG bytes".utf8)
     let allowedHosts: Set<String> = ["fixture.example.invalid"]
@@ -78,9 +80,10 @@ private final class InstallFixture {
     private func transferSync(url: URL, timeout: TimeInterval, maxBytes: Int, destination: URL?) -> Result<Data, AppUpdateError> {
         precondition(url.host == "fixture.example.invalid")
         switch (url.lastPathComponent, destination) {
-        case ("SHA256SUMS.txt", nil):
+        case (let manifest, nil) where manifest == "SHA256SUMS.txt" || manifest == nativeChecksum:
             let hash = SHA256.hash(data: dmg).map { String(format: "%02x", $0) }.joined()
-            return .success(Data("\(hash)  \(filename)\n".utf8))
+            let listedFilename = manifest == "SHA256SUMS.txt" ? sharedChecksumFilename ?? filename : filename
+            return .success(Data("\(hash)  \(listedFilename)\n".utf8))
         case (filename, let target?):
             precondition(isFixturePath(target.path))
             do { try dmg.write(to: target) } catch { return .failure(.installFailed(error.localizedDescription)) }
@@ -429,6 +432,8 @@ let oldArmDMG = "DoorayBoard-\(payloadVersion)-arm64.dmg"
 let legacyUniversalDMG = "DoorayBoard-universal.dmg"
 let legacyDMG = "DoorayBoard.dmg"
 let checksum = "SHA256SUMS.txt"
+let armChecksum = "SHA256SUMS-arm64.txt"
+let intelChecksum = "SHA256SUMS-x86_64.txt"
 
 @MainActor private func metadataFor(_ filenames: [String]) throws -> Data {
     try JSONSerialization.data(withJSONObject: [
@@ -460,7 +465,16 @@ let metadataCases: [(String?, [String], String?, String?)] = [
     ("x86_64", [oldUniversalDMG, fixture.filename, intelDMG, checksum], intelDMG, checksum),
     ("x86_64", [oldUniversalDMG, legacyUniversalDMG, checksum], legacyUniversalDMG, checksum),
     ("arm64", [fixture.filename, checksum], fixture.filename, checksum),
-    ("arm64", [fixture.filename, "SHA256SUMS-arm64.txt"], fixture.filename, nil),
+    ("arm64", [fixture.filename, armChecksum], fixture.filename, nil),
+    ("arm64", [oldUniversalDMG, fixture.filename, armChecksum], fixture.filename, nil),
+    ("x86_64", [oldUniversalDMG, intelDMG, intelChecksum], intelDMG, nil),
+    ("arm64", [oldUniversalDMG, fixture.filename, intelChecksum], fixture.filename, nil),
+    ("arm64", [oldUniversalDMG, oldArmDMG, intelDMG, checksum, armChecksum, intelChecksum], nil, checksum),
+    ("arm64", [oldUniversalDMG, fixture.filename, checksum, intelChecksum], fixture.filename, checksum),
+    ("arm64", [oldUniversalDMG, fixture.filename, checksum, armChecksum], fixture.filename, armChecksum),
+    ("x86_64", [intelChecksum, intelDMG, checksum, oldUniversalDMG, armChecksum], intelDMG, intelChecksum),
+    ("arm64", [oldUniversalDMG, legacyDMG, fixture.filename, checksum, armChecksum], fixture.filename, armChecksum),
+    ("arm64", [fixture.filename, armChecksum, universalDMG, checksum], universalDMG, checksum),
 ]
 for (architecture, filenames, expectedDMG, expectedChecksum) in metadataCases {
     let host = architecture ?? "running architecture"
@@ -526,10 +540,31 @@ try writeBundle(target, version: fixture.currentVersion)
 let native = fixture.install(release: fallback)
 let nativeVersion = try bundleField(target)
 if case .success = native, nativeVersion == advertisedVersion {
-    print("Matching arm64 fallback installed in the fixture")
+    print("Matching arm64 fallback installed with a legacy shared checksum")
 } else {
     expect(false, "matching arm64 fallback should install; got \(native), installed \(nativeVersion)")
 }
+
+guard case .updateAvailable(let mixed) = AppUpdatePolicy.parseLatestReleaseResult(
+    try metadataFor([oldUniversalDMG, fixture.filename, checksum, armChecksum]),
+    currentVersion: fixture.currentVersion, allowedHosts: fixture.allowedHosts, hostArchitecture: "arm64"
+) else {
+    print("Could not prepare the mixed Universal/native release")
+    exit(2)
+}
+fixture.sharedChecksumFilename = oldUniversalDMG
+fixture.nativeChecksum = armChecksum
+try writeBundle(target, version: fixture.currentVersion)
+let mixedInstall = fixture.install(release: mixed)
+let mixedVersion = try bundleField(target)
+if case .success = mixedInstall, mixedVersion == advertisedVersion {
+    print("Mixed Universal/native release installed using the native checksum")
+} else {
+    expect(false, "mixed release should install using the native checksum; got \(mixedInstall), installed \(mixedVersion)")
+}
+fixture.sharedChecksumFilename = nil
+fixture.nativeChecksum = nil
+
 let hostOS = ProcessInfo.processInfo.operatingSystemVersion
 let exactMinimum = "\(hostOS.majorVersion).\(hostOS.minorVersion).\(hostOS.patchVersion)"
 let futureMinimum = "\(hostOS.majorVersion).\(hostOS.minorVersion).\(hostOS.patchVersion + 1)"

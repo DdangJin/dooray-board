@@ -335,7 +335,7 @@ public final class GitHubReleaseUpdater: AppUpdaterPort, @unchecked Sendable {
             return .failure(.missingAsset)
         }
 
-        // 1. Download SHA256SUMS.txt
+        // 1. Download the selected DMG's checksum manifest.
         let sumsData: Data
         switch transferSync(url: sumsURL, timeout: 15, maxBytes: Self.maxChecksumsBytes, destination: nil) {
         case .success(let data):

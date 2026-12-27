@@ -265,29 +265,34 @@ public enum AppUpdatePolicy {
             guard let declaredVersion = SemanticVersion(parsing: String(versionText)) else { return true }
             return declaredVersion == remoteSemver
         }
-        let chosenDmg = compatibleDMGs.first { $0.name == canonicalDmg }
-            ?? compatibleDMGs.first { $0.name.lowercased().hasSuffix("-universal.dmg") }
-            ?? compatibleDMGs.first
-
-        let dmgURL: URL?
-        let dmgFilename: String?
-        if let chosenDmg,
-           let url = URL(string: chosenDmg.browserDownloadUrl),
-           isTrustedGitHubURL(url, allowedHosts: allowedHosts) {
-            dmgURL = url
-            dmgFilename = chosenDmg.name
-        } else {
-            dmgURL = nil
-            dmgFilename = nil
-        }
-
-        let sumsURL: URL? = assets.first(where: { $0.name == "SHA256SUMS.txt" }).flatMap { asset in
-            guard let url = URL(string: asset.browserDownloadUrl),
+        func trustedURL(_ asset: GitHubReleasePayload.Asset?) -> URL? {
+            guard let asset, let url = URL(string: asset.browserDownloadUrl),
                   isTrustedGitHubURL(url, allowedHosts: allowedHosts) else {
                 return nil
             }
             return url
         }
+
+        let sharedSumsURL = trustedURL(assets.first { $0.name == "SHA256SUMS.txt" })
+        let universalDMG = compatibleDMGs.first { $0.name == canonicalDmg }
+            ?? compatibleDMGs.first { $0.name.lowercased().hasSuffix("-universal.dmg") }
+        let chosenDMG: GitHubReleasePayload.Asset?
+        let sumsURL: URL?
+        if let universalDMG {
+            chosenDMG = universalDMG
+            sumsURL = sharedSumsURL
+        } else if sharedSumsURL != nil, let architecture,
+                  let nativeDMG = compatibleDMGs.first(where: { $0.name == "DoorayBoard-\(version)-\(architecture).dmg" }),
+                  let nativeSums = assets.first(where: { $0.name == "SHA256SUMS-\(architecture).txt" }) {
+            // Mixed packages have separate manifests. Standalone native
+            // releases without the shared manifest remain manual-only.
+            chosenDMG = nativeDMG
+            sumsURL = trustedURL(nativeSums)
+        } else {
+            chosenDMG = compatibleDMGs.first
+            sumsURL = sharedSumsURL
+        }
+        let dmgURL = trustedURL(chosenDMG)
 
         return .updateAvailable(
             AppReleaseInfo(
@@ -295,7 +300,7 @@ public enum AppUpdatePolicy {
                 version: version,
                 releasePageURL: pageURL,
                 dmgDownloadURL: dmgURL,
-                dmgFilename: dmgFilename,
+                dmgFilename: dmgURL == nil ? nil : chosenDMG?.name,
                 sha256SumsURL: sumsURL,
                 releaseNotes: payload.body ?? ""
             )
