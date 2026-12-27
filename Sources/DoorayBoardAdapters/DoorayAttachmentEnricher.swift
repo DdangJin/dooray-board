@@ -1661,7 +1661,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
             let requiredAccount = confirmed ? profile?.discriminator : nil
             self.fetchAuthenticatedWAPIAsync(
                 path: channelId.map { "/messenger/v1/api/channel/\($0)" } ?? "/messenger/v1/api/channels",
-                operation: .rooms(channelId), tenant: tenant
+                operation: .rooms(channelId), tenant: tenant, requiredAccount: requiredAccount
             ) { [weak self] data, owner in
                 guard let self else {
                     Self.deliverOnQueue(cbQueue) { completion(nil) }
@@ -2315,6 +2315,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         operation: WAPIOperation,
         expectedHost: String? = nil,
         tenant: Tenant,
+        requiredAccount: String? = nil,
         cancellation: WAPIRequestCancellation? = nil,
         onFreshSession: (@Sendable (Tenant) -> Bool)? = nil,
         completion: @escaping @Sendable (_ data: Data?, _ owner: Tenant?) -> Void
@@ -2335,7 +2336,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
 
         performAuthenticatedWAPIRequestAsync(
             path: path, operation: operation, cookie: initialCookie, expectedHost: expectedHost, tenant: tenant,
-            cancellation: cancellation
+            requiredAccount: requiredAccount, cancellation: cancellation
         ) { [weak self] data, statusCode, didSucceed in
             guard let self, cancellation?.isCancelled != true else {
                 completion(nil, nil)
@@ -2377,7 +2378,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
                     }
                     self.performAuthenticatedWAPIRequestAsync(
                         path: path, operation: operation, cookie: freshCookie, expectedHost: expectedHost,
-                        tenant: replacement, cancellation: cancellation
+                        tenant: replacement, requiredAccount: requiredAccount, cancellation: cancellation
                     ) { [weak self] retryData, retryStatus, retrySucceeded in
                         guard cancellation?.isCancelled != true else {
                             completion(nil, nil)
@@ -2401,6 +2402,7 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         cookie: SessionCookie,
         expectedHost: String?,
         tenant: Tenant,
+        requiredAccount: String?,
         cancellation: WAPIRequestCancellation?,
         completion: @escaping @Sendable (_ data: Data?, _ statusCode: Int, _ didSucceed: Bool) -> Void
     ) {
@@ -2408,6 +2410,17 @@ public final class DoorayAttachmentEnricher: @unchecked Sendable, AttachmentEnri
         guard cancellation?.isCancelled != true, observeTenant() == tenant, let url = URL(string: "https://\(host)\(path)") else {
             completion(nil, 0, false)
             return
+        }
+        // Check ownership of the actual credential before sending either attempt.
+        if let requiredAccount {
+            let confirmed = tenantLock.withLock {
+                observedTenant == tenant && observedSession?.value == cookie.value
+                    && authenticatedMember?.owner == tenant && authenticatedMember?.discriminator == requiredAccount
+            }
+            guard confirmed else {
+                completion(nil, 0, false)
+                return
+            }
         }
 
         var request = URLRequest(url: url)

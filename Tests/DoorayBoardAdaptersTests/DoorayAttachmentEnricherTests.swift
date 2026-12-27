@@ -3568,6 +3568,72 @@ struct DoorayAttachmentEnricherTests {
         }
     }
 
+    enum RoomAuthorizationScenario: CaseIterable {
+        case stableProfile, rotationWithoutProfile, rotationWithProfile
+    }
+
+    @Test("An auth rejection cannot retry a profile-owned room path under an unconfirmed replacement",
+          arguments: RoomAuthorizationScenario.allCases)
+    func roomAuthorizationRetry(scenario: RoomAuthorizationScenario) async throws {
+        try await withTempDirectoryAsync { dir in
+            let host = "room-authorization-\(UUID().uuidString.lowercased()).example.invalid"
+            let db = dir.appendingPathComponent("Cookies")
+            let replacement = dir.appendingPathComponent("Replacement")
+            writeProfileSessionFixture(db, host: host, fixture: "first")
+            writeProfileSessionFixture(replacement, host: host, fixture: "second")
+            let requests = LockedArray<String>()
+            let roomPath = "/messenger/v1/api/channel/101"
+            let profilePath = "/messenger/v1/api/members/me"
+            StubURLProtocol.register(host: host) { request in
+                let url = try #require(request.url)
+                let firstRoomRequest = !requests.elements.contains(roomPath)
+                requests.append(url.path)
+                if url.path == profilePath {
+                    return try Self.profileFixture(request, member: "910")
+                }
+                let reject = firstRoomRequest && scenario != .stableProfile
+                if reject {
+                    // The room request has already started under the original session.
+                    try FileManager.default.removeItem(at: db)
+                    try FileManager.default.moveItem(at: replacement, to: db)
+                }
+                let response = try #require(HTTPURLResponse(
+                    url: url, statusCode: reject ? 401 : 200, httpVersion: nil, headerFields: nil
+                ))
+                let room = #"{"result":{"content":{"channelId":"101","type":"private","title":"Room","seq":2,"readSeq":2,"unreadCount":0}}}"#
+                return (response, reject ? Data() : Data(room.utf8))
+            }
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [StubURLProtocol.self]
+            let session = URLSession(configuration: config)
+            defer {
+                session.invalidateAndCancel()
+                StubURLProtocol.unregister(host: host)
+            }
+            let enricher = DoorayAttachmentEnricher(
+                cookieDBPath: db.path, deepLinkResolver: StubDeepLinkResolver(apiHost: host), session: session,
+                callbackQueue: nil
+            )
+            if scenario != .rotationWithoutProfile {
+                try #require(await enricher.authorizeThreadSocket()?.memberId == "910")
+            }
+            let rooms: [DoorayRoomSummary]? = await withCheckedContinuation { done in
+                enricher.fetchRooms(channelId: "101", expectedHost: host) { done.resume(returning: $0) }
+            }
+            switch scenario {
+            case .stableProfile:
+                #expect(rooms?.map(\.channelId) == ["101"])
+                #expect(requests.elements == [profilePath, roomPath])
+            case .rotationWithoutProfile:
+                #expect(rooms == nil)
+                #expect(requests.elements == [roomPath, roomPath])
+            case .rotationWithProfile:
+                #expect(rooms == nil)
+                #expect(requests.elements == [profilePath, roomPath])
+            }
+        }
+    }
+
     @Test("Room requests and activation wait for the replacement session's profile", arguments: [false, true])
     func roomFetchAcrossUnconfirmedSession(changesMember: Bool) async throws {
         try await withTempDirectoryAsync { dir in
