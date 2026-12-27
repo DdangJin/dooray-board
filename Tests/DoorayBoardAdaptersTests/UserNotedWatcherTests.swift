@@ -1120,12 +1120,13 @@ struct UserNotedWatcherTests {
             try Data().write(to: log)
             let readSync = DoorayLogWatcher(
                 logDirPath: dir.path, logFilePath: log.path, clock: clock, scheduler: scheduler,
-                settingsStore: settings, callbackQueue: nil, apiHostProvider: { resolver.apiHost }
+                settingsStore: settings, callbackQueue: nil, apiHostProvider: { resolver.apiHost },
+                accountGenerationProvider: { 0 }
             )
             readSync.seedForTesting()
             let watcher = UserNotedWatcher(
                 dbDirPath: dir.path, clock: clock, scheduler: scheduler, callbackQueue: nil,
-                apiHostProvider: { resolver.apiHost }
+                apiHostProvider: { resolver.apiHost }, accountGenerationProvider: { 0 }
             )
             let deliveries = LockedArray<DoorayNotification>()
             watcher.onEvent = { event in
@@ -1163,7 +1164,19 @@ struct UserNotedWatcherTests {
                 deepLinkResolver: resolver, readSyncWatcher: readSync
             )
             let url = try #require(resolver.buildChannelURL(channelId: "42", memberId: "700"))
-            let effects = engine.showBatch([pending], bypassFilter: false)
+            func verify(_ row: DoorayNotification, sequence: Int64) -> [BoardEffect] {
+                let initial = engine.showBatch([row], bypassFilter: false)
+                #expect(!initial.contains { if case .requestAttachmentEnrichment = $0 { return true }; return false })
+                #expect(engine.activateNotification(notificationId: row.id).contains(.executeActivation(.activateMessenger)))
+                var result = DoorayNotification(
+                    recId: 0, title: title, subtitle: nil, body: body, deliveredDate: row.deliveredDate,
+                    isTest: false, channelId: "42", channelSeq: sequence
+                )
+                result.tenantHost = activeHost
+                result.roomReadAccountGeneration = 0
+                return engine.correlateReply(result, with: row.id)
+            }
+            let effects = verify(pending, sequence: 9)
             #expect(effects.contains {
                 if case .requestAttachmentEnrichment(let item, "42") = $0 { return item.id == pending.id }
                 return false
@@ -1176,6 +1189,7 @@ struct UserNotedWatcherTests {
                 isTest: false, channelId: "42", channelSeq: 9
             )
             server.tenantHost = activeHost
+            server.roomReadAccountGeneration = 0
             #expect(pending.matchesDelivery(of: server) == !changesHost)
 
             append(2)
@@ -1185,7 +1199,7 @@ struct UserNotedWatcherTests {
             #expect(fresh.tenantHost == activeHost)
             #expect(fresh.tenantDiscriminator != nil)
             #expect(fresh.matchesDelivery(of: server))
-            #expect(engine.showBatch([fresh], bypassFilter: false).contains {
+            #expect(verify(fresh, sequence: 10).contains {
                 if case .requestAttachmentEnrichment(let item, "42") = $0 { return item.id == fresh.id }
                 return false
             })
