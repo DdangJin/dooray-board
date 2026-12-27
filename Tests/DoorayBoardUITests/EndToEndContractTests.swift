@@ -942,6 +942,70 @@ final class EndToEndContractTests: XCTestCase {
         XCTAssertTrue(h.workspace.openedURLs.isEmpty)
     }
 
+    func testClearHotKeyRefreshesOpenImportantShortcutsWithOnlyPinnedCards() throws {
+        let h = makeHarness(initialSettings: SettingsSnapshot(
+            displayMode: .dedicatedBoard, filterMode: .priorityAll, doorayMemberId: "123456",
+            toastDuration: 0, enableGlobalHotKeys: false
+        ))
+        defer { h.overlay.stop() }
+        let residents = (101...130).map { room in
+            DoorayNotification(
+                recId: Int64(room), title: "Room \(room)", subtitle: nil, body: "Routine update",
+                priority: .group, deliveredDate: h.clock.now(), isTest: false, channelId: "\(room)"
+            )
+        }
+        h.coordinator.handleWatcherEvent(.notifications(residents))
+        let residentIDs = Set(h.engine.snapshot.cards.map(\.id))
+        XCTAssertEqual(residentIDs.count, residents.count)
+        for id in residentIDs { h.engine.togglePin(cardId: id) }
+
+        h.coordinator.selectDisplayMode(.banner)
+        let waiting = DoorayNotification(
+            recId: 131, title: "Waiting", subtitle: nil, body: "New DM",
+            priority: .dm, deliveredDate: h.clock.now(), isTest: false, channelId: "41"
+        )
+        h.coordinator.handleWatcherEvent(.notifications([waiting]))
+        h.coordinator.selectDisplayMode(.dedicatedBoard)
+
+        let coordinator = h.coordinator
+        let displays = [h.display]
+        let panel = QuickControlPanel(callbacks: coordinator.buildQuickControlCallbacks())
+        defer { panel.dismiss() }
+        let initial = coordinator.buildQuickControlState(displays: displays)
+        XCTAssertEqual(initial.visibleCount, residents.count)
+        XCTAssertEqual(initial.highPriorityItems.map(\.id), [waiting.id])
+        panel.show(
+            anchoredTo: NSRect(x: -4900, y: -4300, width: 32, height: 24),
+            state: initial,
+            visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 800)
+        )
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertEqual(panel.highPriorityRowLabelsListForTesting, ["Waiting — New DM"])
+
+        var refreshCount = 0
+        coordinator.onStatusIconNeedsUpdate = { [weak coordinator, weak panel] in
+            guard let coordinator, let panel, panel.isVisible else { return }
+            refreshCount += 1
+            panel.update(state: coordinator.buildQuickControlState(displays: displays))
+        }
+        let fireHotKey = try XCTUnwrap(coordinator.hotKeyManager.onAction)
+        fireHotKey(.clearBoard)
+        XCTAssertEqual(h.engine.totalHighPriorityRoomCount, 0)
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertEqual(panel.highPriorityRowLabelsListForTesting, [])
+        XCTAssertEqual(refreshCount, 1)
+        XCTAssertEqual(h.engine.visibleStatusCount, residents.count)
+        XCTAssertEqual(Set(h.engine.snapshot.cards.filter(\.isPinned).map(\.id)), residentIDs)
+        XCTAssertTrue(h.engine.snapshot.dismissedHistory.isEmpty)
+
+        let rebuildCount = panel.rebuildCountForTesting
+        let refreshCountAfterClear = refreshCount
+        fireHotKey(.clearBoard)
+        XCTAssertEqual(refreshCount, refreshCountAfterClear)
+        XCTAssertEqual(panel.rebuildCountForTesting, rebuildCount)
+        XCTAssertEqual(Set(h.engine.snapshot.cards.filter(\.isPinned).map(\.id)), residentIDs)
+    }
+
     func testImportantShortcutsOpenWaitingRoomsOnFullBoard() throws {
         let h = makeHarness(initialSettings: SettingsSnapshot(
             displayMode: .dedicatedBoard, filterMode: .priorityAll, mentionKeywords: ["@Example"], doorayMemberId: "123456",

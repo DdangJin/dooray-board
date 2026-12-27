@@ -1005,7 +1005,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         defer { lock.unlock() }
 
         if settingsStore.load().displayMode == .dedicatedBoard {
-            return clearVisibleBoardLocked(includePinned: false)
+            return clearBoardLocked(includePinned: false, retryRecoveries: true)
         }
         recordHandledMessagesLocked(bannerNotifications)
         logMessagesLocked(bannerNotifications, category: "toast", event: "dismissed", reason: "clearVisible")
@@ -1023,23 +1023,21 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
     public func clearBoard(includePinned: Bool = false) -> [BoardEffect] {
         lock.lock()
         defer { lock.unlock() }
-        return clearVisibleBoardLocked(includePinned: includePinned)
+        return clearBoardLocked(includePinned: includePinned, retryRecoveries: true)
     }
 
-    private func clearVisibleBoardLocked(includePinned: Bool) -> [BoardEffect] {
-        var effects = clearBoardLocked(includePinned: includePinned)
-        if !effects.isEmpty { retryBoardRecoveriesLocked(to: &effects) }
-        return effects
-    }
-
-    private func clearBoardLocked(includePinned: Bool) -> [BoardEffect] {
-        if _snapshot.displayMode == .dedicatedBoard && !bannerNotifications.isEmpty {
+    private func clearBoardLocked(includePinned: Bool, retryRecoveries: Bool) -> [BoardEffect] {
+        let clearedWaitingBanners = _snapshot.displayMode == .dedicatedBoard && !bannerNotifications.isEmpty
+        if clearedWaitingBanners {
             recordHandledMessagesLocked(bannerNotifications)
             logMessagesLocked(bannerNotifications, category: "board", event: "dismissed", reason: "clearBoard")
             bannerNotifications.removeAll()
             bannerAdmissionOrder.removeAll()
         }
-        guard includePinned || _snapshot.cards.contains(where: { !$0.isPinned }) else { return [] }
+        guard includePinned || _snapshot.cards.contains(where: { !$0.isPinned }) else {
+            // Waiting banners can appear in Quick Control without contributing to the visible count.
+            return clearedWaitingBanners ? [.notifyActiveCountChanged(visibleCountLocked)] : []
+        }
 
         var effects: [BoardEffect] = []
         for card in _snapshot.cards where includePinned || !card.isPinned {
@@ -1060,6 +1058,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
         _snapshot.pulseHighPriority = false
         effects.append(.notifyActiveCountChanged(visibleCountLocked))
         effects.append(.renderBoard(_snapshot))
+        if retryRecoveries { retryBoardRecoveriesLocked(to: &effects) }
         return effects
     }
 
@@ -1086,7 +1085,7 @@ public final class BoardEngine: BoardEngineProtocol, @unchecked Sendable {
             _snapshot.snoozedCards.removeAll()
             _ = rescheduleSnoozeWakeLocked()
         }
-        var effects = clearBoardLocked(includePinned: true).filter {
+        var effects = clearBoardLocked(includePinned: true, retryRecoveries: false).filter {
             if case .cancelCardSummary = $0 { return true }
             return false
         }
