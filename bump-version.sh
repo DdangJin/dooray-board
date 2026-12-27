@@ -126,7 +126,8 @@ restore_version_file() {
     # Inspect paths, not command status: a signal may arrive just after
     # either rename and before Bash gets to the following command.
     path_exists "$original" || return 0
-    if ! path_exists "$staged"; then
+    # Nothing needs to be withdrawn if the published file was removed.
+    if ! path_exists "$staged" && path_exists "$file"; then
         if ! version_file_matches "$file" "$transaction/published/$file" "${published_identities[i]}"; then
             echo "Error: $file changed after publication; leaving it untouched." >&2
             return 1

@@ -2291,6 +2291,11 @@ case "${BUMP_EVENT:-}:$source:$destination" in
         "$BUMP_FIXTURE/bin/editor-save" "${source%/*}/../original/README.md" ;;
     rollback-race:*/staged/AGENTS.md:AGENTS.md|rollback-occupied:*/staged/AGENTS.md:AGENTS.md)
         exit 49 ;;
+    rollback-vacant:*/staged/AGENTS.md:AGENTS.md)
+        grep -Fq "img.shields.io/badge/Release-v${BUMP_CANDIDATE}-blue" README.md
+        rm README.md
+        touch published-readme-removed
+        exit 49 ;;
 esac
 /usr/bin/ruby "$@"
 if [[ $source == */staged/* ]]; then
@@ -2322,6 +2327,27 @@ SH
     BUMP_EVENT=fail /bin/bash ./bump-version.sh "$candidate" > publish.log 2>&1 || status=$?
     [[ -e publish-rejected && "$status" == 48 ]]
     assert_restored publication
+
+    status=0
+    BUMP_EVENT=rollback-vacant BUMP_CANDIDATE="$candidate" \
+        /bin/bash ./bump-version.sh "$candidate" > rollback-vacant.log 2>&1 || status=$?
+    [[ -f published-readme-removed ]] || { cat rollback-vacant.log >&2; exit 1; }
+    if [[ "$status" != 49 ]]; then
+        printf 'Version bump (rollback-vacant): expected the original publication failure (49), got %s.\n' "$status" >&2
+        failed=1
+    fi
+    assert_restored rollback-vacant
+
+    rm README.md
+    status=0
+    /bin/bash ./bump-version.sh "$candidate" > originally-absent.log 2>&1 || status=$?
+    if [[ "$status" == 0 || -e README.md || -L README.md ]] ||
+        ! grep -Fq 'Expected a regular version file at README.md.' originally-absent.log; then
+        printf 'Version bump (originally-absent): expected missing README to remain absent (exit %s).\n' "$status" >&2
+        failed=1
+    fi
+    cp "$ROOT/README.md" README.md
+    assert_restored originally-absent
 
     export BUMP_EDITOR_LINE='Independent README edit from another process.'
     for event in concurrent-staging concurrent-rollback publish-race rollback-race publish-occupied rollback-occupied; do
