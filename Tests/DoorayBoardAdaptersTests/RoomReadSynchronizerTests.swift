@@ -3218,6 +3218,146 @@ struct RoomReadSynchronizerTests {
         }
     }
 
+    enum IdentificationClockBoundary: CaseIterable {
+        case systemEvent, sampledRollback, smallDirectory, heldLog, heldCallback
+    }
+
+    @Test("Room identification retires pre-correction evidence and resumes on the same connection",
+          arguments: IdentificationClockBoundary.allCases)
+    func roomIdentificationAcrossClockBoundary(scenario: IdentificationClockBoundary) throws {
+        final class Stream: ThreadEventStreaming, @unchecked Sendable {
+            let receiver = LockedBox<(@Sendable (ThreadSocketEvent) -> Void)?>(nil)
+            func start(_ receive: @escaping @Sendable (ThreadSocketEvent) -> Void) { receiver.value = receive }
+            func stop() { receiver.value = nil }
+        }
+        try withTempDirectory { dir in
+            let clock = FakeClock()
+            let scheduler = FakeScheduler(clock: clock)
+            let notifications = NotificationCenter()
+            let readClock = ReadClock(clock: clock, notificationCenter: notifications, elapsed: clock.elapsed)
+            let watcher = DoorayLogWatcher(
+                logDirPath: dir.path, logFilePath: dir.appendingPathComponent("log.log").path,
+                clock: clock, readClock: readClock, callbackQueue: nil, apiHostProvider: { Self.host },
+                accountScopeProvider: { _ in .init(generation: 0) }
+            )
+            watcher.seedForTesting()
+            let callbacks = DispatchQueue(label: "Clock boundary room identification")
+            let h = Harness(
+                callbackQueue: scenario == .heldCallback ? callbacks : nil, clock: clock, scheduler: scheduler,
+                directoryWatcher: watcher, readClockGeneration: watcher.captureReadClockGeneration,
+                publish: { rooms, update, generation, done in
+                    watcher.recordServerRooms(rooms, tenantHost: Self.host, accountGeneration: 0,
+                                              update: update, originatingClockGeneration: generation, published: done)
+                    watcher.syncForTesting()
+                }
+            )
+            let small = scenario == .smallDirectory
+            h.fetcher.directory.value = (1...(small ? 5 : 6)).map {
+                h.room("\($0)", title: "Room \($0)", seq: 9, read: 0)
+            }
+            let stream = Stream()
+            let threads = DoorayThreadReplyWatcher(
+                logsFetcher: h.fetcher, settingsStore: InMemorySettingsStore(initial: SettingsSnapshot()),
+                memberIdProvider: { nil }, activeChannelIdProvider: { nil }, clock: clock, monotonicClock: clock,
+                readClock: readClock, scheduler: FakeScheduler(clock: clock), callbackQueue: nil, initialLowPowerMode: false,
+                eventStream: stream, apiHostProvider: { Self.host }
+            )
+            threads.onRoomSyncSignal = { signal, host, member in
+                h.sync.handle(signal, tenantHost: host,
+                              connectedAccountGeneration: member == "7" ? h.accountGeneration.value : nil)
+            }
+            threads.start()
+            threads.flushForTesting()
+            defer { threads.stop() }
+            func send(_ event: ThreadSocketEvent) {
+                stream.receiver.value?(event)
+                threads.flushForTesting()
+                h.sync.flushForTesting()
+            }
+            send(.connected(memberId: "7"))
+            clock.advance(by: 10)
+            let oldDate = clock.now()
+            h.fetcher.pages.value = [
+                "1": page(entry(9, room: "1", at: oldDate)),
+                "2": page(), "3": page(), "4": page(), "5": page(),
+            ]
+            if scenario == .heldLog { h.fetcher.heldLogRoom.value = "1" }
+            if scenario == .heldCallback { callbacks.suspend() }
+            var callbacksSuspended = scenario == .heldCallback
+            defer { if callbacksSuspended { callbacks.resume() } }
+            send(.message(channelId: "1", seq: 9))
+            if scenario == .heldLog {
+                // The stale first page must not start a request for the next candidate.
+                send(.message(channelId: "2", seq: nil))
+            }
+            let old = h.delivery(1, "Room 1", "홍길동: 기록", at: oldDate)
+            h.resolve(old)
+            if scenario == .heldLog || scenario == .heldCallback {
+                scheduler.advance(by: 6, drain: h.sync.flushForTesting)
+                #expect(h.fetcher.logRequests.elements == ["1"])
+            } else {
+                #expect(scheduler.pendingCount == 1)
+                #expect(h.fetcher.logRequests.elements.isEmpty)
+            }
+
+            switch scenario {
+            case .systemEvent, .sampledRollback, .smallDirectory:
+                clock.advance(by: -3_600)
+            case .heldLog, .heldCallback:
+                // A new delivery can overlap old socket dates. In the held-log
+                // case the old sequence and the extra candidate both overlap it.
+                clock.advance(by: scenario == .heldLog ? -8 : -1)
+            }
+            let boundary = clock.now()
+            if scenario == .sampledRollback {
+                _ = watcher.captureReadClockGeneration()
+            } else {
+                notifications.post(name: .NSSystemClockDidChange, object: nil)
+            }
+
+            let freshDate = boundary.addingTimeInterval(small ? 1 : 6)
+            clock.set(freshDate)
+            if callbacksSuspended {
+                // No fresh signal has reached the synchronizer; the delivery
+                // callback itself must notice the change before it claims.
+                callbacks.resume()
+                callbacksSuspended = false
+                callbacks.sync {}
+                #expect(h.identifiedDeliveries.elements.isEmpty)
+            }
+            let earlyDate = boundary.addingTimeInterval(1)
+            if !small {
+                let incomplete = h.delivery(2, "Room 1", "홍길동: 너무 이른 알림", at: earlyDate)
+                send(.message(channelId: "1", seq: 1))
+                h.resolve(incomplete)
+            }
+            let fresh = h.delivery(3, "Room 1", "홍길동: 새 기록", at: freshDate)
+            h.fetcher.pages.withLock {
+                $0["1"] = page(
+                    entry(2, room: "1", at: freshDate, text: "새 기록"),
+                    entry(1, room: "1", at: earlyDate, text: "너무 이른 알림")
+                )
+            }
+            // Leave the old log response held while starting fresh work.
+            let oldLog = h.fetcher.heldLog.value
+            h.fetcher.heldLogRoom.value = nil
+            if !small { send(.message(channelId: "1", seq: 2)) }
+            h.resolve(fresh)
+            #expect(scheduler.pendingCount == 1)
+            scheduler.advance(by: 6, drain: h.sync.flushForTesting)
+
+            oldLog?()
+            h.sync.flushForTesting()
+            callbacks.sync {}
+            #expect(h.identifiedDeliveries.elements == [fresh.id])
+            #expect(h.identified.elements.compactMap(\.channelSeq) == [2])
+            #expect(h.fetcher.requests.elements == ["all"])
+            let priorRequests = (scenario == .heldLog || scenario == .heldCallback) ? ["1"] : []
+            #expect(h.fetcher.logRequests.elements == priorRequests + (small ? ["1", "2", "3", "4", "5"] : ["1"]))
+            #expect(scheduler.pendingCount == 0)
+        }
+    }
+
     @Test("Reconnecting after delivery-queue validation still invalidates the old proof")
     func reconnectDuringResolutionDelivery() {
         let callbacks = DispatchQueue(label: "test.room-validation-callback")

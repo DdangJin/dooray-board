@@ -6,6 +6,7 @@ public final class ReadClock: @unchecked Sendable {
     struct Sample {
         let date: Date
         let generation: UInt64
+        let generationBeganAt: Date?
         fileprivate let elapsedBefore: Duration
         fileprivate let elapsedAfter: Duration
 
@@ -25,6 +26,7 @@ public final class ReadClock: @unchecked Sendable {
     private let lock = NSLock()
     private var observer: NSObjectProtocol?
     private var generation: UInt64 = 0
+    private var generationBeganAt: Date?
     private var previous: (date: Date, elapsedAfter: Duration)?
 
     public init(clock: any ClockPort, notificationCenter: NotificationCenter = .default, elapsed: (@Sendable () -> Duration)? = nil) {
@@ -45,9 +47,15 @@ public final class ReadClock: @unchecked Sendable {
 
     private func invalidate() {
         lock.withLock {
-            generation &+= 1
-            previous = nil
+            let date = clock.now()
+            beginGeneration(at: date)
+            previous = (date, elapsed())
         }
+    }
+
+    private func beginGeneration(at date: Date) {
+        generation &+= 1
+        generationBeganAt = date
     }
 
     func sample() -> (date: Date, generation: UInt64) {
@@ -65,11 +73,12 @@ public final class ReadClock: @unchecked Sendable {
                 // Bracket each wall reading: scheduling between reads cannot inflate this lower bound.
                 let elapsedAdvance = elapsedBefore - previous.elapsedAfter
                 if wallAdvance < 0 || .seconds(wallAdvance) + .milliseconds(250) < elapsedAdvance {
-                    generation &+= 1
+                    beginGeneration(at: date)
                 }
             }
             previous = (date, elapsedAfter)
-            return Sample(date: date, generation: generation, elapsedBefore: elapsedBefore, elapsedAfter: elapsedAfter)
+            return Sample(date: date, generation: generation, generationBeganAt: generationBeganAt,
+                          elapsedBefore: elapsedBefore, elapsedAfter: elapsedAfter)
         }
     }
 }

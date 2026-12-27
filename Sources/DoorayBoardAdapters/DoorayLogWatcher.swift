@@ -655,6 +655,12 @@ public final class DoorayLogWatcher: @unchecked Sendable, ReadSyncWatcherPort {
         }
     }
 
+    // Identification needs the exact wall sample and boundary, including when
+    // it checks the read clock while already holding the title-directory lock.
+    func sampleRoomIdentificationClock() -> ReadClock.Sample? {
+        ownsTitleMappingCache ? readClock.sampleWithElapsed() : nil
+    }
+
     /// Captures the local read clock before a lookup produces date-based evidence.
     public func captureReadClockGeneration() -> UInt64 {
         mapLock.withLock { observeReadClockLocked().generation }

@@ -306,6 +306,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     private var smallDirectory: Set<String>?
     private var directOpponents: [String: DirectOpponent]?
     private var observingMessagesSince: Date?
+    private var identificationClockGeneration: UInt64?
     private var verifiesAccountOwnedTitles: Bool { directoryWatcher?.ownsTitleMappingCache == true }
 
     // Previous positions and failures select work only. Every receipt comes from the current connection.
@@ -359,11 +360,19 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     public func resolve(_ delivery: DoorayNotification) {
         guard let generation = delivery.roomReadAccountGeneration,
               accountGenerationProvider(delivery.tenantHost) == generation else { return }
+        let received = directoryWatcher?.sampleRoomIdentificationClock()
         queue.async { [weak self] in
             guard let self, self.accountGenerationProvider(delivery.tenantHost) == generation,
                   delivery.recId > 0, !delivery.isTest, !delivery.hasUnverifiedTenantOrigin, delivery.thread == nil,
                   delivery.channelId == nil || delivery.channelIdInferredFromTitle,
                   !delivery.cleanBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            self.synchronizeIdentificationClock()
+            guard received?.generation == self.identificationClockGeneration else { return }
+            if let received, let boundary = received.generationBeganAt {
+                // A delayed record dated outside the current wall-clock era cannot
+                // establish which server message it refers to.
+                guard (boundary...received.date).contains(delivery.deliveredDate) else { return }
+            }
             if self.verifiesAccountOwnedTitles, let sender = delivery.sender,
                ChannelTitleMatcher.normalize(sender).isEmpty { return }
             self.retainDeliveries(tenantHost: delivery.tenantHost, accountGeneration: generation)
@@ -394,7 +403,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     public func handle(_ signal: RoomSyncSignal, tenantHost: String?, connectedAccountGeneration: UInt64? = nil) {
         switch signal {
         case .message(let id, let seq):
-            let (connection, receivedAt) = connectionLock.withLock { (latestConnection, clock.now()) }
+            let (connection, receivedAt, generation) = connectionLock.withLock { socketTimestamp() }
             let needsDirectoryRefresh = connectedAccountGeneration.map {
                 directoryWatcher?.observeServerRoomMessage(id, tenantHost: tenantHost, accountGeneration: $0) == true
             } ?? false
@@ -406,21 +415,25 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                     self.directoryReloadDue = true
                     self.lookUpNextRead()
                 }
+                self.synchronizeIdentificationClock()
+                guard generation == self.identificationClockGeneration else { return }
                 self.recordMessage(in: id, seq: seq, at: receivedAt)
             }
         case .connected, .disconnected:
-            let (connection, receivedAt) = connectionLock.withLock {
+            let (connection, receivedAt, generation) = connectionLock.withLock {
                 latestConnection &+= 1
                 logger?.log(ReadSyncReadiness.server.record(false))
-                return (latestConnection, clock.now())
+                return socketTimestamp()
             }
             queue.async { [weak self] in
                 guard let self else { return }
                 if case .disconnected = signal {
-                    self.reset(connection: connection, at: receivedAt, tenantHost: nil, accountGeneration: nil)
+                    self.reset(connection: connection, at: receivedAt, clockGeneration: generation,
+                               tenantHost: nil, accountGeneration: nil)
                     return
                 }
-                self.reset(connection: connection, at: receivedAt, tenantHost: tenantHost, accountGeneration: connectedAccountGeneration)
+                self.reset(connection: connection, at: receivedAt, clockGeneration: generation,
+                           tenantHost: tenantHost, accountGeneration: connectedAccountGeneration)
                 guard let connectedAccountGeneration, self.isCurrentConnection else { return }
                 self.retainDeliveries(tenantHost: tenantHost, accountGeneration: connectedAccountGeneration)
                 self.loadDirectory()
@@ -441,6 +454,12 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 if self.isLatestConnection(connection) { self.lookUpNextRead() }
             }
         }
+    }
+
+    // Called with connectionLock held so the date and generation belong to this signal.
+    private func socketTimestamp() -> (connection: UInt64, date: Date, generation: UInt64?) {
+        let sample = directoryWatcher?.sampleRoomIdentificationClock()
+        return (latestConnection, sample?.date ?? clock.now(), sample?.generation)
     }
 
     private func recordMessage(in id: String, seq: Int64?, at receivedAt: Date) {
@@ -504,8 +523,37 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         unidentified.removeAll { $0.accountGeneration != accountGeneration || $0.delivery.tenantHost != tenantHost }
     }
 
-    private func reset(connection: UInt64, at receivedAt: Date, tenantHost: String?, accountGeneration: UInt64?) {
-        if verifiesAccountOwnedTitles, let observingMessagesSince, let previousAccount = self.accountGeneration {
+    @discardableResult
+    private func synchronizeIdentificationClock() -> ReadClock.Sample? {
+        guard let sample = directoryWatcher?.sampleRoomIdentificationClock() else { return nil }
+        if sample.generation != identificationClockGeneration {
+            if let boundary = sample.generationBeganAt {
+                observingMessagesSince = accountGeneration == nil ? nil : boundary
+                resetIdentification()
+                // Pending deliveries refer to the old dates, even when a
+                // correction makes the old and new wall-time ranges overlap.
+                unidentified.removeAll()
+            }
+            identificationClockGeneration = sample.generation
+        }
+        return sample
+    }
+
+    private func resetIdentification() {
+        isIdentifying = false
+        deferredIdentification = nil
+        identifyWake?.token.cancel()
+        identifyWake = nil
+        recentMessageWindows.removeAll()
+        incompleteMessageHistoryThrough = nil
+    }
+
+    private func reset(
+        connection: UInt64, at receivedAt: Date, clockGeneration: UInt64?, tenantHost: String?, accountGeneration: UInt64?
+    ) {
+        let sample = synchronizeIdentificationClock()
+        let sameClock = clockGeneration == identificationClockGeneration
+        if sameClock, verifiesAccountOwnedTitles, let observingMessagesSince, let previousAccount = self.accountGeneration {
             for index in unidentified.indices
             where unidentified[index].delivery.tenantHost == self.tenantHost && unidentified[index].accountGeneration == previousAccount {
                 let date = unidentified[index].delivery.deliveredDate
@@ -516,7 +564,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
                 }
             }
         }
-        observingMessagesSince = accountGeneration == nil ? nil : receivedAt
+        observingMessagesSince = accountGeneration == nil ? nil : sameClock ? receivedAt : sample?.generationBeganAt
         smallDirectory = nil
         directOpponents = nil
         self.connection = connection
@@ -548,17 +596,12 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         retry?.cancel()
         retry = nil
         titledRooms.removeAll()
-        isIdentifying = false
-        deferredIdentification = nil
-        identifyWake?.token.cancel()
-        identifyWake = nil
+        resetIdentification()
         for index in unidentified.indices {
             // Keep the delivery and bounded evidence, not the previous connection's log result.
             unidentified[index].queuedResolution = nil
             unidentified[index].isDue = true
         }
-        recentMessageWindows.removeAll()
-        incompleteMessageHistoryThrough = nil
     }
 
     private func onQueue(for connection: UInt64, _ work: @escaping @Sendable (RoomReadSynchronizer) -> Void) {
@@ -922,6 +965,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
 
     // One round at a time, so that deliveries arriving together share one request per room.
     private func identifyNext() {
+        let sample = synchronizeIdentificationClock()
         guard canIdentifyByTitle, !isLoadingDirectory, pendingPublications == 0, !isIdentifying,
               isCurrentConnection, let accountGeneration else { return }
         retainDeliveries(tenantHost: tenantHost, accountGeneration: accountGeneration)
@@ -929,7 +973,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         var due: [UUID: Set<String>] = [:]
         var wakeAt: Date?
         var isRetry = false
-        let now = clock.now()
+        let now = sample?.date ?? clock.now()
         for index in unidentified.indices where unidentified[index].isDue && unidentified[index].queuedResolution == nil {
             if requiresDirectOpponent(for: unidentified[index].delivery) {
                 guard let opponent = directOpponent(forTitle: unidentified[index].delivery.title) else {
@@ -957,13 +1001,14 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         scheduleIdentification(at: wakeAt, now: now)
         guard !due.isEmpty else { return }
         let round = due
+        let generation = identificationClockGeneration
         isIdentifying = true
         // A retry may come long after the message, so it looks further back.
         fetchLogs(
             of: round.values.reduce(into: Set<String>()) { $0.formUnion($1) }.sorted(),
-            limit: isRetry ? Int(Self.maxLogs) : Self.arrivalLogs, into: [:]
+            limit: isRetry ? Int(Self.maxLogs) : Self.arrivalLogs, into: [:], clockGeneration: generation
         ) { sync, pages in
-            sync.finishIdentifying(round, pages: pages)
+            sync.finishIdentifying(round, pages: pages, clockGeneration: generation)
         }
     }
 
@@ -1029,10 +1074,12 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         identifyWake = nil
         guard let at else { return }
         let connection = connection
+        let generation = identificationClockGeneration
         // Include socket events stamped at the end of the matching window.
         identifyWake = (at, scheduler.scheduleOnce(after: at.timeIntervalSince(now) + 0.001) { [weak self] in
             self?.onQueue(for: connection) { sync in
-                guard sync.identifyWake?.at == at else { return }
+                sync.synchronizeIdentificationClock()
+                guard generation == sync.identificationClockGeneration, sync.identifyWake?.at == at else { return }
                 sync.identifyWake = nil
                 sync.identifyNext()
             }
@@ -1040,23 +1087,30 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
     }
 
     private func fetchLogs(
-        of rooms: [String], limit: Int, into pages: [String: DoorayChannelLogsPage],
+        of rooms: [String], limit: Int, into pages: [String: DoorayChannelLogsPage], clockGeneration: UInt64?,
         completion: @escaping @Sendable (RoomReadSynchronizer, [String: DoorayChannelLogsPage]) -> Void
     ) {
         guard canIdentifyByTitle, let room = rooms.first, let roomScope = roomRequestScope else { return completion(self, pages) }
         let connection = connection
         fetcher.fetchRecentChannelLogs(channelId: room, limit: limit, roomScope: roomScope) { [weak self] page in
             self?.onQueue(for: connection) { sync in
+                sync.synchronizeIdentificationClock()
+                guard clockGeneration == sync.identificationClockGeneration else { return }
                 var pages = pages
                 pages[room] = page
-                sync.fetchLogs(of: Array(rooms.dropFirst()), limit: limit, into: pages, completion: completion)
+                sync.fetchLogs(of: Array(rooms.dropFirst()), limit: limit, into: pages,
+                               clockGeneration: clockGeneration, completion: completion)
             }
         }
     }
 
-    private func finishIdentifying(_ round: [UUID: Set<String>], pages: [String: DoorayChannelLogsPage]) {
+    private func finishIdentifying(
+        _ round: [UUID: Set<String>], pages: [String: DoorayChannelLogsPage], clockGeneration: UInt64?
+    ) {
+        synchronizeIdentificationClock()
+        guard clockGeneration == identificationClockGeneration else { return }
         guard pendingPublications == 0 else {
-            deferredIdentification = { $0.finishIdentifying(round, pages: pages) }
+            deferredIdentification = { $0.finishIdentifying(round, pages: pages, clockGeneration: clockGeneration) }
             return
         }
         guard isCurrentConnection, canIdentifyByTitle else { isIdentifying = false; return }
@@ -1202,7 +1256,9 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         // The room queue owns socket-window and log evidence. The watcher locks title
         // coverage through the connection check, which linearizes the claim.
         func claim(_ titled: Set<String>) -> Bool {
-            candidatesStillMatch(item, titled: titled) && isLatestConnection(connection)
+            candidatesStillMatch(item, titled: titled)
+                && directoryWatcher?.sampleRoomIdentificationClock()?.generation == identificationClockGeneration
+                && isLatestConnection(connection)
         }
         if let directoryWatcher {
             return directoryWatcher.claimWithCurrentRoomCandidates(
@@ -1217,6 +1273,7 @@ public final class RoomReadSynchronizer: @unchecked Sendable, RoomResolverPort {
         _ resolution: Resolution, in room: String?, pageSequences: [String: Int64],
         connection: UInt64, accountIsCurrent: Bool
     ) -> Bool {
+        synchronizeIdentificationClock()
         guard self.connection == connection, isLatestConnection(connection),
               let index = unidentified.firstIndex(where: { $0.queuedResolution === resolution }) else {
             return false
