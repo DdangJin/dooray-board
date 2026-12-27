@@ -173,7 +173,7 @@ extension AppDelegate {
         let now = clock.now()
         let cal = calendar.calendar
         let recentItems = sessionCoordinator.recentNotificationMenuItems()
-        let disappearedCount = recentItems.filter { !$0.isCurrentlyVisible }.count
+        let disappearedCount = recentItems.lazy.filter(\.isReplayLatestCandidate).count
 
         let isPaused = settings.isEffectivelyPaused(at: now, calendar: cal)
         let mode = settings.displayMode == .banner ? "배너" : (settings.isBoardHidden ? "보드 숨김" : "전용 보드")

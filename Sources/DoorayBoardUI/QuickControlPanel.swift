@@ -1449,7 +1449,7 @@ public final class QuickControlPanel: NonActivatingOverlayPanel {
     }
 
     private func buildRecoveryRow(state: QuickControlState) -> NSView {
-        let disappearedCount = state.recentItems.filter { !$0.isCurrentlyVisible }.count
+        let disappearedCount = state.recentItems.lazy.filter(\.isReplayLatestCandidate).count
         let hasRecent = !state.recentItems.isEmpty
         let recallTitle = disappearedCount > 0 ? "다시 보기 \(disappearedCount)건" : "다시 보기"
 

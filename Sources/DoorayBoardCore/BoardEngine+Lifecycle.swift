@@ -450,15 +450,16 @@ extension BoardEngine {
             let attTitle = item.attachment?.title?.trimmingCharacters(in: .whitespacesAndNewlines)
             let bodyText = item.cleanBody.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
             let snippet = !bodyText.isEmpty ? bodyText : (attTitle ?? "")
+            let isResident = isRecentNotificationVisibleLocked(item, displayMode: displayMode)
             let isVisible: Bool
-            if displayMode == .dedicatedBoard, !isBoardPresented {
-                isVisible = false
-            } else if displayMode == .banner, !_snapshot.isBannerStackHidden, let presentedBanners {
+            if displayMode == .dedicatedBoard {
+                isVisible = isBoardPresented && isResident
+            } else if let presentedBanners {
                 isVisible = presentedBanners.contains { $0.containsLocalReceipt(matching: item) }
             } else {
-                isVisible = isRecentNotificationVisibleLocked(item, displayMode: displayMode)
+                isVisible = isResident
             }
-            return RecentNotificationMenuItem(
+            var row = RecentNotificationMenuItem(
                 id: item.id,
                 title: item.title,
                 sender: item.sender,
@@ -468,6 +469,11 @@ extension BoardEngine {
                 isCurrentlyVisible: isVisible,
                 thread: item.thread
             )
+            // The individual row follows presentation. Replay Latest skips resident banners.
+            if displayMode == .banner {
+                row.isReplayLatestCandidate = !isResident
+            }
+            return row
         }
     }
 

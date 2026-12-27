@@ -5098,8 +5098,10 @@ final class AppSessionCoordinatorTests: XCTestCase {
         XCTAssertEqual(h.engine.snapshot.dailyHandledCount, before.dailyHandledCount)
         XCTAssertEqual(h.engine.snapshot.dismissedHistory, before.dismissedHistory)
         XCTAssertEqual(h.engine.snapshot.recentNotifications, before.recentNotifications)
-        XCTAssertEqual(h.coordinator.recentNotificationMenuItems().map(\.id), recentBefore.map(\.id))
-        XCTAssertEqual(h.coordinator.recentNotificationMenuItems().map(\.isCurrentlyVisible), recentBefore.map(\.isCurrentlyVisible))
+        let hiddenRecent = h.coordinator.recentNotificationMenuItems()
+        XCTAssertEqual(hiddenRecent.map(\.id), recentBefore.map(\.id))
+        XCTAssertEqual(h.engine.recentHistory().map(\.isCurrentlyVisible), recentBefore.map(\.isCurrentlyVisible))
+        XCTAssertTrue(hiddenRecent.filter(\.isCurrentlyVisible).isEmpty)
         XCTAssertEqual(h.settings.load(), settingsBefore)
 
         h.clock.current = photo.deliveredDate
@@ -5308,6 +5310,60 @@ final class AppSessionCoordinatorTests: XCTestCase {
                        Set((notes + [reply]).map(\.id)))
         XCTAssertEqual(h.engine.snapshot.recentNotifications, history)
         XCTAssertEqual(h.engine.visibleCount, 4)
+    }
+
+    func testRecentBannerRowReplaysHiddenStackAndOpensVisibleConversation() throws {
+        for messageCount in [1, 2] {
+            let h = makeHarness(initialSettings: SettingsSnapshot(displayMode: .banner, toastDuration: 0))
+            defer { h.overlay.stop() }
+            h.workspace.motionInput = AccessibilityMotionInput(reduceMotion: true)
+            let callbacks = h.coordinator.buildQuickControlCallbacks()
+            let panel = QuickControlPanel(callbacks: callbacks, motionInputProvider: { h.workspace.motionInput })
+            defer { panel.dismiss() }
+            func state() -> QuickControlState { h.coordinator.buildQuickControlState(displays: []) }
+            panel.show(
+                anchoredTo: NSRect(x: -4000, y: -4240, width: 48, height: 24), state: state(),
+                visibleFrameOverride: NSRect(x: -5000, y: -5000, width: 1280, height: 800)
+            )
+            panel.simulateRecentDrawerToggleForTesting()
+            XCTAssertFalse(panel.isRecentDrawerExpandedForTesting)
+            panel.simulateRecentRowTapForTesting(index: 0)
+            XCTAssertTrue(h.workspace.openedURLs.isEmpty)
+            XCTAssertEqual(h.workspace.activateCount, 0)
+            XCTAssertEqual(h.overlay.activeBannerCount, 0)
+
+            let notes = (1...messageCount).map { bannerNote(Int64($0), "Message \($0)") }
+            h.coordinator.handleWatcherEvent(.notifications(notes))
+            XCTAssertEqual(h.overlay.activeBannerCount, 1)
+            XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), notes.map(\.id))
+
+            h.coordinator.setBannerStackHidden(true)
+            let hidden = state()
+            XCTAssertEqual(hidden.recentItems.map(\.id), notes.reversed().map(\.id))
+            XCTAssertEqual(hidden.recentItems.filter(\.isCurrentlyVisible).map(\.id), [])
+            XCTAssertTrue(hidden.recentItems.filter(\.isReplayLatestCandidate).isEmpty)
+            XCTAssertEqual(hidden.bannerReplayAllCount, 0)
+            callbacks.onReplayAllDisappeared()
+            XCTAssertTrue(h.engine.snapshot.isBannerStackHidden)
+            XCTAssertEqual(h.overlay.activeBannerCount, 0)
+
+            panel.update(state: hidden)
+            panel.simulateRecentDrawerToggleForTesting()
+            XCTAssertTrue(panel.isRecentDrawerExpandedForTesting)
+            // In a group, tap the older delivery rather than its panel's anchor.
+            panel.simulateRecentRowTapForTesting(index: messageCount - 1)
+            XCTAssertTrue(h.workspace.openedURLs.isEmpty)
+            XCTAssertEqual(h.workspace.activateCount, 0)
+            XCTAssertFalse(h.engine.snapshot.isBannerStackHidden)
+            XCTAssertEqual(h.overlay.activeBannerCount, 1)
+            XCTAssertEqual(h.overlay.presentedBannerDeliveries.map(\.id), notes.map(\.id))
+
+            let visible = state()
+            XCTAssertTrue(visible.recentItems.allSatisfy(\.isCurrentlyVisible))
+            panel.update(state: visible)
+            panel.simulateRecentRowTapForTesting(index: messageCount - 1)
+            XCTAssertEqual(h.workspace.openedURLs.map(\.path), ["/messenger/channel/42"])
+        }
     }
 
     func testBannerDrawerShowsHowManyAlertsCanActuallyBeReplayed() throws {
